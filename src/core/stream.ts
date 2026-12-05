@@ -1,0 +1,746 @@
+import { randomUUID } from "node:crypto";
+import {
+  AdmissionController,
+  type GuestRecord,
+  type KnockInput,
+} from "./admission.ts";
+import {
+  DEFAULT_DISCLOSURE_CONFIG,
+  DEFAULT_TTL_MS,
+  type AdmissionMode,
+  type AttachmentPolicy,
+  type DisclosureConfig,
+  type ProjectedStreamEvent,
+  type RawAgentEvent,
+  type RawAttachment,
+  type SharedStream,
+  type StreamLifecycleState,
+  type StreamPublisher,
+  type StreamScope,
+  type SubagentTrack,
+} from "./model.ts";
+import { evaluateScope, sliceEventsForScope, type ScopeEvaluation } from "./scope.ts";
+import { SubagentTracker } from "./subagent.ts";
+import type { BlocklistOptions } from "../security/blocklist.ts";
+import {
+  RedactionPipeline,
+  type DropReason,
+  type ProjectionResult,
+} from "../security/projection.ts";
+
+export class AccessDeniedError extends Error {
+  readonly code: "GUEST_NOT_APPROVED" | "STREAM_EXPIRED" | "STREAM_STOPPED";
+
+  constructor(
+    code: "GUEST_NOT_APPROVED" | "STREAM_EXPIRED" | "STREAM_STOPPED",
+    message: string,
+  ) {
+    super(message);
+    this.name = "AccessDeniedError";
+    this.code = code;
+  }
+}
+
+export interface CreateStreamOptions {
+  id?: string;
+  title?: string;
+  publisher: StreamPublisher;
+  scope?: StreamScope;
+  disclosure?: Partial<DisclosureConfig>;
+  admissionMode?: AdmissionMode;
+  ttlMs?: number;
+  envLiterals?: readonly string[];
+  blocklist?: BlocklistOptions;
+  redactHighEntropy?: boolean;
+  maxBufferedEvents?: number;
+  clock?: () => number;
+}
+
+export type IngestResult =
+  | { status: "emitted"; event: ProjectedStreamEvent; deliveredTo: string[] }
+  | {
+      status: "dropped";
+      reason:
+        | "stream_expired"
+        | "stream_stopped"
+        | NonNullable<ScopeEvaluation["reason"]>
+        | DropReason;
+    };
+
+export interface DiffFileSummary {
+  filePath: string;
+  lastChangeType: "create" | "modify" | "delete" | "rename" | "tool_touch";
+  touchCount: number;
+  lastDiffSummary?: string;
+  lastUpdatedAt: number;
+}
+
+export interface StreamStatusSnapshot {
+  streamId: string;
+  title?: string;
+  publisher: StreamPublisher;
+  state: StreamLifecycleState;
+  admissionMode: AdmissionMode;
+  disclosure: DisclosureConfig;
+  createdAt: number;
+  expiresAt: number;
+  remainingMs: number;
+  viewerCount: number;
+  pendingKnockCount: number;
+  currentGoal?: string;
+  activeFiles: string[];
+  subagents: SubagentTrack[];
+  latestSeq: number;
+}
+
+export type GuestEventListener = (event: ProjectedStreamEvent) => void;
+
+export interface StoredAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: "image" | "file";
+  bytes: Buffer;
+}
+
+export class SharedStreamSession {
+  private readonly stream: SharedStream;
+  private readonly clock: () => number;
+  private readonly pipeline: RedactionPipeline;
+  private readonly admission: AdmissionController;
+  private readonly subagents = new SubagentTracker();
+  private readonly events: ProjectedStreamEvent[] = [];
+  private readonly fileSummaries = new Map<string, DiffFileSummary>();
+  private readonly guestListeners = new Map<string, Set<GuestEventListener>>();
+  private readonly expandedSubagentIds = new Set<string>();
+  private readonly approvedAttachmentIds = new Set<string>();
+  private readonly storedAttachments = new Map<string, StoredAttachment>();
+  private readonly maxBufferedEvents: number;
+  private nextSeq = 1;
+  private currentGoal?: string;
+
+  constructor(options: CreateStreamOptions) {
+    this.clock = options.clock ?? Date.now;
+    const now = this.clock();
+    const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+    if (ttlMs <= 0) {
+      throw new Error("ttlMs must be a positive number");
+    }
+
+    const scope: StreamScope = options.scope ?? {
+      kind: "session",
+      cutoff: { mode: "from_now", sinceTs: now },
+    };
+
+    const disclosure: DisclosureConfig = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      ...options.disclosure,
+    };
+
+    const admissionMode: AdmissionMode = options.admissionMode ?? "manual";
+
+    this.stream = {
+      id: options.id ?? randomUUID(),
+      title: options.title,
+      publisher: { ...options.publisher },
+      scope: {
+        kind: scope.kind,
+        cutoff: { ...scope.cutoff },
+        filter: scope.filter ? { ...scope.filter } : undefined,
+      },
+      disclosure,
+      admissionMode,
+      createdAt: now,
+      expiresAt: now + ttlMs,
+      state: "active",
+    };
+
+    this.pipeline = new RedactionPipeline({
+      envLiterals: options.envLiterals,
+      blocklist: options.blocklist,
+      redactHighEntropy: options.redactHighEntropy,
+    });
+    this.admission = new AdmissionController(this.clock, admissionMode);
+    this.maxBufferedEvents = options.maxBufferedEvents ?? 2000;
+  }
+
+  get id(): string {
+    return this.stream.id;
+  }
+
+  getStream(): SharedStream {
+    this.syncLifecycle();
+    return {
+      ...this.stream,
+      publisher: { ...this.stream.publisher },
+      scope: {
+        kind: this.stream.scope.kind,
+        cutoff: { ...this.stream.scope.cutoff },
+        filter: this.stream.scope.filter ? { ...this.stream.scope.filter } : undefined,
+      },
+      disclosure: { ...this.stream.disclosure },
+    };
+  }
+
+  getState(): StreamLifecycleState {
+    this.syncLifecycle();
+    return this.stream.state;
+  }
+
+  setDisclosure(patch: Partial<DisclosureConfig>): DisclosureConfig {
+    this.stream.disclosure = {
+      ...this.stream.disclosure,
+      ...patch,
+    };
+    if (patch.attachmentPolicy !== undefined) {
+      this.syncAttachmentFlags();
+    }
+    return { ...this.stream.disclosure };
+  }
+
+  setAttachmentPolicy(policy: AttachmentPolicy): AttachmentPolicy {
+    this.setDisclosure({ attachmentPolicy: policy });
+    return this.stream.disclosure.attachmentPolicy;
+  }
+
+  expandSubagent(childId: string): string[] {
+    this.expandedSubagentIds.add(childId);
+    return Array.from(this.expandedSubagentIds);
+  }
+
+  collapseSubagent(childId: string): string[] {
+    this.expandedSubagentIds.delete(childId);
+    return Array.from(this.expandedSubagentIds);
+  }
+
+  getExpandedSubagentIds(): string[] {
+    return Array.from(this.expandedSubagentIds);
+  }
+
+  approveAttachment(attachmentId: string): boolean {
+    this.syncLifecycle();
+    if (this.stream.state !== "active") {
+      return false;
+    }
+    this.approvedAttachmentIds.add(attachmentId);
+    this.syncAttachmentFlags();
+    return true;
+  }
+
+  revokeAttachment(attachmentId: string): void {
+    this.approvedAttachmentIds.delete(attachmentId);
+    this.syncAttachmentFlags();
+  }
+
+  isAttachmentShared(attachmentId: string): boolean {
+    if (this.stream.state !== "active") {
+      return false;
+    }
+    if (this.stream.disclosure.attachmentPolicy === "auto_share") {
+      return this.storedAttachments.has(attachmentId);
+    }
+    if (this.stream.disclosure.attachmentPolicy === "per_item_approve") {
+      return this.approvedAttachmentIds.has(attachmentId) && this.storedAttachments.has(attachmentId);
+    }
+    return false;
+  }
+
+  getAttachmentForGuest(guestId: string, attachmentId: string): StoredAttachment | undefined {
+    this.assertGuestAuthorized(guestId);
+    if (!this.isAttachmentShared(attachmentId)) {
+      return undefined;
+    }
+    return this.storedAttachments.get(attachmentId);
+  }
+
+  getAttachmentForHost(attachmentId: string): StoredAttachment | undefined {
+    this.syncLifecycle();
+    return this.storedAttachments.get(attachmentId);
+  }
+
+  setAdmissionMode(mode: AdmissionMode): AdmissionMode {
+    this.syncLifecycle();
+    this.stream.admissionMode = this.admission.setMode(mode);
+    return this.stream.admissionMode;
+  }
+
+  getAdmissionMode(): AdmissionMode {
+    return this.stream.admissionMode;
+  }
+
+  setTtlFromNow(ttlMs: number): number {
+    this.syncLifecycle();
+    if (this.stream.state !== "active") {
+      throw new Error(`Cannot set TTL when stream is ${this.stream.state}`);
+    }
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw new Error("ttlMs must be a positive number");
+    }
+    this.stream.expiresAt = this.clock() + ttlMs;
+    return this.stream.expiresAt;
+  }
+
+  extendTtl(additionalMs: number): number {
+    this.syncLifecycle();
+    if (this.stream.state !== "active") {
+      throw new Error(`Cannot extend TTL when stream is ${this.stream.state}`);
+    }
+    if (additionalMs <= 0) {
+      throw new Error("additionalMs must be positive");
+    }
+    this.stream.expiresAt += additionalMs;
+    return this.stream.expiresAt;
+  }
+
+  stop(): SharedStream {
+    if (this.stream.state === "active") {
+      this.stream.state = "stopped";
+      this.stream.stoppedAt = this.clock();
+      this.admission.revokeAll("stream_stopped");
+      this.guestListeners.clear();
+      this.storedAttachments.clear();
+      this.approvedAttachmentIds.clear();
+    }
+    return this.getStream();
+  }
+
+  // --- Knock Admission ---
+
+  knock(input: KnockInput = {}): GuestRecord {
+    this.syncLifecycle();
+    if (this.stream.state === "expired") {
+      throw new AccessDeniedError("STREAM_EXPIRED", "Stream has expired");
+    }
+    if (this.stream.state === "stopped") {
+      throw new AccessDeniedError("STREAM_STOPPED", "Stream has been stopped");
+    }
+    return this.admission.knock(input);
+  }
+
+  approveNextPending(): GuestRecord | undefined {
+    this.syncLifecycle();
+    if (this.stream.state !== "active") {
+      throw new Error(`Cannot approve guest when stream is ${this.stream.state}`);
+    }
+    const next = this.admission.listPending()[0];
+    if (!next) {
+      return undefined;
+    }
+    return this.admission.approve(next.guestId);
+  }
+
+  denyNextPending(reason?: string): GuestRecord | undefined {
+    const next = this.admission.listPending()[0];
+    if (!next) {
+      return undefined;
+    }
+    return this.denyGuest(next.guestId, reason);
+  }
+
+  approveGuest(guestId: string): GuestRecord {
+    this.syncLifecycle();
+    if (this.stream.state !== "active") {
+      throw new Error(`Cannot approve guest when stream is ${this.stream.state}`);
+    }
+    return this.admission.approve(guestId);
+  }
+
+  denyGuest(guestId: string, reason?: string): GuestRecord {
+    this.guestListeners.delete(guestId);
+    return this.admission.deny(guestId, reason);
+  }
+
+  revokeGuest(guestId: string, reason?: string): GuestRecord {
+    this.guestListeners.delete(guestId);
+    return this.admission.revoke(guestId, reason);
+  }
+
+  listPendingKnocks(): GuestRecord[] {
+    this.syncLifecycle();
+    return this.admission.listPending();
+  }
+
+  listApprovedGuests(): GuestRecord[] {
+    this.syncLifecycle();
+    return this.admission.listApproved();
+  }
+
+  listAllGuests(): GuestRecord[] {
+    this.syncLifecycle();
+    return this.admission.listAll();
+  }
+
+  subscribeGuest(guestId: string, listener: GuestEventListener): () => void {
+    this.assertGuestAuthorized(guestId);
+    let listeners = this.guestListeners.get(guestId);
+    if (!listeners) {
+      listeners = new Set();
+      this.guestListeners.set(guestId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners?.delete(listener);
+      if (listeners && listeners.size === 0) {
+        this.guestListeners.delete(guestId);
+      }
+    };
+  }
+
+  // --- Host Live Preview (no side effects) ---
+
+  previewEvent(
+    rawEvent: RawAgentEvent,
+    overrideDisclosure?: Partial<DisclosureConfig>,
+  ): ProjectionResult | { status: "dropped"; reason: NonNullable<ScopeEvaluation["reason"]> } {
+    const scopeResult = evaluateScope(rawEvent, this.stream.scope);
+    if (!scopeResult.allowed) {
+      return { status: "dropped", reason: scopeResult.reason! };
+    }
+    const effectiveDisclosure: DisclosureConfig = {
+      ...this.stream.disclosure,
+      ...overrideDisclosure,
+    };
+    return this.pipeline.project(rawEvent, 0, effectiveDisclosure);
+  }
+
+  previewAllEvents(
+    rawEvents: readonly RawAgentEvent[],
+    overrideDisclosure?: Partial<DisclosureConfig>,
+  ): ProjectedStreamEvent[] {
+    const results: ProjectedStreamEvent[] = [];
+    for (const raw of rawEvents) {
+      const projected = this.previewEvent(raw, overrideDisclosure);
+      if (projected.status === "emitted") {
+        results.push(projected.event);
+      }
+    }
+    return results;
+  }
+
+  // --- Ingestion & Fan-out ---
+
+  ingest(rawEvent: RawAgentEvent): IngestResult {
+    this.syncLifecycle();
+    if (this.stream.state === "expired") {
+      return { status: "dropped", reason: "stream_expired" };
+    }
+    if (this.stream.state === "stopped") {
+      return { status: "dropped", reason: "stream_stopped" };
+    }
+
+    const scopeResult = evaluateScope(rawEvent, this.stream.scope);
+    if (!scopeResult.allowed) {
+      return { status: "dropped", reason: scopeResult.reason! };
+    }
+
+    const projection = this.pipeline.project(
+      rawEvent,
+      this.nextSeq,
+      this.stream.disclosure,
+      {
+        expandedSubagentIds: this.expandedSubagentIds,
+        approvedAttachmentIds: this.approvedAttachmentIds,
+      },
+    );
+    if (projection.status === "dropped") {
+      return { status: "dropped", reason: projection.reason };
+    }
+
+    if (rawEvent.kind === "message" && rawEvent.attachments && projection.event.kind === "chat") {
+      this.storeSafeAttachments(rawEvent.attachments, projection.event.payload.attachments ?? []);
+    }
+
+    const event = projection.event;
+    this.nextSeq += 1;
+    this.recordEvent(event);
+
+    const deliveredTo: string[] = [];
+    for (const [guestId, listeners] of this.guestListeners.entries()) {
+      if (!this.admission.canReceiveEvents(guestId)) {
+        continue;
+      }
+      for (const listener of listeners) {
+        listener(event);
+      }
+      deliveredTo.push(guestId);
+    }
+
+    return { status: "emitted", event, deliveredTo };
+  }
+
+  /**
+   * Backfills a historical batch (e.g. from a persistent bot channel or long-running chat)
+   * using `scope.cutoff` (`last_n`, `since_event`, `time_window`, `from_now`, `all`) and `scope.filter`.
+   */
+  ingestBatch(rawEvents: readonly RawAgentEvent[]): IngestResult[] {
+    const selected = sliceEventsForScope(rawEvents, this.stream.scope);
+    return selected.map((ev) => this.ingest(ev));
+  }
+
+  // --- Read-Only Query Interface (Guest-Authorized & Host Preview) ---
+
+  getStatusForGuest(guestId: string): StreamStatusSnapshot {
+    this.assertGuestAuthorized(guestId);
+    return this.getHostPreviewStatus();
+  }
+
+  getRecentEventsForGuest(
+    guestId: string,
+    options: { afterSeq?: number; limit?: number } = {},
+  ): ProjectedStreamEvent[] {
+    this.assertGuestAuthorized(guestId);
+    return this.getHostPreviewEvents(options);
+  }
+
+  getDiffSummaryForGuest(guestId: string): DiffFileSummary[] {
+    this.assertGuestAuthorized(guestId);
+    return this.getHostPreviewDiffSummary();
+  }
+
+  searchEventsForGuest(guestId: string, query: string): ProjectedStreamEvent[] {
+    this.assertGuestAuthorized(guestId);
+    return this.searchHostPreviewEvents(query);
+  }
+
+  getHostPreviewStatus(): StreamStatusSnapshot {
+    this.syncLifecycle();
+    const now = this.clock();
+    const remainingMs =
+      this.stream.state === "active" ? Math.max(0, this.stream.expiresAt - now) : 0;
+
+    return {
+      streamId: this.stream.id,
+      title: this.stream.title,
+      publisher: { ...this.stream.publisher },
+      state: this.stream.state,
+      admissionMode: this.stream.admissionMode,
+      disclosure: { ...this.stream.disclosure },
+      createdAt: this.stream.createdAt,
+      expiresAt: this.stream.expiresAt,
+      remainingMs,
+      viewerCount: this.admission.listApproved().length,
+      pendingKnockCount: this.admission.listPending().length,
+      currentGoal: this.currentGoal,
+      activeFiles: Array.from(this.fileSummaries.keys()).sort(),
+      subagents: this.subagents.getTree(),
+      latestSeq: this.nextSeq - 1,
+    };
+  }
+
+  /**
+   * Renders a clean, agent-friendly Markdown digest of the exact redacted stream state
+   * so any agent can read it with a single HTTP fetch (when authorized or auto-admitted).
+   */
+  renderMarkdownContext(limit = 40): string {
+    const status = this.getHostPreviewStatus();
+    const events = this.getHostPreviewEvents({ limit });
+    const lines: string[] = [
+      `# peekfeed Shared Session (Read-Only)`,
+      ``,
+      `- **Publisher**: ${status.publisher.kind}${status.publisher.sessionId ? ` (${status.publisher.sessionId})` : ""}`,
+      `- **State**: ${status.state} | **Disclosure**: ${status.disclosure.level} | **Remaining**: ${Math.ceil(status.remainingMs / 60000)}m`,
+      `- **Current Goal**: ${status.currentGoal ?? "(not set yet)"}`,
+      `- **Active Files**: ${status.activeFiles.length ? status.activeFiles.join(", ") : "(none yet)"}`,
+    ];
+
+    if (status.subagents.length > 0) {
+      lines.push(``, `## Subagents (Collapsed Summary)`);
+      for (const sub of status.subagents) {
+        lines.push(
+          `- **${sub.title}** [${sub.status}]${sub.finalSummary ? ` — ${sub.finalSummary}` : ""}`,
+        );
+      }
+    }
+
+    lines.push(``, `## Recent Events (Redacted, seq <= ${status.latestSeq})`);
+    if (events.length === 0) {
+      lines.push(`(no events yet)`);
+    } else {
+      for (const ev of events) {
+        const t = new Date(ev.ts).toISOString().slice(11, 19);
+        if (ev.kind === "chat") {
+          const speakerLabel = ev.payload.speaker?.name ?? ev.payload.role;
+          const attNotes = (ev.payload.attachments ?? [])
+            .map((a) =>
+              a.shared && a.url
+                ? `[attachment: ${a.name}${a.summary ? ` (${a.summary})` : ""} -> ${a.url}]`
+                : `[attachment: ${a.name}${a.summary ? ` — ${a.summary}` : " (summary only)"}]`,
+            )
+            .join(" ");
+          lines.push(
+            `- [${t}] **${speakerLabel}**: ${ev.payload.text}${attNotes ? ` ${attNotes}` : ""}`,
+          );
+        } else if (ev.kind === "goal_update") {
+          lines.push(`- [${t}] **goal**: ${ev.payload.goal}`);
+        } else if (ev.kind === "file_change") {
+          lines.push(
+            `- [${t}] **${ev.payload.changeType}** \`${ev.payload.filePath}\`${ev.payload.diffSummary ? ` — ${ev.payload.diffSummary}` : ""}`,
+          );
+        } else if (ev.kind === "activity") {
+          lines.push(`- [${t}] **${ev.payload.toolName}**: ${ev.payload.summary}`);
+        } else if (ev.kind === "subagent_summary") {
+          lines.push(
+            `- [${t}] **subagent [${ev.payload.status}]** ${ev.payload.title}${ev.payload.summary ? ` — ${ev.payload.summary}` : ""}`,
+          );
+        }
+      }
+    }
+
+    return `${lines.join("\n")}\n`;
+  }
+
+  getHostPreviewEvents(
+    options: { afterSeq?: number; limit?: number } = {},
+  ): ProjectedStreamEvent[] {
+    const afterSeq = options.afterSeq ?? 0;
+    const filtered = this.events.filter((e) => e.seq > afterSeq);
+    if (options.limit !== undefined && options.limit >= 0) {
+      return filtered.slice(-options.limit);
+    }
+    return [...filtered];
+  }
+
+  getHostPreviewDiffSummary(): DiffFileSummary[] {
+    return Array.from(this.fileSummaries.values())
+      .sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt)
+      .map((s) => ({ ...s }));
+  }
+
+  searchHostPreviewEvents(query: string): ProjectedStreamEvent[] {
+    const needle = query.trim().toLowerCase();
+    if (!needle) {
+      return [];
+    }
+    return this.events.filter((event) => {
+      const haystack = JSON.stringify(event.payload).toLowerCase();
+      return haystack.includes(needle);
+    });
+  }
+
+  // --- Internal helpers ---
+
+  private syncLifecycle(): void {
+    if (this.stream.state === "active" && this.clock() >= this.stream.expiresAt) {
+      this.stream.state = "expired";
+      this.admission.revokeAll("stream_expired");
+      this.guestListeners.clear();
+      this.storedAttachments.clear();
+      this.approvedAttachmentIds.clear();
+    }
+  }
+
+  private storeSafeAttachments(
+    rawAttachments: readonly RawAttachment[],
+    projected: readonly { id: string }[],
+  ): void {
+    const allowedIds = new Set(projected.map((a) => a.id));
+    for (const att of rawAttachments) {
+      if (!allowedIds.has(att.id) || !att.dataBase64) {
+        continue;
+      }
+      this.storedAttachments.set(att.id, {
+        id: att.id,
+        name: att.name,
+        mimeType: att.mimeType,
+        kind: att.kind,
+        bytes: Buffer.from(att.dataBase64, "base64"),
+      });
+    }
+  }
+
+  private syncAttachmentFlags(): void {
+    const policy = this.stream.disclosure.attachmentPolicy;
+    for (const ev of this.events) {
+      if (ev.kind !== "chat" || !ev.payload.attachments) {
+        continue;
+      }
+      for (const att of ev.payload.attachments) {
+        const shared =
+          policy === "auto_share" ||
+          (policy === "per_item_approve" && this.approvedAttachmentIds.has(att.id));
+        att.shared = shared;
+        att.url = shared ? `/api/stream/attachments/${encodeURIComponent(att.id)}` : undefined;
+      }
+    }
+  }
+
+  private assertGuestAuthorized(guestId: string): void {
+    this.syncLifecycle();
+    if (this.stream.state === "expired") {
+      throw new AccessDeniedError("STREAM_EXPIRED", "Stream has expired");
+    }
+    if (this.stream.state === "stopped") {
+      throw new AccessDeniedError("STREAM_STOPPED", "Stream has been stopped");
+    }
+    if (!this.admission.canReceiveEvents(guestId)) {
+      throw new AccessDeniedError(
+        "GUEST_NOT_APPROVED",
+        `Guest ${guestId} is not approved to access this stream`,
+      );
+    }
+  }
+
+  private recordEvent(event: ProjectedStreamEvent): void {
+    this.events.push(event);
+    if (this.events.length > this.maxBufferedEvents) {
+      this.events.shift();
+    }
+
+    switch (event.kind) {
+      case "goal_update":
+        this.currentGoal = event.payload.goal;
+        break;
+      case "file_change":
+        this.upsertFileSummary(
+          event.payload.filePath,
+          event.payload.changeType,
+          event.ts,
+          event.payload.diffSummary,
+        );
+        break;
+      case "activity":
+        if (event.payload.filePath) {
+          this.upsertFileSummary(
+            event.payload.filePath,
+            "tool_touch",
+            event.ts,
+            event.payload.diffSummary,
+          );
+        }
+        break;
+      case "subagent_summary":
+        this.subagents.applyProjectedEvent(event);
+        for (const filePath of event.payload.touchedFiles) {
+          this.upsertFileSummary(filePath, "tool_touch", event.ts, undefined);
+        }
+        break;
+      case "chat":
+        break;
+    }
+  }
+
+  private upsertFileSummary(
+    filePath: string,
+    changeType: DiffFileSummary["lastChangeType"],
+    ts: number,
+    diffSummary?: string,
+  ): void {
+    const existing = this.fileSummaries.get(filePath);
+    if (!existing) {
+      this.fileSummaries.set(filePath, {
+        filePath,
+        lastChangeType: changeType,
+        touchCount: 1,
+        lastDiffSummary: diffSummary,
+        lastUpdatedAt: ts,
+      });
+      return;
+    }
+    existing.lastChangeType = changeType;
+    existing.touchCount += 1;
+    existing.lastUpdatedAt = Math.max(existing.lastUpdatedAt, ts);
+    if (diffSummary !== undefined) {
+      existing.lastDiffSummary = diffSummary;
+    }
+  }
+}

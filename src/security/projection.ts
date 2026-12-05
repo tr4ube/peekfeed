@@ -1,0 +1,318 @@
+import {
+  DEFAULT_DISCLOSURE_CONFIG,
+  type DisclosureConfig,
+  type EventSpeaker,
+  type ProjectedAttachment,
+  type ProjectedStreamEvent,
+  type RawAgentEvent,
+  type RedactionCategory,
+  type RedactionReport,
+} from "../core/model.ts";
+import { PathSourceBlocklist, type BlocklistOptions } from "./blocklist.ts";
+import { EnvLiteralMasker } from "./env-masker.ts";
+import { scrubSecretsAndPii } from "./scrubber.ts";
+
+export interface RedactionPipelineOptions {
+  envLiterals?: readonly string[];
+  blocklist?: BlocklistOptions;
+  redactHighEntropy?: boolean;
+}
+
+export type DropReason =
+  | "blocked_path"
+  | "blocked_source"
+  | "disclosure_activity_only";
+
+export type ProjectionResult =
+  | { status: "emitted"; event: ProjectedStreamEvent }
+  | { status: "dropped"; reason: DropReason };
+
+class RedactionAccumulator {
+  count = 0;
+  readonly categories = new Set<RedactionCategory>();
+
+  add(category: RedactionCategory, n = 1): void {
+    if (n > 0) {
+      this.count += n;
+      this.categories.add(category);
+    }
+  }
+
+  merge(count: number, categories: readonly RedactionCategory[]): void {
+    this.count += count;
+    for (const c of categories) {
+      this.categories.add(c);
+    }
+  }
+
+  toReport(): RedactionReport {
+    return {
+      count: this.count,
+      categories: Array.from(this.categories),
+    };
+  }
+}
+
+export interface ProjectionContext {
+  expandedSubagentIds?: ReadonlySet<string>;
+  approvedAttachmentIds?: ReadonlySet<string>;
+}
+
+export class RedactionPipeline {
+  private readonly blocklist: PathSourceBlocklist;
+  private readonly envMasker: EnvLiteralMasker;
+  private readonly redactHighEntropy: boolean;
+
+  constructor(options: RedactionPipelineOptions = {}) {
+    this.blocklist = new PathSourceBlocklist(options.blocklist);
+    this.envMasker = new EnvLiteralMasker(options.envLiterals);
+    this.redactHighEntropy = options.redactHighEntropy ?? true;
+  }
+
+  redactText(
+    input: string,
+    disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
+    acc?: RedactionAccumulator,
+  ): string {
+    if (!input) {
+      return input;
+    }
+
+    // Stage 2: .env literal value masker
+    const envMasked = this.envMasker.mask(input);
+    if (envMasked.count > 0) {
+      acc?.add("env_literal", envMasked.count);
+    }
+
+    // Stage 3: Secret & PII pattern / entropy scrubber
+    const scrubbed = scrubSecretsAndPii(envMasked.text, {
+      redactPii: disclosure.redactPii,
+      redactHighEntropy: this.redactHighEntropy,
+    });
+    if (scrubbed.count > 0) {
+      acc?.merge(scrubbed.count, scrubbed.categories);
+    }
+
+    return scrubbed.text;
+  }
+
+  project(
+    rawEvent: RawAgentEvent,
+    seq: number,
+    disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
+    ctx: ProjectionContext = {},
+  ): ProjectionResult {
+    // Stage 1: Path & Source Blocklist
+    const blockCheck = this.blocklist.checkEvent(rawEvent);
+    if (blockCheck.blocked) {
+      return { status: "dropped", reason: blockCheck.reason! };
+    }
+
+    // Stage 4 (early gate): Disclosure level gate for conversation text
+    if (rawEvent.kind === "message" && disclosure.level === "activity_only") {
+      return { status: "dropped", reason: "disclosure_activity_only" };
+    }
+
+    const acc = new RedactionAccumulator();
+    const clean = (value: string | undefined): string | undefined =>
+      value === undefined ? undefined : this.redactText(value, disclosure, acc);
+
+    switch (rawEvent.kind) {
+      case "goal_update": {
+        return {
+          status: "emitted",
+          event: {
+            seq,
+            id: rawEvent.id,
+            ts: rawEvent.ts,
+            kind: "goal_update",
+            payload: {
+              goal: this.redactText(rawEvent.goal, disclosure, acc),
+            },
+            redactions: acc.toReport(),
+          },
+        };
+      }
+
+      case "tool_call": {
+        const suppressedFields: ("rawStdout" | "rawFileContent")[] = [];
+        let rawStdout: string | undefined;
+        let rawFileContent: string | undefined;
+
+        if (rawEvent.rawStdout !== undefined) {
+          if (disclosure.includeRawStdout) {
+            rawStdout = clean(rawEvent.rawStdout);
+          } else {
+            suppressedFields.push("rawStdout");
+          }
+        }
+
+        if (rawEvent.rawFileContent !== undefined) {
+          if (disclosure.includeRawFileContent) {
+            rawFileContent = clean(rawEvent.rawFileContent);
+          } else {
+            suppressedFields.push("rawFileContent");
+          }
+        }
+
+        return {
+          status: "emitted",
+          event: {
+            seq,
+            id: rawEvent.id,
+            ts: rawEvent.ts,
+            kind: "activity",
+            payload: {
+              toolName: rawEvent.toolName,
+              summary: this.redactText(rawEvent.summary, disclosure, acc),
+              filePath: rawEvent.filePath,
+              command: clean(rawEvent.command),
+              diffSummary: clean(rawEvent.diffSummary),
+              diffPatch: clean(rawEvent.diffPatch),
+              rawStdout,
+              rawFileContent,
+              suppressedFields,
+            },
+            redactions: acc.toReport(),
+          },
+        };
+      }
+
+      case "file_change": {
+        const suppressedFields: ("rawFileContent")[] = [];
+        let rawFileContent: string | undefined;
+
+        if (rawEvent.rawFileContent !== undefined) {
+          if (disclosure.includeRawFileContent) {
+            rawFileContent = clean(rawEvent.rawFileContent);
+          } else {
+            suppressedFields.push("rawFileContent");
+          }
+        }
+
+        return {
+          status: "emitted",
+          event: {
+            seq,
+            id: rawEvent.id,
+            ts: rawEvent.ts,
+            kind: "file_change",
+            payload: {
+              filePath: rawEvent.filePath,
+              changeType: rawEvent.changeType,
+              diffSummary: clean(rawEvent.diffSummary),
+              diffPatch: clean(rawEvent.diffPatch),
+              rawFileContent,
+              suppressedFields,
+            },
+            redactions: acc.toReport(),
+          },
+        };
+      }
+
+      case "message": {
+        // system / developer already dropped in Stage 1
+        const safeRole = rawEvent.role === "user" ? "user" : "assistant";
+        const speaker: EventSpeaker = rawEvent.speaker
+          ? {
+              name: this.redactText(rawEvent.speaker.name, disclosure, acc),
+              kind: rawEvent.speaker.kind,
+              id: rawEvent.speaker.id,
+            }
+          : {
+              name: safeRole === "user" ? "user" : "assistant",
+              kind: safeRole === "user" ? "human" : "agent",
+            };
+
+        let attachments: ProjectedAttachment[] | undefined;
+        if (rawEvent.attachments && rawEvent.attachments.length > 0) {
+          const safeAttachments: ProjectedAttachment[] = [];
+          for (const att of rawEvent.attachments) {
+            if (
+              this.blocklist.isBlockedPath(att.name) ||
+              (att.sourcePath && this.blocklist.isBlockedPath(att.sourcePath))
+            ) {
+              acc.add("blocked_path");
+              continue;
+            }
+            const shared =
+              disclosure.attachmentPolicy === "auto_share" ||
+              (disclosure.attachmentPolicy === "per_item_approve" &&
+                (ctx.approvedAttachmentIds?.has(att.id) ?? false));
+            const rawSummary = att.summary ?? att.altText;
+            safeAttachments.push({
+              id: att.id,
+              name: this.redactText(att.name, disclosure, acc),
+              mimeType: att.mimeType,
+              kind: att.kind,
+              summary: clean(rawSummary),
+              shared,
+              url: shared ? `/api/stream/attachments/${encodeURIComponent(att.id)}` : undefined,
+            });
+          }
+          if (safeAttachments.length > 0) {
+            attachments = safeAttachments;
+          }
+        }
+
+        return {
+          status: "emitted",
+          event: {
+            seq,
+            id: rawEvent.id,
+            ts: rawEvent.ts,
+            kind: "chat",
+            payload: {
+              role: safeRole,
+              speaker,
+              text: this.redactText(rawEvent.text, disclosure, acc),
+              attachments,
+            },
+            redactions: acc.toReport(),
+          },
+        };
+      }
+
+      case "subagent_event": {
+        const safeTouchedFiles: string[] = [];
+        for (const filePath of rawEvent.touchedFiles ?? []) {
+          if (this.blocklist.isBlockedPath(filePath)) {
+            acc.add("blocked_path");
+          } else {
+            safeTouchedFiles.push(filePath);
+          }
+        }
+
+        const isTrackExpanded =
+          disclosure.includeSubagentLogs ||
+          (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false);
+        const logsHidden = !isTrackExpanded;
+        const transcript = logsHidden ? undefined : clean(rawEvent.rawTranscript);
+        const toolLog = logsHidden ? undefined : clean(rawEvent.rawToolLog);
+
+        return {
+          status: "emitted",
+          event: {
+            seq,
+            id: rawEvent.id,
+            ts: rawEvent.ts,
+            kind: "subagent_summary",
+            payload: {
+              parentEventId: rawEvent.parentEventId,
+              parentChildId: rawEvent.parentChildId,
+              childId: rawEvent.childId,
+              title: this.redactText(rawEvent.title, disclosure, acc),
+              status: rawEvent.status,
+              touchedFiles: safeTouchedFiles,
+              summary: clean(rawEvent.summary),
+              logsHidden,
+              transcript,
+              toolLog,
+            },
+            redactions: acc.toReport(),
+          },
+        };
+      }
+    }
+  }
+}

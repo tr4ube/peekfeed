@@ -1,0 +1,184 @@
+import type { RedactionCategory } from "../core/model.ts";
+
+export interface ScrubOptions {
+  redactPii?: boolean;
+  redactHighEntropy?: boolean;
+}
+
+export interface ScrubResult {
+  text: string;
+  count: number;
+  categories: RedactionCategory[];
+}
+
+const PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+const CONNECTION_STRING_RE =
+  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql):\/\/([^:\s/@"']+):([^@\s"'`]+)@([^\s"'`]+)/gi;
+
+const BEARER_TOKEN_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
+
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+
+const API_KEY_PATTERNS: readonly RegExp[] = [
+  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
+  /\brk_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{16,}\b/g,
+  /\bnpm_[A-Za-z0-9]{20,}\b/g,
+];
+
+const JSON_SECRET_FIELD_RE =
+  /("(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
+
+const KV_SECRET_FIELD_RE =
+  /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token)\s*[:=]\s*['"]?)([^\s'",;}{`]+)(['"]?)/gi;
+
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+
+// Matches international/JP/US phone numbers while avoiding ISO dates (YYYY-MM-DD) and plain numbers.
+const PHONE_RE =
+  /(?<![A-Za-z0-9-])(?:\+\d{1,3}[\s-]?(?:\(\d{1,4}\)|\d{1,4})[\s-]?\d{2,4}[\s-]?\d{3,4}|0\d{1,4}-\d{1,4}-\d{4}|\(\d{3}\)\s?\d{3}-\d{4})(?![A-Za-z0-9-])/g;
+
+const HIGH_ENTROPY_TOKEN_RE = /(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{28,}={0,2})(?![A-Za-z0-9+/_=-])/g;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PURE_HEX_RE = /^[0-9a-f]{32,64}$/i;
+const ALREADY_REDACTED_PREFIX = "[REDACTED:";
+
+export function shannonEntropy(input: string): number {
+  if (input.length === 0) {
+    return 0;
+  }
+  const counts = new Map<string, number>();
+  for (const ch of input) {
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / input.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function isLikelySecretHighEntropy(token: string): boolean {
+  if (token.length < 28) {
+    return false;
+  }
+  if (UUID_RE.test(token) || PURE_HEX_RE.test(token)) {
+    return false;
+  }
+  // Avoid flagging file paths (e.g. src/components/SomethingLong/index.ts)
+  if ((token.match(/\//g)?.length ?? 0) >= 2) {
+    return false;
+  }
+  // Avoid camelCase / snake_case identifiers with no digits
+  const hasLower = /[a-z]/.test(token);
+  const hasUpper = /[A-Z]/.test(token);
+  const hasDigit = /\d/.test(token);
+  const classCount = Number(hasLower) + Number(hasUpper) + Number(hasDigit);
+  if (classCount < 3) {
+    return false;
+  }
+  return shannonEntropy(token) >= 3.8;
+}
+
+export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): ScrubResult {
+  if (!input) {
+    return { text: input, count: 0, categories: [] };
+  }
+
+  const redactPii = options.redactPii ?? true;
+  const redactHighEntropy = options.redactHighEntropy ?? true;
+
+  let text = input;
+  let count = 0;
+  const categories = new Set<RedactionCategory>();
+
+  const record = (category: RedactionCategory, n = 1) => {
+    if (n > 0) {
+      count += n;
+      categories.add(category);
+    }
+  };
+
+  text = text.replace(PRIVATE_KEY_RE, () => {
+    record("private_key");
+    return "[REDACTED:PRIVATE_KEY]";
+  });
+
+  text = text.replace(CONNECTION_STRING_RE, (_m, scheme: string, _u: string, _p: string, host: string) => {
+    record("connection_string");
+    return `${scheme}://[REDACTED:CREDENTIALS]@${host}`;
+  });
+
+  text = text.replace(BEARER_TOKEN_RE, (_m, prefix: string, token: string) => {
+    if (token.startsWith(ALREADY_REDACTED_PREFIX)) {
+      return `${prefix}${token}`;
+    }
+    record("bearer_token");
+    return `${prefix}[REDACTED:BEARER]`;
+  });
+
+  text = text.replace(JWT_RE, () => {
+    record("jwt");
+    return "[REDACTED:JWT]";
+  });
+
+  for (const pattern of API_KEY_PATTERNS) {
+    text = text.replace(pattern, () => {
+      record("api_key");
+      return "[REDACTED:API_KEY]";
+    });
+  }
+
+  text = text.replace(JSON_SECRET_FIELD_RE, (full, prefix: string, value: string, suffix: string) => {
+    if (!value || value.startsWith(ALREADY_REDACTED_PREFIX)) {
+      return full;
+    }
+    record("secret_field");
+    return `${prefix}[REDACTED:SECRET]${suffix}`;
+  });
+
+  text = text.replace(KV_SECRET_FIELD_RE, (full, prefix: string, value: string, suffix: string) => {
+    if (!value || value.startsWith(ALREADY_REDACTED_PREFIX)) {
+      return full;
+    }
+    record("secret_field");
+    return `${prefix}[REDACTED:SECRET]${suffix}`;
+  });
+
+  if (redactPii) {
+    text = text.replace(EMAIL_RE, () => {
+      record("pii_email");
+      return "[REDACTED:EMAIL]";
+    });
+
+    text = text.replace(PHONE_RE, () => {
+      record("pii_phone");
+      return "[REDACTED:PHONE]";
+    });
+  }
+
+  if (redactHighEntropy) {
+    text = text.replace(HIGH_ENTROPY_TOKEN_RE, (full, token: string) => {
+      if (!isLikelySecretHighEntropy(token)) {
+        return full;
+      }
+      record("high_entropy");
+      return "[REDACTED:HIGH_ENTROPY]";
+    });
+  }
+
+  return {
+    text,
+    count,
+    categories: Array.from(categories),
+  };
+}
