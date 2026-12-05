@@ -1,0 +1,291 @@
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import {
+  discoverSessions,
+  type DiscoveredAgentKind,
+  type DiscoveredSession,
+  type DiscoverSessionsOptions,
+} from "./discover.ts";
+
+/**
+ * Zero-Patch Nonce Bind.
+ *
+ * The host asks the agent it wants to share to run `echo pf-bind-<hex>`. The agent harness writes
+ * that command into its own session log as a structured tool/command-execution record, and peekfeed
+ * binds to the one local session file containing such a record — no harness patches, hooks, or
+ * session-id plumbing required.
+ *
+ * Security: only structured *command execution* records count (Claude `tool_use`, Codex
+ * `function_call` / `local_shell_call` / `exec_command_begin`, generic `tool_call.command`). Tool
+ * output, user messages, and assistant prose never match, so the launcher's own stderr hint
+ * (`Ask your agent to run once: echo pf-bind-…`) landing in *its* `tool_result` cannot hijack the
+ * bind. If more than one session executed the nonce, binding fails closed.
+ */
+export const BIND_NONCE_PREFIX = "pf-bind-";
+
+const BIND_NONCE_PATTERN = /^pf-bind-[0-9a-f]{8,32}$/;
+const DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
+const DEFAULT_MAX_CANDIDATES = 40;
+const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_POLL_INTERVAL_MS = 400;
+
+/** Thrown when more than one candidate session executed the same bind nonce. */
+export class AmbiguousBindNonceError extends Error {
+  constructor() {
+    super("Ambiguous bind nonce: matched multiple sessions");
+    this.name = "AmbiguousBindNonceError";
+  }
+}
+
+export interface BindSearchOptions extends DiscoverSessionsOptions {
+  /**
+   * Default `false`: only sessions verified to belong to `workspaceDir` are scanned.
+   * When `true`, foreign-workspace sessions are scanned too, but still only those whose
+   * workspace was verified on disk (`resolvedWorkspaceDir`).
+   */
+  allowAnyWorkspace?: boolean;
+  /** Tail bytes scanned per candidate file (default 256 KiB). */
+  maxScanBytes?: number;
+  /** Maximum number of (newest) candidate files scanned per search (default 40). */
+  maxCandidates?: number;
+}
+
+export interface BindWaitOptions extends BindSearchOptions {
+  /** Give up after this many ms (default 60s). */
+  timeoutMs?: number;
+  /** Delay between scans (default 400ms). */
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+}
+
+function assertBindNonce(nonce: string): void {
+  if (typeof nonce !== "string" || !BIND_NONCE_PATTERN.test(nonce)) {
+    throw new Error("Invalid bind nonce format");
+  }
+}
+
+function positiveInt(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+export function generateBindNonce(): string {
+  return `${BIND_NONCE_PREFIX}${randomBytes(6).toString("hex")}`;
+}
+
+export function formatBindCommand(nonce: string): string {
+  assertBindNonce(nonce);
+  return `echo ${nonce}`;
+}
+
+type JsonObject = Record<string, unknown>;
+
+function asObject(value: unknown): JsonObject | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : undefined;
+}
+
+/** A shell command as a single string (arrays such as `["bash", "-lc", "echo …"]` are joined). */
+function commandText(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.every((part) => typeof part === "string")) return value.join(" ");
+  return undefined;
+}
+
+function commandFromFields(obj: JsonObject | undefined): string[] {
+  if (!obj) return [];
+  const out: string[] = [];
+  for (const key of ["command", "cmd"]) {
+    const text = commandText(obj[key]);
+    if (text !== undefined) out.push(text);
+  }
+  return out;
+}
+
+function parseArguments(value: unknown): JsonObject | undefined {
+  if (typeof value === "string") {
+    try {
+      return asObject(JSON.parse(value));
+    } catch {
+      return undefined;
+    }
+  }
+  return asObject(value);
+}
+
+function bindEchoPattern(nonce: string): RegExp {
+  // Nonce is validated as `pf-bind-[0-9a-f]+`, so it contains no regex metacharacters except `-`.
+  // Quotes must be balanced and the nonce must end at a shell token boundary (exact match: a
+  // longer nonce sharing our prefix never counts).
+  return new RegExp(String.raw`\becho\s+(['"]?)${nonce}\1(?=\s|$|;|&|\|)`);
+}
+
+/** Commands from structured command-execution records only (never tool output or prose). */
+function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): string[] {
+  if (agent === "claude") {
+    if (record.type !== "assistant") return [];
+    const content = asObject(record.message)?.content;
+    if (!Array.isArray(content)) return [];
+    const out: string[] = [];
+    for (const block of content) {
+      const b = asObject(block);
+      if (b?.type !== "tool_use") continue;
+      out.push(...commandFromFields(asObject(b.input)));
+    }
+    return out;
+  }
+  if (agent === "codex") {
+    const payload = asObject(record.payload);
+    if (!payload) return [];
+    if (record.type === "response_item") {
+      if (payload.type === "function_call" || payload.type === "custom_tool_call") {
+        return commandFromFields(parseArguments(payload.arguments ?? payload.input));
+      }
+      if (payload.type === "local_shell_call") {
+        return commandFromFields(asObject(payload.action));
+      }
+      return [];
+    }
+    if (record.type === "event_msg" && payload.type === "exec_command_begin") {
+      return commandFromFields(payload);
+    }
+    return [];
+  }
+  // generic RawAgentEvent JSONL
+  if (record.kind === "tool_call") {
+    const text = commandText(record.command);
+    return text !== undefined ? [text] : [];
+  }
+  return [];
+}
+
+/**
+ * True when `line` is a structured command-execution record (for `agent`'s log format) whose
+ * command runs `echo <nonce>`. Tool results, user/assistant text, and stdout never match.
+ */
+export function isStructuredBindExecutionLine(line: string, agent: DiscoveredAgentKind, nonce: string): boolean {
+  if (typeof nonce !== "string" || !BIND_NONCE_PATTERN.test(nonce)) return false;
+  if (typeof line !== "string" || !line.includes(nonce)) return false;
+  let record: JsonObject | undefined;
+  try {
+    record = asObject(JSON.parse(line));
+  } catch {
+    return false;
+  }
+  if (!record) return false;
+  const pattern = bindEchoPattern(nonce);
+  return executedCommands(record, agent).some((command) => pattern.test(command));
+}
+
+/** True when the last `maxScanBytes` of a regular, non-symlinked file hold a bind execution record. */
+function fileTailHasBindExecution(
+  sourceLocation: string,
+  agent: DiscoveredAgentKind,
+  nonce: string,
+  maxScanBytes: number,
+): boolean {
+  let fd: number | undefined;
+  try {
+    // discoverSessions already canonicalises sourceLocation; refuse anything that no longer is.
+    if (realpathSync(sourceLocation) !== sourceLocation) return false;
+    fd = openSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return false;
+    const length = Math.min(stat.size, maxScanBytes);
+    const start = stat.size - length;
+    const buffer = Buffer.alloc(length);
+    const bytesRead = readSync(fd, buffer, 0, length, start);
+    const haystack = buffer.subarray(0, bytesRead);
+    if (haystack.indexOf(nonce) === -1) return false;
+    const lines = haystack.toString("utf8").split("\n");
+    // A window that starts mid-file begins with a partial record; never trust it.
+    if (start > 0) lines.shift();
+    return lines.some((line) => isStructuredBindExecutionLine(line.trim(), agent, nonce));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did and
+ * throws {@link AmbiguousBindNonceError} when several did (fail closed — never guess).
+ */
+export async function findSessionByBindNonce(
+  nonce: string,
+  options: BindSearchOptions = {},
+): Promise<DiscoveredSession | undefined> {
+  assertBindNonce(nonce);
+  const { allowAnyWorkspace = false, maxScanBytes, maxCandidates, ...discoverOptions } = options;
+  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const candidateCap = positiveInt(maxCandidates, DEFAULT_MAX_CANDIDATES);
+
+  const sessions = await discoverSessions({
+    ...discoverOptions,
+    // Discovery sorts workspace matches first; fetch extra so filtering still leaves enough.
+    limit: discoverOptions.limit ?? Math.max(candidateCap * 4, 200),
+  });
+
+  const candidates = sessions
+    .filter((session) =>
+      session.matchesWorkspace ||
+      (allowAnyWorkspace && typeof session.resolvedWorkspaceDir === "string" && session.resolvedWorkspaceDir !== ""),
+    )
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, candidateCap);
+
+  // Scan every candidate (no early return) so a second match is detected and binding fails closed.
+  const matches = new Map<string, DiscoveredSession>();
+  for (const session of candidates) {
+    if (fileTailHasBindExecution(session.sourceLocation, session.agent, nonce, scanBytes)) {
+      matches.set(session.sourceLocation, session);
+    }
+  }
+  if (matches.size > 1) throw new AmbiguousBindNonceError();
+  const [match] = matches.values();
+  return match;
+}
+
+function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolveDelay) => {
+    if (signal?.aborted) {
+      resolveDelay();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolveDelay();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** Polls {@link findSessionByBindNonce}; an ambiguity error is thrown immediately, not retried. */
+export async function waitForBindNonce(
+  nonce: string,
+  options: BindWaitOptions = {},
+): Promise<DiscoveredSession | undefined> {
+  assertBindNonce(nonce);
+  const { timeoutMs, pollIntervalMs, signal, ...searchOptions } = options;
+  const timeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0
+    ? timeoutMs
+    : DEFAULT_TIMEOUT_MS;
+  const interval = positiveInt(pollIntervalMs, DEFAULT_POLL_INTERVAL_MS);
+  const deadline = Date.now() + timeout;
+
+  while (!signal?.aborted) {
+    const found = await findSessionByBindNonce(nonce, searchOptions);
+    if (found) return found;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || signal?.aborted) return undefined;
+    await abortableDelay(Math.min(interval, remaining), signal);
+  }
+  return undefined;
+}

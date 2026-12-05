@@ -231,13 +231,18 @@ describe("Host push ingest", () => {
         ingestUrl: `${startup.localUrl}/api/host/ingest`,
         t3IngestUrl: `${startup.localUrl}/api/host/ingest/t3`,
       });
-      expect(startup.mcpCommand).not.toContain(startup.hostToken);
-      expect(startup.watchCommand).not.toContain(startup.hostToken);
+      // Default --json omits hostToken and hostUiUrl so unfiltered agent transcripts never capture credentials.
+      expect(startup.hostToken).toBeUndefined();
+      expect(startup.hostUiUrl).toBeUndefined();
       expect(statSync(hostFile).mode & 0o777).toBe(0o600);
-      expect(JSON.parse(readFileSync(hostFile, "utf8"))).toEqual({
-        localUrl: startup.localUrl, hostToken: startup.hostToken, ingestUrl: startup.ingestUrl,
-        t3IngestUrl: startup.t3IngestUrl, shareUrl: startup.shareUrl, startedAt: expect.any(Number),
+      const firstMeta = JSON.parse(readFileSync(hostFile, "utf8"));
+      expect(firstMeta).toEqual({
+        localUrl: startup.localUrl, hostToken: expect.stringMatching(/^[0-9a-f]{48}$/),
+        ingestUrl: startup.ingestUrl, t3IngestUrl: startup.t3IngestUrl,
+        shareUrl: startup.shareUrl, startedAt: expect.any(Number),
       });
+      expect(startup.mcpCommand).not.toContain(firstMeta.hostToken);
+      expect(startup.watchCommand).not.toContain(firstMeta.hostToken);
 
       const page = {
         thread: { threadId: "thread:synthetic" },
@@ -255,8 +260,10 @@ describe("Host push ingest", () => {
       expect(await new Response(filePush.stdout).json()).toMatchObject({ accepted: 1, skipped: 0 });
       expect(await filePush.exited).toBe(0);
 
-      second = startShare("--thread", page.thread.threadId);
+      second = startShare("--thread", page.thread.threadId, "--include-host-token");
       const secondStartup = await readStartup(second);
+      expect(secondStartup.hostToken).toMatch(/^[0-9a-f]{48}$/);
+      expect(secondStartup.hostUiUrl).toContain(secondStartup.hostToken);
       first.kill("SIGTERM");
       expect(await first.exited).toBe(0);
       expect(JSON.parse(readFileSync(hostFile, "utf8")).localUrl).toBe(secondStartup.localUrl);

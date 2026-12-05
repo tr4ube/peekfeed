@@ -22,6 +22,7 @@ import {
 } from "../src/adapters/discover.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import { parseCliArgs } from "../src/cli.ts";
+import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
 import {
   PeekfeedLauncherServer,
   type ActiveShareSummary,
@@ -518,5 +519,102 @@ describe("launcher HTTP server", () => {
     });
     expect(proc.exitCode).not.toBe(0);
     expect(proc.stderr.toString()).toContain("Missing value for --session");
+
+    const t3PollProc = Bun.spawnSync(
+      ["bun", "run", "src/cli.ts", "share", "--agent", "t3", "--source", "poll", "--thread", "thread:1"],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(t3PollProc.exitCode).not.toBe(0);
+    expect(t3PollProc.stderr.toString()).toContain("--experimental-t3-runtime");
+
+    // Conflicting --workspace-live + --agent t3 --source poll fails fast before starting sidecar.
+    const conflictProc = Bun.spawnSync(
+      [
+        "bun", "run", "src/cli.ts", "share",
+        "--workspace-live", "--agent", "t3", "--source", "poll", "--thread", "thread:1", "--experimental-t3-runtime",
+      ],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(conflictProc.exitCode).not.toBe(0);
+    expect(conflictProc.stderr.toString()).toContain("--workspace-live cannot be combined");
+
+    // Symlinked .env files must not be followed by loadEnvLiteralsFromDirectory.
+    const envTargetDir = join(root, "outside-env-dir");
+    const envVictimDir = join(root, "symlink-env-workspace");
+    mkdirSync(envTargetDir, { recursive: true });
+    mkdirSync(envVictimDir, { recursive: true });
+    writeFileSync(join(envTargetDir, "secret.env"), "OUTSIDE_KEY=symlinked-secret-value-123\n");
+    symlinkSync(join(envTargetDir, "secret.env"), join(envVictimDir, ".env"));
+    expect(loadEnvLiteralsFromDirectory(envVictimDir)).toEqual([]);
+  });
+
+  test("launches workspace_live shares with real-time file streaming, fused notes, freshness metadata, and counts-only mode", async () => {
+    const { localUrl } = await startLauncher();
+    const share = await launch(localUrl, {
+      target: { kind: "workspace_live", title: "Live Repo" },
+      shareAll: false,
+    });
+    expect(share.agent).toBe("workspace");
+    expect(share.freshness?.mode).toBe("workspace_live");
+    expect(share.freshness?.workspaceLive).toBe(true);
+    expect(share.freshness?.chatLive).toBe(false);
+
+    const guest = await knock(share);
+    writeFileSync(join(data.workspaceDir, "live-edit.ts"), `export const ok = true;\n`);
+    const liveRes = await get(`${share.localUrl}/api/stream/events?afterSeq=0&waitMs=2500`, guest);
+    expect(liveRes.status).toBe(200);
+    const livePayload = JSON.stringify(await liveRes.json());
+    expect(livePayload).toContain("live-edit.ts");
+
+    // Fuse a host CLI note & goal into the same workspace_live stream via .peekfeed/host.json.
+    const hostMetaPath = join(data.workspaceDir, ".peekfeed", "host.json");
+    const noteProc = Bun.spawn(
+      ["bun", "run", "src/cli.ts", "note", "Investigating zero-patch live sync", "--goal", "--host-file", hostMetaPath],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(await noteProc.exited).toBe(0);
+    const statusRes = await get(`${share.localUrl}/api/stream/status`, guest);
+    expect(statusRes.status).toBe(200);
+    const statusJson = await statusRes.json();
+    expect(statusJson.currentGoal).toBe("Investigating zero-patch live sync");
+    expect(statusJson.freshness?.mode).toBe("workspace_live");
+    expect(typeof statusJson.freshness?.lastChatSyncAt).toBe("number");
+
+    // Dropped note (e.g. after switching disclosure to activity_only) exits non-zero.
+    expect((await post(`${share.localUrl}/api/host/disclosure`, { level: "activity_only" }, hostHeaders(share))).status).toBe(200);
+    const droppedNoteProc = Bun.spawn(
+      ["bun", "run", "src/cli.ts", "note", "Dropped under activity_only", "--host-file", hostMetaPath],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(await droppedNoteProc.exited).not.toBe(0);
+
+    // Counts-only workspace_live must not expose filenames.
+    const countsShare = await launch(localUrl, {
+      target: { kind: "workspace_live", includePaths: false },
+      shareAll: false,
+    });
+    const countsGuest = await knock(countsShare);
+    writeFileSync(join(data.workspaceDir, "secret-named-file.ts"), `export const hidden = 1;\n`);
+    const countsRes = await get(`${countsShare.localUrl}/api/stream/events?afterSeq=0&waitMs=2500`, countsGuest);
+    expect(countsRes.status).toBe(200);
+    const countsPayload = JSON.stringify(await countsRes.json());
+    expect(countsPayload).toContain("workspace_activity");
+    expect(countsPayload).not.toContain("secret-named-file.ts");
   });
 });

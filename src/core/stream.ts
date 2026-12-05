@@ -17,6 +17,7 @@ import {
   type RawAgentEvent,
   type RawAttachment,
   type SharedStream,
+  type StreamFreshness,
   type StreamLifecycleState,
   type StreamPublisher,
   type StreamScope,
@@ -51,6 +52,7 @@ export interface CreateStreamOptions {
   scope?: StreamScope;
   disclosure?: Partial<DisclosureConfig>;
   admissionMode?: AdmissionMode;
+  freshness?: StreamFreshness;
   ttlMs?: number;
   envLiterals?: readonly string[];
   blocklist?: BlocklistOptions;
@@ -87,6 +89,7 @@ export interface StreamStatusSnapshot {
   admissionMode: AdmissionMode;
   disclosure: DisclosureConfig;
   allowedGuestViews: GuestViewMode[];
+  freshness?: StreamFreshness;
   createdAt: number;
   expiresAt: number;
   remainingMs: number;
@@ -188,6 +191,7 @@ export class SharedStreamSession {
       },
       disclosure,
       admissionMode,
+      freshness: options.freshness ? { ...options.freshness } : undefined,
       createdAt: now,
       expiresAt: now + ttlMs,
       state: "active",
@@ -224,6 +228,11 @@ export class SharedStreamSession {
   getState(): StreamLifecycleState {
     this.syncLifecycle();
     return this.stream.state;
+  }
+
+  setFreshness(next: StreamFreshness): StreamFreshness {
+    this.stream.freshness = { ...next };
+    return { ...this.stream.freshness };
   }
 
   setDisclosure(patch: Partial<DisclosureConfig>): DisclosureConfig {
@@ -501,6 +510,12 @@ export class SharedStreamSession {
 
     const event = projection.event;
     this.nextSeq += 1;
+    if (this.stream.freshness && (event.kind === "chat" || event.kind === "goal_update")) {
+      this.stream.freshness = {
+        ...this.stream.freshness,
+        lastChatSyncAt: this.clock(),
+      };
+    }
     this.recordEvent(event);
 
     const deliveredTo: string[] = [];
@@ -578,6 +593,7 @@ export class SharedStreamSession {
       admissionMode: this.stream.admissionMode,
       disclosure: { ...this.stream.disclosure },
       allowedGuestViews: allowedGuestViewsForDisclosure(level),
+      freshness: this.stream.freshness ? { ...this.stream.freshness } : undefined,
       createdAt: this.stream.createdAt,
       expiresAt: this.stream.expiresAt,
       remainingMs,
@@ -602,6 +618,7 @@ export class SharedStreamSession {
       ``,
       `- **Publisher**: ${status.publisher.kind}${status.publisher.sessionId ? ` (${status.publisher.sessionId})` : ""}`,
       `- **State**: ${status.state} | **Disclosure**: ${status.disclosure.level} | **Remaining**: ${Math.ceil(status.remainingMs / 60000)}m`,
+      ...(status.freshness ? [`- **Freshness**: ${status.freshness.label}`] : []),
       `- **Current Goal**: ${status.currentGoal ?? "(not set yet)"}`,
     ];
     if (status.disclosure.level !== "chat_only") {

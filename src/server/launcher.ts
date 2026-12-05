@@ -12,7 +12,8 @@ import {
 } from "../adapters/discover.ts";
 import { GenericJsonlAdapter } from "../adapters/generic.ts";
 import type { PublisherAdapter } from "../adapters/types.ts";
-import type { AdmissionMode, DisclosureLevel } from "../core/model.ts";
+import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
+import type { AdmissionMode, DisclosureLevel, StreamFreshness } from "../core/model.ts";
 import { SharedStreamSession } from "../core/stream.ts";
 import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
@@ -51,10 +52,12 @@ export interface ActiveShareSummary {
   t3IngestUrl: string;
   ingestUrl: string;
   hostMetaPath?: string;
+  freshness?: StreamFreshness;
 }
 
 type LaunchTarget =
   | { kind: "discovered"; id: string }
+  | { kind: "workspace_live"; title?: string; includePaths?: boolean }
   | { kind: "t3_ingest"; title?: string }
   | { kind: "demo" };
 
@@ -133,6 +136,16 @@ async function readStartRequest(req: IncomingMessage): Promise<StartRequest> {
   let validatedTarget: LaunchTarget;
   if (target?.kind === "discovered" && typeof target.id === "string" && target.id) {
     validatedTarget = { kind: "discovered", id: target.id };
+  } else if (
+    target?.kind === "workspace_live" &&
+    (target.title === undefined || typeof target.title === "string") &&
+    (target.includePaths === undefined || typeof target.includePaths === "boolean")
+  ) {
+    validatedTarget = {
+      kind: "workspace_live",
+      title: target.title,
+      includePaths: target.includePaths,
+    };
   } else if (target?.kind === "t3_ingest" && (target.title === undefined || typeof target.title === "string")) {
     validatedTarget = { kind: "t3_ingest", title: target.title };
   } else if (target?.kind === "demo") {
@@ -191,6 +204,7 @@ function summarize({ sidecar, agent, transport, hostMetaPath }: RunningShare): A
     t3IngestUrl: `${ingestUrl}/t3`,
     ingestUrl,
     hostMetaPath,
+    freshness: status.freshness,
   };
 }
 
@@ -356,11 +370,54 @@ export class PeekfeedLauncherServer {
     await this.stopActiveShare();
 
     const now = Date.now();
-    const agent = discovered?.agent ?? (target.kind === "t3_ingest" ? "t3" : "demo");
-    const title = discovered?.title ?? (target.kind === "t3_ingest" ? target.title?.trim() || "T3 live session" : "Peekfeed demo");
+    const agent =
+      discovered?.agent ??
+      (target.kind === "workspace_live"
+        ? "workspace"
+        : target.kind === "t3_ingest"
+          ? "t3"
+          : "demo");
+    const title =
+      discovered?.title ??
+      (target.kind === "workspace_live"
+        ? target.title?.trim() || `${basename(this.workspaceDir)} (Workspace Live)`
+        : target.kind === "t3_ingest"
+          ? target.title?.trim() || "T3 live session"
+          : "Peekfeed demo");
     const kind = agent === "claude" || agent === "codex" ? agent : "custom";
     const hostToken = randomBytes(24).toString("hex");
     const redactionWorkspace = discovered?.resolvedWorkspaceDir ?? this.workspaceDir;
+    const freshness: StreamFreshness =
+      target.kind === "discovered"
+        ? {
+            mode: "transcript_live",
+            label: "ライブ · トランスクリプト",
+            workspaceLive: false,
+            chatLive: true,
+          }
+        : target.kind === "workspace_live"
+          ? {
+              mode: "workspace_live",
+              label:
+                target.includePaths === false
+                  ? "Workspace ライブ (件数のみ) · 会話は手動同期"
+                  : "Workspace ライブ · 会話は手動同期",
+              workspaceLive: true,
+              chatLive: false,
+            }
+          : target.kind === "t3_ingest"
+            ? {
+                mode: "snapshot_push",
+                label: "Push / スナップショット同期",
+                workspaceLive: false,
+                chatLive: false,
+              }
+            : {
+                mode: "demo",
+                label: "安全デモ",
+                workspaceLive: false,
+                chatLive: false,
+              };
     const envLiteralSet = new Set<string>([
       ...loadEnvLiteralsFromDirectory(redactionWorkspace),
       ...loadEnvLiteralsFromDirectory(this.workspaceDir),
@@ -371,11 +428,12 @@ export class PeekfeedLauncherServer {
       title,
       publisher: { kind, sessionId: discovered?.sessionId },
       scope: {
-        kind: "session",
+        kind: target.kind === "workspace_live" ? "project" : "session",
         cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
       },
       disclosure: { level },
       admissionMode,
+      freshness,
       ttlMs,
       envLiterals: Array.from(envLiteralSet),
       workspaceRoot: redactionWorkspace,
@@ -395,6 +453,16 @@ export class PeekfeedLauncherServer {
         const descriptor = Adapter.descriptorForFile(discovered.sourceLocation, discovered.title);
         if (shareAll) session.ingestBatch(await adapter.readHistory(descriptor));
         share.stopAdapter = await adapter.watch(descriptor, (event) => { session.ingest(event); });
+      } else if (target.kind === "workspace_live") {
+        const sensor = new WorkspaceSensorAdapter({
+          workspaceDir: this.workspaceDir,
+          includePaths: target.includePaths,
+        });
+        const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(this.workspaceDir, title);
+        if (shareAll) session.ingestBatch(await sensor.readHistory(descriptor));
+        share.stopAdapter = await sensor.watch(descriptor, (event) => {
+          session.ingest(event);
+        });
       } else if (target.kind === "demo") {
         session.ingestBatch([
           { id: "demo-goal", ts: now, kind: "goal_update", goal: "Preview live session sharing" },

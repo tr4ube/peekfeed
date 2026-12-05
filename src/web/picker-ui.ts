@@ -318,6 +318,11 @@ summary:focus-visible {
   background: var(--live-bg);
   color: var(--live);
 }
+.meta-chip.amber {
+  border-color: rgba(229, 181, 103, 0.28);
+  background: var(--amber-bg);
+  color: var(--amber);
+}
 .active-ingest-note {
   padding: 7px 10px;
   border-radius: 8px;
@@ -574,6 +579,11 @@ summary:focus-visible {
   background: var(--link-bg);
   color: #a9c4fb;
 }
+.agent-badge.workspace {
+  border-color: var(--live-line);
+  background: var(--live-bg);
+  color: var(--live);
+}
 .agent-badge.generic {
   border-color: var(--line-strong);
   background: var(--surface-2);
@@ -724,6 +734,31 @@ summary:focus-visible {
   transition: border-color 0.14s ease;
 }
 .quick-card:hover { border-color: var(--line-strong); }
+.quick-card.primary {
+  grid-column: 1 / -1;
+  border-color: var(--live-line);
+  background: linear-gradient(180deg, rgba(52, 211, 153, 0.06) 0%, var(--surface) 58%);
+}
+.quick-card.primary:hover {
+  border-color: rgba(52, 211, 153, 0.44);
+}
+.quick-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 2px 8px 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--live-line);
+  background: var(--live-bg);
+  color: var(--live);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  margin-bottom: 2px;
+}
 .quick-head {
   display: flex;
   flex-direction: column;
@@ -847,6 +882,7 @@ const PICKER_SCRIPT = `
     }
 
     function formatAgentLabel(agent) {
+      if (agent === "workspace") return "Workspace Live";
       if (agent === "claude") return "Claude Code";
       if (agent === "codex") return "Codex CLI";
       if (agent === "t3") return "T3 Code";
@@ -855,6 +891,7 @@ const PICKER_SCRIPT = `
     }
 
     function formatAgentClass(agent) {
+      if (agent === "workspace") return "workspace";
       if (agent === "claude") return "claude";
       if (agent === "codex") return "codex";
       return "generic";
@@ -977,6 +1014,8 @@ const PICKER_SCRIPT = `
         const mode = btn.getAttribute("data-start-mode") || "";
         if (isBusy && busyTargetKey === "mode:" + mode) {
           btn.textContent = busyActionLabel || "起動中...";
+        } else if (mode === "workspace_live") {
+          btn.textContent = "ワークスペース共有を開始";
         } else if (mode === "t3_ingest") {
           btn.textContent = "ライブ受信を開始";
         } else if (mode === "demo") {
@@ -1018,6 +1057,7 @@ const PICKER_SCRIPT = `
       const remEl = document.getElementById("active-remaining");
       const urlEl = document.getElementById("active-share-url");
       const transportEl = document.getElementById("active-transport");
+      const freshnessEl = document.getElementById("active-freshness");
       const levelEl = document.getElementById("active-level");
       const admissionEl = document.getElementById("active-admission");
       const ingestEl = document.getElementById("active-ingest-note");
@@ -1041,16 +1081,41 @@ const PICKER_SCRIPT = `
         transportEl.textContent = activeShare.tunnelActive ? "🌐 オンライン" : "ローカル";
         transportEl.className = activeShare.tunnelActive ? "meta-chip emerald" : "meta-chip";
       }
+      if (freshnessEl) {
+        const f = activeShare.freshness && typeof activeShare.freshness === "object" ? activeShare.freshness : null;
+        const fLabel = f && typeof f.label === "string" ? f.label.trim() : "";
+        if (fLabel) {
+          const fMode = typeof f.mode === "string" ? f.mode : "";
+          const isLive = fMode === "transcript_live" || fMode === "workspace_live" || fMode === "hybrid_live";
+          const isAmber = fMode === "snapshot_push" || fMode === "demo";
+          freshnessEl.textContent = fLabel;
+          freshnessEl.className = isLive ? "meta-chip emerald" : isAmber ? "meta-chip amber" : "meta-chip";
+          const syncAgo =
+            (fMode === "workspace_live" || fMode === "snapshot_push") &&
+            typeof f.lastChatSyncAt === "number" &&
+            Number.isFinite(f.lastChatSyncAt) &&
+            f.lastChatSyncAt > 0
+              ? formatRelativeTime(f.lastChatSyncAt)
+              : "";
+          freshnessEl.title = syncAgo ? fLabel + " · 最終チャット同期: " + syncAgo : fLabel;
+        } else {
+          freshnessEl.textContent = "";
+          freshnessEl.title = "";
+          freshnessEl.className = "meta-chip hidden";
+        }
+      }
       if (levelEl) levelEl.textContent = "上限: " + formatLevelLabel(activeShare.disclosureLevel);
       if (admissionEl) admissionEl.textContent = formatAdmissionLabel(activeShare.admissionMode);
 
       if (ingestEl) {
         const ingestEndpoint = activeShare.t3IngestUrl || activeShare.ingestUrl || "";
         if (ingestEndpoint) {
-          const cliHint =
-            activeShare.agent === "t3" && activeShare.hostMetaPath
-              ? " · CLI: bun run src/cli.ts ingest t3"
-              : "";
+          let cliHint = "";
+          if (activeShare.agent === "workspace") {
+            cliHint = ' · CLI: bun run src/cli.ts note "..."';
+          } else if (activeShare.agent === "t3" && activeShare.hostMetaPath) {
+            cliHint = " · CLI: bun run src/cli.ts ingest t3";
+          }
           ingestEl.textContent = "Push 受信口: " + ingestEndpoint + cliHint;
           ingestEl.classList.remove("hidden");
         } else {
@@ -1350,7 +1415,9 @@ const PICKER_SCRIPT = `
       const startModeBtn = target.closest("[data-start-mode]");
       if (startModeBtn && !startModeBtn.disabled) {
         const mode = startModeBtn.getAttribute("data-start-mode");
-        if (mode === "t3_ingest") {
+        if (mode === "workspace_live") {
+          void startShare({ kind: "workspace_live" }, "mode:workspace_live");
+        } else if (mode === "t3_ingest") {
           void startShare({ kind: "t3_ingest" }, "mode:t3_ingest");
         } else if (mode === "demo") {
           void startShare({ kind: "demo" }, "mode:demo");
@@ -1432,6 +1499,7 @@ export function renderLauncherPickerHtml(options: LauncherPickerUiOptions): stri
 
       <div class="active-meta-row">
         <span id="active-transport" class="meta-chip"></span>
+        <span id="active-freshness" class="meta-chip hidden"></span>
         <span id="active-level" class="meta-chip"></span>
         <span id="active-admission" class="meta-chip"></span>
       </div>
@@ -1523,6 +1591,17 @@ export function renderLauncherPickerHtml(options: LauncherPickerUiOptions): stri
         <h2 class="section-title"><span>クイックスタート</span></h2>
       </div>
       <div class="quick-grid">
+        <div class="quick-card primary">
+          <div class="quick-head">
+            <span class="quick-badge"><span class="dot"></span><span>UNIVERSAL LIVE</span></span>
+            <h3 class="quick-title">このワークスペースをライブ共有</h3>
+            <p class="quick-desc">T3 / Antigravity / Cursor など全アプリ対応。ファイル変更・差分・Git を約300msで自動ライブ配信（Push / メモ受信口も同時起動）。</p>
+          </div>
+          <div class="quick-foot">
+            <button type="button" class="btn-primary" data-start-mode="workspace_live">ワークスペース共有を開始</button>
+          </div>
+        </div>
+
         <div class="quick-card">
           <div class="quick-head">
             <span class="quick-kicker">Push Ingest</span>

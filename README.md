@@ -44,10 +44,11 @@ Share a running agent session (or a scoped slice of a persistent bot chat) onlin
 
 ---
 
-## 5-Second Start
+## 5-Second Start (Zero Patches Required)
 
-- **One-click Browser Session Picker** — Run `bun run src/cli.ts` (zero args!) to start the local `127.0.0.1` picker server and print its local tokenized URL. Open it in your browser, click your active session (or T3 push-ingest / demo), and copy the Discord share text in 1 click.
-- **Workspace auto-detect CLI** — Run `bun run src/cli.ts share` to automatically detect and share the most recent active session for the current folder (`cwd`).
+- **One-click Browser Session Picker** — Run `bun run src/cli.ts` (zero args!) to start the local `127.0.0.1` picker server and print its local tokenized URL. Open it in your browser, click **Universal Workspace Live** (works on T3 Code, Antigravity, Cursor, Windsurf, or any editor in ~300ms with zero patches) or pick a Claude/Codex session, and copy the Discord share text in 1 click.
+- **Zero-patch Nonce Bind (`--bind`)** — Run `bun run src/cli.ts share --bind --auto --tunnel cloudflare` and let your agent run the printed `echo pf-bind-...` once to auto-pin its exact underlying session log (zero ongoing LLM tokens).
+- **Universal Workspace Live (`--workspace-live`)** — Run `bun run src/cli.ts share --workspace-live --auto --tunnel cloudflare` to live-stream redacted file edits, diffs, and git commits from *any* harness; add `bun run src/cli.ts note "..."` (`--goal`) or `bun run src/cli.ts mcp-publish` for lightweight goal/status narration.
 - **Agent-assisted sharing (Desktop App & CLI)** — Point your desktop or CLI agent at [the peekfeed sharing skill](skills/peekfeed-share/SKILL.md) (or paste this repo URL) and say “share this session with peekfeed.”
 
 ## Quick Start

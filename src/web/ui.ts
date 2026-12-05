@@ -152,6 +152,50 @@ body {
   font-weight: 500;
   white-space: nowrap;
 }
+.freshness-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 6px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.freshness-pill.live {
+  border-color: rgba(52, 211, 153, 0.28);
+  background: var(--live-bg);
+  color: var(--live);
+}
+.freshness-pill.amber {
+  border-color: rgba(229, 181, 103, 0.28);
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+.freshness-pill.neutral {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.freshness-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-3);
+}
+.freshness-pill.live .freshness-dot {
+  background: var(--live);
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.55);
+}
+.freshness-pill.amber .freshness-dot {
+  background: var(--amber);
+}
 .col {
   max-width: 780px;
   margin: 0 auto;
@@ -718,6 +762,58 @@ const SHARED_VIEWER_JS = String.raw`
       const h = Math.floor(totalMin / 60);
       const m = totalMin % 60;
       return m ? h + "h " + m + "m" : h + "h";
+    }
+    function fmtRelativeAgo(ts) {
+      const n = typeof ts === "number" ? ts : Date.parse(String(ts || ""));
+      if (!Number.isFinite(n) || n <= 0) return "";
+      const diff = Math.max(0, Date.now() - n);
+      if (diff < 60000) return "たった今";
+      if (diff < 3600000) return Math.floor(diff / 60000) + "分前";
+      if (diff < 86400000) return Math.floor(diff / 3600000) + "時間前";
+      return Math.floor(diff / 86400000) + "日前";
+    }
+    function resolveFreshnessView(st) {
+      const f = st && st.freshness && typeof st.freshness === "object" ? st.freshness : null;
+      const pubKind = st && st.publisher && typeof st.publisher.kind === "string"
+        ? st.publisher.kind.toLowerCase()
+        : "";
+      let mode = f && typeof f.mode === "string" ? f.mode : "";
+      if (!mode) {
+        if (pubKind === "workspace") mode = "workspace_live";
+        else if (pubKind === "demo") mode = "demo";
+        else if (pubKind === "t3" || pubKind === "push") mode = "snapshot_push";
+        else mode = "transcript_live";
+      }
+      let fallbackLabel = "Live";
+      if (mode === "transcript_live") fallbackLabel = "Transcript Live";
+      else if (mode === "workspace_live") fallbackLabel = "Workspace Live";
+      else if (mode === "hybrid_live") fallbackLabel = "Hybrid Live";
+      else if (mode === "snapshot_push") fallbackLabel = "Snapshot Push";
+      else if (mode === "demo") fallbackLabel = "Demo";
+
+      const label = f && typeof f.label === "string" && f.label.trim() ? f.label.trim() : fallbackLabel;
+      const isLive = mode === "transcript_live" || mode === "workspace_live" || mode === "hybrid_live";
+      const isAmber = mode === "snapshot_push" || mode === "demo";
+      const variant = isLive ? "live" : isAmber ? "amber" : "neutral";
+
+      let tooltip = label;
+      const syncTs = f && typeof f.lastChatSyncAt === "number" && Number.isFinite(f.lastChatSyncAt) && f.lastChatSyncAt > 0
+        ? f.lastChatSyncAt
+        : null;
+      if ((mode === "workspace_live" || mode === "snapshot_push") && syncTs !== null) {
+        const ago = fmtRelativeAgo(syncTs);
+        const clock = fmtTime(syncTs);
+        const when = ago && clock ? ago + " (" + clock + ")" : (ago || clock);
+        if (when) tooltip = label + " · 最終チャット同期: " + when;
+      }
+      return { mode, label, variant, tooltip };
+    }
+    function applyFreshnessBadge(pillEl, labelEl, st) {
+      if (!pillEl || !labelEl) return;
+      const info = resolveFreshnessView(st);
+      pillEl.className = "freshness-pill " + info.variant;
+      labelEl.textContent = info.label;
+      pillEl.title = info.tooltip;
     }
     function splitFilePath(path) {
       const s = String(path ?? "");
@@ -1491,6 +1587,91 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
       border-color: var(--line-strong);
     }
     .btn-stop { color: var(--danger) !important; }
+    .host-composer-bar {
+      background: rgba(13, 14, 17, 0.72);
+      border-bottom: 1px solid var(--line);
+    }
+    .host-composer-in {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 8px 20px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .host-note-input {
+      flex: 1 1 240px;
+      min-width: 0;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-family: var(--font);
+      font-size: 12.5px;
+      line-height: 1.4;
+      outline: none;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .host-note-input:focus {
+      border-color: var(--line-strong);
+      background: var(--surface-2);
+    }
+    .host-note-input::placeholder { color: var(--text-3); }
+    .host-note-input:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .host-composer-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .host-note-btn {
+      border: 1px solid var(--line-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .host-note-btn:hover:not(:disabled) {
+      background: var(--surface-3);
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+    .host-note-btn.primary {
+      border-color: rgba(52, 211, 153, 0.3);
+      background: var(--live-bg);
+      color: var(--live);
+      font-weight: 600;
+    }
+    .host-note-btn.primary:hover:not(:disabled) {
+      background: rgba(52, 211, 153, 0.18);
+      border-color: rgba(52, 211, 153, 0.45);
+    }
+    .host-note-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .host-note-feedback {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-2);
+      white-space: nowrap;
+    }
+    .host-note-feedback.ok { color: var(--live); }
+    .host-note-feedback.err { color: var(--danger); }
+    @media (max-width: 640px) {
+      .host-composer-in { padding: 8px 14px; }
+      .host-composer-actions { width: 100%; justify-content: flex-end; }
+    }
   </style>
 </head>
 <body data-host-token="${tokenAttr}" data-share-url="${shareAttr}">
@@ -1502,6 +1683,10 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
           <span id="host-status-text">LIVE</span>
         </span>
         <span class="brand">peekfeed</span>
+        <span class="freshness-pill hidden" id="host-freshness-pill">
+          <span class="freshness-dot" aria-hidden="true"></span>
+          <span id="host-freshness-label">Live</span>
+        </span>
         <span class="meta-mono" id="pub-meta">claude · from_now</span>
         <span class="shield-badge" title="シークレット・個人情報・ローカルパスは送信前に自動マスクされています">🛡 自動マスク保護中</span>
       </div>
@@ -1518,6 +1703,25 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
       </div>
     </div>
   </header>
+
+  <div class="host-composer-bar" aria-label="ゴール設定・一言メモ送信">
+    <div class="host-composer-in">
+      <input
+        id="host-note-input"
+        class="host-note-input"
+        type="text"
+        maxlength="2000"
+        autocomplete="off"
+        placeholder="ゴールを設定 / 一言メモをライブ送信..."
+        aria-label="ゴールまたは一言メモ"
+      />
+      <div class="host-composer-actions">
+        <button type="button" id="btn-host-set-goal" class="host-note-btn" title="入力内容をセッションのゴールに設定 (Shift+Enter)">ゴール設定</button>
+        <button type="button" id="btn-host-post-note" class="host-note-btn primary" title="入力内容を一言メモとしてライブ送信 (Enter)">メモ送信</button>
+      </div>
+      <span id="host-note-feedback" class="host-note-feedback hidden" role="status" aria-live="polite"></span>
+    </div>
+  </div>
 
   <main class="col">
     <div class="eyebrow">
@@ -1578,6 +1782,8 @@ ${SHARED_VIEWER_JS}
     let pendingMutations = 0;
     let mutationGen = 0;
     let firstPendingId = null;
+    let noteSending = false;
+    let noteFeedbackTimer = null;
 
     const expandedBursts = new Set();
     const expandedDiffs = new Set();
@@ -1586,6 +1792,103 @@ ${SHARED_VIEWER_JS}
     function setCopyButtonsDisabled(disabled) {
       document.getElementById("btn-copy-discord").disabled = disabled;
       document.getElementById("btn-copy-url").disabled = disabled;
+    }
+
+    function syncComposerControls() {
+      const inactive = latestStreamState !== "active";
+      const disabled = noteSending || inactive;
+      const inp = document.getElementById("host-note-input");
+      const goalBtn = document.getElementById("btn-host-set-goal");
+      const noteBtn = document.getElementById("btn-host-post-note");
+      if (inp) inp.disabled = disabled;
+      if (goalBtn) goalBtn.disabled = disabled;
+      if (noteBtn) noteBtn.disabled = disabled;
+    }
+
+    function showNoteFeedback(message, kind) {
+      const el = document.getElementById("host-note-feedback");
+      if (!el) return;
+      if (noteFeedbackTimer !== null && typeof clearTimeout === "function") {
+        clearTimeout(noteFeedbackTimer);
+        noteFeedbackTimer = null;
+      }
+      if (!message) {
+        el.textContent = "";
+        el.className = "host-note-feedback hidden";
+        return;
+      }
+      el.textContent = String(message);
+      el.className = "host-note-feedback" + (kind === "err" ? " err" : kind === "ok" ? " ok" : "");
+      if (kind === "ok") {
+        noteFeedbackTimer = setTimeout(() => {
+          noteFeedbackTimer = null;
+          el.textContent = "";
+          el.className = "host-note-feedback hidden";
+        }, 2400);
+      }
+    }
+
+    async function submitHostQuickNote(kind) {
+      if (noteSending) return;
+      if (latestStreamState !== "active") {
+        showNoteFeedback("共有が停止しているため送信できません", "err");
+        return;
+      }
+      const inp = document.getElementById("host-note-input");
+      const value = inp ? String(inp.value || "").trim() : "";
+      if (!value) {
+        showNoteFeedback("内容を入力してください", "err");
+        if (inp && typeof inp.focus === "function") inp.focus();
+        return;
+      }
+      if (kind === "goal" && value.length > 500) {
+        showNoteFeedback("ゴールは500文字以内で入力してください", "err");
+        return;
+      }
+      if (kind !== "goal" && value.length > 2000) {
+        showNoteFeedback("メモは2000文字以内で入力してください", "err");
+        return;
+      }
+
+      const nowTs = Date.now();
+      const payload = kind === "goal"
+        ? { id: "host-goal-" + nowTs, ts: nowTs, kind: "goal_update", goal: value }
+        : {
+            id: "host-note-" + nowTs,
+            ts: nowTs,
+            kind: "message",
+            role: "assistant",
+            speaker: { name: "Host", kind: "human" },
+            text: value,
+          };
+
+      noteSending = true;
+      showNoteFeedback(kind === "goal" ? "ゴール更新中..." : "送信中...", "");
+      syncComposerControls();
+      try {
+        const res = await fetch("/api/host/ingest", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+        });
+        let data = null;
+        try { data = await res.json(); } catch {}
+        if (!res.ok || !data || data.status !== "emitted") {
+          const errMsg = (data && (data.error || data.reason))
+            ? "送信されませんでした (" + String(data.error || data.reason) + ")"
+            : ("送信に失敗しました (" + res.status + ")");
+          showNoteFeedback(errMsg, "err");
+          return;
+        }
+        if (inp) inp.value = "";
+        showNoteFeedback(kind === "goal" ? "ゴールを更新しました ✓" : "メモを送信しました ✓", "ok");
+        await refresh();
+      } catch {
+        showNoteFeedback("送信中に通信エラーが発生しました", "err");
+      } finally {
+        noteSending = false;
+        syncComposerControls();
+      }
     }
 
     async function postHost(path, body) {
@@ -1620,6 +1923,29 @@ ${SHARED_VIEWER_JS}
     document.getElementById("btn-stop").addEventListener("click", () => {
       postHost("/api/host/stop", {});
     });
+
+    const hostNoteInput = document.getElementById("host-note-input");
+    const hostGoalBtn = document.getElementById("btn-host-set-goal");
+    const hostNoteBtn = document.getElementById("btn-host-post-note");
+    if (hostGoalBtn) {
+      hostGoalBtn.addEventListener("click", () => {
+        void submitHostQuickNote("goal");
+      });
+    }
+    if (hostNoteBtn) {
+      hostNoteBtn.addEventListener("click", () => {
+        void submitHostQuickNote("note");
+      });
+    }
+    if (hostNoteInput) {
+      hostNoteInput.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          void submitHostQuickNote(e.shiftKey ? "goal" : "note");
+        }
+      });
+    }
 
     document.getElementById("knock-approve").addEventListener("click", () => {
       if (firstPendingId) postHost("/api/host/guests/" + encodeURIComponent(firstPendingId) + "/approve", {});
@@ -1782,12 +2108,18 @@ ${SHARED_VIEWER_JS}
       latestStreamState = st.state || "stopped";
       latestDisclosureLevel = st.disclosure.level || "activity_plus_chat";
       setCopyButtonsDisabled(pendingMutations > 0 || latestStreamState !== "active");
+      syncComposerControls();
 
       const isActive = st.state === "active";
       document.getElementById("state-dot").className = isActive ? "dot pulse" : "dot stopped";
       document.getElementById("host-status-pill").className = isActive ? "status-pill" : "status-pill stopped";
       document.getElementById("host-status-text").textContent =
         st.state === "active" ? "LIVE" : st.state === "expired" ? "EXPIRED" : "STOPPED";
+      applyFreshnessBadge(
+        document.getElementById("host-freshness-pill"),
+        document.getElementById("host-freshness-label"),
+        st,
+      );
       document.getElementById("pub-meta").textContent =
         st.publisher.kind + " · " + (data.stream.scope.cutoff.mode === "from_now" ? "今から" : "全体");
       document.getElementById("watching-count").textContent = st.viewerCount + " watching";
@@ -2403,6 +2735,10 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
           <span id="g-status-text">LIVE</span>
         </span>
         <span class="session-title-bar" id="g-session-eyebrow">peekfeed</span>
+        <span class="freshness-pill hidden" id="g-freshness-pill">
+          <span class="freshness-dot" aria-hidden="true"></span>
+          <span id="g-freshness-label">Live</span>
+        </span>
         <span class="meta-sep-bar">·</span>
         <span class="meta-mono" id="g-meta">read-only</span>
         <span class="shield-badge" title="シークレット・個人情報・ローカルパスは送信前に自動マスク保護中です">🛡 自動マスク</span>
@@ -3020,6 +3356,11 @@ ${SHARED_VIEWER_JS}
       const eyebrowEl = document.getElementById("g-session-eyebrow");
       eyebrowEl.textContent = barTitle;
       eyebrowEl.title = pubKind + (st.title ? " · " + st.title : "");
+      applyFreshnessBadge(
+        document.getElementById("g-freshness-pill"),
+        document.getElementById("g-freshness-label"),
+        st,
+      );
       document.getElementById("g-goal").innerHTML = st.currentGoal ? hl(st.currentGoal) : "セッションを待機中...";
 
       const nextLevel = st.disclosure && st.disclosure.level;

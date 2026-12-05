@@ -44,10 +44,11 @@
 
 ---
 
-## 5 秒で開始（5-Second Start）
+## 5 秒で開始（パッチ不要・Zero-Patch Real-Time）
 
-- **ブラウザーでワンクリック共有（引数ゼロ）** — `bun run src/cli.ts` を実行するだけでローカル専用（`127.0.0.1`）のセッション選択サーバーが起動し、ブラウザーで開けるトークン付きローカル URL を表示します。開いて対象のセッション（または T3 Push 受信／デモ）を 1 クリックで共有開始し、そのまま Discord 用テキストをコピーできます。
-- **ワークスペース自動検出 CLI** — `bun run src/cli.ts share` だけで、今いるフォルダ（`cwd`）の最新セッションを自動検出して共有を開始します。
+- **ブラウザーでワンクリック共有（引数ゼロ）** — `bun run src/cli.ts` を実行するだけでローカル専用（`127.0.0.1`）のセッション選択サーバーが起動し、トークン付きローカル URL を表示します。開いて **「このワークスペースをライブ共有」**（T3 / Antigravity / Cursor / 任意アプリ対応・パッチ不要・約 300ms リアルタイム）または実行中の Claude / Codex セッションを 1 クリックするだけで、そのまま Discord 用テキストをコピーできます。
+- **ゼロパッチ Nonce Bind（`--bind`）** — `bun run src/cli.ts share --bind --auto --tunnel cloudflare` で表示される `echo pf-bind-...` をエージェントに 1 回だけ実行してもらうと、裏のプロバイダログを自動特定して以降トークン消費ゼロでリアルタイム配信します。
+- **ユニバーサル Workspace ライブ（`--workspace-live`）** — `bun run src/cli.ts share --workspace-live --auto --tunnel cloudflare` で、どのアプリからでもファイル変更・差分・Git 進捗を即ライブ配信。意図や進捗メモはホスト画面の 1 行入力、`bun run src/cli.ts note "..."`（`--goal`）、またはホスト側 Publisher MCP（`bun run src/cli.ts mcp-publish`）からいつでも重ねられます。
 - **デスクトップアプリ／AI に貼るだけ** — デスクトップアプリや CLI のエージェントに [peekfeed 共有スキル](skills/peekfeed-share/SKILL.md)（またはこのリポジトリ URL）を渡して「このセッションを peekfeed で共有して」と伝えるだけで始められます。
 
 ## クイックスタート

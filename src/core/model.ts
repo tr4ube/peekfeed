@@ -71,6 +71,21 @@ export type StreamLifecycleState = "active" | "expired" | "stopped";
 
 export type AdmissionMode = "manual" | "auto";
 
+export type StreamFreshnessMode =
+  | "transcript_live"
+  | "workspace_live"
+  | "hybrid_live"
+  | "snapshot_push"
+  | "demo";
+
+export interface StreamFreshness {
+  mode: StreamFreshnessMode;
+  label: string;
+  workspaceLive?: boolean;
+  chatLive?: boolean;
+  lastChatSyncAt?: number;
+}
+
 export interface SharedStream {
   id: string;
   title?: string;
@@ -78,6 +93,7 @@ export interface SharedStream {
   scope: StreamScope;
   disclosure: DisclosureConfig;
   admissionMode: AdmissionMode;
+  freshness?: StreamFreshness;
   createdAt: number;
   expiresAt: number;
   stoppedAt?: number;

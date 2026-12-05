@@ -52,6 +52,124 @@ interface PendingSubagentCall {
 const FILE_MODIFY_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "edit", "write"]);
 const SUBAGENT_TOOLS = new Set(["Task", "Agent", "dispatch_agent", "invoke_subagent"]);
 
+// Opening tag: case-insensitive, optional whitespace/attributes (`<system-reminder foo="x">`).
+const REMINDER_OPEN = String.raw`<\s*system-reminder\b[^>]{0,512}>`;
+const REMINDER_CLOSE = String.raw`<\s*\/\s*system-reminder\s*>`;
+// Innermost closed block: content may not contain another opening tag, so nested blocks unwind
+// from the inside out instead of leaking the tail of an outer block.
+const REMINDER_INNERMOST_BLOCK = new RegExp(
+  `${REMINDER_OPEN}(?:(?!<\\s*system-reminder\\b)[\\s\\S])*?${REMINDER_CLOSE}`,
+  "gi",
+);
+// Anything from a dangling (unclosed or truncated mid-tag) opener to end of text.
+const REMINDER_UNCLOSED_TAIL = /<\s*system-reminder\b[\s\S]*$/i;
+const REMINDER_STRAY_CLOSE = new RegExp(REMINDER_CLOSE, "gi");
+
+/**
+ * Remove harness-injected `<system-reminder>` blocks (which can carry system prompts, memory, user
+ * e-mail, git status, etc.) from transcript text before it ever reaches the sharing pipeline.
+ * Also drops an unclosed trailing block (truncated record) so partial reminder content cannot leak.
+ */
+export function stripSystemReminders(text: string): string {
+  if (typeof text !== "string" || text === "") {
+    return "";
+  }
+  if (!/system-reminder/i.test(text)) {
+    return text.trim();
+  }
+  let out = text;
+  for (let guard = 0; guard < 64; guard += 1) {
+    const next = out.replace(REMINDER_INNERMOST_BLOCK, "");
+    if (next === out) break;
+    out = next;
+  }
+  out = out.replace(REMINDER_UNCLOSED_TAIL, "").replace(REMINDER_STRAY_CLOSE, "");
+  return out
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+// Any opening or closing tag, used by the stateful cross-block scrubber below.
+const REMINDER_TAG = new RegExp(`${REMINDER_OPEN}|${REMINDER_CLOSE}`, "gi");
+const REMINDER_CLOSE_ONLY = new RegExp(`^${REMINDER_CLOSE}$`, "i");
+// Opening tag that never closed its `>` (truncated or over-long attributes) inside visible text.
+const REMINDER_DANGLING_OPEN = /<\s*system-reminder\b/i;
+
+/**
+ * Stateful `<system-reminder>` scrubber for a sequence of text blocks belonging to one message.
+ * Claude can split one reminder across adjacent `text` blocks (`<system-reminder>` in block N,
+ * body + `</system-reminder>` in block N+1). Scrubbing each block independently would leak the body
+ * of block N+1, so the open/nesting depth is carried from block to block. An unclosed reminder keeps
+ * suppressing text in later blocks until its matching close tag (fail closed).
+ */
+export class SystemReminderScrubber {
+  private depth = 0;
+
+  get inReminder(): boolean {
+    return this.depth > 0;
+  }
+
+  /** Returns the visible part of `text`, updating open-reminder state for the next block. */
+  push(text: string): string {
+    if (typeof text !== "string" || text === "") {
+      return "";
+    }
+    if (this.depth === 0 && !/system-reminder/i.test(text)) {
+      return text.trim();
+    }
+    let visible = "";
+    let cursor = 0;
+    const emit = (segment: string) => {
+      if (this.depth > 0 || segment === "") return;
+      const dangling = segment.search(REMINDER_DANGLING_OPEN);
+      if (dangling === -1) {
+        visible += segment;
+        return;
+      }
+      // A malformed/truncated opener: keep what precedes it and treat the rest as reminder content.
+      visible += segment.slice(0, dangling);
+      this.depth += 1;
+    };
+    REMINDER_TAG.lastIndex = 0;
+    for (let match = REMINDER_TAG.exec(text); match; match = REMINDER_TAG.exec(text)) {
+      emit(text.slice(cursor, match.index));
+      cursor = match.index + match[0].length;
+      if (REMINDER_CLOSE_ONLY.test(match[0])) {
+        this.depth = Math.max(0, this.depth - 1);
+      } else {
+        this.depth += 1;
+      }
+    }
+    emit(text.slice(cursor));
+    // Belt and braces: the regular single-block stripper is idempotent on already-clean text.
+    return stripSystemReminders(visible);
+  }
+}
+
+/** Scrub several text blocks of one message, carrying open-reminder state across them. */
+export function stripSystemRemindersAcrossBlocks(texts: readonly string[]): string[] {
+  const scrubber = new SystemReminderScrubber();
+  return texts.map((text) => scrubber.push(text));
+}
+
+/** First non-empty value among `keys` after `<system-reminder>` stripping. */
+function pickScrubbedString(obj: Record<string, unknown> | undefined, keys: string[]): string | undefined {
+  if (!obj) {
+    return undefined;
+  }
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const cleaned = stripSystemReminders(val);
+      if (cleaned) {
+        return cleaned;
+      }
+    }
+  }
+  return undefined;
+}
+
 function parseTimestamp(value: string | number | undefined, fallback: number): number {
   if (typeof value === "number" && Number.isFinite(value)) {
     return value;
@@ -69,14 +187,17 @@ function extractTextFromContent(
   content: string | ClaudeContentBlock[] | undefined,
 ): string {
   if (typeof content === "string") {
-    return content;
+    return stripSystemReminders(content);
   }
   if (!Array.isArray(content)) {
     return "";
   }
-  return content
-    .filter((b) => b && b.type === "text" && typeof b.text === "string")
-    .map((b) => b.text!)
+  return stripSystemRemindersAcrossBlocks(
+    content
+      .filter((b) => b && b.type === "text" && typeof b.text === "string")
+      .map((b) => b.text!),
+  )
+    .filter(Boolean)
     .join("\n")
     .trim();
 }
@@ -85,15 +206,17 @@ function extractToolResultText(
   content: string | Array<{ type?: string; text?: string }> | undefined,
 ): string {
   if (typeof content === "string") {
-    return content;
+    return stripSystemReminders(content);
   }
   if (!Array.isArray(content)) {
     return "";
   }
-  return content
-    .filter((item) => item && typeof item.text === "string")
-    .map((item) => item.text!)
-    .join("\n");
+  return stripSystemReminders(
+    content
+      .filter((item) => item && typeof item.text === "string")
+      .map((item) => item.text!)
+      .join("\n"),
+  );
 }
 
 function pickString(obj: Record<string, unknown> | undefined, keys: string[]): string | undefined {
@@ -113,7 +236,7 @@ function buildToolSummary(toolName: string, input: Record<string, unknown> | und
   const filePath = pickString(input, ["file_path", "path", "notebook_path"]);
   const command = pickString(input, ["command", "cmd"]);
   const pattern = pickString(input, ["pattern", "query"]);
-  const description = pickString(input, ["description"]);
+  const description = pickScrubbedString(input, ["description"]);
 
   if (description) {
     return `${toolName}: ${description}`;
@@ -165,14 +288,17 @@ export class ClaudeSessionParser {
 
     const events: RawAgentEvent[] = [];
 
-    if (parsed.type === "summary" && typeof parsed.summary === "string" && parsed.summary.trim()) {
-      events.push({
-        id: `${baseId}:goal`,
-        ts,
-        kind: "goal_update",
-        goal: parsed.summary.trim(),
-        context,
-      });
+    if (parsed.type === "summary") {
+      const goal = typeof parsed.summary === "string" ? stripSystemReminders(parsed.summary) : "";
+      if (goal) {
+        events.push({
+          id: `${baseId}:goal`,
+          ts,
+          kind: "goal_update",
+          goal,
+          context,
+        });
+      }
       return events;
     }
 
@@ -224,34 +350,42 @@ export class ClaudeSessionParser {
     const content = parsed.message?.content;
 
     if (parsed.type === "user") {
-      if (typeof content === "string" && content.trim()) {
-        events.push({
-          id: `${baseId}:user`,
-          ts,
-          kind: "message",
-          role: "user",
-          text: content.trim(),
-          context,
-        });
+      if (typeof content === "string") {
+        const text = stripSystemReminders(content);
+        if (text) {
+          events.push({
+            id: `${baseId}:user`,
+            ts,
+            kind: "message",
+            role: "user",
+            text,
+            context,
+          });
+        }
         return events;
       }
 
       if (Array.isArray(content)) {
+        // One scrubber per message so a reminder split across text blocks never leaks.
+        const scrubber = new SystemReminderScrubber();
         let blockIdx = 0;
         for (const block of content) {
           blockIdx += 1;
           if (!block || typeof block !== "object") {
             continue;
           }
-          if (block.type === "text" && block.text?.trim()) {
-            events.push({
-              id: `${baseId}:u${blockIdx}`,
-              ts,
-              kind: "message",
-              role: "user",
-              text: block.text.trim(),
-              context,
-            });
+          if (block.type === "text") {
+            const text = typeof block.text === "string" ? scrubber.push(block.text) : "";
+            if (text) {
+              events.push({
+                id: `${baseId}:u${blockIdx}`,
+                ts,
+                kind: "message",
+                role: "user",
+                text,
+                context,
+              });
+            }
           } else if (block.type === "tool_result" && block.tool_use_id) {
             const resultText = extractToolResultText(block.content);
             const sub = this.pendingSubagents.get(block.tool_use_id);
@@ -299,43 +433,52 @@ export class ClaudeSessionParser {
     }
 
     if (parsed.type === "assistant") {
-      if (typeof content === "string" && content.trim()) {
-        events.push({
-          id: `${baseId}:asst`,
-          ts,
-          kind: "message",
-          role: "assistant",
-          text: content.trim(),
-          context,
-        });
+      if (typeof content === "string") {
+        const text = stripSystemReminders(content);
+        if (text) {
+          events.push({
+            id: `${baseId}:asst`,
+            ts,
+            kind: "message",
+            role: "assistant",
+            text,
+            context,
+          });
+        }
         return events;
       }
 
       if (Array.isArray(content)) {
+        // One scrubber per message so a reminder split across text blocks never leaks.
+        const scrubber = new SystemReminderScrubber();
         let blockIdx = 0;
         for (const block of content) {
           blockIdx += 1;
           if (!block || typeof block !== "object") {
             continue;
           }
-          if (block.type === "text" && block.text?.trim()) {
-            events.push({
-              id: `${baseId}:a${blockIdx}`,
-              ts,
-              kind: "message",
-              role: "assistant",
-              text: block.text.trim(),
-              context,
-            });
+          if (block.type === "text") {
+            const text = typeof block.text === "string" ? scrubber.push(block.text) : "";
+            if (text) {
+              events.push({
+                id: `${baseId}:a${blockIdx}`,
+                ts,
+                kind: "message",
+                role: "assistant",
+                text,
+                context,
+              });
+            }
           } else if (block.type === "tool_use" && block.name) {
             const toolName = block.name;
             const input = block.input;
             const toolUseId = block.id ?? `${baseId}:tool:${blockIdx}`;
 
             if (SUBAGENT_TOOLS.has(toolName)) {
+              // Strip reminders BEFORE truncating so a cut can never leave a half-open reminder.
               const title =
-                pickString(input, ["description", "role", "subagent_type", "prompt"]) ??
-                `${toolName} subagent`;
+                pickScrubbedString(input, ["description", "role", "subagent_type", "prompt"]) ??
+                "Subagent task";
               const shortTitle = title.length > 80 ? `${title.slice(0, 77)}...` : title;
               this.pendingSubagents.set(toolUseId, {
                 parentEventId: baseId,
@@ -350,7 +493,7 @@ export class ClaudeSessionParser {
                 childId: toolUseId,
                 title: shortTitle,
                 status: "running",
-                rawToolLog: pickString(input, ["prompt"]),
+                rawToolLog: pickScrubbedString(input, ["prompt"]),
                 context,
               });
               continue;

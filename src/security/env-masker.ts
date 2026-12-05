@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const SENSITIVE_KEY_HINT = /(?:KEY|SECRET|TOKEN|PASS|PWD|AUTH|CREDENTIAL|PRIVATE|DSN|URI|URL|COOKIE|SESSION|SIGNING)/i;
@@ -116,16 +116,26 @@ export function loadEnvLiteralsFromDirectory(workspaceDir: string): string[] {
     }
 
     const fullPath = join(workspaceDir, entry);
+    let fd: number | undefined;
     try {
-      if (!statSync(fullPath).isFile()) {
+      fd = openSync(fullPath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+      if (!fstatSync(fd).isFile()) {
         continue;
       }
-      const content = readFileSync(fullPath, "utf8");
+      const content = readFileSync(fd, "utf8");
       for (const value of parseEnvLiterals(content)) {
         allValues.add(value);
       }
     } catch {
-      // Ignore unreadable files rather than crashing share startup.
+      // Ignore symlinks or unreadable files rather than crashing share startup.
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
     }
   }
 

@@ -4,20 +4,26 @@ import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
+import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import { discoverSessions, pickBestWorkspaceSession } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
+import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
 import {
   DEFAULT_TTL_MS,
   type AdmissionMode,
   type DisclosureLevel,
   type RawAgentEvent,
-  type StreamScope,
+  type StreamFreshness,
 } from "./core/model.ts";
 import { SharedStreamSession } from "./core/stream.ts";
+import {
+  resolveLocalHostConnection,
+  servePublisherMcpOverStdio,
+} from "./mcp/publisher-server.ts";
 import { RemoteHttpStreamClient, serveMcpOverStdio } from "./mcp/server.ts";
 import { loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
 import {
@@ -116,9 +122,16 @@ Commands:
 
   peekfeed share [--agent claude|codex|t3|generic] [options]
     With no --agent/--session, auto-detects the most recent session for this workspace.
-    --session <path>        Path to session .jsonl file (optional with auto-detect or --demo)
+    --workspace-live        Live-watch workspace file changes, diffs & git (~300ms, zero patches, any harness)
+    --counts-only           With --workspace-live, emit aggregate change counts only (no filenames/diffs)
+    --bind                  Zero-patch Nonce Bind: print \`echo pf-bind-...\` and auto-pin the exact session log
+    --bind-timeout <dur>    Max wait time for --bind (default: 60s)
+    --with-workspace        Layer live Workspace Sensor alongside a transcript or push share
+    --session <path>        Path to session .jsonl file (optional with auto-detect, --bind, or --demo)
     --thread <threadId>     T3 Code thread ID (optional with --source ingest)
-    --source poll|ingest    T3 event source (default: poll)
+    --source poll|ingest    T3 event source (default: ingest; poll requires --experimental-t3-runtime)
+    --experimental-t3-runtime
+                            Enable experimental T3 ACP runtime polling (--agent t3 --source poll)
     --env <environmentId>   Optional T3 environment ID (--agent t3)
     --poll-ms <ms>          Poll interval for live thread sync (default: 2000)
     --from-now | --all      Share from now (default) or include past history
@@ -132,9 +145,17 @@ Commands:
     --tunnel-cmd <cmd>      Custom tunnel command template with {port}
     --install-tunnel        Auto-download repo-local cloudflared if missing
     --workspace <dir>       Workspace dir for .env literal masking (default: cwd)
-    --json                  Agent-friendly structured JSON output (no TUI)
+    --json                  Agent-friendly structured JSON output (no TUI; omits hostToken by default)
+    --include-host-token    Explicitly include hostToken and hostUiUrl in --json stdout
     --no-tui                Disable interactive terminal HUD
     --demo                  Run with synthetic demo events to preview UI & MCP
+
+  peekfeed note "<text>" [--goal] [--host-file <path>]
+    Send a 1-line live note (or --goal) into the currently running local peekfeed share.
+
+  peekfeed mcp-publish [--host-file <path>] [--workspace <dir>]
+    Expose a local Host-Side Publisher MCP stdio server (peek_publish_status / peek_set_goal / peek_post_update)
+    so any MCP-capable host agent (Antigravity, Cursor, Windsurf, Claude Desktop, T3) can narrate milestones.
 
   peekfeed tunnel install
     Download official cloudflared binary into .peekfeed/bin/cloudflared (repo-local).
@@ -232,11 +253,19 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const workspaceDir = resolve(workspaceFlag ?? process.cwd());
   const shareAll = flags.all === true;
   const isDemo = flags.demo === true;
+  const workspaceLiveOnly = flags["workspace-live"] === true;
+  const countsOnly = flags["counts-only"] === true;
+  const withWorkspace = flags["with-workspace"] === true || workspaceLiveOnly;
+  const bindMode = flags.bind === true;
+  const bindTimeoutMs = parseDurationMs(getStringFlag(flags, "bind-timeout"), 60_000);
+  const experimentalT3Runtime = flags["experimental-t3-runtime"] === true;
+  const includeHostToken = flags["include-host-token"] === true;
   const jsonOutput = flags.json === true;
   const disableTui = flags["no-tui"] === true || jsonOutput;
   const sessionFlag = getStringFlag(flags, "session");
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
+  let boundWorkspaceDir: string | undefined;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");
@@ -245,14 +274,52 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const tunnelMode = getStringFlag(flags, "tunnel") ?? "none";
   const tunnelCmd = getStringFlag(flags, "tunnel-cmd");
   const installTunnel = flags["install-tunnel"] === true;
-  const source = getStringFlag(flags, "source") ?? "poll";
+  const explicitSource = getStringFlag(flags, "source");
+  if (
+    workspaceLiveOnly &&
+    (sessionPath || threadId || bindMode || isDemo || explicitAgent || explicitSource)
+  ) {
+    throw new Error(
+      "--workspace-live cannot be combined with --session, --thread, --bind, --demo, --agent, or --source. Use --with-workspace to layer Workspace Live alongside another source.",
+    );
+  }
+  const source = explicitSource ?? (agent === "t3" ? (threadId ? "poll" : "ingest") : "poll");
   if (source !== "poll" && (source !== "ingest" || agent !== "t3")) {
     throw new Error("Use --source poll or --source ingest with --agent t3.");
   }
+  const t3Poll = agent === "t3" && source === "poll";
   const t3Push = agent === "t3" && source === "ingest";
+  if (t3Poll && !experimentalT3Runtime) {
+    throw new Error(
+      "T3 ACP runtime polling (--agent t3 --source poll) requires --experimental-t3-runtime. Prefer --workspace-live, --bind, or --agent t3 --source ingest.",
+    );
+  }
 
-  // Zero-arg workspace auto-detection when no explicit session/thread/demo is given.
-  if (!isDemo && !sessionPath && !threadId && !t3Push && agent !== "t3") {
+  // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
+  if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
+    const nonce = generateBindNonce();
+    const bindCommand = formatBindCommand(nonce);
+    console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
+    console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
+    const bound = await waitForBindNonce(nonce, {
+      workspaceDir,
+      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+      timeoutMs: bindTimeoutMs,
+    });
+    if (!bound) {
+      throw new Error(
+        `Timed out waiting for bind nonce "${nonce}". Run \`${bindCommand}\` inside the target session or use \`--workspace-live\`.`,
+      );
+    }
+    agent = bound.agent;
+    sessionPath = bound.sourceLocation;
+    autoTitle = bound.title;
+    boundWorkspaceDir = bound.resolvedWorkspaceDir;
+    console.error(`[peekfeed] Bound to ${bound.agent} session: ${bound.title}`);
+  }
+
+  // Zero-arg workspace auto-detection when no explicit session/thread/demo/workspace-live is given.
+  if (!isDemo && !workspaceLiveOnly && !sessionPath && !threadId && !t3Push && agent !== "t3") {
     const discovered = await discoverSessions({
       workspaceDir,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
@@ -265,36 +332,90 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       agent = best.agent;
       sessionPath = best.sourceLocation;
       autoTitle = best.title;
+      boundWorkspaceDir = best.resolvedWorkspaceDir;
     } else if (!explicitAgent) {
       throw new Error(
-        `No active session found for workspace "${basename(workspaceDir)}". Run \`bun run src/cli.ts\` to open the 1-click Session Picker, or pass --session <path> / --demo.`,
+        `No active session found for workspace "${basename(workspaceDir)}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
       );
     }
   }
 
   const now = Date.now();
-  const envLiterals = loadEnvLiteralsFromDirectory(workspaceDir);
+  const redactionWorkspace = boundWorkspaceDir ?? workspaceDir;
+  const envLiterals = Array.from(
+    new Set([
+      ...loadEnvLiteralsFromDirectory(workspaceDir),
+      ...(boundWorkspaceDir && boundWorkspaceDir !== workspaceDir
+        ? loadEnvLiteralsFromDirectory(boundWorkspaceDir)
+        : []),
+    ]),
+  );
   const hostToken = randomBytes(24).toString("hex");
-  const publisherKind = agent === "claude" || agent === "codex" ? agent : "custom";
+  const effectiveAgent = workspaceLiveOnly ? "workspace" : agent;
+  const publisherKind = effectiveAgent === "claude" || effectiveAgent === "codex" ? effectiveAgent : "custom";
   const safeSessionId = threadId ?? (sessionPath ? basename(sessionPath, ".jsonl") : undefined);
 
-  if (agent === "t3" && !t3Push && !threadId) {
-    throw new Error("--thread <threadId> is required when using --agent t3");
+  if (!workspaceLiveOnly && agent === "t3" && !t3Push && !threadId) {
+    throw new Error("--thread <threadId> is required when using --agent t3 --source poll");
   }
 
+  const freshness: StreamFreshness = isDemo
+    ? { mode: "demo", label: "安全デモ", workspaceLive: false, chatLive: false }
+    : workspaceLiveOnly
+      ? {
+          mode: "workspace_live",
+          label: countsOnly
+            ? "Workspace ライブ (件数のみ) · 会話は手動同期"
+            : "Workspace ライブ · 会話は手動同期",
+          workspaceLive: true,
+          chatLive: false,
+        }
+      : t3Push && !withWorkspace
+        ? {
+            mode: "snapshot_push",
+            label: "Push / スナップショット同期",
+            workspaceLive: false,
+            chatLive: false,
+          }
+        : t3Push && withWorkspace
+          ? {
+              mode: "workspace_live",
+              label: "Workspace ライブ · 会話は Push 同期",
+              workspaceLive: true,
+              chatLive: false,
+            }
+          : withWorkspace
+            ? {
+                mode: "hybrid_live",
+                label: "ライブ · 会話＋Workspace",
+                workspaceLive: true,
+                chatLive: true,
+              }
+            : {
+                mode: "transcript_live",
+                label: "ライブ · トランスクリプト",
+                workspaceLive: false,
+                chatLive: true,
+              };
+
   const session = new SharedStreamSession({
-    title: titleFlag ?? (autoTitle ?? `${agent} live session`),
+    title:
+      titleFlag ??
+      (workspaceLiveOnly
+        ? `${basename(workspaceDir)} (Workspace Live)`
+        : (autoTitle ?? `${effectiveAgent} live session`)),
     publisher: { kind: publisherKind, sessionId: safeSessionId },
     scope: {
-      kind: "session",
+      kind: workspaceLiveOnly ? "project" : "session",
       cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
     },
     disclosure: { level },
     admissionMode,
+    freshness,
     ttlMs,
     // Register the generated hostToken as a redaction literal so it can never leak in guest content.
     envLiterals: [...envLiterals, hostToken],
-    workspaceRoot: workspaceDir,
+    workspaceRoot: redactionWorkspace,
   });
 
   const sidecar = new PeekfeedSidecarServer({
@@ -308,13 +429,13 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const t3IngestUrl = `${ingestUrl}/t3`;
 
   let transportHandle: TransportHandle | undefined;
-  let stopAdapter: (() => Promise<void> | void) | undefined;
+  const adapterStops: Array<() => Promise<void> | void> = [];
   let removeHostMetadata: (() => void) | undefined;
 
   const cleanupResources = async () => {
     removeHostMetadata?.();
     session.stop();
-    await stopAdapter?.();
+    await Promise.allSettled(adapterStops.map((stop) => Promise.resolve().then(() => stop())));
     await transportHandle?.close();
     await sidecar.close();
   };
@@ -349,7 +470,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       console.error(`[peekfeed] adapter error: ${err.message}`);
     };
 
-    if (agent === "t3" && !t3Push) {
+    if (!workspaceLiveOnly && agent === "t3" && !t3Push) {
       const adapter = new T3ThreadAdapter({
         threadId: threadId!,
         environmentId,
@@ -364,15 +485,16 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         }
       }
       if (descriptor) {
-        stopAdapter = await adapter.watch(
+        const stopT3 = await adapter.watch(
           descriptor,
           (ev) => {
             session.ingest(ev);
           },
           reportAdapterError,
         );
+        adapterStops.push(stopT3);
       }
-    } else if (agent !== "t3" && sessionPath) {
+    } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
       let adapter: PublisherAdapter;
       let descriptor: SessionDescriptor;
       if (agent === "claude") {
@@ -392,13 +514,34 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
           session.ingest(ev);
         }
       }
-      stopAdapter = await adapter.watch(
+      const stopTranscript = await adapter.watch(
         descriptor,
         (ev) => {
           session.ingest(ev);
         },
         reportAdapterError,
       );
+      adapterStops.push(stopTranscript);
+    }
+
+    if (withWorkspace && !isDemo) {
+      const sensor = new WorkspaceSensorAdapter({
+        workspaceDir,
+        includePaths: !countsOnly,
+      });
+      const sensorDescriptor = WorkspaceSensorAdapter.descriptorForWorkspace(workspaceDir);
+      if (shareAll) {
+        const dirty = await sensor.readHistory(sensorDescriptor);
+        session.ingestBatch(dirty);
+      }
+      const stopSensor = await sensor.watch(
+        sensorDescriptor,
+        (ev) => {
+          session.ingest(ev);
+        },
+        reportAdapterError,
+      );
+      adapterStops.push(stopSensor);
     }
     removeHostMetadata = publishHostMetadata({
       localUrl: started.localUrl,
@@ -505,14 +648,16 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         localUrl: started.localUrl,
         tunnelActive: Boolean(transportHandle),
         contextUrl,
-        hostUiUrl: started.hostUiUrl,
+        ...(includeHostToken
+          ? { hostUiUrl: started.hostUiUrl, hostToken: sidecar.hostToken }
+          : {}),
         hostControlUrl: `${started.localUrl}/api/host`,
-        hostToken: sidecar.hostToken,
         ingestUrl,
         t3IngestUrl,
         hostMetaPath: DEFAULT_HOST_FILE,
         admissionMode,
         disclosureLevel: level,
+        freshness: session.getHostPreviewStatus().freshness,
         expiresAt: session.getStream().expiresAt,
         envLiteralsArmed: envLiterals.length,
         discordShareText,
@@ -546,6 +691,59 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   console.log(`  ${guestAgentPrompt}`);
   console.log(`\nOr connect via Read-only MCP:`);
   console.log(`  bun run src/cli.ts mcp ${shareUrl}`);
+}
+
+async function runHostNote(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const hostFilePath = getStringFlag(flags, "host-file");
+  const workspaceFlag = getStringFlag(flags, "workspace");
+  const isGoal = flags.goal === true;
+  const textValue = positionals.join(" ").trim();
+  if (!textValue) {
+    throw new Error('Usage: peekfeed note "<text>" [--goal] [--host-file <path>]');
+  }
+  const connection = resolveLocalHostConnection({
+    workspaceDir: workspaceFlag ? resolve(workspaceFlag) : process.cwd(),
+    hostFilePath,
+  });
+  if (!connection) {
+    throw new Error("No active peekfeed share found (.peekfeed/host.json missing). Start peekfeed first.");
+  }
+  const now = Date.now();
+  const payload: RawAgentEvent = isGoal
+    ? { id: `cli-goal-${now}`, ts: now, kind: "goal_update", goal: textValue.slice(0, 500) }
+    : {
+        id: `cli-note-${now}`,
+        ts: now,
+        kind: "message",
+        role: "assistant",
+        speaker: { name: "Host", kind: "human" },
+        text: textValue.slice(0, 4000),
+      };
+  const response = await fetch(`${connection.localUrl}/api/host/ingest`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${connection.hostToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    redirect: "error",
+  });
+  const body = (await response.json()) as { status?: string; reason?: string; error?: string };
+  console.log(JSON.stringify(body));
+  if (!response.ok || body?.status !== "emitted") process.exitCode = 1;
+}
+
+function runPublisherMcp(flags: Record<string, string | boolean>): void {
+  const hostFilePath = getStringFlag(flags, "host-file");
+  const workspaceFlag = getStringFlag(flags, "workspace");
+  console.error("[peekfeed] Host Publisher MCP stdio server ready (peek_publish_status / peek_set_goal / peek_post_update)");
+  servePublisherMcpOverStdio({
+    workspaceDir: workspaceFlag ? resolve(workspaceFlag) : process.cwd(),
+    hostFilePath,
+  });
 }
 
 async function runT3Ingest(flags: Record<string, string | boolean>): Promise<void> {
@@ -699,6 +897,10 @@ async function main(): Promise<void> {
     await runPicker(flags);
   } else if (command === "share") {
     await runShare(flags);
+  } else if (command === "note") {
+    await runHostNote(positionals, flags);
+  } else if (command === "mcp-publish") {
+    runPublisherMcp(flags);
   } else if (command === "ingest" && positionals[0] === "t3") {
     await runT3Ingest(flags);
   } else if (command === "watch") {
