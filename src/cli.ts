@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
+import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
 import {
   DEFAULT_TTL_MS,
@@ -26,6 +27,7 @@ import {
   type TransportHandle,
 } from "./transport/index.ts";
 import { HostTerminalTui } from "./tui/host-tui.ts";
+import { formatDiscordShareMessage } from "./web/discord.ts";
 
 export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TTL_MS): number {
   if (!input) {
@@ -73,8 +75,11 @@ function printHelp(): void {
   console.log(`peekfeed (working name) — Read-only live sharing for any AI coding agent
 
 Commands:
-  peekfeed share --agent claude|codex|generic [options]
+  peekfeed share --agent claude|codex|t3|generic [options]
     --session <path>        Path to session .jsonl file (optional with --demo)
+    --thread <threadId>     T3 Code thread ID for real-time live sync (--agent t3)
+    --env <environmentId>   Optional T3 environment ID (--agent t3)
+    --poll-ms <ms>          Poll interval for live thread sync (default: 2000)
     --from-now | --all      Share from now (default) or include past history
     --ttl <duration>        Auto-expire TTL (default: 4h; presets or custom e.g. 15m, 90m, 2h)
     --level activity|chat   Initial disclosure level (default: chat)
@@ -166,33 +171,49 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const jsonOutput = flags.json === true;
   const disableTui = flags["no-tui"] === true || jsonOutput;
   const sessionPath = typeof flags.session === "string" ? resolve(flags.session) : undefined;
+  const threadId = typeof flags.thread === "string" ? flags.thread : undefined;
+  const environmentId = typeof flags.env === "string" ? flags.env : undefined;
+  const pollMs = typeof flags["poll-ms"] === "string" ? Number(flags["poll-ms"]) : undefined;
   const tunnelMode = typeof flags.tunnel === "string" ? flags.tunnel : "none";
   const tunnelCmd = typeof flags["tunnel-cmd"] === "string" ? flags["tunnel-cmd"] : undefined;
   const installTunnel = flags["install-tunnel"] === true;
 
   const now = Date.now();
-  const scope: StreamScope = {
-    kind: "session",
-    cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
-  };
-
   const envLiterals = loadEnvLiteralsFromDirectory(workspaceDir);
   const publisherKind = agent === "claude" || agent === "codex" ? agent : "custom";
+  const safeSessionId = threadId ?? (sessionPath ? basename(sessionPath, ".jsonl") : undefined);
+
+  if (agent === "t3" && !threadId) {
+    throw new Error("--thread <threadId> is required when using --agent t3");
+  }
 
   const session = new SharedStreamSession({
     title: typeof flags.title === "string" ? flags.title : `${agent} live session`,
-    publisher: { kind: publisherKind, sessionId: sessionPath },
-    scope,
+    publisher: { kind: publisherKind, sessionId: safeSessionId },
+    scope: {
+      kind: "session",
+      cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
+    },
     disclosure: { level },
     admissionMode,
     ttlMs,
     envLiterals,
+    workspaceRoot: workspaceDir,
   });
 
   const sidecar = new PeekfeedSidecarServer({ session, port });
   const started = await sidecar.start();
 
   let transportHandle: TransportHandle | undefined;
+  let stopAdapter: (() => Promise<void> | void) | undefined;
+
+  const cleanupResources = async () => {
+    session.stop();
+    await stopAdapter?.();
+    await transportHandle?.close();
+    await sidecar.close();
+  };
+
   try {
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
@@ -210,43 +231,74 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
     }
+
+    if (transportHandle) {
+      sidecar.setPublicBaseUrl(transportHandle.publicUrl);
+    }
+
+    const reportAdapterError = (err: Error) => {
+      console.error(`[peekfeed] adapter error: ${err.message}`);
+    };
+
+    if (agent === "t3") {
+      const adapter = new T3ThreadAdapter({
+        threadId: threadId!,
+        environmentId,
+        pollIntervalMs: Number.isFinite(pollMs) && pollMs! > 0 ? pollMs : 2000,
+        sinceTs: shareAll ? undefined : now,
+      });
+      const [descriptor] = await adapter.discoverSessions();
+      if (shareAll && descriptor) {
+        const history = await adapter.readHistory(descriptor);
+        for (const ev of history) {
+          session.ingest(ev);
+        }
+      }
+      if (descriptor) {
+        stopAdapter = await adapter.watch(
+          descriptor,
+          (ev) => {
+            session.ingest(ev);
+          },
+          reportAdapterError,
+        );
+      }
+    } else if (sessionPath) {
+      let adapter: PublisherAdapter;
+      let descriptor: SessionDescriptor;
+      if (agent === "claude") {
+        adapter = new ClaudeCodeAdapter();
+        descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
+      } else if (agent === "codex") {
+        adapter = new CodexCliAdapter();
+        descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
+      } else {
+        adapter = new GenericJsonlAdapter({ filePath: sessionPath });
+        descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
+      }
+
+      if (shareAll) {
+        const history = await adapter.readHistory(descriptor);
+        for (const ev of history) {
+          session.ingest(ev);
+        }
+      }
+      stopAdapter = await adapter.watch(
+        descriptor,
+        (ev) => {
+          session.ingest(ev);
+        },
+        reportAdapterError,
+      );
+    }
   } catch (err) {
-    session.stop();
-    await sidecar.close();
+    await cleanupResources();
     throw err;
   }
 
-  if (transportHandle) {
-    sidecar.setPublicBaseUrl(transportHandle.publicUrl);
-  }
   const shareUrl = sidecar.shareUrl;
 
-  let stopAdapter: (() => Promise<void> | void) | undefined;
-
-  if (sessionPath) {
-    let adapter: PublisherAdapter;
-    let descriptor: SessionDescriptor;
-    if (agent === "claude") {
-      adapter = new ClaudeCodeAdapter();
-      descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
-    } else if (agent === "codex") {
-      adapter = new CodexCliAdapter();
-      descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
-    } else {
-      adapter = new GenericJsonlAdapter({ filePath: sessionPath });
-      descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
-    }
-
-    if (shareAll) {
-      const history = await adapter.readHistory(descriptor);
-      for (const ev of history) {
-        session.ingest(ev);
-      }
-    }
-    stopAdapter = await adapter.watch(descriptor, (ev) => {
-      session.ingest(ev);
-    });
-  } else if (isDemo) {
+  if (agent !== "t3" && !sessionPath && isDemo) {
     const demoEvents: RawAgentEvent[] = [
       {
         id: "demo-1",
@@ -324,6 +376,13 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   const contextUrl = `${shareUrl}/context.md`;
   const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
+  const discordShareText = formatDiscordShareMessage({
+    shareUrl,
+    contextUrl,
+    goal: session.getHostPreviewStatus().currentGoal,
+    admissionMode,
+    state: session.getState(),
+  });
 
   if (jsonOutput) {
     console.log(
@@ -339,6 +398,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         disclosureLevel: level,
         expiresAt: session.getStream().expiresAt,
         envLiteralsArmed: envLiterals.length,
+        discordShareText,
         guestAgentPrompt,
         mcpCommand: `bun run src/cli.ts mcp ${shareUrl}`,
         watchCommand: `bun run src/cli.ts watch ${shareUrl} --json`,

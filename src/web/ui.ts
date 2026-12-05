@@ -370,6 +370,31 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
       padding: 4px 8px;
       cursor: pointer;
     }
+    .copy-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .dock button.btn-discord {
+      color: var(--text);
+      font-weight: 500;
+      padding: 5px 11px;
+      background: rgba(255, 255, 255, 0.06);
+    }
+    .dock button.btn-discord:hover {
+      background: rgba(255, 255, 255, 0.12);
+    }
+    .dock button.btn-url-mini {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-3);
+      padding: 4px 8px;
+      border: 1px solid var(--line);
+    }
+    .dock button.btn-url-mini:hover {
+      color: var(--text);
+      border-color: var(--line-strong);
+    }
     .btn-stop { color: var(--danger) !important; }
   </style>
 </head>
@@ -427,7 +452,10 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
         <button id="adm-manual" type="button">手動ノック</button>
       </div>
       <span class="vdiv"></span>
-      <button id="btn-copy-link" type="button">リンクをコピー</button>
+      <div class="copy-group">
+        <button id="btn-copy-discord" class="btn-discord" type="button" title="閲覧URLとAgent用プロンプトをDiscord向けにコピー">Discord用コピー</button>
+        <button id="btn-copy-url" class="btn-url-mini" type="button" title="共有URLのみコピー">URL</button>
+      </div>
       <span class="vdiv"></span>
       <button id="btn-stop" class="btn-stop" type="button">停止</button>
     </div>
@@ -438,10 +466,18 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
     const fallbackShareUrl = document.body.dataset.shareUrl;
     const headers = { "Authorization": "Bearer " + hostToken, "Content-Type": "application/json" };
     let latestShareUrl = fallbackShareUrl;
+    let latestDiscordShareText = "";
+    let latestStreamState = "active";
+    let pendingMutations = 0;
     let firstPendingId = null;
 
     function esc(s) {
-      return String(s ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+      return String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
     }
     function hl(s) {
       return esc(s).replace(/\\[REDACTED:[A-Z_]+\\]/g, () => '<span class="redact">REDACTED</span>');
@@ -457,9 +493,20 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
       const m = totalMin % 60;
       return m ? h + "h " + m + "m" : h + "h";
     }
+    function setCopyButtonsDisabled(disabled) {
+      document.getElementById("btn-copy-discord").disabled = disabled;
+      document.getElementById("btn-copy-url").disabled = disabled;
+    }
     async function postHost(path, body) {
-      await fetch(path, { method: "POST", headers, body: JSON.stringify(body || {}) });
-      await refresh();
+      pendingMutations += 1;
+      setCopyButtonsDisabled(true);
+      try {
+        await fetch(path, { method: "POST", headers, body: JSON.stringify(body || {}) });
+        await refresh();
+      } finally {
+        pendingMutations = Math.max(0, pendingMutations - 1);
+        setCopyButtonsDisabled(pendingMutations > 0 || latestStreamState !== "active");
+      }
     }
 
     document.getElementById("lvl-act").onclick = () => postHost("/api/host/disclosure", { level: "activity_only" });
@@ -475,10 +522,44 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
       if (firstPendingId) postHost("/api/host/guests/" + encodeURIComponent(firstPendingId) + "/deny", {});
     };
 
-    document.getElementById("btn-copy-link").onclick = async (e) => {
-      try { await navigator.clipboard.writeText(latestShareUrl); } catch {}
-      e.target.textContent = "コピー済み ✓";
-      setTimeout(() => { e.target.textContent = "リンクをコピー"; }, 1400);
+    async function copyTextStrict(text) {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        return false;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    document.getElementById("btn-copy-discord").onclick = async (e) => {
+      const btn = e.currentTarget || e.target;
+      if (pendingMutations > 0) return;
+      const fresh = await refresh();
+      if (!fresh || latestStreamState !== "active" || !latestDiscordShareText) {
+        btn.textContent = "取得失敗";
+        setTimeout(() => { btn.textContent = "Discord用コピー"; }, 1400);
+        return;
+      }
+      const ok = await copyTextStrict(latestDiscordShareText);
+      btn.textContent = ok ? "コピー済み ✓" : "コピー失敗";
+      setTimeout(() => { btn.textContent = "Discord用コピー"; }, 1400);
+    };
+
+    document.getElementById("btn-copy-url").onclick = async (e) => {
+      const btn = e.currentTarget || e.target;
+      if (pendingMutations > 0) return;
+      const fresh = await refresh();
+      if (!fresh || latestStreamState !== "active") {
+        btn.textContent = "×";
+        setTimeout(() => { btn.textContent = "URL"; }, 1400);
+        return;
+      }
+      const ok = await copyTextStrict(latestShareUrl);
+      btn.textContent = ok ? "✓" : "×";
+      setTimeout(() => { btn.textContent = "URL"; }, 1400);
     };
 
     document.querySelectorAll("[data-ttl]").forEach((btn) => {
@@ -511,8 +592,15 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
     };
     customInput.onblur = commitCustomTtl;
 
-    window.toggleAtt = (id, share) =>
-      postHost("/api/host/attachments/" + encodeURIComponent(id) + "/" + (share ? "approve" : "revoke"), {});
+    document.getElementById("feed-box").addEventListener("click", (e) => {
+      const target = e.target instanceof Element ? e.target.closest("[data-att-id]") : null;
+      if (!target) return;
+      const attId = target.getAttribute("data-att-id");
+      const shouldShare = target.getAttribute("data-att-share") === "true";
+      if (attId) {
+        postHost("/api/host/attachments/" + encodeURIComponent(attId) + "/" + (shouldShare ? "approve" : "revoke"), {});
+      }
+    });
 
     function renderEvent(ev) {
       const p = ev.payload;
@@ -524,8 +612,8 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
           (a.shared ? "done" : "") + '"></span><span><code>' + esc(a.name) + '</code>' +
           (a.summary ? ' — ' + hl(a.summary) : '') +
           ' <span class="meta-mono">(' + (a.shared ? "画像公開中" : "概要のみ") + ')</span></span></div>' +
-          '<button class="btn-pill-no" style="border:1px solid var(--line-strong);border-radius:999px;padding:2px 9px;" onclick="toggleAtt(\\'' +
-          esc(a.id) + '\\',' + (!a.shared) + ')">' + (a.shared ? "隠す" : "見せる") + '</button></div>'
+          '<button type="button" class="btn-pill-no" style="border:1px solid var(--line-strong);border-radius:999px;padding:2px 9px;" data-att-id="' +
+          esc(a.id) + '" data-att-share="' + (!a.shared ? "true" : "false") + '">' + (a.shared ? "隠す" : "見せる") + '</button></div>'
         ).join("");
         return '<div><div class="turn-who"><span>' + esc(speakerLabel) + '</span><span>' + fmtTime(ev.ts) + '</span></div>' +
           '<div class="' + cls + '">' + hl(p.text) + '</div>' + attHtml + '</div>';
@@ -550,12 +638,20 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
     }
 
     async function refresh() {
-      const res = await fetch("/api/host/state", { headers });
-      if (!res.ok) return;
+      let res;
+      try {
+        res = await fetch("/api/host/state", { headers });
+      } catch {
+        return false;
+      }
+      if (!res.ok) return false;
       const data = await res.json();
       latestShareUrl = data.shareUrl || fallbackShareUrl;
+      latestDiscordShareText = typeof data.discordShareText === "string" ? data.discordShareText : "";
 
       const st = data.status;
+      latestStreamState = st.state || "stopped";
+      setCopyButtonsDisabled(pendingMutations > 0 || latestStreamState !== "active");
       document.getElementById("state-dot").className = st.state === "active" ? "dot" : "dot stopped";
       document.getElementById("pub-meta").textContent = st.publisher.kind + " · " + (data.stream.scope.cutoff.mode === "from_now" ? "今から" : "全体");
       document.getElementById("watching-count").textContent = st.viewerCount + " watching";
@@ -584,6 +680,7 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
 
       const visibleEvents = (data.events || []).filter((e) => e.kind !== "goal_update");
       document.getElementById("feed-box").innerHTML = visibleEvents.map(renderEvent).join("");
+      return true;
     }
 
     refresh();
@@ -593,15 +690,18 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
 </html>`;
 }
 
-export function renderGuestUiHtml(options: { shareUrl: string }): string {
+export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: string }): string {
   const shareAttr = escapeAttr(options.shareUrl);
+  const ogBlock = options.ogMetaTags?.trim()
+    ? `\n  ${options.ogMetaTags.trim().replaceAll("\n", "\n  ")}`
+    : "";
 
   return `<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>peekfeed — Shared Session</title>
+  <title>peekfeed — Shared Session</title>${ogBlock}
   <style>
     ${POLISHED_BASE_CSS}
     .btn-agent {
@@ -888,7 +988,12 @@ export function renderGuestUiHtml(options: { shareUrl: string }): string {
     const received = [];
 
     function esc(s) {
-      return String(s ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+      return String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
     }
     function hl(s) {
       return esc(s).replace(/\\[REDACTED:[A-Z_]+\\]/g, () => '<span class="redact">REDACTED</span>');
@@ -932,14 +1037,28 @@ export function renderGuestUiHtml(options: { shareUrl: string }): string {
       if (e.target.id === "agent-sheet") e.target.classList.add("hidden");
     };
     document.getElementById("copy-prompt").onclick = async (e) => {
-      try { await navigator.clipboard.writeText(document.getElementById("agent-prompt-text").textContent); } catch {}
-      e.target.textContent = "Copied";
-      setTimeout(() => { e.target.textContent = "Copy"; }, 1400);
+      const btn = e.currentTarget || e.target;
+      let ok = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(document.getElementById("agent-prompt-text").textContent);
+          ok = true;
+        }
+      } catch {}
+      btn.textContent = ok ? "Copied" : "Failed";
+      setTimeout(() => { btn.textContent = "Copy"; }, 1400);
     };
     document.getElementById("copy-cmd").onclick = async (e) => {
-      try { await navigator.clipboard.writeText(document.getElementById("mcp-cmd-text").textContent); } catch {}
-      e.target.textContent = "Copied";
-      setTimeout(() => { e.target.textContent = "Copy"; }, 1400);
+      const btn = e.currentTarget || e.target;
+      let ok = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(document.getElementById("mcp-cmd-text").textContent);
+          ok = true;
+        }
+      } catch {}
+      btn.textContent = ok ? "Copied" : "Failed";
+      setTimeout(() => { btn.textContent = "Copy"; }, 1400);
     };
     document.getElementById("btn-qr").onclick = () => {
       document.getElementById("qr-panel").classList.toggle("hidden");
@@ -1029,16 +1148,14 @@ export function renderGuestUiHtml(options: { shareUrl: string }): string {
     function renderFeed() {
       const box = document.getElementById("g-feed");
       const items = received.filter((e) => e.kind !== "goal_update");
-      box.innerHTML = items.map((ev) => {
+      box.innerHTML = items.map((ev, idx) => {
         const p = ev.payload;
         if (ev.kind === "chat") {
           const cls = p.role === "user" ? "user-quote" : "assistant-msg";
           const speakerLabel = (p.speaker && p.speaker.name) ? p.speaker.name : p.role;
-          const attHtml = (p.attachments || []).map((a) => {
+          const attHtml = (p.attachments || []).map((a, aIdx) => {
             if (a.shared && a.url && a.kind === "image") {
-              const imgSrc = a.url + "?token=" + encodeURIComponent(guestToken || "");
-              return '<div style="margin-top:10px;"><img src="' + imgSrc + '" alt="' + esc(a.summary || a.name) +
-                '" style="max-width:100%;border-radius:10px;border:1px solid var(--line-strong);" /></div>';
+              return '<div data-img-slot="' + idx + ':' + aIdx + '" style="margin-top:10px;"></div>';
             }
             return '<div class="step-row" style="margin-top:8px;"><div class="step-main"><span class="step-dot"></span><span><code>' +
               esc(a.name) + '</code>' + (a.summary ? ' — ' + hl(a.summary) : '（概要のみ共有）') + '</span></div><span class="step-tag">attachment</span></div>';
@@ -1060,6 +1177,20 @@ export function renderGuestUiHtml(options: { shareUrl: string }): string {
           esc(p.toolName) + '</code> — ' + hl(p.summary) +
           '</span></div><span class="step-tag">' + fmtTime(ev.ts) + '</span></div>';
       }).join("");
+
+      box.querySelectorAll("[data-img-slot]").forEach((slot) => {
+        const parts = String(slot.getAttribute("data-img-slot") || "").split(":");
+        const ev = items[Number(parts[0])];
+        const att = ev && ev.payload && ev.payload.attachments ? ev.payload.attachments[Number(parts[1])] : null;
+        if (!att || !att.url) return;
+        const img = document.createElement("img");
+        img.src = att.url + "?token=" + encodeURIComponent(guestToken || "");
+        img.alt = String(att.summary || att.name || "");
+        img.style.maxWidth = "100%";
+        img.style.borderRadius = "10px";
+        img.style.border = "1px solid var(--line-strong)";
+        slot.appendChild(img);
+      });
     }
 
     async function boot() {

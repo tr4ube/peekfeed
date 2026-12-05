@@ -1,8 +1,11 @@
 import type { RedactionCategory } from "../core/model.ts";
+import { normalizePathForMatch } from "../core/scope.ts";
 
 export interface ScrubOptions {
   redactPii?: boolean;
   redactHighEntropy?: boolean;
+  redactLocalPaths?: boolean;
+  workspaceRoot?: string;
 }
 
 export interface ScrubResult {
@@ -50,6 +53,76 @@ const HIGH_ENTROPY_TOKEN_RE = /(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{28,}={0,2})(
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PURE_HEX_RE = /^[0-9a-f]{32,64}$/i;
 const ALREADY_REDACTED_PREFIX = "[REDACTED:";
+
+// Keep relative paths such as src/home/example intact. Also recognize local file URLs.
+const PATH_START = String.raw`(?<![\p{L}\p{N}_.@~/\\-])(?:file://(?:/(?=[A-Za-z]:))?)?`;
+const PATH_SEPARATOR = String.raw`[/\\]+`;
+const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\x60<>()\[\]{},;:|]`;
+const PATH_TAIL = String.raw`[^\s'"\x60<>()\[\]{},;:|]*`;
+const WINDOWS_USER = String.raw`${PATH_SEGMENT_CHAR}+(?: +${PATH_SEGMENT_CHAR}+)*(?=[/\\]|['"\x60]|$)|${PATH_SEGMENT_CHAR}+`;
+const HOME_PATH_RE = new RegExp(
+  `${PATH_START}(?:[a-z]:${PATH_SEPARATOR}Users${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:home|Users)${PATH_SEPARATOR}${PATH_SEGMENT_CHAR}+)` +
+    `(${PATH_SEPARATOR}${PATH_TAIL})?`,
+  "giu",
+);
+
+const QUOTED_HOME_PATH_RE =
+  /(['"`])((?:file:\/\/(?:\/(?=[A-Za-z]:))?)?(?:[A-Za-z]:[/\\]+Users[/\\]+[^/\\"'`\r\n]+|[/\\]+(?:home|Users)[/\\]+[^/\\"'`\r\n]+))((?:[/\\]+[^"'`\r\n]*)?)\1/giu;
+
+export function scrubLocalPaths(input: string, workspaceRoot?: string): Pick<ScrubResult, "text" | "count"> {
+  let text = input;
+  let count = 0;
+
+  if (workspaceRoot) {
+    const root = normalizePathForMatch(workspaceRoot);
+    const isWindowsRoot = /^[a-z]:\//i.test(root) || /^[a-z]:$/i.test(root);
+    const flags = isWindowsRoot ? "giu" : "gu";
+    const prefix = (root === "/" ? "" : root)
+      .split("/")
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join(PATH_SEPARATOR);
+    // Converting a path relative to the parent of a home directory would expose the username.
+    const canContainHomes = /^(?:\/(?:home|Users)?|[a-z]:(?:\/Users)?)$/i.test(root);
+
+    if (prefix) {
+      const workspacePath = new RegExp(`${PATH_START}${prefix}${PATH_SEPARATOR}(${PATH_TAIL})`, flags);
+      text = text.replace(workspacePath, (full, relativePath: string) => {
+        if (canContainHomes && full.search(HOME_PATH_RE) !== -1) {
+          return full;
+        }
+        count += 1;
+        return relativePath.replace(/[/\\]+/g, "/");
+      });
+
+      if (!canContainHomes) {
+        const bareWorkspaceRoot = new RegExp(
+          `${PATH_START}${prefix}(?=$|[\\s'"\\x60<>()\\[\\]{},;:|])`,
+          flags,
+        );
+        text = text.replace(bareWorkspaceRoot, () => {
+          count += 1;
+          return ".";
+        });
+      }
+    }
+  }
+
+  // Handle quoted paths first so usernames containing spaces or apostrophes are masked cleanly.
+  text = text.replace(
+    QUOTED_HOME_PATH_RE,
+    (_full, quote: string, _homePrefix: string, rest: string) => {
+      count += 1;
+      const cleanRest = rest ? rest.replace(/[/\\]+/g, "/") : "";
+      return `${quote}[REDACTED:HOME]${cleanRest}${quote}`;
+    },
+  );
+
+  text = text.replace(HOME_PATH_RE, (_full, rest: string | undefined) => {
+    count += 1;
+    return "[REDACTED:HOME]" + (rest?.replace(/[/\\]+/g, "/") ?? "");
+  });
+  return { text, count };
+}
 
 export function shannonEntropy(input: string): number {
   if (input.length === 0) {
@@ -153,6 +226,12 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
     record("secret_field");
     return `${prefix}[REDACTED:SECRET]${suffix}`;
   });
+
+  if (options.redactLocalPaths ?? true) {
+    const localPaths = scrubLocalPaths(text, options.workspaceRoot);
+    text = localPaths.text;
+    record("local_path", localPaths.count);
+  }
 
   if (redactPii) {
     text = text.replace(EMAIL_RE, () => {

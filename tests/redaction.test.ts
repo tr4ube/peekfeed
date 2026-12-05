@@ -88,6 +88,28 @@ describe("Stage 1: Path & Source Blocklist", () => {
       reason: "blocked_source",
     });
   });
+
+  test("blocks internal agent handoff and IDE state files by default", () => {
+    const pipeline = new RedactionPipeline();
+    const blockedPaths = [
+      "T3-CONTEXT.md",
+      "handoffs/note.md",
+      ".t3/userdata/x.png",
+      "CLAUDE.local.md",
+      "antigravity-acp/state.json",
+      String.raw`C:\Users\carol\repo\.t3\userdata\x.png`,
+    ];
+
+    for (const filePath of blockedPaths) {
+      expect(pipeline.project({
+        id: "blocked",
+        ts: 1,
+        kind: "file_change",
+        filePath,
+        changeType: "modify",
+      }, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+  });
 });
 
 describe("Stage 2: Synthetic dummy .env literal masker", () => {
@@ -200,16 +222,139 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(withoutPii.text).toContain("090-1234-5678");
   });
 
+  test.each([
+    ["/home/alice/src/app/index.ts", "[REDACTED:HOME]/src/app/index.ts"],
+    ["/Users/bob/project/a.ts", "[REDACTED:HOME]/project/a.ts"],
+    [String.raw`C:\Users\carol\repo\b.ts`, "[REDACTED:HOME]/repo/b.ts"],
+    ["C:/Users/carol/repo/b.ts", "[REDACTED:HOME]/repo/b.ts"],
+    [String.raw`"C:\Users\Carol Smith\repo\b.ts"`, '"[REDACTED:HOME]/repo/b.ts"'],
+    ["/home/alice", "[REDACTED:HOME]"],
+    ["/Users/bob", "[REDACTED:HOME]"],
+    [String.raw`C:\Users\carol`, "[REDACTED:HOME]"],
+    ["[source](file:///home/alice/src/a.ts:3)", "[source]([REDACTED:HOME]/src/a.ts:3)"],
+  ])("redacts a local home path in %s", (input, expected) => {
+    expect(scrubSecretsAndPii(input, { redactPii: false })).toEqual({
+      text: expected,
+      count: 1,
+      categories: ["local_path"],
+    });
+  });
+
+  test("makes repeated workspace paths relative before masking other home paths", () => {
+    const workspaceRoot = "/home/alice/repo.v2/";
+    const input = "Read /home/alice/repo.v2/src/a.ts and /home/alice/repo.v2/tests/a.ts. " +
+      "Compare /home/alice/repo.v20/src/a.ts with src/home/alice/src/a.ts.";
+    expect(scrubSecretsAndPii(input, { workspaceRoot })).toEqual({
+      text: "Read src/a.ts and tests/a.ts. " +
+        "Compare [REDACTED:HOME]/repo.v20/src/a.ts with src/home/alice/src/a.ts.",
+      count: 3,
+      categories: ["local_path"],
+    });
+  });
+
+  test("matches workspace roots with either separator and treats regex punctuation literally", () => {
+    expect(scrubSecretsAndPii(
+      String.raw`C:/Users/carol/repo.v2\src\a.ts C:/Users/carol/repoXv2/src/b.ts`,
+      { workspaceRoot: String.raw`C:\Users\carol\repo.v2` },
+    )).toEqual({
+      text: "src/a.ts [REDACTED:HOME]/repoXv2/src/b.ts",
+      count: 2,
+      categories: ["local_path"],
+    });
+  });
+
+  test("can disable local-path redaction, including workspace conversion", () => {
+    const input = "/home/alice/repo/src/a.ts /Users/bob/src/b.ts src/security/scrubber.ts";
+    expect(scrubSecretsAndPii(input, {
+      workspaceRoot: "/home/alice/repo",
+      redactLocalPaths: false,
+    })).toEqual({ text: input, count: 0, categories: [] });
+  });
+
+  test("preserves home masking when the workspace contains home directories", () => {
+    expect(scrubSecretsAndPii("/home/alice/src/a.ts", { workspaceRoot: "/home" })).toEqual({
+      text: "[REDACTED:HOME]/src/a.ts",
+      count: 1,
+      categories: ["local_path"],
+    });
+  });
+
+  test("sanitizes projected tool and file change paths and workspace paths in text", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/home/alice/repo" });
+    const tool = pipeline.project({
+      id: "tool",
+      ts: 1,
+      kind: "tool_call",
+      toolName: "Read",
+      summary: "Read /home/alice/repo/src/a.ts",
+      filePath: "/Users/bob/project/a.ts",
+    }, 1);
+    const change = pipeline.project({
+      id: "change",
+      ts: 2,
+      kind: "file_change",
+      filePath: "/home/alice/repo/src/a.ts",
+      changeType: "modify",
+    }, 2);
+
+    expect(tool).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "activity",
+        payload: { filePath: "[REDACTED:HOME]/project/a.ts", summary: "Read src/a.ts" },
+        redactions: { count: 2, categories: ["local_path"] },
+      },
+    });
+    expect(change).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "file_change",
+        payload: { filePath: "src/a.ts" },
+        redactions: { count: 1, categories: ["local_path"] },
+      },
+    });
+  });
+
+  test("sanitizes subagent touched file paths after dropping internal artifacts", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/home/alice/repo" });
+    const result = pipeline.project({
+      id: "subagent",
+      ts: 1,
+      kind: "subagent_event",
+      parentEventId: "tool",
+      childId: "child",
+      title: "Checked source files",
+      status: "done",
+      touchedFiles: [
+        "/home/alice/repo/src/a.ts",
+        String.raw`C:\Users\carol\repo\b.ts`,
+        "src/c.ts",
+        "/home/alice/repo/handoffs/note.md",
+      ],
+    }, 1);
+
+    expect(result).toMatchObject({
+      status: "emitted",
+      event: {
+        kind: "subagent_summary",
+        payload: { touchedFiles: ["src/a.ts", "[REDACTED:HOME]/repo/b.ts", "src/c.ts"] },
+        redactions: { count: 3, categories: ["local_path", "blocked_path"] },
+      },
+    });
+  });
+
   test("runs full redaction pipeline synchronously well under 5ms per event", () => {
     const pipeline = new RedactionPipeline({
       envLiterals: ["DUMMY_ENV_LITERAL_SECRET_12345"],
+      workspaceRoot: "/home/alice/repo",
     });
     const event: RawAgentEvent = {
       id: "perf-1",
       ts: 1_000,
       kind: "message",
       role: "assistant",
-      text: "Updated config with DUMMY_ENV_LITERAL_SECRET_12345 and Bearer DummyToken1234567890",
+      text: "Updated /home/alice/repo/src/config.ts with DUMMY_ENV_LITERAL_SECRET_12345 " +
+        "and Bearer DummyToken1234567890. Compared with /Users/bob/src/config.ts.",
     };
 
     const iterations = 100;
@@ -220,5 +365,54 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     }
     const avgMs = (performance.now() - start) / iterations;
     expect(avgMs).toBeLessThan(5);
+  });
+
+  test("enforces denied-directory precedence over env templates, blocks command artifact reads, and redacts secrets in filenames and quoted paths", () => {
+    const blocklist = new PathSourceBlocklist({ allowEnvTemplates: true });
+    expect(blocklist.isBlockedPath("/repo/.env.example")).toBe(false);
+    expect(blocklist.isBlockedPath("/repo/handoffs/.env.example")).toBe(true);
+    expect(blocklist.isBlockedPath("/repo/.t3/.env.example")).toBe(true);
+
+    const cmdCheck = blocklist.checkEvent({
+      id: "cmd-block",
+      ts: 1,
+      kind: "tool_call",
+      toolName: "Bash",
+      summary: "Inspect instructions",
+      command: "cat CLAUDE.local.md",
+    });
+    expect(cmdCheck).toEqual({ blocked: true, reason: "blocked_path" });
+
+    // Quoted POSIX home paths with spaces/apostrophes and bare workspace roots
+    const quoted = scrubSecretsAndPii(
+      `Read "/home/alice smith/repo/a.ts" and '/Users/o'neil/b.ts' in /srv/work/project`,
+      { workspaceRoot: "/srv/work/project" },
+    );
+    expect(quoted.text).not.toContain("alice smith");
+    expect(quoted.text).not.toContain("o'neil");
+    expect(quoted.text).not.toContain("/srv/work/project");
+    expect(quoted.text).toContain("[REDACTED:HOME]/repo/a.ts");
+
+    // Secrets / env literals inside accepted filenames get fully redacted
+    const pipeline = new RedactionPipeline({
+      envLiterals: ["DUMMY_FILE_SECRET_77"],
+    });
+    const res = pipeline.project(
+      {
+        id: "f-secret",
+        ts: 2,
+        kind: "file_change",
+        filePath: "reports/DUMMY_FILE_SECRET_77-owner@example.com.md",
+        changeType: "create",
+      },
+      1,
+    );
+    expect(res.status).toBe("emitted");
+    if (res.status === "emitted" && res.event.kind === "file_change") {
+      expect(res.event.payload.filePath).not.toContain("DUMMY_FILE_SECRET_77");
+      expect(res.event.payload.filePath).not.toContain("owner@example.com");
+      expect(res.event.payload.filePath).toContain("[REDACTED:ENV]");
+      expect(res.event.payload.filePath).toContain("[REDACTED:EMAIL]");
+    }
   });
 });

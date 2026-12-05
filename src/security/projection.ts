@@ -10,12 +10,13 @@ import {
 } from "../core/model.ts";
 import { PathSourceBlocklist, type BlocklistOptions } from "./blocklist.ts";
 import { EnvLiteralMasker } from "./env-masker.ts";
-import { scrubSecretsAndPii } from "./scrubber.ts";
+import { scrubLocalPaths, scrubSecretsAndPii } from "./scrubber.ts";
 
 export interface RedactionPipelineOptions {
   envLiterals?: readonly string[];
   blocklist?: BlocklistOptions;
   redactHighEntropy?: boolean;
+  workspaceRoot?: string;
 }
 
 export type DropReason =
@@ -62,11 +63,13 @@ export class RedactionPipeline {
   private readonly blocklist: PathSourceBlocklist;
   private readonly envMasker: EnvLiteralMasker;
   private readonly redactHighEntropy: boolean;
+  private readonly workspaceRoot?: string;
 
   constructor(options: RedactionPipelineOptions = {}) {
     this.blocklist = new PathSourceBlocklist(options.blocklist);
     this.envMasker = new EnvLiteralMasker(options.envLiterals);
     this.redactHighEntropy = options.redactHighEntropy ?? true;
+    this.workspaceRoot = options.workspaceRoot;
   }
 
   redactText(
@@ -88,6 +91,7 @@ export class RedactionPipeline {
     const scrubbed = scrubSecretsAndPii(envMasked.text, {
       redactPii: disclosure.redactPii,
       redactHighEntropy: this.redactHighEntropy,
+      workspaceRoot: this.workspaceRoot,
     });
     if (scrubbed.count > 0) {
       acc?.merge(scrubbed.count, scrubbed.categories);
@@ -116,6 +120,9 @@ export class RedactionPipeline {
     const acc = new RedactionAccumulator();
     const clean = (value: string | undefined): string | undefined =>
       value === undefined ? undefined : this.redactText(value, disclosure, acc);
+    const cleanPath = (filePath: string): string => {
+      return this.redactText(filePath, disclosure, acc);
+    };
 
     switch (rawEvent.kind) {
       case "goal_update": {
@@ -165,7 +172,7 @@ export class RedactionPipeline {
             payload: {
               toolName: rawEvent.toolName,
               summary: this.redactText(rawEvent.summary, disclosure, acc),
-              filePath: rawEvent.filePath,
+              filePath: rawEvent.filePath === undefined ? undefined : cleanPath(rawEvent.filePath),
               command: clean(rawEvent.command),
               diffSummary: clean(rawEvent.diffSummary),
               diffPatch: clean(rawEvent.diffPatch),
@@ -198,7 +205,7 @@ export class RedactionPipeline {
             ts: rawEvent.ts,
             kind: "file_change",
             payload: {
-              filePath: rawEvent.filePath,
+              filePath: cleanPath(rawEvent.filePath),
               changeType: rawEvent.changeType,
               diffSummary: clean(rawEvent.diffSummary),
               diffPatch: clean(rawEvent.diffPatch),
@@ -279,7 +286,7 @@ export class RedactionPipeline {
           if (this.blocklist.isBlockedPath(filePath)) {
             acc.add("blocked_path");
           } else {
-            safeTouchedFiles.push(filePath);
+            safeTouchedFiles.push(cleanPath(filePath));
           }
         }
 

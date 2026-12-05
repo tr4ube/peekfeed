@@ -212,7 +212,8 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
 
   test("auto-admission mode, custom TTL durations, and agent-friendly /context.md endpoint", async () => {
     const session = new SharedStreamSession({
-      publisher: { kind: "claude" },
+      title: "Session using DUMMY_CONTEXT_SECRET_88",
+      publisher: { kind: "claude", sessionId: "/home/alice/sessions/demo.jsonl" },
       scope: { kind: "session", cutoff: { mode: "all" } },
       admissionMode: "manual",
       envLiterals: ["DUMMY_CONTEXT_SECRET_88"],
@@ -239,9 +240,13 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
     };
 
     try {
-      // In manual mode: /context.md without token is blocked (403)
+      // In manual mode: /context.md without token is blocked (403) and Guest OGP hides goal
       const manualCtx = await fetch(`${localUrl}/context.md`);
       expect(manualCtx.status).toBe(403);
+      const manualGuestHtml = await (await fetch(`${localUrl}/`)).text();
+      expect(manualGuestHtml).toContain('property="og:description"');
+      expect(manualGuestHtml).toContain("knock approval required");
+      expect(manualGuestHtml).not.toContain("Verify agent-friendly sharing flow");
 
       // Host switches to auto-admission mode
       const switchRes = await fetch(`${localUrl}/api/host/admission`, {
@@ -251,7 +256,15 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
       });
       expect(switchRes.status).toBe(200);
 
-      // Now /api/info reports auto and /context.md works directly for any agent with zero secrets leaked
+      // Now /api/info reports auto, Guest OGP includes redacted goal & redacted title (no env secret), and /api/host/state exposes discordShareText
+      const autoGuestHtml = await (await fetch(`${localUrl}/`)).text();
+      expect(autoGuestHtml).toContain("Verify agent-friendly sharing flow");
+      expect(autoGuestHtml).not.toContain("DUMMY_CONTEXT_SECRET_88");
+      const hostStateJson = (await (
+        await fetch(`${localUrl}/api/host/state`, { headers: hostHeaders })
+      ).json()) as { discordShareText: string };
+      expect(hostStateJson.discordShareText).toContain("/context.md");
+
       const info = (await (await fetch(`${localUrl}/api/info`)).json()) as {
         admissionMode: string;
       };
@@ -263,6 +276,7 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
       expect(md).toContain("Verify agent-friendly sharing flow");
       expect(md).toContain("[REDACTED:ENV]");
       expect(md).not.toContain("DUMMY_CONTEXT_SECRET_88");
+      expect(md).not.toContain("/home/alice");
 
       // Knock in auto mode immediately approves
       const knockRes = await fetch(`${localUrl}/api/knock`, {

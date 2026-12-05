@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import type { SharedStreamSession } from "../core/stream.ts";
 import { parseFlexibleDurationMs } from "../server/http.ts";
+import { formatDiscordShareMessage } from "../web/discord.ts";
 
 const TTL_PRESETS = ["30m", "1h", "4h"] as const;
 
@@ -33,10 +34,15 @@ function tryCopyToClipboard(text: string): boolean {
   ];
   for (const [cmd, args] of candidates) {
     try {
-      const child = spawn(cmd, args, { stdio: ["pipe", "ignore", "ignore"] });
-      child.on("error", () => {});
-      child.stdin?.end(text);
-      return true;
+      const res = spawnSync(cmd, args, {
+        input: text,
+        encoding: "utf8",
+        stdio: ["pipe", "ignore", "ignore"],
+        timeout: 1500,
+      });
+      if (!res.error && res.status === 0) {
+        return true;
+      }
     } catch {
       // try next clipboard utility
     }
@@ -194,6 +200,25 @@ export class HostTerminalTui {
       this.render();
       return;
     }
+    if (key === "d") {
+      const st = this.session.getHostPreviewStatus();
+      const message = formatDiscordShareMessage({
+        shareUrl: this.shareUrl,
+        goal: st.currentGoal,
+        admissionMode: st.admissionMode,
+        state: st.state,
+      });
+      const ok = tryCopyToClipboard(message);
+      this.statusNotice = ok
+        ? st.state !== "active"
+          ? "共有は終了しています"
+          : st.admissionMode === "auto"
+            ? "Discord用メッセージ（URL + Agentプロンプト）をコピーしました"
+            : "Discord用メッセージ（手動ノック・MCP案内）をコピーしました"
+        : `Discord用:\n${message}`;
+      this.render();
+      return;
+    }
     if (key === "c") {
       const ok = tryCopyToClipboard(this.shareUrl);
       this.statusNotice = ok ? "共有URLをコピーしました" : `URL: ${this.shareUrl}`;
@@ -268,7 +293,7 @@ export class HostTerminalTui {
       );
     } else {
       lines.push(
-        `${ANSI.dim}[m] Logs/Chat  [a] 自動/手動  [t] 30m/1h/4h  [T] 時間入力  [c] URLコピー  [p] Web  [q] 停止${ANSI.reset}`,
+        `${ANSI.dim}[m] Logs/Chat  [a] 自動/手動  [t] 30m/1h/4h  [T] 時間入力  [d] Discord用コピー  [c] URLコピー  [p] Web  [q] 停止${ANSI.reset}`,
       );
     }
 

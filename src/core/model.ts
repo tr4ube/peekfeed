@@ -196,6 +196,7 @@ export type RedactionCategory =
   | "high_entropy"
   | "pii_email"
   | "pii_phone"
+  | "local_path"
   | "blocked_path";
 
 export interface RedactionReport {

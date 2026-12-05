@@ -17,6 +17,10 @@ import {
   LocalGuestStreamClient,
   type JsonRpcRequest,
 } from "../mcp/server.ts";
+import {
+  formatDiscordShareMessage,
+  renderOpenGraphMetaTags,
+} from "../web/discord.ts";
 import { renderGuestUiHtml, renderHostUiHtml } from "../web/ui.ts";
 
 export function parseFlexibleDurationMs(input: string): number {
@@ -326,7 +330,15 @@ export class PeekfeedSidecarServer {
 
       // --- Web UI pages ---
       if (method === "GET" && (pathname === "/" || pathname === "/guest")) {
-        sendHtml(res, 200, renderGuestUiHtml({ shareUrl: this.shareUrl }));
+        const st = this.session.getHostPreviewStatus();
+        const ogMetaTags = renderOpenGraphMetaTags({
+          shareUrl: this.shareUrl,
+          title: st.title,
+          goal: st.currentGoal,
+          admissionMode: st.admissionMode,
+          state: st.state,
+        });
+        sendHtml(res, 200, renderGuestUiHtml({ shareUrl: this.shareUrl, ogMetaTags }));
         return;
       }
 
@@ -396,10 +408,17 @@ export class PeekfeedSidecarServer {
         }
 
         if (method === "GET" && pathname === "/api/host/state") {
+          const status = this.session.getHostPreviewStatus();
           sendJson(res, 200, {
             shareUrl: this.shareUrl,
+            discordShareText: formatDiscordShareMessage({
+              shareUrl: this.shareUrl,
+              goal: status.currentGoal,
+              admissionMode: status.admissionMode,
+              state: status.state,
+            }),
             stream: this.session.getStream(),
-            status: this.session.getHostPreviewStatus(),
+            status,
             events: this.session.getHostPreviewEvents({ limit: 100 }),
             diffs: this.session.getHostPreviewDiffSummary(),
             guests: this.session.listAllGuests(),

@@ -1,0 +1,168 @@
+# peekfeed
+
+[English](README.md) | [日本語](README.ja.md)
+
+> 仮名（`peekfeed`）— プロジェクトの発展に合わせていつでも改名しやすい構成にしています。
+
+**ハーネス非依存・読み取り専用の、AI コーディングエージェント／ボットセッション向けライブ共有ツール。**
+
+実行中のエージェントセッション（または常駐ボットチャットの一部区間）を、ハッカソン・リモートペアプロ・マルチエージェント共同開発のチームメイトへオンライン共有できます。**相手のエージェント側**からもリアルタイムに作業状況を読み取れる一方で、自分のエージェントを操作されたり、クォータを消費されたり、秘密情報が漏れたりすることはありません。
+
+---
+
+## 主な特徴
+
+- **Any Publisher → Any Consumer（完全読み取り専用）**:
+  - **Publisher（配信側）**: Claude Code（`claude`）、Codex CLI（`codex`）、T3 ライブスレッド（`t3`）、汎用 JSONL ストリーム（`generic`）、さらに HTTP Push（`POST /api/host/ingest`・`ingest-batch`）による常駐ボット／チャンネル連携に対応。
+  - **リアルタイム同期**: ローカルログを追跡するインクリメンタルなファイルテイラー（`jsonl-tailer`）に加え、スレッド駆動のセッション向けライブポーリングブリッジ／T3 スレッドアダプターを搭載。
+  - **Consumer（閲覧側）**: **1 行プロンプト（`/context.md`）** による任意エージェントからの参照、**読み取り専用 MCP**（stdio および Streamable HTTP `/mcp`：`peek_status` / `peek_recent_events` / `peek_diff_summary` / `peek_search`）、軽量 CLI（`watch`）、ミニマルなゲスト向け Web ビューアを用意。
+- **オンライン前提・クラウド永続化ゼロ・すぐ貼れる共有体験**:
+  - ローカルのホストサイドカー ＋ 差し替え可能な一時 HTTPS/WSS トンネル構成（Cloudflare Quick Tunnel を標準内蔵、`ngrok` / `bore` / 独自トンネル向けの `--tunnel-cmd` にも対応）。
+  - 中央サーバーへ履歴を永続保存しません。停止（`Ctrl-C` / `q` / Stop）や TTL 期限切れと同時にトンネルを閉じ、インメモリの一時添付ファイルも即座に破棄します。
+  - **ループバック限定のホスト管理ロックダウン**: 管理ルート（`/host`, `/api/host/*`）はループバック（`127.0.0.1`）専用に固定され、外部トンネル経由のヘッダーが付いたアクセスは自動で `403` 拒否されます。
+  - **ワンクリック Discord 共有 ＆ プライバシー安全な OGP カード**: Discord 向けの整形済み共有スニペットを 1 クリックでコピー可能。リンク展開時の OGP カードにも会話本文や秘密情報は一切含めません。
+- **4 段階の決定論的ホスト側リダクション（通常イベントで 5ms 未満目標）**:
+  1. **パス・ソースのブロックリスト**: `.env*`、`~/.ssh/**`、`*.pem`、`*.key`、各種認証ストア、システム／開発者プロンプト、個人メモリを送信前に除外。
+  2. **`.env` リテラル値マスカー**: 共有開始時にワークスペース内の `.env*` をローカル読み込みし、一致する秘密値の生文字列を `[REDACTED:ENV]` へ置換。
+  3. **シークレット・ローカルパス・PII スクラバー**: API キー（`sk-`, `ghp_`, `AIza`, `AKIA` など）、`Bearer` トークン、JWT、DB 接続文字列、秘密鍵、JSON/KV の `password`/`token`/`secret` フィールド、高エントロピー文字列、**ローカルホームパス（`/home/<user>`・`/Users/<user>`）の自動マスク**、およびオプションの PII マスクを実行。
+  4. **プロジェクションゲート**: `rawStdout` と `rawFileContent` は**デフォルト OFF**。共有中でも `Logs only`（`activity_only`）と `Full chat`（`activity_plus_chat`）をライブ切替できます。
+- **ボット向け履歴スライス・マルチスピーカー・サブエージェント・画像ポリシー**:
+  - **柔軟な切り出し（Cutoff）**: `from_now` / `all` / `last_n` / `since_event` / `time_window` に対応。長く続くボットチャットでも「さっき進めていた作業だけ」をきれいに共有できます。
+  - **マルチスピーカー ＆ サブエージェントの選択展開**: `human` / `agent` / `bot` / `subagent` の話者情報を保持。サブエージェントのトラックはデフォルトで要約のみに折りたたみ、見せたいトラックだけ個別に展開できます。
+  - **3 段階の画像・添付ポリシー**: `summary_only`（デフォルト・最も安全）、`per_item_approve`（画像ごとに 1 クリックで公開／非公開切替）、`auto_share`（サイドカーから一時配信・クラウド保存なし）。
+- **ホスト主導 ＆ エージェントフレンドリーな UX**:
+  - **ターミナル TUI が標準**（`m` Logs/Chat 切替、`a` 自動／手動承認切替、`t`/`T` プリセットまたは任意 TTL、`y`/`n` ノック承認、`d` Discord 共有文コピー、`c` URL コピー、`p` Web プレビュー、`q` 停止）に加え、必要時だけ開けるミニマルなホスト Web プレビューを搭載。
+  - **`--json` モード**: 自分のエージェントに共有の開始・設定・停止をそのまま任せられます。
+
+---
+
+## 動作要件
+
+- **Bun** `>= 1.1`（推奨）**または** **Node.js** `>= 22`（ネイティブ TypeScript 実行に対応。**ランタイム依存ゼロ**、`node:*` 標準モジュールのみ使用）。
+- オンライン共有用トンネル CLI（任意）: `cloudflared`（`bun run src/cli.ts tunnel install` または `--install-tunnel` でリポジトリ内の `.peekfeed/bin/cloudflared` へローカル導入可能）、または `--tunnel-cmd` で任意のトンネルツールを指定。
+- T3 ライブスレッド同期（任意・`--agent t3`）: T3 ACP ランタイムを指す環境変数 `T3_ACP_MCP_NODE`（必要に応じて `T3_ACP_MCP_ENTRYPOINT`）が必要です。
+
+---
+
+## クイックスタート
+
+### 1. ローカルデモを試す（ターミナル TUI ＋ Web プレビュー）
+
+```bash
+bun run share:demo
+```
+
+### 2. アカウント不要でオンライン共有する（Cloudflare Quick Tunnel）
+
+```bash
+bun run src/cli.ts share --agent claude --demo --tunnel cloudflare --install-tunnel --auto --ttl 30m
+```
+
+### 3. 実際の Claude Code / Codex CLI / 汎用 JSONL セッションを共有する
+
+```bash
+# Claude Code セッション（今から先の分だけ・手動ノック承認・TTL 90分）
+bun run src/cli.ts share \
+  --agent claude \
+  --session /path/to/session.jsonl \
+  --from-now \
+  --ttl 90m \
+  --tunnel cloudflare
+
+# エージェント委譲向けの構造化 JSON モード（TUI なし）
+bun run src/cli.ts share \
+  --agent claude \
+  --session /path/to/session.jsonl \
+  --auto \
+  --ttl 2h \
+  --tunnel cloudflare \
+  --json
+```
+
+### 4. T3 ライブスレッドをリアルタイム同期して共有する
+
+```bash
+bun run src/cli.ts share \
+  --agent t3 \
+  --thread "$THREAD_ID" \
+  --from-now \
+  --tunnel cloudflare
+```
+
+### 5. 任意のエージェントから接続する（読み取り専用）
+
+- **いちばん手軽な方法（任意のエージェントチャットに貼るだけ）**:
+  ```text
+  この共有セッションを読んで、いま何を作業しているか要約して: <share-url>/context.md
+  ```
+- **読み取り専用 MCP でライブ接続（Claude Code / Codex CLI / Cursor / Gemini CLI / OpenCode）**:
+  ```bash
+  bun run src/cli.ts mcp <share-url>
+  ```
+  または `POST <share-url>/mcp` へ直接接続（Streamable HTTP JSON-RPC 2.0、`Authorization: Bearer <guestToken>`）。
+  提供される読み取り専用ツール:
+  - `peek_status` — 現在のゴール、変更中ファイル、折りたたみ中のサブエージェント、カーソル位置
+  - `peek_recent_events` — `afterSeq` による差分取得に対応したリダクション済みイベント一覧
+  - `peek_diff_summary` — 触れているファイルとリダクション済み変更サマリー
+  - `peek_search` — リダクション済みイベントのキーワード検索
+- **ターミナル／JSONL ストリームで購読**:
+  ```bash
+  bun run src/cli.ts watch <share-url> --json
+  ```
+
+---
+
+## アーキテクチャ
+
+```text
+src/
+├── core/
+│   ├── model.ts        # SharedStream / StreamScope / DisclosureConfig / 話者・添付ファイル型定義
+│   ├── scope.ts        # from_now / all / last_n / since_event / time_window と repo/channel/speaker フィルタ
+│   ├── subagent.ts     # サブエージェント子トラック管理と折りたたみサマリー生成
+│   ├── admission.ts    # 手動ノック承認キューと自動承認のライブ切替
+│   └── stream.ts       # SharedStreamSession（TTL・ライブプレビュー・バックフィル・一時添付・Markdown ダイジェスト）
+├── security/
+│   ├── blocklist.ts    # Stage 1: 機密パス・認証情報・システム/開発者プロンプト・個人メモリのブロックリスト
+│   ├── env-masker.ts   # Stage 2: ワークスペース内 .env リテラル値マスカー
+│   ├── scrubber.ts     # Stage 3: シークレット・ローカルパス（/home/<user>, /Users/<user>）・JWT・接続文字列・高エントロピー・PII スクラバー
+│   └── projection.ts   # Stage 4: Logs-only/Full-chat ゲート・rawStdout 抑制・サブエージェントおよび画像ポリシー適用
+├── adapters/
+│   ├── claude.ts       # Claude Code JSONL パーサー ＆ ライブテイラー
+│   ├── codex.ts        # Codex CLI rollout JSONL パーサー ＆ ライブテイラー
+│   ├── generic.ts      # ハーネス非依存の標準 JSONL アダプター
+│   ├── jsonl-tailer.ts # ローテーション・途中行にも対応するインクリメンタルファイルテイラー
+│   └── live-sync.ts    # カーソル駆動のリアルタイムポーリングブリッジ（T3 スレッド／ライブソース同期）
+├── transport/
+│   ├── cloudflare.ts   # Cloudflare Quick Tunnel アダプター ＆ リポジトリ内バイナリ導入
+│   ├── command.ts      # 汎用 CLI トンネルアダプター（{port} テンプレート）
+│   └── types.ts        # 差し替え可能なトランスポート契約（ローカルトンネル／将来の E2E リレー）
+├── mcp/
+│   └── server.ts       # 読み取り専用 MCP サーバー（stdio ＆ Streamable HTTP JSON-RPC 2.0）
+├── server/
+│   └── http.ts         # ローカルホストサイドカー（REST / SSE / /mcp / /context.md / 安全な OGP / ループバック限定管理 API）
+├── web/
+│   ├── discord.ts      # 1 クリック Discord 共有フォーマッター ＆ プライバシー安全な OGP カード生成
+│   └── ui.ts           # ミニマルなホストプレビュー（1 クリック Discord 共有付き）＆ ゲスト読み取り専用ビューア
+├── tui/
+│   └── host-tui.ts     # 依存ゼロのホスト向けターミナル HUD
+└── cli.ts              # CLI エントリポイント（share / watch / mcp / tunnel install）
+```
+
+---
+
+## 開発・テスト
+
+セキュリティおよびリダクションのテストはすべて合成ダミーシークレットのみを使用し、実際の `.env` や認証ファイルは一切読み込みません。
+
+```bash
+bun test
+```
+
+## ドキュメント
+
+- [docs/SPEC-v0.md](docs/SPEC-v0.md) — v0 仕様書、セキュリティ境界、マイルストーン
+
+## ライセンス
+
+[MIT](LICENSE)

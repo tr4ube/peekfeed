@@ -52,6 +52,7 @@ export interface CreateStreamOptions {
   envLiterals?: readonly string[];
   blocklist?: BlocklistOptions;
   redactHighEntropy?: boolean;
+  workspaceRoot?: string;
   maxBufferedEvents?: number;
   clock?: () => number;
 }
@@ -159,6 +160,7 @@ export class SharedStreamSession {
       envLiterals: options.envLiterals,
       blocklist: options.blocklist,
       redactHighEntropy: options.redactHighEntropy,
+      workspaceRoot: options.workspaceRoot,
     });
     this.admission = new AdmissionController(this.clock, admissionMode);
     this.maxBufferedEvents = options.maxBufferedEvents ?? 2000;
@@ -502,16 +504,28 @@ export class SharedStreamSession {
     return this.searchHostPreviewEvents(query);
   }
 
+  redactForDisplay(text: string): string {
+    return this.pipeline.redactText(text, this.stream.disclosure);
+  }
+
   getHostPreviewStatus(): StreamStatusSnapshot {
     this.syncLifecycle();
     const now = this.clock();
     const remainingMs =
       this.stream.state === "active" ? Math.max(0, this.stream.expiresAt - now) : 0;
 
+    const safePublisher: StreamPublisher = {
+      kind: this.stream.publisher.kind,
+      agentVersion: this.stream.publisher.agentVersion,
+      sessionId: this.stream.publisher.sessionId
+        ? this.redactForDisplay(this.stream.publisher.sessionId)
+        : undefined,
+    };
+
     return {
       streamId: this.stream.id,
-      title: this.stream.title,
-      publisher: { ...this.stream.publisher },
+      title: this.stream.title ? this.redactForDisplay(this.stream.title) : undefined,
+      publisher: safePublisher,
       state: this.stream.state,
       admissionMode: this.stream.admissionMode,
       disclosure: { ...this.stream.disclosure },

@@ -12,9 +12,12 @@ export interface BlocklistOptions {
 
 const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
 
-const DEFAULT_DENY_PATTERNS: readonly string[] = [
+const ENV_DENY_PATTERNS: readonly string[] = [
   "**/.env",
   "**/.env.*",
+];
+
+const NON_ENV_DENY_PATTERNS: readonly string[] = [
   "**/.ssh/**",
   "**/*.pem",
   "**/*.key",
@@ -40,6 +43,11 @@ const DEFAULT_DENY_PATTERNS: readonly string[] = [
   "**/.gemini/**",
   "**/.claude/**",
   "**/.codex/**",
+  "**/.t3/**",
+  "**/antigravity-acp/**",
+  "**/handoffs/**",
+  "**/T3-CONTEXT.md",
+  "**/CLAUDE.local.md",
   "**/MEMORY.md",
   "**/memory/**",
 ];
@@ -96,13 +104,17 @@ function getBasename(normalizedPath: string): string {
 }
 
 export class PathSourceBlocklist {
-  private readonly compiledPatterns: RegExp[];
+  private readonly compiledEnvPatterns: RegExp[];
+  private readonly compiledStrictPatterns: RegExp[];
   private readonly allowEnvTemplates: boolean;
 
   constructor(options: BlocklistOptions = {}) {
     this.allowEnvTemplates = options.allowEnvTemplates ?? false;
-    const allPatterns = [...DEFAULT_DENY_PATTERNS, ...(options.extraDenyPatterns ?? [])];
-    this.compiledPatterns = allPatterns.map(globToRegExp);
+    this.compiledEnvPatterns = ENV_DENY_PATTERNS.map(globToRegExp);
+    this.compiledStrictPatterns = [
+      ...NON_ENV_DENY_PATTERNS,
+      ...(options.extraDenyPatterns ?? []),
+    ].map(globToRegExp);
   }
 
   isBlockedPath(filePath: string): boolean {
@@ -111,15 +123,48 @@ export class PathSourceBlocklist {
     }
     const candidate = normalizeCandidatePath(filePath);
     const basename = getBasename(candidate).toLowerCase();
+    const withLeadingSlash = candidate.startsWith("/") ? candidate : `/${candidate}`;
+
+    // Denied directories / non-env artifacts always take precedence over env template exemptions.
+    if (
+      this.compiledStrictPatterns.some(
+        (regex) => regex.test(candidate) || regex.test(withLeadingSlash),
+      )
+    ) {
+      return true;
+    }
 
     if (this.allowEnvTemplates && ENV_TEMPLATE_BASENAMES.has(basename)) {
       return false;
     }
 
-    const withLeadingSlash = candidate.startsWith("/") ? candidate : `/${candidate}`;
-    return this.compiledPatterns.some(
+    return this.compiledEnvPatterns.some(
       (regex) => regex.test(candidate) || regex.test(withLeadingSlash),
     );
+  }
+
+  /**
+   * Scans freeform command/tool strings for tokens referencing blocked paths or artifacts.
+   */
+  containsBlockedPathReference(text: string): boolean {
+    if (!text.trim()) {
+      return false;
+    }
+    const tokens = text.match(/[^\s"'`<>|;&()]+/g) ?? [];
+    for (const rawToken of tokens) {
+      const cleaned = rawToken.replace(/^[([{]+|[)\]},:;]+$/g, "");
+      if (cleaned && this.isBlockedPath(cleaned)) {
+        return true;
+      }
+      const eqIdx = cleaned.indexOf("=");
+      if (eqIdx > 0 && eqIdx < cleaned.length - 1) {
+        const rhs = cleaned.slice(eqIdx + 1);
+        if (rhs && this.isBlockedPath(rhs)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   checkEvent(event: RawAgentEvent): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
@@ -143,6 +188,9 @@ export class PathSourceBlocklist {
 
     if (event.kind === "tool_call") {
       if (event.filePath && this.isBlockedPath(event.filePath)) {
+        return { blocked: true, reason: "blocked_path" };
+      }
+      if (event.command && this.containsBlockedPathReference(event.command)) {
         return { blocked: true, reason: "blocked_path" };
       }
       return { blocked: false };
