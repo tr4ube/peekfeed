@@ -103,6 +103,17 @@ function getBasename(normalizedPath: string): string {
   return idx === -1 ? normalizedPath : normalizedPath.slice(idx + 1);
 }
 
+function stripT3WorktreePrefix(candidate: string): string {
+  // User git checkouts created by T3 live under `.t3/worktrees/<project>/<branch>/...`.
+  // Strip that outer worktree prefix so normal project files are not over-blocked by `**/.t3/**`,
+  // while still blocking traversal (`..`), nested `.t3/` directories, `.env`, `T3-CONTEXT.md`, etc.
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(candidate)) {
+    return candidate;
+  }
+  const match = /^(?:.*\/)?\.t3\/worktrees\/([^/]+(?:\/[^/]+)*)$/i.exec(candidate);
+  return match ? match[1]! : candidate;
+}
+
 export class PathSourceBlocklist {
   private readonly compiledEnvPatterns: RegExp[];
   private readonly compiledStrictPatterns: RegExp[];
@@ -121,7 +132,7 @@ export class PathSourceBlocklist {
     if (!filePath.trim()) {
       return false;
     }
-    const candidate = normalizeCandidatePath(filePath);
+    const candidate = stripT3WorktreePrefix(normalizeCandidatePath(filePath));
     const basename = getBasename(candidate).toLowerCase();
     const withLeadingSlash = candidate.startsWith("/") ? candidate : `/${candidate}`;
 

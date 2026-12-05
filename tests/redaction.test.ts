@@ -415,4 +415,13 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
       expect(res.event.payload.filePath).toContain("[REDACTED:EMAIL]");
     }
   });
+
+  test("allows project files under .t3/worktrees while still blocking internal .t3 metadata, traversal, and secrets", () => {
+    const blocklist = new PathSourceBlocklist();
+    expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/myrepo/feat-demo/src/app.ts")).toBe(false);
+    expect(blocklist.isBlockedPath("/home/alice/.t3/userdata/providers/auth.json")).toBe(true);
+    expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/myrepo/feat-demo/.env")).toBe(true);
+    expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/myrepo/feat-demo/T3-CONTEXT.md")).toBe(true);
+    expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/../userdata/providers/state.json")).toBe(true);
+  });
 });

@@ -398,4 +398,52 @@ describe("T3ThreadAdapter", () => {
       stop();
     }
   });
+
+  test("parses real-world T3 file_change, subagent, and text-formatted command_execution items while skipping Workspace ready", () => {
+    const events = parseT3ThreadItems([
+      threadItem(0, { type: "command_execution", title: "Workspace ready", text: "$ Preparing workspace" }),
+      threadItem(1, {
+        type: "command_execution",
+        title: "Ran command",
+        text: "$ bun test src/app.test.ts\nCommand exited with code 0.\n\nCommand output:\n2 pass",
+      }),
+      threadItem(2, {
+        type: "file_change",
+        title: "Changed files",
+        text: "/home/alice/.t3/worktrees/repo/feat/src/widget.ts\n--- /dev/null\n+++ /home/alice/.t3/worktrees/repo/feat/src/widget.ts\n@@ -0,0 +1 @@\n+export const x = 1;",
+      }),
+      threadItem(3, {
+        type: "subagent",
+        subagentId: "node:child-1",
+        title: "Implement widget (Sol)",
+        status: "completed",
+        text: "Widget implemented and verified.\nMore details...",
+      }),
+      threadItem(4, {
+        type: "dynamic_tool",
+        title: "Read /home/alice/.t3/userdata/providers/antigravity/antigravity-acp/brain/step/media_0.png",
+        text: '{"toolName":"Read","input":{"Path":"/home/alice/.t3/userdata/providers/antigravity/antigravity-acp/brain/step/media_0.png"}}',
+      }),
+    ]);
+
+    expect(events).toMatchObject([
+      {
+        kind: "tool_call",
+        command: "bun test src/app.test.ts",
+        rawStdout: expect.stringContaining("Command exited with code 0"),
+      },
+      {
+        kind: "file_change",
+        filePath: "/home/alice/.t3/worktrees/repo/feat/src/widget.ts",
+        changeType: "create",
+      },
+      {
+        kind: "subagent_event",
+        childId: "node:child-1",
+        title: "Implement widget (Sol)",
+        status: "done",
+        summary: "Widget implemented and verified.",
+      },
+    ]);
+  });
 });

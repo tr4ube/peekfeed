@@ -121,9 +121,21 @@ function parseItem(item: T3ThreadItem): RawAgentEvent | undefined {
     }
     case "dynamic_tool":
     case "command_execution": {
-      const payload = asRecord(decodeJson(item.payload));
+      if (item.type === "command_execution" && /^workspace ready\.?$/i.test((item.title ?? "").trim())) {
+        return;
+      }
+      const payload = asRecord(decodeJson(item.payload)) ?? asRecord(decodeJson(item.text));
       const input = decodeJson(item.input ?? payload?.input);
       const args = asRecord(input);
+      let commandFromText: string | undefined;
+      let stdoutFromText: string | undefined;
+      if (item.type === "command_execution" && typeof item.text === "string") {
+        const lines = item.text.split(/\r?\n/);
+        if (lines[0]?.startsWith("$ ")) {
+          commandFromText = lines[0].slice(2).trim() || undefined;
+          stdoutFromText = lines.slice(1).join("\n").trim() || undefined;
+        }
+      }
       const toolName =
         nonEmptyString(item.toolName ?? item.name ?? payload?.toolName ?? payload?.name ?? args?.toolName) ??
         item.type;
@@ -131,9 +143,20 @@ function parseItem(item: T3ThreadItem): RawAgentEvent | undefined {
         nonEmptyString(item.summary ?? payload?.summary ?? args?.summary ?? args?.description ?? item.title) ??
         toolName;
       const filePath = nonEmptyString(args?.filePath ?? args?.file_path ?? args?.path ?? args?.Path);
-      const command = nonEmptyString(item.command ?? payload?.command ?? args?.command ?? args?.CommandLine);
-      const output = item.output ?? payload?.output ?? item.aggregatedOutput ?? payload?.aggregatedOutput;
-      const references = [toolName, summary, item.title, item.text, filePath, command, serialize(input)];
+      const command = nonEmptyString(
+        item.command ?? payload?.command ?? args?.command ?? args?.CommandLine ?? commandFromText,
+      );
+      const output =
+        item.output ?? payload?.output ?? item.aggregatedOutput ?? payload?.aggregatedOutput ?? stdoutFromText;
+      const references = [
+        toolName,
+        summary,
+        item.title,
+        filePath,
+        command,
+        serialize(input),
+        item.type === "dynamic_tool" && !payload ? item.text : undefined,
+      ];
       if (referencesBlockedArtifact(references)) {
         return;
       }
@@ -145,6 +168,47 @@ function parseItem(item: T3ThreadItem): RawAgentEvent | undefined {
         filePath,
         command,
         rawStdout: serialize(output),
+      };
+    }
+    case "file_change": {
+      const text = typeof item.text === "string" ? item.text : "";
+      const firstLine = text.split(/\r?\n/, 1)[0]?.trim();
+      const filePath = nonEmptyString(item.filePath ?? firstLine);
+      if (!filePath || referencesBlockedArtifact([filePath, item.title])) {
+        return;
+      }
+      const changeType = text.includes("--- /dev/null")
+        ? "create"
+        : text.includes("+++ /dev/null")
+          ? "delete"
+          : "modify";
+      return {
+        ...base,
+        kind: "file_change",
+        filePath,
+        changeType,
+        diffPatch: text.includes("\n") ? text : undefined,
+      };
+    }
+    case "subagent": {
+      const title = nonEmptyString(item.title) ?? "Subagent";
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if (referencesBlockedArtifact([title])) {
+        return;
+      }
+      const firstLine = text.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
+      const summary = firstLine ? (firstLine.length > 220 ? `${firstLine.slice(0, 217)}...` : firstLine) : title;
+      const status =
+        item.status === "completed" ? "done" : item.status === "failed" ? "failed" : "running";
+      return {
+        ...base,
+        kind: "subagent_event",
+        parentEventId: nonEmptyString(item.runId) ?? item.itemId,
+        childId: nonEmptyString(item.subagentId) ?? item.itemId,
+        title,
+        status,
+        summary,
+        rawTranscript: text || undefined,
       };
     }
   }
