@@ -14,19 +14,17 @@
 
 ## 主な特徴
 
-- **Any Publisher → Any Consumer（完全読み取り専用）**:
-  - **Publisher（配信側）**: Claude Code（`claude`）、Codex CLI（`codex`）、T3 ライブスレッド（`t3`）、汎用 JSONL ストリーム（`generic`）、さらに HTTP Push（`POST /api/host/ingest`・`ingest-batch`）による常駐ボット／チャンネル連携に対応。
-  - **リアルタイム同期**: ローカルログを追跡するインクリメンタルなファイルテイラー（`jsonl-tailer`）に加え、スレッド駆動のセッション向けライブポーリングブリッジ／T3 スレッドアダプターを搭載。
-  - **Consumer（閲覧側）**: **1 行プロンプト（`/context.md`）** による任意エージェントからの参照、**読み取り専用 MCP**（stdio および Streamable HTTP `/mcp`：`peek_status` / `peek_recent_events` / `peek_diff_summary` / `peek_search`）、軽量 CLI（`watch`）、ゲスト向け Web ビューアを用意。
+- **Any Consumer（読み取り専用）** — エージェントは `/context.md`、MCP（stdio または Streamable HTTP）、`/api/stream/events` から参照できます。人はゲスト向け Web ビューアで閲覧できます。
+- **Pluggable Publisher（配信元を差し替え可能）** — 共通の HTTP Push と JSONL 取り込みに対応し、軽量アダプターで Claude Code／Codex CLI のセッションログ、汎用 JSONL、T3 の Push とスレッドポーリングを扱えます。
 - **オンライン前提・クラウド永続化ゼロ・すぐ貼れる共有体験**:
-  - ローカルのホストサイドカー ＋ 差し替え可能な一時 HTTPS/WSS トンネル構成（Cloudflare Quick Tunnel を標準内蔵、`ngrok` / `bore` / 独自トンネル向けの `--tunnel-cmd` にも対応）。
+  - ローカルのホストサイドカー ＋ 差し替え可能な一時 HTTPS/WSS トンネル構成（Cloudflare Quick Tunnel を標準内蔵、独自トンネル向けの `--tunnel-cmd` にも対応）。
   - 中央サーバーへ履歴を永続保存しません。停止（`Ctrl-C` / `q` / Stop）や TTL 期限切れと同時にトンネルを閉じ、インメモリの一時添付ファイルも即座に破棄します。
   - **ループバック限定のホスト管理ロックダウン**: 管理ルート（`/host`, `/api/host/*`）はループバック（`127.0.0.1`）専用に固定され、外部トンネル経由のヘッダーが付いたアクセスは自動で `403` 拒否されます。
   - **ワンクリック Discord 共有 ＆ プライバシー安全な OGP カード**: Discord 向けの整形済み共有スニペットを 1 クリックでコピー可能。リンク展開時の OGP カードにも会話本文や秘密情報は一切含めません。
 - **4 段階の決定論的ホスト側リダクション（通常イベントで 5ms 未満目標）**:
   1. **パス・ソースのブロックリスト**: `.env*`、`~/.ssh/**`、`*.pem`、`*.key`、各種認証ストア、システム／開発者プロンプト、個人メモリを送信前に除外。
   2. **`.env` リテラル値マスカー**: 共有開始時にワークスペース内の `.env*` をローカル読み込みし、一致する秘密値の生文字列を `[REDACTED:ENV]` へ置換。
-  3. **シークレット・ローカルパス・PII スクラバー**: API キー（`sk-`, `ghp_`, `AIza`, `AKIA` など）、`Bearer` トークン、JWT、DB 接続文字列、秘密鍵、JSON/KV の `password`/`token`/`secret` フィールド、高エントロピー文字列、**ローカルホームパス（`/home/<user>`・`/Users/<user>`）の自動マスク**、およびオプションの PII マスクを実行。
+  3. **シークレット・ローカルパス・PII スクラバー**: API キー（`sk-`, `ghp_`, `AIza`, `AKIA` など）、`Bearer` トークン、JWT、DB 接続文字列、秘密鍵、JSON/KV の `password`/`token`/`secret` フィールド、高エントロピー文字列、**ローカルホームパスの自動マスク**、およびオプションの PII マスクを実行。
   4. **プロジェクションゲート**: `rawStdout` と `rawFileContent` は**デフォルト OFF**。サーバーはホストが設定した公開範囲を適用します。
 - **ボット向け履歴スライス・マルチスピーカー・サブエージェント・画像ポリシー**:
   - **柔軟な切り出し（Cutoff）**: `from_now` / `all` / `last_n` / `since_event` / `time_window` に対応。長く続くボットチャットでも「さっき進めていた作業だけ」をきれいに共有できます。
@@ -42,9 +40,15 @@
 
 - **Bun** `>= 1.1`（推奨）**または** **Node.js** `>= 22`（ネイティブ TypeScript 実行に対応。**ランタイム依存ゼロ**、`node:*` 標準モジュールのみ使用）。
 - オンライン共有用トンネル CLI（任意）: `cloudflared`（`bun run src/cli.ts tunnel install` または `--install-tunnel` でリポジトリ内の `.peekfeed/bin/cloudflared` へローカル導入可能）、または `--tunnel-cmd` で任意のトンネルツールを指定。
-- T3 ライブスレッド同期（任意・`--agent t3`）: T3 ACP ランタイムを指す環境変数 `T3_ACP_MCP_NODE`（必要に応じて `T3_ACP_MCP_ENTRYPOINT`）が必要です。
+- T3 スレッドポーリング（任意・`--agent t3 --source poll`）: T3 ACP ランタイムを指す環境変数 `T3_ACP_MCP_NODE`（必要に応じて `T3_ACP_MCP_ENTRYPOINT`）が必要です。
 
 ---
+
+## 5 秒で開始（5-Second Start）
+
+- **ブラウザーでワンクリック共有（引数ゼロ）** — `bun run src/cli.ts` を実行するだけでローカル専用（`127.0.0.1`）のセッション選択サーバーが起動し、ブラウザーで開けるトークン付きローカル URL を表示します。開いて対象のセッション（または T3 Push 受信／デモ）を 1 クリックで共有開始し、そのまま Discord 用テキストをコピーできます。
+- **ワークスペース自動検出 CLI** — `bun run src/cli.ts share` だけで、今いるフォルダ（`cwd`）の最新セッションを自動検出して共有を開始します。
+- **デスクトップアプリ／AI に貼るだけ** — デスクトップアプリや CLI のエージェントに [peekfeed 共有スキル](skills/peekfeed-share/SKILL.md)（またはこのリポジトリ URL）を渡して「このセッションを peekfeed で共有して」と伝えるだけで始められます。
 
 ## クイックスタート
 
@@ -66,7 +70,7 @@ bun run src/cli.ts share --agent claude --demo --tunnel cloudflare --install-tun
 # Claude Code セッション（今から先の分だけ・手動ノック承認・TTL 90分）
 bun run src/cli.ts share \
   --agent claude \
-  --session /path/to/session.jsonl \
+  --session session.jsonl \
   --from-now \
   --ttl 90m \
   --tunnel cloudflare
@@ -74,7 +78,7 @@ bun run src/cli.ts share \
 # エージェント委譲向けの構造化 JSON モード（TUI なし）
 bun run src/cli.ts share \
   --agent claude \
-  --session /path/to/session.jsonl \
+  --session session.jsonl \
   --auto \
   --ttl 2h \
   --tunnel cloudflare \
@@ -91,13 +95,26 @@ bun run src/cli.ts share \
   --tunnel cloudflare
 ```
 
-### 5. 任意のエージェントから接続する（読み取り専用）
+### 5. T3 イベントを外部から Push する
+
+1 つ目のターミナルで共有を開始し、同じディレクトリを開いた別のターミナルから、T3 スレッドのページを取得するたびに送信します。
+
+```bash
+# Host terminal
+bun run src/cli.ts share --agent t3 --source ingest --auto --tunnel cloudflare --json
+# Publisher terminal
+bun run src/cli.ts ingest t3 --file thread-page.json
+```
+
+`ingest t3` は標準入力からも JSON を受け取ります。ローカルのホスト情報を使い、ホスト認証が必要なループバック専用の `POST /api/host/ingest/t3` にページを送信します。起動時の JSON と `.peekfeed/host.json` は手元だけで扱ってください。汎用の配信元は `POST /api/host/ingest` に正規化済みイベント 1 件または `events` 配列を送信できます。
+
+### 6. 任意のエージェントから接続する（読み取り専用）
 
 - **いちばん手軽な方法（任意のエージェントチャットに貼るだけ）**:
   ```text
   この共有セッションを読んで、いま何を作業しているか要約して: <share-url>/context.md
   ```
-- **読み取り専用 MCP でライブ接続（Claude Code / Codex CLI / Cursor / Gemini CLI / OpenCode）**:
+- **読み取り専用 MCP でライブ接続**:
   ```bash
   bun run src/cli.ts mcp <share-url>
   ```
@@ -111,6 +128,7 @@ bun run src/cli.ts share \
   ```bash
   bun run src/cli.ts watch <share-url> --json
   ```
+- **1 秒未満の更新に対応する HTTP ロングポーリング** — ゲストとして `GET /api/stream/events?afterSeq=<cursor>&waitMs=500` にアクセスします。取得できるイベントがあれば即時に返し、最新位置まで取得済みなら新しいイベントかタイムアウトを待ちます。次のリクエストにはレスポンスの `nextCursor` を使ってください。`waitMs` の上限は 25 秒です。
 
 ---
 
@@ -147,7 +165,7 @@ src/
 ├── security/
 │   ├── blocklist.ts    # Stage 1: 機密パス・認証情報・システム/開発者プロンプト・個人メモリのブロックリスト
 │   ├── env-masker.ts   # Stage 2: ワークスペース内 .env リテラル値マスカー
-│   ├── scrubber.ts     # Stage 3: シークレット・ローカルパス（/home/<user>, /Users/<user>）・JWT・接続文字列・高エントロピー・PII スクラバー
+│   ├── scrubber.ts     # Stage 3: シークレット・ローカルパス・JWT・接続文字列・高エントロピー・PII スクラバー
 │   └── projection.ts   # Stage 4: 3 モードの公開範囲・rawStdout 抑制・サブエージェントおよび画像ポリシー適用
 ├── adapters/
 │   ├── claude.ts       # Claude Code JSONL パーサー ＆ ライブテイラー
@@ -169,7 +187,7 @@ src/
 │   └── ui.ts           # ミニマルなホストプレビュー（1 クリック Discord 共有付き）＆ ゲスト読み取り専用ビューア
 ├── tui/
 │   └── host-tui.ts     # 依存ゼロのホスト向けターミナル HUD
-└── cli.ts              # CLI エントリポイント（share / watch / mcp / tunnel install）
+└── cli.ts              # CLI エントリポイント（share / ingest t3 / watch / mcp / tunnel install）
 ```
 
 ---

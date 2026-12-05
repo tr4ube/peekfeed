@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
+import { discoverSessions, pickBestWorkspaceSession } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
@@ -20,9 +21,14 @@ import { SharedStreamSession } from "./core/stream.ts";
 import { RemoteHttpStreamClient, serveMcpOverStdio } from "./mcp/server.ts";
 import { loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
 import {
+  DEFAULT_HOST_FILE,
+  publishHostMetadata,
+} from "./server/host-meta.ts";
+import {
   parseFlexibleDurationMs,
   PeekfeedSidecarServer,
 } from "./server/http.ts";
+import { PeekfeedLauncherServer } from "./server/launcher.ts";
 import {
   CloudflareTunnelAdapter,
   CommandTunnelAdapter,
@@ -32,6 +38,7 @@ import {
 } from "./transport/index.ts";
 import { HostTerminalTui } from "./tui/host-tui.ts";
 import { formatDiscordShareMessage } from "./web/discord.ts";
+import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
 
 export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TTL_MS): number {
   if (!input) {
@@ -46,8 +53,18 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
+const TRUSTED_PEEKFEED_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
 export function parseCliArgs(argv: string[]): ParsedArgs {
-  const [command = "help", ...rest] = argv;
+  if (argv.length === 0) {
+    return { command: "picker", positionals: [], flags: {} };
+  }
+  if (argv.includes("-h") || argv.includes("--help") || argv[0] === "help") {
+    return { command: "help", positionals: [], flags: {} };
+  }
+  const first = argv[0]!;
+  const command = first.startsWith("--") ? "picker" : first;
+  const rest = first.startsWith("--") ? argv : argv.slice(1);
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
 
@@ -75,12 +92,31 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   return { command, positionals, flags };
 }
 
+function getStringFlag(
+  flags: Record<string, string | boolean>,
+  key: string,
+): string | undefined {
+  const value = flags[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === true || value.trim().length === 0) {
+    throw new Error(`Missing value for --${key}`);
+  }
+  return value;
+}
+
 function printHelp(): void {
   console.log(`peekfeed (working name) — Read-only live sharing for any AI coding agent
 
 Commands:
-  peekfeed share --agent claude|codex|t3|generic [options]
-    --session <path>        Path to session .jsonl file (optional with --demo)
+  peekfeed [--port <port>] [--workspace <dir>] [--json]
+    Open the local 1-click Session Picker UI (127.0.0.1 only) to pick a running session
+    or start T3 push-ingest / demo sharing without CLI flags.
+
+  peekfeed share [--agent claude|codex|t3|generic] [options]
+    With no --agent/--session, auto-detects the most recent session for this workspace.
+    --session <path>        Path to session .jsonl file (optional with auto-detect or --demo)
     --thread <threadId>     T3 Code thread ID (optional with --source ingest)
     --source poll|ingest    T3 event source (default: poll)
     --env <environmentId>   Optional T3 environment ID (--agent t3)
@@ -167,57 +203,10 @@ async function knockAndWaitForApproval(
   }
 }
 
-const DEFAULT_HOST_FILE = ".peekfeed/host.json";
-
-function publishHostMetadata(metadata: {
-  localUrl: string;
-  hostToken: string;
-  ingestUrl: string;
-  t3IngestUrl: string;
-  shareUrl: string;
-  startedAt: number;
-}): () => void {
-  const directory = resolve(process.cwd(), ".peekfeed");
-  const hostMetaPath = resolve(process.cwd(), DEFAULT_HOST_FILE);
-  try {
-    const existingDir = lstatSync(directory);
-    if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
-      throw new Error(`Refusing to write host metadata into non-directory or symlink: ${directory}`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      throw err;
-    }
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-  }
-  const temporaryDirectory = mkdtempSync(resolve(directory, "host-"));
-  let publishedIno: number | undefined;
-  try {
-    const temporaryFile = resolve(temporaryDirectory, "host.json");
-    writeFileSync(temporaryFile, `${JSON.stringify(metadata)}\n`, { mode: 0o600 });
-    chmodSync(temporaryFile, 0o600);
-    publishedIno = lstatSync(temporaryFile).ino;
-    renameSync(temporaryFile, hostMetaPath);
-  } finally {
-    rmSync(temporaryDirectory, { recursive: true, force: true });
-  }
-  return () => {
-    try {
-      const stat = lstatSync(hostMetaPath);
-      if (publishedIno !== undefined && stat.ino !== publishedIno) {
-        return;
-      }
-      const current = JSON.parse(readFileSync(hostMetaPath, "utf8"));
-      if (current?.hostToken === metadata.hostToken) rmSync(hostMetaPath, { force: true });
-    } catch {
-      // A removed, replaced, or unreadable file is no longer managed by this share.
-    }
-  };
-}
-
 async function runShare(flags: Record<string, string | boolean>): Promise<void> {
-  const agent = typeof flags.agent === "string" ? flags.agent : "claude";
-  const levelFlag = flags.level ?? "all";
+  const explicitAgent = getStringFlag(flags, "agent");
+  let agent = explicitAgent ?? "claude";
+  const levelFlag = getStringFlag(flags, "level") ?? "all";
   let level: DisclosureLevel;
   switch (levelFlag) {
     case "all":
@@ -236,27 +225,52 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       throw new Error("Invalid --level. Choose all, chat_only, or activity.");
   }
   const admissionMode: AdmissionMode = flags.auto === true ? "auto" : "manual";
-  const ttlMs = parseDurationMs(typeof flags.ttl === "string" ? flags.ttl : undefined);
-  const port = typeof flags.port === "string" ? Number(flags.port) : 0;
-  const workspaceDir = resolve(
-    typeof flags.workspace === "string" ? flags.workspace : process.cwd(),
-  );
+  const ttlMs = parseDurationMs(getStringFlag(flags, "ttl"));
+  const portFlag = getStringFlag(flags, "port");
+  const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const workspaceFlag = getStringFlag(flags, "workspace");
+  const workspaceDir = resolve(workspaceFlag ?? process.cwd());
   const shareAll = flags.all === true;
   const isDemo = flags.demo === true;
   const jsonOutput = flags.json === true;
   const disableTui = flags["no-tui"] === true || jsonOutput;
-  const sessionPath = typeof flags.session === "string" ? resolve(flags.session) : undefined;
-  const threadId = typeof flags.thread === "string" ? flags.thread : undefined;
-  const source = flags.source ?? "poll";
+  const sessionFlag = getStringFlag(flags, "session");
+  let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
+  let autoTitle: string | undefined;
+  const threadId = getStringFlag(flags, "thread");
+  const titleFlag = getStringFlag(flags, "title");
+  const environmentId = getStringFlag(flags, "env");
+  const pollMsFlag = getStringFlag(flags, "poll-ms");
+  const pollMs = pollMsFlag !== undefined ? Number(pollMsFlag) : undefined;
+  const tunnelMode = getStringFlag(flags, "tunnel") ?? "none";
+  const tunnelCmd = getStringFlag(flags, "tunnel-cmd");
+  const installTunnel = flags["install-tunnel"] === true;
+  const source = getStringFlag(flags, "source") ?? "poll";
   if (source !== "poll" && (source !== "ingest" || agent !== "t3")) {
     throw new Error("Use --source poll or --source ingest with --agent t3.");
   }
   const t3Push = agent === "t3" && source === "ingest";
-  const environmentId = typeof flags.env === "string" ? flags.env : undefined;
-  const pollMs = typeof flags["poll-ms"] === "string" ? Number(flags["poll-ms"]) : undefined;
-  const tunnelMode = typeof flags.tunnel === "string" ? flags.tunnel : "none";
-  const tunnelCmd = typeof flags["tunnel-cmd"] === "string" ? flags["tunnel-cmd"] : undefined;
-  const installTunnel = flags["install-tunnel"] === true;
+
+  // Zero-arg workspace auto-detection when no explicit session/thread/demo is given.
+  if (!isDemo && !sessionPath && !threadId && !t3Push && agent !== "t3") {
+    const discovered = await discoverSessions({
+      workspaceDir,
+      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+    });
+    const candidates = explicitAgent
+      ? discovered.filter((s) => s.agent === explicitAgent)
+      : discovered;
+    const best = pickBestWorkspaceSession(candidates);
+    if (best) {
+      agent = best.agent;
+      sessionPath = best.sourceLocation;
+      autoTitle = best.title;
+    } else if (!explicitAgent) {
+      throw new Error(
+        `No active session found for workspace "${basename(workspaceDir)}". Run \`bun run src/cli.ts\` to open the 1-click Session Picker, or pass --session <path> / --demo.`,
+      );
+    }
+  }
 
   const now = Date.now();
   const envLiterals = loadEnvLiteralsFromDirectory(workspaceDir);
@@ -269,7 +283,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   }
 
   const session = new SharedStreamSession({
-    title: typeof flags.title === "string" ? flags.title : `${agent} live session`,
+    title: titleFlag ?? (autoTitle ?? `${agent} live session`),
     publisher: { kind: publisherKind, sessionId: safeSessionId },
     scope: {
       kind: "session",
@@ -310,14 +324,18 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
       transportHandle = await adapter.start({ localPort: started.port, streamId: session.id });
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
-      let binaryPath = resolveCloudflaredBinary({ workspaceDir });
+      // Never auto-execute cloudflared from an untrusted target --workspace directory.
+      let binaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
       if (!binaryPath && installTunnel) {
         binaryPath = await ensureCloudflaredBinary({
-          workspaceDir,
+          workspaceDir: TRUSTED_PEEKFEED_ROOT,
           onLog: (m) => console.error(m),
         });
       }
-      const adapter = new CloudflareTunnelAdapter({ binaryPath, workspaceDir });
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath,
+        workspaceDir: TRUSTED_PEEKFEED_ROOT,
+      });
       transportHandle = await adapter.start({ localPort: started.port, streamId: session.id });
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
@@ -580,8 +598,8 @@ async function runWatch(
   if (!shareUrl) {
     throw new Error("Usage: peekfeed watch <share-url>");
   }
-  const guestName = typeof flags.name === "string" ? flags.name : "CLI Watcher";
-  const agentName = typeof flags.agent === "string" ? flags.agent : "peekfeed-cli";
+  const guestName = getStringFlag(flags, "name") ?? "CLI Watcher";
+  const agentName = getStringFlag(flags, "agent") ?? "peekfeed-cli";
   const asJson = flags.json === true;
 
   const { guestToken } = await knockAndWaitForApproval(shareUrl, guestName, agentName, (m) =>
@@ -613,9 +631,9 @@ async function runMcp(
   if (!shareUrl) {
     throw new Error("Usage: peekfeed mcp <share-url>");
   }
-  const guestName = typeof flags.name === "string" ? flags.name : "MCP Agent";
-  const agentName = typeof flags.agent === "string" ? flags.agent : "mcp-client";
-  let guestToken = typeof flags.token === "string" ? flags.token : undefined;
+  const guestName = getStringFlag(flags, "name") ?? "MCP Agent";
+  const agentName = getStringFlag(flags, "agent") ?? "mcp-client";
+  let guestToken = getStringFlag(flags, "token");
 
   if (!guestToken) {
     const approved = await knockAndWaitForApproval(shareUrl, guestName, agentName, (m) =>
@@ -629,9 +647,57 @@ async function runMcp(
   serveMcpOverStdio(client);
 }
 
+async function runPicker(flags: Record<string, string | boolean>): Promise<void> {
+  const workspaceDir = resolve(getStringFlag(flags, "workspace") ?? process.cwd());
+  const portFlag = getStringFlag(flags, "port");
+  const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const jsonOutput = flags.json === true;
+  // Never auto-execute cloudflared from an untrusted --workspace directory.
+  const tunnelBinaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
+  const launcher = new PeekfeedLauncherServer({
+    workspaceDir,
+    port,
+    tunnelBinaryPath,
+    discoverOptions: {
+      workspaceDir,
+      includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
+    },
+    renderHtml: renderLauncherPickerHtml,
+  });
+
+  const started = await launcher.start();
+  if (jsonOutput) {
+    console.log(
+      JSON.stringify({
+        pickerUrl: started.launcherUrl,
+        launcherUrl: started.launcherUrl,
+        localUrl: started.localUrl,
+        port: started.port,
+        workspaceDir: basename(workspaceDir),
+        tunnelAvailable: Boolean(tunnelBinaryPath),
+      }),
+    );
+  } else {
+    console.log(`\npeekfeed — Local Session Picker (127.0.0.1 only)`);
+    console.log(`  Open in browser: ${started.launcherUrl}`);
+    console.log(`  Workspace:       ${basename(workspaceDir)}`);
+    console.log(`  Online tunnel:   ${tunnelBinaryPath ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
+    console.log(`  Press Ctrl+C to stop.\n`);
+  }
+
+  const shutdown = async () => {
+    await launcher.close();
+    process.exit(0);
+  };
+  process.once("SIGINT", () => void shutdown());
+  process.once("SIGTERM", () => void shutdown());
+}
+
 async function main(): Promise<void> {
   const { command, positionals, flags } = parseCliArgs(process.argv.slice(2));
-  if (command === "share") {
+  if (command === "picker" || command === "open") {
+    await runPicker(flags);
+  } else if (command === "share") {
     await runShare(flags);
   } else if (command === "ingest" && positionals[0] === "t3") {
     await runT3Ingest(flags);
@@ -641,7 +707,7 @@ async function main(): Promise<void> {
     await runMcp(positionals[0], flags);
   } else if (command === "tunnel" && positionals[0] === "install") {
     const bin = await ensureCloudflaredBinary({
-      workspaceDir: process.cwd(),
+      workspaceDir: TRUSTED_PEEKFEED_ROOT,
       onLog: (m) => console.log(m),
     });
     console.log(`Installed: ${bin}`);

@@ -1,4 +1,4 @@
-import { openSync, closeSync, readSync, statSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher } from "node:fs";
 
 export interface JsonlTailerOptions {
   /** Start reading from byte 0 ("start") or current EOF ("end"). Defaults to "end". */
@@ -10,12 +10,15 @@ export interface JsonlTailerOptions {
 /**
  * Tails a newline-delimited JSON file incrementally, handling partial line writes,
  * file truncation, and platforms where fs.watch events may coalesce.
+ * Pins file identity (dev/ino) and refuses symlinks to prevent live TOCTOU file swaps.
  */
 export class JsonlFileTailer {
   private readonly filePath: string;
   private readonly pollIntervalMs: number;
   private offset = 0;
   private remainder = "";
+  private pinnedDev?: number;
+  private pinnedIno?: number;
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
@@ -23,12 +26,17 @@ export class JsonlFileTailer {
   constructor(filePath: string, options: JsonlTailerOptions = {}) {
     this.filePath = filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
-    if (options.startFrom !== "start") {
-      try {
-        this.offset = statSync(filePath).size;
-      } catch {
-        this.offset = 0;
+    try {
+      const st = lstatSync(filePath);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        this.pinnedDev = st.dev;
+        this.pinnedIno = st.ino;
+        if (options.startFrom !== "start") {
+          this.offset = st.size;
+        }
       }
+    } catch {
+      this.offset = 0;
     }
   }
 
@@ -40,7 +48,20 @@ export class JsonlFileTailer {
         return;
       }
       try {
-        const stats = statSync(this.filePath);
+        const stats = lstatSync(this.filePath);
+        if (stats.isSymbolicLink() || !stats.isFile()) {
+          this.stop();
+          onError?.(new Error("Source file became a symlink or non-file; stopped tailing"));
+          return;
+        }
+        if (this.pinnedIno === undefined) {
+          this.pinnedDev = stats.dev;
+          this.pinnedIno = stats.ino;
+        } else if (stats.ino !== this.pinnedIno || stats.dev !== this.pinnedDev) {
+          this.stop();
+          onError?.(new Error("Source file identity changed during live tailing; stopped for safety"));
+          return;
+        }
         if (stats.size < this.offset) {
           // File rotated or truncated
           this.offset = 0;
@@ -55,6 +76,12 @@ export class JsonlFileTailer {
         const fd = openSync(this.filePath, "r");
         let bytesRead = 0;
         try {
+          const fdStat = fstatSync(fd);
+          if (!fdStat.isFile() || fdStat.ino !== this.pinnedIno || fdStat.dev !== this.pinnedDev) {
+            this.stop();
+            onError?.(new Error("Source file descriptor mismatch during live tailing; stopped for safety"));
+            return;
+          }
           bytesRead = readSync(fd, buffer, 0, bytesToRead, this.offset);
         } finally {
           closeSync(fd);
