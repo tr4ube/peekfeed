@@ -10,37 +10,50 @@ function escapeAttr(value: string): string {
 
 const POLISHED_BASE_CSS = `
 :root {
-  --bg: #08090B;
-  --surface: #111318;
-  --surface-2: #171A21;
-  --surface-3: #1E222B;
-  --glass: rgba(14, 16, 21, 0.84);
-  --line: rgba(255, 255, 255, 0.072);
-  --line-strong: rgba(255, 255, 255, 0.14);
-  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --text: #F2F4F8;
-  --text-2: #9AA1AE;
-  --text-3: #636B78;
-  --live: #34D399;
-  --live-bg: rgba(52, 211, 153, 0.12);
-  --amber: #FBBF24;
-  --amber-bg: rgba(251, 191, 36, 0.12);
-  --danger: #F87171;
-  --danger-bg: rgba(248, 113, 113, 0.12);
-  --sky: #38BDF8;
-  --sky-bg: rgba(56, 189, 248, 0.12);
-  --indigo: #818CF8;
-  --indigo-bg: rgba(129, 140, 248, 0.11);
+  color-scheme: dark;
+  --bg: #0d0e11;
+  --surface: #15171c;
+  --surface-2: #1b1e26;
+  --surface-3: #222631;
+  --user-card: #1c1f28;
+  --sub-card: #13151a;
+  --glass: rgba(13, 14, 17, 0.88);
+  --line: rgba(255, 255, 255, 0.075);
+  --line-strong: rgba(255, 255, 255, 0.13);
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+  --text: #eceef2;
+  --text-2: #8e95a5;
+  --text-3: #5f6675;
+  --live: #34d399;
+  --live-bg: rgba(52, 211, 153, 0.1);
+  --link: #7aa2f7;
+  --amber: #e5b567;
+  --amber-bg: rgba(229, 181, 103, 0.1);
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.1);
+  --sky: #7aa2f7;
+  --sky-bg: rgba(122, 162, 247, 0.12);
+  --indigo: #7aa2f7;
+  --indigo-bg: rgba(122, 162, 247, 0.1);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Hiragino Sans", sans-serif;
   --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
 }
-* { box-sizing: border-box; }
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.24); }
 html, body { margin: 0; padding: 0; }
 body {
   min-height: 100vh;
-  background:
-    radial-gradient(760px 320px at 50% -60px, rgba(255, 255, 255, 0.048), transparent 72%),
-    var(--bg);
+  background: var(--bg);
   color: var(--text);
   font-family: var(--font);
   font-size: 14.5px;
@@ -52,15 +65,15 @@ body {
   position: sticky;
   top: 0;
   z-index: 25;
-  background: rgba(8, 9, 11, 0.8);
-  backdrop-filter: blur(20px) saturate(140%);
+  background: rgba(13, 14, 17, 0.86);
+  backdrop-filter: blur(18px) saturate(130%);
   border-bottom: 1px solid var(--line);
 }
 .topbar-in {
-  max-width: 760px;
+  max-width: 780px;
   margin: 0 auto;
-  min-height: 52px;
-  padding: 6px 22px;
+  min-height: 48px;
+  padding: 6px 20px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -80,41 +93,41 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 8px 2px 7px;
+  padding: 2px 7px 2px 6px;
   border-radius: 999px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.05em;
-  border: 1px solid rgba(52, 211, 153, 0.25);
-  background: var(--live-bg);
-  color: var(--live);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
   flex-shrink: 0;
 }
 .status-pill.stopped {
-  border-color: rgba(248, 113, 113, 0.28);
+  border-color: rgba(248, 113, 113, 0.24);
   background: var(--danger-bg);
   color: var(--danger);
 }
 .dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
   background: var(--live);
-  box-shadow: 0 0 10px rgba(52, 211, 153, 0.7);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.55);
 }
 .dot.pulse {
-  animation: pulse-dot 2s ease-in-out infinite;
+  animation: pulse-dot 2.2s ease-in-out infinite;
 }
 .dot.stopped {
   background: var(--danger);
-  box-shadow: 0 0 8px rgba(248, 113, 113, 0.45);
+  box-shadow: 0 0 6px rgba(248, 113, 113, 0.4);
   animation: none;
 }
 @keyframes pulse-dot {
   0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.52; transform: scale(0.84); }
+  50% { opacity: 0.45; transform: scale(0.84); }
 }
 .brand {
   color: var(--text);
@@ -123,32 +136,31 @@ body {
 }
 .meta-mono {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-3);
 }
 .shield-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(52, 211, 153, 0.2);
-  background: rgba(52, 211, 153, 0.07);
-  color: #86EFAC;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
   font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
 }
 .col {
-  max-width: 760px;
+  max-width: 780px;
   margin: 0 auto;
-  padding: 28px 22px 144px;
+  padding: 24px 22px 136px;
 }
 .eyebrow {
   font-family: var(--mono);
   font-size: 10.5px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.04em;
   color: var(--text-3);
   margin-bottom: 8px;
   display: flex;
@@ -158,27 +170,29 @@ body {
   gap: 8px;
 }
 .goal {
-  margin: 0 0 14px;
-  font-size: 20px;
+  margin: 0 0 12px;
+  font-size: 19px;
   font-weight: 600;
-  letter-spacing: -0.026em;
+  letter-spacing: -0.02em;
   line-height: 1.38;
   color: var(--text);
 }
 .files {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   overflow-x: auto;
-  scrollbar-width: thin;
-  padding-bottom: 4px;
+  scrollbar-width: none;
+  padding: 2px 0;
 }
+.files::-webkit-scrollbar { display: none; }
 .file-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--text-2);
@@ -198,19 +212,19 @@ button.file-chip:hover {
 }
 button.file-chip.active {
   background: var(--sky-bg);
-  border-color: rgba(56, 189, 248, 0.42);
-  color: #BAE6FD;
+  border-color: rgba(122, 162, 247, 0.42);
+  color: #bcd3fb;
 }
 .feed {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 18px;
 }
 .feed-empty {
-  padding: 26px 20px;
-  border-radius: 12px;
+  padding: 28px 20px;
+  border-radius: 10px;
   border: 1px dashed var(--line-strong);
-  background: rgba(17, 19, 24, 0.55);
+  background: var(--surface);
   text-align: center;
   color: var(--text-2);
   font-size: 13px;
@@ -220,7 +234,7 @@ button.file-chip.active {
   border: 1px solid var(--line-strong);
   background: var(--surface-2);
   color: var(--text);
-  border-radius: 999px;
+  border-radius: 8px;
   padding: 5px 12px;
   font-family: var(--font);
   font-size: 12px;
@@ -229,47 +243,51 @@ button.file-chip.active {
 .chat-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
+}
+.chat-card.is-user {
+  align-items: flex-end;
+}
+.chat-card.is-assistant {
+  align-items: stretch;
 }
 .turn-who {
-  font-family: var(--mono);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-3);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
-.speaker-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 1px 7px;
-  border-radius: 999px;
+.turn-who-user {
+  font-family: var(--mono);
   font-size: 10.5px;
-  font-weight: 600;
-  border: 1px solid var(--line);
-  background: var(--surface);
+  padding-right: 4px;
+}
+.turn-who-assistant {
+  margin-bottom: 1px;
+}
+.assistant-name {
+  font-weight: 500;
   color: var(--text-2);
 }
-.speaker-badge.role-user {
-  border-color: rgba(56, 189, 248, 0.25);
-  background: rgba(56, 189, 248, 0.08);
-  color: #BAE6FD;
-}
-.speaker-badge.role-assistant {
-  border-color: rgba(52, 211, 153, 0.24);
-  background: rgba(52, 211, 153, 0.08);
-  color: #A7F3D0;
+.meta-sep {
+  opacity: 0.45;
 }
 .user-quote {
-  padding: 10px 14px;
-  border-left: 2.5px solid rgba(56, 189, 248, 0.45);
-  border-radius: 0 10px 10px 0;
-  background: rgba(56, 189, 248, 0.04);
+  margin-left: auto;
+  max-width: 82%;
+  background: var(--user-card);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 16px 16px 4px 16px;
+  padding: 11px 16px;
   color: var(--text);
 }
+.user-quote .md-body {
+  font-size: 14px;
+  line-height: 1.62;
+}
 .assistant-msg {
-  padding: 2px 0;
+  padding: 0;
   color: var(--text);
 }
 .step-row {
@@ -277,12 +295,11 @@ button.file-chip.active {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 9px 13px;
-  border-radius: 10px;
+  padding: 7px 11px;
+  border-radius: 8px;
   background: var(--surface);
   border: 1px solid var(--line);
-  box-shadow: var(--specular);
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--text-2);
 }
 .step-main {
@@ -304,7 +321,7 @@ button.file-chip.active {
 .step-dot.done { background: var(--live); }
 .step-row code {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text);
 }
 .step-tag {
@@ -312,93 +329,103 @@ button.file-chip.active {
   font-size: 10.5px;
   color: var(--text-3);
   flex-shrink: 0;
+  white-space: nowrap;
 }
 .event-card {
-  border-radius: 11px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: var(--specular);
-  padding: 10px 13px;
+  border-radius: 8px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 6px 8px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 5px;
+  transition: background 0.12s ease;
+}
+.event-card:hover {
+  background: rgba(255, 255, 255, 0.024);
+}
+.event-card:last-child {
+  border-bottom-color: transparent;
 }
 .event-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   gap: 10px;
-  flex-wrap: wrap;
 }
 .event-head-left {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: baseline;
+  gap: 7px;
   min-width: 0;
   flex: 1;
   flex-wrap: wrap;
 }
-.tool-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: var(--surface-2);
-  border: 1px solid var(--line-strong);
+.step-icon {
   font-family: var(--mono);
   font-size: 11px;
-  font-weight: 600;
-  color: var(--text);
+  color: var(--text-3);
+  flex-shrink: 0;
+  min-width: 15px;
+  text-align: center;
+}
+.tool-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
   flex-shrink: 0;
 }
 .event-summary {
-  font-size: 13px;
-  color: var(--text-2);
+  font-size: 12.5px;
+  color: var(--text-3);
   word-break: break-word;
+}
+.event-summary.is-cmd {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
 }
 .cmd-snippet {
   font-family: var(--mono);
   font-size: 11.5px;
-  color: #CBD5E1;
-  background: var(--bg);
+  color: var(--text-2);
+  background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 7px;
   padding: 6px 10px;
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
+  margin-left: 22px;
 }
 .chg-badge {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
-  border-radius: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
   font-family: var(--mono);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
   flex-shrink: 0;
 }
 .chg-create {
-  background: var(--live-bg);
-  color: #6EE7B7;
-  border: 1px solid rgba(52, 211, 153, 0.28);
+  background: rgba(52, 211, 153, 0.1);
+  color: #6ee7b7;
 }
 .chg-modify {
-  background: var(--amber-bg);
-  color: #FCD34D;
-  border: 1px solid rgba(251, 191, 36, 0.28);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-2);
 }
 .chg-delete {
-  background: var(--danger-bg);
-  color: #FDA4AF;
-  border: 1px solid rgba(251, 113, 133, 0.3);
+  background: rgba(248, 113, 113, 0.1);
+  color: #fda4af;
 }
 .chg-rename {
-  background: var(--sky-bg);
-  color: #7DD3FC;
-  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(122, 162, 247, 0.1);
+  color: #9ab8fb;
 }
 .file-path {
   font-family: var(--mono);
@@ -411,22 +438,21 @@ button.file-chip.active {
 }
 .file-base {
   color: var(--text);
-  font-weight: 600;
+  font-weight: 500;
 }
 .diff-details {
   margin-top: 2px;
-  border-top: 1px solid var(--line);
-  padding-top: 6px;
+  margin-left: 22px;
 }
 .diff-summary-toggle {
   cursor: pointer;
   list-style: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--text-2);
+  color: var(--text-3);
   user-select: none;
 }
 .diff-summary-toggle::-webkit-details-marker { display: none; }
@@ -439,20 +465,20 @@ button.file-chip.active {
 .diff-details[open] > .diff-summary-toggle::before {
   transform: rotate(90deg);
 }
-.diff-summary-toggle:hover { color: var(--text); }
+.diff-summary-toggle:hover { color: var(--text-2); }
 .burst-card {
-  border-radius: 12px;
-  background: rgba(17, 19, 24, 0.78);
-  border: 1px solid var(--line);
-  box-shadow: var(--specular);
-  overflow: hidden;
+  position: relative;
+  border-left: 1px solid rgba(255, 255, 255, 0.09);
+  margin-left: 6px;
+  padding-left: 10px;
 }
 .burst-head {
   width: 100%;
   border: 0;
+  border-radius: 7px;
   background: transparent;
   color: var(--text-2);
-  padding: 10px 13px;
+  padding: 5px 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -461,77 +487,61 @@ button.file-chip.active {
   text-align: left;
   font-family: var(--font);
   font-size: 12.5px;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background 0.13s ease, color 0.13s ease;
 }
 .burst-head:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(255, 255, 255, 0.035);
   color: var(--text);
 }
 .burst-head-left {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: baseline;
+  gap: 7px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex: 1;
 }
 .burst-chev {
   font-family: var(--mono);
   font-size: 10px;
   color: var(--text-3);
-  transition: transform 0.15s ease;
+  transition: transform 0.14s ease;
   display: inline-block;
+  flex-shrink: 0;
 }
 .burst-head[aria-expanded="true"] .burst-chev {
   transform: rotate(90deg);
 }
 .burst-title {
-  color: var(--text);
-  font-weight: 500;
-}
-.burst-preview {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-.burst-chip {
-  font-family: var(--mono);
-  font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
   color: var(--text-2);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.burst-head:hover .burst-title {
+  color: var(--text);
+}
+.burst-detail {
+  color: var(--text-3);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .burst-body {
-  padding: 0 10px 10px;
+  margin-top: 4px;
+  padding: 2px 0 4px 4px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  border-top: 1px solid var(--line);
-  padding-top: 10px;
-  background: rgba(8, 9, 11, 0.35);
+  gap: 1px;
 }
 .subagent-card {
-  border-radius: 12px;
-  background: linear-gradient(180deg, rgba(129, 140, 248, 0.07), rgba(17, 19, 24, 0.94) 55%);
-  border: 1px solid rgba(129, 140, 248, 0.28);
-  border-left: 3px solid var(--indigo);
-  box-shadow: var(--specular);
+  border-radius: 10px;
+  background: var(--sub-card);
+  border: 1px solid var(--line);
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
-}
-.subagent-card.sub-done {
-  border-left-color: var(--live);
-  border-color: rgba(52, 211, 153, 0.24);
-  background: linear-gradient(180deg, rgba(52, 211, 153, 0.06), rgba(17, 19, 24, 0.94) 55%);
-}
-.subagent-card.sub-failed {
-  border-left-color: var(--danger);
-  border-color: rgba(248, 113, 113, 0.28);
-  background: linear-gradient(180deg, rgba(248, 113, 113, 0.07), rgba(17, 19, 24, 0.94) 55%);
+  gap: 8px;
 }
 .sub-head {
   display: flex;
@@ -551,48 +561,45 @@ button.file-chip.active {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-radius: 999px;
   font-family: var(--mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-.sub-pill.running {
-  background: var(--amber-bg);
-  color: #FCD34D;
-  border: 1px solid rgba(251, 191, 36, 0.3);
-}
-.sub-pill.done {
-  background: var(--live-bg);
-  color: #6EE7B7;
-  border: 1px solid rgba(52, 211, 153, 0.3);
-}
-.sub-pill.failed {
-  background: var(--danger-bg);
-  color: #FCA5A5;
-  border: 1px solid rgba(248, 113, 113, 0.3);
+  font-size: 10px;
+  font-weight: 500;
+  text-transform: lowercase;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
 }
 .sub-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: currentColor;
+  background: var(--text-3);
 }
 .sub-pill.running .sub-dot {
+  background: var(--amber);
   animation: pulse-dot 1.4s ease-in-out infinite;
 }
+.sub-pill.done .sub-dot {
+  background: var(--live);
+}
+.sub-pill.failed .sub-dot {
+  background: var(--danger);
+}
 .sub-title {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text);
-  letter-spacing: -0.015em;
+  letter-spacing: -0.01em;
 }
 .sub-files {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+}
+.subagent-card .diff-details {
+  margin-left: 0;
 }
 .sub-raw-pre {
   margin: 8px 0 0;
@@ -611,17 +618,11 @@ button.file-chip.active {
 .redact {
   display: inline-block;
   font-family: var(--mono);
-  font-size: 11px;
-  padding: 0 7px;
-  border-radius: 5px;
-  background: repeating-linear-gradient(
-    -45deg,
-    rgba(255, 255, 255, 0.05),
-    rgba(255, 255, 255, 0.05) 4px,
-    rgba(255, 255, 255, 0.09) 4px,
-    rgba(255, 255, 255, 0.09) 8px
-  );
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 10.5px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
   color: var(--text-2);
   letter-spacing: 0.03em;
 }
@@ -629,15 +630,22 @@ button.file-chip.active {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  margin-top: 22px;
+  margin-top: 24px;
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--text-3);
 }
+.live-wait-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--live);
+  opacity: 0.75;
+}
 .cursor {
   display: inline-block;
-  width: 6px;
-  height: 13px;
+  width: 5px;
+  height: 12px;
   background: var(--text-3);
   animation: blink 1.15s steps(2, start) infinite;
 }
@@ -645,8 +653,42 @@ button.file-chip.active {
 .hidden { display: none !important; }
 @media (max-width: 640px) {
   .topbar-in { padding: 8px 14px; }
-  .col { padding: 20px 14px 140px; }
-  .goal { font-size: 17.5px; }
+  .col { padding: 18px 14px 128px; }
+  .goal { font-size: 17px; }
+  .user-quote { max-width: 92%; }
+}
+`;
+
+const T3_MARKDOWN_OVERRIDES_CSS = `
+.md-body {
+  color: var(--text);
+  font-size: 14.5px;
+  line-height: 1.72;
+}
+.md-body a {
+  color: var(--link);
+  border-bottom-color: rgba(122, 162, 247, 0.3);
+}
+.md-body a:hover {
+  color: #9ab8fb;
+  border-bottom-color: rgba(154, 184, 251, 0.65);
+}
+.md-body code {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: #dbe2f0;
+}
+.md-code-wrap {
+  background: var(--surface);
+  border-color: var(--line);
+}
+.md-table-wrap {
+  background: var(--surface);
+  border-color: var(--line);
+}
+.diff-block {
+  background: var(--surface);
+  border-color: var(--line);
 }
 `;
 
@@ -785,10 +827,158 @@ const SHARED_VIEWER_JS = String.raw`
       }
       return blocks;
     }
+    function stripMcpPrefix(name) {
+      let s = String(name || "").trim();
+      s = s.replace(/^Run\s+/i, "");
+      if (/^mcp_t3-code_/i.test(s)) {
+        s = s.replace(/^mcp_t3-code_/i, "");
+        if (/^t3_/i.test(s)) s = s.slice(3);
+        return s || "tool";
+      }
+      if (/^mcp_[a-zA-Z0-9-]+_/i.test(s)) {
+        s = s.replace(/^mcp_[a-zA-Z0-9-]+_/i, "");
+        return s || "tool";
+      }
+      return s;
+    }
+    function humanizeToolEvent(ev) {
+      const p = (ev && ev.payload) || {};
+      const rawTool = String(p.toolName || "").trim();
+      const rawSummary = String(p.summary || "").trim();
+      const rawCmd = String(p.command || "").trim();
+      const rawFile = String(p.filePath || "").trim();
+      const lowerTool = rawTool.toLowerCase();
+
+      if (
+        lowerTool === "command_execution" ||
+        lowerTool === "bash" ||
+        lowerTool === "shell" ||
+        lowerTool === "run_command" ||
+        lowerTool === "exec_command"
+      ) {
+        const snippet = rawCmd || (rawSummary && rawSummary.toLowerCase() !== lowerTool ? rawSummary : "");
+        return {
+          icon: ">_",
+          kind: "terminal",
+          label: "Terminal",
+          detail: snippet,
+          filePath: rawFile,
+          showCmdBox: Boolean(rawCmd && rawCmd.length > 96),
+          command: rawCmd,
+        };
+      }
+
+      if (lowerTool === "dynamic_tool" || !rawTool) {
+        if (rawSummary) {
+          const mcpMatch = rawSummary.match(
+            /^(?:Run\s+)?(mcp_[a-zA-Z0-9-]+_[a-zA-Z0-9_-]+)(?:\s*[:\-—]\s*|\s+)?([\s\S]*)$/i,
+          );
+          if (mcpMatch) {
+            const cleanName = stripMcpPrefix(mcpMatch[1]);
+            const rest = String(mcpMatch[2] || "").trim();
+            return {
+              icon: "○",
+              kind: "tool",
+              label: cleanName,
+              detail: rest,
+              filePath: rawFile,
+              showCmdBox: false,
+              command: rawCmd,
+            };
+          }
+          const verbMatch = rawSummary.match(
+            /^(Read|Edit|Write|Create|Delete|Run|Search|List|Grep|Glob|Fetch|Check|Test|Build)\b(?:\s*[:\-]\s*|\s+)?([\s\S]*)$/i,
+          );
+          if (verbMatch) {
+            const verb = verbMatch[1].charAt(0).toUpperCase() + verbMatch[1].slice(1).toLowerCase();
+            const rest = String(verbMatch[2] || "").trim();
+            const isEdit = verb === "Edit" || verb === "Write" || verb === "Create" || verb === "Delete";
+            const isRun = verb === "Run" || verb === "Test" || verb === "Build";
+            return {
+              icon: isRun ? ">_" : isEdit ? "✎" : "○",
+              kind: isRun ? "terminal" : isEdit ? "edit" : "tool",
+              label: verb,
+              detail: (rawFile && (rest === rawFile || rest === splitFilePath(rawFile).base)) ? "" : rest,
+              filePath: rawFile,
+              showCmdBox: false,
+              command: rawCmd,
+            };
+          }
+          const cleaned = stripMcpPrefix(rawSummary);
+          return {
+            icon: "○",
+            kind: "tool",
+            label: cleaned.length <= 32 ? cleaned : "Tool",
+            detail: cleaned.length <= 32 ? "" : cleaned,
+            filePath: rawFile,
+            showCmdBox: false,
+            command: rawCmd,
+          };
+        }
+        return {
+          icon: "○",
+          kind: "tool",
+          label: "Tool",
+          detail: "",
+          filePath: rawFile,
+          showCmdBox: false,
+          command: rawCmd,
+        };
+      }
+
+      if (lowerTool === "read_file" || lowerTool === "read" || lowerTool === "view_file") {
+        let detail = rawSummary;
+        if (detail && detail.toLowerCase().startsWith("read ")) detail = detail.slice(5).trim();
+        if (rawFile && (detail === rawFile || detail === splitFilePath(rawFile).base)) detail = "";
+        return { icon: "○", kind: "read", label: "Read", detail, filePath: rawFile, showCmdBox: false, command: rawCmd };
+      }
+
+      if (
+        lowerTool === "edit_file" ||
+        lowerTool === "edit" ||
+        lowerTool === "write_file" ||
+        lowerTool === "write" ||
+        lowerTool === "apply_patch"
+      ) {
+        const label = lowerTool.startsWith("write") ? "Write" : "Edit";
+        let detail = rawSummary;
+        if (detail && /^(?:edit|write)\s+/i.test(detail)) {
+          detail = detail.replace(/^(?:edit|write)\s+/i, "").trim();
+        }
+        if (rawFile && (detail === rawFile || detail === splitFilePath(rawFile).base)) detail = "";
+        return { icon: "✎", kind: "edit", label, detail, filePath: rawFile, showCmdBox: false, command: rawCmd };
+      }
+
+      if (/^mcp_/i.test(rawTool)) {
+        const cleanName = stripMcpPrefix(rawTool);
+        let detail = rawSummary;
+        if (detail) {
+          detail = detail.replace(/^Run\s+/i, "").trim();
+          if (detail.toLowerCase().startsWith(rawTool.toLowerCase())) {
+            detail = detail.slice(rawTool.length).replace(/^\s*[:\-—]?\s*/, "").trim();
+          }
+        }
+        return { icon: "○", kind: "tool", label: cleanName, detail, filePath: rawFile, showCmdBox: false, command: rawCmd };
+      }
+
+      let detail = rawSummary;
+      if (detail && detail.toLowerCase() === lowerTool) detail = "";
+      if (rawFile && detail === rawTool + " " + rawFile) detail = "";
+      return {
+        icon: rawCmd ? ">_" : "○",
+        kind: rawCmd ? "terminal" : "tool",
+        label: rawTool,
+        detail,
+        filePath: rawFile,
+        showCmdBox: Boolean(rawCmd && rawCmd.length > 96),
+        command: rawCmd,
+      };
+    }
     function renderFileChangeCard(ev, expandedDiffs) {
       const p = ev.payload || {};
       const chg = String(p.changeType || "modify").toLowerCase();
       const chgClass = chg === "create" || chg === "modify" || chg === "delete" || chg === "rename" ? "chg-" + chg : "chg-modify";
+      const chgVerb = chg === "create" ? "Created" : chg === "delete" ? "Deleted" : chg === "rename" ? "Renamed" : "Edited";
       const diffKey = "diff:" + String(ev.seq != null ? ev.seq : ev.id || p.filePath);
       const diffOpen = expandedDiffs && expandedDiffs.has(diffKey) ? " open" : "";
       const diffHtml = p.diffPatch
@@ -800,17 +990,20 @@ const SHARED_VIEWER_JS = String.raw`
       return '<div class="event-card">' +
         '<div class="event-head">' +
           '<div class="event-head-left">' +
-            '<span class="chg-badge ' + chgClass + '">' + esc(chg.toUpperCase()) + '</span>' +
+            '<span class="step-icon" aria-hidden="true">✎</span>' +
+            '<span class="tool-label">' + esc(chgVerb) + '</span>' +
             renderFilePathHtml(p.filePath || "") +
+            '<span class="chg-badge ' + chgClass + '">' + esc(chg) + '</span>' +
           '</div>' +
           '<span class="step-tag">' + fmtTime(ev.ts) + '</span>' +
         '</div>' +
-        (p.diffSummary ? '<div class="event-summary">' + hl(p.diffSummary) + '</div>' : '') +
+        (p.diffSummary ? '<div class="event-summary" style="margin-left:22px;">' + hl(p.diffSummary) + '</div>' : '') +
         diffHtml +
       '</div>';
     }
     function renderActivityCard(ev, expandedDiffs) {
       const p = ev.payload || {};
+      const info = humanizeToolEvent(ev);
       const diffKey = "diff:" + String(ev.seq != null ? ev.seq : ev.id || p.toolName);
       const diffOpen = expandedDiffs && expandedDiffs.has(diffKey) ? " open" : "";
       const diffHtml = p.diffPatch
@@ -819,17 +1012,28 @@ const SHARED_VIEWER_JS = String.raw`
             renderDiff(p.diffPatch) +
           '</details>'
         : "";
+      const inlineDetail = info.showCmdBox
+        ? (info.detail && info.detail !== info.command ? '<span class="event-summary">' + hl(info.detail) + '</span>' : '')
+        : (info.detail
+            ? '<span class="event-summary' + (info.kind === "terminal" ? ' is-cmd' : '') + '">' +
+                hl(info.detail.length > 140 ? info.detail.slice(0, 140) + "…" : info.detail) +
+              '</span>'
+            : '');
+      const cmdBlock = info.showCmdBox && info.command
+        ? '<div class="cmd-snippet">$ ' + hl(info.command) + '</div>'
+        : '';
       return '<div class="event-card">' +
         '<div class="event-head">' +
           '<div class="event-head-left">' +
-            '<span class="tool-badge">' + esc(p.toolName || "tool") + '</span>' +
-            '<span class="event-summary">' + hl(p.summary || "") + '</span>' +
+            '<span class="step-icon" aria-hidden="true">' + esc(info.icon) + '</span>' +
+            '<span class="tool-label">' + esc(info.label) + '</span>' +
+            (info.filePath ? renderFilePathHtml(info.filePath) : '') +
+            inlineDetail +
           '</div>' +
           '<span class="step-tag">' + fmtTime(ev.ts) + '</span>' +
         '</div>' +
-        (p.filePath ? '<div>' + renderFilePathHtml(p.filePath) + '</div>' : '') +
-        (p.command ? '<div class="cmd-snippet">$ ' + hl(p.command) + '</div>' : '') +
-        (p.diffSummary ? '<div class="event-summary">' + hl(p.diffSummary) + '</div>' : '') +
+        cmdBlock +
+        (p.diffSummary ? '<div class="event-summary" style="margin-left:22px;">' + hl(p.diffSummary) + '</div>' : '') +
         diffHtml +
       '</div>';
     }
@@ -865,7 +1069,7 @@ const SHARED_VIEWER_JS = String.raw`
             '<span class="sub-pill ' + status + '"><span class="sub-dot"></span>' + esc(status) + '</span>' +
             '<span class="sub-title">' + hl(p.title || "Subagent") + '</span>' +
           '</div>' +
-          '<span class="step-tag">subagent · ' + fmtTime(ev.ts) + '</span>' +
+          '<span class="step-tag">' + fmtTime(ev.ts) + '</span>' +
         '</div>' +
         (p.summary ? renderMd(p.summary) : '') +
         filesHtml +
@@ -873,41 +1077,36 @@ const SHARED_VIEWER_JS = String.raw`
       '</section>';
     }
     function renderBurstCard(block, expandedBursts, expandedDiffs) {
-      let toolCount = 0;
       let fileCount = 0;
-      const previewSet = new Set();
-      const previewItems = [];
+      const toolLabelSet = new Set();
+      const toolLabels = [];
+      const editedFileSet = new Set();
       for (let i = 0; i < block.items.length; i += 1) {
         const ev = block.items[i].ev;
         const p = ev.payload || {};
         if (ev.kind === "file_change") {
           fileCount += 1;
-          const label = splitFilePath(p.filePath || "").base || p.filePath;
-          if (label && !previewSet.has(label)) {
-            previewSet.add(label);
-            previewItems.push(label);
-          }
+          if (p.filePath) editedFileSet.add(p.filePath);
         } else {
-          toolCount += 1;
-          const label = p.filePath ? (splitFilePath(p.filePath).base || p.toolName) : p.toolName;
-          if (label && !previewSet.has(label)) {
-            previewSet.add(label);
-            previewItems.push(label);
+          const info = humanizeToolEvent(ev);
+          if (info.label && !toolLabelSet.has(info.label)) {
+            toolLabelSet.add(info.label);
+            toolLabels.push(info.label);
           }
         }
       }
-      const parts = [];
-      if (toolCount > 0) parts.push("ツール " + toolCount + "件");
-      if (fileCount > 0) parts.push("ファイル変更 " + fileCount + "件");
-      const labelText = "⚡ " + parts.join("・");
-      const shown = previewItems.slice(0, 3);
-      const extra = previewItems.length - shown.length;
-      const previewHtml = shown.length
-        ? '<span class="burst-preview">' +
-            shown.map((s) => '<span class="burst-chip">' + esc(s) + '</span>').join("") +
-            (extra > 0 ? '<span class="meta-mono">+' + extra + '</span>' : '') +
-          '</span>'
-        : "";
+      const totalSteps = block.items.length;
+      const stepWord = totalSteps === 1 ? "1 step" : totalSteps + " steps";
+      const summaryItems = [];
+      const maxTools = fileCount > 0 ? 2 : 3;
+      for (let i = 0; i < Math.min(toolLabels.length, maxTools); i += 1) {
+        summaryItems.push(toolLabels[i]);
+      }
+      if (fileCount > 0) {
+        const uniqueFiles = editedFileSet.size || fileCount;
+        summaryItems.push("Edited " + uniqueFiles + (uniqueFiles === 1 ? " file" : " files"));
+      }
+      const detailText = summaryItems.join(", ");
       const firstTs = block.items[0].ev.ts;
       const lastTs = block.items[block.items.length - 1].ev.ts;
       const t1 = fmtTime(firstTs);
@@ -925,8 +1124,8 @@ const SHARED_VIEWER_JS = String.raw`
         '<button type="button" class="burst-head" data-burst-toggle="' + esc(block.key) + '" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
           '<span class="burst-head-left">' +
             '<span class="burst-chev">▸</span>' +
-            '<span class="burst-title">' + esc(labelText) + '</span>' +
-            previewHtml +
+            '<span class="burst-title">' + esc(stepWord) + '</span>' +
+            (detailText ? '<span class="burst-detail">· ' + esc(detailText) + '</span>' : '') +
           '</span>' +
           '<span class="step-tag">' + esc(timeLabel) + '</span>' +
         '</button>' +
@@ -936,9 +1135,8 @@ const SHARED_VIEWER_JS = String.raw`
     function renderChatCard(ev, idx, mode) {
       const p = ev.payload || {};
       const isUser = p.role === "user";
-      const cls = isUser ? "user-quote" : "assistant-msg";
-      const roleCls = isUser ? "role-user" : "role-assistant";
-      const speakerLabel = (p.speaker && p.speaker.name) ? p.speaker.name : (p.role || "assistant");
+      const rawSpeaker = (p.speaker && p.speaker.name) ? String(p.speaker.name).trim() : "";
+      const timeStr = fmtTime(ev.ts);
       const attachments = Array.isArray(p.attachments) ? p.attachments : [];
       const attHtml = attachments.map((a, aIdx) => {
         if (mode === "host") {
@@ -958,12 +1156,29 @@ const SHARED_VIEWER_JS = String.raw`
         return '<div class="step-row" style="margin-top:8px;"><div class="step-main"><span class="step-dot"></span><span><code>' +
           esc(a.name) + '</code>' + (a.summary ? ' — ' + hl(a.summary) : '（概要のみ共有）') + '</span></div><span class="step-tag">attachment</span></div>';
       }).join("");
-      return '<article class="chat-card">' +
-        '<div class="turn-who">' +
-          '<span class="speaker-badge ' + roleCls + '">' + esc(speakerLabel) + '</span>' +
-          '<span>' + fmtTime(ev.ts) + '</span>' +
+
+      if (isUser) {
+        const showCustomSpeaker = Boolean(rawSpeaker && rawSpeaker.toLowerCase() !== "user");
+        const metaParts = [];
+        if (showCustomSpeaker) metaParts.push('<span>' + esc(rawSpeaker) + '</span>');
+        if (timeStr) metaParts.push('<span>' + esc(timeStr) + '</span>');
+        const userMeta = metaParts.length
+          ? '<div class="turn-who turn-who-user">' + metaParts.join('<span class="meta-sep">·</span>') + '</div>'
+          : '';
+        return '<article class="chat-card is-user">' +
+          '<div class="user-quote">' + renderMd(p.text || "") + '</div>' +
+          attHtml +
+          userMeta +
+        '</article>';
+      }
+
+      const assistantName = rawSpeaker && rawSpeaker.toLowerCase() !== "assistant" ? rawSpeaker : "Assistant";
+      return '<article class="chat-card is-assistant">' +
+        '<div class="turn-who turn-who-assistant">' +
+          '<span class="assistant-name">' + esc(assistantName) + '</span>' +
+          (timeStr ? '<span class="meta-sep">·</span><span>' + esc(timeStr) + '</span>' : '') +
         '</div>' +
-        '<div class="' + cls + '">' + renderMd(p.text || "") + '</div>' +
+        '<div class="assistant-msg">' + renderMd(p.text || "") + '</div>' +
         attHtml +
       '</article>';
     }
@@ -1022,6 +1237,7 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
   <style>
     ${POLISHED_BASE_CSS}
     ${MARKDOWN_CSS}
+    ${T3_MARKDOWN_OVERRIDES_CSS}
     .top-right {
       display: flex;
       align-items: center;
@@ -1560,73 +1776,114 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
   <style>
     ${POLISHED_BASE_CSS}
     ${MARKDOWN_CSS}
+    ${T3_MARKDOWN_OVERRIDES_CSS}
+    .topbar {
+      background: rgba(13, 14, 17, 0.9);
+      backdrop-filter: blur(18px) saturate(130%);
+    }
+    .topbar-in {
+      max-width: 1120px;
+      min-height: 48px;
+      padding: 6px 20px;
+      gap: 12px;
+      flex-wrap: nowrap;
+    }
+    .brand-row {
+      flex-wrap: nowrap;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+      overflow: hidden;
+    }
+    .status-pill {
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--text-2);
+      gap: 6px;
+      font-size: 10.5px;
+    }
+    .status-pill.stopped {
+      border: 0;
+      background: transparent;
+      color: var(--danger);
+    }
+    .session-title-bar {
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .meta-sep-bar {
+      color: var(--text-3);
+      opacity: 0.55;
+      flex-shrink: 0;
+    }
+    .brand-row .meta-mono {
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .top-right-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
     .top-actions {
       display: inline-flex;
       align-items: center;
       gap: 6px;
     }
     .btn-agent {
-      border: 0;
-      background: var(--text);
-      color: var(--bg);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      background: var(--surface-2);
+      color: var(--text);
       font-family: var(--font);
-      font-size: 12px;
-      font-weight: 600;
-      padding: 6px 13px;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 5px 11px;
       border-radius: 999px;
       cursor: pointer;
-      transition: opacity 0.14s ease;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
       white-space: nowrap;
     }
-    .btn-agent:hover:not(:disabled) { opacity: 0.88; }
+    .btn-agent:hover:not(:disabled) {
+      background: var(--surface-3);
+      border-color: rgba(255, 255, 255, 0.18);
+    }
     .btn-agent:disabled {
-      opacity: 0.45;
+      opacity: 0.42;
       cursor: not-allowed;
     }
     .btn-agent-secondary {
-      border: 1px solid var(--line-strong);
-      background: var(--surface);
+      border: 1px solid var(--line);
+      background: transparent;
       color: var(--text-2);
       font-family: var(--mono);
       font-size: 11px;
       font-weight: 500;
-      padding: 5px 10px;
+      padding: 5px 9px;
       border-radius: 999px;
       cursor: pointer;
       transition: all 0.14s ease;
+      white-space: nowrap;
     }
     .btn-agent-secondary:hover {
       color: var(--text);
-      background: var(--surface-2);
-    }
-    .viewer-toolbar {
-      position: sticky;
-      top: 52px;
-      z-index: 18;
-      margin: 0 -22px 20px;
-      padding: 10px 22px;
-      background: rgba(8, 9, 11, 0.84);
-      backdrop-filter: blur(18px) saturate(135%);
-      border-top: 1px solid var(--line);
-      border-bottom: 1px solid var(--line);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .toolbar-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
+      border-color: var(--line-strong);
+      background: var(--surface);
     }
     .view-tabs {
       display: inline-flex;
       align-items: center;
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 999px;
-      padding: 3px;
+      border-radius: 9px;
+      padding: 2px;
       gap: 2px;
     }
     .view-tab {
@@ -1634,15 +1891,15 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
       background: transparent;
       color: var(--text-2);
       font-family: var(--font);
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 500;
-      padding: 5px 11px;
-      border-radius: 999px;
+      padding: 4px 9px;
+      border-radius: 7px;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      transition: all 0.14s ease;
+      gap: 5px;
+      transition: background 0.14s ease, color 0.14s ease;
       white-space: nowrap;
     }
     .view-tab:hover:not(:disabled) {
@@ -1650,25 +1907,66 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
       background: rgba(255, 255, 255, 0.04);
     }
     .view-tab.active {
-      background: var(--text);
-      color: var(--bg);
-      font-weight: 600;
+      background: var(--surface-3);
+      color: var(--text);
+      font-weight: 500;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
     }
     .view-tab:disabled {
-      opacity: 0.36;
+      opacity: 0.34;
       cursor: not-allowed;
     }
     .tab-count {
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 10px;
       padding: 0 5px;
       border-radius: 999px;
-      background: rgba(255, 255, 255, 0.09);
-      color: inherit;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-3);
       line-height: 1.5;
     }
     .view-tab.active .tab-count {
-      background: rgba(8, 9, 11, 0.16);
+      background: rgba(255, 255, 255, 0.1);
+      color: var(--text-2);
+    }
+    .guest-col {
+      max-width: 780px;
+      padding: 22px 24px 128px;
+    }
+    .thread-head {
+      padding-bottom: 14px;
+      margin-bottom: 22px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .thread-head-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .thread-head .goal {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.38;
+    }
+    .thread-ttl-note {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-3);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .utility-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
     }
     .search-wrap {
       position: relative;
@@ -1676,46 +1974,74 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
       align-items: center;
       flex: 1;
       min-width: 180px;
-      max-width: 280px;
+      max-width: 320px;
     }
     .search-input {
       width: 100%;
-      border: 1px solid var(--line-strong);
+      border: 1px solid var(--line);
       background: var(--surface);
       color: var(--text);
-      border-radius: 999px;
-      padding: 6px 68px 6px 13px;
+      border-radius: 8px;
+      padding: 5px 62px 5px 11px;
       font-family: var(--font);
-      font-size: 12.5px;
+      font-size: 12px;
       outline: none;
       transition: border-color 0.14s ease, background 0.14s ease;
     }
     .search-input:focus {
-      border-color: rgba(255, 255, 255, 0.32);
+      border-color: var(--line-strong);
       background: var(--surface-2);
     }
     .search-input::placeholder { color: var(--text-3); }
     .search-meta {
       position: absolute;
-      right: 28px;
+      right: 26px;
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 10px;
       color: var(--text-3);
       pointer-events: none;
     }
     .search-clear {
       position: absolute;
-      right: 6px;
+      right: 4px;
       border: 0;
       background: transparent;
       color: var(--text-2);
-      font-size: 15px;
+      font-size: 14px;
       line-height: 1;
       padding: 3px 6px;
-      border-radius: 999px;
+      border-radius: 6px;
       cursor: pointer;
     }
     .search-clear:hover { color: var(--text); }
+    .files-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--text-2);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+    }
+    .files-toggle:hover {
+      color: var(--text);
+      border-color: var(--line-strong);
+      background: var(--surface-2);
+    }
+    .files-toggle.has-filter {
+      border-color: rgba(122, 162, 247, 0.4);
+      background: var(--sky-bg);
+      color: #bcd3fb;
+    }
+    .files-drawer {
+      padding-top: 2px;
+    }
     .view-hint-bar {
       display: flex;
       align-items: center;
@@ -1724,10 +2050,10 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
       flex-wrap: wrap;
       font-size: 11.5px;
       color: var(--text-2);
-      background: rgba(251, 191, 36, 0.07);
-      border: 1px solid rgba(251, 191, 36, 0.2);
+      background: var(--surface);
+      border: 1px solid var(--line);
       border-radius: 8px;
-      padding: 5px 10px;
+      padding: 6px 10px;
     }
     .view-hint-sub {
       font-size: 11px;
@@ -1736,40 +2062,40 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     .jump-pill {
       position: fixed;
       left: 50%;
-      bottom: 24px;
+      bottom: 22px;
       transform: translateX(-50%);
       z-index: 30;
-      border: 1px solid rgba(52, 211, 153, 0.4);
-      background: rgba(17, 19, 24, 0.94);
-      color: #A7F3D0;
+      border: 1px solid rgba(52, 211, 153, 0.32);
+      background: rgba(21, 23, 28, 0.94);
+      color: var(--text);
       font-family: var(--font);
-      font-size: 12.5px;
-      font-weight: 600;
-      padding: 8px 16px;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 7px 15px;
       border-radius: 999px;
-      box-shadow: var(--specular), 0 14px 36px rgba(0, 0, 0, 0.65);
-      backdrop-filter: blur(18px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(16px);
       cursor: pointer;
       transition: transform 0.14s ease, background 0.14s ease;
     }
     .jump-pill:hover {
-      background: rgba(23, 26, 33, 0.98);
+      background: var(--surface-2);
       transform: translateX(-50%) translateY(-1px);
     }
     .knock-card {
       max-width: 416px;
       margin: 82px auto 0;
-      padding: 28px 24px;
-      border-radius: 18px;
+      padding: 26px 24px;
+      border-radius: 14px;
       background: var(--surface);
       border: 1px solid var(--line-strong);
-      box-shadow: var(--specular), 0 24px 64px rgba(0, 0, 0, 0.55);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
     }
     .knock-card h1 {
       margin: 0 0 6px;
-      font-size: 17px;
+      font-size: 16.5px;
       font-weight: 600;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.015em;
     }
     .knock-card p {
       margin: 0 0 18px;
@@ -1781,25 +2107,34 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
       background: var(--bg);
       border: 1px solid var(--line-strong);
       color: var(--text);
-      border-radius: 10px;
-      padding: 10px 12px;
+      border-radius: 9px;
+      padding: 9px 12px;
       font-family: var(--font);
       font-size: 13.5px;
       margin-bottom: 12px;
       outline: none;
     }
-    .knock-input:focus { border-color: rgba(255, 255, 255, 0.34); }
+    .knock-input:focus { border-color: rgba(255, 255, 255, 0.28); }
     .knock-btn {
       width: 100%;
-      border: 0;
-      background: var(--text);
-      color: var(--bg);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: var(--surface-3);
+      color: var(--text);
       font-family: var(--font);
-      font-size: 13.5px;
-      font-weight: 600;
-      padding: 10px;
-      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 9px 12px;
+      border-radius: 9px;
       cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .knock-btn:hover:not(:disabled) {
+      background: #2a2f3d;
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+    .knock-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
     .knock-status {
       margin-top: 12px;
@@ -1821,11 +2156,11 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     .sheet {
       width: 100%;
       max-width: 492px;
-      border-radius: 18px;
+      border-radius: 14px;
       background: var(--surface);
       border: 1px solid var(--line-strong);
-      box-shadow: var(--specular), 0 32px 90px rgba(0, 0, 0, 0.78);
-      padding: 22px;
+      box-shadow: 0 32px 90px rgba(0, 0, 0, 0.72);
+      padding: 20px 22px;
     }
     .sheet-head {
       display: flex;
@@ -1835,7 +2170,7 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     }
     .sheet-head h2 {
       margin: 0;
-      font-size: 15px;
+      font-size: 14.5px;
       font-weight: 600;
       letter-spacing: -0.015em;
     }
@@ -1847,18 +2182,19 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
       cursor: pointer;
       padding: 2px 6px;
     }
+    .x-btn:hover { color: var(--text); }
     .sheet-note {
       margin: 6px 0 0;
       font-size: 11.5px;
       color: var(--text-2);
-      background: rgba(255, 255, 255, 0.03);
+      background: rgba(255, 255, 255, 0.025);
       border: 1px solid var(--line);
       border-radius: 8px;
       padding: 6px 10px;
     }
     .sheet-label {
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 10px;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: var(--text-3);
@@ -1867,9 +2203,9 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     .prompt-box {
       position: relative;
       background: var(--bg);
-      border: 1px solid var(--line-strong);
-      border-radius: 12px;
-      padding: 12px 74px 12px 13px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 11px 72px 11px 12px;
       font-size: 12.5px;
       color: var(--text);
       line-height: 1.55;
@@ -1877,17 +2213,20 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     }
     .copy-mini {
       position: absolute;
-      top: 9px;
-      right: 9px;
-      border: 0;
-      background: var(--text);
-      color: var(--bg);
-      font-family: var(--font);
-      font-size: 11px;
-      font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 7px;
+      top: 8px;
+      right: 8px;
+      border: 1px solid var(--line-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 4px 9px;
+      border-radius: 6px;
       cursor: pointer;
+    }
+    .copy-mini:hover {
+      background: var(--surface-3);
     }
     .mcp-tabs {
       display: flex;
@@ -1942,7 +2281,7 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     .link-btn {
       border: 0;
       background: transparent;
-      color: var(--text-2);
+      color: var(--link);
       font-family: var(--font);
       font-size: 11.5px;
       cursor: pointer;
@@ -1952,15 +2291,21 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     .qr-panel {
       margin-top: 10px;
       padding: 12px;
-      border-radius: 11px;
+      border-radius: 10px;
       background: var(--bg);
       border: 1px solid var(--line);
       font-size: 12px;
       color: var(--text-2);
     }
+    @media (max-width: 860px) {
+      .topbar-in { flex-wrap: wrap; padding: 7px 14px; }
+      .top-right-group { width: 100%; justify-content: space-between; }
+    }
     @media (max-width: 640px) {
-      .viewer-toolbar { margin: 0 -14px 16px; padding: 10px 14px; }
+      .guest-col { padding: 18px 14px 120px; }
       .search-wrap { max-width: none; width: 100%; }
+      .top-right-group { flex-wrap: wrap; gap: 6px; }
+      .shield-badge { display: none; }
     }
   </style>
 </head>
@@ -1972,18 +2317,32 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
           <span class="dot pulse" id="g-dot"></span>
           <span id="g-status-text">LIVE</span>
         </span>
-        <span class="brand">peekfeed</span>
+        <span class="session-title-bar" id="g-session-eyebrow">peekfeed</span>
+        <span class="meta-sep-bar">·</span>
         <span class="meta-mono" id="g-meta">read-only</span>
-        <span class="shield-badge" title="シークレット・個人情報・ローカルパスは送信前に自動マスクされています">🛡 自動マスク保護中</span>
+        <span class="shield-badge" title="シークレット・個人情報・ローカルパスは送信前に自動マスク保護中です">🛡 自動マスク</span>
       </div>
-      <div class="top-actions">
-        <button class="btn-agent hidden" id="btn-copy-agent" type="button" title="自分のAgentに渡すプロンプトをコピー（Agentにはホスト許可範囲のフルストリームが渡されます）">Agentに読ませる</button>
-        <button class="btn-agent-secondary hidden" id="btn-open-agent" type="button" title="MCP / CLI の詳細接続方法を開く">MCP</button>
+      <div class="top-right-group">
+        <div class="view-tabs hidden" id="g-view-tabs" role="tablist" aria-label="表示切替">
+          <button type="button" class="view-tab active" role="tab" aria-selected="true" data-guest-view="all">
+            すべて<span class="tab-count" data-count-for="all">0</span>
+          </button>
+          <button type="button" class="view-tab" role="tab" aria-selected="false" data-guest-view="chat_only">
+            会話のみ<span class="tab-count" data-count-for="chat_only">0</span>
+          </button>
+          <button type="button" class="view-tab" role="tab" aria-selected="false" data-guest-view="activity_only">
+            ログのみ<span class="tab-count" data-count-for="activity_only">0</span>
+          </button>
+        </div>
+        <div class="top-actions">
+          <button class="btn-agent hidden" id="btn-copy-agent" type="button" title="自分のAgentに渡すプロンプトをコピー（Agentにはホスト許可範囲のフルストリームが渡されます）">Agent用にコピー</button>
+          <button class="btn-agent-secondary hidden" id="btn-open-agent" type="button" title="MCP / CLI の詳細接続方法を開く">MCP</button>
+        </div>
       </div>
     </div>
   </header>
 
-  <main class="col">
+  <main class="col guest-col">
     <section id="knock-view" class="knock-card hidden">
       <h1>セッションを見るにはノックが必要です</h1>
       <p>ホストが承認するまで内容は一切送信されません。通されるとそのまま閲覧＆自分のAgentへ接続できます。</p>
@@ -1993,41 +2352,31 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     </section>
 
     <article id="live-view" class="hidden">
-      <div class="eyebrow">
-        <span id="g-session-eyebrow">Read-Only Live Session</span>
-        <span id="g-ttl-eyebrow"></span>
-      </div>
-      <h1 class="goal" id="g-goal">読み込み中...</h1>
-
-      <div class="viewer-toolbar" id="g-toolbar">
-        <div class="toolbar-row">
-          <div class="view-tabs" role="tablist" aria-label="表示切替">
-            <button type="button" class="view-tab active" role="tab" aria-selected="true" data-guest-view="all">
-              すべて<span class="tab-count" data-count-for="all">0</span>
-            </button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-guest-view="chat_only">
-              会話のみ<span class="tab-count" data-count-for="chat_only">0</span>
-            </button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-guest-view="activity_only">
-              ログのみ<span class="tab-count" data-count-for="activity_only">0</span>
-            </button>
-          </div>
+      <div class="thread-head" id="g-toolbar">
+        <div class="thread-head-top">
+          <h1 class="goal" id="g-goal">読み込み中...</h1>
+          <span class="thread-ttl-note" id="g-ttl-eyebrow"></span>
+        </div>
+        <div class="utility-row">
           <div class="search-wrap">
-            <input id="g-search" class="search-input" type="search" placeholder="キーワード検索..." aria-label="イベント検索" />
+            <input id="g-search" class="search-input" type="search" placeholder="検索..." aria-label="イベント検索" />
             <span id="g-search-meta" class="search-meta hidden"></span>
             <button id="g-search-clear" class="search-clear hidden" type="button" aria-label="検索をクリア">×</button>
           </div>
+          <button type="button" id="g-files-toggle" class="files-toggle hidden" aria-expanded="false">0 files ▸</button>
         </div>
         <div id="g-view-hint" class="view-hint-bar hidden">
           <span id="g-view-hint-text"></span>
           <span class="view-hint-sub">Agentにはホスト許可範囲のフルストリームが渡されます</span>
         </div>
-        <div class="files hidden" id="g-files" aria-label="アクティブファイルで絞り込み"></div>
+        <div class="files-drawer hidden" id="g-files-drawer">
+          <div class="files" id="g-files" aria-label="アクティブファイルで絞り込み"></div>
+        </div>
       </div>
 
       <div class="feed" id="g-feed"></div>
       <div class="live-wait" id="g-wait">
-        <span>live</span><span>·</span><span>次の更新を待機中</span><span class="cursor"></span>
+        <span class="live-wait-dot"></span><span>次の更新を待機中</span><span class="cursor"></span>
       </div>
     </article>
   </main>
@@ -2056,7 +2405,7 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
         <button data-tab="cli" type="button">CLI Watch</button>
       </div>
       <div class="code-box">
-        <button class="copy-mini" id="copy-cmd" type="button" style="background:var(--surface-2);color:var(--text);">Copy</button>
+        <button class="copy-mini" id="copy-cmd" type="button">Copy</button>
         <pre id="mcp-cmd-text"></pre>
       </div>
 
@@ -2088,10 +2437,23 @@ ${SHARED_VIEWER_JS}
     let searchQuery = "";
     let selectedFileFilter = null;
     let activeFilesList = [];
+    let filesDrawerOpen = false;
     let unreadCount = 0;
     let lastDisclosureLevel = null;
+    let hasReceivedSseDisclosure = false;
     let syncEpoch = 0;
     let initialBacklogSettled = false;
+    let liveStarted = false;
+    let maxSeq = 0;
+    let lastSseMessageAt = 0;
+    let sseErrored = false;
+    let pollInFlight = false;
+    let fallbackPollTimer = null;
+    let statusRefreshTimer = null;
+    let statusRefreshInFlight = false;
+    let statusRefreshQueued = false;
+    let lastStatusRefreshAt = 0;
+    let activeEventSource = null;
 
     const received = [];
     const seenSeqs = new Set();
@@ -2135,6 +2497,21 @@ ${SHARED_VIEWER_JS}
       scrollToLatest(true);
     });
 
+    function stopLiveBackgroundTasks() {
+      if (fallbackPollTimer !== null) {
+        clearInterval(fallbackPollTimer);
+        fallbackPollTimer = null;
+      }
+      if (statusRefreshTimer !== null) {
+        clearTimeout(statusRefreshTimer);
+        statusRefreshTimer = null;
+      }
+      if (activeEventSource) {
+        try { activeEventSource.close(); } catch {}
+        activeEventSource = null;
+      }
+    }
+
     function setHeaderState(state) {
       streamState = state || "stopped";
       const isActive = streamState === "active";
@@ -2144,6 +2521,9 @@ ${SHARED_VIEWER_JS}
         streamState === "active" ? "LIVE" : streamState === "expired" ? "EXPIRED" : "STOPPED";
       const copyAgentBtn = document.getElementById("btn-copy-agent");
       if (copyAgentBtn) copyAgentBtn.disabled = !isActive;
+      if (!isActive) {
+        stopLiveBackgroundTasks();
+      }
     }
 
     function updateTtlDisplay() {
@@ -2192,12 +2572,12 @@ ${SHARED_VIEWER_JS}
       const text = buildGuestAgentCopyText();
       if (!text) {
         btn.textContent = "共有終了済み";
-        setTimeout(() => { btn.textContent = "Agentに読ませる"; }, 1400);
+        setTimeout(() => { btn.textContent = "Agent用にコピー"; }, 1400);
         return;
       }
       const ok = await copyTextStrict(text);
       btn.textContent = ok ? "コピー済み ✓" : "コピー失敗";
-      setTimeout(() => { btn.textContent = "Agentに読ませる"; }, 1400);
+      setTimeout(() => { btn.textContent = "Agent用にコピー"; }, 1400);
     });
 
     document.querySelectorAll(".mcp-tabs button").forEach((b) => {
@@ -2303,11 +2683,25 @@ ${SHARED_VIEWER_JS}
     });
 
     function renderActiveFilesChips() {
+      const toggleBtn = document.getElementById("g-files-toggle");
+      const drawer = document.getElementById("g-files-drawer");
       const box = document.getElementById("g-files");
       if (selectedFileFilter && !activeFilesList.includes(selectedFileFilter)) {
         selectedFileFilter = null;
       }
-      box.classList.toggle("hidden", activeFilesList.length === 0);
+      const hasFiles = activeFilesList.length > 0;
+      if (!hasFiles) {
+        filesDrawerOpen = false;
+      }
+      toggleBtn.classList.toggle("hidden", !hasFiles);
+      drawer.classList.toggle("hidden", !hasFiles || !filesDrawerOpen);
+      if (hasFiles) {
+        const countLabel = activeFilesList.length + (activeFilesList.length === 1 ? " file" : " files");
+        const activeBase = selectedFileFilter ? (splitFilePath(selectedFileFilter).base || selectedFileFilter) : "";
+        toggleBtn.textContent = (activeBase ? countLabel + " · " + activeBase : countLabel) + (filesDrawerOpen ? " ▾" : " ▸");
+        toggleBtn.setAttribute("aria-expanded", filesDrawerOpen ? "true" : "false");
+        toggleBtn.classList.toggle("has-filter", Boolean(selectedFileFilter));
+      }
       box.innerHTML = activeFilesList.map((f) => {
         const base = splitFilePath(f).base || f;
         const activeCls = selectedFileFilter === f ? " active" : "";
@@ -2316,6 +2710,12 @@ ${SHARED_VIEWER_JS}
         '</button>';
       }).join("");
     }
+
+    document.getElementById("g-files-toggle").addEventListener("click", () => {
+      if (activeFilesList.length === 0) return;
+      filesDrawerOpen = !filesDrawerOpen;
+      renderActiveFilesChips();
+    });
 
     function toggleFileFilter(filePath) {
       selectedFileFilter = selectedFileFilter === filePath ? null : filePath;
@@ -2365,7 +2765,8 @@ ${SHARED_VIEWER_JS}
           p.attachments.forEach((a) => parts.push(a.name, a.summary));
         }
       } else if (ev.kind === "activity") {
-        parts.push(p.toolName, p.summary, p.command, p.filePath, p.diffSummary);
+        const info = humanizeToolEvent(ev);
+        parts.push(p.toolName, info.label, p.summary, p.command, p.filePath, p.diffSummary);
       } else if (ev.kind === "file_change") {
         parts.push(p.filePath, p.changeType, p.diffSummary, p.diffPatch);
       } else if (ev.kind === "subagent_summary") {
@@ -2393,6 +2794,9 @@ ${SHARED_VIEWER_JS}
     function addEventDedup(ev) {
       if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) return false;
       const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
+      if (typeof safeEv.seq === "number" && safeEv.seq > maxSeq) {
+        maxSeq = safeEv.seq;
+      }
       const seqKey = safeEv.seq != null ? "s:" + safeEv.seq : "i:" + safeEv.id;
       if (seenSeqs.has(seqKey)) return false;
       seenSeqs.add(seqKey);
@@ -2409,6 +2813,7 @@ ${SHARED_VIEWER_JS}
       }
       const kept = [];
       seenSeqs.clear();
+      let nextMax = 0;
       for (let i = 0; i < received.length; i += 1) {
         const ev = received[i];
         if (!isEventAllowedByDisclosure(ev, level)) continue;
@@ -2416,14 +2821,66 @@ ${SHARED_VIEWER_JS}
         const seqKey = safeEv.seq != null ? "s:" + safeEv.seq : "i:" + safeEv.id;
         if (seenSeqs.has(seqKey)) continue;
         seenSeqs.add(seqKey);
+        if (typeof safeEv.seq === "number" && safeEv.seq > nextMax) nextMax = safeEv.seq;
         kept.push(safeEv);
       }
       received.length = 0;
       for (let i = 0; i < kept.length; i += 1) received.push(kept[i]);
+      maxSeq = nextMax;
       unreadCount = 0;
       updateJumpPill();
       syncViewTabs();
       renderFeed();
+    }
+
+    async function fetchAuthorizedBacklog(activeEpoch) {
+      let cursor = 0;
+      const pageLimit = 500;
+      let latestGoal = null;
+      let totalAdded = 0;
+      for (let page = 0; page < 10; page += 1) {
+        const eventsRes = await fetch(
+          "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+          { headers: { "Authorization": "Bearer " + guestToken } },
+        );
+        if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+        if (!eventsRes.ok) break;
+        const payload = await eventsRes.json();
+        if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+        const freshEvents = Array.isArray(payload.events) ? payload.events : [];
+        for (let i = 0; i < freshEvents.length; i += 1) {
+          const ev = freshEvents[i];
+          if (addEventDedup(ev)) {
+            totalAdded += 1;
+            if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
+              latestGoal = ev.payload.goal;
+            }
+          }
+        }
+        const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
+        if (nextCursor > maxSeq) maxSeq = nextCursor;
+        if (freshEvents.length < pageLimit || nextCursor <= cursor) {
+          break;
+        }
+        cursor = nextCursor;
+      }
+      if (latestGoal) {
+        document.getElementById("g-goal").innerHTML = hl(latestGoal);
+      }
+      return { aborted: false, totalAdded };
+    }
+
+    async function loadInitialBacklog(epoch) {
+      const activeEpoch = typeof epoch === "number" ? epoch : syncEpoch;
+      try {
+        const result = await fetchAuthorizedBacklog(activeEpoch);
+        if (result.aborted || activeEpoch !== syncEpoch) return;
+        syncViewTabs();
+        renderFeed();
+      } catch {}
+      if (activeEpoch === syncEpoch) {
+        initialBacklogSettled = true;
+      }
     }
 
     async function resyncAfterDisclosureChange(epoch) {
@@ -2438,40 +2895,29 @@ ${SHARED_VIEWER_JS}
         if (statusRes.ok) {
           const st = await statusRes.json();
           if (activeEpoch !== syncEpoch) return;
-          applyStatusSnapshot(st);
+          applyStatusSnapshot(st, { fromResync: true });
         }
 
         // Reconcile the full retained authorized backlog via forward cursor pagination.
-        let cursor = 0;
-        const pageLimit = 500;
-        for (let page = 0; page < 10; page += 1) {
-          const eventsRes = await fetch(
-            "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
-            { headers: { "Authorization": "Bearer " + guestToken } },
-          );
-          if (activeEpoch !== syncEpoch) return;
-          if (!eventsRes.ok) break;
-          const payload = await eventsRes.json();
-          if (activeEpoch !== syncEpoch) return;
-          const freshEvents = Array.isArray(payload.events) ? payload.events : [];
-          for (let i = 0; i < freshEvents.length; i += 1) {
-            addEventDedup(freshEvents[i]);
-          }
-          const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
-          if (freshEvents.length < pageLimit || nextCursor <= cursor) {
-            break;
-          }
-          cursor = nextCursor;
-        }
+        const result = await fetchAuthorizedBacklog(activeEpoch);
+        if (result.aborted || activeEpoch !== syncEpoch) return;
       } catch {}
       if (activeEpoch !== syncEpoch) return;
       pruneClientStateForDisclosure(disclosureLevel);
     }
 
-    function applyStatusSnapshot(st) {
+    function applyStatusSnapshot(st, opts) {
       if (!st) return;
+      const fromResync = Boolean(opts && opts.fromResync);
       if (st.admissionMode) admissionMode = st.admissionMode;
-      if (st.state) setHeaderState(st.state);
+      if (st.state) {
+        setHeaderState(st.state);
+        if (st.state === "expired") {
+          document.getElementById("g-wait").textContent = "共有期限が終了しました";
+        } else if (st.state !== "active") {
+          document.getElementById("g-wait").textContent = "共有が終了しました";
+        }
+      }
       if (typeof st.expiresAt === "number") {
         expiresAtMs = st.expiresAt;
       } else if (typeof st.remainingMs === "number") {
@@ -2480,20 +2926,40 @@ ${SHARED_VIEWER_JS}
       updateTtlDisplay();
 
       const pubKind = st.publisher && st.publisher.kind ? st.publisher.kind : "agent";
-      const titlePart = st.title ? " · " + st.title : "";
-      document.getElementById("g-session-eyebrow").textContent = pubKind + " · read-only" + titlePart;
+      const barTitle = st.title ? st.title : (pubKind + " session");
+      const eyebrowEl = document.getElementById("g-session-eyebrow");
+      eyebrowEl.textContent = barTitle;
+      eyebrowEl.title = pubKind + (st.title ? " · " + st.title : "");
       document.getElementById("g-goal").innerHTML = st.currentGoal ? hl(st.currentGoal) : "セッションを待機中...";
 
-      applyAllowedViews(st.allowedGuestViews, st.disclosure && st.disclosure.level);
+      const nextLevel = st.disclosure && st.disclosure.level;
+      const levelChangedLive = Boolean(nextLevel && lastDisclosureLevel !== null && nextLevel !== lastDisclosureLevel);
+      const stricterOnBoot = Boolean(nextLevel && lastDisclosureLevel === null && nextLevel !== disclosureLevel);
+      if (nextLevel) lastDisclosureLevel = nextLevel;
+      applyAllowedViews(st.allowedGuestViews, nextLevel);
       activeFilesList =
         disclosureLevel === "chat_only"
           ? []
           : (Array.isArray(st.activeFiles) ? st.activeFiles : []);
       renderActiveFilesChips();
       updateAgentSheet();
+
+      if (!fromResync && levelChangedLive) {
+        const nextEpoch = ++syncEpoch;
+        pruneClientStateForDisclosure(disclosureLevel);
+        void resyncAfterDisclosureChange(nextEpoch);
+      } else if (!fromResync && stricterOnBoot && received.length > 0) {
+        pruneClientStateForDisclosure(disclosureLevel);
+      }
     }
 
     async function refreshStatus() {
+      if (!guestToken) return;
+      if (statusRefreshInFlight) {
+        statusRefreshQueued = true;
+        return;
+      }
+      statusRefreshInFlight = true;
       const epoch = syncEpoch;
       try {
         const res = await fetch("/api/stream/status", {
@@ -2502,8 +2968,106 @@ ${SHARED_VIEWER_JS}
         if (epoch !== syncEpoch || !res.ok) return;
         const st = await res.json();
         if (epoch !== syncEpoch) return;
+        lastStatusRefreshAt = Date.now();
         applyStatusSnapshot(st);
-      } catch {}
+      } catch {} finally {
+        statusRefreshInFlight = false;
+        if (statusRefreshQueued && streamState === "active") {
+          statusRefreshQueued = false;
+          scheduleRefreshStatus(800);
+        }
+      }
+    }
+
+    function scheduleRefreshStatus(delayMs) {
+      const wait = typeof delayMs === "number" ? delayMs : 800;
+      if (statusRefreshTimer !== null) return;
+      statusRefreshTimer = setTimeout(() => {
+        statusRefreshTimer = null;
+        if (streamState !== "active") return;
+        void refreshStatus();
+      }, wait);
+    }
+
+    async function pollIncrementalEvents() {
+      if (streamState !== "active" || document.visibilityState === "hidden" || pollInFlight || !guestToken) {
+        return;
+      }
+      const sseStale = sseErrored || (Date.now() - lastSseMessageAt > 4000);
+      if (!sseStale) return;
+
+      pollInFlight = true;
+      const activeEpoch = syncEpoch;
+      try {
+        const res = await fetch(
+          "/api/stream/events?afterSeq=" + encodeURIComponent(String(maxSeq)) + "&limit=200",
+          { headers: { "Authorization": "Bearer " + guestToken } },
+        );
+        if (activeEpoch !== syncEpoch) return;
+        if (res.status === 403) {
+          try {
+            const infoRes = await fetch("/api/info");
+            if (activeEpoch !== syncEpoch) return;
+            if (infoRes.ok) {
+              const info = await infoRes.json();
+              if (activeEpoch !== syncEpoch) return;
+              if (info.state && info.state !== "active") {
+                setHeaderState(info.state);
+                document.getElementById("g-wait").textContent =
+                  info.state === "expired" ? "共有期限が終了しました" : "共有が終了しました";
+                return;
+              }
+            }
+          } catch {}
+          setHeaderState("stopped");
+          document.getElementById("g-wait").textContent = "切断されました";
+          return;
+        }
+        if (!res.ok) return;
+        const payload = await res.json();
+        if (activeEpoch !== syncEpoch) return;
+        const freshEvents = Array.isArray(payload.events) ? payload.events : [];
+        const wasNearBottom = isNearBottom();
+        let addedAny = false;
+        let addedVisible = 0;
+        let needsStatus = false;
+        for (let i = 0; i < freshEvents.length; i += 1) {
+          const ev = freshEvents[i];
+          if (!addEventDedup(ev)) continue;
+          addedAny = true;
+          if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
+            document.getElementById("g-goal").innerHTML = hl(ev.payload.goal);
+          }
+          if (ev.kind === "goal_update" || ev.kind === "file_change" || ev.kind === "subagent_summary") {
+            needsStatus = true;
+          }
+          if (eventMatchesView(ev, guestView)) {
+            addedVisible += 1;
+          }
+        }
+        if (typeof payload.nextCursor === "number" && payload.nextCursor > maxSeq) {
+          maxSeq = payload.nextCursor;
+        }
+        if (addedAny) {
+          syncViewTabs();
+          renderFeed();
+          if (needsStatus) {
+            scheduleRefreshStatus();
+          }
+          if (addedVisible > 0 && initialBacklogSettled) {
+            if (wasNearBottom) {
+              scrollToLatest(true);
+            } else {
+              unreadCount += addedVisible;
+              updateJumpPill();
+            }
+          }
+        } else if (Date.now() - lastStatusRefreshAt > 12000) {
+          scheduleRefreshStatus(200);
+        }
+      } catch {} finally {
+        pollInFlight = false;
+      }
     }
 
     function renderFeed() {
@@ -2646,35 +3210,44 @@ ${SHARED_VIEWER_JS}
       setTimeout(pollApproval, 1000);
     }
 
-    function enterLive() {
-      document.getElementById("knock-view").classList.add("hidden");
-      document.getElementById("live-view").classList.remove("hidden");
-      document.getElementById("btn-copy-agent").classList.remove("hidden");
-      document.getElementById("btn-open-agent").classList.remove("hidden");
-      updateAgentSheet();
-      refreshStatus();
-      setInterval(updateTtlDisplay, 15000);
+    function openLiveStream() {
+      const startEpoch = syncEpoch;
+      void refreshStatus();
+      void loadInitialBacklog(startEpoch);
 
       const es = new EventSource("/api/stream/sse?token=" + encodeURIComponent(guestToken));
-      setTimeout(() => { initialBacklogSettled = true; }, 800);
+      activeEventSource = es;
+      setTimeout(() => { initialBacklogSettled = true; }, 1200);
+
+      es.addEventListener("error", () => {
+        sseErrored = true;
+      });
 
       es.addEventListener("disclosure", (msg) => {
         let data;
         try { data = JSON.parse(msg.data); } catch { return; }
+        lastSseMessageAt = Date.now();
+        sseErrored = false;
+        const levelChanged = data.level !== disclosureLevel;
+        const isReconnect = hasReceivedSseDisclosure;
+        hasReceivedSseDisclosure = true;
+        if (!levelChanged && !isReconnect) {
+          applyAllowedViews(data.allowedGuestViews, data.level);
+          lastDisclosureLevel = data.level;
+          return;
+        }
         const epoch = ++syncEpoch;
-        const prevLevel = lastDisclosureLevel;
-        const hadBuffered = received.length > 0;
         applyAllowedViews(data.allowedGuestViews, data.level);
         lastDisclosureLevel = data.level;
         pruneClientStateForDisclosure(data.level);
-        if ((prevLevel !== null && prevLevel !== data.level) || hadBuffered) {
-          void resyncAfterDisclosureChange(epoch);
-        }
+        void resyncAfterDisclosureChange(epoch);
       });
 
       es.addEventListener("stream_event", (msg) => {
         let ev;
         try { ev = JSON.parse(msg.data); } catch { return; }
+        lastSseMessageAt = Date.now();
+        sseErrored = false;
         const wasNearBottom = isNearBottom();
         const added = addEventDedup(ev);
         if (!added) return;
@@ -2684,7 +3257,7 @@ ${SHARED_VIEWER_JS}
         syncViewTabs();
         renderFeed();
         if (ev.kind === "goal_update" || ev.kind === "file_change" || ev.kind === "subagent_summary") {
-          void refreshStatus();
+          scheduleRefreshStatus();
         }
         if (eventMatchesView(ev, guestView) && initialBacklogSettled) {
           if (wasNearBottom) {
@@ -2699,7 +3272,6 @@ ${SHARED_VIEWER_JS}
       es.addEventListener("revoked", () => {
         setHeaderState("stopped");
         document.getElementById("g-wait").textContent = "切断されました";
-        es.close();
       });
 
       es.addEventListener("closed", (msg) => {
@@ -2707,8 +3279,32 @@ ${SHARED_VIEWER_JS}
         try { reason = JSON.parse(msg.data).reason || ""; } catch {}
         setHeaderState(reason.indexOf("expired") !== -1 ? "expired" : "stopped");
         document.getElementById("g-wait").textContent = "共有が終了しました";
-        es.close();
       });
+
+      if (fallbackPollTimer === null) {
+        fallbackPollTimer = setInterval(() => {
+          void pollIncrementalEvents();
+        }, 3000);
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "hidden" && liveStarted && streamState === "active") {
+        void pollIncrementalEvents();
+      }
+    });
+
+    function enterLive() {
+      if (liveStarted) return;
+      liveStarted = true;
+      document.getElementById("knock-view").classList.add("hidden");
+      document.getElementById("live-view").classList.remove("hidden");
+      document.getElementById("g-view-tabs").classList.remove("hidden");
+      document.getElementById("btn-copy-agent").classList.remove("hidden");
+      document.getElementById("btn-open-agent").classList.remove("hidden");
+      updateAgentSheet();
+      setInterval(updateTtlDisplay, 15000);
+      openLiveStream();
     }
 
     async function boot() {

@@ -59,6 +59,7 @@ interface SseClient {
   guestId: string;
   res: ServerResponse;
   unsubscribe: () => void;
+  heartbeatTimer: ReturnType<typeof setInterval>;
 }
 
 function formatDisclosureEvent(level: DisclosureLevel): string {
@@ -304,6 +305,7 @@ export class PeekfeedSidecarServer {
   private closeSseClientsForGuest(guestId: string): void {
     for (const client of this.sseClients) {
       if (client.guestId === guestId) {
+        clearInterval(client.heartbeatTimer);
         client.unsubscribe();
         try {
           client.res.write(`event: revoked\ndata: {"reason":"revoked"}\n\n`);
@@ -318,6 +320,7 @@ export class PeekfeedSidecarServer {
 
   private closeAllSseClients(reason = "closed"): void {
     for (const client of this.sseClients) {
+      clearInterval(client.heartbeatTimer);
       client.unsubscribe();
       try {
         client.res.write(`event: closed\ndata: ${JSON.stringify({ reason })}\n\n`);
@@ -777,22 +780,36 @@ export class PeekfeedSidecarServer {
           };
           const unsubscribe = this.session.subscribeGuest(guestId, writeEvent);
 
+          // Avoid HTTP/2-forbidden Connection header and disable proxy buffering for Cloudflare/nginx.
+          res.socket?.setNoDelay(true);
           res.writeHead(200, {
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-cache, no-transform",
-            Connection: "keep-alive",
+            "X-Accel-Buffering": "no",
             "Access-Control-Allow-Origin": "*",
           });
+          res.flushHeaders?.();
+          res.write(": connected\nretry: 3000\n\n");
 
           res.write(formatDisclosureEvent(level));
           for (const ev of backlog) {
             writeEvent(ev);
           }
 
-          const clientRecord: SseClient = { guestId, res, unsubscribe };
+          const heartbeatTimer = setInterval(() => {
+            try {
+              res.write(": ping\n\n");
+            } catch {
+              clearInterval(heartbeatTimer);
+            }
+          }, 15_000);
+          heartbeatTimer.unref?.();
+
+          const clientRecord: SseClient = { guestId, res, unsubscribe, heartbeatTimer };
           this.sseClients.add(clientRecord);
 
           res.on("close", () => {
+            clearInterval(heartbeatTimer);
             unsubscribe();
             this.sseClients.delete(clientRecord);
           });

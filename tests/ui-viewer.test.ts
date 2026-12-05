@@ -95,22 +95,37 @@ describe("Web UI Viewer (Guest & Host)", () => {
     expect(html).toContain("chg-delete");
     expect(html).toContain("chg-rename");
 
-    // Utility bar: search, active file chips, smart auto-scroll jump pill, 1-click Agent copy, header badges
+    // Utility bar: search, collapsible active file chips drawer, smart auto-scroll jump pill, 1-click Agent copy, header badges
     expect(html).toContain('id="g-search"');
     expect(html).toContain('id="g-search-clear"');
     expect(html).toContain('id="g-search-meta"');
     expect(html).toContain('id="g-files"');
+    expect(html).toContain('id="g-files-toggle"');
+    expect(html).toContain('id="g-files-drawer"');
     expect(html).toContain("data-file-filter");
     expect(html).toContain('id="btn-jump-latest"');
     expect(html).toContain("↓ 新着");
     expect(html).toContain('id="btn-copy-agent"');
-    expect(html).toContain("Agentに読ませる");
+    expect(html).toContain("Agent用にコピー");
     expect(html).toContain("/context.md");
     expect(html).toContain("bun run src/cli.ts mcp ");
+    expect(html).toContain("🛡 自動マスク");
     expect(html).toContain("自動マスク保護中");
     expect(html).toContain("LIVE");
     expect(html).toContain("STOPPED");
     expect(html).toContain("EXPIRED");
+
+    // T3-style dark workbench styling & layout markers
+    expect(html).toContain("--bg: #0d0e11;");
+    expect(html).toContain("--user-card: #1c1f28;");
+    expect(html).toContain("--sub-card: #13151a;");
+    expect(html).toContain("--link: #7aa2f7;");
+    expect(html).toContain("min-height: 48px;");
+    expect(html).toContain("max-width: 780px;");
+    expect(html).toContain("margin-left: auto;");
+    expect(html).toContain("chat-card is-user");
+    expect(html).toContain("chat-card is-assistant");
+    expect(html).not.toContain('"⚡ "');
 
     // Safe DOM-based <img> creation
     expect(html).toContain('document.createElement("img")');
@@ -202,5 +217,122 @@ describe("Web UI Viewer (Guest & Host)", () => {
     expect(hostHtml).toContain("let mutationGen = 0;");
     expect(hostHtml).toContain("const startGen = mutationGen;");
     expect(hostHtml).toContain("startGen !== mutationGen");
+  });
+
+  test("Guest UI implements HTTP-first backlog loading, debounced status refresh, and resilient incremental fallback polling", () => {
+    const guestHtml = renderGuestUiHtml({ shareUrl: "https://tunnel.trycloudflare.com" });
+
+    // HTTP-first initial backlog loading in openLiveStream() alongside EventSource
+    expect(guestHtml).toContain("function openLiveStream()");
+    expect(guestHtml).toContain("void loadInitialBacklog(startEpoch);");
+    expect(guestHtml).toContain("function fetchAuthorizedBacklog(activeEpoch)");
+    expect(guestHtml).toContain("const pageLimit = 500;");
+    expect(guestHtml).toContain("for (let page = 0; page < 10; page += 1)");
+
+    // Resilient incremental HTTP fallback polling every 3000ms when SSE is stale (>4s) or errored
+    expect(guestHtml).toContain("let lastSseMessageAt = 0;");
+    expect(guestHtml).toContain("let maxSeq = 0;");
+    expect(guestHtml).toContain("async function pollIncrementalEvents()");
+    expect(guestHtml).toContain('document.visibilityState === "hidden"');
+    expect(guestHtml).toContain("Date.now() - lastSseMessageAt > 4000");
+    expect(guestHtml).toContain('"/api/stream/events?afterSeq=" + encodeURIComponent(String(maxSeq)) + "&limit=200"');
+    expect(guestHtml).toContain(", 3000);");
+
+    // Debounced status refresh (~800ms) instead of bursting /api/stream/status on every SSE event
+    expect(guestHtml).toContain("function scheduleRefreshStatus(delayMs)");
+    expect(guestHtml).toContain("const wait = typeof delayMs === \"number\" ? delayMs : 800;");
+    expect(guestHtml).toContain("scheduleRefreshStatus();");
+    const sseStreamEventIdx = guestHtml.indexOf('es.addEventListener("stream_event"');
+    const sseRevokedIdx = guestHtml.indexOf('es.addEventListener("revoked"');
+    expect(sseStreamEventIdx).toBeGreaterThan(0);
+    expect(sseRevokedIdx).toBeGreaterThan(sseStreamEventIdx);
+    const streamEventHandler = guestHtml.slice(sseStreamEventIdx, sseRevokedIdx);
+    expect(streamEventHandler).toContain("lastSseMessageAt = Date.now();");
+    expect(streamEventHandler).toContain("scheduleRefreshStatus();");
+    expect(streamEventHandler).not.toContain("refreshStatus();");
+  });
+
+  test("humanizes internal tool names and renders quiet T3-style steps and bursts", () => {
+    const guestHtml = renderGuestUiHtml({ shareUrl: "https://guest.example.test" });
+    const scripts = extractScriptBlocks(guestHtml);
+    const scriptBody = scripts[0] ?? "";
+
+    // Extract shared helper functions up to wireSharedFeedHandlers and execute them in isolation
+    const startIdx = scriptBody.indexOf("function esc(s)");
+    const endIdx = scriptBody.indexOf("function wireSharedFeedHandlers(");
+    expect(startIdx).toBeGreaterThan(0);
+    expect(endIdx).toBeGreaterThan(startIdx);
+
+    const helperSrc = scriptBody.slice(startIdx, endIdx);
+    const fakeWindow: Record<string, unknown> = {};
+    new Function("window", BROWSER_MARKDOWN_SCRIPT)(fakeWindow);
+    const helpers = new Function(
+      "window",
+      `${helperSrc}\nreturn { humanizeToolEvent, renderActivityCard, renderFileChangeCard, renderBurstCard, renderChatCard };`,
+    )(fakeWindow) as {
+      humanizeToolEvent: (ev: unknown) => { icon: string; label: string; detail: string };
+      renderActivityCard: (ev: unknown, expandedDiffs: Set<string>) => string;
+      renderFileChangeCard: (ev: unknown, expandedDiffs: Set<string>) => string;
+      renderBurstCard: (block: unknown, expandedBursts: Set<string>, expandedDiffs: Set<string>) => string;
+      renderChatCard: (ev: unknown, idx: number, mode: string) => string;
+    };
+
+    const cmdInfo = helpers.humanizeToolEvent({
+      payload: { toolName: "command_execution", command: "bun test", summary: "Run tests" },
+    });
+    expect(cmdInfo.label).toBe("Terminal");
+    expect(cmdInfo.icon).toBe(">_");
+    expect(cmdInfo.detail).toBe("bun test");
+
+    const mcpDelegate = helpers.humanizeToolEvent({
+      payload: { toolName: "dynamic_tool", summary: "Run mcp_t3-code_delegate_task" },
+    });
+    expect(mcpDelegate.label).toBe("delegate_task");
+
+    const mcpWorktree = helpers.humanizeToolEvent({
+      payload: { toolName: "dynamic_tool", summary: "Run mcp_t3-code_t3_worktree_status" },
+    });
+    expect(mcpWorktree.label).toBe("worktree_status");
+
+    const readDyn = helpers.humanizeToolEvent({
+      payload: { toolName: "dynamic_tool", summary: "Read src/web/ui.ts", filePath: "src/web/ui.ts" },
+    });
+    expect(readDyn.label).toBe("Read");
+    expect(readDyn.icon).toBe("○");
+
+    const burstHtml = helpers.renderBurstCard(
+      {
+        key: "burst:1",
+        items: [
+          { ev: { seq: 1, kind: "activity", ts: 1700000000000, payload: { toolName: "command_execution", command: "bun test" } } },
+          { ev: { seq: 2, kind: "activity", ts: 1700000001000, payload: { toolName: "dynamic_tool", summary: "Read src/web/ui.ts" } } },
+          { ev: { seq: 3, kind: "file_change", ts: 1700000002000, payload: { filePath: "src/web/ui.ts", changeType: "modify" } } },
+        ],
+      },
+      new Set(),
+      new Set(),
+    );
+    expect(burstHtml).toContain("3 steps");
+    expect(burstHtml).toContain("Terminal, Read, Edited 1 file");
+    expect(burstHtml).not.toContain("⚡");
+    expect(burstHtml).not.toContain("command_execution");
+
+    const userHtml = helpers.renderChatCard(
+      { seq: 4, kind: "chat", ts: 1700000003000, payload: { role: "user", text: "hi" } },
+      0,
+      "guest",
+    );
+    expect(userHtml).toContain("chat-card is-user");
+    expect(userHtml).toContain("user-quote");
+    expect(userHtml).not.toContain("speaker-badge");
+
+    const assistantHtml = helpers.renderChatCard(
+      { seq: 5, kind: "chat", ts: 1700000004000, payload: { role: "assistant", text: "done" } },
+      1,
+      "guest",
+    );
+    expect(assistantHtml).toContain("chat-card is-assistant");
+    expect(assistantHtml).toContain("Assistant");
+    expect(assistantHtml).not.toContain("speaker-badge");
   });
 });

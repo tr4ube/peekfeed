@@ -304,20 +304,32 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
         signal: sseAbort.signal,
       });
       expect(sse.status).toBe(200);
+      expect(sse.headers.get("x-accel-buffering")).toBe("no");
       const reader = sse.body!.getReader();
       const decoder = new TextDecoder();
       let pending = "";
       const expectDisclosure = async (level: DisclosureLevel, allowedGuestViews: GuestViewMode[]) => {
-        while (!pending.includes("\n\n")) {
-          const { value, done } = await reader.read();
-          if (done) throw new Error("SSE closed before disclosure event");
-          pending += decoder.decode(value, { stream: true });
+        while (true) {
+          while (!pending.includes("\n\n")) {
+            const { value, done } = await reader.read();
+            if (done) throw new Error("SSE closed before disclosure event");
+            pending += decoder.decode(value, { stream: true });
+          }
+          const end = pending.indexOf("\n\n");
+          const frame = pending.slice(0, end);
+          pending = pending.slice(end + 2);
+          // Skip SSE comment / retry control frames (e.g. `: connected\nretry: 3000` or `: ping`).
+          const hasEventOrData = frame
+            .split("\n")
+            .some((line) => line.startsWith("event:") || line.startsWith("data:"));
+          if (!hasEventOrData) {
+            continue;
+          }
+          expect(frame).toBe(
+            `event: disclosure\ndata: ${JSON.stringify({ level, allowedGuestViews })}`,
+          );
+          return;
         }
-        const end = pending.indexOf("\n\n");
-        expect(pending.slice(0, end)).toBe(
-          `event: disclosure\ndata: ${JSON.stringify({ level, allowedGuestViews })}`,
-        );
-        pending = pending.slice(end + 2);
       };
       await expectDisclosure("activity_plus_chat", ["all", "chat_only", "activity_only"]);
 
