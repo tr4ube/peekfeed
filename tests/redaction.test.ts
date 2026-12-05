@@ -423,5 +423,7 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/myrepo/feat-demo/.env")).toBe(true);
     expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/myrepo/feat-demo/T3-CONTEXT.md")).toBe(true);
     expect(blocklist.isBlockedPath("/home/alice/.t3/worktrees/../userdata/providers/state.json")).toBe(true);
+    expect(blocklist.isBlockedPath(".peekfeed/host.json")).toBe(true);
+    expect(blocklist.isBlockedPath("/home/alice/repo/.peekfeed/host.json")).toBe(true);
   });
 });

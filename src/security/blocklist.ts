@@ -44,6 +44,7 @@ const NON_ENV_DENY_PATTERNS: readonly string[] = [
   "**/.claude/**",
   "**/.codex/**",
   "**/.t3/**",
+  "**/.peekfeed/**",
   "**/antigravity-acp/**",
   "**/handoffs/**",
   "**/T3-CONTEXT.md",

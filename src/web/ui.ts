@@ -803,6 +803,85 @@ const SHARED_VIEWER_JS = String.raw`
         }
       }
     }
+    function eventSortSeq(ev) {
+      if (!ev) return 0;
+      if (typeof ev.firstSeq === "number") return ev.firstSeq;
+      if (typeof ev.seq === "number") return ev.seq;
+      return 0;
+    }
+    function eventLatestSeq(ev) {
+      if (!ev) return null;
+      if (typeof ev.latestSeq === "number") return ev.latestSeq;
+      if (typeof ev.seq === "number") return ev.seq;
+      return null;
+    }
+    function upsertEventRecord(list, byId, seenNoIdSeqs, ev) {
+      if (!ev) return { changed: false, isNew: false, latestSeq: null };
+      const incomingFirst = typeof ev.firstSeq === "number"
+        ? ev.firstSeq
+        : (typeof ev.seq === "number" ? ev.seq : null);
+      const incomingLatest = eventLatestSeq(ev);
+      const hasId = ev.id != null && ev.id !== "";
+
+      if (hasId) {
+        const eventId = String(ev.id);
+        const existing = byId.get(eventId);
+        if (existing) {
+          if (incomingLatest != null && existing.latestSeq != null && incomingLatest <= existing.latestSeq) {
+            if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
+              existing.firstSeq = incomingFirst;
+              list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+              return { changed: true, isNew: false, latestSeq: existing.latestSeq };
+            }
+            return { changed: false, isNew: false, latestSeq: incomingLatest };
+          }
+          if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
+            existing.firstSeq = incomingFirst;
+            list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+          }
+          existing.latestSeq = incomingLatest != null ? incomingLatest : existing.latestSeq;
+          existing.seq = existing.latestSeq != null ? existing.latestSeq : ev.seq;
+          existing.kind = ev.kind;
+          existing.ts = ev.ts;
+          existing.payload = ev.payload;
+          existing.redactions = ev.redactions;
+          return { changed: true, isNew: false, latestSeq: existing.latestSeq };
+        }
+        const entry = Object.assign({}, ev, {
+          firstSeq: incomingFirst,
+          latestSeq: incomingLatest,
+        });
+        byId.set(eventId, entry);
+        list.push(entry);
+        list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+        return { changed: true, isNew: true, latestSeq: incomingLatest };
+      }
+
+      if (incomingLatest != null) {
+        const seqKey = "s:" + incomingLatest;
+        if (seenNoIdSeqs.has(seqKey)) {
+          return { changed: false, isNew: false, latestSeq: incomingLatest };
+        }
+        seenNoIdSeqs.add(seqKey);
+      }
+      const entry = Object.assign({}, ev, {
+        firstSeq: incomingFirst,
+        latestSeq: incomingLatest,
+      });
+      list.push(entry);
+      list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+      return { changed: true, isNew: true, latestSeq: incomingLatest };
+    }
+    function collapseEventsById(events) {
+      const list = [];
+      const byId = new Map();
+      const seenNoIdSeqs = new Set();
+      if (!Array.isArray(events)) return list;
+      for (let i = 0; i < events.length; i += 1) {
+        upsertEventRecord(list, byId, seenNoIdSeqs, events[i]);
+      }
+      return list;
+    }
     function isBurstCandidate(ev) {
       return ev && (ev.kind === "activity" || ev.kind === "file_change");
     }
@@ -818,7 +897,8 @@ const SHARED_VIEWER_JS = String.raw`
             i += 1;
           }
           const first = group[0].ev;
-          const key = "burst:" + String(first.seq != null ? first.seq : first.id || i);
+          const firstKeySeq = first.firstSeq != null ? first.firstSeq : first.seq;
+          const key = "burst:" + String(firstKeySeq != null ? firstKeySeq : first.id || i);
           blocks.push({ type: "burst", key, items: group });
         } else {
           blocks.push({ type: "event", item });
@@ -979,7 +1059,8 @@ const SHARED_VIEWER_JS = String.raw`
       const chg = String(p.changeType || "modify").toLowerCase();
       const chgClass = chg === "create" || chg === "modify" || chg === "delete" || chg === "rename" ? "chg-" + chg : "chg-modify";
       const chgVerb = chg === "create" ? "Created" : chg === "delete" ? "Deleted" : chg === "rename" ? "Renamed" : "Edited";
-      const diffKey = "diff:" + String(ev.seq != null ? ev.seq : ev.id || p.filePath);
+      const stableSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
+      const diffKey = "diff:" + String(stableSeq != null ? stableSeq : ev.id || p.filePath);
       const diffOpen = expandedDiffs && expandedDiffs.has(diffKey) ? " open" : "";
       const diffHtml = p.diffPatch
         ? '<details class="diff-details" data-diff-key="' + esc(diffKey) + '"' + diffOpen + '>' +
@@ -1004,7 +1085,8 @@ const SHARED_VIEWER_JS = String.raw`
     function renderActivityCard(ev, expandedDiffs) {
       const p = ev.payload || {};
       const info = humanizeToolEvent(ev);
-      const diffKey = "diff:" + String(ev.seq != null ? ev.seq : ev.id || p.toolName);
+      const stableSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
+      const diffKey = "diff:" + String(stableSeq != null ? stableSeq : ev.id || p.toolName);
       const diffOpen = expandedDiffs && expandedDiffs.has(diffKey) ? " open" : "";
       const diffHtml = p.diffPatch
         ? '<details class="diff-details" data-diff-key="' + esc(diffKey) + '"' + diffOpen + '>' +
@@ -1041,7 +1123,8 @@ const SHARED_VIEWER_JS = String.raw`
       const p = ev.payload || {};
       const status = p.status === "done" || p.status === "failed" ? p.status : "running";
       const cardMod = status === "done" ? " sub-done" : status === "failed" ? " sub-failed" : "";
-      const subKey = "sub:" + String(p.childId || ev.seq || ev.id);
+      const stableSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
+      const subKey = "sub:" + String(p.childId || (stableSeq != null ? stableSeq : ev.id));
       const subOpen = expandedSubagents && expandedSubagents.has(subKey) ? " open" : "";
       const clickableFiles = Boolean(opts && opts.clickableFiles);
       const touched = Array.isArray(p.touchedFiles) ? p.touchedFiles : [];
@@ -1677,7 +1760,9 @@ ${SHARED_VIEWER_JS}
         const attSig = Array.isArray(p.attachments)
           ? p.attachments.map((a) => String(a.id) + ":" + (a.shared ? "1" : "0")).join(",")
           : "";
-        return String(ev.seq) + ":" + ev.kind + ":" + String(p.status || "") + ":" + attSig;
+        const fSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
+        const lSeq = ev.latestSeq != null ? ev.latestSeq : ev.seq;
+        return String(fSeq) + "/" + String(lSeq) + ":" + String(ev.id || "") + ":" + ev.kind + ":" + String(p.status || "") + ":" + attSig;
       }).join(";");
     }
 
@@ -1744,7 +1829,7 @@ ${SHARED_VIEWER_JS}
 
       document.getElementById("live-wait").classList.toggle("hidden", !isActive);
 
-      const visibleEvents = (data.events || []).filter((e) => e.kind !== "goal_update");
+      const visibleEvents = collapseEventsById((data.events || []).filter((e) => e.kind !== "goal_update"));
       const nextSig = computeFeedSignature(visibleEvents, latestDisclosureLevel);
       if (nextSig !== lastFeedSig) {
         lastFeedSig = nextSig;
@@ -2444,7 +2529,8 @@ ${SHARED_VIEWER_JS}
     let syncEpoch = 0;
     let initialBacklogSettled = false;
     let liveStarted = false;
-    let maxSeq = 0;
+    let maxSeenSeq = 0;
+    let sseOpenedAt = 0;
     let lastSseMessageAt = 0;
     let sseErrored = false;
     let pollInFlight = false;
@@ -2456,10 +2542,15 @@ ${SHARED_VIEWER_JS}
     let activeEventSource = null;
 
     const received = [];
-    const seenSeqs = new Set();
+    const byEventId = new Map();
+    const seenNoIdSeqs = new Set();
     const expandedBursts = new Set();
     const expandedDiffs = new Set();
     const expandedSubagents = new Set();
+
+    function getMaxSeq() {
+      return maxSeenSeq;
+    }
 
     function isNearBottom() {
       const doc = document.documentElement;
@@ -2791,18 +2882,19 @@ ${SHARED_VIEWER_JS}
       return ev;
     }
 
-    function addEventDedup(ev) {
+    function addEventDedup(ev, outcome) {
       if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) return false;
       const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
-      if (typeof safeEv.seq === "number" && safeEv.seq > maxSeq) {
-        maxSeq = safeEv.seq;
+      const incomingLatest = eventLatestSeq(safeEv);
+      if (incomingLatest != null && incomingLatest > maxSeenSeq) {
+        maxSeenSeq = incomingLatest;
       }
-      const seqKey = safeEv.seq != null ? "s:" + safeEv.seq : "i:" + safeEv.id;
-      if (seenSeqs.has(seqKey)) return false;
-      seenSeqs.add(seqKey);
-      received.push(safeEv);
-      received.sort((a, b) => (a.seq || 0) - (b.seq || 0));
-      return true;
+      const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv);
+      if (outcome) {
+        outcome.isNew = res.isNew;
+        outcome.updated = res.changed && !res.isNew;
+      }
+      return res.changed;
     }
 
     function pruneClientStateForDisclosure(level) {
@@ -2811,22 +2903,20 @@ ${SHARED_VIEWER_JS}
         selectedFileFilter = null;
         renderActiveFilesChips();
       }
-      const kept = [];
-      seenSeqs.clear();
+      const prev = received.slice();
+      received.length = 0;
+      byEventId.clear();
+      seenNoIdSeqs.clear();
       let nextMax = 0;
-      for (let i = 0; i < received.length; i += 1) {
-        const ev = received[i];
+      for (let i = 0; i < prev.length; i += 1) {
+        const ev = prev[i];
         if (!isEventAllowedByDisclosure(ev, level)) continue;
         const safeEv = sanitizeEventForClientDisclosure(ev, level);
-        const seqKey = safeEv.seq != null ? "s:" + safeEv.seq : "i:" + safeEv.id;
-        if (seenSeqs.has(seqKey)) continue;
-        seenSeqs.add(seqKey);
-        if (typeof safeEv.seq === "number" && safeEv.seq > nextMax) nextMax = safeEv.seq;
-        kept.push(safeEv);
+        const evLatest = eventLatestSeq(safeEv);
+        if (evLatest != null && evLatest > nextMax) nextMax = evLatest;
+        upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv);
       }
-      received.length = 0;
-      for (let i = 0; i < kept.length; i += 1) received.push(kept[i]);
-      maxSeq = nextMax;
+      maxSeenSeq = Math.max(maxSeenSeq, nextMax);
       unreadCount = 0;
       updateJumpPill();
       syncViewTabs();
@@ -2858,7 +2948,7 @@ ${SHARED_VIEWER_JS}
           }
         }
         const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
-        if (nextCursor > maxSeq) maxSeq = nextCursor;
+        if (nextCursor > maxSeenSeq) maxSeenSeq = nextCursor;
         if (freshEvents.length < pageLimit || nextCursor <= cursor) {
           break;
         }
@@ -2989,18 +3079,28 @@ ${SHARED_VIEWER_JS}
       }, wait);
     }
 
-    async function pollIncrementalEvents() {
+    function isSseStale(now) {
+      const ts = typeof now === "number" ? now : Date.now();
+      if (sseErrored) return true;
+      if (lastSseMessageAt === 0) {
+        return sseOpenedAt > 0 ? (ts - sseOpenedAt > 4000) : true;
+      }
+      return ts - lastSseMessageAt > 20000;
+    }
+
+    async function pollIncrementalEvents(opts) {
       if (streamState !== "active" || document.visibilityState === "hidden" || pollInFlight || !guestToken) {
         return;
       }
-      const sseStale = sseErrored || (Date.now() - lastSseMessageAt > 4000);
-      if (!sseStale) return;
+      if (!isSseStale()) return;
 
+      const waitMs = opts && typeof opts.waitMs === "number" && opts.waitMs > 0 ? opts.waitMs : 0;
+      const waitParam = waitMs > 0 ? "&waitMs=" + encodeURIComponent(String(waitMs)) : "";
       pollInFlight = true;
       const activeEpoch = syncEpoch;
       try {
         const res = await fetch(
-          "/api/stream/events?afterSeq=" + encodeURIComponent(String(maxSeq)) + "&limit=200",
+          "/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200" + waitParam,
           { headers: { "Authorization": "Bearer " + guestToken } },
         );
         if (activeEpoch !== syncEpoch) return;
@@ -3030,10 +3130,12 @@ ${SHARED_VIEWER_JS}
         const wasNearBottom = isNearBottom();
         let addedAny = false;
         let addedVisible = 0;
+        let updatedVisible = false;
         let needsStatus = false;
         for (let i = 0; i < freshEvents.length; i += 1) {
           const ev = freshEvents[i];
-          if (!addEventDedup(ev)) continue;
+          const outcome = { isNew: false, updated: false };
+          if (!addEventDedup(ev, outcome)) continue;
           addedAny = true;
           if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
             document.getElementById("g-goal").innerHTML = hl(ev.payload.goal);
@@ -3042,11 +3144,20 @@ ${SHARED_VIEWER_JS}
             needsStatus = true;
           }
           if (eventMatchesView(ev, guestView)) {
-            addedVisible += 1;
+            if (outcome.isNew) addedVisible += 1;
+            else updatedVisible = true;
           }
         }
-        if (typeof payload.nextCursor === "number" && payload.nextCursor > maxSeq) {
-          maxSeq = payload.nextCursor;
+        if (typeof payload.nextCursor === "number" && payload.nextCursor > maxSeenSeq) {
+          maxSeenSeq = payload.nextCursor;
+        }
+        if (payload.disclosureLevel && payload.disclosureLevel !== disclosureLevel) {
+          const nextEpoch = ++syncEpoch;
+          applyAllowedViews(payload.allowedGuestViews, payload.disclosureLevel);
+          lastDisclosureLevel = payload.disclosureLevel;
+          pruneClientStateForDisclosure(payload.disclosureLevel);
+          void resyncAfterDisclosureChange(nextEpoch);
+          return;
         }
         if (addedAny) {
           syncViewTabs();
@@ -3054,10 +3165,10 @@ ${SHARED_VIEWER_JS}
           if (needsStatus) {
             scheduleRefreshStatus();
           }
-          if (addedVisible > 0 && initialBacklogSettled) {
+          if ((addedVisible > 0 || updatedVisible) && initialBacklogSettled) {
             if (wasNearBottom) {
               scrollToLatest(true);
-            } else {
+            } else if (addedVisible > 0) {
               unreadCount += addedVisible;
               updateJumpPill();
             }
@@ -3067,6 +3178,9 @@ ${SHARED_VIEWER_JS}
         }
       } catch {} finally {
         pollInFlight = false;
+        if (waitMs > 0 && streamState === "active" && document.visibilityState !== "hidden" && isSseStale()) {
+          setTimeout(() => { void pollIncrementalEvents({ waitMs }); }, 50);
+        }
       }
     }
 
@@ -3212,6 +3326,7 @@ ${SHARED_VIEWER_JS}
 
     function openLiveStream() {
       const startEpoch = syncEpoch;
+      sseOpenedAt = Date.now();
       void refreshStatus();
       void loadInitialBacklog(startEpoch);
 
@@ -3221,6 +3336,11 @@ ${SHARED_VIEWER_JS}
 
       es.addEventListener("error", () => {
         sseErrored = true;
+      });
+
+      es.addEventListener("ping", () => {
+        lastSseMessageAt = Date.now();
+        sseErrored = false;
       });
 
       es.addEventListener("disclosure", (msg) => {
@@ -3249,7 +3369,8 @@ ${SHARED_VIEWER_JS}
         lastSseMessageAt = Date.now();
         sseErrored = false;
         const wasNearBottom = isNearBottom();
-        const added = addEventDedup(ev);
+        const outcome = { isNew: false, updated: false };
+        const added = addEventDedup(ev, outcome);
         if (!added) return;
         if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
           document.getElementById("g-goal").innerHTML = hl(ev.payload.goal);
@@ -3262,7 +3383,7 @@ ${SHARED_VIEWER_JS}
         if (eventMatchesView(ev, guestView) && initialBacklogSettled) {
           if (wasNearBottom) {
             scrollToLatest(true);
-          } else {
+          } else if (outcome.isNew) {
             unreadCount += 1;
             updateJumpPill();
           }
@@ -3283,8 +3404,8 @@ ${SHARED_VIEWER_JS}
 
       if (fallbackPollTimer === null) {
         fallbackPollTimer = setInterval(() => {
-          void pollIncrementalEvents();
-        }, 3000);
+          void pollIncrementalEvents({ waitMs: 20000 });
+        }, 1000);
       }
     }
 

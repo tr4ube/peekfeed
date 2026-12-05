@@ -29,6 +29,7 @@ export interface T3ThreadItem {
 }
 
 export interface T3ThreadReadResult {
+  threadId?: string;
   thread?: {
     threadId?: string;
     title?: string;
@@ -82,8 +83,8 @@ function serialize(value: unknown): string | undefined {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
-function isDelegatedChildThreadId(threadId: string): boolean {
-  return threadId.startsWith("thread:delegated-task:");
+function isDelegatedChildThreadId(threadId: unknown): boolean {
+  return nonEmptyString(threadId)?.startsWith("thread:delegated-task:") ?? false;
 }
 
 function referencesBlockedArtifact(values: readonly unknown[]): boolean {
@@ -96,11 +97,11 @@ function referencesBlockedArtifact(values: readonly unknown[]): boolean {
   return false;
 }
 
-function parseItem(item: T3ThreadItem): RawAgentEvent | undefined {
+function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent | undefined {
   const timestamp = Date.parse(item.updatedAt ?? "");
   const base = {
     id: item.itemId,
-    ts: Number.isFinite(timestamp) ? timestamp : Date.now(),
+    ts: Number.isFinite(timestamp) ? timestamp : fallbackTs,
     context: item.sourceThreadId ? { threadId: item.sourceThreadId } : undefined,
   };
   switch (item.type) {
@@ -267,37 +268,250 @@ export function createAcpT3ThreadFetcher(
       );
     }
 
-    const envelope = asRecord(decodeJson(stdout));
-    const result = asRecord(envelope?.result) ?? envelope;
-    const textContent = Array.isArray(result?.content)
-      ? result.content.find((content: unknown) => asRecord(content)?.type === "text")
-      : undefined;
-    const payload =
-      asRecord(result?.structuredContent) ??
-      asRecord(decodeJson(asRecord(textContent)?.text)) ??
-      result;
-    if (
-      result?.isError ||
-      !payload ||
-      !Array.isArray(payload.items) ||
-      typeof payload.hasMore !== "boolean" ||
-      !(payload.nextPosition === null || Number.isSafeInteger(payload.nextPosition))
-    ) {
-      throw new Error("Invalid response from t3_thread_read");
-    }
-    return payload as unknown as T3ThreadReadResult;
+    return unwrapT3ThreadRead(stdout);
   };
 }
 
-interface ThreadCursor {
+export function unwrapT3ThreadRead(raw: unknown): T3ThreadReadResult {
+  const envelope = asRecord(decodeJson(raw));
+  const result = asRecord(envelope?.result) ?? envelope;
+  const textContent = Array.isArray(result?.content)
+    ? result.content.find((content: unknown) => asRecord(content)?.type === "text")
+    : undefined;
+  const payload =
+    asRecord(result?.structuredContent) ??
+    asRecord(decodeJson(asRecord(textContent)?.text)) ??
+    result;
+  if (
+    result?.isError ||
+    !payload ||
+    !Array.isArray(payload.items) ||
+    typeof payload.hasMore !== "boolean" ||
+    !(payload.nextPosition === null || Number.isSafeInteger(payload.nextPosition))
+  ) {
+    throw new Error("Invalid response from t3_thread_read");
+  }
+  for (const item of payload.items) {
+    if (
+      !asRecord(item) ||
+      !Number.isSafeInteger(item.position) ||
+      typeof item.itemId !== "string" ||
+      typeof item.type !== "string" ||
+      (item.text != null && typeof item.text !== "string") ||
+      (item.title != null && typeof item.title !== "string") ||
+      (item.updatedAt != null && typeof item.updatedAt !== "string") ||
+      (item.sourceThreadId != null && typeof item.sourceThreadId !== "string")
+    ) {
+      throw new Error("Invalid item in t3_thread_read");
+    }
+  }
+  return payload as unknown as T3ThreadReadResult;
+}
+
+export interface T3DeltaCursor {
   afterPosition: number;
-  /** Revisions already delivered by history or present when a new watch starts. */
-  baseline: ReadonlyMap<string, string>;
+  baseline: Map<string, string>;
+}
+
+interface T3DeltaOptions {
+  threadId?: string;
+  allowChildThread?: boolean;
+}
+
+type T3Update = { event: RawAgentEvent; revision: string };
+
+const CHILD_THREAD_ERROR =
+  "Refusing to read a delegated child thread because t3_thread_read marks child results as delivered. Share the parent thread instead.";
+
+function assertShareableThread(page: T3ThreadReadResult, options?: T3DeltaOptions): void {
+  if (
+    !options?.allowChildThread &&
+    (page.thread?.parentThreadId != null ||
+      page.parentThreadId != null ||
+      [options?.threadId, page.thread?.threadId, page.threadId].some(isDelegatedChildThreadId))
+  ) {
+    throw new Error(CHILD_THREAD_ERROR);
+  }
+}
+
+function isMutableItem(item: T3ThreadItem): boolean {
+  return NON_TERMINAL_STATUSES.has(item.status ?? "");
+}
+
+function collectPageDelta(
+  page: T3ThreadReadResult,
+  baseline: ReadonlyMap<string, string> | undefined,
+  afterPosition: number,
+  threadId: string | undefined,
+  fallbackTs: number,
+) {
+  const updates: T3Update[] = [];
+  const pageRevisions = new Map<string, string>();
+  const truncatedItemIds: string[] = [];
+  const runningItemIds: string[] = [];
+  let skipped = 0;
+  let highWaterMark = Math.max(afterPosition, page.nextPosition ?? -1);
+  let firstMutablePosition = Infinity;
+
+  for (const item of page.items) {
+    highWaterMark = Math.max(highWaterMark, item.position);
+    if (item.textTruncated === true) truncatedItemIds.push(item.itemId);
+    if (isMutableItem(item)) {
+      runningItemIds.push(item.itemId);
+      firstMutablePosition = Math.min(firstMutablePosition, item.position);
+    }
+
+    const event = parseItem(item, fallbackTs);
+    if (!event) continue;
+
+    if (threadId) event.context ??= { threadId };
+    // Ignore timestamps so a status-only transition with identical content is a duplicate.
+    const { ts: _ts, ...content } = event;
+    const revision = createHash("sha256").update(JSON.stringify(content)).digest("hex");
+    if ((pageRevisions.get(event.id) ?? baseline?.get(event.id)) === revision) {
+      skipped += 1;
+    } else {
+      updates.push({ event, revision });
+      pageRevisions.set(event.id, revision);
+    }
+  }
+
+  return { updates, skipped, highWaterMark, firstMutablePosition, truncatedItemIds, runningItemIds };
+}
+
+const MAX_TRACKED_ITEMS_PER_THREAD = 5000;
+
+function trimMapToMax<K, V>(map: Map<K, V>, max: number): void {
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function trimSetToMax<V>(set: Set<V>, max: number): void {
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
+/** Reduce one page without changing the cursor. Items without a valid timestamp use zero. */
+export function reduceT3ThreadPage(
+  page: T3ThreadReadResult,
+  cursor: T3DeltaCursor | undefined,
+  options?: T3DeltaOptions,
+) {
+  assertShareableThread(page, options);
+  const threadId = options?.threadId ?? page.thread?.threadId ?? page.threadId;
+  const { highWaterMark, firstMutablePosition, ...delta } = collectPageDelta(
+    page, cursor?.baseline, cursor?.afterPosition ?? -1, threadId, 0,
+  );
+  const baseline = new Map(cursor?.baseline);
+  for (const { event, revision } of delta.updates) {
+    baseline.delete(event.id);
+    baseline.set(event.id, revision);
+  }
+  trimMapToMax(baseline, MAX_TRACKED_ITEMS_PER_THREAD);
+  return {
+    ...delta,
+    nextCursor: { afterPosition: Math.min(highWaterMark, firstMutablePosition - 1), baseline },
+  };
+}
+
+export type T3DeltaReducer = typeof reduceT3ThreadPage;
+
+interface T3IngestThread {
+  baseline: Map<string, string>;
+  runningPositions: Map<string, number>;
+  completedIds: Set<string>;
+  highWaterMark: number;
+}
+
+const MAX_INGEST_THREADS = 128;
+
+/** Keep recently used thread cursors and revisions for the lifetime of the sidecar. */
+export class T3IngestState {
+  private readonly threads = new Map<string, T3IngestThread>();
+
+  ingestPage(rawPayload: unknown, options?: { allowChildThread?: boolean; threadId?: string }) {
+    const page = unwrapT3ThreadRead(rawPayload);
+    assertShareableThread(page, options);
+    const threadId = nonEmptyString(page.thread?.threadId ?? page.threadId);
+    if (!threadId) throw new Error("Missing thread ID in t3_thread_read");
+    if (options?.threadId && threadId !== options.threadId) {
+      throw new Error("T3 page does not match the shared thread");
+    }
+
+    const state = this.threads.get(threadId) ?? {
+      baseline: new Map<string, string>(),
+      runningPositions: new Map<string, number>(),
+      completedIds: new Set<string>(),
+      highWaterMark: -1,
+    };
+
+    // Ignore stale mutable (running/pending) retries of items already seen completed.
+    let staleSkipped = 0;
+    const filteredItems: T3ThreadItem[] = [];
+    for (const item of page.items) {
+      if (isMutableItem(item) && state.completedIds.has(item.itemId)) {
+        staleSkipped += 1;
+        continue;
+      }
+      filteredItems.push(item);
+    }
+
+    const filteredPage: T3ThreadReadResult =
+      staleSkipped > 0 ? { ...page, items: filteredItems } : page;
+    const delta = collectPageDelta(filteredPage, state.baseline, state.highWaterMark, threadId, Date.now());
+    state.highWaterMark = Math.max(state.highWaterMark, delta.highWaterMark);
+
+    for (const item of filteredItems) {
+      if (isMutableItem(item)) {
+        state.runningPositions.set(item.itemId, item.position);
+      } else {
+        state.runningPositions.delete(item.itemId);
+        state.completedIds.delete(item.itemId);
+        state.completedIds.add(item.itemId);
+      }
+    }
+    trimMapToMax(state.runningPositions, MAX_TRACKED_ITEMS_PER_THREAD);
+    trimSetToMax(state.completedIds, MAX_TRACKED_ITEMS_PER_THREAD);
+
+    let nextAfterPosition = state.highWaterMark;
+    for (const position of state.runningPositions.values()) {
+      nextAfterPosition = Math.min(nextAfterPosition, position - 1);
+    }
+
+    const updates: RawAgentEvent[] = [];
+    const namespaceIds = !options?.threadId;
+    for (const { event, revision } of delta.updates) {
+      state.baseline.delete(event.id);
+      state.baseline.set(event.id, revision);
+      // Namespace event IDs in unpinned multi-thread push mode so distinct threads never collide in viewers.
+      updates.push(namespaceIds ? { ...event, id: `${threadId}::${event.id}` } : event);
+    }
+    trimMapToMax(state.baseline, MAX_TRACKED_ITEMS_PER_THREAD);
+
+    this.threads.delete(threadId);
+    this.threads.set(threadId, state);
+    trimMapToMax(this.threads, MAX_INGEST_THREADS);
+    return {
+      threadId,
+      updates,
+      skipped: delta.skipped + staleSkipped,
+      nextAfterPosition,
+      hasMore: page.hasMore,
+      truncatedItemIds: delta.truncatedItemIds,
+      runningItemIds: delta.runningItemIds,
+    };
+  }
 }
 
 interface ThreadDelta {
-  cursor: ThreadCursor;
-  updates: Map<string, { event: RawAgentEvent; revision: string }>;
+  cursor: T3DeltaCursor;
+  updates: Map<string, T3Update>;
 }
 
 export interface T3ThreadAdapterOptions {
@@ -318,13 +532,11 @@ export class T3ThreadAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly options: T3ThreadAdapterOptions;
   private readonly fetcher: T3ThreadFetcher;
-  private historyCursor?: ThreadCursor;
+  private historyCursor?: T3DeltaCursor;
 
   constructor(options: T3ThreadAdapterOptions) {
     if (!options.allowChildThread && isDelegatedChildThreadId(options.threadId)) {
-      throw new Error(
-        "Refusing to poll a delegated child thread because t3_thread_read marks child results as delivered; share the parent thread instead.",
-      );
+      throw new Error(CHILD_THREAD_ERROR);
     }
     this.options = options;
     this.fetcher = options.fetcher ?? createAcpT3ThreadFetcher();
@@ -359,7 +571,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     while (typeof offset === "number" && pages < MAX_TEXT_CONTINUATION_PAGES) {
       if (signal?.aborted) throw new Error("T3 thread read aborted");
       pages += 1;
-      const cont = await this.fetcher(
+      const cont = unwrapT3ThreadRead(await this.fetcher(
         {
           threadId: this.options.threadId,
           environmentId: this.options.environmentId,
@@ -367,7 +579,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
           textOffset: offset,
         },
         signal,
-      );
+      ));
+      assertShareableThread(cont, this.options);
       const chunkItem = cont.items.find((it) => it.itemId === item.itemId) ?? cont.items[0];
       if (!chunkItem || typeof chunkItem.text !== "string") {
         break;
@@ -383,68 +596,44 @@ export class T3ThreadAdapter implements PublisherAdapter {
   }
 
   private async readDelta(
-    afterPosition: number,
-    baseline?: ReadonlyMap<string, string>,
+    cursor?: T3DeltaCursor,
     signal?: AbortSignal,
   ): Promise<ThreadDelta> {
-    const { threadId, environmentId, allowChildThread } = this.options;
+    const { threadId, environmentId } = this.options;
     const updates: ThreadDelta["updates"] = new Map();
-    const nextBaseline = new Map<string, string>();
+    const baseline = new Map(cursor?.baseline);
+    const positions = new Map<string, number>();
+    let afterPosition = cursor?.afterPosition ?? -1;
+    let highWaterMark = afterPosition;
     let firstMutablePosition = Infinity;
 
     while (true) {
       if (signal?.aborted) throw new Error("T3 thread read aborted");
-      const page = await this.fetcher({ threadId, environmentId, afterPosition }, signal);
-      if (!allowChildThread && page.thread?.parentThreadId) {
-        throw new Error(
-          "Refusing to poll a delegated child thread because t3_thread_read marks child results as delivered; share the parent thread instead.",
-        );
+      const page = unwrapT3ThreadRead(await this.fetcher({ threadId, environmentId, afterPosition }, signal));
+      assertShareableThread(page, this.options);
+
+      const items: T3ThreadItem[] = [];
+      for (const item of page.items) {
+        positions.set(item.itemId, item.position);
+        items.push(isMutableItem(item) ? item : await this.hydrateTruncatedText(item, signal));
       }
-
-      let lastItemPosition = afterPosition;
-      for (const rawItem of page.items) {
-        if (!Number.isSafeInteger(rawItem.position) || typeof rawItem.itemId !== "string") {
-          throw new Error("Invalid item in t3_thread_read");
-        }
-        lastItemPosition = Math.max(lastItemPosition, rawItem.position);
-        const isMutable = rawItem.status !== undefined && NON_TERMINAL_STATUSES.has(rawItem.status);
-        if (isMutable) {
-          firstMutablePosition = Math.min(firstMutablePosition, rawItem.position);
-        }
-
-        const item = isMutable ? rawItem : await this.hydrateTruncatedText(rawItem, signal);
-        const event = parseItem(item);
-        if (!event) continue;
-
-        event.context ??= { threadId };
-        // Hash guest-visible content only so status-only transitions do not re-emit identical text.
-        const { ts: _ts, ...content } = event;
-        const revision = createHash("sha256").update(JSON.stringify(content)).digest("hex");
-        const previousRevision = baseline?.get(event.id);
-        if (baseline === undefined || previousRevision === revision) {
-          nextBaseline.set(event.id, revision);
-        }
-        if (previousRevision !== revision) {
-          updates.set(event.id, { event, revision });
-          nextBaseline.set(event.id, revision);
-        }
+      const delta = collectPageDelta({ ...page, items }, baseline, afterPosition, threadId, Date.now());
+      highWaterMark = Math.max(highWaterMark, delta.highWaterMark);
+      firstMutablePosition = Math.min(firstMutablePosition, delta.firstMutablePosition);
+      for (const update of delta.updates) {
+        updates.set(update.event.id, update);
+        baseline.set(update.event.id, update.revision);
       }
 
       if (!page.hasMore) {
-        const highWaterMark = Math.max(lastItemPosition, page.nextPosition ?? -1);
-        return {
-          cursor: {
-            afterPosition: Math.min(highWaterMark, firstMutablePosition - 1),
-            baseline: firstMutablePosition === Infinity ? new Map() : nextBaseline,
-          },
-          updates,
-        };
+        const nextAfterPosition = Math.min(highWaterMark, firstMutablePosition - 1);
+        // Keep revisions for items that the next poll can see again.
+        for (const id of baseline.keys()) {
+          if ((positions.get(id) ?? -1) <= nextAfterPosition) baseline.delete(id);
+        }
+        return { cursor: { afterPosition: nextAfterPosition, baseline }, updates };
       }
-      if (
-        page.nextPosition === null ||
-        !Number.isSafeInteger(page.nextPosition) ||
-        page.nextPosition <= afterPosition
-      ) {
+      if (page.nextPosition === null || page.nextPosition <= afterPosition) {
         throw new Error("T3 thread pagination cursor did not advance");
       }
       afterPosition = page.nextPosition;
@@ -452,7 +641,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
   }
 
   async readHistory(_session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const { cursor, updates } = await this.readDelta(-1);
+    const { cursor, updates } = await this.readDelta();
     this.historyCursor = cursor;
     return Array.from(updates.values(), ({ event }) => event);
   }
@@ -475,12 +664,12 @@ export class T3ThreadAdapter implements PublisherAdapter {
       resolveReady?.();
     }
 
-    const bridge = new PollingSyncBridge<ThreadCursor | undefined>({
+    const bridge = new PollingSyncBridge<T3DeltaCursor | undefined>({
       initialCursor,
       pollIntervalMs: this.options.pollIntervalMs,
       fetchDelta: async (cursor, signal) => {
         try {
-          const delta = await this.readDelta(cursor?.afterPosition ?? -1, cursor?.baseline, signal);
+          const delta = await this.readDelta(cursor, signal);
           let emittedEntries: Array<[string, { event: RawAgentEvent; revision: string }]>;
           if (cursor) {
             emittedEntries = Array.from(delta.updates.entries());

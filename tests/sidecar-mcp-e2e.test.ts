@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { DisclosureLevel, GuestViewMode } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
@@ -7,6 +10,283 @@ import {
 } from "../src/mcp/server.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { parseDurationMs } from "../src/cli.ts";
+
+describe("Host push ingest", () => {
+  test("deduplicates T3 revisions and redacts the events delivered to guests", async () => {
+    const secret = "DUMMY_T3_ENV_998877";
+    const home = "/home/synthetic-user";
+    const session = new SharedStreamSession({
+      title: "T3 push",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      envLiterals: [secret],
+    });
+    const sidecar = new PeekfeedSidecarServer({ session });
+    const { localUrl } = await sidecar.start();
+    try {
+      const headers = { Authorization: `Bearer ${sidecar.hostToken}`, "Content-Type": "application/json" };
+      const post = async (body: unknown, padding = "") => {
+        const res = await fetch(`${localUrl}/api/host/ingest/t3`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body) + padding,
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+      const thread = { threadId: "thread:synthetic" };
+      const running = {
+        thread,
+        items: [{
+          itemId: "reply", position: 2, type: "assistant_message", status: "running",
+          text: `Using ${secret} in ${home}/workspace/src/index.ts`, textTruncated: true,
+        }, {
+          itemId: "tool", position: 3, type: "dynamic_tool", status: "pending", toolName: "test",
+          output: "DUMMY_RAW_STDOUT",
+        }],
+        hasMore: false,
+        nextPosition: 3,
+      };
+      const completed = {
+        ...running,
+        items: [
+          { ...running.items[0], status: "completed", text: "Finished", textTruncated: false },
+          { ...running.items[1], status: "completed" },
+        ],
+      };
+
+      const knock = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "Synthetic guest" }),
+      });
+      const { guestToken } = await knock.json();
+      expect(typeof guestToken).toBe("string");
+      expect(await post({ payload: { result: { structuredContent: running } } }, " ".repeat(600 * 1024))).toEqual({
+        threadId: thread.threadId, accepted: 2, skipped: 0, dropped: 0, nextAfterPosition: 1,
+        hasMore: false, truncatedItemIds: ["reply"], runningItemIds: ["reply", "tool"],
+      });
+      expect(await post(running)).toMatchObject({ accepted: 0, skipped: 2, dropped: 0, nextAfterPosition: 1 });
+      expect(await post(completed)).toMatchObject({
+        accepted: 1, skipped: 1, dropped: 0, nextAfterPosition: 3, truncatedItemIds: [], runningItemIds: [],
+      });
+      expect(await post(completed)).toMatchObject({ accepted: 0, skipped: 2, nextAfterPosition: 3 });
+      expect(await post(running)).toMatchObject({ accepted: 0, skipped: 2, nextAfterPosition: 3 });
+      const events = await new RemoteHttpStreamClient(localUrl, guestToken).getRecentEvents();
+      const guestPayload = JSON.stringify(events);
+      expect(events.map((event) => event.id)).toEqual([
+        "thread:synthetic::reply",
+        "thread:synthetic::tool",
+        "thread:synthetic::reply",
+      ]);
+      expect(guestPayload).toContain("[REDACTED:ENV]");
+      expect(guestPayload).toContain("[REDACTED:HOME]/workspace/src/index.ts");
+      expect(guestPayload).not.toContain(secret);
+      expect(guestPayload).not.toContain(home);
+      expect(guestPayload).not.toContain("DUMMY_RAW_STDOUT");
+
+      session.setDisclosure({ level: "activity_only" });
+      expect(await post({
+        thread,
+        items: [{ itemId: "hidden", position: 4, type: "assistant_message", text: "Hidden by disclosure" }],
+        hasMore: false,
+        nextPosition: 4,
+      })).toMatchObject({ accepted: 0, dropped: 1, skipped: 0 });
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("rejects unauthorized, proxied, oversized, and delegated child requests", async () => {
+    const session = new SharedStreamSession({ title: "Host guard", publisher: { kind: "custom" } });
+    const sidecar = new PeekfeedSidecarServer({ session, restrictHostAdminToLocal: false });
+    const { localUrl } = await sidecar.start();
+    try {
+      const headers = { Authorization: `Bearer ${sidecar.hostToken}`, "Content-Type": "application/json" };
+      const endpoint = `${localUrl}/api/host/ingest/t3`;
+      const page = { thread: { threadId: "thread:synthetic" }, items: [], hasMore: false, nextPosition: null };
+      const body = JSON.stringify(page);
+      const proxied = await fetch(endpoint, {
+        method: "POST", headers: { ...headers, "cf-connecting-ip": "192.0.2.1" }, body,
+      });
+      expect(proxied.status).toBe(403);
+      // Generic batch ingest MUST also enforce loopback/proxy lockdown even when restrictHostAdminToLocal is false.
+      const proxiedGeneric = await fetch(`${localUrl}/api/host/ingest`, {
+        method: "POST",
+        headers: { ...headers, "cf-connecting-ip": "192.0.2.1" },
+        body: JSON.stringify({ events: [] }),
+      });
+      expect(proxiedGeneric.status).toBe(403);
+      expect((await fetch(endpoint, { method: "POST", body })).status).toBe(403);
+
+      // Malformed batch must fail atomically with 0 partial publishes.
+      const badBatch = await fetch(`${localUrl}/api/host/ingest`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          events: [
+            { id: "valid-first", ts: Date.now(), kind: "goal_update", goal: "Should not leak" },
+            null,
+          ],
+        }),
+      });
+      expect(badBatch.status).toBe(400);
+      expect(session.getHostPreviewEvents()).toHaveLength(0);
+
+      for (const payload of [
+        { ...page, thread: { ...page.thread, parentThreadId: "thread:parent" }, allowChildThread: true },
+        { ...page, thread: { threadId: "thread:delegated-task:synthetic" }, allowChildThread: true },
+        { threadId: "thread:flat-child", parentThreadId: "thread:parent", items: [], hasMore: false, nextPosition: null },
+      ]) {
+        const child = await fetch(endpoint, {
+          method: "POST", headers, body: JSON.stringify(payload),
+        });
+        expect(child.status).toBe(400);
+        expect(await child.json()).toMatchObject({ error: expect.stringContaining("delegated child thread") });
+      }
+
+      for (const [url, size] of [
+        [endpoint, Math.ceil(4.1 * 1024 * 1024)],
+        [`${localUrl}/api/host/ingest`, 512 * 1024 + 1],
+      ] as const) {
+        const oversized = await fetch(url, { method: "POST", headers, body: body.padEnd(size) });
+        expect(oversized.status).toBe(413);
+        expect(await oversized.json()).toEqual({ error: "Request body too large" });
+      }
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("accepts ordered generic batches alongside the existing single-event format", async () => {
+    const session = new SharedStreamSession({
+      title: "Generic push",
+      publisher: { kind: "custom" },
+      disclosure: { level: "activity_only" },
+    });
+    const sidecar = new PeekfeedSidecarServer({ session });
+    const { localUrl } = await sidecar.start();
+    try {
+      const post = async (body: unknown) => {
+        const res = await fetch(`${localUrl}/api/host/ingest`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${sidecar.hostToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+      const ts = Date.now();
+      expect(await post({ id: "single", ts, kind: "goal_update", goal: "One" })).toMatchObject({
+        status: "emitted", event: { id: "single", seq: 1 },
+      });
+      expect(await post({ events: [
+        { id: "first", ts, kind: "goal_update", goal: "Two" },
+        { id: "hidden", ts, kind: "message", role: "assistant", text: "Hidden by disclosure" },
+        { id: "last", ts, kind: "goal_update", goal: "Three" },
+      ] })).toMatchObject({
+        accepted: 2,
+        dropped: 1,
+        results: [
+          { status: "emitted", event: { id: "first", seq: 2 } },
+          { status: "dropped", reason: "disclosure_activity_only" },
+          { status: "emitted", event: { id: "last", seq: 3 } },
+        ],
+      });
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("CLI starts without ACP, pushes via metadata and env, and cleans up only its own metadata", async () => {
+    const cwd = mkdtempSync(fileURLToPath(new URL("../.peekfeed-cli-test-", import.meta.url)));
+    const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const hostFile = resolve(cwd, ".peekfeed/host.json");
+    const alternateHostFile = resolve(cwd, "connection.json");
+    const startShare = (...options: string[]) => Bun.spawn([
+      process.execPath, cli, "share", "--agent", "t3", "--source", "ingest", "--json", ...options,
+    ], { cwd, env: {}, stdout: "pipe", stderr: "inherit" });
+    const readStartup = async (share: ReturnType<typeof startShare>) => {
+      const decoder = new TextDecoder();
+      const reader = share.stdout.getReader();
+      let output = "";
+      try {
+        while (!output.includes("\n")) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("Share exited before startup");
+          output += decoder.decode(value, { stream: true });
+        }
+        return JSON.parse(output.slice(0, output.indexOf("\n")));
+      } finally {
+        reader.releaseLock();
+      }
+    };
+    const first = startShare();
+    let second: ReturnType<typeof startShare> | undefined;
+    try {
+      const startup = await readStartup(first);
+      expect(startup).toMatchObject({
+        hostMetaPath: ".peekfeed/host.json",
+        ingestUrl: `${startup.localUrl}/api/host/ingest`,
+        t3IngestUrl: `${startup.localUrl}/api/host/ingest/t3`,
+      });
+      expect(startup.mcpCommand).not.toContain(startup.hostToken);
+      expect(startup.watchCommand).not.toContain(startup.hostToken);
+      expect(statSync(hostFile).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(hostFile, "utf8"))).toEqual({
+        localUrl: startup.localUrl, hostToken: startup.hostToken, ingestUrl: startup.ingestUrl,
+        t3IngestUrl: startup.t3IngestUrl, shareUrl: startup.shareUrl, startedAt: expect.any(Number),
+      });
+
+      const page = {
+        thread: { threadId: "thread:synthetic" },
+        items: [{ itemId: "push", position: 1, type: "user_message", text: "Hello" }],
+        hasMore: false,
+        nextPosition: 1,
+      };
+      const payload = JSON.stringify(page);
+      const payloadPath = resolve(cwd, "t3.json");
+      writeFileSync(payloadPath, payload);
+      writeFileSync(alternateHostFile, readFileSync(hostFile), { mode: 0o600 });
+      const filePush = Bun.spawn([
+        process.execPath, cli, "ingest", "t3", "--file", payloadPath, "--host-file", alternateHostFile,
+      ], { cwd: resolve(cwd, ".peekfeed"), env: {}, stdout: "pipe", stderr: "inherit" });
+      expect(await new Response(filePush.stdout).json()).toMatchObject({ accepted: 1, skipped: 0 });
+      expect(await filePush.exited).toBe(0);
+
+      second = startShare("--thread", page.thread.threadId);
+      const secondStartup = await readStartup(second);
+      first.kill("SIGTERM");
+      expect(await first.exited).toBe(0);
+      expect(JSON.parse(readFileSync(hostFile, "utf8")).localUrl).toBe(secondStartup.localUrl);
+
+      const stdinPush = Bun.spawn([process.execPath, cli, "ingest", "t3"], {
+        cwd, stdin: "pipe", stdout: "pipe", stderr: "inherit",
+        env: { PEEKFEED_HOST_URL: secondStartup.localUrl, PEEKFEED_HOST_TOKEN: secondStartup.hostToken },
+      });
+      stdinPush.stdin.write(payload);
+      stdinPush.stdin.end();
+      expect(await new Response(stdinPush.stdout).json()).toMatchObject({ accepted: 1, nextAfterPosition: 1 });
+      expect(await stdinPush.exited).toBe(0);
+      const wrongThread = await fetch(secondStartup.t3IngestUrl, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${secondStartup.hostToken}` },
+        body: JSON.stringify({ ...page, thread: { threadId: "thread:other" } }),
+      });
+      expect(wrongThread.status).toBe(400);
+
+      second.kill("SIGTERM");
+      expect(await second.exited).toBe(0);
+      expect(() => statSync(hostFile)).toThrow();
+    } finally {
+      first.kill();
+      second?.kill();
+      await Promise.all([first.exited, second?.exited]);
+      rmSync(cwd, { force: true, recursive: true });
+    }
+  });
+});
 
 describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => {
   test("full knock -> approve -> any-agent MCP & HTTP read -> live disclosure toggle -> revoke/stop flow", async () => {
@@ -318,7 +598,8 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
           const end = pending.indexOf("\n\n");
           const frame = pending.slice(0, end);
           pending = pending.slice(end + 2);
-          // Skip SSE comment / retry control frames (e.g. `: connected\nretry: 3000` or `: ping`).
+          if (frame === "event: ping\ndata: {}") continue;
+          // Skip SSE comment and retry control frames.
           const hasEventOrData = frame
             .split("\n")
             .some((line) => line.startsWith("event:") || line.startsWith("data:"));
@@ -559,6 +840,33 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
       ).json()) as { events: Array<{ id: string; seq: number }>; nextCursor: number };
       expect(page2.events).toHaveLength(16);
       expect(page2.events[page2.events.length - 1]!.id).toBe("batch-65");
+
+      // HTTP long-poll (`waitMs`) wakes immediately when a new event is ingested
+      const waitPromise = fetch(
+        `${localUrl}/api/stream/events?afterSeq=${page2.nextCursor}&limit=50&waitMs=5000`,
+        { headers: guestHeaders },
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      const tPush = performance.now();
+      session.ingest({
+        id: "long-poll-live",
+        ts: Date.now(),
+        kind: "message",
+        role: "assistant",
+        text: "Woke long-poll immediately!",
+      });
+      const longPollRes = await waitPromise;
+      const wakeMs = performance.now() - tPush;
+      expect(longPollRes.status).toBe(200);
+      expect(wakeMs).toBeLessThan(1000);
+      const lpJson = (await longPollRes.json()) as {
+        events: Array<{ id: string }>;
+        disclosureLevel: string;
+        allowedGuestViews: string[];
+      };
+      expect(lpJson.events.map((e) => e.id)).toEqual(["long-poll-live"]);
+      expect(lpJson.disclosureLevel).toBe("activity_plus_chat");
+      expect(lpJson.allowedGuestViews).toEqual(["all", "chat_only", "activity_only"]);
     } finally {
       await sidecar.close();
     }

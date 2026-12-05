@@ -5,6 +5,7 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { T3IngestState } from "../adapters/t3-thread.ts";
 import {
   allowedGuestViewsForDisclosure,
   type AdmissionMode,
@@ -53,6 +54,7 @@ export interface SidecarServerOptions {
    * an external tunnel/proxy (e.g. `cf-connecting-ip`, `x-forwarded-for`, or non-loopback Host).
    */
   restrictHostAdminToLocal?: boolean;
+  t3ThreadId?: string;
 }
 
 interface SseClient {
@@ -174,23 +176,40 @@ function sendText(
   res.end(text);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  const MAX_BYTES = 512 * 1024;
-  for await (const chunk of req) {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    total += buf.length;
-    if (total > MAX_BYTES) {
-      throw new Error("Request body too large");
-    }
-    chunks.push(buf);
+class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super("Request body too large");
   }
-  const text = Buffer.concat(chunks).toString("utf8").trim();
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 512 * 1024): Promise<Record<string, unknown>> {
+  // Keep the request stream open long enough to send a 413 when a chunk exceeds the limit.
+  const text = await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.once("error", reject);
+    req.once("aborted", () => reject(new Error("Request body aborted")));
+    req.once("end", () => resolve(Buffer.concat(chunks).toString("utf8").trim()));
+    req.on("data", (chunk: Buffer) => {
+      if (total > maxBytes) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        chunks.length = 0;
+        reject(new RequestBodyTooLargeError());
+        return;
+      }
+      chunks.push(chunk);
+    });
+  });
   if (!text) {
     return {};
   }
-  const parsed = JSON.parse(text);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("Invalid JSON body");
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Expected JSON object body");
   }
@@ -216,11 +235,14 @@ export class PeekfeedSidecarServer {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly restrictHostAdminToLocal: boolean;
+  private readonly t3IngestState = new T3IngestState();
+  private readonly t3ThreadId?: string;
   private publicBaseUrl?: string;
   private server?: Server;
   private boundPort = 0;
   private readonly tokenToGuestId = new Map<string, string>();
   private readonly sseClients = new Set<SseClient>();
+  private readonly longPollClosers = new Set<() => void>();
   private unsubscribeDisclosure?: () => void;
 
   constructor(options: SidecarServerOptions) {
@@ -228,12 +250,14 @@ export class PeekfeedSidecarServer {
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 0;
     this.restrictHostAdminToLocal = options.restrictHostAdminToLocal ?? true;
+    this.t3ThreadId = options.t3ThreadId;
     this.hostToken = options.hostToken ?? randomBytes(24).toString("hex");
     this.publicBaseUrl = options.publicBaseUrl;
   }
 
   get localUrl(): string {
-    return `http://${this.host}:${this.boundPort}`;
+    const hostname = this.host.includes(":") ? `[${this.host}]` : this.host;
+    return `http://${hostname}:${this.boundPort}`;
   }
 
   get shareUrl(): string {
@@ -303,6 +327,9 @@ export class PeekfeedSidecarServer {
   }
 
   private closeSseClientsForGuest(guestId: string): void {
+    for (const wake of Array.from(this.longPollClosers)) {
+      wake();
+    }
     for (const client of this.sseClients) {
       if (client.guestId === guestId) {
         clearInterval(client.heartbeatTimer);
@@ -319,6 +346,9 @@ export class PeekfeedSidecarServer {
   }
 
   private closeAllSseClients(reason = "closed"): void {
+    for (const wake of Array.from(this.longPollClosers)) {
+      wake();
+    }
     for (const client of this.sseClients) {
       clearInterval(client.heartbeatTimer);
       client.unsubscribe();
@@ -332,15 +362,19 @@ export class PeekfeedSidecarServer {
     }
   }
 
-  private isLocalDirectRequest(req: IncomingMessage): boolean {
-    if (!this.restrictHostAdminToLocal) {
+  private isLocalDirectRequest(req: IncomingMessage, requireLocal = this.restrictHostAdminToLocal): boolean {
+    if (!requireLocal) {
       return true;
     }
-    if (req.headers["cf-connecting-ip"] || req.headers["cf-ray"] || req.headers["x-forwarded-for"]) {
+    if (
+      req.headers["cf-connecting-ip"] !== undefined ||
+      req.headers["cf-ray"] !== undefined ||
+      req.headers["x-forwarded-for"] !== undefined
+    ) {
       return false;
     }
     const hostHeader = String(req.headers.host ?? "").toLowerCase();
-    const hostname = hostHeader.split(":")[0] ?? "";
+    const hostname = hostHeader.replace(/:\d+$/, "");
     if (hostname && hostname !== "127.0.0.1" && hostname !== "localhost" && hostname !== "[::1]") {
       return false;
     }
@@ -356,8 +390,8 @@ export class PeekfeedSidecarServer {
     return true;
   }
 
-  private isHostAuthorized(req: IncomingMessage, url: URL): boolean {
-    if (!this.isLocalDirectRequest(req)) {
+  private isHostAuthorized(req: IncomingMessage, url: URL, requireLocal?: boolean): boolean {
+    if (!this.isLocalDirectRequest(req, requireLocal)) {
       return false;
     }
     const token = extractBearerToken(req, url);
@@ -505,7 +539,9 @@ export class PeekfeedSidecarServer {
 
       // --- Host Management Endpoints ---
       if (pathname.startsWith("/api/host/")) {
-        if (!this.isHostAuthorized(req, url)) {
+        const isT3Ingest = method === "POST" && pathname === "/api/host/ingest/t3";
+        const isGenericIngest = method === "POST" && pathname === "/api/host/ingest";
+        if (!this.isHostAuthorized(req, url, isT3Ingest || isGenericIngest || this.restrictHostAdminToLocal)) {
           sendJson(res, 403, { error: "Host authorization required" });
           return;
         }
@@ -657,10 +693,58 @@ export class PeekfeedSidecarServer {
           return;
         }
 
-        if (method === "POST" && pathname === "/api/host/ingest") {
+        if (isT3Ingest) {
+          const body = await readJsonBody(req, 4 * 1024 * 1024);
+          const { updates, ...delta } = this.t3IngestState.ingestPage(
+            Object.hasOwn(body, "payload") ? body.payload : body,
+            { threadId: this.t3ThreadId },
+          );
+          let accepted = 0;
+          for (const event of updates) {
+            if (this.session.ingest(event).status === "emitted") accepted += 1;
+          }
+          sendJson(res, 200, { ...delta, accepted, dropped: updates.length - accepted });
+          return;
+        }
+
+        if (isGenericIngest) {
           const body = await readJsonBody(req);
-          const rawEvent = body as unknown as RawAgentEvent;
-          const result = this.session.ingest(rawEvent);
+          const validKinds = new Set([
+            "goal_update",
+            "tool_call",
+            "file_change",
+            "message",
+            "subagent_event",
+          ]);
+          const isValidRawEvent = (candidate: unknown): candidate is RawAgentEvent => {
+            if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+              return false;
+            }
+            const ev = candidate as Record<string, unknown>;
+            return (
+              typeof ev.id === "string" &&
+              ev.id.length > 0 &&
+              typeof ev.ts === "number" &&
+              Number.isFinite(ev.ts) &&
+              typeof ev.kind === "string" &&
+              validKinds.has(ev.kind)
+            );
+          };
+          if (Object.hasOwn(body, "events")) {
+            if (!Array.isArray(body.events) || !body.events.every(isValidRawEvent)) {
+              sendJson(res, 400, { error: "events must be an array of valid RawAgentEvent objects" });
+              return;
+            }
+            const results = body.events.map((event) => this.session.ingest(event));
+            const accepted = results.filter((result) => result.status === "emitted").length;
+            sendJson(res, 200, { accepted, dropped: results.length - accepted, results });
+            return;
+          }
+          if (!isValidRawEvent(body)) {
+            sendJson(res, 400, { error: "Invalid RawAgentEvent payload" });
+            return;
+          }
+          const result = this.session.ingest(body);
           sendJson(res, 200, result);
           return;
         }
@@ -728,13 +812,67 @@ export class PeekfeedSidecarServer {
           const afterSeq = Number(url.searchParams.get("afterSeq") ?? "0") || 0;
           const limitParam = url.searchParams.get("limit");
           const limit = limitParam ? Number(limitParam) : 50;
-          const events = this.session.getRecentEventsForGuest(guestId, {
+          const rawWaitMs = Number(url.searchParams.get("waitMs") ?? "0");
+          const waitMs = Number.isFinite(rawWaitMs)
+            ? Math.max(0, Math.min(25_000, Math.floor(rawWaitMs)))
+            : 0;
+          const direction = hasExplicitAfterSeq ? "forward" : "latest";
+
+          let events = this.session.getRecentEventsForGuest(guestId, {
             afterSeq,
             limit,
-            direction: hasExplicitAfterSeq ? "forward" : "latest",
+            direction,
           });
+
+          if (events.length === 0 && waitMs > 0) {
+            await new Promise<void>((resolveWait) => {
+              let settled = false;
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              let unsubGuest: (() => void) | undefined;
+              let unsubDisc: (() => void) | undefined;
+
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (timer) clearTimeout(timer);
+                unsubGuest?.();
+                unsubDisc?.();
+                req.off("close", finish);
+                this.longPollClosers.delete(finish);
+                resolveWait();
+              };
+
+              this.longPollClosers.add(finish);
+              try {
+                unsubGuest = this.session.subscribeGuest(guestId, () => finish());
+                unsubDisc = this.session.subscribeDisclosure(() => finish());
+              } catch {
+                finish();
+                return;
+              }
+              req.once("close", finish);
+              timer = setTimeout(finish, waitMs);
+              timer.unref?.();
+            });
+
+            if (req.destroyed || res.destroyed || res.writableEnded) {
+              return;
+            }
+            events = this.session.getRecentEventsForGuest(guestId, {
+              afterSeq,
+              limit,
+              direction,
+            });
+          }
+
           const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
-          sendJson(res, 200, { events, nextCursor });
+          const { level } = this.session.getStream().disclosure;
+          sendJson(res, 200, {
+            events,
+            nextCursor,
+            disclosureLevel: level,
+            allowedGuestViews: allowedGuestViewsForDisclosure(level),
+          });
           return;
         }
 
@@ -798,7 +936,7 @@ export class PeekfeedSidecarServer {
 
           const heartbeatTimer = setInterval(() => {
             try {
-              res.write(": ping\n\n");
+              res.write("event: ping\ndata: {}\n\n");
             } catch {
               clearInterval(heartbeatTimer);
             }
@@ -819,6 +957,10 @@ export class PeekfeedSidecarServer {
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
+      if (err instanceof RequestBodyTooLargeError) {
+        sendJson(res, 413, { error: err.message });
+        return;
+      }
       if (err instanceof AccessDeniedError) {
         sendJson(res, 403, { error: err.message, code: err.code });
         return;

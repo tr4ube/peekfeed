@@ -3,7 +3,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { PollingSyncBridge } from "../src/adapters/live-sync.ts";
 import {
   parseT3ThreadItems,
+  reduceT3ThreadPage,
+  T3IngestState,
   T3ThreadAdapter,
+  unwrapT3ThreadRead,
   type T3ThreadFetcher,
   type T3ThreadItem,
 } from "../src/adapters/t3-thread.ts";
@@ -222,6 +225,110 @@ describe("T3 thread items", () => {
       event: { kind: "activity", payload: { suppressedFields: ["rawStdout"] } },
     });
     expect(JSON.stringify(result)).not.toContain(dummyOutput);
+  });
+});
+
+describe("T3 page reduction", () => {
+  test("unwraps direct, structured, and text MCP results and validates the page", () => {
+    const page = {
+      thread: { threadId: "thread:synthetic" },
+      items: [threadItem(1)],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    const textResult = { content: [{ type: "text", text: JSON.stringify(page) }] };
+    expect(unwrapT3ThreadRead(page)).toEqual(page);
+    expect(unwrapT3ThreadRead({ result: { structuredContent: page } })).toEqual(page);
+    expect(unwrapT3ThreadRead(JSON.stringify({ result: textResult }))).toEqual(page);
+    expect(() => unwrapT3ThreadRead({ ...textResult, isError: true })).toThrow("Invalid response");
+    expect(() => unwrapT3ThreadRead({ ...page, items: {} })).toThrow("Invalid response");
+    expect(() => unwrapT3ThreadRead({ ...page, items: [null] })).toThrow("Invalid item");
+    expect(() => unwrapT3ThreadRead({ ...page, hasMore: "false" })).toThrow("Invalid response");
+    expect(() => unwrapT3ThreadRead({ ...page, nextPosition: 1.5 })).toThrow("Invalid response");
+  });
+
+  test("rewinds to the earliest mutable item and hashes only event content", () => {
+    const items = [
+      threadItem(8, { status: "running", textTruncated: true }),
+      threadItem(4, { status: "pending", updatedAt: undefined }),
+      threadItem(11),
+    ];
+    const page = { items, hasMore: false, nextPosition: 12 };
+    const cursor = { afterPosition: 3, baseline: new Map<string, string>() };
+    const initial = reduceT3ThreadPage(page, cursor);
+    expect(initial).toEqual(reduceT3ThreadPage(page, cursor));
+    expect(cursor.baseline.size).toBe(0);
+    expect(initial.nextCursor.afterPosition).toBe(3);
+    expect(initial.truncatedItemIds).toEqual(["item-8"]);
+    expect(initial.runningItemIds).toEqual(["item-8", "item-4"]);
+    const complete = reduceT3ThreadPage({
+      ...page,
+      items: items.map((item) => ({
+        ...item,
+        status: "completed",
+        updatedAt: "2026-01-02T00:00:00Z",
+        text: item.position === 8 ? "Final output" : item.text,
+      })),
+    }, initial.nextCursor);
+    expect(complete.nextCursor.afterPosition).toBe(12);
+    expect(complete.skipped).toBe(2);
+    expect(complete.updates).toMatchObject([{ event: { id: "item-8", text: "Final output" } }]);
+    expect(complete.updates[0]?.revision).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  test("keeps a mutable item pinned across pages and isolates thread revisions", () => {
+    const ingest = new T3IngestState();
+    const thread = { threadId: "thread:synthetic" };
+    const running = {
+      thread,
+      items: [threadItem(4, { status: "waiting" })],
+      hasMore: true,
+      nextPosition: 4,
+    };
+    expect(ingest.ingestPage(running)).toMatchObject({ nextAfterPosition: 3, hasMore: true });
+    const later = { thread, items: [threadItem(9)], hasMore: false, nextPosition: 9 };
+    expect(ingest.ingestPage(later)).toMatchObject({ nextAfterPosition: 3, skipped: 0 });
+    expect(ingest.ingestPage(later)).toMatchObject({ nextAfterPosition: 3, skipped: 1, updates: [] });
+    expect(ingest.ingestPage({ ...later, thread: { threadId: "thread:other" } }).updates).toHaveLength(1);
+
+    const done = { ...running, hasMore: false, items: [threadItem(4)] };
+    expect(ingest.ingestPage(done)).toMatchObject({ nextAfterPosition: 9, skipped: 1, updates: [] });
+    expect(ingest.ingestPage(running)).toMatchObject({ nextAfterPosition: 9, skipped: 1, updates: [] });
+    const child = { ...later, thread: { ...thread, parentThreadId: "" } };
+    expect(() => ingest.ingestPage(child)).toThrow(/delegated child thread/);
+    expect(ingest.ingestPage(child, { allowChildThread: true }).threadId).toBe(thread.threadId);
+
+    // Late stale running version of an already-completed item must NOT overwrite or rewind cursor
+    const completedFirst = {
+      thread: { threadId: "thread:order" },
+      items: [threadItem(1, { itemId: "done-item", status: "completed", text: "Final answer" })],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    expect(ingest.ingestPage(completedFirst)).toMatchObject({ nextAfterPosition: 1, skipped: 0 });
+    const staleRunning = {
+      thread: { threadId: "thread:order" },
+      items: [threadItem(1, { itemId: "done-item", status: "running", text: "Old partial" })],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    expect(ingest.ingestPage(staleRunning)).toMatchObject({ nextAfterPosition: 1, skipped: 1, updates: [] });
+
+    // Distinct threads in unpinned mode emit namespaced IDs so viewers never overwrite each other
+    const tA = ingest.ingestPage({
+      thread: { threadId: "thread:A" },
+      items: [threadItem(1, { itemId: "shared-id", text: "Thread A" })],
+      hasMore: false,
+      nextPosition: 1,
+    });
+    const tB = ingest.ingestPage({
+      thread: { threadId: "thread:B" },
+      items: [threadItem(1, { itemId: "shared-id", text: "Thread B" })],
+      hasMore: false,
+      nextPosition: 1,
+    });
+    expect(tA.updates[0]?.id).toBe("thread:A::shared-id");
+    expect(tB.updates[0]?.id).toBe("thread:B::shared-id");
   });
 });
 

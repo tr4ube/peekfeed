@@ -1,5 +1,9 @@
 #!/usr/bin/env bun
+import { randomBytes } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
+import { text } from "node:stream/consumers";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
@@ -77,7 +81,8 @@ function printHelp(): void {
 Commands:
   peekfeed share --agent claude|codex|t3|generic [options]
     --session <path>        Path to session .jsonl file (optional with --demo)
-    --thread <threadId>     T3 Code thread ID for real-time live sync (--agent t3)
+    --thread <threadId>     T3 Code thread ID (optional with --source ingest)
+    --source poll|ingest    T3 event source (default: poll)
     --env <environmentId>   Optional T3 environment ID (--agent t3)
     --poll-ms <ms>          Poll interval for live thread sync (default: 2000)
     --from-now | --all      Share from now (default) or include past history
@@ -97,6 +102,10 @@ Commands:
 
   peekfeed tunnel install
     Download official cloudflared binary into .peekfeed/bin/cloudflared (repo-local).
+
+  peekfeed ingest t3 [--file <path>] [--host-file <path>]
+    Push a T3 thread-read page from a file or stdin using .peekfeed/host.json or
+    PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.
 
   peekfeed watch <share-url> [--name <guest>] [--agent <agent>] [--json]
     Knock (or auto-join), wait for approval if manual, and stream redacted live events.
@@ -158,6 +167,54 @@ async function knockAndWaitForApproval(
   }
 }
 
+const DEFAULT_HOST_FILE = ".peekfeed/host.json";
+
+function publishHostMetadata(metadata: {
+  localUrl: string;
+  hostToken: string;
+  ingestUrl: string;
+  t3IngestUrl: string;
+  shareUrl: string;
+  startedAt: number;
+}): () => void {
+  const directory = resolve(process.cwd(), ".peekfeed");
+  const hostMetaPath = resolve(process.cwd(), DEFAULT_HOST_FILE);
+  try {
+    const existingDir = lstatSync(directory);
+    if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
+      throw new Error(`Refusing to write host metadata into non-directory or symlink: ${directory}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+  }
+  const temporaryDirectory = mkdtempSync(resolve(directory, "host-"));
+  let publishedIno: number | undefined;
+  try {
+    const temporaryFile = resolve(temporaryDirectory, "host.json");
+    writeFileSync(temporaryFile, `${JSON.stringify(metadata)}\n`, { mode: 0o600 });
+    chmodSync(temporaryFile, 0o600);
+    publishedIno = lstatSync(temporaryFile).ino;
+    renameSync(temporaryFile, hostMetaPath);
+  } finally {
+    rmSync(temporaryDirectory, { recursive: true, force: true });
+  }
+  return () => {
+    try {
+      const stat = lstatSync(hostMetaPath);
+      if (publishedIno !== undefined && stat.ino !== publishedIno) {
+        return;
+      }
+      const current = JSON.parse(readFileSync(hostMetaPath, "utf8"));
+      if (current?.hostToken === metadata.hostToken) rmSync(hostMetaPath, { force: true });
+    } catch {
+      // A removed, replaced, or unreadable file is no longer managed by this share.
+    }
+  };
+}
+
 async function runShare(flags: Record<string, string | boolean>): Promise<void> {
   const agent = typeof flags.agent === "string" ? flags.agent : "claude";
   const levelFlag = flags.level ?? "all";
@@ -190,6 +247,11 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const disableTui = flags["no-tui"] === true || jsonOutput;
   const sessionPath = typeof flags.session === "string" ? resolve(flags.session) : undefined;
   const threadId = typeof flags.thread === "string" ? flags.thread : undefined;
+  const source = flags.source ?? "poll";
+  if (source !== "poll" && (source !== "ingest" || agent !== "t3")) {
+    throw new Error("Use --source poll or --source ingest with --agent t3.");
+  }
+  const t3Push = agent === "t3" && source === "ingest";
   const environmentId = typeof flags.env === "string" ? flags.env : undefined;
   const pollMs = typeof flags["poll-ms"] === "string" ? Number(flags["poll-ms"]) : undefined;
   const tunnelMode = typeof flags.tunnel === "string" ? flags.tunnel : "none";
@@ -198,10 +260,11 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   const now = Date.now();
   const envLiterals = loadEnvLiteralsFromDirectory(workspaceDir);
+  const hostToken = randomBytes(24).toString("hex");
   const publisherKind = agent === "claude" || agent === "codex" ? agent : "custom";
   const safeSessionId = threadId ?? (sessionPath ? basename(sessionPath, ".jsonl") : undefined);
 
-  if (agent === "t3" && !threadId) {
+  if (agent === "t3" && !t3Push && !threadId) {
     throw new Error("--thread <threadId> is required when using --agent t3");
   }
 
@@ -215,17 +278,27 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     disclosure: { level },
     admissionMode,
     ttlMs,
-    envLiterals,
+    // Register the generated hostToken as a redaction literal so it can never leak in guest content.
+    envLiterals: [...envLiterals, hostToken],
     workspaceRoot: workspaceDir,
   });
 
-  const sidecar = new PeekfeedSidecarServer({ session, port });
+  const sidecar = new PeekfeedSidecarServer({
+    session,
+    port,
+    hostToken,
+    t3ThreadId: t3Push ? threadId : undefined,
+  });
   const started = await sidecar.start();
+  const ingestUrl = `${started.localUrl}/api/host/ingest`;
+  const t3IngestUrl = `${ingestUrl}/t3`;
 
   let transportHandle: TransportHandle | undefined;
   let stopAdapter: (() => Promise<void> | void) | undefined;
+  let removeHostMetadata: (() => void) | undefined;
 
   const cleanupResources = async () => {
+    removeHostMetadata?.();
     session.stop();
     await stopAdapter?.();
     await transportHandle?.close();
@@ -258,7 +331,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       console.error(`[peekfeed] adapter error: ${err.message}`);
     };
 
-    if (agent === "t3") {
+    if (agent === "t3" && !t3Push) {
       const adapter = new T3ThreadAdapter({
         threadId: threadId!,
         environmentId,
@@ -281,7 +354,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
           reportAdapterError,
         );
       }
-    } else if (sessionPath) {
+    } else if (agent !== "t3" && sessionPath) {
       let adapter: PublisherAdapter;
       let descriptor: SessionDescriptor;
       if (agent === "claude") {
@@ -309,6 +382,14 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         reportAdapterError,
       );
     }
+    removeHostMetadata = publishHostMetadata({
+      localUrl: started.localUrl,
+      hostToken: sidecar.hostToken,
+      ingestUrl,
+      t3IngestUrl,
+      shareUrl: sidecar.shareUrl,
+      startedAt: now,
+    });
   } catch (err) {
     await cleanupResources();
     throw err;
@@ -376,10 +457,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       expiryWatcher = undefined;
     }
     stopTui?.();
-    session.stop();
-    await stopAdapter?.();
-    await transportHandle?.close();
-    await sidecar.close();
+    await cleanupResources();
     process.exit(0);
   };
 
@@ -412,6 +490,9 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         hostUiUrl: started.hostUiUrl,
         hostControlUrl: `${started.localUrl}/api/host`,
         hostToken: sidecar.hostToken,
+        ingestUrl,
+        t3IngestUrl,
+        hostMetaPath: DEFAULT_HOST_FILE,
         admissionMode,
         disclosureLevel: level,
         expiresAt: session.getStream().expiresAt,
@@ -447,6 +528,49 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   console.log(`  ${guestAgentPrompt}`);
   console.log(`\nOr connect via Read-only MCP:`);
   console.log(`  bun run src/cli.ts mcp ${shareUrl}`);
+}
+
+async function runT3Ingest(flags: Record<string, string | boolean>): Promise<void> {
+  if (flags.file === true || flags["host-file"] === true) {
+    throw new Error("Provide a path for --file or --host-file.");
+  }
+  let localUrl: unknown = process.env.PEEKFEED_HOST_URL;
+  let hostToken: unknown = process.env.PEEKFEED_HOST_TOKEN;
+  if (localUrl === undefined && hostToken === undefined) {
+    const path = typeof flags["host-file"] === "string" ? flags["host-file"] : DEFAULT_HOST_FILE;
+    const metadata = await readFile(path, "utf8");
+    try {
+      ({ localUrl, hostToken } = JSON.parse(metadata));
+    } catch {
+      throw new Error("Invalid peekfeed host metadata");
+    }
+  }
+  if (typeof localUrl !== "string" || typeof hostToken !== "string" || !hostToken.trim()) {
+    throw new Error("Provide localUrl and hostToken in the host file or set both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.");
+  }
+  const invalidHost = "The peekfeed host URL must be an HTTP loopback URL.";
+  let url: URL;
+  try {
+    url = new URL(localUrl);
+  } catch {
+    throw new Error(invalidHost);
+  }
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
+    url.username || url.password
+  ) {
+    throw new Error(invalidHost);
+  }
+  const body = typeof flags.file === "string" ? await readFile(flags.file, "utf8") : await text(process.stdin);
+  const response = await fetch(new URL("/api/host/ingest/t3", url), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${hostToken}`, "Content-Type": "application/json" },
+    body,
+    redirect: "error",
+  });
+  console.log(JSON.stringify(await response.json()));
+  if (!response.ok) process.exitCode = 1;
 }
 
 async function runWatch(
@@ -509,6 +633,8 @@ async function main(): Promise<void> {
   const { command, positionals, flags } = parseCliArgs(process.argv.slice(2));
   if (command === "share") {
     await runShare(flags);
+  } else if (command === "ingest" && positionals[0] === "t3") {
+    await runT3Ingest(flags);
   } else if (command === "watch") {
     await runWatch(positionals[0], flags);
   } else if (command === "mcp") {
