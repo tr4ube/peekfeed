@@ -883,6 +883,7 @@ const PICKER_SCRIPT = `
 
     function formatAgentLabel(agent) {
       if (agent === "workspace") return "Workspace Live";
+      if (agent === "antigravity") return "Antigravity";
       if (agent === "claude") return "Claude Code";
       if (agent === "codex") return "Codex CLI";
       if (agent === "t3") return "T3 Code";
@@ -892,6 +893,7 @@ const PICKER_SCRIPT = `
 
     function formatAgentClass(agent) {
       if (agent === "workspace") return "workspace";
+      if (agent === "antigravity") return "t3";
       if (agent === "claude") return "claude";
       if (agent === "codex") return "codex";
       return "generic";

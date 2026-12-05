@@ -3,6 +3,7 @@ import { realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AntigravityTranscriptAdapter } from "../adapters/antigravity.ts";
 import { ClaudeCodeAdapter } from "../adapters/claude.ts";
 import { CodexCliAdapter } from "../adapters/codex.ts";
 import {
@@ -446,6 +447,7 @@ export class PeekfeedLauncherServer {
         const adapters = {
           claude: ClaudeCodeAdapter,
           codex: CodexCliAdapter,
+          antigravity: AntigravityTranscriptAdapter,
           generic: GenericJsonlAdapter,
         };
         const Adapter = adapters[discovered.agent];

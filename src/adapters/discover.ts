@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { AntigravityTranscriptAdapter } from "./antigravity.ts";
 import { ClaudeCodeAdapter } from "./claude.ts";
 import { CodexCliAdapter } from "./codex.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
 import type { SessionDescriptor } from "./types.ts";
 
-export type DiscoveredAgentKind = "claude" | "codex" | "generic";
+export type DiscoveredAgentKind = "claude" | "codex" | "antigravity" | "generic";
 
 export interface DiscoveredSession {
   id: string;
@@ -27,6 +28,8 @@ export interface DiscoverSessionsOptions {
   workspaceDir?: string;
   claudeProjectsDir?: string;
   codexSessionsDir?: string;
+  /** Opt-in Antigravity brain/transcripts directory (never scanned silently by default). */
+  antigravityBrainDir?: string;
   genericDirs?: string[];
   includeDefaultAgentDirs?: boolean;
   limit?: number;
@@ -80,6 +83,44 @@ function metadataForFile(
       }
     }
     return { cwd, branch };
+  } catch {
+    return {};
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function metadataForAntigravity(filePath: string): { cwd?: string } {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return {};
+    const length = Math.min(stat.size, METADATA_BYTES);
+    const buffer = Buffer.alloc(length);
+    const bytesRead = readSync(fd, buffer, 0, length, stat.size - length);
+    const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
+    if (stat.size > length) lines.shift();
+
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]?.trim();
+      if (!line) continue;
+      try {
+        const record = JSON.parse(line);
+        if (record?.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) continue;
+        for (const call of record.tool_calls) {
+          const args = call?.args;
+          if (!args || typeof args !== "object") continue;
+          const rawCwd = typeof args.Cwd === "string" && isAbsolute(args.Cwd) ? args.Cwd : undefined;
+          if (rawCwd) return { cwd: resolve(rawCwd) };
+          const rawPath = typeof args.Path === "string" && isAbsolute(args.Path) ? args.Path : undefined;
+          if (rawPath) return { cwd: resolve(dirname(rawPath)) };
+        }
+      } catch {
+        // Skip malformed lines.
+      }
+    }
+    return {};
   } catch {
     return {};
   } finally {
@@ -153,7 +194,27 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
     }
   };
 
-  await Promise.all([discoverAgent("claude", claudeDir), discoverAgent("codex", codexDir)]);
+    const discoverAntigravity = async (dir: string | undefined) => {
+    if (dir === undefined) return;
+    const root = canonicalDirectory(dir);
+    if (root === undefined) return;
+    const adapter = new AntigravityTranscriptAdapter({ brainDir: root });
+    for (const descriptor of await adapter.discoverSessions()) {
+      const source = safeSourceLocation(root, descriptor.sourceLocation);
+      if (source === undefined) continue;
+      const { cwd } = metadataForAntigravity(source);
+      const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
+      const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace, realCwd));
+      const workspaceHint = realCwd ? basename(realCwd) : cwd ? basename(cwd) : undefined;
+      add(descriptor, "antigravity", source, matchesWorkspace, undefined, workspaceHint, realCwd);
+    }
+  };
+
+  await Promise.all([
+    discoverAgent("claude", claudeDir),
+    discoverAgent("codex", codexDir),
+    discoverAntigravity(options.antigravityBrainDir),
+  ]);
 
   // Only the workspace-local scan is implicit. Explicit generic roots can live elsewhere.
   const genericDirs = new Set([...(options.genericDirs ?? []), workspaceStreamDir].map((path) => resolve(path)));

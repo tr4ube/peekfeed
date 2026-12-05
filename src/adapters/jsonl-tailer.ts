@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher } from "node:fs";
 
 export interface JsonlTailerOptions {
   /** Start reading from byte 0 ("start") or current EOF ("end"). Defaults to "end". */
@@ -73,7 +73,10 @@ export class JsonlFileTailer {
 
         const bytesToRead = stats.size - this.offset;
         const buffer = Buffer.alloc(bytesToRead);
-        const fd = openSync(this.filePath, "r");
+        const fd = openSync(
+          this.filePath,
+          constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+        );
         let bytesRead = 0;
         try {
           const fdStat = fstatSync(fd);

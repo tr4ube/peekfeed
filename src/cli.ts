@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
+import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
 import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
@@ -120,13 +121,14 @@ Commands:
     Open the local 1-click Session Picker UI (127.0.0.1 only) to pick a running session
     or start T3 push-ingest / demo sharing without CLI flags.
 
-  peekfeed share [--agent claude|codex|t3|generic] [options]
+  peekfeed share [--agent claude|codex|antigravity|t3|generic] [options]
     With no --agent/--session, auto-detects the most recent session for this workspace.
     --workspace-live        Live-watch workspace file changes, diffs & git (~300ms, zero patches, any harness)
     --counts-only           With --workspace-live, emit aggregate change counts only (no filenames/diffs)
     --bind                  Zero-patch Nonce Bind: print \`echo pf-bind-...\` and auto-pin the exact session log
     --bind-timeout <dur>    Max wait time for --bind (default: 60s)
     --with-workspace        Layer live Workspace Sensor alongside a transcript or push share
+    --antigravity-dir <dir> Opt-in Antigravity brain/transcripts directory for discovery and --bind
     --session <path>        Path to session .jsonl file (optional with auto-detect, --bind, or --demo)
     --thread <threadId>     T3 Code thread ID (optional with --source ingest)
     --source poll|ingest    T3 event source (default: ingest; poll requires --experimental-t3-runtime)
@@ -262,6 +264,8 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const includeHostToken = flags["include-host-token"] === true;
   const jsonOutput = flags.json === true;
   const disableTui = flags["no-tui"] === true || jsonOutput;
+  const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
+  const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
   const sessionFlag = getStringFlag(flags, "session");
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
@@ -303,6 +307,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
     const bound = await waitForBindNonce(nonce, {
       workspaceDir,
+      antigravityBrainDir,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
       timeoutMs: bindTimeoutMs,
     });
@@ -322,6 +327,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   if (!isDemo && !workspaceLiveOnly && !sessionPath && !threadId && !t3Push && agent !== "t3") {
     const discovered = await discoverSessions({
       workspaceDir,
+      antigravityBrainDir,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
     });
     const candidates = explicitAgent
@@ -503,6 +509,9 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       } else if (agent === "codex") {
         adapter = new CodexCliAdapter();
         descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
+      } else if (agent === "antigravity") {
+        adapter = new AntigravityTranscriptAdapter();
+        descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath);
       } else {
         adapter = new GenericJsonlAdapter({ filePath: sessionPath });
         descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
@@ -847,6 +856,8 @@ async function runMcp(
 
 async function runPicker(flags: Record<string, string | boolean>): Promise<void> {
   const workspaceDir = resolve(getStringFlag(flags, "workspace") ?? process.cwd());
+  const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
+  const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
   const portFlag = getStringFlag(flags, "port");
   const port = portFlag !== undefined ? Number(portFlag) : 0;
   const jsonOutput = flags.json === true;
@@ -858,6 +869,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     tunnelBinaryPath,
     discoverOptions: {
       workspaceDir,
+      antigravityBrainDir,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
     },
     renderHtml: renderLauncherPickerHtml,

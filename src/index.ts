@@ -11,6 +11,7 @@ export * from "./adapters/types.ts";
 export * from "./adapters/jsonl-tailer.ts";
 export * from "./adapters/claude.ts";
 export * from "./adapters/codex.ts";
+export * from "./adapters/antigravity.ts";
 export * from "./adapters/generic.ts";
 export * from "./adapters/live-sync.ts";
 export * from "./adapters/t3-thread.ts";

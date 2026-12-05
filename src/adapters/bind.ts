@@ -149,6 +149,18 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): strin
     }
     return [];
   }
+  if (agent === "antigravity") {
+    if (record.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) return [];
+    const out: string[] = [];
+    for (const call of record.tool_calls) {
+      const c = asObject(call);
+      if (c?.name !== "run_command") continue;
+      const args = asObject(c.args);
+      const cmd = commandText(args?.CommandLine ?? args?.command ?? args?.cmd);
+      if (cmd !== undefined) out.push(cmd);
+    }
+    return out;
+  }
   // generic RawAgentEvent JSONL
   if (record.kind === "tool_call") {
     const text = commandText(record.command);
