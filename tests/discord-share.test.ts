@@ -185,9 +185,13 @@ describe("Web UI integration", () => {
     expect(html).not.toContain("onclick=");
     expect(html).toContain("data-att-id");
 
-    // Existing controls remain intact
-    expect(html).toContain("Logs only");
-    expect(html).toContain("Full chat");
+    // Existing controls remain intact (upgraded to 3-mode disclosure ceiling)
+    expect(html).toContain('id="lvl-all"');
+    expect(html).toContain('id="lvl-chat-only"');
+    expect(html).toContain('id="lvl-act"');
+    expect(html).toContain("すべて");
+    expect(html).toContain("会話のみ");
+    expect(html).toContain("ログのみ");
     expect(html).toContain("自動承認");
     expect(html).toContain("手動ノック");
     expect(html).toContain('data-ttl="30m"');

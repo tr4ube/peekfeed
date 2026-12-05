@@ -17,7 +17,7 @@ Share a running agent session (or a scoped slice of a persistent bot chat) onlin
 - **Any Publisher → Any Consumer (Read-Only)**:
   - **Publishers**: Claude Code (`claude`), Codex CLI (`codex`), T3 live threads (`t3`), generic JSONL streams (`generic`), and persistent bot/channel hosts via HTTP push (`POST /api/host/ingest` & `ingest-batch`).
   - **Real-Time Live Sync**: Incremental file tailers (`jsonl-tailer`) for local session logs plus a live polling bridge / T3 thread adapter for thread-backed sessions.
-  - **Consumers**: Any agent via a **single-line prompt (`/context.md`)**, **Read-only MCP** (stdio & Streamable HTTP `/mcp` with `peek_status`, `peek_recent_events`, `peek_diff_summary`, `peek_search`), lightweight CLI (`watch`), or the minimal Guest Web viewer.
+  - **Consumers**: Any agent via a **single-line prompt (`/context.md`)**, **Read-only MCP** (stdio & Streamable HTTP `/mcp` with `peek_status`, `peek_recent_events`, `peek_diff_summary`, `peek_search`), lightweight CLI (`watch`), or the Guest Web viewer.
 - **Online-First, Zero Cloud Persistence & Easy Sharing**:
   - Local host sidecar + pluggable ephemeral HTTPS/WSS tunnel (Cloudflare Quick Tunnel built in, plus generic `--tunnel-cmd` for `ngrok` / `bore` / custom tunnels).
   - Nothing is stored indefinitely on a central server; stopping (`Ctrl-C` / `q` / Stop) or TTL expiry immediately closes the tunnel and wipes ephemeral in-memory attachments.
@@ -27,13 +27,13 @@ Share a running agent session (or a scoped slice of a persistent bot chat) onlin
   1. **Path & Source Blocklist**: Drops `.env*`, `~/.ssh/**`, `*.pem`, `*.key`, credential stores, system/developer prompts, and personal memory.
   2. **`.env` Literal Value Masker**: Reads workspace `.env*` locally at share start and replaces exact secret values with `[REDACTED:ENV]`.
   3. **Secret, Local Path & PII Scrubber**: Masks API keys (`sk-`, `ghp_`, `AIza`, `AKIA`, etc.), `Bearer` tokens, JWTs, DB connection strings, private keys, JSON/KV `password`/`token`/`secret` fields, high-entropy tokens, **automatic local home path redaction (`/home/<user>`, `/Users/<user>`)**, and optional PII.
-  4. **Projection Gate**: `rawStdout` and `rawFileContent` are **OFF by default**; live-switchable between `Logs only` (`activity_only`) and `Full chat` (`activity_plus_chat`).
+  4. **Projection Gate**: `rawStdout` and `rawFileContent` are **OFF by default**. The server enforces the host’s disclosure ceiling.
 - **Bot-Style Slicing, Multi-Speaker, Subagents & Images**:
   - **History Slicing (Cutoffs)**: `from_now`, `all`, `last_n`, `since_event`, and `time_window` — so even persistent bot chats can share just "the work we were just doing".
   - **Multi-Speaker & Selective Subagent Expand**: Preserves `human` / `agent` / `bot` / `subagent` speakers; subagent tracks collapse to summary-only by default with selective per-track expand.
   - **3-Tier Image / Attachment Policy**: `summary_only` (default, safest), `per_item_approve` (one-click show/hide per image), or `auto_share` (ephemeral sidecar URL, zero cloud storage).
 - **Host-First & Agent-Friendly UX**:
-  - **Terminal TUI by default** (`m` Logs/Chat, `a` Auto/Manual admission, `t`/`T` preset or custom TTL, `y`/`n` knock approval, `d` copy Discord share message, `c` copy URL, `p` Web preview, `q` stop) + optional minimal Host Web preview.
+  - **Terminal TUI by default** (`l` disclosure ceiling, `a` Auto/Manual admission, `t`/`T` preset or custom TTL, `y`/`n` knock approval, `d` copy Discord share message, `c` copy URL, `p` Web preview, `q` stop) + optional minimal Host Web preview.
   - **`--json` mode**: Let your own agent start, configure, and stop shares for you.
 
 ---
@@ -114,6 +114,26 @@ bun run src/cli.ts share \
 
 ---
 
+## Disclosure Ceiling & Guest Web Viewer
+
+The host sets the disclosure ceiling with `--level all|chat_only|activity`, TUI `[l]`, or the Host Web UI.
+
+| Mode | `--level` value | Internal setting |
+| --- | --- | --- |
+| All (default) | `all` | `activity_plus_chat` |
+| Chat only | `chat_only` | `chat_only` |
+| Logs only | `activity` | `activity_only` |
+
+`chat` remains an alias for `all` (`activity_plus_chat`).
+
+With **All**, guests can freely switch between **All / Chat only / Logs only** in their browser. Agents receive the full host-allowed stream through MCP and `/api/stream/events`, plus a latest-40 snapshot digest at `/context.md`. With **Chat only** or **Logs only**, the server enforces the ceiling across the Web UI, `/context.md`, search, file and subagent summaries, and live SSE updates.
+
+- Zero-dependency, XSS-safe Markdown rendering with headings, copyable code blocks, tables, lists, and safe `http(s)` links, plus color-coded unified diff previews.
+- Collapsible tool-call bursts, live keyword search, clickable active-file filter chips, and detailed subagent cards.
+- Scroll-aware auto-follow with a jump-to-unread button, plus one-click **Copy for your Agent** in the Guest UI.
+
+---
+
 ## Architecture
 
 ```text
@@ -128,7 +148,7 @@ src/
 │   ├── blocklist.ts    # Stage 1: Sensitive path, credential, system/developer prompt & memory blocklist
 │   ├── env-masker.ts   # Stage 2: Workspace .env literal value masker
 │   ├── scrubber.ts     # Stage 3: Secret, local path (/home/<user>, /Users/<user>), JWT, connection string, high-entropy & PII scrubber
-│   └── projection.ts   # Stage 4: Logs-only/Full-chat gate, rawStdout suppression, subagent & image policies
+│   └── projection.ts   # Stage 4: three-mode disclosure ceiling, rawStdout suppression, subagent & image policies
 ├── adapters/
 │   ├── claude.ts       # Claude Code JSONL parser & live tailer
 │   ├── codex.ts        # Codex CLI rollout JSONL parser & live tailer
@@ -145,6 +165,7 @@ src/
 │   └── http.ts         # Local host sidecar (REST, SSE, /mcp, /context.md, privacy-safe OGP, loopback-only host admin)
 ├── web/
 │   ├── discord.ts      # 1-click Discord share formatter & privacy-safe Open Graph card builder
+│   ├── markdown.ts     # Zero-dependency Markdown and unified diff renderer
 │   └── ui.ts           # Minimal Host preview (with 1-click Discord share) & Guest read-only viewer
 ├── tui/
 │   └── host-tui.ts     # Zero-dependency terminal HUD for hosts
@@ -154,6 +175,8 @@ src/
 ---
 
 ## Development & Tests
+
+GitHub Actions CI runs Bun tests and a bundle build, plus native TypeScript smoke checks for exports and CLI help on Node.js 24, on pushes to main and pull requests.
 
 All security and redaction tests run strictly against synthetic dummy secrets (never real `.env` or credential files):
 

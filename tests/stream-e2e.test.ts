@@ -139,6 +139,61 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
     expect(serialized).not.toContain("PRIVATE SUBAGENT TRANSCRIPT");
     expect(serialized).not.toContain("Earlier private discussion");
     expect(serialized).not.toContain("Top secret system instructions");
+
+    expect(status.allowedGuestViews).toEqual(["all", "chat_only", "activity_only"]);
+    session.setDisclosure({ level: "chat_only" });
+    expect(session.getHostPreviewStatus()).toMatchObject({
+      allowedGuestViews: ["chat_only"],
+      activeFiles: [],
+      subagents: [],
+    });
+    expect(session.getStatusForGuest(guest.guestId)).toEqual(session.getHostPreviewStatus());
+    expect(session.getHostPreviewDiffSummary()).toEqual([]);
+    expect(session.getDiffSummaryForGuest(guest.guestId)).toEqual([]);
+    expect(session.getHostPreviewEvents().map((e) => e.seq)).toEqual([1, 5]);
+    expect(session.searchHostPreviewEvents("nextSeq")).toEqual([]);
+    expect(session.searchEventsForGuest(guest.guestId, "SessionsResponse").map((e) => e.seq)).toEqual([5]);
+    for (const event of rawEvents.slice(4, 7)) {
+      expect(session.ingest(event)).toEqual({ status: "dropped", reason: "disclosure_chat_only" });
+    }
+
+    session.setDisclosure({ level: "activity_plus_chat" });
+    expect(session.getHostPreviewEvents()).toEqual(firstBatch);
+    session.setDisclosure({ level: "activity_only" });
+    expect(session.getStatusForGuest(guest.guestId).allowedGuestViews).toEqual(["activity_only"]);
+    expect(session.getRecentEventsForGuest(guest.guestId, { afterSeq: 1, limit: 2 })
+      .map((e) => e.seq)).toEqual([2, 3]);
+    expect(session.searchHostPreviewEvents("SessionsResponse").map((e) => e.seq)).toEqual([3]);
+    expect(session.searchEventsForGuest(guest.guestId, "sample payload")).toEqual([]);
+  });
+
+  test("logs-only guests cannot use previously shared chat attachment URLs", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      disclosure: { attachmentPolicy: "auto_share" },
+    });
+    const { guestId } = session.knock();
+    session.ingest({
+      id: "msg",
+      ts: Date.now(),
+      kind: "message",
+      role: "user",
+      text: "See my notes",
+      attachments: [{
+        id: "notes",
+        kind: "file",
+        name: "notes.txt",
+        mimeType: "text/plain",
+        dataBase64: Buffer.from("Dummy notes").toString("base64"),
+      }],
+    });
+    expect(session.getAttachmentForGuest(guestId, "notes")?.bytes.toString()).toBe("Dummy notes");
+    session.setDisclosure({ level: "activity_only" });
+    expect(session.getAttachmentForGuest(guestId, "notes")).toBeUndefined();
+    expect(session.getAttachmentForHost("notes")).toBeDefined();
+    session.setDisclosure({ level: "chat_only" });
+    expect(session.getAttachmentForGuest(guestId, "notes")?.bytes.toString()).toBe("Dummy notes");
   });
 
   test("host live preview compares activity_only vs activity_plus_chat without mutating stream state", () => {
@@ -168,5 +223,101 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
     session.setDisclosure({ level: "activity_only" });
     const dropped = session.ingest(sampleHistory[1]!);
     expect(dropped).toEqual({ status: "dropped", reason: "disclosure_activity_only" });
+  });
+
+  test("strips expanded subagent transcripts under activity_only for both buffered and new events", () => {
+    const now = 300_000;
+    const session = new SharedStreamSession({
+      publisher: { kind: "claude" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: true },
+      clock: () => now,
+    });
+
+    session.ingest({
+      id: "sub-before",
+      ts: now,
+      kind: "subagent_event",
+      parentEventId: "parent-1",
+      childId: "child-1",
+      title: "Research subagent",
+      status: "done",
+      summary: "Checked parser",
+      rawTranscript: "SYNTHETIC_TRANSCRIPT_BEFORE_DOWNGRADE",
+      rawToolLog: "Read src/parser.ts",
+    });
+
+    // Host downgrades to Logs only (activity_only) and admits a new guest
+    session.setDisclosure({ level: "activity_only" });
+    const guest = session.knock({ guestName: "NewGuest" });
+    session.approveGuest(guest.guestId);
+
+    // Ingest another expanded subagent event AFTER downgrade
+    session.ingest({
+      id: "sub-after",
+      ts: now + 1,
+      kind: "subagent_event",
+      parentEventId: "parent-2",
+      childId: "child-2",
+      title: "Verify subagent",
+      status: "done",
+      summary: "Ran checks",
+      rawTranscript: "SYNTHETIC_TRANSCRIPT_AFTER_DOWNGRADE",
+      rawToolLog: "bun test",
+    });
+
+    const events = session.getRecentEventsForGuest(guest.guestId);
+    expect(events).toHaveLength(2);
+    for (const ev of events) {
+      expect(ev.kind).toBe("subagent_summary");
+      if (ev.kind === "subagent_summary") {
+        expect(ev.payload.transcript).toBeUndefined();
+        expect(ev.payload.toolLog).toBeDefined();
+      }
+    }
+
+    expect(session.searchEventsForGuest(guest.guestId, "SYNTHETIC_TRANSCRIPT_BEFORE_DOWNGRADE")).toEqual([]);
+    expect(session.searchEventsForGuest(guest.guestId, "SYNTHETIC_TRANSCRIPT_AFTER_DOWNGRADE")).toEqual([]);
+    expect(session.renderMarkdownContext()).not.toContain("SYNTHETIC_TRANSCRIPT_");
+  });
+
+  test("pages forward across more than 50 events without skipping", () => {
+    const now = 400_000;
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => now,
+    });
+
+    for (let i = 1; i <= 75; i += 1) {
+      session.ingest({
+        id: `ev-${i}`,
+        ts: now + i,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: `Read file ${i}`,
+      });
+    }
+
+    const guest = session.knock({ guestName: "Pager" });
+    session.approveGuest(guest.guestId);
+
+    const page1 = session.getRecentEventsForGuest(guest.guestId, {
+      afterSeq: 0,
+      limit: 50,
+      direction: "forward",
+    });
+    expect(page1).toHaveLength(50);
+    expect(page1[0]!.id).toBe("ev-1");
+    expect(page1[49]!.id).toBe("ev-50");
+
+    const page2 = session.getRecentEventsForGuest(guest.guestId, {
+      afterSeq: page1[49]!.seq,
+      limit: 50,
+      direction: "forward",
+    });
+    expect(page2).toHaveLength(25);
+    expect(page2[0]!.id).toBe("ev-51");
+    expect(page2[24]!.id).toBe("ev-75");
   });
 });

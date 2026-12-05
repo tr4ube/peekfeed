@@ -5,11 +5,14 @@ import {
   type KnockInput,
 } from "./admission.ts";
 import {
+  allowedGuestViewsForDisclosure,
   DEFAULT_DISCLOSURE_CONFIG,
   DEFAULT_TTL_MS,
   type AdmissionMode,
   type AttachmentPolicy,
   type DisclosureConfig,
+  type DisclosureLevel,
+  type GuestViewMode,
   type ProjectedStreamEvent,
   type RawAgentEvent,
   type RawAttachment,
@@ -83,6 +86,7 @@ export interface StreamStatusSnapshot {
   state: StreamLifecycleState;
   admissionMode: AdmissionMode;
   disclosure: DisclosureConfig;
+  allowedGuestViews: GuestViewMode[];
   createdAt: number;
   expiresAt: number;
   remainingMs: number;
@@ -95,6 +99,38 @@ export interface StreamStatusSnapshot {
 }
 
 export type GuestEventListener = (event: ProjectedStreamEvent) => void;
+
+export function isProjectedEventVisibleForDisclosure(
+  event: ProjectedStreamEvent,
+  level: DisclosureLevel,
+): boolean {
+  switch (level) {
+    case "activity_plus_chat":
+      return true;
+    case "chat_only":
+      return event.kind === "chat" || event.kind === "goal_update";
+    case "activity_only":
+      return event.kind !== "chat";
+  }
+}
+
+export function sanitizeProjectedEventForDisclosure(
+  event: ProjectedStreamEvent,
+  level: DisclosureLevel,
+): ProjectedStreamEvent {
+  if (
+    level === "activity_only" &&
+    event.kind === "subagent_summary" &&
+    event.payload.transcript !== undefined
+  ) {
+    const { transcript: _omitted, ...restPayload } = event.payload;
+    return {
+      ...event,
+      payload: restPayload,
+    };
+  }
+  return event;
+}
 
 export interface StoredAttachment {
   id: string;
@@ -113,6 +149,7 @@ export class SharedStreamSession {
   private readonly events: ProjectedStreamEvent[] = [];
   private readonly fileSummaries = new Map<string, DiffFileSummary>();
   private readonly guestListeners = new Map<string, Set<GuestEventListener>>();
+  private readonly disclosureListeners = new Set<(level: DisclosureLevel) => void>();
   private readonly expandedSubagentIds = new Set<string>();
   private readonly approvedAttachmentIds = new Set<string>();
   private readonly storedAttachments = new Map<string, StoredAttachment>();
@@ -197,7 +234,17 @@ export class SharedStreamSession {
     if (patch.attachmentPolicy !== undefined) {
       this.syncAttachmentFlags();
     }
+    for (const listener of this.disclosureListeners) {
+      listener(this.stream.disclosure.level);
+    }
     return { ...this.stream.disclosure };
+  }
+
+  subscribeDisclosure(listener: (level: DisclosureLevel) => void): () => void {
+    this.disclosureListeners.add(listener);
+    return () => {
+      this.disclosureListeners.delete(listener);
+    };
   }
 
   setAttachmentPolicy(policy: AttachmentPolicy): AttachmentPolicy {
@@ -249,7 +296,7 @@ export class SharedStreamSession {
 
   getAttachmentForGuest(guestId: string, attachmentId: string): StoredAttachment | undefined {
     this.assertGuestAuthorized(guestId);
-    if (!this.isAttachmentShared(attachmentId)) {
+    if (this.stream.disclosure.level === "activity_only" || !this.isAttachmentShared(attachmentId)) {
       return undefined;
     }
     return this.storedAttachments.get(attachmentId);
@@ -488,7 +535,7 @@ export class SharedStreamSession {
 
   getRecentEventsForGuest(
     guestId: string,
-    options: { afterSeq?: number; limit?: number } = {},
+    options: { afterSeq?: number; limit?: number; direction?: "forward" | "latest" } = {},
   ): ProjectedStreamEvent[] {
     this.assertGuestAuthorized(guestId);
     return this.getHostPreviewEvents(options);
@@ -510,6 +557,7 @@ export class SharedStreamSession {
 
   getHostPreviewStatus(): StreamStatusSnapshot {
     this.syncLifecycle();
+    const { level } = this.stream.disclosure;
     const now = this.clock();
     const remainingMs =
       this.stream.state === "active" ? Math.max(0, this.stream.expiresAt - now) : 0;
@@ -529,14 +577,15 @@ export class SharedStreamSession {
       state: this.stream.state,
       admissionMode: this.stream.admissionMode,
       disclosure: { ...this.stream.disclosure },
+      allowedGuestViews: allowedGuestViewsForDisclosure(level),
       createdAt: this.stream.createdAt,
       expiresAt: this.stream.expiresAt,
       remainingMs,
       viewerCount: this.admission.listApproved().length,
       pendingKnockCount: this.admission.listPending().length,
       currentGoal: this.currentGoal,
-      activeFiles: Array.from(this.fileSummaries.keys()).sort(),
-      subagents: this.subagents.getTree(),
+      activeFiles: level === "chat_only" ? [] : Array.from(this.fileSummaries.keys()).sort(),
+      subagents: level === "chat_only" ? [] : this.subagents.getTree(),
       latestSeq: this.nextSeq - 1,
     };
   }
@@ -554,8 +603,12 @@ export class SharedStreamSession {
       `- **Publisher**: ${status.publisher.kind}${status.publisher.sessionId ? ` (${status.publisher.sessionId})` : ""}`,
       `- **State**: ${status.state} | **Disclosure**: ${status.disclosure.level} | **Remaining**: ${Math.ceil(status.remainingMs / 60000)}m`,
       `- **Current Goal**: ${status.currentGoal ?? "(not set yet)"}`,
-      `- **Active Files**: ${status.activeFiles.length ? status.activeFiles.join(", ") : "(none yet)"}`,
     ];
+    if (status.disclosure.level !== "chat_only") {
+      lines.push(
+        `- **Active Files**: ${status.activeFiles.length ? status.activeFiles.join(", ") : "(none yet)"}`,
+      );
+    }
 
     if (status.subagents.length > 0) {
       lines.push(``, `## Subagents (Collapsed Summary)`);
@@ -604,17 +657,27 @@ export class SharedStreamSession {
   }
 
   getHostPreviewEvents(
-    options: { afterSeq?: number; limit?: number } = {},
+    options: { afterSeq?: number; limit?: number; direction?: "forward" | "latest" } = {},
   ): ProjectedStreamEvent[] {
     const afterSeq = options.afterSeq ?? 0;
-    const filtered = this.events.filter((e) => e.seq > afterSeq);
+    const { level } = this.stream.disclosure;
+    const filtered = this.events
+      .filter((event) => event.seq > afterSeq && isProjectedEventVisibleForDisclosure(event, level))
+      .map((event) => sanitizeProjectedEventForDisclosure(event, level));
     if (options.limit !== undefined && options.limit >= 0) {
-      return filtered.slice(-options.limit);
+      // Explicit forward-cursor paging returns the earliest N matches so callers never skip events.
+      // Initial snapshot requests (afterSeq === 0 without explicit forward direction) keep latest-N semantics.
+      const useForward =
+        options.direction === "forward" || (options.direction === undefined && afterSeq > 0);
+      return useForward ? filtered.slice(0, options.limit) : filtered.slice(-options.limit);
     }
-    return [...filtered];
+    return filtered;
   }
 
   getHostPreviewDiffSummary(): DiffFileSummary[] {
+    if (this.stream.disclosure.level === "chat_only") {
+      return [];
+    }
     return Array.from(this.fileSummaries.values())
       .sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt)
       .map((s) => ({ ...s }));
@@ -625,10 +688,18 @@ export class SharedStreamSession {
     if (!needle) {
       return [];
     }
-    return this.events.filter((event) => {
-      const haystack = JSON.stringify(event.payload).toLowerCase();
-      return haystack.includes(needle);
-    });
+    const { level } = this.stream.disclosure;
+    const matches: ProjectedStreamEvent[] = [];
+    for (const event of this.events) {
+      if (!isProjectedEventVisibleForDisclosure(event, level)) {
+        continue;
+      }
+      const sanitized = sanitizeProjectedEventForDisclosure(event, level);
+      if (JSON.stringify(sanitized.payload).toLowerCase().includes(needle)) {
+        matches.push(sanitized);
+      }
+    }
+    return matches;
   }
 
   // --- Internal helpers ---

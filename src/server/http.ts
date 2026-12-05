@@ -5,11 +5,13 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import type {
-  AdmissionMode,
-  DisclosureConfig,
-  ProjectedStreamEvent,
-  RawAgentEvent,
+import {
+  allowedGuestViewsForDisclosure,
+  type AdmissionMode,
+  type DisclosureConfig,
+  type DisclosureLevel,
+  type ProjectedStreamEvent,
+  type RawAgentEvent,
 } from "../core/model.ts";
 import { AccessDeniedError, SharedStreamSession } from "../core/stream.ts";
 import {
@@ -57,6 +59,84 @@ interface SseClient {
   guestId: string;
   res: ServerResponse;
   unsubscribe: () => void;
+}
+
+function formatDisclosureEvent(level: DisclosureLevel): string {
+  const payload = { level, allowedGuestViews: allowedGuestViewsForDisclosure(level) };
+  return `event: disclosure\ndata: ${JSON.stringify(payload)}\n\n`;
+}
+
+const PASSIVE_IMAGE_CSP = "default-src 'none'; img-src 'self'; sandbox";
+const DOWNLOAD_ONLY_CSP = "default-src 'none'; sandbox";
+
+function detectPassiveImageMime(bytes: Buffer): "image/png" | "image/jpeg" | "image/gif" | "image/webp" | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
+    bytes.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function sanitizeDownloadFilename(rawName: string): string {
+  const base = rawName.split(/[\\/]/).pop() ?? "attachment";
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "");
+  return cleaned || "attachment";
+}
+
+function buildSafeAttachmentHeaders(
+  bytes: Buffer,
+  name: string,
+  extraHeaders: Record<string, string> = {},
+): Record<string, string> {
+  const passiveMime = detectPassiveImageMime(bytes);
+  if (passiveMime) {
+    return {
+      "Content-Type": passiveMime,
+      "Content-Disposition": "inline",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": PASSIVE_IMAGE_CSP,
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    };
+  }
+  return {
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename="${sanitizeDownloadFilename(name)}"`,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": DOWNLOAD_ONLY_CSP,
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  };
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -140,6 +220,7 @@ export class PeekfeedSidecarServer {
   private boundPort = 0;
   private readonly tokenToGuestId = new Map<string, string>();
   private readonly sseClients = new Set<SseClient>();
+  private unsubscribeDisclosure?: () => void;
 
   constructor(options: SidecarServerOptions) {
     this.session = options.session;
@@ -186,10 +267,29 @@ export class PeekfeedSidecarServer {
       });
     });
 
+    this.unsubscribeDisclosure = this.session.subscribeDisclosure((level) => {
+      if (this.sseClients.size === 0) {
+        return;
+      }
+      const approvedGuestIds = new Set(this.session.listApprovedGuests().map((g) => g.guestId));
+      const event = formatDisclosureEvent(level);
+      for (const client of this.sseClients) {
+        if (
+          approvedGuestIds.has(client.guestId) &&
+          !client.res.destroyed &&
+          !client.res.writableEnded
+        ) {
+          client.res.write(event);
+        }
+      }
+    });
+
     return { port: this.boundPort, localUrl: this.localUrl, hostUiUrl: this.hostUiUrl };
   }
 
   async close(): Promise<void> {
+    this.unsubscribeDisclosure?.();
+    this.unsubscribeDisclosure = undefined;
     this.closeAllSseClients();
     if (!this.server) {
       return;
@@ -430,7 +530,11 @@ export class PeekfeedSidecarServer {
         if (method === "POST" && pathname === "/api/host/disclosure") {
           const body = await readJsonBody(req);
           const patch: Partial<DisclosureConfig> = {};
-          if (body.level === "activity_only" || body.level === "activity_plus_chat") {
+          if (
+            body.level === "activity_only" ||
+            body.level === "chat_only" ||
+            body.level === "activity_plus_chat"
+          ) {
             patch.level = body.level;
           }
           if (typeof body.includeRawStdout === "boolean") {
@@ -502,10 +606,7 @@ export class PeekfeedSidecarServer {
             sendJson(res, 404, { error: "Attachment not found" });
             return;
           }
-          res.writeHead(200, {
-            "Content-Type": stored.mimeType,
-            "Cache-Control": "no-store",
-          });
+          res.writeHead(200, buildSafeAttachmentHeaders(stored.bytes, stored.name));
           res.end(stored.bytes);
           return;
         }
@@ -620,10 +721,15 @@ export class PeekfeedSidecarServer {
         }
 
         if (method === "GET" && pathname === "/api/stream/events") {
+          const hasExplicitAfterSeq = url.searchParams.has("afterSeq");
           const afterSeq = Number(url.searchParams.get("afterSeq") ?? "0") || 0;
           const limitParam = url.searchParams.get("limit");
           const limit = limitParam ? Number(limitParam) : 50;
-          const events = this.session.getRecentEventsForGuest(guestId, { afterSeq, limit });
+          const events = this.session.getRecentEventsForGuest(guestId, {
+            afterSeq,
+            limit,
+            direction: hasExplicitAfterSeq ? "forward" : "latest",
+          });
           const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
           sendJson(res, 200, { events, nextCursor });
           return;
@@ -650,11 +756,12 @@ export class PeekfeedSidecarServer {
             sendJson(res, 403, { error: "Attachment is not shared or unavailable" });
             return;
           }
-          res.writeHead(200, {
-            "Content-Type": stored.mimeType,
-            "Cache-Control": "no-store",
-            "Access-Control-Allow-Origin": "*",
-          });
+          res.writeHead(
+            200,
+            buildSafeAttachmentHeaders(stored.bytes, stored.name, {
+              "Access-Control-Allow-Origin": "*",
+            }),
+          );
           res.end(stored.bytes);
           return;
         }
@@ -663,6 +770,12 @@ export class PeekfeedSidecarServer {
           const afterSeq = Number(url.searchParams.get("afterSeq") ?? "0") || 0;
           // Authorize & fetch backlog first
           const backlog = this.session.getRecentEventsForGuest(guestId, { afterSeq });
+          const { level } = this.session.getStream().disclosure;
+
+          const writeEvent = (ev: ProjectedStreamEvent) => {
+            res.write(`id: ${ev.seq}\nevent: stream_event\ndata: ${JSON.stringify(ev)}\n\n`);
+          };
+          const unsubscribe = this.session.subscribeGuest(guestId, writeEvent);
 
           res.writeHead(200, {
             "Content-Type": "text/event-stream; charset=utf-8",
@@ -671,22 +784,15 @@ export class PeekfeedSidecarServer {
             "Access-Control-Allow-Origin": "*",
           });
 
-          const writeEvent = (ev: ProjectedStreamEvent) => {
-            res.write(`id: ${ev.seq}\nevent: stream_event\ndata: ${JSON.stringify(ev)}\n\n`);
-          };
-
+          res.write(formatDisclosureEvent(level));
           for (const ev of backlog) {
             writeEvent(ev);
           }
 
-          const unsubscribe = this.session.subscribeGuest(guestId, (ev) => {
-            writeEvent(ev);
-          });
-
           const clientRecord: SseClient = { guestId, res, unsubscribe };
           this.sseClients.add(clientRecord);
 
-          req.on("close", () => {
+          res.on("close", () => {
             unsubscribe();
             this.sseClients.delete(clientRecord);
           });

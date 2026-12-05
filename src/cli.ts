@@ -82,7 +82,9 @@ Commands:
     --poll-ms <ms>          Poll interval for live thread sync (default: 2000)
     --from-now | --all      Share from now (default) or include past history
     --ttl <duration>        Auto-expire TTL (default: 4h; presets or custom e.g. 15m, 90m, 2h)
-    --level activity|chat   Initial disclosure level (default: chat)
+    --level all|chat_only|activity
+                            Initial disclosure ceiling (default: all)
+                            Aliases: chat = all, chat-only = chat_only, logs = activity
     --auto | --manual       Guest admission mode (default: manual knock)
     --port <port>           Local sidecar port (default: 0 = ephemeral)
     --tunnel <mode>         Online tunnel: cloudflare | none (default: none)
@@ -158,8 +160,24 @@ async function knockAndWaitForApproval(
 
 async function runShare(flags: Record<string, string | boolean>): Promise<void> {
   const agent = typeof flags.agent === "string" ? flags.agent : "claude";
-  const levelFlag = typeof flags.level === "string" ? flags.level : "chat";
-  const level: DisclosureLevel = levelFlag === "activity" ? "activity_only" : "activity_plus_chat";
+  const levelFlag = flags.level ?? "all";
+  let level: DisclosureLevel;
+  switch (levelFlag) {
+    case "all":
+    case "chat":
+      level = "activity_plus_chat";
+      break;
+    case "chat_only":
+    case "chat-only":
+      level = "chat_only";
+      break;
+    case "activity":
+    case "logs":
+      level = "activity_only";
+      break;
+    default:
+      throw new Error("Invalid --level. Choose all, chat_only, or activity.");
+  }
   const admissionMode: AdmissionMode = flags.auto === true ? "auto" : "manual";
   const ttlMs = parseDurationMs(typeof flags.ttl === "string" ? flags.ttl : undefined);
   const port = typeof flags.port === "string" ? Number(flags.port) : 0;

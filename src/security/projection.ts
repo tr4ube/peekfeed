@@ -22,7 +22,8 @@ export interface RedactionPipelineOptions {
 export type DropReason =
   | "blocked_path"
   | "blocked_source"
-  | "disclosure_activity_only";
+  | "disclosure_activity_only"
+  | "disclosure_chat_only";
 
 export type ProjectionResult =
   | { status: "emitted"; event: ProjectedStreamEvent }
@@ -112,9 +113,17 @@ export class RedactionPipeline {
       return { status: "dropped", reason: blockCheck.reason! };
     }
 
-    // Stage 4 (early gate): Disclosure level gate for conversation text
+    // Stage 4 (early gate): Enforce the host's disclosure ceiling.
     if (rawEvent.kind === "message" && disclosure.level === "activity_only") {
       return { status: "dropped", reason: "disclosure_activity_only" };
+    }
+    if (
+      disclosure.level === "chat_only" &&
+      (rawEvent.kind === "tool_call" ||
+        rawEvent.kind === "file_change" ||
+        rawEvent.kind === "subagent_event")
+    ) {
+      return { status: "dropped", reason: "disclosure_chat_only" };
     }
 
     const acc = new RedactionAccumulator();
@@ -294,7 +303,11 @@ export class RedactionPipeline {
           disclosure.includeSubagentLogs ||
           (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false);
         const logsHidden = !isTrackExpanded;
-        const transcript = logsHidden ? undefined : clean(rawEvent.rawTranscript);
+        // Never expose subagent conversation transcripts under activity_only (Logs only).
+        const transcript =
+          logsHidden || disclosure.level === "activity_only"
+            ? undefined
+            : clean(rawEvent.rawTranscript);
         const toolLog = logsHidden ? undefined : clean(rawEvent.rawToolLog);
 
         return {

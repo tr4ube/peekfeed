@@ -30,7 +30,20 @@ export interface StreamScope {
   filter?: StreamScopeFilter;
 }
 
-export type DisclosureLevel = "activity_only" | "activity_plus_chat";
+export type DisclosureLevel = "activity_only" | "chat_only" | "activity_plus_chat";
+
+export type GuestViewMode = "all" | "chat_only" | "activity_only";
+
+export function allowedGuestViewsForDisclosure(level: DisclosureLevel): GuestViewMode[] {
+  switch (level) {
+    case "activity_plus_chat":
+      return ["all", "chat_only", "activity_only"];
+    case "chat_only":
+      return ["chat_only"];
+    case "activity_only":
+      return ["activity_only"];
+  }
+}
 
 export type AttachmentPolicy = "summary_only" | "per_item_approve" | "auto_share";
 

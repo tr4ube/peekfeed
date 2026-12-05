@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { DisclosureLevel, GuestViewMode } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
   handleMcpJsonRpcRequest,
@@ -210,6 +211,156 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
     }
   });
 
+  test("live disclosure updates filter guest HTTP reads and notify the open SSE connection", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+    });
+    const ts = Date.now();
+    session.ingest({ id: "goal", ts, kind: "goal_update", goal: "Improve search" });
+    session.ingest({
+      id: "tool",
+      ts,
+      kind: "tool_call",
+      toolName: "Read",
+      summary: "Inspect the query parser",
+    });
+    session.ingest({
+      id: "file",
+      ts,
+      kind: "file_change",
+      filePath: "src/query.ts",
+      changeType: "modify",
+    });
+    session.ingest({
+      id: "subagent",
+      ts,
+      kind: "subagent_event",
+      parentEventId: "tool",
+      childId: "parser-helper",
+      title: "Check parser behavior",
+      status: "done",
+    });
+    session.ingest({
+      id: "chat",
+      ts,
+      kind: "message",
+      role: "assistant",
+      text: "Ready to review",
+    });
+
+    const sidecar = new PeekfeedSidecarServer({ session });
+    const { localUrl } = await sidecar.start();
+    const sseAbort = new AbortController();
+    const sseTimeout = setTimeout(() => sseAbort.abort(), 3000);
+    try {
+      const knock = await fetch(`${localUrl}/api/knock`, { method: "POST" });
+      expect(knock.status).toBe(201);
+      const { guestToken } = (await knock.json()) as { guestToken: string };
+      const readGuest = async (path: string) => {
+        const response = await fetch(`${localUrl}${path}`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        expect(response.status).toBe(200);
+        return response;
+      };
+      const readEventIds = async () => {
+        const { events } = (await (await readGuest("/api/stream/events?view=chat_only")).json()) as {
+          events: Array<{ id: string }>;
+        };
+        return events.map((event) => event.id);
+      };
+      const setHostLevel = async (level: DisclosureLevel) => {
+        const response = await fetch(`${localUrl}/api/host/disclosure`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sidecar.hostToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ level }),
+        });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ disclosure: { level } });
+      };
+
+      const remoteClient = new RemoteHttpStreamClient(localUrl, guestToken);
+      const initialStatus = await remoteClient.getStatus();
+      expect(initialStatus).toMatchObject({
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        activeFiles: ["src/query.ts"],
+        subagents: [{ childId: "parser-helper" }],
+      });
+      const fullContext = await (await readGuest("/context.md?view=chat_only")).text();
+      expect(fullContext).toContain("Ready to review");
+      expect(fullContext).toContain("Inspect the query parser");
+      expect(fullContext).toContain("src/query.ts");
+      expect(fullContext).toContain("Check parser behavior");
+      expect(await readEventIds()).toEqual(["goal", "tool", "file", "subagent", "chat"]);
+      expect((await remoteClient.getRecentEvents()).map((e) => e.id))
+        .toEqual(["goal", "tool", "file", "subagent", "chat"]);
+
+      const sse = await fetch(`${localUrl}/api/stream/sse?afterSeq=${initialStatus.latestSeq}`, {
+        headers: { Authorization: `Bearer ${guestToken}` },
+        signal: sseAbort.signal,
+      });
+      expect(sse.status).toBe(200);
+      const reader = sse.body!.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      const expectDisclosure = async (level: DisclosureLevel, allowedGuestViews: GuestViewMode[]) => {
+        while (!pending.includes("\n\n")) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("SSE closed before disclosure event");
+          pending += decoder.decode(value, { stream: true });
+        }
+        const end = pending.indexOf("\n\n");
+        expect(pending.slice(0, end)).toBe(
+          `event: disclosure\ndata: ${JSON.stringify({ level, allowedGuestViews })}`,
+        );
+        pending = pending.slice(end + 2);
+      };
+      await expectDisclosure("activity_plus_chat", ["all", "chat_only", "activity_only"]);
+
+      await setHostLevel("chat_only");
+      await expectDisclosure("chat_only", ["chat_only"]);
+      expect(await (await readGuest("/api/stream/status")).json()).toMatchObject({
+        allowedGuestViews: ["chat_only"],
+        activeFiles: [],
+        subagents: [],
+      });
+      expect(await (await readGuest("/api/stream/diff")).json()).toEqual({ files: [] });
+      expect(await readEventIds()).toEqual(["goal", "chat"]);
+      expect(await remoteClient.searchEvents("parser")).toEqual([]);
+      const chatContext = await (await readGuest("/context.md")).text();
+      expect(chatContext).toContain("Improve search");
+      expect(chatContext).toContain("Ready to review");
+      for (const activity of ["Active Files", "Subagents", "parser", "src/query.ts"]) {
+        expect(chatContext).not.toContain(activity);
+      }
+
+      session.setDisclosure({ level: "activity_plus_chat" });
+      await expectDisclosure("activity_plus_chat", ["all", "chat_only", "activity_only"]);
+      await setHostLevel("activity_only");
+      await expectDisclosure("activity_only", ["activity_only"]);
+      expect(await (await readGuest("/api/stream/status")).json()).toMatchObject({
+        allowedGuestViews: ["activity_only"],
+      });
+      expect(await readEventIds()).toEqual(["goal", "tool", "file", "subagent"]);
+      expect(await (await readGuest("/api/stream/search?q=review")).json()).toMatchObject({ events: [] });
+      const logsContext = await (await readGuest("/context.md")).text();
+      expect(logsContext).toContain("Inspect the query parser");
+      expect(logsContext).not.toContain("Ready to review");
+
+      expect((await remoteClient.getRecentEvents()).map((e) => e.kind))
+        .toEqual(["goal_update", "activity", "file_change", "subagent_summary"]);
+      await reader.cancel();
+    } finally {
+      clearTimeout(sseTimeout);
+      sseAbort.abort();
+      await sidecar.close();
+    }
+  });
+
   test("auto-admission mode, custom TTL durations, and agent-friendly /context.md endpoint", async () => {
     const session = new SharedStreamSession({
       title: "Session using DUMMY_CONTEXT_SECRET_88",
@@ -297,6 +448,105 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
       const ttlJson = (await ttlRes.json()) as { remainingMs: number };
       expect(ttlJson.remainingMs).toBeGreaterThan(85 * 60 * 1000);
       expect(ttlJson.remainingMs).toBeLessThanOrEqual(90 * 60 * 1000 + 1000);
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("hardens attachment responses with magic-byte checks, sandbox CSP, and nosniff, and pages >50 events via HTTP", async () => {
+    const validPng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+    const activeSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "claude" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", attachmentPolicy: "auto_share" },
+      admissionMode: "auto",
+    });
+
+    session.ingest({
+      id: "att-msg",
+      ts: Date.now(),
+      kind: "message",
+      role: "assistant",
+      text: "Uploaded attachments",
+      attachments: [
+        {
+          id: "valid-png",
+          name: "shot.png",
+          mimeType: "image/png",
+          kind: "image",
+          dataBase64: validPng.toString("base64"),
+        },
+        {
+          id: "forged-svg",
+          name: "evil.svg",
+          mimeType: "image/png",
+          kind: "image",
+          dataBase64: activeSvg.toString("base64"),
+        },
+      ],
+    });
+
+    for (let i = 1; i <= 65; i += 1) {
+      session.ingest({
+        id: `batch-${i}`,
+        ts: Date.now() + i,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: `Batch item ${i}`,
+      });
+    }
+
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const { localUrl } = await sidecar.start();
+    try {
+      const knockJson = (await (
+        await fetch(`${localUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "AuditGuest" }),
+        })
+      ).json()) as { guestToken: string };
+      const guestHeaders = { Authorization: `Bearer ${knockJson.guestToken}` };
+      const hostHeaders = { Authorization: `Bearer ${sidecar.hostToken}` };
+
+      // Valid PNG served inline with nosniff + sandbox CSP
+      const guestPng = await fetch(`${localUrl}/api/stream/attachments/valid-png`, { headers: guestHeaders });
+      expect(guestPng.status).toBe(200);
+      expect(guestPng.headers.get("content-type")).toBe("image/png");
+      expect(guestPng.headers.get("content-disposition")).toBe("inline");
+      expect(guestPng.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(guestPng.headers.get("content-security-policy")).toContain("sandbox");
+
+      // Active SVG (even claiming image/png) is forced to octet-stream attachment download on BOTH host and guest routes
+      for (const [url, hdrs] of [
+        [`${localUrl}/api/stream/attachments/forged-svg`, guestHeaders],
+        [`${localUrl}/api/host/attachments/forged-svg`, hostHeaders],
+      ] as const) {
+        const res = await fetch(url, { headers: hdrs });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe("application/octet-stream");
+        expect(res.headers.get("content-disposition")).toContain("attachment;");
+        expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(res.headers.get("content-security-policy")).toContain("sandbox");
+      }
+
+      // HTTP forward cursor pagination across 66 events (1 chat + 65 tool calls) skips 0 events
+      const page1 = (await (
+        await fetch(`${localUrl}/api/stream/events?afterSeq=0&limit=50`, { headers: guestHeaders })
+      ).json()) as { events: Array<{ id: string; seq: number }>; nextCursor: number };
+      expect(page1.events).toHaveLength(50);
+      expect(page1.events[0]!.id).toBe("att-msg");
+
+      const page2 = (await (
+        await fetch(`${localUrl}/api/stream/events?afterSeq=${page1.nextCursor}&limit=50`, { headers: guestHeaders })
+      ).json()) as { events: Array<{ id: string; seq: number }>; nextCursor: number };
+      expect(page2.events).toHaveLength(16);
+      expect(page2.events[page2.events.length - 1]!.id).toBe("batch-65");
     } finally {
       await sidecar.close();
     }

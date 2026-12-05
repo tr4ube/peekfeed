@@ -88,6 +88,68 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
     );
   });
 
+  test("chat_only drops activity even with raw disclosure and subagent expansion enabled", () => {
+    const activity: RawAgentEvent[] = [
+      { id: "tool", ts: 1, kind: "tool_call", toolName: "Read", summary: "Read a source file" },
+      { id: "file", ts: 2, kind: "file_change", filePath: "src/app.ts", changeType: "modify" },
+      {
+        id: "subagent",
+        ts: 3,
+        kind: "subagent_event",
+        parentEventId: "tool",
+        childId: "child",
+        title: "Inspect the app",
+        status: "running",
+      },
+    ];
+    for (const event of activity) {
+      expect(pipeline.project(event, 1, {
+        ...DEFAULT_DISCLOSURE_CONFIG,
+        level: "chat_only",
+        includeRawStdout: true,
+        includeRawFileContent: true,
+        includeSubagentLogs: true,
+      }, { expandedSubagentIds: new Set(["child"]) })).toEqual({
+        status: "dropped",
+        reason: "disclosure_chat_only",
+      });
+    }
+  });
+
+  test("chat_only retains redacted chat and goals while blocking private messages", () => {
+    const disclosure = { ...DEFAULT_DISCLOSURE_CONFIG, level: "chat_only" } as const;
+    const message = {
+      id: "msg",
+      ts: 1,
+      kind: "message",
+      role: "user",
+      text: "Review using DUMMY_ENV_SECRET_42",
+    } as const;
+    expect(pipeline.project(message, 1, disclosure)).toMatchObject({
+      status: "emitted",
+      event: { kind: "chat", payload: { text: "Review using [REDACTED:ENV]" } },
+    });
+    expect(pipeline.project({
+      id: "goal",
+      ts: 2,
+      kind: "goal_update",
+      goal: "Replace DUMMY_ENV_SECRET_42",
+    }, 2, disclosure)).toMatchObject({
+      status: "emitted",
+      event: { kind: "goal_update", payload: { goal: "Replace [REDACTED:ENV]" } },
+    });
+    for (const privateMessage of [
+      { ...message, role: "system" },
+      { ...message, role: "developer" },
+      { ...message, isMemory: true },
+    ] as const) {
+      expect(pipeline.project(privateMessage, 3, disclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_source",
+      });
+    }
+  });
+
   test("collapses subagent events to summary only by default and strips blocked file paths", () => {
     const subEvent: RawAgentEvent = {
       id: "s1",

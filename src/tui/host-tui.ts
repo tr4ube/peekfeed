@@ -1,9 +1,15 @@
 import { spawnSync } from "node:child_process";
+import type { DisclosureLevel } from "../core/model.ts";
 import type { SharedStreamSession } from "../core/stream.ts";
 import { parseFlexibleDurationMs } from "../server/http.ts";
 import { formatDiscordShareMessage } from "../web/discord.ts";
 
 const TTL_PRESETS = ["30m", "1h", "4h"] as const;
+const DISCLOSURE_MODES: Record<DisclosureLevel, { label: string; next: DisclosureLevel }> = {
+  activity_plus_chat: { label: "All (Chat + Logs)", next: "chat_only" },
+  chat_only: { label: "Chat only", next: "activity_only" },
+  activity_only: { label: "Logs only", next: "activity_plus_chat" },
+};
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -159,11 +165,11 @@ export class HostTerminalTui {
       await this.onStop();
       return;
     }
-    if (key === "m") {
+    if (key === "l" || key === "m") {
       const curr = this.session.getStream().disclosure.level;
-      const next = curr === "activity_plus_chat" ? "activity_only" : "activity_plus_chat";
+      const next = DISCLOSURE_MODES[curr].next;
       this.session.setDisclosure({ level: next });
-      this.statusNotice = next === "activity_only" ? "Mode: Logs only" : "Mode: Full chat";
+      this.statusNotice = DISCLOSURE_MODES[next].label;
       this.render();
       return;
     }
@@ -238,7 +244,7 @@ export class HostTerminalTui {
       st.state === "active"
         ? `${ANSI.green}● LIVE${ANSI.reset}`
         : `${ANSI.red}● ${st.state.toUpperCase()}${ANSI.reset}`;
-    const modeLabel = st.disclosure.level === "activity_plus_chat" ? "Full chat" : "Logs only";
+    const modeLabel = DISCLOSURE_MODES[st.disclosure.level].label;
     const admLabel = st.admissionMode === "auto" ? "自動承認" : "手動ノック";
 
     const lines: string[] = [
@@ -293,7 +299,7 @@ export class HostTerminalTui {
       );
     } else {
       lines.push(
-        `${ANSI.dim}[m] Logs/Chat  [a] 自動/手動  [t] 30m/1h/4h  [T] 時間入力  [d] Discord用コピー  [c] URLコピー  [p] Web  [q] 停止${ANSI.reset}`,
+        `${ANSI.dim}[l] All/Chat/Logs  [a] 自動/手動  [t] 30m/1h/4h  [T] 時間入力  [d] Discord用コピー  [c] URLコピー  [p] Web  [q] 停止${ANSI.reset}`,
       );
     }
 

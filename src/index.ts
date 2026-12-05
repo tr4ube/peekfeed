@@ -18,5 +18,6 @@ export * from "./transport/index.ts";
 export * from "./mcp/server.ts";
 export * from "./server/http.ts";
 export * from "./web/discord.ts";
+export * from "./web/markdown.ts";
 export * from "./web/ui.ts";
 export * from "./tui/host-tui.ts";
