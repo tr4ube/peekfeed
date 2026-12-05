@@ -1,5 +1,7 @@
 # peekfeed
 
+[![CI](https://github.com/tr4ube/peekfeed/actions/workflows/ci.yml/badge.svg)](https://github.com/tr4ube/peekfeed/actions/workflows/ci.yml)
+
 [English](README.md) | [日本語](README.ja.md)
 
 > 仮名（`peekfeed`）— プロジェクトの発展に合わせていつでも改名しやすい構成にしています。
