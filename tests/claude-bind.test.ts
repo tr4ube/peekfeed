@@ -375,6 +375,20 @@ describe("isStructuredBindExecutionLine", () => {
     expect(isStructuredBindExecutionLine(claudeToolUse(`ls 2>&1 | echo ${nonce}`), "claude", nonce)).toBe(true);
   });
 
+  test("Claude: a bare carriage return is not shell whitespace or a token boundary", () => {
+    for (const command of [
+      `\recho ${nonce}`,
+      `true;\recho ${nonce}`,
+      `echo ${nonce}\r`,
+      `true; echo ${nonce}\r`,
+      `echo '${nonce}'\r`,
+    ]) {
+      expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+    }
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}\n`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
+
   test("Claude: echo <nonce> that never occupies an executable command position does not match", () => {
     for (const command of [
       `true # echo ${nonce}`,

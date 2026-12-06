@@ -149,7 +149,7 @@ function bindEchoPattern(nonce: string): RegExp {
   // Nonce is validated as `pf-bind-[0-9a-f]+`, so it contains no regex metacharacters except `-`.
   // Anchored at the scan position (sticky); quotes must be balanced and the nonce must end at a
   // shell token boundary (exact match: a longer nonce sharing our prefix never counts).
-  return new RegExp(String.raw`echo[ \t]+(['"]?)${nonce}\1(?=\s|$|;|&|\|)`, "y");
+  return new RegExp(String.raw`echo[ \t]+(['"]?)${nonce}\1(?=[ \t\n]|$|;|&|\|)`, "y");
 }
 
 /**
@@ -234,7 +234,7 @@ function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
       i++;
       continue;
     }
-    if (ch === " " || ch === "\t" || ch === "\r") {
+    if (ch === " " || ch === "\t") {
       i++;
       continue;
     }
@@ -266,7 +266,7 @@ function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
         // Unquoted here-document / here-string: bodies are not commands. Real bind commands never
         // use them, so fail closed rather than parse here-doc bodies.
         return false;
-      } else if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "|" || c === "&") {
+      } else if (c === " " || c === "\t" || c === "\n" || c === ";" || c === "|" || c === "&") {
         break;
       } else {
         i++;
