@@ -375,6 +375,20 @@ describe("isStructuredBindExecutionLine", () => {
     expect(isStructuredBindExecutionLine(claudeToolUse(`ls 2>&1 | echo ${nonce}`), "claude", nonce)).toBe(true);
   });
 
+  test("Claude: a bare carriage return is not shell whitespace or a token boundary", () => {
+    for (const command of [
+      `\recho ${nonce}`,
+      `true;\recho ${nonce}`,
+      `echo ${nonce}\r`,
+      `true; echo ${nonce}\r`,
+      `echo '${nonce}'\r`,
+    ]) {
+      expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+    }
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}\n`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
+
   test("Claude: echo <nonce> that never occupies an executable command position does not match", () => {
     for (const command of [
       `true # echo ${nonce}`,
@@ -404,6 +418,51 @@ describe("isStructuredBindExecutionLine", () => {
     expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(argv(["/bin/echo", nonce]), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `true; echo ${nonce}`]), "claude", nonce)).toBe(true);
+  });
+
+  test("Claude: direct echo argv compares the argument exactly; shell wrappers accept only -c / -lc", () => {
+    const argv = (v: unknown) =>
+      line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: v } }] } });
+    expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["echo", `${nonce} extra`]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(argv(["echo", `'${nonce}'`]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-c", `echo ${nonce}`]), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `echo ${nonce}`]), "claude", nonce)).toBe(true);
+    for (const flag of ["-nc", "-xc", "-ec", "-cn", "-c ", "-lcx"]) {
+      expect(isStructuredBindExecutionLine(argv(["bash", flag, `echo ${nonce}`]), "claude", nonce)).toBe(false);
+    }
+  });
+
+  test("Claude: backslash-newline before << / <<< cannot smuggle a here-document", () => {
+    for (const command of [
+      `cat <\\\n<EOF\necho ${nonce}\nEOF`,
+      `cat <\\\r\n<EOF\r\necho ${nonce}\r\nEOF`,
+      `cat <\\\r\n<EOF\necho ${nonce}\nEOF`,
+      `cat a\\ #notcomment <\\\n<EOF\necho ${nonce}\nEOF`,
+      `cat <\\\n<<'echo ${nonce}'`,
+      `cat <<< 'echo ${nonce}'`,
+      `cat <<< "echo ${nonce}"`,
+    ]) {
+      expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+    }
+    // Continuations elsewhere, and quoted/escaped backslash-newline, do not break normal matching.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo \\\n${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true && \\\n  echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<\\\n<'; echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
+
+  test("Claude: unquoted backslash-CRLF fails closed instead of manufacturing a match", () => {
+    for (const command of [`ec\\\r\nho ${nonce}`, `echo \\\r\n${nonce}`, `echo\\\r\n ${nonce}`]) {
+      expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+    }
+    // Single-quoted backslash-CRLF is literal and does not trip the guard.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '\\\r\n'; echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
+
+  test("Claude: # after an escaped space is part of the word, not a comment", () => {
+    expect(isStructuredBindExecutionLine(claudeToolUse(`cat a\\ #x <\\\n<EOF\necho ${nonce}\nEOF`), "claude", nonce)).toBe(false);
+    // A real word-start comment still ends the line.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true # c\necho ${nonce}`), "claude", nonce)).toBe(true);
   });
 
   test("Claude: here-documents never bind", () => {

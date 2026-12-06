@@ -100,29 +100,36 @@ function unwrapJsonQuotedString(value: unknown): unknown {
   return value;
 }
 
-/** A shell command as a single string (arrays such as `["bash", "-lc", "echo …"]` are joined). */
-function commandText(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
+/** A command from a structured execution record: shell text, or a direct `echo` argv (boundaries kept). */
+type BindCommand = { kind: "shell"; text: string } | { kind: "direct-echo"; arg: string };
+
+function commandText(value: unknown): BindCommand | undefined {
+  if (typeof value === "string") return { kind: "shell", text: value };
   if (Array.isArray(value) && value.every((part) => typeof part === "string")) {
     const parts = value as string[];
     // `["bash", "-lc", "<script>"]`: the script is the shell command string, not an argument list.
-    if (parts.length >= 3 && /^(?:.*\/)?(?:ba|z|da|k)?sh$/.test(parts[0]!) && /^-[a-z]*c$/.test(parts[1]!)) {
-      return parts[2];
+    // Only `-c` / `-lc` count: other flag clusters (e.g. `-nc`, which disables execution) never do.
+    if (
+      parts.length >= 3 &&
+      /^(?:.*\/)?(?:ba|z|da|k)?sh$/.test(parts[0]!) &&
+      (parts[1] === "-c" || parts[1] === "-lc")
+    ) {
+      return { kind: "shell", text: parts[2]! };
     }
-    // Any other argv keeps its boundaries: only a direct `echo <nonce>` invocation counts. Joining
-    // with spaces would let `["printf", "; echo <nonce>"]` masquerade as a shell command.
-    if (parts.length === 2 && /^(?:.*\/)?echo$/.test(parts[0]!)) return `echo ${parts[1]}`;
+    // Any other argv keeps its boundaries: only a direct `echo <nonce>` invocation counts, and its
+    // single argument is compared as-is (never re-joined into a shell string).
+    if (parts.length === 2 && /^(?:.*\/)?echo$/.test(parts[0]!)) return { kind: "direct-echo", arg: parts[1]! };
     return undefined;
   }
   return undefined;
 }
 
-function commandFromFields(obj: JsonObject | undefined): string[] {
+function commandFromFields(obj: JsonObject | undefined): BindCommand[] {
   if (!obj) return [];
-  const out: string[] = [];
+  const out: BindCommand[] = [];
   for (const key of ["command", "cmd"]) {
-    const text = commandText(obj[key]);
-    if (text !== undefined) out.push(text);
+    const command = commandText(obj[key]);
+    if (command !== undefined) out.push(command);
   }
   return out;
 }
@@ -142,7 +149,63 @@ function bindEchoPattern(nonce: string): RegExp {
   // Nonce is validated as `pf-bind-[0-9a-f]+`, so it contains no regex metacharacters except `-`.
   // Anchored at the scan position (sticky); quotes must be balanced and the nonce must end at a
   // shell token boundary (exact match: a longer nonce sharing our prefix never counts).
-  return new RegExp(String.raw`echo[ \t]+(['"]?)${nonce}\1(?=\s|$|;|&|\|)`, "y");
+  return new RegExp(String.raw`echo[ \t]+(['"]?)${nonce}\1(?=[ \t\n]|$|;|&|\|)`, "y");
+}
+
+/**
+ * Removes backslash-newline (LF) line continuations outside single quotes, which POSIX shells
+ * delete before operator recognition (so `<\<newline><EOF` is `<<EOF`). Single-quoted strings and
+ * comments are copied verbatim; an escaped backslash (`\\`) never starts a continuation.
+ *
+ * Returns `undefined` (fail closed) on an unquoted backslash-CRLF: Bash does not treat it as a
+ * continuation (the backslash quotes the `\r` and the `\n` ends the command), so stripping it
+ * could manufacture a match such as `ec\<CR><LF>ho <nonce>`.
+ *
+ * A `#` only starts a comment at a word boundary (tracked in `atWordBoundary`): after unescaped
+ * whitespace or an operator character, never after a word character, quote or escaped character
+ * such as `\ `. A removed continuation leaves the boundary state unchanged.
+ */
+function collapseLineContinuations(command: string): string | undefined {
+  const n = command.length;
+  let out = "";
+  let i = 0;
+  let inDouble = false;
+  let atWordBoundary = true;
+  while (i < n) {
+    const c = command[i]!;
+    if (c === "\\") {
+      if (command[i + 1] === "\n") {
+        i += 2;
+      } else if (command[i + 1] === "\r" && command[i + 2] === "\n") {
+        return undefined;
+      } else {
+        out += command.slice(i, i + 2);
+        i += 2;
+        atWordBoundary = false;
+      }
+    } else if (c === "'" && !inDouble) {
+      const close = command.indexOf("'", i + 1);
+      const end = close === -1 ? n : close + 1;
+      out += command.slice(i, end);
+      i = end;
+      atWordBoundary = false;
+    } else if (c === '"') {
+      inDouble = !inDouble;
+      out += c;
+      i++;
+      atWordBoundary = false;
+    } else if (c === "#" && !inDouble && atWordBoundary) {
+      const nl = command.indexOf("\n", i);
+      const end = nl === -1 ? n : nl;
+      out += command.slice(i, end);
+      i = end;
+    } else {
+      out += c;
+      i++;
+      if (!inDouble) atWordBoundary = /[ \t\n;&|()<>]/.test(c);
+    }
+  }
+  return out;
 }
 
 /**
@@ -150,7 +213,9 @@ function bindEchoPattern(nonce: string): RegExp {
  * of the string/line or right after an unquoted `;`, `&&`, `||`, `|`, `&` or newline. Text inside
  * quotes, arguments of other commands, and anything after an unquoted `#` comment never counts.
  */
-function commandRunsBindEcho(command: string, nonce: string): boolean {
+function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
+  const command = collapseLineContinuations(rawCommand);
+  if (command === undefined) return false;
   const pattern = bindEchoPattern(nonce);
   const n = command.length;
   let i = 0;
@@ -169,7 +234,7 @@ function commandRunsBindEcho(command: string, nonce: string): boolean {
       i++;
       continue;
     }
-    if (ch === " " || ch === "\t" || ch === "\r") {
+    if (ch === " " || ch === "\t") {
       i++;
       continue;
     }
@@ -201,7 +266,7 @@ function commandRunsBindEcho(command: string, nonce: string): boolean {
         // Unquoted here-document / here-string: bodies are not commands. Real bind commands never
         // use them, so fail closed rather than parse here-doc bodies.
         return false;
-      } else if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "|" || c === "&") {
+      } else if (c === " " || c === "\t" || c === "\n" || c === ";" || c === "|" || c === "&") {
         break;
       } else {
         i++;
@@ -212,12 +277,12 @@ function commandRunsBindEcho(command: string, nonce: string): boolean {
 }
 
 /** Commands from structured command-execution records only (never tool output or prose). */
-function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): string[] {
+function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindCommand[] {
   if (agent === "claude") {
     if (record.type !== "assistant") return [];
     const content = asObject(record.message)?.content;
     if (!Array.isArray(content)) return [];
-    const out: string[] = [];
+    const out: BindCommand[] = [];
     for (const block of content) {
       const b = asObject(block);
       if (b?.type !== "tool_use") continue;
@@ -244,7 +309,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): strin
   }
   if (agent === "antigravity") {
     if (record.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) return [];
-    const out: string[] = [];
+    const out: BindCommand[] = [];
     for (const call of record.tool_calls) {
       const c = asObject(call);
       if (c?.name !== "run_command") continue;
@@ -256,8 +321,8 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): strin
   }
   // generic RawAgentEvent JSONL
   if (record.kind === "tool_call") {
-    const text = commandText(record.command);
-    return text !== undefined ? [text] : [];
+    const command = commandText(record.command);
+    return command !== undefined ? [command] : [];
   }
   return [];
 }
@@ -276,7 +341,9 @@ export function isStructuredBindExecutionLine(line: string, agent: DiscoveredAge
     return false;
   }
   if (!record) return false;
-  return executedCommands(record, agent).some((command) => commandRunsBindEcho(command, nonce));
+  return executedCommands(record, agent).some((command) =>
+    command.kind === "direct-echo" ? command.arg === nonce : commandRunsBindEcho(command.text, nonce),
+  );
 }
 
 /** True when the last `maxScanBytes` of a regular, non-symlinked file hold a bind execution record. */
