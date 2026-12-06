@@ -3,6 +3,8 @@ const CORE_IMPL_SOURCE = String.raw`"use strict";
 var MAX_BLOCK_DEPTH = 8;
 var MAX_INLINE_DEPTH = 12;
 var MAX_DIFF_LINES = 300;
+var MAX_DIFF_CHARS = 32000;
+var MAX_DIFF_LINE_CHARS = 4000;
 
 function escapeHtml(value) {
   if (value == null) return "";
@@ -739,37 +741,101 @@ function classifyDiffLine(line) {
   return "diff-ctx";
 }
 
+function sliceSafeCodeUnits(text, maxLen) {
+  if (text.length <= maxLen) return text;
+  var end = maxLen;
+  if (end > 0) {
+    var code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
 function renderSafeDiff(diffPatch) {
   if (diffPatch == null) return "";
-  var normalized = String(diffPatch).replace(/\r\n?/g, "\n");
+  var raw = String(diffPatch);
+  if (!raw) return "";
+
+  var charTruncated = raw.length > MAX_DIFF_CHARS;
+  var bounded = charTruncated ? sliceSafeCodeUnits(raw, MAX_DIFF_CHARS) : raw;
+  var normalized = bounded.replace(/\r\n?/g, "\n");
   if (!normalized.trim()) return "";
 
-  var lines = normalized.split("\n");
-  if (lines.length > 1 && lines[lines.length - 1] === "") {
-    lines.pop();
-  }
+  var normLen = normalized.length;
+  var effectiveLen =
+    normLen > 1 && normalized.charCodeAt(normLen - 1) === 10 ? normLen - 1 : normLen;
 
+  var lines = [];
   var truncatedCount = 0;
-  if (lines.length > MAX_DIFF_LINES) {
-    truncatedCount = lines.length - MAX_DIFF_LINES;
-    lines = lines.slice(0, MAX_DIFF_LINES);
+  var pos = 0;
+  while (pos <= effectiveLen) {
+    var nl = normalized.indexOf("\n", pos);
+    var lineEnd = nl === -1 || nl > effectiveLen ? effectiveLen : nl;
+    if (lines.length < MAX_DIFF_LINES) {
+      lines.push(normalized.slice(pos, lineEnd));
+    } else {
+      truncatedCount += 1;
+    }
+    if (nl === -1 || nl >= effectiveLen) {
+      break;
+    }
+    pos = nl + 1;
   }
 
   var parts = [];
+  var clippedLineCount = 0;
   for (var i = 0; i < lines.length; i += 1) {
     var line = lines[i];
     var cls = classifyDiffLine(line);
+    if (line.length > MAX_DIFF_LINE_CHARS) {
+      line = sliceSafeCodeUnits(line, MAX_DIFF_LINE_CHARS) + "...";
+      clippedLineCount += 1;
+    }
     parts.push('<span class="diff-line ' + cls + '">' + escapeHtml(line) + "</span>");
   }
 
-  if (truncatedCount > 0) {
-    parts.push(
-      '<span class="diff-line diff-meta diff-truncated">... (' +
+  if (truncatedCount > 0 || charTruncated || clippedLineCount > 0) {
+    var notice;
+    if (charTruncated && truncatedCount > 0) {
+      notice =
+        "... (" +
+        truncatedCount +
+        "+ more lines truncated; diff exceeded " +
+        MAX_DIFF_CHARS +
+        " char limit)";
+    } else if (charTruncated) {
+      notice = "... (diff truncated at " + MAX_DIFF_CHARS + " char limit)";
+    } else if (truncatedCount > 0 && clippedLineCount > 0) {
+      notice =
+        "... (" +
         truncatedCount +
         " more " +
         (truncatedCount === 1 ? "line" : "lines") +
-        " truncated)</span>"
-    );
+        " truncated; " +
+        clippedLineCount +
+        " long " +
+        (clippedLineCount === 1 ? "line" : "lines") +
+        " clipped)";
+    } else if (truncatedCount > 0) {
+      notice =
+        "... (" +
+        truncatedCount +
+        " more " +
+        (truncatedCount === 1 ? "line" : "lines") +
+        " truncated)";
+    } else {
+      notice =
+        "... (" +
+        clippedLineCount +
+        " long " +
+        (clippedLineCount === 1 ? "line" : "lines") +
+        " clipped at " +
+        MAX_DIFF_LINE_CHARS +
+        " chars)";
+    }
+    parts.push('<span class="diff-line diff-meta diff-truncated">' + notice + "</span>");
   }
 
   return '<pre class="diff-block"><code>' + parts.join("") + "</code></pre>";
