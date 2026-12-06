@@ -33,6 +33,8 @@ const LOCKFILES = new Set([
   "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
   "cargo.lock", "poetry.lock", "gemfile.lock", "go.sum",
 ]);
+const PRE_EXISTING_DIRTY_SUMMARY = "modified (pre-existing dirty file; patch omitted)";
+const MAX_DIRTY_HASH_BYTES = 256 * 1024;
 
 const execGit = promisify(execFile);
 const GIT_OPTIONS = [
@@ -63,12 +65,12 @@ function statPath(path: string): Stats | undefined {
   }
 }
 
-function readGitMetadata(path: string, limit: number): string {
-  if (!lstatSync(path).isFile()) throw new Error("Git metadata must be a regular file");
+function readRegularFile(path: string, limit: number, expected: Stats): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > limit) throw new Error("Invalid Git metadata");
+    if (!stat.isFile() || stat.dev !== expected.dev || stat.ino !== expected.ino ||
+        stat.size > limit) throw new Error("Invalid file");
     const buffer = Buffer.alloc(stat.size + 1);
     let length = 0;
     while (length < buffer.length) {
@@ -76,11 +78,20 @@ function readGitMetadata(path: string, limit: number): string {
       if (!read) break;
       length += read;
     }
-    if (length !== stat.size) throw new Error("Git metadata changed while reading");
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, length));
+    const after = fstatSync(fd);
+    if (length !== stat.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs) {
+      throw new Error("File changed while reading");
+    }
+    return buffer.subarray(0, length);
   } finally {
     closeSync(fd);
   }
+}
+
+function readGitMetadata(path: string, limit: number): string {
+  const stat = lstatSync(path);
+  if (!stat.isFile()) throw new Error("Git metadata must be a regular file");
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readRegularFile(path, limit, stat));
 }
 
 function gitDirectoryFromFile(path: string, prefix: string): string {
@@ -109,8 +120,8 @@ function stashFingerprint(repo: GitRepository): string | undefined {
     ] as const) {
       const stat = lstatSync(join(commonDir, path), { bigint: true, throwIfNoEntry: false });
       if (stat && !(file ? stat.isFile() : stat.isDirectory())) return undefined;
-      // Even when pop removes the last stash, the parent directories record
-      // the creation and removal of the ref and reflog.
+      // Directory changes can reveal a push and pop, but both can happen
+      // within one timestamp tick and leave the same fingerprint.
       fingerprint.push(stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "");
     }
     return JSON.stringify(fingerprint);
@@ -372,6 +383,18 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     return stat !== null && !stat?.isDirectory();
   }
 
+  private contentHash(path: string): string | null | undefined {
+    try {
+      const stat = this.eligibleStat(path);
+      if (stat === undefined) return null;
+      if (!stat?.isFile()) return undefined;
+      const contents = readRegularFile(join(this.root, path), MAX_DIRTY_HASH_BYTES, stat);
+      return createHash("sha256").update(contents).digest("hex");
+    } catch {
+      return undefined;
+    }
+  }
+
   private async diff(
     repo: GitRepository, path: string, signal?: AbortSignal,
   ): Promise<Pick<RawFileChangeEvent, "diffSummary" | "diffPatch">> {
@@ -467,12 +490,37 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     const initialStashes = diffBaselineRepo && await this.gitStashState(diffBaselineRepo, signal);
     let files = this.scan().files;
     const initialStatus = diffBaselineRepo && initialStashes && await this.gitStatus(diffBaselineRepo, signal);
+    const preExistingDirtyPaths = new Set(initialStatus?.keys());
+    const preExistingDirtyHashes = new Map<string, string | null>();
+    for (const path of preExistingDirtyPaths) {
+      if (LOCKFILES.has(basename(path).toLowerCase())) continue;
+      const hash = this.contentHash(path);
+      if (hash !== undefined) preExistingDirtyHashes.set(path, hash);
+    }
     const baselineStashes = diffBaselineRepo && initialStatus && await this.gitStashState(diffBaselineRepo, signal);
+    const verifiedStatus = diffBaselineRepo && baselineStashes && baselineStashes.fingerprint === initialStashes?.fingerprint
+      ? await this.gitStatus(diffBaselineRepo, signal)
+      : undefined;
     // A push may hide dirty paths from the initial status. Without a reliable
     // baseline, keep the entire watch in metadata-only mode.
-    const hasDiffBaseline = baselineStashes !== undefined && baselineStashes.fingerprint === initialStashes?.fingerprint;
-    const preExistingDirtyPaths = new Set(initialStatus?.keys());
+    const hasDiffBaseline = diffBaselineRepo && initialStatus && verifiedStatus && baselineStashes &&
+      verifiedStatus.size === initialStatus.size &&
+      [...verifiedStatus].every(([path, status]) => initialStatus.get(path) === status) &&
+      baselineStashes.fingerprint === (await this.gitStashState(diffBaselineRepo, signal))?.fingerprint;
+    if (hasDiffBaseline) {
+      for (const [path, hash] of preExistingDirtyHashes) {
+        if (hash !== this.contentHash(path)) preExistingDirtyHashes.delete(path);
+      }
+    }
     const initialStashIds = new Set(initialStashes?.entries);
+    const protectRestoredContent = (path: string): boolean => {
+      const baselineHash = preExistingDirtyHashes.get(path);
+      if (baselineHash === undefined) return false;
+      const hash = this.contentHash(path);
+      if (hash !== undefined && hash !== baselineHash) return false;
+      preExistingDirtyPaths.add(path);
+      return true;
+    };
     let git = repo ? await this.gitState(repo, signal) : {};
     let stopped = false;
     let flushing = false;
@@ -512,6 +560,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
         }
 
         let diffRepo = hasDiffBaseline && (nextGit.branch || nextGit.head) ? sameRepo : undefined;
+        const cleanHashes = new Map<string, string | null>();
         if (diffRepo && preExistingDirtyPaths.size) {
           // Only release a clean path after a stable status check with no new
           // stash that could still restore its pre-existing contents.
@@ -519,10 +568,25 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           const status = await this.gitStatus(diffRepo, signal);
           if (stopped) return;
           if (status) {
-            const cleanPaths = [...preExistingDirtyPaths].filter((path) => !status.has(path));
+            const cleanPaths = [...preExistingDirtyPaths].filter((path) =>
+              !status.has(path) && preExistingDirtyHashes.has(path)
+            );
             if (cleanPaths.length && beforeStatus?.entries.every((entry) => initialStashIds.has(entry)) &&
                 beforeStatus.fingerprint === (await this.gitStashState(diffRepo, signal))?.fingerprint) {
-              for (const path of cleanPaths) preExistingDirtyPaths.delete(path);
+              // A stash round trip can leave identical metadata. Check the
+              // worktree and index again before releasing any clean path.
+              const hashes = new Map(cleanPaths.map((path) => [path, this.contentHash(path)]));
+              const cleanAfterStash = await this.gitStatus(diffRepo, signal);
+              const stashAfterCheck = await this.gitStashState(diffRepo, signal);
+              const headAfterCheck = (await this.git(diffRepo, ["rev-parse", "--short", "HEAD"], signal))?.trim();
+              if (cleanAfterStash && beforeStatus.fingerprint === stashAfterCheck?.fingerprint &&
+                  nextGit.head === headAfterCheck) {
+                for (const [path, hash] of hashes) {
+                  if (!cleanAfterStash.has(path) && hash !== undefined && hash === this.contentHash(path)) {
+                    cleanHashes.set(path, hash);
+                  }
+                }
+              }
             }
             if (stopped) return;
           } else {
@@ -544,8 +608,8 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
         for (const [path, changeType] of next.changes) {
           if (stopped) return;
           let diff: Pick<RawFileChangeEvent, "diffSummary" | "diffPatch"> = {};
-          if (preExistingDirtyPaths.has(path)) {
-            diff = { diffSummary: "modified (pre-existing dirty file; patch omitted)" };
+          if (preExistingDirtyPaths.has(path) || (diffRepo && protectRestoredContent(path))) {
+            diff = { diffSummary: PRE_EXISTING_DIRTY_SUMMARY };
           } else if (diffRepo && this.canDiff(path)) {
             if (diffQueue.length < this.maxDiffsPerBatch) {
               diffQueue.push([path, changeType]);
@@ -558,9 +622,17 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
         if (!diffRepo) return;
         for (const [path, changeType] of diffQueue) {
           if (stopped) return;
-          const diff = this.canDiff(path) ? await this.diff(diffRepo, path, signal) : {};
+          const diff = !protectRestoredContent(path) && this.canDiff(path)
+            ? await this.diff(diffRepo, path, signal)
+            : {};
           if (stopped) return;
-          onEvent(this.fileEvent(path, changeType, context, diff));
+          onEvent(this.fileEvent(path, changeType, context, preExistingDirtyPaths.has(path) || protectRestoredContent(path)
+            ? { diffSummary: PRE_EXISTING_DIRTY_SUMMARY }
+            : diff));
+        }
+        // Keep release candidates protected through this batch.
+        for (const [path, hash] of cleanHashes) {
+          if (hash === this.contentHash(path)) preExistingDirtyPaths.delete(path);
         }
       } catch (error) {
         if (!stopped) onError?.(error as Error);
