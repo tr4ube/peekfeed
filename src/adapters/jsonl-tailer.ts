@@ -37,7 +37,8 @@ export class JsonlFileTailer {
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private offset = 0;
-  private remainder = "";
+  private pendingChunks: Buffer[] = [];
+  private pendingBytes = 0;
   private fd?: number;
   private pinnedDev?: number;
   private pinnedIno?: number;
@@ -66,6 +67,14 @@ export class JsonlFileTailer {
         // Leave fd undefined so start() reports on first drain.
       }
     }
+  }
+
+  get byteOffset(): number {
+    return this.offset;
+  }
+
+  get pendingByteLength(): number {
+    return this.pendingBytes;
   }
 
   private openPinnedFd(): void {
@@ -175,7 +184,8 @@ export class JsonlFileTailer {
             return;
           }
           this.offset = 0;
-          this.remainder = "";
+          this.pendingChunks = [];
+          this.pendingBytes = 0;
         }
         if (fdStat.size === this.offset) {
           return;
@@ -189,9 +199,43 @@ export class JsonlFileTailer {
         }
         this.offset += bytesRead;
 
-        const chunk = this.remainder + buffer.subarray(0, bytesRead).toString("utf8");
-        const lines = chunk.split(/\r?\n/);
-        this.remainder = lines.pop() ?? "";
+        const incoming = buffer.subarray(0, bytesRead);
+        const lines: string[] = [];
+        let cursor = 0;
+        let nlIdx = incoming.indexOf(0x0a, cursor);
+        while (nlIdx !== -1) {
+          let lineBuf: Buffer;
+          if (this.pendingChunks.length > 0) {
+            const segment = incoming.subarray(cursor, nlIdx);
+            if (segment.length > 0) {
+              this.pendingChunks.push(segment);
+              this.pendingBytes += segment.length;
+            }
+            lineBuf =
+              this.pendingChunks.length === 1
+                ? this.pendingChunks[0]!
+                : Buffer.concat(this.pendingChunks, this.pendingBytes);
+            this.pendingChunks = [];
+            this.pendingBytes = 0;
+          } else {
+            lineBuf = incoming.subarray(cursor, nlIdx);
+          }
+
+          let lineEnd = lineBuf.length;
+          if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+            lineEnd -= 1;
+          }
+          lines.push(lineBuf.subarray(0, lineEnd).toString("utf8"));
+
+          cursor = nlIdx + 1;
+          nlIdx = incoming.indexOf(0x0a, cursor);
+        }
+
+        if (cursor < incoming.length) {
+          const tail = Buffer.from(incoming.subarray(cursor));
+          this.pendingChunks.push(tail);
+          this.pendingBytes += tail.length;
+        }
 
         for (const rawLine of lines) {
           const trimmed = rawLine.trim();
@@ -233,6 +277,8 @@ export class JsonlFileTailer {
 
   stop(): void {
     this.stopped = true;
+    this.pendingChunks = [];
+    this.pendingBytes = 0;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;
