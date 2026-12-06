@@ -878,13 +878,13 @@ describe("Host UX v3 Shutter -> Live Pill Browser UI (picker-ui.ts)", () => {
     admBtn.setAttribute("data-admission", "auto");
     h.dispatchDocClick(admBtn);
     await new Promise((r) => setTimeout(r, 20));
-    expect(requests.some((r) => r.url === "/api/host/shares/sh_live_99/admission" && r.body?.admissionMode === "auto")).toBe(true);
+    expect(requests.some((r) => r.url === "/api/host/shares/sh_live_99/admission" && r.body?.mode === "auto")).toBe(true);
 
     const ttlBtn = makeFakeEl("button");
     ttlBtn.setAttribute("data-ttl", "1h");
     h.dispatchDocClick(ttlBtn);
     await new Promise((r) => setTimeout(r, 20));
-    expect(requests.some((r) => r.url === "/api/host/shares/sh_live_99/ttl" && r.body?.ttl === "1h")).toBe(true);
+    expect(requests.some((r) => r.url === "/api/host/shares/sh_live_99/ttl" && r.body?.duration === "1h")).toBe(true);
 
     // History preview opt-in -> POST /api/launcher/preview
     h.getEl("btn-live-preview-history").click();

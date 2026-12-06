@@ -911,8 +911,9 @@ const SHARED_VIEWER_JS = String.raw`
       if (typeof ev.seq === "number") return ev.seq;
       return null;
     }
-    function upsertEventRecord(list, byId, seenNoIdSeqs, ev) {
+    function upsertEventRecord(list, byId, seenNoIdSeqs, ev, opts) {
       if (!ev) return { changed: false, isNew: false, latestSeq: null };
+      const replaceSameSeq = Boolean(opts && opts.replaceSameSeq);
       const incomingFirst = typeof ev.firstSeq === "number"
         ? ev.firstSeq
         : (typeof ev.seq === "number" ? ev.seq : null);
@@ -924,9 +925,20 @@ const SHARED_VIEWER_JS = String.raw`
         const existing = byId.get(eventId);
         if (existing) {
           if (incomingLatest != null && existing.latestSeq != null && incomingLatest <= existing.latestSeq) {
+            let resorted = false;
             if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
               existing.firstSeq = incomingFirst;
               list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+              resorted = true;
+            }
+            if (replaceSameSeq && incomingLatest === existing.latestSeq) {
+              existing.kind = ev.kind;
+              existing.ts = ev.ts;
+              existing.payload = ev.payload;
+              existing.redactions = ev.redactions;
+              return { changed: true, isNew: false, latestSeq: existing.latestSeq };
+            }
+            if (resorted) {
               return { changed: true, isNew: false, latestSeq: existing.latestSeq };
             }
             return { changed: false, isNew: false, latestSeq: incomingLatest };
@@ -956,6 +968,18 @@ const SHARED_VIEWER_JS = String.raw`
       if (incomingLatest != null) {
         const seqKey = "s:" + incomingLatest;
         if (seenNoIdSeqs.has(seqKey)) {
+          if (replaceSameSeq) {
+            for (let i = 0; i < list.length; i += 1) {
+              const cur = list[i];
+              if (cur && (cur.id == null || cur.id === "") && eventLatestSeq(cur) === incomingLatest) {
+                cur.kind = ev.kind;
+                cur.ts = ev.ts;
+                cur.payload = ev.payload;
+                cur.redactions = ev.redactions;
+                return { changed: true, isNew: false, latestSeq: incomingLatest };
+              }
+            }
+          }
           return { changed: false, isNew: false, latestSeq: incomingLatest };
         }
         seenNoIdSeqs.add(seqKey);
@@ -3252,14 +3276,14 @@ ${SHARED_VIEWER_JS}
       return ev;
     }
 
-    function addEventDedup(ev, outcome) {
+    function addEventDedup(ev, outcome, opts) {
       if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) return false;
       const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
       const incomingLatest = eventLatestSeq(safeEv);
       if (incomingLatest != null && incomingLatest > maxSeenSeq) {
         maxSeenSeq = incomingLatest;
       }
-      const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv);
+      const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv, opts);
       if (outcome) {
         outcome.isNew = res.isNew;
         outcome.updated = res.changed && !res.isNew;
@@ -3294,6 +3318,8 @@ ${SHARED_VIEWER_JS}
     }
 
     async function fetchAuthorizedBacklog(activeEpoch) {
+      const opts = arguments[1];
+      const dedupOpts = opts && opts.replaceSameSeq ? { replaceSameSeq: true } : undefined;
       let cursor = 0;
       const pageLimit = 500;
       let latestGoal = null;
@@ -3310,7 +3336,7 @@ ${SHARED_VIEWER_JS}
         const freshEvents = Array.isArray(payload.events) ? payload.events : [];
         for (let i = 0; i < freshEvents.length; i += 1) {
           const ev = freshEvents[i];
-          if (addEventDedup(ev)) {
+          if (addEventDedup(ev, null, dedupOpts)) {
             totalAdded += 1;
             if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
               latestGoal = ev.payload.goal;
@@ -3359,7 +3385,7 @@ ${SHARED_VIEWER_JS}
         }
 
         // Reconcile the full retained authorized backlog via forward cursor pagination.
-        const result = await fetchAuthorizedBacklog(activeEpoch);
+        const result = await fetchAuthorizedBacklog(activeEpoch, { replaceSameSeq: true });
         if (result.aborted || activeEpoch !== syncEpoch) return;
       } catch {}
       if (activeEpoch !== syncEpoch) return;
@@ -3467,6 +3493,7 @@ ${SHARED_VIEWER_JS}
       const waitMs = opts && typeof opts.waitMs === "number" && opts.waitMs > 0 ? opts.waitMs : 0;
       const waitParam = waitMs > 0 ? "&waitMs=" + encodeURIComponent(String(waitMs)) : "";
       pollInFlight = true;
+      let pollSucceeded = false;
       const activeEpoch = syncEpoch;
       try {
         const res = await fetch(
@@ -3474,6 +3501,21 @@ ${SHARED_VIEWER_JS}
           { headers: { "Authorization": "Bearer " + guestToken } },
         );
         if (activeEpoch !== syncEpoch) return;
+        if (res.status === 410) {
+          let reason = "";
+          try {
+            const errBody = await res.json();
+            reason = String((errBody && (errBody.reason || errBody.error)) || "");
+          } catch {}
+          if (activeEpoch !== syncEpoch) return;
+          const nextState = reason.indexOf("expired") !== -1 ? "expired" : "stopped";
+          setHeaderState(nextState);
+          const waitEl = document.getElementById("g-wait");
+          if (waitEl) {
+            waitEl.textContent = nextState === "expired" ? "共有期限が終了しました" : "共有が終了しました";
+          }
+          return;
+        }
         if (res.status === 403) {
           try {
             const infoRes = await fetch("/api/info");
@@ -3496,6 +3538,7 @@ ${SHARED_VIEWER_JS}
         if (!res.ok) return;
         const payload = await res.json();
         if (activeEpoch !== syncEpoch) return;
+        pollSucceeded = true;
         const freshEvents = Array.isArray(payload.events) ? payload.events : [];
         const wasNearBottom = isNearBottom();
         let addedAny = false;
@@ -3548,7 +3591,7 @@ ${SHARED_VIEWER_JS}
         }
       } catch {} finally {
         pollInFlight = false;
-        if (waitMs > 0 && streamState === "active" && document.visibilityState !== "hidden" && isSseStale()) {
+        if (pollSucceeded && waitMs > 0 && streamState === "active" && document.visibilityState !== "hidden" && isSseStale()) {
           setTimeout(() => { void pollIncrementalEvents({ waitMs }); }, 50);
         }
       }
@@ -3651,47 +3694,76 @@ ${SHARED_VIEWER_JS}
     });
 
     async function sendKnock(name) {
-      const res = await fetch("/api/knock", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ guestName: name || "Guest", agentName: "Web Viewer" }),
-      });
-      if (!res.ok) {
-        document.getElementById("knock-msg").textContent = "接続できませんでした";
-        return;
-      }
-      const data = await res.json();
-      guestId = data.guestId;
-      guestToken = data.guestToken;
-      if (data.state === "approved") {
-        enterLive();
-      } else {
-        document.getElementById("btn-knock").disabled = true;
-        document.getElementById("knock-msg").textContent = "ノックを送りました。ホストの承認を待っています...";
-        pollApproval();
+      const btn = document.getElementById("btn-knock");
+      const msgEl = document.getElementById("knock-msg");
+      if (btn && btn.disabled) return;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch("/api/knock", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: name || "Guest", agentName: "Web Viewer" }),
+        });
+        if (!res.ok) {
+          if (btn) btn.disabled = false;
+          if (msgEl) msgEl.textContent = "接続できませんでした";
+          return;
+        }
+        const data = await res.json();
+        guestId = data.guestId;
+        guestToken = data.guestToken;
+        if (data.state === "approved") {
+          enterLive();
+        } else {
+          if (msgEl) msgEl.textContent = "ノックを送りました。ホストの承認を待っています...";
+          void pollApproval();
+        }
+      } catch {
+        if (btn) btn.disabled = false;
+        if (msgEl) msgEl.textContent = "接続できませんでした（通信エラー）";
       }
     }
 
     document.getElementById("btn-knock").addEventListener("click", () => {
-      sendKnock(document.getElementById("inp-name").value.trim());
+      void sendKnock(document.getElementById("inp-name").value.trim());
     });
 
     async function pollApproval() {
-      const res = await fetch("/api/knock/" + encodeURIComponent(guestId) + "/status", {
-        headers: { "Authorization": "Bearer " + guestToken },
-      });
-      if (!res.ok) return;
-      const st = await res.json();
-      if (st.state === "approved") {
-        enterLive();
-        return;
+      if (liveStarted || !guestId || !guestToken) return;
+      const btn = document.getElementById("btn-knock");
+      const msgEl = document.getElementById("knock-msg");
+      try {
+        const res = await fetch("/api/knock/" + encodeURIComponent(guestId) + "/status", {
+          headers: { "Authorization": "Bearer " + guestToken },
+        });
+        if (res.status === 403 || res.status === 404) {
+          if (btn) btn.disabled = false;
+          if (msgEl) msgEl.textContent = "接続できませんでした (" + res.status + ")";
+          return;
+        }
+        if (res.status >= 500 || res.status === 429) {
+          setTimeout(pollApproval, 2000);
+          return;
+        }
+        if (!res.ok) {
+          if (btn) btn.disabled = false;
+          if (msgEl) msgEl.textContent = "接続できませんでした (" + res.status + ")";
+          return;
+        }
+        const st = await res.json();
+        if (st.state === "approved") {
+          enterLive();
+          return;
+        }
+        if (st.state === "denied" || st.state === "revoked" || st.streamState !== "active") {
+          setHeaderState(st.streamState === "expired" ? "expired" : "stopped");
+          if (msgEl) msgEl.textContent = "接続できませんでした (" + st.state + ")";
+          return;
+        }
+        setTimeout(pollApproval, 1000);
+      } catch {
+        setTimeout(pollApproval, 2000);
       }
-      if (st.state === "denied" || st.state === "revoked" || st.streamState !== "active") {
-        setHeaderState(st.streamState === "expired" ? "expired" : "stopped");
-        document.getElementById("knock-msg").textContent = "接続できませんでした (" + st.state + ")";
-        return;
-      }
-      setTimeout(pollApproval, 1000);
     }
 
     function openLiveStream() {
