@@ -234,4 +234,76 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  posixTest("close() kills a surviving worker after startup succeeded and the wrapper exited", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
+    const wrapperPidFile = join(dir, "wrapper.pid");
+    const childPidFile = join(dir, "child.pid");
+    let childPid = 0;
+    try {
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; echo $$ > '${wrapperPidFile}'; echo https://synthetic.example.test`,
+        startupTimeoutMs: 5000,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-pg4" });
+      expect(handle.publicUrl).toBe("https://synthetic.example.test");
+
+      const wrapperPid = readPid(wrapperPidFile);
+      childPid = readPid(childPidFile);
+      expect(await waitFor(() => !pidAlive(wrapperPid), 3000)).toBe(true);
+      expect(pidAlive(childPid)).toBe(true);
+
+      await handle.close();
+      expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
+    } finally {
+      if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("concurrent close() calls share one teardown promise and none resolves early", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
+    const childPidFile = join(dir, "child.pid");
+    let childPid = 0;
+    try {
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; echo https://synthetic.example.test; wait`,
+        startupTimeoutMs: 5000,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-pg5" });
+      childPid = readPid(childPidFile);
+      expect(pidAlive(childPid)).toBe(true);
+
+      const first = handle.close();
+      const second = handle.close();
+      expect(second).toBe(first);
+      // Whichever caller resolves, the worker must already be gone.
+      await second;
+      expect(pidAlive(childPid)).toBe(false);
+      await first;
+      expect(handle.close()).toBe(first);
+    } finally {
+      if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("startup timeout rejection happens only after the group is already gone", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
+    const childPidFile = join(dir, "child.pid");
+    let childPid = 0;
+    try {
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; wait`,
+        startupTimeoutMs: 400,
+      });
+      await expect(adapter.start({ localPort: 4173, streamId: "s-pg6" })).rejects.toThrow(/Timed out/);
+      childPid = readPid(childPidFile);
+      // No polling: cleanup must have completed before start() rejected.
+      expect(pidAlive(childPid)).toBe(false);
+    } finally {
+      if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

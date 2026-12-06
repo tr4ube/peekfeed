@@ -81,27 +81,27 @@ function destroyStdio(child: ChildProcess): void {
   }
 }
 
-async function terminate(child: ChildProcess, sweepIfExited: boolean): Promise<void> {
+async function terminate(child: ChildProcess, groupKnownGone: () => boolean): Promise<void> {
   const pid = child.pid;
   const leaderGone = child.exitCode !== null || !!child.signalCode;
 
   if (IS_WINDOWS) {
-    if (!leaderGone) {
-      const ok = pid !== undefined && (await taskkillTree(pid));
-      if (!ok) {
-        try {
-          child.kill();
-        } catch {
-          // ignore
-        }
+    // Always attempt the tree kill: the leader may have exited while descendants survive.
+    // taskkill failing (leader pid already gone) is expected and harmless.
+    const ok = pid !== undefined && (await taskkillTree(pid));
+    if (!ok && !leaderGone) {
+      try {
+        child.kill();
+      } catch {
+        // ignore
       }
-      await waitForExit(child, TERM_GRACE_MS);
     }
+    if (!leaderGone) await waitForExit(child, TERM_GRACE_MS);
   } else if (pid !== undefined) {
-    // Spawned detached: pid is the process group leader, so signal the whole group.
-    // If the leader already exited, only sweep stragglers right after a startup failure
-    // (avoids signalling a recycled pgid on a much later close()).
-    if (!leaderGone || sweepIfExited) {
+    // Spawned detached: pid is the owned pgid, so signal the whole group even if the
+    // shell leader already exited (descendants may outlive it). The only skip is when the
+    // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
+    if (!groupKnownGone()) {
       signalGroup(pid, "SIGTERM");
       if (!(await waitForGroupGone(pid, TERM_GRACE_MS))) {
         signalGroup(pid, "SIGKILL");
@@ -130,11 +130,11 @@ async function terminate(child: ChildProcess, sweepIfExited: boolean): Promise<v
 
 const stopping = new WeakMap<ChildProcess, Promise<void>>();
 
-/** Idempotent, never-throwing teardown of the tunnel subprocess and everything it spawned. */
-function stopProcess(child: ChildProcess, sweepIfExited = false): Promise<void> {
+/** Idempotent, never-throwing teardown; every caller gets the exact same promise. */
+function stopProcess(child: ChildProcess, groupKnownGone: () => boolean): Promise<void> {
   let p = stopping.get(child);
   if (!p) {
-    p = terminate(child, sweepIfExited).catch(() => {});
+    p = terminate(child, groupKnownGone).catch(() => {});
     stopping.set(child, p);
   }
   return p;
@@ -170,6 +170,15 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
+    // POSIX: the group is owned from spawn time (pgid === child.pid). Record whether it was
+    // already fully gone when the leader exited, so a much later close() never signals a
+    // recycled pgid; otherwise close() keeps signalling the group until it is verified gone.
+    let groupGone = false;
+    const groupKnownGone = () => groupGone;
+    child.once("exit", () => {
+      if (!IS_WINDOWS && child.pid !== undefined && !signalGroup(child.pid, 0)) groupGone = true;
+    });
+
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let logs = "";
@@ -179,8 +188,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         settled = true;
         clearTimeout(timer);
         if (err) {
-          void stopProcess(child, true);
-          rejectUrl(err);
+          // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
+          void stopProcess(child, groupKnownGone).then(() => rejectUrl(err));
         } else {
           resolveUrl(url!);
         }
@@ -207,15 +216,12 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       });
     });
 
-    let closed = false;
+    let closePromise: Promise<void> | undefined;
     return {
       mode: "local_tunnel",
       publicUrl,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        await stopProcess(child);
-      },
+      // Not `async`: every caller must receive the exact same promise.
+      close: () => (closePromise ??= stopProcess(child, groupKnownGone)),
     };
   }
 }
