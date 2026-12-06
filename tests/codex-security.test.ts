@@ -1,0 +1,240 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CodexSessionParser, scrubCodexMessageText } from "../src/adapters/codex.ts";
+import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
+import type { RawAgentEvent } from "../src/core/model.ts";
+
+function feed(parser: CodexSessionParser, ...records: unknown[]): RawAgentEvent[] {
+  return records.flatMap((r, i) => parser.parseLine(JSON.stringify(r), 1_000 + i));
+}
+
+function messages(events: RawAgentEvent[]): Array<{ role: string; text: string }> {
+  return events.flatMap((ev) => (ev.kind === "message" ? [{ role: ev.role, text: ev.text }] : []));
+}
+
+const SECRET = "sk-dummy-SYNTHETIC-0000000000000000";
+
+describe("Codex adapter: per-call workdir propagates to drift guard", () => {
+  test("function_call workdir sets repoPath on call AND matching output, and fails containment", () => {
+    const workspaceDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-ws-"));
+    try {
+      const parser = new CodexSessionParser();
+      const events = feed(
+        parser,
+        { type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "w1",
+            arguments: JSON.stringify({ command: ["cat", "README.md"], workdir: "/other/repo" }),
+          },
+        },
+        { type: "response_item", payload: { type: "function_call_output", call_id: "w1", output: "foreign" } },
+      );
+      expect(events).toHaveLength(2);
+      for (const ev of events) {
+        expect(ev.kind).toBe("tool_call");
+        expect(ev.context?.repoPath).toBe("/other/repo");
+        expect(ev.context?.branch).toBe("main");
+        expect(verifyEventWorkspaceContainment(ev, workspaceDir)).toMatchObject({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: "/other/repo",
+        });
+      }
+
+      // A call without a workdir keeps the session cwd and stays contained.
+      const local = feed(
+        parser,
+        { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "w2", arguments: JSON.stringify({ cmd: "ls" }) } },
+        { type: "response_item", payload: { type: "function_call_output", call_id: "w2", output: "ok" } },
+      );
+      expect(local).toHaveLength(2);
+      for (const ev of local) {
+        expect(ev.context?.repoPath).toBe(workspaceDir);
+        expect(verifyEventWorkspaceContainment(ev, workspaceDir)).toEqual({ allowed: true });
+      }
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("cwd arg, custom_tool_call, local_shell_call, exec_command_begin and relative escapes carry their dir", () => {
+    const workspaceDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-ws-"));
+    try {
+      const parser = new CodexSessionParser();
+      const events = feed(
+        parser,
+        { type: "session_meta", payload: { cwd: workspaceDir } },
+        { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "a", arguments: JSON.stringify({ cmd: "ls", cwd: "/elsewhere/a" }) } },
+        { type: "response_item", payload: { type: "custom_tool_call", name: "run", call_id: "b", input: JSON.stringify({ workdir: "/elsewhere/b" }) } },
+        { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "b", output: "done" } },
+        { type: "response_item", payload: { type: "local_shell_call", call_id: "c", action: { type: "exec", command: ["ls"], working_directory: "/elsewhere/c" } } },
+        { type: "response_item", payload: { type: "function_call_output", call_id: "c", output: "x" } },
+        { type: "event_msg", payload: { type: "exec_command_begin", call_id: "d", command: ["ls"], cwd: "/elsewhere/d" } },
+        { type: "event_msg", payload: { type: "exec_command_end", call_id: "d", stdout: "y" } },
+        { type: "response_item", payload: { type: "function_call", name: "shell", call_id: "e", arguments: JSON.stringify({ command: ["ls"], workdir: "../../escape" }) } },
+      );
+      const dirs = events.map((ev) => ev.context?.repoPath);
+      expect(dirs).toEqual([
+        "/elsewhere/a",
+        "/elsewhere/b",
+        "/elsewhere/b",
+        "/elsewhere/c",
+        "/elsewhere/c",
+        "/elsewhere/d",
+        "/elsewhere/d",
+        `${workspaceDir}/../../escape`,
+      ]);
+      for (const ev of events) {
+        expect(verifyEventWorkspaceContainment(ev, workspaceDir).allowed).toBe(false);
+      }
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("function_call and exec_command_begin for the same call_id emit a single start", () => {
+    const parser = new CodexSessionParser();
+    const events = feed(
+      parser,
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      { type: "response_item", payload: { type: "function_call", name: "shell", call_id: "s1", arguments: JSON.stringify({ command: ["ls"], workdir: "/other/repo" }) } },
+      { type: "event_msg", payload: { type: "exec_command_begin", call_id: "s1", command: ["ls"], cwd: "/other/repo" } },
+      { type: "event_msg", payload: { type: "exec_command_end", call_id: "s1", stdout: "a" } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "s1", output: "a" } },
+    );
+    expect(events.map((ev) => (ev.kind === "tool_call" ? ev.summary : ev.kind))).toEqual([
+      "shell: ls",
+      "shell: ls (completed)",
+    ]);
+  });
+
+  test("turn_context updates repoPath for subsequent events", () => {
+    const parser = new CodexSessionParser();
+    const events = feed(
+      parser,
+      { type: "session_meta", payload: { cwd: "/ws/one", git: { branch: "feature" } } },
+      { type: "event_msg", payload: { type: "agent_message", message: "first" } },
+      { type: "turn_context", payload: { cwd: "/ws/two", approval_policy: "never" } },
+      { type: "event_msg", payload: { type: "agent_message", message: "second" } },
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "t1", arguments: JSON.stringify({ cmd: "ls" }) } },
+    );
+    expect(events.map((ev) => ev.context?.repoPath)).toEqual(["/ws/one", "/ws/two", "/ws/two"]);
+    expect(events.every((ev) => ev.context?.branch === "feature")).toBe(true);
+  });
+});
+
+describe("Codex adapter: harness-injected context is stripped", () => {
+  test("AGENTS.md, environment_context, user_instructions, permissions, collaboration_mode and system-reminder messages are dropped", () => {
+    const parser = new CodexSessionParser();
+    const user = (text: string) => ({
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+    });
+    const events = feed(
+      parser,
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      user(`# AGENTS.md instructions for /ws\n\n<INSTRUCTIONS>\nnever print ${SECRET}\n</INSTRUCTIONS>`),
+      user(`<environment_context>\n  <cwd>/ws</cwd>\n  <shell>bash</shell>\n  <token>${SECRET}</token>\n</environment_context>`),
+      user(`<user_instructions>\n\nprivate persona ${SECRET}\n\n</user_instructions>`),
+      user(`<system-reminder>email: dummy@example.invalid ${SECRET}</system-reminder>`),
+      user(`<t3_code_instructions>orchestrate ${SECRET}</t3_code_instructions>\n<runtime_info>${SECRET}</runtime_info>`),
+      {
+        type: "response_item",
+        payload: { type: "message", role: "developer", content: [{ type: "input_text", text: `<permissions instructions>\nsandbox ${SECRET}\n</permissions instructions>\n<collaboration_mode>pair ${SECRET}</collaboration_mode>` }] },
+      },
+      user(`# AGENTS.md instructions for /ws\n\nlegacy unwrapped body ${SECRET}`),
+      user(`<environment_context>\n<cwd>/ws</cwd> truncated ${SECRET}`),
+    );
+    expect(messages(events)).toEqual([]);
+    expect(JSON.stringify(events)).not.toContain(SECRET);
+  });
+
+  test("real user text surrounding injected blocks is preserved; injected parts are removed", () => {
+    const parser = new CodexSessionParser();
+    const events = feed(
+      parser,
+      {
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: `<environment_context><cwd>/ws</cwd></environment_context>` },
+            { type: "input_text", text: `Please fix the parser.\n<system-reminder>${SECRET}</system-reminder>` },
+          ],
+        },
+      },
+      { type: "event_msg", payload: { type: "user_message", message: `<user_instructions>${SECRET}</user_instructions>\nAlso add tests.` } },
+    );
+    expect(messages(events)).toEqual([
+      { role: "user", text: "Please fix the parser." },
+      { role: "user", text: "Also add tests." },
+    ]);
+    expect(JSON.stringify(events)).not.toContain(SECRET);
+  });
+
+  test("assistant text keeps prose about tags but loses system-reminder content", () => {
+    expect(scrubCodexMessageText("I read the <environment_context> block.", "assistant"))
+      .toBe("I read the <environment_context> block.");
+    expect(scrubCodexMessageText(`Done.<system-reminder>${SECRET}</system-reminder>`, "assistant")).toBe("Done.");
+  });
+});
+
+describe("Codex adapter: event_msg / response_item turn deduplication", () => {
+  test("mirrored user and assistant turns are emitted once, in either order", () => {
+    const parser = new CodexSessionParser();
+    const events = feed(
+      parser,
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions for /ws\n\n<INSTRUCTIONS>x</INSTRUCTIONS>" }] } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Ship it" }] } },
+      { type: "event_msg", payload: { type: "user_message", message: "Ship it" } },
+      { type: "event_msg", payload: { type: "agent_message", message: "Shipping now." } },
+      { type: "response_item", payload: { type: "reasoning", summary: [] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Shipping now." }] } },
+    );
+    expect(messages(events)).toEqual([
+      { role: "user", text: "Ship it" },
+      { role: "assistant", text: "Shipping now." },
+    ]);
+  });
+
+  test("genuine repeats from one source are kept; mirrored repeats pair up one-to-one", () => {
+    const parser = new CodexSessionParser();
+    const events = feed(
+      parser,
+      { type: "event_msg", payload: { type: "user_message", message: "yes" } },
+      { type: "event_msg", payload: { type: "user_message", message: "yes" } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "yes" }] } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "yes" }] } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "yes" }] } },
+    );
+    expect(messages(events)).toEqual([
+      { role: "user", text: "yes" },
+      { role: "user", text: "yes" },
+      { role: "user", text: "yes" },
+    ]);
+  });
+
+  test("event_msg-only and response_item-only rollouts still emit every turn", () => {
+    const onlyEvents = feed(
+      new CodexSessionParser(),
+      { type: "event_msg", payload: { type: "user_message", message: "a" } },
+      { type: "event_msg", payload: { type: "agent_message", message: "b" } },
+    );
+    const onlyItems = feed(
+      new CodexSessionParser(),
+      { type: "response_item", payload: { type: "message", role: "user", content: "a" } },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "b" }] } },
+    );
+    const expected = [{ role: "user", text: "a" }, { role: "assistant", text: "b" }];
+    expect(messages(onlyEvents)).toEqual(expected);
+    expect(messages(onlyItems)).toEqual(expected);
+  });
+});

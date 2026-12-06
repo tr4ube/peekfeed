@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
+import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer } from "./jsonl-tailer.ts";
 
@@ -72,17 +73,218 @@ function parseJsonSafe(raw: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
+
 /**
- * Stateful parser for Codex CLI rollout JSONL records (`session_meta`, `response_item`, `event_msg`).
+ * Harness-injected context blocks Codex records as `role: "user"` (or developer) messages. They carry
+ * AGENTS.md contents, sandbox/permission policy, environment details, and host-harness instructions,
+ * none of which is part of the user's actual turn. Recognized tag prefixes are matched even when
+ * their attributes or closing `>` are truncated so a malformed opener fails closed.
+ */
+const HARNESS_TAG =
+  /<\s*(\/?)\s*(INSTRUCTIONS|user_instructions|environment_context|permissions\s+instructions|collaboration_mode|system-reminder|t3_code_instructions|runtime_info)(?=[\s/>]|$)(?:(?:[^<>"']|"[^"]*"|'[^']*')*(>))?/gi;
+// Tags that may be injected even into assistant text by host harnesses.
+const ALWAYS_STRIPPED_TAGS = new Set(["system-reminder", "t3_code_instructions", "runtime_info"]);
+const AGENTS_MD_HEADER = /^[ \t]*#[ \t]*AGENTS\.md instructions for\b[^\n]*$/gim;
+
+function cleanWhitespace(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function stripTaggedBlocks(text: string, allowedNames: (name: string) => boolean): string {
+  const openTags: string[] = [];
+  const visible: string[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(HARNESS_TAG)) {
+    const name = match[2]!.toLowerCase().replace(/\s+/g, " ");
+    if (!allowedNames(name)) continue;
+    if (openTags.length === 0) visible.push(text.slice(cursor, match.index));
+    // A malformed/truncated tag: drop everything after it (fail closed).
+    if (!match[3]) return visible.join("");
+    if (!match[1]) {
+      openTags.push(name);
+    } else if (openTags.at(-1) === name) {
+      openTags.pop();
+    }
+    cursor = match.index + match[0].length;
+  }
+  // An unclosed block suppresses the remainder of the text (fail closed).
+  if (openTags.length === 0) visible.push(text.slice(cursor));
+  return visible.join("");
+}
+
+/**
+ * Remove Codex/host harness-injected context from message text. For user/developer/system roles
+ * this strips AGENTS.md instruction blocks, `<user_instructions>`, `<environment_context>`,
+ * `<permissions instructions>` and `<collaboration_mode>`; for every role it strips
+ * `<system-reminder>`, `<t3_code_instructions>` and `<runtime_info>`. Returns "" when nothing
+ * user-visible remains.
+ */
+export function scrubCodexMessageText(text: string, role: string): string {
+  if (typeof text !== "string" || text === "") return "";
+  const harnessRole = role !== "assistant";
+  let out = text;
+  if (harnessRole) {
+    // An AGENTS.md header whose body is not wrapped in <INSTRUCTIONS> is dropped to end of text.
+    AGENTS_MD_HEADER.lastIndex = 0;
+    for (const header of out.matchAll(AGENTS_MD_HEADER)) {
+      const rest = out.slice(header.index + header[0].length);
+      if (!/^\s*<\s*INSTRUCTIONS\b/i.test(rest)) {
+        out = out.slice(0, header.index);
+        break;
+      }
+    }
+  }
+  out = stripTaggedBlocks(out, (name) => harnessRole || ALWAYS_STRIPPED_TAGS.has(name));
+  if (harnessRole) out = out.replace(AGENTS_MD_HEADER, "");
+  return cleanWhitespace(stripSystemReminders(out));
+}
+
+/** Resolve a call-specific working directory against the current session cwd (if absolute). */
+function resolveCallDir(dir: string | undefined, base: string | undefined): string | undefined {
+  if (dir === undefined || dir.trim() === "") return undefined;
+  if (isAbsolute(dir) || !base || !isAbsolute(base)) return dir;
+  // Keep dot segments and intermediate symlinks intact for the drift guard's canonicalization.
+  return `${base}${base.endsWith(sep) ? "" : sep}${dir}`;
+}
+
+function pickString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return undefined;
+}
+
+function commandToString(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(String).join(" ");
+  return undefined;
+}
+
+interface PendingCall {
+  name: string;
+  command?: string;
+  filePath?: string;
+  summary: string;
+  context: EventContext;
+}
+
+type MessageSource = "event_msg" | "response_item";
+const DEDUP_WINDOW = 16;
+const MAX_TRACKED_CALL_IDS = 4096;
+
+/**
+ * Stateful parser for Codex CLI rollout JSONL records (`session_meta`, `turn_context`,
+ * `response_item`, `event_msg`).
+ *
+ * Tool calls carry their own working directory (`workdir`/`cwd`) in `context.repoPath`, so the
+ * workspace drift guard sees the directory a command actually ran in rather than the session cwd.
  */
 export class CodexSessionParser {
   private context: EventContext = {};
-  private readonly pendingCalls = new Map<
+  private readonly pendingCalls = new Map<string, PendingCall>();
+  private readonly pendingSubagents = new Map<
     string,
-    { name: string; command?: string; filePath?: string; summary: string }
+    { title: string; parentEventId: string; context: EventContext }
   >();
-  private readonly pendingSubagents = new Map<string, { title: string; parentEventId: string }>();
+  /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
+  private readonly startedCallIds = new Set<string>();
+  /** Recent emitted messages not yet paired with their mirror from the other record source. */
+  private readonly recentMessages: Array<{ source: MessageSource; role: string; text: string }> = [];
   private seq = 0;
+
+  private callContext(...dirs: unknown[]): EventContext {
+    const dir = resolveCallDir(pickString(...dirs), this.context.repoPath);
+    return dir ? { ...this.context, repoPath: dir } : { ...this.context };
+  }
+
+  private markCallStarted(callId: string): void {
+    if (this.startedCallIds.size >= MAX_TRACKED_CALL_IDS) {
+      const oldest = this.startedCallIds.values().next().value;
+      if (oldest !== undefined) this.startedCallIds.delete(oldest);
+    }
+    this.startedCallIds.add(callId);
+  }
+
+  /**
+   * Codex records most turns twice: once as an `event_msg` (`user_message`/`agent_message`) and once
+   * as a `response_item` `message`. Emit whichever arrives first and drop its mirror from the other
+   * source; repeats from the same source (a user genuinely saying "yes" twice) are kept.
+   */
+  private isMirroredMessage(source: MessageSource, role: string, text: string): boolean {
+    const mirrorIndex = this.recentMessages.findIndex(
+      (m) => m.source !== source && m.role === role && m.text === text,
+    );
+    if (mirrorIndex !== -1) {
+      this.recentMessages.splice(mirrorIndex, 1);
+      return true;
+    }
+    this.recentMessages.push({ source, role, text });
+    if (this.recentMessages.length > DEDUP_WINDOW) this.recentMessages.shift();
+    return false;
+  }
+
+  private messageEvent(
+    source: MessageSource,
+    id: string,
+    ts: number,
+    role: "user" | "assistant" | "system" | "developer",
+    rawText: string,
+  ): RawAgentEvent[] {
+    const text = scrubCodexMessageText(rawText, role);
+    if (!text) return [];
+    if (this.isMirroredMessage(source, role, text)) return [];
+    return [{ id, ts, kind: "message", role, text, context: { ...this.context } }];
+  }
+
+  private startToolCall(
+    id: string,
+    ts: number,
+    callId: string,
+    name: string,
+    command: string | undefined,
+    filePath: string | undefined,
+    context: EventContext,
+  ): RawAgentEvent[] {
+    if (this.startedCallIds.has(callId)) return [];
+    this.markCallStarted(callId);
+    const summary = command
+      ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
+      : filePath
+        ? `${name} ${filePath}`
+        : `${name} call`;
+    this.pendingCalls.set(callId, { name, command, filePath, summary, context });
+    return [
+      {
+        id: `${id}:call`,
+        ts,
+        kind: "tool_call",
+        toolName: name,
+        summary,
+        filePath,
+        command,
+        context: { ...context },
+      },
+    ];
+  }
+
+  private finishToolCall(id: string, ts: number, callId: string, output: string): RawAgentEvent[] {
+    const call = this.pendingCalls.get(callId);
+    if (!call) return [];
+    this.pendingCalls.delete(callId);
+    return [
+      {
+        id: `${id}:out`,
+        ts,
+        kind: "tool_call",
+        toolName: call.name,
+        summary: `${call.summary} (completed)`,
+        filePath: call.filePath,
+        command: call.command,
+        rawStdout: output || undefined,
+        context: { ...call.context },
+      },
+    ];
+  }
 
   parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
     let record: CodexRolloutLine;
@@ -98,16 +300,20 @@ export class CodexSessionParser {
     this.seq += 1;
     const id = `codex-${this.seq}`;
     const ts = parseTs(record.timestamp, fallbackTs);
-    const payload = record.payload ?? {};
+    const payload =
+      record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
+        ? record.payload
+        : {};
 
-    if (record.type === "session_meta") {
-      const cwd = typeof payload.cwd === "string" ? payload.cwd : undefined;
+    if (record.type === "session_meta" || record.type === "turn_context") {
+      const cwd = pickString(payload.cwd);
       const git =
         payload.git && typeof payload.git === "object"
           ? (payload.git as Record<string, unknown>)
           : undefined;
       const branch = typeof git?.branch === "string" ? git.branch : undefined;
       this.context = {
+        ...this.context,
         repoPath: cwd ?? this.context.repoPath,
         branch: branch ?? this.context.branch,
       };
@@ -116,29 +322,11 @@ export class CodexSessionParser {
 
     if (record.type === "event_msg") {
       const msgType = typeof payload.type === "string" ? payload.type : "";
-      if (msgType === "user_message" && typeof payload.message === "string" && payload.message.trim()) {
-        return [
-          {
-            id: `${id}:user`,
-            ts,
-            kind: "message",
-            role: "user",
-            text: payload.message.trim(),
-            context: { ...this.context },
-          },
-        ];
+      if (msgType === "user_message" && typeof payload.message === "string") {
+        return this.messageEvent("event_msg", `${id}:user`, ts, "user", payload.message);
       }
-      if (msgType === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
-        return [
-          {
-            id: `${id}:agent`,
-            ts,
-            kind: "message",
-            role: "assistant",
-            text: payload.message.trim(),
-            context: { ...this.context },
-          },
-        ];
+      if (msgType === "agent_message" && typeof payload.message === "string") {
+        return this.messageEvent("event_msg", `${id}:agent`, ts, "assistant", payload.message);
       }
       if (msgType === "task_started" && typeof payload.goal === "string" && payload.goal.trim()) {
         return [
@@ -150,6 +338,18 @@ export class CodexSessionParser {
             context: { ...this.context },
           },
         ];
+      }
+      if (msgType === "exec_command_begin") {
+        const callId = typeof payload.call_id === "string" ? payload.call_id : id;
+        const command = commandToString(payload.command);
+        return this.startToolCall(
+          id, ts, callId, "exec_command", command, undefined,
+          this.callContext(payload.workdir, payload.cwd),
+        );
+      }
+      if (msgType === "exec_command_end" && typeof payload.call_id === "string") {
+        const output = pickString(payload.aggregated_output, payload.formatted_output, payload.stdout) ?? "";
+        return this.finishToolCall(id, ts, payload.call_id, output);
       }
       return [];
     }
@@ -163,33 +363,33 @@ export class CodexSessionParser {
           roleRaw === "user" || roleRaw === "assistant" || roleRaw === "system" || roleRaw === "developer"
             ? roleRaw
             : "assistant";
-        const text = extractCodexContentText(payload.content);
-        if (!text) {
-          return [];
-        }
-        return [
-          {
-            id: `${id}:msg`,
-            ts,
-            kind: "message",
-            role,
-            text,
-            context: { ...this.context },
-          },
-        ];
+        return this.messageEvent("response_item", `${id}:msg`, ts, role, extractCodexContentText(payload.content));
+      }
+
+      if (itemType === "local_shell_call") {
+        const action =
+          payload.action && typeof payload.action === "object" && !Array.isArray(payload.action)
+            ? (payload.action as Record<string, unknown>)
+            : {};
+        const callId = pickString(payload.call_id, payload.id) ?? id;
+        return this.startToolCall(
+          id, ts, callId, "local_shell", commandToString(action.command), undefined,
+          this.callContext(action.working_directory, action.workdir, payload.workdir, payload.cwd),
+        );
       }
 
       if (itemType === "function_call" || itemType === "custom_tool_call") {
         const name = typeof payload.name === "string" ? payload.name : "tool";
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
         const args = parseJsonSafe(payload.arguments ?? payload.input);
+        const context = this.callContext(args?.workdir, args?.cwd, payload.workdir, payload.cwd);
 
         if (name === "spawn_agent" || name === "subagent") {
           const title =
             (typeof args?.role === "string" && args.role) ||
             (typeof args?.title === "string" && args.title) ||
             "Codex subagent";
-          this.pendingSubagents.set(callId, { title, parentEventId: id });
+          this.pendingSubagents.set(callId, { title, parentEventId: id, context });
           return [
             {
               id: `${id}:substart`,
@@ -200,7 +400,7 @@ export class CodexSessionParser {
               title,
               status: "running",
               rawToolLog: typeof args?.task === "string" ? args.task : undefined,
-              context: { ...this.context },
+              context: { ...context },
             },
           ];
         }
@@ -228,44 +428,19 @@ export class CodexSessionParser {
               changeType,
               diffSummary: `apply_patch (${changeType}) ${filePath}`,
               diffPatch: patchText || undefined,
-              context: { ...this.context },
+              context: { ...context },
             },
           ];
         }
 
-        const command =
-          typeof args?.cmd === "string"
-            ? args.cmd
-            : typeof args?.command === "string"
-              ? args.command
-              : Array.isArray(args?.command)
-                ? args.command.map(String).join(" ")
-                : undefined;
+        const command = typeof args?.cmd === "string" ? args.cmd : commandToString(args?.command);
         const filePath =
           typeof args?.path === "string"
             ? args.path
             : typeof args?.file_path === "string"
               ? args.file_path
               : undefined;
-        const summary = command
-          ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
-          : filePath
-            ? `${name} ${filePath}`
-            : `${name} call`;
-
-        this.pendingCalls.set(callId, { name, command, filePath, summary });
-        return [
-          {
-            id: `${id}:call`,
-            ts,
-            kind: "tool_call",
-            toolName: name,
-            summary,
-            filePath,
-            command,
-            context: { ...this.context },
-          },
-        ];
+        return this.startToolCall(id, ts, callId, name, command, filePath, context);
       }
 
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
@@ -286,28 +461,12 @@ export class CodexSessionParser {
               status: "done",
               summary: output.length > 240 ? `${output.slice(0, 237)}...` : output || "Completed",
               rawTranscript: output || undefined,
-              context: { ...this.context },
+              context: { ...sub.context },
             },
           ];
         }
 
-        const call = this.pendingCalls.get(callId);
-        if (call) {
-          this.pendingCalls.delete(callId);
-          return [
-            {
-              id: `${id}:out`,
-              ts,
-              kind: "tool_call",
-              toolName: call.name,
-              summary: `${call.summary} (completed)`,
-              filePath: call.filePath,
-              command: call.command,
-              rawStdout: output || undefined,
-              context: { ...this.context },
-            },
-          ];
-        }
+        return this.finishToolCall(id, ts, callId, output);
       }
     }
 
