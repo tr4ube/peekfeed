@@ -965,6 +965,7 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
       Date.now(),
       claudeRecord(workspaceDir, "big-1", "A".repeat(4096)),
     );
+    expect(statSync(bigPath).size).toBeGreaterThan(2048);
     const agDir = join(root, "ag-brain-audit");
     const agTranscript = writeJsonl(
       join(agDir, "conv-audit", ".system_generated", "logs", "transcript.jsonl"),
@@ -986,7 +987,7 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
     let failTunnel = false;
 
     const started = await startV3Launcher({
-      maxPreviewBytes: 512,
+      maxPreviewBytes: 2048,
       tunnelFactory: async ({ localPort, expectedLocalPort }) => {
         expect(localPort).toBe(expectedLocalPort);
         const proxy = createServer(async (req, res) => {
@@ -1376,6 +1377,7 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
         },
       },
     );
+    expect(statSync(driftedHistPath).size).toBeLessThan(2048);
     const snapDrift = (await (
       await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: client.getHeaders })
     ).json()) as { sessions: Array<{ pin: string; title: string }> };
