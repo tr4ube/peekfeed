@@ -91,6 +91,98 @@ describe("AntigravitySessionParser", () => {
       .toBe("Public  message");
   });
 
+  test("strips bracketed <RULE[path]> blocks, <user_rules>, and <USER_SETTINGS_CHANGE>", () => {
+    const bracketedRule = "<RULE[/tmp/workspace/AGENTS.md]>synthetic private rule</RULE[/tmp/workspace/AGENTS.md]>";
+    expect(sanitizeAntigravityUserContent(`<USER_REQUEST>Before\n${bracketedRule}\nAfter</USER_REQUEST>`))
+      .toBe("Before\n\nAfter");
+    expect(sanitizeAntigravityUserContent(`${bracketedRule}Visible outside`))
+      .toBe("Visible outside");
+    expect(sanitizeAntigravityUserContent(`${bracketedRule}<USER_REQUEST>Visible inside</USER_REQUEST>`))
+      .toBe("Visible inside");
+
+    const wrapped = [
+      `<user_rules>Intro\n${bracketedRule}\nOutro</user_rules>`,
+      "<USER_REQUEST>Keep only this prompt.</USER_REQUEST>",
+      "<USER_SETTINGS_CHANGE>The user changed model setting.</USER_SETTINGS_CHANGE>",
+    ].join("\n");
+    expect(sanitizeAntigravityUserContent(wrapped)).toBe("Keep only this prompt.");
+    expect(sanitizeAntigravityUserContent("<user_rules>private rule wrapper</user_rules>Visible<USER_SETTINGS_CHANGE>private change</USER_SETTINGS_CHANGE>"))
+      .toBe("Visible");
+
+    const parser = new AntigravitySessionParser();
+    const events = parser.parseLine(jsonl({
+      type: "PLANNER_RESPONSE",
+      step_index: 15,
+      created_at: 5000,
+      content: `Status ok.${bracketedRule}<user_rules>private</user_rules><USER_SETTINGS_CHANGE>private</USER_SETTINGS_CHANGE>`,
+    }));
+    expect(events).toEqual([{
+      id: "agy-15-assistant",
+      ts: 5000,
+      kind: "message",
+      role: "assistant",
+      text: "Status ok.",
+    }]);
+  });
+
+  test("fails closed on unclosed or truncated bracketed <RULE[path]> and wrapper tags", () => {
+    const truncatedBlocks = [
+      "<RULE[/tmp/workspace/AGENTS.md]>synthetic private rule",
+      "<RULE[/tmp/workspace/AGENTS.md",
+      "<RULE[/tmp/workspace/AGENTS.md]><t3_context></RULE[/tmp/workspace/AGENTS.md]>private</t3_context>",
+      "<user_rules>synthetic private rule",
+      "<USER_SETTINGS_CHANGE>synthetic setting change",
+    ];
+    for (const block of truncatedBlocks) {
+      const inside = sanitizeAntigravityUserContent(`<USER_REQUEST>Public ${block}</USER_REQUEST>`);
+      expect(inside).toBe("Public");
+      expect(inside).not.toContain("synthetic");
+      expect(inside).not.toContain("/tmp/workspace/AGENTS.md");
+
+      const outside = sanitizeAntigravityUserContent(`Public ${block}`);
+      expect(outside).toBe("Public");
+      expect(outside).not.toContain("synthetic");
+      expect(outside).not.toContain("/tmp/workspace/AGENTS.md");
+    }
+  });
+
+  test("strips self-closing internal tags without swallowing subsequent visible text", () => {
+    expect(sanitizeAntigravityUserContent("<runtime_info />Visible after runtime info"))
+      .toBe("Visible after runtime info");
+    expect(sanitizeAntigravityUserContent("<ADDITIONAL_METADATA/>Visible after metadata"))
+      .toBe("Visible after metadata");
+    expect(sanitizeAntigravityUserContent("<RULE[/tmp/x.md] />Visible after self-closing rule"))
+      .toBe("Visible after self-closing rule");
+    expect(sanitizeAntigravityUserContent(
+      "<USER_REQUEST>Start <runtime_info /> mid <ADDITIONAL_METADATA/> end <RULE[/tmp/x.md] /> tail</USER_REQUEST>",
+    )).toBe("Start  mid  end  tail");
+    expect(sanitizeAntigravityUserContent(
+      "<user_rules>hidden <runtime_info /> still hidden <RULE[/tmp/x.md] /></user_rules>Still visible",
+    )).toBe("Still visible");
+  });
+
+  test("requires an exact matching closing tag for bracketed <RULE[...]> blocks", () => {
+    expect(sanitizeAntigravityUserContent(
+      "<RULE[/synthetic/a.md]>secret1</RULE[/synthetic/b.md]>secret2</RULE[/synthetic/a.md]>visible",
+    )).toBe("visible");
+    // A bare </RULE> must not close a bracketed opener.
+    expect(sanitizeAntigravityUserContent("<RULE[/synthetic/a.md]>secret</RULE>still secret"))
+      .toBe("");
+    // A bare opener is still closed by a bare closer.
+    expect(sanitizeAntigravityUserContent("<RULE>secret</RULE>visible")).toBe("visible");
+  });
+
+  test("does not end bracketed <RULE[...]> tags at '>' or '/>' inside the path", () => {
+    expect(sanitizeAntigravityUserContent(
+      "<RULE[/synthetic/dir/>name.md]>secret body</RULE[/synthetic/dir/>name.md]>visible",
+    )).toBe("visible");
+    expect(sanitizeAntigravityUserContent(
+      "<RULE[/synthetic/dir/>name.md] />visible",
+    )).toBe("visible");
+    expect(sanitizeAntigravityUserContent("<RULE[/synthetic/a.md]>secret</RULE[/synthetic/a.md]>ok"))
+      .toBe("ok");
+  });
+
   test("maps delegated wakeups to subagent states and caps scrubbed summaries", () => {
     const parser = new AntigravitySessionParser();
     const [running] = parser.parseLine(jsonl({
