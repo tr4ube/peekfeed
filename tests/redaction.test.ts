@@ -157,6 +157,100 @@ describe("Stage 2: Synthetic dummy .env literal masker", () => {
     const parsed = parseEnvLiterals('API_TOKEN="dummy_token_abc123" # comment\nPORT=3000\n');
     expect(parsed).toEqual(["dummy_token_abc123"]);
   });
+
+  test("parseEnvLiterals strips unquoted inline #comments like dotenv / util.parseEnv", () => {
+    const parsed = parseEnvLiterals(
+      [
+        "TOKEN=dummy-value#comment",
+        "QUOTED=\"dummy-value#kept\"",
+        "SINGLE='dummy-value#kept'",
+        "BACKTICK=`dummy-back#kept`",
+        "SPACED_TOKEN = dummy-spaced   # trailing comment",
+        "export EXPORTED_SECRET=dummy-exported#c",
+        "export   PADDED_KEY=dummy-padded",
+        "EMPTY_TOKEN=#only-a-comment",
+        "WS_TOKEN=\"        \"",
+        "# FULL_LINE_TOKEN=dummy-commented-out",
+        "   # INDENTED_TOKEN=dummy-indented-comment",
+      ].join("\n"),
+    );
+
+    expect(parsed).toContain("dummy-value");
+    expect(parsed).not.toContain("dummy-value#comment");
+    expect(parsed).toContain("dummy-value#kept");
+    expect(parsed).toContain("dummy-back#kept");
+    expect(parsed).toContain("dummy-spaced");
+    expect(parsed).toContain("dummy-exported");
+    expect(parsed).toContain("dummy-padded");
+    expect(parsed).not.toContain("dummy-exported#c");
+    expect(parsed).not.toContain("only-a-comment");
+    expect(parsed).not.toContain("#only-a-comment");
+    expect(parsed.some((v) => v.trim() === "")).toBe(false);
+    expect(parsed.some((v) => v.includes("commented-out") || v.includes("indented-comment"))).toBe(false);
+
+    // Matches Node's own parser for the shared cases.
+    const nodeUtil = require("node:util") as { parseEnv?: (s: string) => Record<string, string> };
+    if (typeof nodeUtil.parseEnv === "function") {
+      const env = nodeUtil.parseEnv("TOKEN=dummy-value#comment\nQUOTED=\"dummy-value#kept\"\nSINGLE='dummy-value#kept'\n");
+      expect(env.TOKEN).toBe("dummy-value");
+      expect(env.QUOTED).toBe("dummy-value#kept");
+      expect(env.SINGLE).toBe("dummy-value#kept");
+    }
+
+    // The masker now catches the value the app actually sees.
+    const masker = new EnvLiteralMasker(parsed);
+    const masked = masker.mask("app booted with token=dummy-value and quoted=dummy-value#kept");
+    expect(masked.text).not.toContain("dummy-value");
+    expect(masked.count).toBe(2);
+  });
+
+  test("parseEnvLiterals handles CRLF, multiline quotes, escapes and unclosed quotes", () => {
+    const parsed = parseEnvLiterals(
+      [
+        "CRLF_TOKEN=dummy-crlf#c",
+        "MULTI_KEY=\"-----BEGIN DUMMY KEY-----",
+        "dummybody#notacomment",
+        "-----END DUMMY KEY-----\"",
+        "NEWLINE_SECRET=\"dummy-line1\\ndummy-line2\"",
+        "RAW_SECRET='dummy-raw\\nstays'",
+        "ESCAPED_SECRET=\"dummy-esc\\\"aped\" # c",
+        "UNCLOSED_SECRET=\"dummy-unclosed#x",
+        "AFTER_TOKEN=dummy-after",
+      ].join("\r\n"),
+    );
+
+    expect(parsed).toContain("dummy-crlf");
+    expect(parsed).toContain("-----BEGIN DUMMY KEY-----\ndummybody#notacomment\n-----END DUMMY KEY-----");
+    // Both the on-disk form and the expanded form of a double-quoted \\n are masked.
+    expect(parsed).toContain("dummy-line1\\ndummy-line2");
+    expect(parsed).toContain("dummy-line1\ndummy-line2");
+    // Single quotes do not expand escapes.
+    expect(parsed).toContain("dummy-raw\\nstays");
+    expect(parsed).not.toContain("dummy-raw\nstays");
+    // Runtimes disagree on \" escapes (Node stops at the first quote; Bun/dotenv honour it): keep both readings.
+    expect(parsed).toContain("dummy-esc\\");
+    expect(parsed).toContain("dummy-esc\\\"aped");
+    // Unclosed quote: rest of the line verbatim; the next assignment still parses.
+    expect(parsed).toContain("\"dummy-unclosed#x");
+    expect(parsed).toContain("dummy-after");
+  });
+
+  test("loadEnvLiteralsFromDirectory masks unquoted values with inline #comments", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-env-comment-test-"));
+    try {
+      writeFileSync(
+        join(tempDir, ".env"),
+        "TOKEN=dummy-value#comment\nQUOTED=\"dummy-value#kept\"\nSINGLE='dummy-value#kept'\n",
+        "utf8",
+      );
+      const literals = loadEnvLiteralsFromDirectory(tempDir);
+      expect(literals).toEqual(["dummy-value#kept", "dummy-value"]);
+      const masked = new EnvLiteralMasker(literals).mask("process.env.TOKEN === 'dummy-value'");
+      expect(masked.text).toBe("process.env.TOKEN === '[REDACTED:ENV]'");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
