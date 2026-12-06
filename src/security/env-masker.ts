@@ -57,6 +57,22 @@ function findEscapeAwareClose(src: string, quote: string, from: number): number 
   return -1;
 }
 
+function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
+  values.add(raw);
+  values.add(raw.replace(/\\n/g, "\n"));
+  values.add(raw.replace(/\\(["\\])/g, "$1"));
+  values.add(raw.replace(/\\(["\\n])/g, (_match, ch: string) => (ch === "n" ? "\n" : ch)));
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function nextLineOffset(src: string, from: number): number {
+  const nl = src.indexOf("\n", from);
+  return nl === -1 ? src.length : nl + 1;
+}
+
 /**
  * Dotenv-compatible assignment parser (modelled on Node's `util.parseEnv`, which Bun and the
  * `dotenv` package agree with for the cases that matter here):
@@ -69,80 +85,105 @@ function findEscapeAwareClose(src: string, quote: string, from: number): number 
  *   following lines into a multiline quoted value on its own authority: runtimes disagree (Bun drops
  *   `SOME BAD KEY="` and loads the next line's `TOKEN=...`, Node keeps the multiline value), so both
  *   readings are reported and parsing resumes on the very next line;
- * - double-quoted values expand `\n`; both the expanded and the raw on-disk form are returned so
- *   either rendering is masked. Where runtimes disagree on `\"` escapes, both readings are returned.
+ * - double-quoted values expand `\n` and (in dotenv/Bun) `\"`/`\\`; raw, `\n`-expanded, and
+ *   unescaped forms are all returned so every runtime rendering is masked. Where `close` and
+ *   `escapeAwareClose` land on different lines, both continuation line offsets are explored via a
+ *   visited-offset worklist so neither interpretation skips subsequent secrets.
  *
  * Over-reporting candidate values is safe for a masker; under-reporting leaks.
  */
 function parseEnvAssignments(content: string): Array<{ key: string; values: string[] }> {
   const src = content.replace(/\r\n?/g, "\n");
   const out: Array<{ key: string; values: string[] }> = [];
-  let pos = 0;
+  const visited = new Set<number>();
+  const worklist: number[] = [0];
 
-  while (pos < src.length) {
-    let lineEnd = src.indexOf("\n", pos);
-    if (lineEnd === -1) {
-      lineEnd = src.length;
+  const enqueue = (offset: number) => {
+    if (offset < src.length && !visited.has(offset)) {
+      worklist.push(offset);
     }
-    const line = src.slice(pos, lineEnd);
-    const trimmedLine = line.trim();
-    const eqIndex = line.indexOf("=");
-    if (!trimmedLine || trimmedLine.startsWith("#") || eqIndex === -1) {
-      pos = lineEnd + 1;
-      continue;
-    }
+  };
 
-    const key = line.slice(0, eqIndex).trim().replace(/^export\s+/, "").trim();
-    if (!key) {
-      pos = lineEnd + 1;
-      continue;
-    }
+  while (worklist.length > 0) {
+    let pos = worklist.pop()!;
+    while (pos < src.length && !visited.has(pos)) {
+      visited.add(pos);
 
-    const strictKey = STRICT_ENV_KEY_RE.test(key);
-
-    let i = pos + eqIndex + 1;
-    while (i < lineEnd && isInlineSpace(src[i])) {
-      i += 1;
-    }
-    const first = src[i];
-
-    if (first !== undefined && i < lineEnd && ENV_QUOTES.has(first)) {
-      const close = src.indexOf(first, i + 1);
-      if (close !== -1) {
-        const inner = src.slice(i + 1, close);
-        const values = [inner];
-        if (first === '"') {
-          const expanded = inner.replace(/\\n/g, "\n");
-          if (expanded !== inner) {
-            values.push(expanded);
-          }
-          const escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
-          if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
-            values.push(src.slice(i + 1, escapeAwareClose));
-          }
-        }
-        out.push({ key, values });
-        if (!strictKey && close > lineEnd) {
-          // Malformed key: also parse the "swallowed" lines as standalone assignments, because a
-          // runtime that rejects this key (Bun / dotenv) will load them.
-          pos = lineEnd + 1;
-          continue;
-        }
-        const nextNewline = src.indexOf("\n", close + 1);
-        pos = nextNewline === -1 ? src.length : nextNewline + 1;
+      let lineEnd = src.indexOf("\n", pos);
+      if (lineEnd === -1) {
+        lineEnd = src.length;
+      }
+      const line = src.slice(pos, lineEnd);
+      const trimmedLine = line.trim();
+      const eqIndex = line.indexOf("=");
+      if (!trimmedLine || trimmedLine.startsWith("#") || eqIndex === -1) {
+        pos = lineEnd + 1;
         continue;
       }
-      // Unclosed quote: runtimes take the rest of the line verbatim (quote included).
-      out.push({ key, values: [src.slice(i, lineEnd).trim()] });
-      pos = lineEnd + 1;
-      continue;
-    }
 
-    const rawValue = src.slice(i, lineEnd);
-    const hashIdx = rawValue.indexOf("#");
-    const value = (hashIdx === -1 ? rawValue : rawValue.slice(0, hashIdx)).trim();
-    out.push({ key, values: [value] });
-    pos = lineEnd + 1;
+      const key = line.slice(0, eqIndex).trim().replace(/^export\s+/, "").trim();
+      if (!key) {
+        pos = lineEnd + 1;
+        continue;
+      }
+
+      const strictKey = STRICT_ENV_KEY_RE.test(key);
+
+      let i = pos + eqIndex + 1;
+      while (i < lineEnd && isInlineSpace(src[i])) {
+        i += 1;
+      }
+      const first = src[i];
+
+      if (first !== undefined && i < lineEnd && ENV_QUOTES.has(first)) {
+        const close = src.indexOf(first, i + 1);
+        if (close !== -1) {
+          const inner = src.slice(i + 1, close);
+          const valueSet = new Set<string>();
+          let escapeAwareClose = -1;
+          if (first === '"') {
+            addDoubleQuotedVariants(valueSet, inner);
+            escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
+            if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
+              addDoubleQuotedVariants(valueSet, src.slice(i + 1, escapeAwareClose));
+            }
+          } else {
+            valueSet.add(inner);
+          }
+          out.push({ key, values: Array.from(valueSet) });
+
+          const afterClose = nextLineOffset(src, close + 1);
+          if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
+            const afterEscClose = nextLineOffset(src, escapeAwareClose + 1);
+            if (afterEscClose !== afterClose) {
+              enqueue(afterEscClose);
+            }
+          } else if (first === '"' && escapeAwareClose === -1 && close > lineEnd) {
+            enqueue(lineEnd + 1);
+          }
+
+          if (!strictKey && close > lineEnd) {
+            // Malformed key: also parse the "swallowed" lines as standalone assignments, because a
+            // runtime that rejects this key (Bun / dotenv) will load them.
+            enqueue(afterClose);
+            pos = lineEnd + 1;
+            continue;
+          }
+          pos = afterClose;
+          continue;
+        }
+        // Unclosed quote: runtimes take the rest of the line verbatim (quote included).
+        out.push({ key, values: [src.slice(i, lineEnd).trim()] });
+        pos = lineEnd + 1;
+        continue;
+      }
+
+      const rawValue = src.slice(i, lineEnd);
+      const hashIdx = rawValue.indexOf("#");
+      const value = (hashIdx === -1 ? rawValue : rawValue.slice(0, hashIdx)).trim();
+      out.push({ key, values: [value] });
+      pos = lineEnd + 1;
+    }
   }
 
   return out;
@@ -228,6 +269,7 @@ export function loadEnvLiteralsFromDirectory(workspaceDir: string): string[] {
 
 export class EnvLiteralMasker {
   private readonly literals: string[];
+  private readonly pattern: RegExp | null;
 
   constructor(literals: readonly string[] = []) {
     const unique = new Set<string>();
@@ -237,6 +279,10 @@ export class EnvLiteralMasker {
       }
     }
     this.literals = Array.from(unique).sort((a, b) => b.length - a.length);
+    this.pattern =
+      this.literals.length > 0
+        ? new RegExp(this.literals.map(escapeRegExp).join("|"), "g")
+        : null;
   }
 
   get size(): number {
@@ -244,22 +290,16 @@ export class EnvLiteralMasker {
   }
 
   mask(input: string): EnvMaskResult {
-    if (!input || this.literals.length === 0) {
+    if (!input || !this.pattern) {
       return { text: input, count: 0 };
     }
 
-    let current = input;
     let count = 0;
+    const text = input.replace(this.pattern, () => {
+      count += 1;
+      return "[REDACTED:ENV]";
+    });
 
-    for (const literal of this.literals) {
-      if (!current.includes(literal)) {
-        continue;
-      }
-      const parts = current.split(literal);
-      count += parts.length - 1;
-      current = parts.join("[REDACTED:ENV]");
-    }
-
-    return { text: current, count };
+    return { text, count };
   }
 }

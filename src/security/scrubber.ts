@@ -17,10 +17,10 @@ export interface ScrubResult {
 const PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
-// The authority capture stops at `,` `;` `@` quotes, angle brackets and whitespace so a second
-// credential URL in a comma/semicolon-separated list is scanned on its own, never copied verbatim.
+// Match up to `@` only (leaving host/tail intact) so subsequent credential URLs on the same line
+// are scanned independently regardless of separator (`+`, `|`, `?next=`, `,`, `;`, etc.).
 const CONNECTION_STRING_RE =
-  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\/\/([^:\s/@"'`]*):([^@\s"'`/]+)@([^\s"'`<>@,;]*)/gi;
+  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\/\/([^:\s/@"'`]*):([^@\s"'`/]+)@/gi;
 
 const BEARER_TOKEN_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
 
@@ -46,13 +46,21 @@ const JSON_SECRET_FIELD_RE = new RegExp(
   "gi",
 );
 
-// Value forms, in order: closed "..." / '...'; an unterminated quote (redacted through end of
-// line so trailing words never leak); or a bare token. After the separator, a single newline
-// followed by indentation is allowed for YAML-style `password:\n  value`, but an unindented next
-// line (another key) or a blank line is never consumed. An indented-next-line scalar is redacted through end of line
-// so multi-word values never leak past the first space.
+const KV_SECRET_KEY_PATTERN = `(?:(?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}|"${SECRET_FIELD_KEY_PATTERN}"|'${SECRET_FIELD_KEY_PATTERN}')`;
+
+// Value forms, in order: closed "..." / '...' / `...`; an unterminated quote (redacted through end
+// of line so trailing words never leak); or a bare token. Keys may be unquoted or wrapped in
+// single/double quotes. After the separator, a single newline followed by indentation is allowed
+// for YAML-style `password:\n  value`, but an unindented next line (another key) or a blank line is
+// never consumed. An indented-next-line scalar is redacted through end of line so multi-word values
+// never leak past the first space.
 const KV_SECRET_FIELD_RE = new RegExp(
-  `((?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}[ \\t]*[:=][ \\t]*(?:\\r?\\n[ \\t]+)?)(?:(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|(["'])([^\\r\\n]*)|(['"]?)((?<=\\n[ \\t]+)[^\\r\\n]+|[^\\s'",;}{\`]+)(['"]?))`,
+  `(${KV_SECRET_KEY_PATTERN}[ \\t]*[:=][ \\t]*(?:\\r?\\n[ \\t]+)?)(?:` +
+    `(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|` +
+    `(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|` +
+    "(`)([^`\\\\\\r\\n]*(?:\\\\.[^`\\\\\\r\\n]*)*)(`)|" +
+    `(["'\`])([^\\r\\n]*)|` +
+    `(['"\`]?)((?<=\\n[ \\t]+)[^\\r\\n]+|[^\\s'",;}{\`]+)(['"\`]?))`,
   "gi",
 );
 
@@ -74,15 +82,36 @@ const PATH_START = String.raw`(?<![\p{L}\p{N}_.@~/\\-])(?:file://(?:/(?=[A-Za-z]
 const PATH_SEPARATOR = String.raw`[/\\]+`;
 const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\x60<>()\[\]{},;:|]`;
 const PATH_TAIL = String.raw`[^\s'"\x60<>()\[\]{},;:|]*`;
-const WINDOWS_USER = String.raw`${PATH_SEGMENT_CHAR}+(?: +${PATH_SEGMENT_CHAR}+)*(?=[/\\]|['"\x60]|$)|${PATH_SEGMENT_CHAR}+`;
+const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|(?<=\p{L})\\?'(?=\p{L}))+`;
+const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=\\)|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
-  `${PATH_START}(?:[a-z]:${PATH_SEPARATOR}Users${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:home|Users)${PATH_SEPARATOR}${PATH_SEGMENT_CHAR}+)` +
+  `${PATH_START}(?:[a-z]:${PATH_SEPARATOR}Users${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:home|Users)${PATH_SEPARATOR}${USER_SEGMENT})` +
     `(${PATH_SEPARATOR}${PATH_TAIL})?`,
   "giu",
 );
 
-const QUOTED_HOME_PATH_RE =
-  /(['"`])((?:file:\/\/(?:\/(?=[A-Za-z]:))?)?(?:[A-Za-z]:[/\\]+Users[/\\]+[^/\\"'`\r\n]+|[/\\]+(?:home|Users)[/\\]+[^/\\"'`\r\n]+))((?:[/\\]+[^"'`\r\n]*)?)\1/giu;
+const QUOTED_HOME_PREFIX_START = String.raw`(?:file://(?:/(?=[A-Za-z]:))?)?`;
+const SQ_USER_SEGMENT = String.raw`(?:\\'(?=[\p{L}\p{N}])|(?<=\p{L})'(?=\p{L})|[^/\\'\r\n])+`;
+const SQ_REST_CHAR = String.raw`\\'(?=[\p{L}\p{N}])|(?<=\p{L})'(?=\p{L})|[^'\r\n]`;
+const QUOTED_HOME_PATH_PATTERNS: readonly RegExp[] = [
+  // Double-quoted paths: allow spaces and apostrophes freely inside "...".
+  new RegExp(
+    `(")(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+[^/\\\\"\\r\\n]+|[/\\\\]+(?:home|Users)[/\\\\]+[^/\\\\"\\r\\n]+))((?:[/\\\\]+[^"\\r\\n]*)?)(")`,
+    "giu",
+  ),
+  // Backtick-quoted paths: allow spaces and apostrophes freely inside `...`.
+  new RegExp(
+    "(`)" +
+      `(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+[^/\\\\\`\\r\\n]+|[/\\\\]+(?:home|Users)[/\\\\]+[^/\\\\\`\\r\\n]+))((?:[/\\\\]+[^\`\\r\\n]*)?)` +
+      "(`)",
+    "giu",
+  ),
+  // Single-quoted paths: allow spaces, escaped \', and internal letter'letter apostrophes.
+  new RegExp(
+    `(')(${QUOTED_HOME_PREFIX_START}(?:[A-Za-z]:[/\\\\]+Users[/\\\\]+${SQ_USER_SEGMENT}|[/\\\\]+(?:home|Users)[/\\\\]+${SQ_USER_SEGMENT}))((?:[/\\\\]+(?:${SQ_REST_CHAR})*)?)(')`,
+    "giu",
+  ),
+];
 
 export function scrubLocalPaths(input: string, workspaceRoot?: string): Pick<ScrubResult, "text" | "count"> {
   let text = input;
@@ -123,14 +152,16 @@ export function scrubLocalPaths(input: string, workspaceRoot?: string): Pick<Scr
   }
 
   // Handle quoted paths first so usernames containing spaces or apostrophes are masked cleanly.
-  text = text.replace(
-    QUOTED_HOME_PATH_RE,
-    (_full, quote: string, _homePrefix: string, rest: string) => {
-      count += 1;
-      const cleanRest = rest ? rest.replace(/[/\\]+/g, "/") : "";
-      return `${quote}[REDACTED:HOME]${cleanRest}${quote}`;
-    },
-  );
+  for (const quotedPattern of QUOTED_HOME_PATH_PATTERNS) {
+    text = text.replace(
+      quotedPattern,
+      (_full, quote: string, _homePrefix: string, rest: string) => {
+        count += 1;
+        const cleanRest = rest ? rest.replace(/[/\\]+/g, "/") : "";
+        return `${quote}[REDACTED:HOME]${cleanRest}${quote}`;
+      },
+    );
+  }
 
   text = text.replace(HOME_PATH_RE, (_full, rest: string | undefined) => {
     count += 1;
@@ -155,16 +186,24 @@ export function shannonEntropy(input: string): number {
   return entropy;
 }
 
-function isLikelySecretHighEntropy(token: string): boolean {
+const BASE64_TOKEN_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const TRAILING_FILE_EXT_RE =
+  /^\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|txt|ya?ml|toml|html|css|scss|py|go|rs|java|rb|php|sh|sql|xml|csv|svg|png|jpe?g|gif|webp|pdf|lock|map|c|cc|cpp|h|hpp)(?![A-Za-z0-9_-])/i;
+
+function isLikelySecretHighEntropy(token: string, trailingText = ""): boolean {
   if (token.length < 28) {
     return false;
   }
   if (UUID_RE.test(token) || PURE_HEX_RE.test(token)) {
     return false;
   }
-  // Avoid flagging file paths (e.g. src/components/SomethingLong/index.ts)
+  // Avoid flagging file paths (e.g. src/components/SomethingLong/index.ts),
+  // while still catching standard Base64 secrets that contain `/` alongside `+` or trailing `=`.
   if ((token.match(/\//g)?.length ?? 0) >= 2) {
-    return false;
+    const hasBase64Marker = token.includes("+") || token.endsWith("=");
+    if (!hasBase64Marker || !BASE64_TOKEN_RE.test(token) || TRAILING_FILE_EXT_RE.test(trailingText)) {
+      return false;
+    }
   }
   // Avoid camelCase / snake_case identifiers with no digits
   const hasLower = /[a-z]/.test(token);
@@ -201,12 +240,12 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
     return "[REDACTED:PRIVATE_KEY]";
   });
 
-  text = text.replace(CONNECTION_STRING_RE, (full, scheme: string, user: string, pass: string, host: string) => {
+  text = text.replace(CONNECTION_STRING_RE, (full, scheme: string, user: string, pass: string) => {
     if (ALREADY_REDACTED_EXACT_RE.test(`${user}:${pass}`)) {
       return full;
     }
     record("connection_string");
-    return `${scheme}://[REDACTED:CREDENTIALS]@${host}`;
+    return `${scheme}://[REDACTED:CREDENTIALS]@`;
   });
 
   text = text.replace(BEARER_TOKEN_RE, (_m, prefix: string, token: string) => {
@@ -248,15 +287,18 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
       sqOpen: string | undefined,
       sqVal: string | undefined,
       sqClose: string | undefined,
+      btOpen: string | undefined,
+      btVal: string | undefined,
+      btClose: string | undefined,
       utOpen: string | undefined,
       utVal: string | undefined,
       uqOpen: string | undefined,
       uqVal: string | undefined,
       uqClose: string | undefined,
     ) => {
-      const openQuote = dqOpen ?? sqOpen ?? utOpen ?? uqOpen ?? "";
-      const value = dqVal ?? sqVal ?? utVal ?? uqVal ?? "";
-      const closeQuote = dqClose ?? sqClose ?? uqClose ?? "";
+      const openQuote = dqOpen ?? sqOpen ?? btOpen ?? utOpen ?? uqOpen ?? "";
+      const value = dqVal ?? sqVal ?? btVal ?? utVal ?? uqVal ?? "";
+      const closeQuote = dqClose ?? sqClose ?? btClose ?? uqClose ?? "";
       if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
         return full;
       }
@@ -284,12 +326,49 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
   }
 
   if (redactHighEntropy) {
-    text = text.replace(HIGH_ENTROPY_TOKEN_RE, (full, token: string) => {
-      if (!isLikelySecretHighEntropy(token)) {
-        return full;
+    text = text.replace(HIGH_ENTROPY_TOKEN_RE, (full, token: string, offset: number, source: string) => {
+      const trailingText = source.slice(offset + full.length, offset + full.length + 12);
+      const redactSegments = (): string | null => {
+        if (!token.includes("/")) {
+          return null;
+        }
+        const segments = token.split("/");
+        let segmentHits = 0;
+        const scrubbed = segments.map((segment, idx) => {
+          const segTrailing = idx === segments.length - 1 ? trailingText : "";
+          if (isLikelySecretHighEntropy(segment, segTrailing)) {
+            segmentHits += 1;
+            return "[REDACTED:HIGH_ENTROPY]";
+          }
+          return segment;
+        });
+        if (segmentHits > 0) {
+          record("high_entropy", segmentHits);
+          return scrubbed.join("/");
+        }
+        return null;
+      };
+
+      // When immediately preceded by `.` (e.g. `discord.com/api/webhooks/...`), prefer redacting
+      // individual secret path segments so the URL structure remains readable.
+      if (offset > 0 && source[offset - 1] === ".") {
+        const segmentResult = redactSegments();
+        if (segmentResult !== null) {
+          return segmentResult;
+        }
       }
-      record("high_entropy");
-      return "[REDACTED:HIGH_ENTROPY]";
+
+      if (isLikelySecretHighEntropy(token, trailingText)) {
+        record("high_entropy");
+        return "[REDACTED:HIGH_ENTROPY]";
+      }
+
+      const segmentResult = redactSegments();
+      if (segmentResult !== null) {
+        return segmentResult;
+      }
+
+      return full;
     });
   }
 
