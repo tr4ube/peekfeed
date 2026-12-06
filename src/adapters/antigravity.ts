@@ -16,7 +16,10 @@ export interface AntigravityAdapterOptions {
 }
 
 // Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
-const INTERNAL_TAG = /<\s*(\/?)\s*(ADDITIONAL_METADATA|CONTEXT_SUMMARY|t3_context|t3_code_instructions|runtime_info|RULE|user_rules|USER_SETTINGS_CHANGE|system-reminder|SYSTEM_MESSAGE)(?=[\s/\[>]|$)(?:(?:[^<>"']|"[^"]*"|'[^']*')*(>))?/gi;
+// A bracketed identifier such as RULE[/path/with>chars.md] is consumed as a unit so ">" or "/"
+// inside it is never mistaken for the tag end or a self-closing "/>". An unterminated "[" stops
+// the match without a ">" so callers fail closed.
+const INTERNAL_TAG = /<\s*(\/?)\s*(ADDITIONAL_METADATA|CONTEXT_SUMMARY|t3_context|t3_code_instructions|runtime_info|RULE|user_rules|USER_SETTINGS_CHANGE|system-reminder|SYSTEM_MESSAGE)(?=[\s/\[>]|$)\s*(\[[^\]]*\])?(?:(?:[^<>"'\[]|"[^"]*"|'[^']*'|\[[^\]]*\])*(>))?/gi;
 const USER_REQUEST_TAG = /<\s*(\/?)\s*USER_REQUEST\s*>/gi;
 const DELEGATED_TASK = /^Delegated task (\S+) \(([^\r\n]*?)\) \[([^\]\r\n]+)\]:/;
 
@@ -31,11 +34,12 @@ function stripInternalBlocks(text: string): string {
   for (const match of text.matchAll(INTERNAL_TAG)) {
     if (openTags.length === 0) visible.push(text.slice(cursor, match.index));
     // Treat malformed tags and mismatched closes conservatively.
-    if (!match[3]) return visible.join("");
-    const name = match[2]!.toLowerCase();
+    if (!match[4]) return visible.join("");
+    // Track the exact bracketed identifier so only an identical closing tag pops the block.
+    const key = match[2]!.toLowerCase() + (match[3] ?? "");
     if (!match[1]) {
-      if (!/\/\s*>$/.test(match[0])) openTags.push(name);
-    } else if (openTags.at(-1) === name) {
+      if (!/\/\s*>$/.test(match[0])) openTags.push(key);
+    } else if (openTags.at(-1) === key) {
       openTags.pop();
     }
     cursor = match.index + match[0].length;

@@ -161,6 +161,28 @@ describe("AntigravitySessionParser", () => {
     )).toBe("Still visible");
   });
 
+  test("requires an exact matching closing tag for bracketed <RULE[...]> blocks", () => {
+    expect(sanitizeAntigravityUserContent(
+      "<RULE[/synthetic/a.md]>secret1</RULE[/synthetic/b.md]>secret2</RULE[/synthetic/a.md]>visible",
+    )).toBe("visible");
+    // A bare </RULE> must not close a bracketed opener.
+    expect(sanitizeAntigravityUserContent("<RULE[/synthetic/a.md]>secret</RULE>still secret"))
+      .toBe("");
+    // A bare opener is still closed by a bare closer.
+    expect(sanitizeAntigravityUserContent("<RULE>secret</RULE>visible")).toBe("visible");
+  });
+
+  test("does not end bracketed <RULE[...]> tags at '>' or '/>' inside the path", () => {
+    expect(sanitizeAntigravityUserContent(
+      "<RULE[/synthetic/dir/>name.md]>secret body</RULE[/synthetic/dir/>name.md]>visible",
+    )).toBe("visible");
+    expect(sanitizeAntigravityUserContent(
+      "<RULE[/synthetic/dir/>name.md] />visible",
+    )).toBe("visible");
+    expect(sanitizeAntigravityUserContent("<RULE[/synthetic/a.md]>secret</RULE[/synthetic/a.md]>ok"))
+      .toBe("ok");
+  });
+
   test("maps delegated wakeups to subagent states and caps scrubbed summaries", () => {
     const parser = new AntigravitySessionParser();
     const [running] = parser.parseLine(jsonl({
