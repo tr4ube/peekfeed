@@ -35,6 +35,9 @@ export interface EnvMaskResult {
 
 const ENV_QUOTES = new Set(['"', "'", "`"]);
 
+/** A dotenv-style identifier key (what `dotenv` and Bun accept without ambiguity). */
+const STRICT_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 function isInlineSpace(ch: string | undefined): boolean {
   return ch === " " || ch === "\t";
 }
@@ -62,6 +65,10 @@ function findEscapeAwareClose(src: string, quote: string, from: number): number 
  *   (`TOKEN=dummy-value#comment` exposes `dummy-value` to the app);
  * - `'...'`, `"..."` and `` `...` `` values keep `#` literally and may span multiple lines;
  * - `export KEY=...` prefixes are stripped;
+ * - a key that is not a plain identifier (`SOME BAD KEY`, `MY-KEY`, `1KEY`) never swallows the
+ *   following lines into a multiline quoted value on its own authority: runtimes disagree (Bun drops
+ *   `SOME BAD KEY="` and loads the next line's `TOKEN=...`, Node keeps the multiline value), so both
+ *   readings are reported and parsing resumes on the very next line;
  * - double-quoted values expand `\n`; both the expanded and the raw on-disk form are returned so
  *   either rendering is masked. Where runtimes disagree on `\"` escapes, both readings are returned.
  *
@@ -91,6 +98,8 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
       continue;
     }
 
+    const strictKey = STRICT_ENV_KEY_RE.test(key);
+
     let i = pos + eqIndex + 1;
     while (i < lineEnd && isInlineSpace(src[i])) {
       i += 1;
@@ -113,6 +122,12 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
           }
         }
         out.push({ key, values });
+        if (!strictKey && close > lineEnd) {
+          // Malformed key: also parse the "swallowed" lines as standalone assignments, because a
+          // runtime that rejects this key (Bun / dotenv) will load them.
+          pos = lineEnd + 1;
+          continue;
+        }
         const nextNewline = src.indexOf("\n", close + 1);
         pos = nextNewline === -1 ? src.length : nextNewline + 1;
         continue;

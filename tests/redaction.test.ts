@@ -235,6 +235,44 @@ describe("Stage 2: Synthetic dummy .env literal masker", () => {
     expect(parsed).toContain("dummy-after");
   });
 
+  test("parseEnvLiterals does not let a malformed key swallow the next valid assignment", () => {
+    const content = 'SOME BAD KEY="\nTOKEN=dummy-private-value\n# "\n';
+    const parsed = parseEnvLiterals(content);
+    // Bun / dotenv ignore the malformed line and load TOKEN; mask what they expose.
+    expect(parsed).toContain("dummy-private-value");
+    // Node's util.parseEnv keeps the multiline reading under the odd key: still masked too.
+    expect(parsed).toContain("\nTOKEN=dummy-private-value\n# ");
+
+    const masker = new EnvLiteralMasker(parsed);
+    const masked = masker.mask("loaded token dummy-private-value from env");
+    expect(masked.text).not.toContain("dummy-private-value");
+    expect(masked.count).toBe(1);
+
+    // Runtime parity check: whichever runtime runs the tests, its value is in the masked set.
+    const nodeUtil = require("node:util") as { parseEnv?: (s: string) => Record<string, string> };
+    if (typeof nodeUtil.parseEnv === "function") {
+      for (const value of Object.values(nodeUtil.parseEnv(content))) {
+        expect(parsed).toContain(value);
+      }
+    }
+
+    // Other non-identifier keys behave the same way; valid keys still consume multiline values.
+    const more = parseEnvLiterals(
+      [
+        'MY-PRIVATE-KEY="dummy-head',
+        "API_SECRET=dummy-inner-secret",
+        'dummy-tail"',
+        'VALID_KEY="dummy-multi-a',
+        "NOT_A_KEY=dummy-multi-b",
+        '"',
+      ].join("\n"),
+    );
+    expect(more).toContain("dummy-head\nAPI_SECRET=dummy-inner-secret\ndummy-tail");
+    expect(more).toContain("dummy-inner-secret");
+    expect(more).toContain("dummy-multi-a\nNOT_A_KEY=dummy-multi-b\n");
+    expect(more).not.toContain("dummy-multi-b");
+  });
+
   test("loadEnvLiteralsFromDirectory masks unquoted values with inline #comments", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-env-comment-test-"));
     try {

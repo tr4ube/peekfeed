@@ -290,5 +290,118 @@ describe("scope & cutoff evaluation", () => {
         evaluateScope({ ...windowsEscape, id: "t6", filePath: "c:/repo/./src/a.ts" }, winScope),
       ).toEqual({ allowed: true });
     });
+
+    test("an in-scope session context cannot carry an out-of-scope explicit file target", () => {
+      const scope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "/repo" },
+      };
+      const ctx = { repoPath: "/repo", sourcePath: "/repo/.agent/session.jsonl" };
+      const deny = { allowed: false, reason: "repo_mismatch" };
+
+      // Relative escape resolved against the (in-scope) event repo root.
+      const relativeOutside: RawAgentEvent = {
+        id: "x1",
+        ts: 1,
+        kind: "file_change",
+        filePath: "../outside/file.ts",
+        changeType: "modify",
+        context: ctx,
+      };
+      // Absolute out-of-scope target in an in-scope session.
+      const absoluteOutside: RawAgentEvent = {
+        id: "x2",
+        ts: 2,
+        kind: "tool_call",
+        toolName: "Edit",
+        filePath: "/outside/file.ts",
+        context: ctx,
+      };
+      // One bad touched file is enough to drop the whole subagent event.
+      const mixedSubagent = {
+        id: "x3",
+        ts: 3,
+        kind: "subagent_event",
+        touchedFiles: ["/repo/src/a.ts", "src/b.ts", "/outside/c.ts"],
+        context: ctx,
+      } as unknown as RawAgentEvent;
+      const relativeSubagentEscape = {
+        id: "x4",
+        ts: 4,
+        kind: "subagent_event",
+        touchedFiles: ["src/a.ts", "../outside/c.ts"],
+        context: ctx,
+      } as unknown as RawAgentEvent;
+      for (const ev of [relativeOutside, absoluteOutside, mixedSubagent, relativeSubagentEscape]) {
+        expect(evaluateScope(ev, scope)).toEqual(deny);
+      }
+
+      // All explicit targets inside -> allowed, even if the session context lives elsewhere.
+      const allInside = {
+        id: "x5",
+        ts: 5,
+        kind: "subagent_event",
+        touchedFiles: ["/repo/src/a.ts", "src/b.ts"],
+        context: { repoPath: "/repo", sourcePath: "/home/dummy/.agent/session.jsonl" },
+      } as unknown as RawAgentEvent;
+      expect(evaluateScope(allInside, scope)).toEqual({ allowed: true });
+
+      // Events without explicit file targets fall back to the session context paths.
+      const contextOnly: RawAgentEvent = {
+        id: "x6",
+        ts: 6,
+        kind: "message",
+        role: "assistant",
+        text: "done",
+        context: ctx,
+      };
+      expect(evaluateScope(contextOnly, scope)).toEqual({ allowed: true });
+      const emptyTouched = {
+        id: "x7",
+        ts: 7,
+        kind: "subagent_event",
+        touchedFiles: [],
+        context: { repoPath: "/elsewhere" },
+      } as unknown as RawAgentEvent;
+      expect(evaluateScope(emptyTouched, scope)).toEqual(deny);
+    });
+
+    test("POSIX paths keep backslashes literal; only Windows-flavored paths treat them as separators", () => {
+      // `\` is a filename character on POSIX: this path never leaves /outside.
+      expect(resolvePathForMatch("/outside/a\\..\\..\\repo/x")).toBe("/outside/a\\..\\..\\repo/x");
+      expect(isPathWithin("/outside/a\\..\\..\\repo/x", "/repo")).toBe(false);
+      expect(isPathWithin("/repo/a\\..\\..\\outside", "/repo")).toBe(true);
+      expect(isPathWithin("/repo\\x", "/repo")).toBe(false);
+
+      // Relative targets inherit the anchor's flavor.
+      expect(isPathWithin("a\\..\\..\\x", "/repo", "/repo")).toBe(true);
+      expect(resolvePathForMatch("a\\..\\..\\x", "/repo")).toBe("/repo/a\\..\\..\\x");
+      expect(isPathWithin("src\\..\\..\\x", "C:/repo", "C:\\repo")).toBe(false);
+      expect(isPathWithin("src\\a.ts", "C:/repo", "C:\\repo")).toBe(true);
+
+      // Windows flavors still normalize backslashes.
+      expect(resolvePathForMatch("C:\\repo\\..\\x")).toBe("C:/x");
+      expect(resolvePathForMatch("\\\\server\\share\\a")).toBe("//server/share/a");
+      expect(resolvePathForMatch("\\\\?\\C:\\repo")).toBe("C:/repo");
+
+      // `\foo` is current-drive-rooted on Windows but relative on POSIX: ambiguous -> fail closed.
+      expect(resolvePathForMatch("\\repo\\x")).toBeNull();
+      expect(isPathWithin("\\repo\\x", "/repo", "/repo")).toBe(false);
+
+      const scope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "/repo" },
+      };
+      const sneaky: RawAgentEvent = {
+        id: "b1",
+        ts: 1,
+        kind: "file_change",
+        filePath: "/outside/a\\..\\..\\repo/x",
+        changeType: "modify",
+      };
+      expect(evaluateScope(sneaky, scope)).toEqual({ allowed: false, reason: "repo_mismatch" });
+    });
   });
 });

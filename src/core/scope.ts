@@ -26,38 +26,74 @@ export function normalizePathForMatch(input: string): string {
   return replaced;
 }
 
+/**
+ * How backslashes are treated while resolving a path:
+ * - `"win32"`: `\` and `/` are both separators (drive `C:\`, UNC `\\server\share`, `\\?\` / `\\.\`);
+ * - `"posix"`: only `/` separates; `\` is a literal filename character and must never be
+ *   rewritten into a separator (otherwise `/outside/a\..\..\repo/x` would "resolve" into `/repo`).
+ */
+type PathFlavor = "posix" | "win32";
+
 interface ResolvedPath {
   /** `"/"` (POSIX), `"C:/"` (Windows drive), `"//server/share/"` (UNC), or `""` (relative). */
   root: string;
   segments: string[];
+  /** Separator flavor the path was resolved with (relative paths inherit their anchor's flavor). */
+  flavor: PathFlavor;
 }
 
 const WIN_DRIVE_RE = /^([A-Za-z]):(.*)$/s;
 
-function parseAndResolvePath(input: string): ResolvedPath | null {
+/**
+ * Detect the path flavor from the raw input BEFORE any separator rewriting or dot-segment
+ * resolution. Returns `null` for inputs whose meaning depends on unknowable state.
+ */
+function detectPathFlavor(input: string, relativeFlavor: PathFlavor): PathFlavor | null {
+  if (/^[A-Za-z]:/.test(input) || input.startsWith("\\\\") || /^\/\/[?.]\//.test(input)) {
+    return "win32";
+  }
+  if (input.startsWith("\\")) {
+    // `\foo` is rooted on the *current drive* on Windows but a relative literal name on POSIX:
+    // ambiguous either way, so fail closed.
+    return null;
+  }
+  if (input.startsWith("/")) {
+    return "posix";
+  }
+  return relativeFlavor;
+}
+
+function parseAndResolvePath(input: string, relativeFlavor: PathFlavor = "win32"): ResolvedPath | null {
   if (!input || input.includes("\0")) {
     return null;
   }
 
-  let path = input.replaceAll("\\", "/");
+  const flavor = detectPathFlavor(input, relativeFlavor);
+  if (!flavor) {
+    return null;
+  }
 
-  // Win32 namespace prefixes: `\\?\C:\...`, `\\.\C:\...`, `\\?\UNC\server\share\...`.
-  const device = /^\/\/[?.]\/(.*)$/s.exec(path);
-  if (device) {
-    const body = device[1]!;
-    if (/^[A-Za-z]:(?:\/|$)/.test(body)) {
-      path = body;
-    } else if (/^UNC\//i.test(body)) {
-      path = `//${body.slice(4)}`;
-    } else {
-      // Other device namespaces (pipes, volume GUIDs, ...) are never repo paths.
-      return null;
+  let path = flavor === "win32" ? input.replaceAll("\\", "/") : input;
+
+  if (flavor === "win32") {
+    // Win32 namespace prefixes: `\\?\C:\...`, `\\.\C:\...`, `\\?\UNC\server\share\...`.
+    const device = /^\/\/[?.]\/(.*)$/s.exec(path);
+    if (device) {
+      const body = device[1]!;
+      if (/^[A-Za-z]:(?:\/|$)/.test(body)) {
+        path = body;
+      } else if (/^UNC\//i.test(body)) {
+        path = `//${body.slice(4)}`;
+      } else {
+        // Other device namespaces (pipes, volume GUIDs, ...) are never repo paths.
+        return null;
+      }
     }
   }
 
   let root: string;
   let rest: string;
-  const drive = WIN_DRIVE_RE.exec(path);
+  const drive = flavor === "win32" ? WIN_DRIVE_RE.exec(path) : null;
   if (drive) {
     const afterColon = drive[2]!;
     if (!afterColon.startsWith("/")) {
@@ -100,7 +136,7 @@ function parseAndResolvePath(input: string): ResolvedPath | null {
     segments.push(segment);
   }
 
-  return { root, segments };
+  return { root, segments, flavor };
 }
 
 function formatResolvedPath(resolved: ResolvedPath): string {
@@ -111,9 +147,16 @@ function formatResolvedPath(resolved: ResolvedPath): string {
   return `${resolved.root}${joined}`;
 }
 
-function rebaseRelative(target: ResolvedPath, relativeTo: string | undefined): ResolvedPath | null {
-  if (target.root !== "") {
-    return target;
+/**
+ * Resolve `input` and, when it is relative, anchor it at the absolute `relativeTo`. The relative
+ * part is re-parsed with the anchor's separator flavor, so on a POSIX anchor `\` stays literal.
+ * Returns `null` when the input is relative and there is no resolvable absolute anchor.
+ */
+function resolveAnchored(input: string, relativeTo: string | undefined): ResolvedPath | null {
+  // Absolute inputs carry their own flavor; the relative-flavor argument only matters otherwise.
+  const parsed = parseAndResolvePath(input, "posix");
+  if (parsed && parsed.root !== "") {
+    return parsed;
   }
   if (relativeTo === undefined) {
     return null;
@@ -122,28 +165,34 @@ function rebaseRelative(target: ResolvedPath, relativeTo: string | undefined): R
   if (!base || base.root === "") {
     return null;
   }
-  return { root: base.root, segments: [...base.segments, ...target.segments] };
+  const target = parseAndResolvePath(input, base.flavor);
+  if (!target || target.root !== "") {
+    return null;
+  }
+  return { root: base.root, segments: [...base.segments, ...target.segments], flavor: base.flavor };
 }
 
 /**
  * Lexically resolve `.` / `..` segments and separators into a canonical path string
  * (`/a/b`, `C:/a/b`, `//server/share/a`, or relative `a/b`).
  *
+ * The separator flavor is detected before resolving: drive (`C:`), UNC (`\\server`) and
+ * Win32 namespace (`\\?\`, `\\.\`) paths treat `\` as a separator, while POSIX paths
+ * (leading `/`) keep `\` as a literal filename character.
+ *
  * Returns `null` (fail closed) when the path is empty, contains NUL, is drive-relative
- * (`C:foo`), uses an unknown Win32 device namespace, climbs above its root, or is relative
- * and escapes past depth 0. When `relativeTo` is given, relative inputs are resolved
- * against it, and `null` is returned if that base is not itself a resolvable absolute path.
+ * (`C:foo`) or current-drive-rooted (`\foo`), uses an unknown Win32 device namespace, climbs
+ * above its root, or is relative and escapes past depth 0. When `relativeTo` is given, relative
+ * inputs are resolved against it, and `null` is returned if that base is not itself a
+ * resolvable absolute path.
  */
 export function resolvePathForMatch(input: string, relativeTo?: string): string | null {
-  const parsed = parseAndResolvePath(input);
-  if (!parsed) {
-    return null;
-  }
   if (relativeTo === undefined) {
-    return formatResolvedPath(parsed);
+    const parsed = parseAndResolvePath(input);
+    return parsed ? formatResolvedPath(parsed) : null;
   }
-  const rebased = rebaseRelative(parsed, relativeTo);
-  return rebased ? formatResolvedPath(rebased) : null;
+  const anchored = resolveAnchored(input, relativeTo);
+  return anchored ? formatResolvedPath(anchored) : null;
 }
 
 /**
@@ -155,15 +204,12 @@ export function resolvePathForMatch(input: string, relativeTo?: string): string 
  */
 export function isPathWithin(targetPath: string, baseDir: string, relativeTo?: string): boolean {
   const base = parseAndResolvePath(baseDir);
-  let target = parseAndResolvePath(targetPath);
-  if (!base || !target) {
+  if (!base) {
     return false;
   }
-  if (target.root === "" && base.root !== "") {
-    target = rebaseRelative(target, relativeTo);
-    if (!target) {
-      return false;
-    }
+  const target = base.root === "" ? parseAndResolvePath(targetPath) : resolveAnchored(targetPath, relativeTo);
+  if (!target) {
+    return false;
   }
   if (target.root !== base.root || target.segments.length < base.segments.length) {
     return false;
@@ -171,22 +217,31 @@ export function isPathWithin(targetPath: string, baseDir: string, relativeTo?: s
   return base.segments.every((segment, idx) => target.segments[idx] === segment);
 }
 
-function collectEventPaths(event: RawAgentEvent): string[] {
+/**
+ * Paths the event explicitly publishes content for (tool target, changed file, files a
+ * subagent touched). When any are present, EVERY one must be inside the scope.
+ */
+function collectExplicitTargets(event: RawAgentEvent): string[] {
+  if (event.kind === "tool_call" && event.filePath) {
+    return [event.filePath];
+  }
+  if (event.kind === "file_change") {
+    return [event.filePath];
+  }
+  if (event.kind === "subagent_event" && event.touchedFiles && event.touchedFiles.length > 0) {
+    return [...event.touchedFiles];
+  }
+  return [];
+}
+
+/** Session-level context paths, used only for events without explicit file targets. */
+function collectContextPaths(event: RawAgentEvent): string[] {
   const paths: string[] = [];
   if (event.context?.repoPath) {
     paths.push(event.context.repoPath);
   }
   if (event.context?.sourcePath) {
     paths.push(event.context.sourcePath);
-  }
-  if (event.kind === "tool_call" && event.filePath) {
-    paths.push(event.filePath);
-  }
-  if (event.kind === "file_change") {
-    paths.push(event.filePath);
-  }
-  if (event.kind === "subagent_event" && event.touchedFiles) {
-    paths.push(...event.touchedFiles);
   }
   return paths;
 }
@@ -211,11 +266,17 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
   }
 
   if (filter.repoPath) {
-    const candidatePaths = collectEventPaths(event);
-    // Relative tool/file paths are resolved against the event's own repo root when it is a
-    // resolvable absolute path; otherwise they fail closed.
+    const repoFilter = filter.repoPath;
+    // Explicit file targets decide on their own: an in-scope session must never publish an
+    // out-of-scope file, so ALL targets must be contained (relative ones are resolved against
+    // the event's own repo root, failing closed without one). Session context paths are only
+    // a fallback for events that name no file.
+    const explicitTargets = collectExplicitTargets(event);
     const eventRoot = event.context?.repoPath;
-    const matched = candidatePaths.some((p) => isPathWithin(p, filter.repoPath!, eventRoot));
+    const matched =
+      explicitTargets.length > 0
+        ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot))
+        : collectContextPaths(event).some((p) => isPathWithin(p, repoFilter));
     if (!matched) {
       return { allowed: false, reason: "repo_mismatch" };
     }
