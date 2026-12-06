@@ -327,6 +327,16 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     return paths;
   }
 
+  private async gitStashEntries(repo: GitRepository, signal: AbortSignal): Promise<string[] | undefined> {
+    const output = await this.git(repo, [
+      "stash", "list", "--format=%H", "--no-patch", "--no-show-signature", "--no-notes",
+    ], signal);
+    if (output === undefined) return undefined;
+    const entries = output.trim().split("\n").filter(Boolean);
+    if (entries.some((entry) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entry))) return undefined;
+    return entries;
+  }
+
   private canDiff(path: string): boolean {
     if (!this.includeDiffs || LOCKFILES.has(basename(path).toLowerCase())) return false;
     const stat = this.eligibleStat(path);
@@ -425,9 +435,16 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     const controller = new AbortController();
     const { signal } = controller;
     const repo = this.gitRepository();
+    const initialStashes = repo && this.includeDiffs ? await this.gitStashEntries(repo, signal) : undefined;
     const initialStatus = repo && this.includeDiffs ? await this.gitStatus(repo, signal) : undefined;
     const hasDiffBaseline = initialStatus !== undefined;
     const preExistingDirtyPaths = new Set(initialStatus?.keys());
+    const initialStashIds = new Set(initialStashes);
+    const hasNoNewStashes = async (repo: GitRepository): Promise<boolean> => {
+      if (!initialStashes) return false;
+      const entries = await this.gitStashEntries(repo, signal);
+      return entries?.every((entry) => initialStashIds.has(entry)) === true;
+    };
     let git = repo ? await this.gitState(repo, signal) : {};
     let stopped = false;
     let flushing = false;
@@ -466,16 +483,20 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           milestone = `Commit ${nextGit.head}${subject ? `: ${subject}` : ""}`;
         }
 
-        // A commit can leave unrelated or partially committed files dirty.
-        // Keep protecting those paths until Git reports them clean.
+        // A stash created during the watch can restore pre-existing WIP even
+        // after Git reports a clean path or HEAD moves. Check both sides of
+        // status so a pop during the check cannot release the path early.
         let diffRepo = nextGit.branch || nextGit.head ? sameRepo : undefined;
         if (diffRepo && preExistingDirtyPaths.size) {
+          const noNewStashes = await hasNoNewStashes(diffRepo);
           const status = await this.gitStatus(diffRepo, signal);
           if (stopped) return;
           if (status) {
-            for (const path of preExistingDirtyPaths) {
-              if (!status.has(path)) preExistingDirtyPaths.delete(path);
+            const cleanPaths = [...preExistingDirtyPaths].filter((path) => !status.has(path));
+            if (noNewStashes && cleanPaths.length && await hasNoNewStashes(diffRepo)) {
+              for (const path of cleanPaths) preExistingDirtyPaths.delete(path);
             }
+            if (stopped) return;
           } else {
             diffRepo = undefined;
           }

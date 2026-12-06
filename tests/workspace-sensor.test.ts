@@ -364,6 +364,52 @@ fi
     expect(JSON.stringify(diff)).not.toContain("synthetic private hunk");
   });
 
+  test.each([
+    ["an empty stash stack", false],
+    ["an older unrelated stash", true],
+  ])("keeps pre-existing WIP private across stash and pop with %s", async (_scenario, olderStash) => {
+    const { root } = fixture();
+    const privateWip = "PRE_EXISTING_WIP_DUMMY";
+    write(root, "app.ts", "before\n");
+    write(root, "other.ts", "before\n");
+    commit(root);
+    if (olderStash) {
+      write(root, "other.ts", "older unrelated stash\n");
+      git(root, "stash", "push");
+    }
+    write(root, "app.ts", `before\n${privateWip}\n`);
+    const { events, errors } = await start(adapterFor(root, { debounceMs: 25, reconcileIntervalMs: 50 }));
+
+    git(root, "stash", "push");
+    await waitFor(() => findChange(events, "app.ts", "modify"));
+    expect(git(root, "status", "--porcelain")).toBe("");
+
+    write(root, "other.ts", "unrelated commit while WIP is stashed\n");
+    commit(root, "Commit while stashed");
+    await waitFor(() => events.find((event) => event.kind === "tool_call" && event.summary.endsWith("Commit while stashed")));
+
+    let offset = events.length;
+    git(root, "stash", "pop");
+    const restored = await waitFor(() => findChange(events.slice(offset), "app.ts", "modify"));
+    expect(readFileSync(join(root, "app.ts"), "utf8")).toContain(privateWip);
+    expect(restored.diffPatch).toBeUndefined();
+
+    offset = events.length;
+    write(root, "app.ts", `before\n${privateWip}\nlive edit alongside restored WIP\n`);
+    const dirty = await waitFor(() => findChange(events.slice(offset), "app.ts", "modify"));
+    expect(dirty.diffPatch).toBeUndefined();
+
+    offset = events.length;
+    git(root, "restore", "--", "app.ts");
+    await waitFor(() => findChange(events.slice(offset), "app.ts", "modify"));
+    write(root, "app.ts", "live edit after restore\n");
+    await waitFor(() => events.find((event) => event.kind === "file_change" &&
+      event.filePath === "app.ts" && event.diffPatch?.includes("+live edit after restore")));
+
+    expect(events.every((event) => event.kind !== "file_change" || !event.diffPatch?.includes(privateWip))).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
   test("reconciliation independently detects file edits, branch switches and commits", async () => {
     const { root } = fixture();
     write(root, "tracked.ts", "before\n");
