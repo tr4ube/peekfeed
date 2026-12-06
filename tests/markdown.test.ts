@@ -397,6 +397,97 @@ describe("renderSafeDiff", () => {
     // 300 rendered diff lines + 1 truncated notice line
     expect(html350.match(/class="diff-line /g)?.length).toBe(301);
   });
+
+  test("bounds single-line minified diff (>100 KB), escapes HTML safely, and shows diff-truncated notice", () => {
+    const hugeSingleLine = "+" + '<script>alert("x")</script>&'.repeat(5000);
+    expect(hugeSingleLine.length).toBeGreaterThan(100_000);
+
+    const start = performance.now();
+    const html = renderSafeDiff(hugeSingleLine);
+    const elapsedMs = performance.now() - start;
+
+    assertOnlySafeHtmlTags(html);
+    expect(html).toContain('class="diff-line diff-add"');
+    expect(html).toContain("diff-truncated");
+    expect(html).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;");
+    expect(html.toLowerCase()).not.toContain("<script");
+    // 1 clipped diff line + 1 truncated notice line
+    expect(html.match(/class="diff-line /g)?.length).toBe(2);
+    // Output must remain strictly bounded well below raw input size
+    expect(html.length).toBeLessThan(32_000);
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  test("bounds huge multiline diffs (>500 lines / >100 KB) and shows diff-truncated notice", () => {
+    // Case 1: >500 long lines exceeding 100 KB (hits character budget before 300 lines)
+    const longMultiline = Array.from(
+      { length: 600 },
+      (_, i) => `+line-${i + 1}: ${"x".repeat(250)}`
+    ).join("\n");
+    expect(longMultiline.length).toBeGreaterThan(100_000);
+
+    const htmlLong = renderSafeDiff(longMultiline);
+    assertOnlySafeHtmlTags(htmlLong);
+    expect(htmlLong).toContain("diff-truncated");
+    expect(htmlLong).toContain("+line-1:");
+    expect(htmlLong).not.toContain("+line-600:");
+    expect(htmlLong.length).toBeLessThan(64_000);
+
+    // Case 2: >100 KB of short lines (hits both 300-line cap and character budget)
+    const denseMultiline = Array.from(
+      { length: 12_000 },
+      (_, i) => `+r${i}:abcde`
+    ).join("\n");
+    expect(denseMultiline.length).toBeGreaterThan(100_000);
+
+    const start = performance.now();
+    const htmlDense = renderSafeDiff(denseMultiline);
+    const elapsedMs = performance.now() - start;
+
+    assertOnlySafeHtmlTags(htmlDense);
+    expect(htmlDense).toContain("diff-truncated");
+    expect(htmlDense).toContain("+r0:abcde");
+    expect(htmlDense).toContain("+r299:abcde");
+    expect(htmlDense).not.toContain("+r300:abcde");
+    // 300 rendered diff lines + 1 truncated notice line
+    expect(htmlDense.match(/class="diff-line /g)?.length).toBe(301);
+    expect(htmlDense.length).toBeLessThan(64_000);
+    expect(elapsedMs).toBeLessThan(250);
+
+    // Case 3: Single long line (>4000 chars) inside an otherwise small diff
+    const oneLongLineDiff = [
+      "diff --git a/a.js b/a.js",
+      "@@ -1 +1 @@",
+      "+" + "m".repeat(6000),
+    ].join("\n");
+    const htmlClipped = renderSafeDiff(oneLongLineDiff);
+    assertOnlySafeHtmlTags(htmlClipped);
+    expect(htmlClipped).toContain("diff-truncated");
+    expect(htmlClipped.length).toBeLessThan(8000);
+  });
+
+  test("leaves normal diffs under both line and character caps completely untouched", () => {
+    const normalDiff = [
+      "diff --git a/src/example.ts b/src/example.ts",
+      "index 0000001..0000002 100644",
+      "--- a/src/example.ts",
+      "+++ b/src/example.ts",
+      "@@ -1,3 +1,4 @@",
+      " export function greet(name: string) {",
+      "-  return 'hi ' + name;",
+      "+  return `hello ${name}`;",
+      "+  // added comment",
+      " }",
+    ].join("\n");
+
+    const html = renderSafeDiff(normalDiff + "\n");
+    assertOnlySafeHtmlTags(html);
+    expect(html).not.toContain("diff-truncated");
+    expect(html.match(/class="diff-line /g)?.length).toBe(10);
+    expect(html).toContain('<span class="diff-line diff-add">+  return `hello ${name}`;</span>');
+    expect(html).toContain('<span class="diff-line diff-add">+  // added comment</span>');
+    expect(html).toContain('<span class="diff-line diff-ctx"> }</span>');
+  });
 });
 
 describe("BROWSER_MARKDOWN_SCRIPT & MARKDOWN_CSS", () => {
@@ -434,6 +525,9 @@ describe("BROWSER_MARKDOWN_SCRIPT & MARKDOWN_CSS", () => {
       "",
       "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-<script>\n+ok",
       Array.from({ length: 305 }, (_, i) => `+row ${i}`).join("\n"),
+      "+" + "<script>x</script>".repeat(7000),
+      Array.from({ length: 600 }, (_, i) => `+line-${i}: ${"z".repeat(220)}`).join("\n"),
+      Array.from({ length: 10_000 }, (_, i) => `+r${i}:abcde`).join("\n"),
     ];
 
     for (const sample of diffSamples) {
