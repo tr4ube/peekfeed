@@ -45,7 +45,7 @@ export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
 ): DriftCheckResult {
-  let paths = [event.context?.repoPath, event.context?.sourcePath];
+  let paths = [event.context?.repoPath, event.context?.sourcePath, ...(event.context?.extraPaths ?? [])];
   if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
   if (event.kind === "subagent_event" && event.touchedFiles) paths = paths.concat(event.touchedFiles);
 

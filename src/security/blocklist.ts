@@ -187,6 +187,9 @@ export class PathSourceBlocklist {
     if (event.context?.sourcePath && this.isBlockedPath(event.context.sourcePath)) {
       return { blocked: true, reason: "blocked_path" };
     }
+    if (event.context?.extraPaths?.some((path) => this.isBlockedPath(path))) {
+      return { blocked: true, reason: "blocked_path" };
+    }
 
     if (event.kind === "message") {
       if (event.role === "system" || event.role === "developer" || event.isMemory) {

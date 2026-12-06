@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { CodexSessionParser, scrubCodexMessageText } from "../src/adapters/codex.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
+import { PathSourceBlocklist } from "../src/security/blocklist.ts";
 
 function feed(parser: CodexSessionParser, ...records: unknown[]): RawAgentEvent[] {
   return records.flatMap((r, i) => parser.parseLine(JSON.stringify(r), 1_000 + i));
@@ -216,6 +217,147 @@ describe("Codex adapter: per-call workdir propagates to drift guard", () => {
     );
     expect(events.map((ev) => ev.context?.repoPath)).toEqual(["/ws/one", "/ws/two", "/ws/two"]);
     expect(events.every((ev) => ev.context?.branch === "feature")).toBe(true);
+  });
+});
+
+describe("Codex adapter: completion preserves every observed directory and file", () => {
+  const begin = (cwd: string, callId = "n1") => ({
+    type: "event_msg",
+    payload: { type: "exec_command_begin", call_id: callId, command: ["ls"], cwd },
+  });
+  const readCall = (path: string, callId = "n1") => ({
+    type: "response_item",
+    payload: { type: "function_call", name: "read", call_id: callId, arguments: JSON.stringify({ path }) },
+  });
+  const end = (callId = "n1") => ({ type: "event_msg", payload: { type: "exec_command_end", call_id: callId, stdout: "x" } });
+  const split = (events: RawAgentEvent[]) => ({
+    starts: events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)")),
+    completions: events.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)")),
+  });
+
+  test("three starts (/ws, /ws/sub, /outside/repo) keep /outside/repo on the completion", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws"),
+      begin("/ws/sub"),
+      begin("/outside/repo"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts).toHaveLength(3);
+    expect(completions).toHaveLength(1);
+    // The third start itself carries the foreign directory too.
+    expect(verifyEventWorkspaceContainment(starts[2]!, "/ws")).toMatchObject({ allowed: false, offendingPath: "/outside/repo" });
+    expect(verifyEventWorkspaceContainment(completions[0]!, "/ws")).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/outside/repo",
+    });
+  });
+
+  test("four starts (/ws/a, /ws/b, /outside/repo, /ws/c) still fail completion containment", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws/a"),
+      begin("/ws/b"),
+      begin("/outside/repo"),
+      begin("/ws/c"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts).toHaveLength(4);
+    expect(completions).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(completions[0]!, "/ws")).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/outside/repo",
+    });
+  });
+
+  test("exact duplicates of already-observed directories and files are still deduped", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws/a"),
+      begin("/ws/b"),
+      begin("/outside/repo"),
+      begin("/ws/b"),
+      begin("/outside/repo"),
+      begin("/ws/a"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts).toHaveLength(3);
+    expect(completions).toHaveLength(1);
+    const ctx = completions[0]!.context!;
+    expect([ctx.repoPath, ctx.sourcePath, ...(ctx.extraPaths ?? [])]).toEqual(["/ws/a", "/ws/b", "/outside/repo"]);
+  });
+
+  test("later distinct file paths are not dropped from the completion", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      readCall("/ws/ok.txt"),
+      readCall("/outside/secret.txt"),
+      readCall("/ws/other.txt"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts).toHaveLength(3);
+    expect(completions).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(completions[0]!, "/ws")).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/outside/secret.txt",
+    });
+  });
+
+  test("a denied path in a third start is blocked on the completion", () => {
+    const blocklist = new PathSourceBlocklist();
+    for (const denied of ["/ws/.env", "~/.ssh/id_rsa"]) {
+      const events = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "/ws" } },
+        begin("/ws"),
+        begin("/ws/sub"),
+        begin(denied),
+        end(),
+      );
+      const { completions } = split(events);
+      expect(completions).toHaveLength(1);
+      expect(blocklist.checkEvent(completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    }
+    // Same for an extra denied file path.
+    const fileEvents = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      readCall("/ws/a.txt"),
+      readCall("/ws/b.txt"),
+      readCall("/ws/.env"),
+      readCall("/ws/c.txt"),
+      end(),
+    );
+    expect(blocklist.checkEvent(split(fileEvents).completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
+  });
+
+  test("emitted events never alias extraPaths", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws"),
+      begin("/ws/sub"),
+      begin("/outside/one"),
+      begin("/outside/two"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts[2]!.context!.extraPaths).toEqual(["/outside/one"]);
+    expect(starts[3]!.context!.extraPaths).toEqual(["/outside/one", "/outside/two"]);
+    expect(completions[0]!.context!.extraPaths).toEqual(["/outside/one", "/outside/two"]);
+    expect(starts[2]!.context!.extraPaths).not.toBe(starts[3]!.context!.extraPaths);
+    expect(completions[0]!.context!.extraPaths).not.toBe(starts[3]!.context!.extraPaths);
   });
 });
 

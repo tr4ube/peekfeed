@@ -107,6 +107,11 @@ export interface EventContext {
   channelId?: string;
   threadId?: string;
   sourcePath?: string;
+  /**
+   * Additional observed paths (extra directories or file paths beyond repoPath/sourcePath/filePath).
+   * Internal-only metadata for drift and blocklist checks; never projected to viewers.
+   */
+  extraPaths?: string[];
 }
 
 export type SpeakerKind = "human" | "agent" | "bot" | "subagent";

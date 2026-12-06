@@ -177,8 +177,17 @@ interface StartedCall {
   filePath?: string;
   /** The recorded repoPath came from the record itself (workdir/cwd), not the session cwd. */
   explicitDir: boolean;
-  /** A second, different explicit directory reported by a mirrored start; never dropped. */
-  altDir?: string;
+  /** Every distinct explicit directory any start for this call named, in arrival order; never dropped. */
+  observedDirs: string[];
+  /** Every distinct file path any start for this call named, in arrival order; never dropped. */
+  observedFiles: string[];
+}
+
+/** Copy a context so later mutation of one emitted event can never alias another (incl. `extraPaths`). */
+function cloneContext(context: EventContext): EventContext {
+  const copy: EventContext = { ...context };
+  if (context.extraPaths) copy.extraPaths = [...context.extraPaths];
+  return copy;
 }
 
 /**
@@ -285,38 +294,43 @@ export class CodexSessionParser {
   ): RawAgentEvent[] {
     let { context, explicitDir } = call;
     const prior = this.startedCalls.get(callId);
+    let observedDirs = explicitDir && context.repoPath ? [context.repoPath] : [];
+    let observedFiles = filePath !== undefined ? [filePath] : [];
     if (prior) {
-      // A mirrored start (function_call vs. exec_command_begin) is dropped only when it agrees with
-      // what was recorded. A record naming a different directory, or a new file path, is emitted so
-      // the drift guard sees it, and the pending call adopts it so the completion carries it too.
-      const dirConflict = explicitDir && context.repoPath !== prior.repoPath;
-      const fileConflict = filePath !== undefined && filePath !== prior.filePath;
-      if (!dirConflict && !fileConflict) return [];
+      // A mirrored start (function_call vs. exec_command_begin) is dropped only when every directory
+      // and file it names was already observed for this call. A record naming any new directory or
+      // file is emitted so the drift guard sees it, and the pending call remembers ALL of them so the
+      // completion carries every observed path (repoPath, sourcePath, then extraPaths).
+      const dir = explicitDir ? context.repoPath : undefined;
+      const knownDir =
+        dir === undefined ||
+        prior.observedDirs.includes(dir) ||
+        (!prior.explicitDir && dir === prior.repoPath);
+      const knownFile = filePath === undefined || prior.observedFiles.includes(filePath);
+      if (knownDir && knownFile) return [];
       const pending = this.pendingCalls.get(callId);
-      let altDir = prior.altDir;
-      if (dirConflict && prior.explicitDir && context.repoPath !== this.context.repoPath) {
-        // Two different explicit directories: keep BOTH (repoPath + sourcePath) so containment checks
-        // either one, whichever mirror arrived first.
-        altDir = altDir ?? context.repoPath;
-        context = { ...context, repoPath: prior.repoPath };
-        explicitDir = true;
-      } else if (!dirConflict || (prior.explicitDir && context.repoPath === this.context.repoPath)) {
-        // Never trade an explicit foreign directory for one that merely equals the session cwd.
-        context = { ...context, repoPath: prior.repoPath };
-        explicitDir = prior.explicitDir;
-      }
-      if (altDir && altDir !== context.repoPath) context = { ...context, sourcePath: altDir };
-      else altDir = undefined;
-      prior.altDir = altDir;
+      observedDirs = [...prior.observedDirs];
+      if (!knownDir && dir !== undefined) observedDirs.push(dir);
+      observedFiles = [...prior.observedFiles];
+      if (!knownFile && filePath !== undefined) observedFiles.push(filePath);
+      explicitDir = observedDirs.length > 0;
+      context = { ...context, repoPath: observedDirs[0] ?? prior.repoPath };
       filePath = filePath ?? prior.filePath;
       command = command ?? pending?.command;
       name = pending?.name ?? name;
     }
+    const extraPaths = [
+      ...observedDirs.slice(2),
+      ...observedFiles.filter((observed) => observed !== filePath),
+    ];
+    if (observedDirs.length > 1) context = { ...context, sourcePath: observedDirs[1] };
+    if (extraPaths.length > 0) context = { ...context, extraPaths };
     this.markCallStarted(callId, {
       repoPath: context.repoPath,
       filePath,
       explicitDir,
-      altDir: prior?.altDir,
+      observedDirs,
+      observedFiles,
     });
     const summary = command
       ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
@@ -336,7 +350,7 @@ export class CodexSessionParser {
         summary,
         filePath,
         command,
-        context: { ...context },
+        context: cloneContext(context),
       },
     ];
   }
@@ -355,7 +369,7 @@ export class CodexSessionParser {
         filePath: call.filePath,
         command: call.command,
         rawStdout: output || undefined,
-        context: { ...call.context },
+        context: cloneContext(call.context),
       },
     ];
   }
