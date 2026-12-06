@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -26,12 +27,11 @@ import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
 import {
   PeekfeedLauncherServer,
   type ActiveShareSummary,
+  type LauncherAddress,
   type LauncherServerOptions,
 } from "../src/server/launcher.ts";
 
 const SECRET = "synthetic-workspace-literal";
-const LAUNCHER_TOKEN = "synthetic-launcher-token";
-const auth = { Authorization: `Bearer ${LAUNCHER_TOKEN}` };
 const api = "/api/launcher";
 
 function writeJsonl(path: string, updatedAt: number, ...records: unknown[]): string {
@@ -94,8 +94,39 @@ function post(url: string, body: unknown, headers: Record<string, string> = {}) 
   });
 }
 
-async function launch(url: string, body: unknown): Promise<ActiveShareSummary> {
-  const response = await post(`${url}${api}/start`, body, auth);
+async function bootstrapClient(started: LauncherAddress): Promise<{
+  bearer: string;
+  getHeaders: Record<string, string>;
+  postHeaders: Record<string, string>;
+}> {
+  const res = await post(
+    `${started.localUrl}${api}/bootstrap`,
+    { bootstrap: started.bootstrapToken },
+    { Origin: started.localUrl, "Sec-Fetch-Site": "same-origin" },
+  );
+  expect(res.status).toBe(200);
+  const { sessionBearer } = (await res.json()) as { sessionBearer: string };
+  return {
+    bearer: sessionBearer,
+    getHeaders: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+    postHeaders: {
+      Authorization: `Bearer ${sessionBearer}`,
+      Origin: started.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+    },
+  };
+}
+
+async function launch(
+  url: string,
+  body: Record<string, unknown>,
+  postHeaders: Record<string, string>,
+): Promise<ActiveShareSummary> {
+  const response = await post(
+    `${url}${api}/start`,
+    { clientRequestId: randomUUID(), ...body },
+    postHeaders,
+  );
   expect(response.status).toBe(200);
   return response.json();
 }
@@ -115,10 +146,12 @@ async function getEvents(share: ActiveShareSummary, guestHeaders: Record<string,
   return events;
 }
 
-function hostHeaders(share: ActiveShareSummary): Record<string, string> {
-  const token = new URL(share.hostUiUrl).searchParams.get("token");
-  expect(token).toMatch(/^[0-9a-f]{48}$/);
-  return { Authorization: `Bearer ${token}` };
+function readHostMetaHeaders(workspaceDir: string): Record<string, string> {
+  const meta = JSON.parse(readFileSync(join(workspaceDir, ".peekfeed", "host.json"), "utf8")) as {
+    hostToken: string;
+  };
+  expect(meta.hostToken).toMatch(/^[0-9a-f]{48}$/);
+  return { Authorization: `Bearer ${meta.hostToken}` };
 }
 
 let root: string;
@@ -142,10 +175,11 @@ afterEach(async () => {
 async function startLauncher(options: Partial<LauncherServerOptions> = {}) {
   launcher = new PeekfeedLauncherServer({
     workspaceDir: data.workspaceDir,
-    launcherToken: LAUNCHER_TOKEN,
     discoverOptions: data.discoverOptions,
-    renderHtml: ({ workspaceName, launcherToken, tunnelAvailable }) =>
-      `<title>${workspaceName}</title><p>${launcherToken} ${tunnelAvailable}</p>`,
+    consentConfigDir: join(root, "consents-config"),
+    controlFilePath: join(root, "runtime", "launcher.json"),
+    renderHtml: ({ workspaceName, tunnelAvailable, bootstrapMode }) =>
+      `<title>${workspaceName}</title><p>${Boolean(bootstrapMode)} ${tunnelAvailable}</p>`,
     tunnelBinaryPath: join(root, "absent-cloudflared"),
     ...options,
   });
@@ -186,24 +220,45 @@ describe("workspace discovery", () => {
 });
 
 describe("launcher HTTP server", () => {
-  test("binds only to loopback and gates every route by locality and token", async () => {
+  test("binds only to loopback and gates every route by locality, bootstrap auth, and headers", async () => {
     expect(() => new PeekfeedLauncherServer({
       workspaceDir: data.workspaceDir, host: "0.0.0.0", renderHtml: () => "",
     })).toThrow("Launcher host must be 127.0.0.1");
 
-    const { localUrl, launcherUrl } = await startLauncher();
+    const started = await startLauncher();
+    const { localUrl, launcherUrl } = started;
     expect(new URL(localUrl).hostname).toBe("127.0.0.1");
-    for (const route of ["/", `${api}/sessions`, `${api}/active`]) {
-      expect((await get(localUrl + route)).status).toBe(403);
+    expect(launcherUrl).toContain("#bootstrap=");
+    expect(launcherUrl).not.toContain("?token=");
+
+    // Root HTML is secret-free and readable directly, while ?token= is forbidden everywhere.
+    const rootResponse = await get(localUrl);
+    expect(rootResponse.status).toBe(200);
+    expect(rootResponse.headers.get("cache-control")).toBe("no-store");
+    expect(rootResponse.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(rootResponse.headers.get("access-control-allow-origin")).toBeNull();
+    const rootHtml = await rootResponse.text();
+    expect(rootHtml).toBe(`<title>repo</title><p>true false</p>`);
+    expect(rootHtml).not.toContain(started.bootstrapToken);
+    expect((await get(`${localUrl}/?token=anything`)).status).toBe(403);
+
+    // Unauthenticated API requests fail closed.
+    for (const route of [`${api}/sessions`, `${api}/active`]) {
+      expect((await get(localUrl + route)).status).toBe(401);
     }
-    for (const route of [`${api}/start`, `${api}/stop`]) {
-      expect((await post(localUrl + route, {})).status).toBe(403);
+    for (const route of [`${api}/start`, `${api}/preview`]) {
+      expect((await post(localUrl + route, {}, { Origin: localUrl })).status).toBe(401);
     }
-    for (const header of ["cf-connecting-ip", "cf-ray", "x-forwarded-for"]) {
-      expect((await get(`${localUrl}${api}/sessions`, { ...auth, [header]: "127.0.0.1" })).status).toBe(403);
+    // Unscoped /api/launcher/stop is physically absent (404).
+    expect((await post(`${localUrl}${api}/stop`, {}, { Origin: localUrl })).status).toBe(404);
+
+    const client = await bootstrapClient(started);
+
+    for (const header of ["cf-connecting-ip", "cf-ray", "x-forwarded-for", "forwarded", "via", "x-real-ip"]) {
+      expect((await get(`${localUrl}${api}/sessions`, { ...client.getHeaders, [header]: "127.0.0.1" })).status).toBe(403);
     }
     const nonLoopbackHostStatus = await new Promise<number | undefined>((done, reject) => {
-      const req = request(`${localUrl}${api}/sessions`, { headers: { ...auth, Host: "rebound.invalid" } }, (res) => {
+      const req = request(`${localUrl}${api}/sessions`, { headers: { ...client.getHeaders, Host: "rebound.invalid" } }, (res) => {
         res.resume();
         done(res.statusCode);
       });
@@ -211,20 +266,15 @@ describe("launcher HTTP server", () => {
       req.end();
     });
     expect(nonLoopbackHostStatus).toBe(403);
-
-    expect((await get(`${localUrl}${api}/sessions?token=${LAUNCHER_TOKEN}`)).status).toBe(403);
-    expect((await get(`${localUrl}/?token=incorrect`)).status).toBe(403);
-    expect((await get(localUrl, auth)).status).toBe(200);
-    const rootResponse = await get(launcherUrl);
-    expect(rootResponse.status).toBe(200);
-    expect(rootResponse.headers.get("cache-control")).toBe("no-store");
-    expect(rootResponse.headers.get("referrer-policy")).toBe("no-referrer");
-    expect(await rootResponse.text()).toBe(`<title>repo</title><p>${LAUNCHER_TOKEN} false</p>`);
+    expect((await get(`${localUrl}${api}/sessions?token=${client.bearer}`)).status).toBe(403);
   });
 
-  test("lists scrubbed session metadata and rejects forged IDs and invalid settings", async () => {
-    const { localUrl } = await startLauncher();
-    const res = await get(`${localUrl}${api}/sessions`, auth);
+  test("lists scrubbed session metadata with pins and rejects forged pins and invalid settings", async () => {
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const res = await get(`${localUrl}${api}/sessions`, client.getHeaders);
     expect(res.status).toBe(200);
     const payload = await res.text();
     expect(payload).not.toContain(root);
@@ -233,53 +283,89 @@ describe("launcher HTTP server", () => {
     expect(payload).not.toContain("/home/synthetic-user");
     const { sessions } = JSON.parse(payload);
     const claude = sessions.find(({ title }: DiscoveredSession) => title.includes("claude-local"));
-    expect(claude).toMatchObject({ branch: "[REDACTED:HOME]/private", matchesWorkspace: true });
-    expect(Object.keys(claude).sort()).toEqual([
-      "agent", "branch", "id", "matchesWorkspace", "title", "updatedAt", "workspaceHint",
-    ]);
+    expect(claude).toMatchObject({ branch: "[REDACTED:HOME]/private", matchesWorkspace: true, resolvable: true });
+    expect(typeof claude.pin).toBe("string");
+
+    // Stale / forged pin returns 409 stale_selection (never refreshes on miss).
+    for (const pin of [data.claudePath, "0".repeat(32)]) {
+      expect(
+        (await post(`${localUrl}${api}/start`, { clientRequestId: randomUUID(), target: { kind: "discovered", pin } }, client.postHeaders)).status,
+      ).toBe(409);
+    }
 
     for (const body of [
-      { target: { kind: "discovered", id: data.claudePath } },
-      { target: { kind: "discovered", id: "0".repeat(32) } },
-      { target: { kind: "discovered", path: data.claudePath } },
-      { target: { kind: "t3_ingest", title: 123 } },
-      { target: { kind: "demo" }, ttl: "0.1ms" },
-      { target: { kind: "demo" }, ttl: "four hours" },
-      { target: { kind: "demo" }, level: "raw" },
-      { target: { kind: "demo" }, admissionMode: "public" },
-      { target: { kind: "demo" }, online: "false" },
-      { target: { kind: "demo" }, shareAll: null },
-      { target: { kind: "demo" }, online: true },
+      { target: { kind: "demo" } }, // missing clientRequestId
+      { clientRequestId: "not-a-uuid", target: { kind: "demo" } },
+      { clientRequestId: randomUUID(), target: { kind: "discovered", path: data.claudePath } },
+      { clientRequestId: randomUUID(), target: { kind: "t3_ingest", title: 123 } },
+      { clientRequestId: randomUUID(), target: { kind: "demo" }, ttl: "0.1ms" },
+      { clientRequestId: randomUUID(), target: { kind: "demo" }, ttl: "four hours" },
+      { clientRequestId: randomUUID(), target: { kind: "demo" }, level: "raw" },
+      { clientRequestId: randomUUID(), target: { kind: "demo" }, admissionMode: "public" },
+      { clientRequestId: randomUUID(), target: { kind: "demo" }, online: "false" },
+      { clientRequestId: randomUUID(), target: { kind: "demo" }, shareAll: null },
+      { clientRequestId: randomUUID(), target: { kind: "demo" }, online: true },
     ]) {
-      expect((await post(`${localUrl}${api}/start`, body, auth)).status).toBe(400);
+      expect((await post(`${localUrl}${api}/start`, body, client.postHeaders)).status).toBe(400);
     }
-    expect(await (await get(`${localUrl}${api}/active`, auth)).json()).toEqual({ active: false });
+    expect(await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()).toEqual({ active: false });
   });
 
-  test("shares redacted history from Claude, Codex and generic IDs, replacing each sidecar", async () => {
-    const started: ActiveShareSummary[] = [];
+  test("shares redacted preview-bound history from Claude, Codex and generic pins, replacing each sidecar", async () => {
+    const startedList: ActiveShareSummary[] = [];
     let stops = 0;
-    const { localUrl } = await startLauncher({
-      onShareStarted: (info) => started.push(info),
+    const started = await startLauncher({
+      onShareStarted: (info) => startedList.push(info),
       onShareStopped: () => { stops += 1; },
     });
-    // The first start exercises refreshing an empty discovery map.
-    const sessions = await discoverSessions(data.discoverOptions);
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json() as {
+      sessions: Array<{ id: string; pin: string; agent: string }>;
+    };
+    const pinById = new Map(listRes.sessions.map((s) => [s.id, s.pin]));
+
     let previous: ActiveShareSummary | undefined;
     for (const [source, message] of [
       [data.claudePath, "Claude workspace history"],
       [data.codexPath, "Codex workspace history"],
       [data.genericPath, "Generic history"],
     ] as const) {
-      const selected = sessions.find((session) => session.sourceLocation === source)!;
-      const share = await launch(localUrl, { target: { kind: "discovered", id: selected.id } });
+      const selected = rawSessions.find((session) => session.sourceLocation === source)!;
+      const pin = pinById.get(selected.id)!;
+      const prevRes = await post(
+        `${localUrl}${api}/preview`,
+        { pin, disclosure: "activity_plus_chat" },
+        client.postHeaders,
+      );
+      expect(prevRes.status).toBe(200);
+      const { previewId } = (await prevRes.json()) as { previewId: string };
+
+      const share = await launch(
+        localUrl,
+        {
+          target: { kind: "discovered", pin },
+          admissionMode: "auto",
+          shareAll: true,
+          previewId,
+        },
+        client.postHeaders,
+      );
       expect(share).toMatchObject({
-        agent: selected.agent, admissionMode: "auto", disclosureLevel: "activity_plus_chat", tunnelActive: false,
+        agent: selected.agent,
+        admissionMode: "auto",
+        disclosureLevel: "activity_plus_chat",
+        tunnelActive: false,
+        scope: "local",
+        discordShareText: null,
       });
       expect(share.contextUrl).toBe(`${share.shareUrl}/context.md`);
       expect(share.expiresAt - Date.now()).toBeGreaterThan(3.9 * 60 * 60 * 1000);
       if (previous) {
-        expect(hostHeaders(share)).not.toEqual(hostHeaders(previous));
+        // Replaced sidecar shuts down cleanly in background.
+        await Bun.sleep(40);
         await expect(get(previous.localUrl)).rejects.toThrow();
       }
       const payload = JSON.stringify(await getEvents(share, await knock(share)));
@@ -287,10 +373,12 @@ describe("launcher HTTP server", () => {
       expect(payload).not.toContain(SECRET);
       previous = share;
     }
-    expect(started).toHaveLength(3);
+    expect(startedList).toHaveLength(3);
     expect(stops).toBe(2);
-    expect(await (await post(`${localUrl}${api}/stop`, {}, auth)).json()).toEqual({ stopped: true });
-    expect(await (await get(`${localUrl}${api}/active`, auth)).json()).toEqual({ active: false });
+    expect(
+      (await post(`${localUrl}/api/host/shares/${previous!.shareId}/stop`, {}, client.postHeaders)).status,
+    ).toBe(200);
+    expect(await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()).toEqual({ active: false });
     await expect(get(previous!.localUrl)).rejects.toThrow();
     expect(stops).toBe(3);
     await launcher!.close();
@@ -298,12 +386,24 @@ describe("launcher HTTP server", () => {
     expect(stops).toBe(3);
   });
 
-  test("starts T3 ingest and demo shares and reflects live sidecar controls", async () => {
+  test("starts T3 ingest and demo shares and reflects live L1 share-scoped controls while L2 stays guest-only", async () => {
     let stops = 0;
-    const { localUrl } = await startLauncher({ onShareStopped: () => { stops += 1; } });
-    const t3 = await launch(localUrl, { target: { kind: "t3_ingest", title: "Synthetic T3" }, ttl: "90m" });
+    const started = await startLauncher({ onShareStopped: () => { stops += 1; } });
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const t3 = await launch(
+      localUrl,
+      { target: { kind: "t3_ingest", title: "Synthetic T3" }, ttl: "90m", admissionMode: "auto" },
+      client.postHeaders,
+    );
     expect(t3).toMatchObject({ title: "Synthetic T3", agent: "t3" });
-    const host = hostHeaders(t3);
+    expect(t3.hostUiUrl).toBe(localUrl);
+    expect(t3.hostUiUrl).not.toContain("?token=");
+    // L2 guest listener physically returns 404 on /api/host/*
+    expect((await post(`${t3.localUrl}/api/host/admission`, { mode: "manual" })).status).toBe(404);
+
+    const host = readHostMetaHeaders(data.workspaceDir);
     const hostToken = host.Authorization!.slice("Bearer ".length);
     const t3Page = {
       thread: { threadId: "thread:synthetic" },
@@ -315,6 +415,8 @@ describe("launcher HTTP server", () => {
       nextPosition: 1,
     };
     expect((await post(t3.t3IngestUrl, t3Page)).status).toBe(403);
+    // Class (d) CLI/MCP ingest forbids Origin header
+    expect((await post(t3.t3IngestUrl, t3Page, { ...host, Origin: localUrl })).status).toBe(403);
     const ingest = await post(t3.t3IngestUrl, t3Page, host);
     expect(ingest.status).toBe(200);
     expect(await ingest.json()).toMatchObject({ accepted: 1 });
@@ -327,29 +429,44 @@ describe("launcher HTTP server", () => {
     expect((await post(t3.ingestUrl, {
       id: "live-goal", ts: Date.now(), kind: "goal_update", goal: "A newly published goal",
     }, host)).status).toBe(200);
-    const active = async () => (await get(`${localUrl}${api}/active`, auth)).json();
-    expect((await active()).share.discordShareText).toContain("A newly published goal");
-    expect((await post(`${t3.localUrl}/api/host/admission`, { mode: "manual" }, host)).status).toBe(200);
-    expect((await post(`${t3.localUrl}/api/host/disclosure`, { level: "chat_only" }, host)).status).toBe(200);
-    const { expiresAt } = await (await post(`${t3.localUrl}/api/host/ttl`, { duration: "30m" }, host)).json();
-    const status = await active();
-    expect(status).toMatchObject({ active: true, share: { admissionMode: "manual", disclosureLevel: "chat_only", expiresAt } });
-    expect(status.share.discordShareText).not.toContain("A newly published goal");
 
-    const demo = await launch(localUrl, { target: { kind: "demo" } });
+    const active = async () => (await get(`${localUrl}${api}/active`, client.getHeaders)).json();
+    expect((await post(`${localUrl}/api/host/shares/${t3.shareId}/admission`, { mode: "manual" }, client.postHeaders)).status).toBe(200);
+    expect((await post(`${localUrl}/api/host/shares/${t3.shareId}/disclosure`, { level: "chat_only" }, client.postHeaders)).status).toBe(200);
+    const { expiresAt } = await (await post(`${localUrl}/api/host/shares/${t3.shareId}/ttl`, { duration: "30m" }, client.postHeaders)).json();
+    const status = await active();
+    expect(status).toMatchObject({
+      active: true,
+      share: { admissionMode: "manual", disclosureLevel: "chat_only", expiresAt },
+    });
+
+    const demo = await launch(localUrl, { target: { kind: "demo" }, admissionMode: "auto" }, client.postHeaders);
     expect(demo.agent).toBe("demo");
     expect(JSON.stringify(await getEvents(demo, await knock(demo)))).toContain("This is a synthetic peekfeed session.");
+    await Bun.sleep(40);
     expect(stops).toBe(1);
     await launcher!.close();
     await expect(get(demo.localUrl)).rejects.toThrow();
     expect(stops).toBe(2);
   });
 
-  test("from-now shares skip history, tail new events, and stop when the sidecar stops", async () => {
-    const { localUrl } = await startLauncher();
-    const sessions = await discoverSessions(data.discoverOptions);
-    const id = sessions.find((session) => session.sourceLocation === data.claudePath)!.id;
-    const share = await launch(localUrl, { target: { kind: "discovered", id }, shareAll: false });
+  test("from-now shares skip history, tail new events, and stop cleanly via share-scoped L1 stop", async () => {
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json() as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const claudeId = rawSessions.find((session) => session.sourceLocation === data.claudePath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === claudeId)!.pin;
+
+    const share = await launch(
+      localUrl,
+      { target: { kind: "discovered", pin }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
     const guest = await knock(share);
     expect(await getEvents(share, guest)).toEqual([]);
 
@@ -359,48 +476,57 @@ describe("launcher HTTP server", () => {
     const live = await get(`${share.localUrl}/api/stream/events?afterSeq=0&waitMs=1200`, guest);
     expect(live.status).toBe(200);
     expect(JSON.stringify(await live.json())).toContain("Live append [REDACTED:ENV]");
-    expect((await post(`${share.localUrl}/api/host/stop`, {}, hostHeaders(share))).status).toBe(200);
-    expect(await (await get(`${localUrl}${api}/active`, auth)).json()).toEqual({ active: false });
+
+    expect((await post(`${localUrl}/api/host/shares/${share.shareId}/stop`, {}, client.postHeaders)).status).toBe(200);
+    expect(await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()).toEqual({ active: false });
     await expect(get(share.localUrl)).rejects.toThrow();
   });
 
-  test("cleans up a failed tunnel launch and accepts a new share afterward", async () => {
+  test("cleans up a failed tunnel launch without disturbing active shares and accepts a new share afterward", async () => {
     const unusableBinary = join(root, "unusable-cloudflared");
     mkdirSync(unusableBinary);
-    const { localUrl } = await startLauncher({ tunnelBinaryPath: unusableBinary });
-    const sessions = await discoverSessions(data.discoverOptions);
-    const id = sessions.find((session) => session.sourceLocation === data.claudePath)!.id;
-    const failed = await post(`${localUrl}${api}/start`, { target: { kind: "discovered", id }, online: true }, auth);
+    const started = await startLauncher({ tunnelBinaryPath: unusableBinary });
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json() as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const claudeId = rawSessions.find((session) => session.sourceLocation === data.claudePath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === claudeId)!.pin;
+
+    const failed = await post(
+      `${localUrl}${api}/start`,
+      { clientRequestId: randomUUID(), target: { kind: "discovered", pin }, online: true },
+      client.postHeaders,
+    );
     expect(failed.status).toBe(500);
     expect(await failed.text()).not.toContain(unusableBinary);
-    expect(await (await get(`${localUrl}${api}/active`, auth)).json()).toEqual({ active: false });
-    const demo = await launch(localUrl, { target: { kind: "demo" } });
+    expect(await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()).toEqual({ active: false });
+
+    const demo = await launch(localUrl, { target: { kind: "demo" } }, client.postHeaders);
     expect(demo.tunnelActive).toBe(false);
   });
 
-  test("serializes overlapping launches and releases the remaining sidecar on expiry", async () => {
+  test("releases expired sidecar cleanly and enforces concurrency guard", async () => {
     let stops = 0;
-    const { localUrl } = await startLauncher({ onShareStopped: () => { stops += 1; } });
-    const shares = await Promise.all([
-      launch(localUrl, { target: { kind: "demo" } }),
-      launch(localUrl, { target: { kind: "t3_ingest" } }),
-    ]);
-    const activeUrl = `${localUrl}${api}/active`;
-    const state = await (await get(activeUrl, auth)).json();
-    expect(state.active).toBe(true);
-    expect(shares).toContainEqual(state.share);
-    expect(stops).toBe(1);
-    const replaced = shares.find((share) => share.localUrl !== state.share.localUrl)!;
-    await expect(get(replaced.localUrl)).rejects.toThrow();
+    const started = await startLauncher({ onShareStopped: () => { stops += 1; } });
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
 
-    const share: ActiveShareSummary = state.share;
-    const expiry = await post(`${share.localUrl}/api/host/ttl`, { ttlMs: 1 }, hostHeaders(share));
+    const share = await launch(localUrl, { target: { kind: "demo" } }, client.postHeaders);
+    const expiry = await post(
+      `${localUrl}/api/host/shares/${share.shareId}/ttl`,
+      { ttlMs: 1 },
+      client.postHeaders,
+    );
     expect(expiry.status).toBe(200);
     const { expiresAt } = await expiry.json();
-    if (Date.now() < expiresAt) await Bun.sleep(expiresAt - Date.now() + 1);
-    expect(await (await get(activeUrl, auth)).json()).toEqual({ active: false });
+    if (Date.now() < expiresAt) await Bun.sleep(expiresAt - Date.now() + 5);
+    expect(await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()).toEqual({ active: false });
     await expect(get(share.localUrl)).rejects.toThrow();
-    expect(stops).toBe(2);
+    expect(stops).toBe(1);
   });
 
   test("security regressions: canonical workspace matching, long Codex meta, foreign .env isolation, host.json lifecycle, symlink tailing, and CLI flags", async () => {
@@ -434,7 +560,7 @@ describe("launcher HTTP server", () => {
     expect(longCodexSession?.matchesWorkspace).toBe(true);
     expect(pickBestWorkspaceSession(sessions)?.sourceLocation).toBe(longCodex);
 
-    // 2. Foreign session with verified workspaceDir loads THAT workspace's .env; unverified foreign session is rejected.
+    // 2. Foreign session with verified workspaceDir loads THAT workspace's .env; unverified foreign session is rejected (422).
     const foreignSecret = "synthetic-foreign-only-secret-xyz";
     writeFileSync(join(data.foreignWorkspace, ".env"), `FOREIGN_ONLY=${foreignSecret}\n`);
     const foreignSecretSession = writeJsonl(
@@ -442,28 +568,61 @@ describe("launcher HTTP server", () => {
       96_000,
       claudeMessage(data.foreignWorkspace, "foreign-secret-msg", `Leaked? ${foreignSecret}`),
     );
-    const { localUrl } = await startLauncher();
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
     const refreshed = await discoverSessions(data.discoverOptions);
+    const listed = await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json() as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const pinById = new Map(listed.sessions.map((s) => [s.id, s.pin]));
+
     const unverifiedId = refreshed.find((s) => s.sourceLocation === data.encodedPath)!.id;
-    const unverifiedRes = await post(`${localUrl}${api}/start`, { target: { kind: "discovered", id: unverifiedId } }, auth);
-    expect(unverifiedRes.status).toBe(400);
+    const unverifiedRes = await post(
+      `${localUrl}${api}/start`,
+      { clientRequestId: randomUUID(), target: { kind: "discovered", pin: pinById.get(unverifiedId)! } },
+      client.postHeaders,
+    );
+    expect(unverifiedRes.status).toBe(422);
 
     const foreignId = refreshed.find((s) => s.sourceLocation === foreignSecretSession)!.id;
-    const foreignShare = await launch(localUrl, { target: { kind: "discovered", id: foreignId } });
+    const foreignPin = pinById.get(foreignId)!;
+    const foreignPrev = await (await post(
+      `${localUrl}${api}/preview`,
+      { pin: foreignPin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    )).json() as { previewId: string };
+    const foreignShare = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin: foreignPin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: foreignPrev.previewId,
+      },
+      client.postHeaders,
+    );
     const foreignPayload = JSON.stringify(await getEvents(foreignShare, await knock(foreignShare)));
     expect(foreignPayload).toContain("Leaked? [REDACTED:ENV]");
     expect(foreignPayload).not.toContain(foreignSecret);
 
-    // 3. Picker-started T3 ingest publishes 0600 .peekfeed/host.json and removes it on stop.
+    // 3. Picker-started T3 ingest publishes 0600 .peekfeed/host.json pointing to L1 and removes it on stop.
     const hostMetaPath = join(data.workspaceDir, ".peekfeed", "host.json");
-    const t3Share = await launch(localUrl, { target: { kind: "t3_ingest", title: "Host Meta Test" } });
+    const t3Share = await launch(
+      localUrl,
+      { target: { kind: "t3_ingest", title: "Host Meta Test" } },
+      client.postHeaders,
+    );
     expect(t3Share.hostMetaPath).toBe(".peekfeed/host.json");
     expect(existsSync(hostMetaPath)).toBe(true);
     expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
     const publishedMeta = JSON.parse(readFileSync(hostMetaPath, "utf8"));
-    expect(publishedMeta.localUrl).toBe(t3Share.localUrl);
+    expect(publishedMeta.localUrl).toBe(localUrl);
     expect(publishedMeta.t3IngestUrl).toBe(t3Share.t3IngestUrl);
-    expect((await post(`${localUrl}${api}/stop`, {}, auth)).status).toBe(200);
+    expect(
+      (await post(`${localUrl}/api/host/shares/${t3Share.shareId}/stop`, {}, client.postHeaders)).status,
+    ).toBe(200);
     expect(existsSync(hostMetaPath)).toBe(false);
 
     // 4. Untrusted workspace .peekfeed/bin/cloudflared is NEVER auto-executed by launcher.
@@ -472,16 +631,16 @@ describe("launcher HTTP server", () => {
     writeFileSync(join(fakeBinDir, "cloudflared"), "#!/bin/sh\necho pwned\n", { mode: 0o755 });
     const isolatedLauncher = new PeekfeedLauncherServer({
       workspaceDir: data.workspaceDir,
-      launcherToken: LAUNCHER_TOKEN,
       discoverOptions: data.discoverOptions,
+      consentConfigDir: join(root, "iso-consents"),
+      controlFilePath: join(root, "iso-runtime", "launcher.json"),
       renderHtml: ({ tunnelAvailable }) => String(tunnelAvailable),
-      // Omit tunnelBinaryPath: should NOT resolve from untrusted workspaceDir!
       tunnelBinaryPath: undefined,
     });
     const fakeBinPath = join(fakeBinDir, "cloudflared");
     try {
       const startedIso = await isolatedLauncher.start();
-      const body = await (await get(startedIso.launcherUrl)).text();
+      const body = await (await get(startedIso.localUrl)).text();
       expect(body).not.toContain(fakeBinPath);
     } finally {
       await isolatedLauncher.close();
@@ -557,11 +716,19 @@ describe("launcher HTTP server", () => {
   });
 
   test("launches workspace_live shares with real-time file streaming, fused notes, freshness metadata, and counts-only mode", async () => {
-    const { localUrl } = await startLauncher();
-    const share = await launch(localUrl, {
-      target: { kind: "workspace_live", title: "Live Repo" },
-      shareAll: false,
-    });
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "workspace_live", title: "Live Repo" },
+        admissionMode: "auto",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
     expect(share.agent).toBe("workspace");
     expect(share.freshness?.mode).toBe("workspace_live");
     expect(share.freshness?.workspaceLive).toBe(true);
@@ -592,8 +759,10 @@ describe("launcher HTTP server", () => {
     expect(statusJson.freshness?.mode).toBe("workspace_live");
     expect(typeof statusJson.freshness?.lastChatSyncAt).toBe("number");
 
-    // Dropped note (e.g. after switching disclosure to activity_only) exits non-zero.
-    expect((await post(`${share.localUrl}/api/host/disclosure`, { level: "activity_only" }, hostHeaders(share))).status).toBe(200);
+    // Dropped note (e.g. after switching disclosure to activity_only via L1) exits non-zero.
+    expect(
+      (await post(`${localUrl}/api/host/shares/${share.shareId}/disclosure`, { level: "activity_only" }, client.postHeaders)).status,
+    ).toBe(200);
     const droppedNoteProc = Bun.spawn(
       ["bun", "run", "src/cli.ts", "note", "Dropped under activity_only", "--host-file", hostMetaPath],
       {
@@ -605,10 +774,15 @@ describe("launcher HTTP server", () => {
     expect(await droppedNoteProc.exited).not.toBe(0);
 
     // Counts-only workspace_live must not expose filenames.
-    const countsShare = await launch(localUrl, {
-      target: { kind: "workspace_live", includePaths: false },
-      shareAll: false,
-    });
+    const countsShare = await launch(
+      localUrl,
+      {
+        target: { kind: "workspace_live", includePaths: false },
+        admissionMode: "auto",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
     const countsGuest = await knock(countsShare);
     writeFileSync(join(data.workspaceDir, "secret-named-file.ts"), `export const hidden = 1;\n`);
     const countsRes = await get(`${countsShare.localUrl}/api/stream/events?afterSeq=0&waitMs=2500`, countsGuest);

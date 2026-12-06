@@ -16,6 +16,11 @@ export interface CloudflareTunnelOptions {
   protocol?: "http2" | "quic";
   /** Optional custom spawn implementation (for deterministic unit tests). */
   spawnImpl?: typeof spawn;
+  /**
+   * When set, `start()` refuses any `localPort` other than this one. Pin it to the guest-only
+   * (L2) listener port so the never-tunneled host-control listener (L1) can't be exposed.
+   */
+  expectedLocalPort?: number;
 }
 
 export function getLocalCloudflaredPath(workspaceDir = process.cwd()): string {
@@ -165,7 +170,13 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     this.options = options;
   }
 
-  async start(params: { localPort: number; streamId: string }): Promise<TransportHandle> {
+  async start(params: { localPort: number; streamId: string; expectedLocalPort?: number }): Promise<TransportHandle> {
+    const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
+    if (expectedPort !== undefined && params.localPort !== expectedPort) {
+      throw new Error(
+        `Refusing to tunnel port ${params.localPort}: only the guest-only listener port ${expectedPort} may be exposed.`,
+      );
+    }
     const bin =
       this.options.binaryPath ??
       resolveCloudflaredBinary({ workspaceDir: this.options.workspaceDir });

@@ -8,7 +8,9 @@ import {
   handleMcpJsonRpcRequest,
   RemoteHttpStreamClient,
 } from "../src/mcp/server.ts";
-import { PeekfeedSidecarServer } from "../src/server/http.ts";
+import { createServer, type Server } from "node:http";
+import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
+import { CloudflareTunnelAdapter } from "../src/transport/cloudflare.ts";
 import { parseDurationMs } from "../src/cli.ts";
 
 describe("Host push ingest", () => {
@@ -331,17 +333,27 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
     const { localUrl, hostUiUrl } = await sidecar.start();
 
     try {
-      // 1. Web UI routes serve HTML; /host requires token
+      // 1. Web UI routes serve secret-free HTML; query-string ?token= is rejected on host routes, and /api/host/* requires Bearer
       const guestHtmlRes = await fetch(localUrl);
       expect(guestHtmlRes.status).toBe(200);
       expect(await guestHtmlRes.text()).toContain("peekfeed");
 
-      const hostNoToken = await fetch(`${localUrl}/host`);
-      expect(hostNoToken.status).toBe(403);
+      const hostQueryTokenRejected = await fetch(`${localUrl}/host?token=${sidecar.hostToken}`);
+      expect(hostQueryTokenRejected.status).toBe(403);
 
+      const hostApiNoToken = await fetch(`${localUrl}/api/host/state`);
+      expect(hostApiNoToken.status).toBe(403);
+
+      const hostApiQueryTokenRejected = await fetch(`${localUrl}/api/host/state?token=${sidecar.hostToken}`);
+      expect(hostApiQueryTokenRejected.status).toBe(403);
+
+      expect(hostUiUrl).toContain(`#token=${sidecar.hostToken}`);
+      expect(hostUiUrl).not.toContain("?token=");
       const hostHtmlRes = await fetch(hostUiUrl);
       expect(hostHtmlRes.status).toBe(200);
-      expect(await hostHtmlRes.text()).toContain("Host Preview");
+      const hostHtmlText = await hostHtmlRes.text();
+      expect(hostHtmlText).toContain("Host Preview");
+      expect(hostHtmlText).not.toContain(sidecar.hostToken);
 
       // 2. Guest knocks from another agent (e.g., Codex CLI / Cursor / OpenCode)
       const knockRes = await fetch(`${localUrl}/api/knock`, {
@@ -886,5 +898,268 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
     expect(parseDurationMs("1.5h")).toBe(90 * 60 * 1000);
     expect(parseDurationMs("90s")).toBe(90 * 1000);
     expect(() => parseDurationMs("invalid")).toThrow();
+  });
+});
+
+describe("Host UX v3 Wave 1A: L2 guest-only listener, /api/info streamId, share-scoped host control", () => {
+  test("GET /api/info exposes the opaque streamId (and nothing secret)", async () => {
+    const session = new SharedStreamSession({ publisher: { kind: "custom" } });
+    const sidecar = new PeekfeedSidecarServer({ session });
+    const { localUrl } = await sidecar.start();
+    try {
+      const res = await fetch(`${localUrl}/api/info`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.streamId).toBe(session.getStream().id);
+      expect(typeof body.streamId).toBe("string");
+      expect(JSON.stringify(body)).not.toContain(sidecar.hostToken);
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("guest_only listener serves the exact guest allowlist and 404s host routes even with a valid hostToken", async () => {
+    const session = new SharedStreamSession({ publisher: { kind: "custom" }, admissionMode: "auto" });
+    session.ingest({ id: "goal", ts: Date.now(), kind: "goal_update", goal: "Synthetic goal" });
+    const sidecar = new PeekfeedSidecarServer({ session, listenerMode: "guest_only" });
+    const { localUrl } = await sidecar.start();
+    const sseAbort = new AbortController();
+    try {
+      const hostHeaders = {
+        Authorization: `Bearer ${sidecar.hostToken}`,
+        "X-Peekfeed-Host-Token": sidecar.hostToken,
+        "Content-Type": "application/json",
+      };
+      const hostProbes: Array<[string, string]> = [
+        ["GET", "/host"],
+        ["GET", `/host?token=${sidecar.hostToken}`],
+        ["GET", "/api/host/state"],
+        ["POST", "/api/host/stop"],
+        ["POST", "/api/host/ingest"],
+        ["POST", "/api/host/ingest/t3"],
+        ["POST", "/api/host/shares/any/stop"],
+        ["GET", "/api/launcher/sessions"],
+        ["POST", "/api/launcher/start"],
+        ["OPTIONS", "/api/host/state"],
+      ];
+      for (const [method, path] of hostProbes) {
+        const res = await fetch(`${localUrl}${path}`, {
+          method,
+          headers: hostHeaders,
+          body: method === "POST" ? JSON.stringify({ events: [] }) : undefined,
+        });
+        expect({ method, path, status: res.status }).toEqual({ method, path, status: 404 });
+      }
+      // Host-only side effects never happened.
+      expect(session.getState()).toBe("active");
+
+      // Paths outside the allowlist are also absent.
+      expect((await fetch(`${localUrl}/api/stream/unknown`)).status).toBe(404);
+      expect((await fetch(`${localUrl}/api/info`, { method: "POST" })).status).toBe(404);
+
+      // Guest allowlist works end to end.
+      expect((await fetch(`${localUrl}/api/info`)).status).toBe(200);
+      expect((await fetch(`${localUrl}/`)).status).toBe(200);
+      expect((await fetch(`${localUrl}/guest`)).status).toBe(200);
+      expect((await fetch(`${localUrl}/context.md`)).status).toBe(200);
+      expect((await fetch(`${localUrl}/llms.txt`)).status).toBe(200);
+      expect((await fetch(`${localUrl}/api/info`, { method: "OPTIONS" })).status).toBe(204);
+
+      const knock = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "Synthetic guest" }),
+      });
+      expect(knock.status).toBe(201);
+      const { guestId, guestToken } = (await knock.json()) as { guestId: string; guestToken: string };
+      const guestHeaders = { Authorization: `Bearer ${guestToken}` };
+      const statusRes = await fetch(`${localUrl}/api/knock/${guestId}/status`, { headers: guestHeaders });
+      expect(statusRes.status).toBe(200);
+      for (const path of [
+        "/api/stream/status",
+        "/api/stream/events",
+        "/api/stream/diff",
+        "/api/stream/search?q=goal",
+      ]) {
+        const res = await fetch(`${localUrl}${path}`, { headers: guestHeaders });
+        expect({ path, status: res.status }).toEqual({ path, status: 200 });
+      }
+      // Unknown attachment is routed (guest-authorized 403), not physically absent (404).
+      expect((await fetch(`${localUrl}/api/stream/attachments/missing`, { headers: guestHeaders })).status).toBe(403);
+
+      const sse = await fetch(`${localUrl}/api/stream/sse`, { headers: guestHeaders, signal: sseAbort.signal });
+      expect(sse.status).toBe(200);
+      expect(sse.headers.get("content-type")).toContain("text/event-stream");
+
+      const mcp = await fetch(`${localUrl}/mcp`, {
+        method: "POST",
+        headers: { ...guestHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(mcp.status).toBe(200);
+    } finally {
+      sseAbort.abort();
+      await sidecar.close();
+    }
+  });
+
+  test("terminateConnections('share_replaced') ends open SSE streams and long-polls before returning", async () => {
+    const session = new SharedStreamSession({ publisher: { kind: "custom" }, admissionMode: "auto" });
+    const sidecar = new PeekfeedSidecarServer({ session, listenerMode: "guest_only" });
+    const { localUrl } = await sidecar.start();
+    try {
+      const knock = await fetch(`${localUrl}/api/knock`, { method: "POST" });
+      const { guestToken } = (await knock.json()) as { guestToken: string };
+      const headers = { Authorization: `Bearer ${guestToken}` };
+
+      const sse = await fetch(`${localUrl}/api/stream/sse`, { headers });
+      expect(sse.status).toBe(200);
+      const longPoll = fetch(`${localUrl}/api/stream/events?afterSeq=0&waitMs=20000`, { headers });
+      // Let the long-poll register before terminating.
+      await new Promise((r) => setTimeout(r, 100));
+
+      const started = Date.now();
+      sidecar.stopAndTerminate("share_replaced");
+      expect(session.getState()).toBe("stopped");
+
+      const lp = await longPoll;
+      expect(lp.status).toBe(410);
+      expect(await lp.json()).toEqual({ error: "share_replaced", reason: "share_replaced" });
+      const sseText = await sse.text();
+      expect(sseText).toContain("event: closed");
+      expect(sseText).toContain('"reason":"share_replaced"');
+      expect(Date.now() - started).toBeLessThan(5000);
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("handleHostControlRoute enforces share_mismatch and applies share-scoped knock/stop actions", async () => {
+    const session = new SharedStreamSession({ publisher: { kind: "custom" }, admissionMode: "manual" });
+    session.ingest({ id: "goal", ts: Date.now(), kind: "goal_update", goal: "Synthetic share-scoped goal" });
+    const sidecar = new PeekfeedSidecarServer({ session, listenerMode: "guest_only" });
+    const guestBase = (await sidecar.start()).localUrl;
+    const activeShareId = "share_A";
+    const stoppedShares: string[] = [];
+    const l1: Server = createServer((req, res) => {
+      void handleHostControlRoute(req, res, {
+        activeShareId,
+        sidecar,
+        onStop: (id) => {
+          stoppedShares.push(id);
+        },
+      }).then((handled) => {
+        if (!handled) {
+          res.writeHead(404).end();
+        }
+      });
+    });
+    await new Promise<void>((r) => l1.listen(0, "127.0.0.1", () => r()));
+    const addr = l1.address();
+    const l1Base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    const post = (path: string, body: unknown = {}) =>
+      fetch(`${l1Base}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const knockGuest = async () => {
+      const res = await fetch(`${guestBase}/api/knock`, { method: "POST" });
+      return (await res.json()) as { guestId: string; guestToken: string };
+    };
+    try {
+      const alice = await knockGuest();
+      const bob = await knockGuest();
+
+      // Stale / wrong shareId never mutates the active share.
+      for (const path of [
+        `/api/host/shares/share_OLD/knock/${alice.guestId}/approve`,
+        `/api/host/shares/share_OLD/knock/${alice.guestId}/deny`,
+        "/api/host/shares/share_OLD/stop",
+        "/api/host/shares/share_OLD/disclosure",
+      ]) {
+        const res = await post(path, { level: "activity_only" });
+        expect(res.status).toBe(409);
+        expect(res.headers.get("access-control-allow-origin")).toBeNull();
+        expect(await res.json()).toEqual({ error: "share_mismatch" });
+      }
+      const staleState = await fetch(`${l1Base}/api/host/shares/share_OLD/state`);
+      expect(staleState.status).toBe(409);
+      expect(session.listPendingKnocks().map((g) => g.guestId).sort()).toEqual(
+        [alice.guestId, bob.guestId].sort(),
+      );
+      expect(session.getStream().disclosure.level).not.toBe("activity_only");
+      expect(session.getState()).toBe("active");
+
+      // Unrelated paths fall through to the caller.
+      expect((await fetch(`${l1Base}/api/host/state`)).status).toBe(404);
+
+      const stateRes = await fetch(`${l1Base}/api/host/shares/${activeShareId}/state`);
+      expect(stateRes.status).toBe(200);
+      const state = (await stateRes.json()) as {
+        shareId: string;
+        pendingKnocks: Array<{ guestId: string }>;
+        redactionCount: number;
+        status: { streamId: string; state: string };
+      };
+      expect(state.shareId).toBe(activeShareId);
+      expect(state.pendingKnocks).toHaveLength(2);
+      expect(typeof state.redactionCount).toBe("number");
+      expect(state.status.streamId).toBe(session.getStream().id);
+      expect(state.status.state).toBe("active");
+
+      const approve = await post(`/api/host/shares/${activeShareId}/knock/${alice.guestId}/approve`);
+      expect(approve.status).toBe(200);
+      expect(((await approve.json()) as { guest: { state: string } }).guest.state).toBe("approved");
+      const deny = await post(`/api/host/shares/${activeShareId}/knock/${bob.guestId}/deny`, { reason: "nope" });
+      expect(deny.status).toBe(200);
+      expect(((await deny.json()) as { guest: { state: string } }).guest.state).toBe("denied");
+      expect(session.listPendingKnocks()).toHaveLength(0);
+
+      const aliceRead = await fetch(`${guestBase}/api/stream/events`, {
+        headers: { Authorization: `Bearer ${alice.guestToken}` },
+      });
+      expect(aliceRead.status).toBe(200);
+      const bobRead = await fetch(`${guestBase}/api/stream/events`, {
+        headers: { Authorization: `Bearer ${bob.guestToken}` },
+      });
+      expect(bobRead.status).toBe(403);
+
+      const ttl = await post(`/api/host/shares/${activeShareId}/ttl`, { duration: "2h" });
+      expect(ttl.status).toBe(200);
+      const admission = await post(`/api/host/shares/${activeShareId}/admission`, { mode: "auto" });
+      expect(((await admission.json()) as { admissionMode: string }).admissionMode).toBe("auto");
+      const disclosure = await post(`/api/host/shares/${activeShareId}/disclosure`, { level: "chat_only" });
+      expect(((await disclosure.json()) as { disclosure: { level: string } }).disclosure.level).toBe("chat_only");
+
+      const stop = await post(`/api/host/shares/${activeShareId}/stop`);
+      expect(stop.status).toBe(200);
+      expect(((await stop.json()) as { shareId: string }).shareId).toBe(activeShareId);
+      expect(session.getState()).toBe("stopped");
+      expect(stoppedShares).toEqual([activeShareId]);
+      const aliceAfterStop = await fetch(`${guestBase}/api/stream/events`, {
+        headers: { Authorization: `Bearer ${alice.guestToken}` },
+      });
+      expect(aliceAfterStop.status).toBe(403);
+    } finally {
+      await new Promise<void>((r) => l1.close(() => r()));
+      await sidecar.close();
+    }
+  });
+
+  test("CloudflareTunnelAdapter.start refuses any localPort other than expectedLocalPort", async () => {
+    let spawned = false;
+    const adapter = new CloudflareTunnelAdapter({
+      binaryPath: "/nonexistent/synthetic-cloudflared",
+      expectedLocalPort: 41001,
+      spawnImpl: (() => {
+        spawned = true;
+        throw new Error("spawn must not be reached");
+      }) as never,
+    });
+    await expect(adapter.start({ localPort: 41000, streamId: "s-mismatch" })).rejects.toThrow(
+      /only the guest-only listener port 41001/,
+    );
+    expect(spawned).toBe(false);
   });
 });

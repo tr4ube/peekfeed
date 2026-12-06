@@ -114,7 +114,9 @@ function parseToolCall(
   if (!name) return undefined;
   const args = asRecord(tool?.args);
   const filePath = nonEmptyString(args?.Path);
+  const cwd = nonEmptyString(args?.Cwd ?? args?.cwd);
   const summary = scrubText(unwrapArgString(args?.toolSummary));
+  const context = cwd ? { repoPath: cwd } : undefined;
 
   switch (name) {
     case "edit_file":
@@ -122,16 +124,25 @@ function parseToolCall(
       if (!filePath) return undefined;
       return {
         id, ts, kind: "file_change", filePath,
+        ...(context ? { context } : {}),
         changeType: name === "write_file" ? "create" : "modify",
         diffSummary: name,
       };
     case "run_command": {
       const command = nonEmptyString(args?.CommandLine);
       const shortCommand = scrubText(command).slice(0, 80);
-      return { id, ts, kind: "tool_call", toolName: name, command, summary: summary || shortCommand || "run_command call" };
+      return {
+        id, ts, kind: "tool_call", toolName: name, command,
+        ...(context ? { context } : {}),
+        summary: summary || shortCommand || "run_command call",
+      };
     }
     case "read_file":
-      return { id, ts, kind: "tool_call", toolName: name, filePath, summary: filePath ? `Read ${filePath}` : "read_file call" };
+      return {
+        id, ts, kind: "tool_call", toolName: name, filePath,
+        ...(context ? { context } : {}),
+        summary: filePath ? `Read ${filePath}` : "read_file call",
+      };
     case "update_steps": {
       let rawSteps: unknown = args?.steps;
       if (typeof rawSteps === "string") {
@@ -140,9 +151,9 @@ function parseToolCall(
       if (!Array.isArray(rawSteps)) break;
       const steps = rawSteps.map(asRecord);
       const goal = scrubText(steps.find((step) => step?.status === "in_progress")?.title);
-      if (goal) return { id, ts, kind: "goal_update", goal };
+      if (goal) return { id, ts, kind: "goal_update", goal, ...(context ? { context } : {}) };
       const done = steps.filter((step) => step?.status === "done" || step?.status === "completed").length;
-      return { id, ts, kind: "tool_call", toolName: name, summary: `${done}/${steps.length} steps done` };
+      return { id, ts, kind: "tool_call", toolName: name, ...(context ? { context } : {}), summary: `${done}/${steps.length} steps done` };
     }
     case "mcp_t3-code_delegate_task":
     case "invoke_subagent": {
@@ -151,13 +162,14 @@ function parseToolCall(
       return {
         id, ts, kind: "subagent_event", parentEventId,
         childId: taskId ? childIdForTask(taskId) : id,
+        ...(context ? { context } : {}),
         title: (scrubText(unwrapArgString(args?.title)) || role || "Subagent task").slice(0, 80),
         status: "running",
         summary: summary || role,
       };
     }
   }
-  return { id, ts, kind: "tool_call", toolName: name, summary: summary || `${name} call`, filePath };
+  return { id, ts, kind: "tool_call", toolName: name, summary: summary || `${name} call`, filePath, ...(context ? { context } : {}) };
 }
 
 export class AntigravitySessionParser {
@@ -330,7 +342,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const source = resolve(session.sourceLocation);
     const { path, stat } = checkedSource(source, root);
     const parser = new AntigravitySessionParser();
-    const tailer = new JsonlFileTailer(path, { startFrom: "end", pollIntervalMs: this.pollIntervalMs });
+    const tailer = new JsonlFileTailer(path, {
+      startFrom: "end",
+      pollIntervalMs: this.pollIntervalMs,
+      pinnedDev: session.pinnedDev ?? stat.dev,
+      pinnedIno: session.pinnedIno ?? stat.ino,
+      startOffset: session.startOffset,
+    });
     if (!sameFile(lstatSync(path), stat)) throw new Error("Antigravity transcript changed before live tailing");
     let stopped = false;
     const fail = (error: Error) => {

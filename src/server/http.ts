@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -55,6 +55,63 @@ export interface SidecarServerOptions {
    */
   restrictHostAdminToLocal?: boolean;
   t3ThreadId?: string;
+  /**
+   * Physical listener role.
+   * - `"combined"` (default): legacy single listener serving guest + host routes.
+   * - `"guest_only"` (L2, the ONLY port that may be tunneled): serves exclusively the exact guest
+   *   allowlist. `/host`, `/api/host/*`, and `/api/launcher/*` return `404` before any auth check.
+   */
+  listenerMode?: SidecarListenerMode;
+  /**
+   * Optional paired L2 (`guest_only`) listener whose SSE & long-poll guest connections
+   * are synchronously terminated whenever this L1 host server handles stop, deny, or revoke.
+   */
+  guestSidecar?: PeekfeedSidecarServer;
+}
+
+export type SidecarListenerMode = "combined" | "guest_only";
+
+/** Alias kept for Host UX v3 naming. */
+export type PeekfeedSidecarOptions = SidecarServerOptions;
+
+/** Paths that are physically absent from a guest-only (L2) listener, regardless of credentials. */
+export function isHostOnlyPath(pathname: string): boolean {
+  return (
+    pathname === "/host" ||
+    pathname.startsWith("/host/") ||
+    pathname === "/api/host" ||
+    pathname.startsWith("/api/host/") ||
+    pathname === "/api/launcher" ||
+    pathname.startsWith("/api/launcher/")
+  );
+}
+
+const GUEST_STREAM_GET_PATHS = new Set([
+  "/api/stream/status",
+  "/api/stream/events",
+  "/api/stream/sse",
+  "/api/stream/diff",
+  "/api/stream/search",
+]);
+
+/** Exact L2 guest allowlist (method + path). `OPTIONS` is handled separately (204). */
+export function isGuestAllowlistedRoute(method: string, pathname: string): boolean {
+  if (method === "GET") {
+    return (
+      pathname === "/" ||
+      pathname === "/guest" ||
+      pathname === "/api/info" ||
+      pathname === "/context.md" ||
+      pathname === "/llms.txt" ||
+      GUEST_STREAM_GET_PATHS.has(pathname) ||
+      /^\/api\/knock\/[^/]+\/status$/.test(pathname) ||
+      /^\/api\/stream\/attachments\/[^/]+$/.test(pathname)
+    );
+  }
+  if (method === "POST") {
+    return pathname === "/api/knock" || pathname === "/mcp";
+  }
+  return false;
 }
 
 interface SseClient {
@@ -176,6 +233,67 @@ function sendText(
   res.end(text);
 }
 
+function sendJsonNoCors(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(JSON.stringify(body));
+}
+
+function parseDisclosurePatch(body: Record<string, unknown>): Partial<DisclosureConfig> {
+  const patch: Partial<DisclosureConfig> = {};
+  if (
+    body.level === "activity_only" ||
+    body.level === "chat_only" ||
+    body.level === "activity_plus_chat"
+  ) {
+    patch.level = body.level;
+  }
+  if (typeof body.includeRawStdout === "boolean") {
+    patch.includeRawStdout = body.includeRawStdout;
+  }
+  if (typeof body.includeRawFileContent === "boolean") {
+    patch.includeRawFileContent = body.includeRawFileContent;
+  }
+  if (typeof body.includeSubagentLogs === "boolean") {
+    patch.includeSubagentLogs = body.includeSubagentLogs;
+  }
+  if (
+    body.attachmentPolicy === "summary_only" ||
+    body.attachmentPolicy === "per_item_approve" ||
+    body.attachmentPolicy === "auto_share"
+  ) {
+    patch.attachmentPolicy = body.attachmentPolicy;
+  }
+  if (typeof body.redactPii === "boolean") {
+    patch.redactPii = body.redactPii;
+  }
+  return patch;
+}
+
+/** Returns ttlMs, or undefined when the body carries neither a valid `ttlMs` nor `duration`. */
+function parseTtlBodyMs(body: Record<string, unknown>): number | undefined {
+  if (typeof body.ttlMs === "number" && body.ttlMs > 0) {
+    return body.ttlMs;
+  }
+  if (typeof body.duration === "string" && body.duration.trim()) {
+    return parseFlexibleDurationMs(body.duration);
+  }
+  return undefined;
+}
+
+function parseExtendMinutes(body: Record<string, unknown>): number {
+  return typeof body.minutes === "number" && body.minutes > 0 ? body.minutes : 60;
+}
+
+function approveAttachmentForSession(session: SharedStreamSession, attId: string): void {
+  if (session.getStream().disclosure.attachmentPolicy === "summary_only") {
+    session.setAttachmentPolicy("per_item_approve");
+  }
+  session.approveAttachment(attId);
+}
+
 class RequestBodyTooLargeError extends Error {
   constructor() {
     super("Request body too large");
@@ -216,7 +334,7 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 512 * 1024): Promis
   return parsed as Record<string, unknown>;
 }
 
-function extractBearerToken(req: IncomingMessage, url: URL): string | undefined {
+function extractHostToken(req: IncomingMessage): string | undefined {
   const auth = req.headers.authorization;
   if (typeof auth === "string" && auth.toLowerCase().startsWith("bearer ")) {
     return auth.slice(7).trim();
@@ -225,6 +343,12 @@ function extractBearerToken(req: IncomingMessage, url: URL): string | undefined 
   if (typeof headerToken === "string" && headerToken.trim()) {
     return headerToken.trim();
   }
+  return undefined;
+}
+
+function extractBearerToken(req: IncomingMessage, url: URL): string | undefined {
+  const header = extractHostToken(req);
+  if (header) return header;
   const queryToken = url.searchParams.get("token");
   return queryToken?.trim() || undefined;
 }
@@ -242,7 +366,10 @@ export class PeekfeedSidecarServer {
   private boundPort = 0;
   private readonly tokenToGuestId = new Map<string, string>();
   private readonly sseClients = new Set<SseClient>();
-  private readonly longPollClosers = new Set<() => void>();
+  /** Wakes an in-flight long-poll. With a `reason`, the long-poll is ended synchronously with `410`. */
+  private readonly longPollClosers = new Set<(terminationReason?: string) => void>();
+  readonly listenerMode: SidecarListenerMode;
+  private readonly guestSidecar?: PeekfeedSidecarServer;
   private unsubscribeDisclosure?: () => void;
 
   constructor(options: SidecarServerOptions) {
@@ -253,6 +380,8 @@ export class PeekfeedSidecarServer {
     this.t3ThreadId = options.t3ThreadId;
     this.hostToken = options.hostToken ?? randomBytes(24).toString("hex");
     this.publicBaseUrl = options.publicBaseUrl;
+    this.listenerMode = options.listenerMode ?? "combined";
+    this.guestSidecar = options.guestSidecar;
   }
 
   get localUrl(): string {
@@ -264,8 +393,12 @@ export class PeekfeedSidecarServer {
     return this.publicBaseUrl ?? this.localUrl;
   }
 
+  get hasPublicBaseUrl(): boolean {
+    return this.publicBaseUrl !== undefined;
+  }
+
   get hostUiUrl(): string {
-    return `${this.localUrl}/host?token=${this.hostToken}`;
+    return `${this.localUrl}/host#token=${this.hostToken}`;
   }
 
   setPublicBaseUrl(url: string): void {
@@ -324,6 +457,30 @@ export class PeekfeedSidecarServer {
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
     });
+  }
+
+  /**
+   * Synchronously ends every open guest SSE stream (with `event: closed` + `{ reason }`) and every
+   * in-flight long-poll (with `410 { error: reason, reason }`) before returning.
+   * Used e.g. with `"share_replaced"` when the launcher swaps the active share.
+   */
+  terminateConnections(reason = "closed"): void {
+    for (const terminate of Array.from(this.longPollClosers)) {
+      terminate(reason);
+    }
+    this.closeAllSseClients(reason);
+  }
+
+  /** Stops the underlying session (revoking all guests) and terminates all live connections. */
+  stopAndTerminate(reason = "stream_stopped"): ReturnType<SharedStreamSession["stop"]> {
+    const stopped = this.session.stop();
+    this.terminateConnections(reason);
+    return stopped;
+  }
+
+  /** Ends SSE streams and wakes long-polls belonging to a denied/revoked guest. */
+  closeGuestConnections(guestId: string): void {
+    this.closeSseClientsForGuest(guestId);
   }
 
   private closeSseClientsForGuest(guestId: string): void {
@@ -394,8 +551,14 @@ export class PeekfeedSidecarServer {
     if (!this.isLocalDirectRequest(req, requireLocal)) {
       return false;
     }
-    const token = extractBearerToken(req, url);
-    return token !== undefined && token === this.hostToken;
+    if (url.searchParams.has("token")) {
+      return false;
+    }
+    const token = extractHostToken(req);
+    if (!token) return false;
+    const actual = Buffer.from(token, "utf8");
+    const expected = Buffer.from(this.hostToken, "utf8");
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
   }
 
   private resolveGuestId(req: IncomingMessage, url: URL): string | undefined {
@@ -411,6 +574,18 @@ export class PeekfeedSidecarServer {
     const url = new URL(req.url ?? "/", this.localUrl);
     const pathname = url.pathname;
 
+    if (this.listenerMode === "guest_only") {
+      // L2: host-control routes are physically absent. Answer 404 before any auth/token inspection.
+      if (isHostOnlyPath(pathname)) {
+        sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+      if (method !== "OPTIONS" && !isGuestAllowlistedRoute(method, pathname)) {
+        sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+    }
+
     if (method === "OPTIONS") {
       sendJson(res, 204, {});
       return;
@@ -421,6 +596,7 @@ export class PeekfeedSidecarServer {
       if (method === "GET" && pathname === "/api/info") {
         const st = this.session.getHostPreviewStatus();
         sendJson(res, 200, {
+          streamId: st.streamId,
           state: st.state,
           admissionMode: st.admissionMode,
           publisher: st.publisher.kind,
@@ -480,15 +656,15 @@ export class PeekfeedSidecarServer {
       }
 
       if (method === "GET" && pathname === "/host") {
-        if (!this.isHostAuthorized(req, url)) {
-          sendJson(res, 403, { error: "Host token required" });
+        if (!this.isLocalDirectRequest(req) || url.searchParams.has("token")) {
+          sendJson(res, 403, { error: "Direct loopback request required without query token" });
           return;
         }
         sendHtml(
           res,
           200,
           renderHostUiHtml({
-            hostToken: this.hostToken,
+            hostToken: "",
             shareUrl: this.shareUrl,
           }),
         );
@@ -568,34 +744,7 @@ export class PeekfeedSidecarServer {
 
         if (method === "POST" && pathname === "/api/host/disclosure") {
           const body = await readJsonBody(req);
-          const patch: Partial<DisclosureConfig> = {};
-          if (
-            body.level === "activity_only" ||
-            body.level === "chat_only" ||
-            body.level === "activity_plus_chat"
-          ) {
-            patch.level = body.level;
-          }
-          if (typeof body.includeRawStdout === "boolean") {
-            patch.includeRawStdout = body.includeRawStdout;
-          }
-          if (typeof body.includeRawFileContent === "boolean") {
-            patch.includeRawFileContent = body.includeRawFileContent;
-          }
-          if (typeof body.includeSubagentLogs === "boolean") {
-            patch.includeSubagentLogs = body.includeSubagentLogs;
-          }
-          if (
-            body.attachmentPolicy === "summary_only" ||
-            body.attachmentPolicy === "per_item_approve" ||
-            body.attachmentPolicy === "auto_share"
-          ) {
-            patch.attachmentPolicy = body.attachmentPolicy;
-          }
-          if (typeof body.redactPii === "boolean") {
-            patch.redactPii = body.redactPii;
-          }
-          const updated = this.session.setDisclosure(patch);
+          const updated = this.session.setDisclosure(parseDisclosurePatch(body));
           sendJson(res, 200, { disclosure: updated });
           return;
         }
@@ -625,10 +774,7 @@ export class PeekfeedSidecarServer {
           const attId = decodeURIComponent(attActionMatch[1]!);
           const action = attActionMatch[2]!;
           if (action === "approve") {
-            if (this.session.getStream().disclosure.attachmentPolicy === "summary_only") {
-              this.session.setAttachmentPolicy("per_item_approve");
-            }
-            this.session.approveAttachment(attId);
+            approveAttachmentForSession(this.session, attId);
             sendJson(res, 200, { attachmentId: attId, shared: true });
             return;
           }
@@ -663,12 +809,8 @@ export class PeekfeedSidecarServer {
 
         if (method === "POST" && pathname === "/api/host/ttl") {
           const body = await readJsonBody(req);
-          let ttlMs: number;
-          if (typeof body.ttlMs === "number" && body.ttlMs > 0) {
-            ttlMs = body.ttlMs;
-          } else if (typeof body.duration === "string" && body.duration.trim()) {
-            ttlMs = parseFlexibleDurationMs(body.duration);
-          } else {
+          const ttlMs = parseTtlBodyMs(body);
+          if (ttlMs === undefined) {
             sendJson(res, 400, { error: "Provide duration (e.g. '30m', '2h') or ttlMs" });
             return;
           }
@@ -679,16 +821,15 @@ export class PeekfeedSidecarServer {
 
         if (method === "POST" && pathname === "/api/host/extend") {
           const body = await readJsonBody(req);
-          const minutes =
-            typeof body.minutes === "number" && body.minutes > 0 ? body.minutes : 60;
+          const minutes = parseExtendMinutes(body);
           const expiresAt = this.session.extendTtl(minutes * 60 * 1000);
           sendJson(res, 200, { expiresAt });
           return;
         }
 
         if (method === "POST" && pathname === "/api/host/stop") {
-          const stopped = this.session.stop();
-          this.closeAllSseClients("stream_stopped");
+          const stopped = this.stopAndTerminate("stream_stopped");
+          this.guestSidecar?.terminateConnections("stream_stopped");
           sendJson(res, 200, { stream: stopped });
           return;
         }
@@ -765,13 +906,15 @@ export class PeekfeedSidecarServer {
           }
           if (action === "deny") {
             const guest = this.session.denyGuest(guestId, reason);
-            this.closeSseClientsForGuest(guestId);
+            this.closeGuestConnections(guestId);
+            this.guestSidecar?.closeGuestConnections(guestId);
             sendJson(res, 200, { guest });
             return;
           }
           if (action === "revoke") {
             const guest = this.session.revokeGuest(guestId, reason);
-            this.closeSseClientsForGuest(guestId);
+            this.closeGuestConnections(guestId);
+            this.guestSidecar?.closeGuestConnections(guestId);
             sendJson(res, 200, { guest });
             return;
           }
@@ -831,16 +974,21 @@ export class PeekfeedSidecarServer {
               let unsubGuest: (() => void) | undefined;
               let unsubDisc: (() => void) | undefined;
 
-              const finish = () => {
+              const finish = (terminationReason?: string) => {
                 if (settled) return;
                 settled = true;
                 if (timer) clearTimeout(timer);
                 unsubGuest?.();
                 unsubDisc?.();
-                req.off("close", finish);
+                req.off("close", onClose);
                 this.longPollClosers.delete(finish);
+                if (terminationReason !== undefined && !res.destroyed && !res.writableEnded) {
+                  // End the long-poll synchronously so callers can rely on it being closed on return.
+                  sendJson(res, 410, { error: terminationReason, reason: terminationReason });
+                }
                 resolveWait();
               };
+              const onClose = () => finish();
 
               this.longPollClosers.add(finish);
               try {
@@ -850,8 +998,8 @@ export class PeekfeedSidecarServer {
                 finish();
                 return;
               }
-              req.once("close", finish);
-              timer = setTimeout(finish, waitMs);
+              req.once("close", onClose);
+              timer = setTimeout(() => finish(), waitMs);
               timer.unref?.();
             });
 
@@ -968,5 +1116,220 @@ export class PeekfeedSidecarServer {
       const message = err instanceof Error ? err.message : String(err);
       sendJson(res, 400, { error: message });
     }
+  }
+}
+
+export interface HostControlRouteOptions {
+  /** Share currently committed as active by the L1 launcher (`undefined` when none). */
+  activeShareId: string | undefined;
+  /** Session of the active share. Defaults to `sidecar.session`. */
+  session?: SharedStreamSession;
+  /** L2 sidecar of the active share; used to terminate guest SSE/long-poll connections. */
+  sidecar?: PeekfeedSidecarServer;
+  /** Called after a successful share-scoped stop (e.g. to dispose the tunnel / L2 listener). */
+  onStop?: (shareId: string) => void | Promise<void>;
+}
+
+const SHARE_ROUTE_RE = /^\/api\/host\/shares\/([^/]+)(\/.*)?$/;
+
+/**
+ * Share-scoped host-control routes for the L1 (never-tunneled) listener:
+ * `/api/host/shares/:shareId/{state,stop,disclosure,ttl,extend,admission,
+ *  knock/:guestId/{approve,deny},guests/:guestId/revoke,attachments/:id/{approve,revoke},
+ *  subagents/:id/{expand,collapse}}`.
+ *
+ * The caller MUST have authenticated the request (L1 loopback/Host/Origin/bearer gate) before
+ * calling. Responses carry no `Access-Control-*` headers. A `:shareId` that differs from
+ * `activeShareId` yields `409 { error: "share_mismatch" }`.
+ *
+ * @returns `true` when the path belongs to `/api/host/shares/*` and a response was sent,
+ *          `false` otherwise (caller continues routing).
+ */
+export async function handleHostControlRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: HostControlRouteOptions,
+): Promise<boolean> {
+  const method = req.method ?? "GET";
+  const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+  const shareMatch = pathname.match(SHARE_ROUTE_RE);
+  if (!shareMatch) {
+    return false;
+  }
+
+  let shareId: string;
+  try {
+    shareId = decodeURIComponent(shareMatch[1]!);
+  } catch {
+    sendJsonNoCors(res, 400, { error: "Invalid shareId" });
+    return true;
+  }
+  const action = shareMatch[2] ?? "";
+
+  if (options.activeShareId === undefined || shareId !== options.activeShareId) {
+    sendJsonNoCors(res, 409, { error: "share_mismatch" });
+    return true;
+  }
+
+  const session = options.session ?? options.sidecar?.session;
+  if (!session) {
+    sendJsonNoCors(res, 500, { error: "No session bound to active share" });
+    return true;
+  }
+  const sidecar = options.sidecar;
+
+  try {
+    if (action === "/state") {
+      if (method !== "GET") {
+        sendJsonNoCors(res, 405, { error: "Method not allowed" });
+        return true;
+      }
+      const status = session.getHostPreviewStatus();
+      const redactionCount = session
+        .getHostPreviewEvents()
+        .reduce((sum, event) => sum + (event.redactions?.count ?? 0), 0);
+      const shareUrl = sidecar?.shareUrl;
+      const isOnline = Boolean(sidecar?.hasPublicBaseUrl && shareUrl);
+      sendJsonNoCors(res, 200, {
+        shareId,
+        status,
+        pendingKnocks: session.listPendingKnocks(),
+        guests: session.listAllGuests(),
+        redactionCount,
+        events: session.getHostPreviewEvents({ limit: 100 }),
+        diffs: session.getHostPreviewDiffSummary(),
+        shareUrl,
+        discordShareText: isOnline && shareUrl
+          ? formatDiscordShareMessage({
+              shareUrl,
+              contextUrl: `${shareUrl}/context.md`,
+              goal: status.currentGoal,
+              admissionMode: status.admissionMode,
+              state: status.state,
+            })
+          : null,
+      });
+      return true;
+    }
+
+    if (method !== "POST") {
+      sendJsonNoCors(res, action ? 405 : 404, { error: action ? "Method not allowed" : "Not found" });
+      return true;
+    }
+
+    if (action === "/stop") {
+      const stream = sidecar ? sidecar.stopAndTerminate("stream_stopped") : session.stop();
+      await options.onStop?.(shareId);
+      sendJsonNoCors(res, 200, { shareId, stream });
+      return true;
+    }
+
+    if (action === "/disclosure") {
+      const body = await readJsonBody(req);
+      const disclosure = session.setDisclosure(parseDisclosurePatch(body));
+      sendJsonNoCors(res, 200, { shareId, disclosure });
+      return true;
+    }
+
+    if (action === "/ttl") {
+      const body = await readJsonBody(req);
+      const ttlMs = parseTtlBodyMs(body);
+      if (ttlMs === undefined) {
+        sendJsonNoCors(res, 400, { error: "Provide duration (e.g. '30m', '2h') or ttlMs" });
+        return true;
+      }
+      const expiresAt = session.setTtlFromNow(ttlMs);
+      sendJsonNoCors(res, 200, {
+        shareId,
+        expiresAt,
+        remainingMs: Math.max(0, expiresAt - Date.now()),
+      });
+      return true;
+    }
+
+    if (action === "/extend") {
+      const body = await readJsonBody(req);
+      const expiresAt = session.extendTtl(parseExtendMinutes(body) * 60 * 1000);
+      sendJsonNoCors(res, 200, { shareId, expiresAt });
+      return true;
+    }
+
+    if (action === "/admission") {
+      const body = await readJsonBody(req);
+      if (body.mode !== "auto" && body.mode !== "manual") {
+        sendJsonNoCors(res, 400, { error: 'mode must be "auto" or "manual"' });
+        return true;
+      }
+      const admissionMode: AdmissionMode = session.setAdmissionMode(body.mode);
+      sendJsonNoCors(res, 200, { shareId, admissionMode });
+      return true;
+    }
+
+    const knockMatch = action.match(/^\/knock\/([^/]+)\/(approve|deny)$/);
+    if (knockMatch) {
+      const guestId = decodeURIComponent(knockMatch[1]!);
+      if (knockMatch[2] === "approve") {
+        const guest = session.approveGuest(guestId);
+        sendJsonNoCors(res, 200, { shareId, guest });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const reason = typeof body.reason === "string" ? body.reason : undefined;
+      const guest = session.denyGuest(guestId, reason);
+      sidecar?.closeGuestConnections(guestId);
+      sendJsonNoCors(res, 200, { shareId, guest });
+      return true;
+    }
+
+    const revokeMatch = action.match(/^\/guests\/([^/]+)\/revoke$/);
+    if (revokeMatch) {
+      const guestId = decodeURIComponent(revokeMatch[1]!);
+      const body = await readJsonBody(req);
+      const reason = typeof body.reason === "string" ? body.reason : undefined;
+      const guest = session.revokeGuest(guestId, reason);
+      sidecar?.closeGuestConnections(guestId);
+      sendJsonNoCors(res, 200, { shareId, guest });
+      return true;
+    }
+
+    const attMatch = action.match(/^\/attachments\/([^/]+)\/(approve|revoke)$/);
+    if (attMatch) {
+      const attachmentId = decodeURIComponent(attMatch[1]!);
+      if (attMatch[2] === "approve") {
+        approveAttachmentForSession(session, attachmentId);
+        sendJsonNoCors(res, 200, { shareId, attachmentId, shared: true });
+        return true;
+      }
+      session.revokeAttachment(attachmentId);
+      sendJsonNoCors(res, 200, { shareId, attachmentId, shared: false });
+      return true;
+    }
+
+    const subMatch = action.match(/^\/subagents\/([^/]+)\/(expand|collapse)$/);
+    if (subMatch) {
+      const childId = decodeURIComponent(subMatch[1]!);
+      const expandedSubagentIds =
+        subMatch[2] === "expand" ? session.expandSubagent(childId) : session.collapseSubagent(childId);
+      sendJsonNoCors(res, 200, { shareId, expandedSubagentIds });
+      return true;
+    }
+
+    sendJsonNoCors(res, 404, { error: "Not found" });
+    return true;
+  } catch (err) {
+    if (res.headersSent) {
+      return true;
+    }
+    if (err instanceof RequestBodyTooLargeError) {
+      sendJsonNoCors(res, 413, { error: err.message });
+      return true;
+    }
+    if (err instanceof AccessDeniedError) {
+      sendJsonNoCors(res, 403, { error: err.message, code: err.code });
+      return true;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    sendJsonNoCors(res, 400, { error: message });
+    return true;
   }
 }

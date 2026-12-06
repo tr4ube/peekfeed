@@ -8,6 +8,11 @@ export interface SessionDescriptor {
   startedAt?: number;
   updatedAt?: number;
   sourceLocation: string;
+  /** Optional pinned device/inode identity verified via fstat on the open fd. */
+  pinnedDev?: number;
+  pinnedIno?: number;
+  /** Optional starting byte offset when resuming right after a bounded history read. */
+  startOffset?: number;
 }
 
 export interface PublisherAdapter {

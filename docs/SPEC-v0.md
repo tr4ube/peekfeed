@@ -45,7 +45,8 @@ Images cannot be scrubbed reliably by regex, so outgoing attachments use a 3-lev
 3. `auto_share`: serve images ephemerally from the host sidecar (TTL-bound, immediately revoked on stop/expiry, zero external cloud storage; blocked secret paths still dropped).
 
 ### D. Host UX & Admission
-- Host default surface: **terminal TUI** (with optional one-key Web preview), plus Agent-friendly `--json` CLI and Host Control API.
+- Zero-arg `peekfeed` opens the browser Shutter → Live Pill surface (`127.0.0.1` loopback-only); `peekfeed share` remains the terminal-first host surface.
+- Host default surface (`share`): **terminal TUI** (with optional one-key Web preview), plus Agent-friendly `--json` CLI and Host Control API.
 - Guest surface: single share link (live readable session + one-click "pass to my Agent" prompt via `/context.md` + Read-only MCP).
 - Admission mode: switchable live between `manual` (knock approval) and `auto` (instant admission).
 - TTL: presets (`30m` / `1h` / `4h`) plus custom freeform duration (e.g. `15m`, `90m`, `2h`).

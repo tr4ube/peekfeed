@@ -93,6 +93,9 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
+      pinnedDev: session.pinnedDev,
+      pinnedIno: session.pinnedIno,
+      startOffset: session.startOffset,
     });
     return tailer.start((line) => {
       seq += 1;

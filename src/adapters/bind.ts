@@ -193,6 +193,7 @@ function fileTailHasBindExecution(
   agent: DiscoveredAgentKind,
   nonce: string,
   maxScanBytes: number,
+  expectedIdentity?: { dev?: number; ino?: number },
 ): boolean {
   let fd: number | undefined;
   try {
@@ -200,7 +201,9 @@ function fileTailHasBindExecution(
     if (realpathSync(sourceLocation) !== sourceLocation) return false;
     fd = openSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size === 0) return false;
+    if (!stat.isFile() || stat.size === 0 || stat.nlink === 0) return false;
+    if (expectedIdentity?.dev !== undefined && stat.dev !== expectedIdentity.dev) return false;
+    if (expectedIdentity?.ino !== undefined && stat.ino !== expectedIdentity.ino) return false;
     const length = Math.min(stat.size, maxScanBytes);
     const start = stat.size - length;
     const buffer = Buffer.alloc(length);
@@ -222,6 +225,36 @@ function fileTailHasBindExecution(
       }
     }
   }
+}
+
+/**
+ * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
+ * Returns the single matching candidate, `undefined` when none match, or throws
+ * {@link AmbiguousBindNonceError} when more than one candidate matched.
+ */
+export function scanCandidatesForBindNonce<
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
+>(
+  nonce: string,
+  candidates: readonly T[],
+  maxScanBytes?: number,
+): T | undefined {
+  assertBindNonce(nonce);
+  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const matches = new Map<string, T>();
+  for (const candidate of candidates) {
+    if (
+      fileTailHasBindExecution(candidate.sourceLocation, candidate.agent, nonce, scanBytes, {
+        dev: candidate.dev,
+        ino: candidate.ino,
+      })
+    ) {
+      matches.set(candidate.sourceLocation, candidate);
+    }
+  }
+  if (matches.size > 1) throw new AmbiguousBindNonceError();
+  const [match] = matches.values();
+  return match;
 }
 
 /**

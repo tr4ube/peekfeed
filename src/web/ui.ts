@@ -1770,7 +1770,21 @@ export function renderHostUiHtml(options: { hostToken: string; shareUrl: string 
   <script>
 ${BROWSER_MARKDOWN_SCRIPT}
 ${SHARED_VIEWER_JS}
-    const hostToken = document.body.dataset.hostToken;
+    const hostToken = (() => {
+      const fromData = document.body.dataset.hostToken || "";
+      if (fromData) return fromData;
+      try {
+        const rawHash = window.location.hash ? window.location.hash.slice(1) : "";
+        const params = new URLSearchParams(rawHash);
+        const tok = params.get("token") || "";
+        if (tok && typeof history !== "undefined" && typeof history.replaceState === "function") {
+          history.replaceState(null, "", window.location.pathname || "/host");
+        }
+        return tok;
+      } catch {
+        return "";
+      }
+    })();
     const fallbackShareUrl = document.body.dataset.shareUrl;
     const headers = { "Authorization": "Bearer " + hostToken, "Content-Type": "application/json" };
     let latestShareUrl = fallbackShareUrl;
@@ -2052,12 +2066,16 @@ ${SHARED_VIEWER_JS}
         const att = ev && ev.payload && ev.payload.attachments ? ev.payload.attachments[Number(parts[1])] : null;
         if (!att || !att.id) return;
         const img = document.createElement("img");
-        img.src = "/api/host/attachments/" + encodeURIComponent(att.id) + "?token=" + encodeURIComponent(hostToken || "");
         img.alt = String(att.summary || att.name || "");
         img.style.maxWidth = "100%";
         img.style.borderRadius = "10px";
         img.style.border = "1px solid var(--line-strong)";
         slot.appendChild(img);
+        fetch("/api/host/attachments/" + encodeURIComponent(att.id), {
+          headers: { "Authorization": "Bearer " + hostToken },
+        }).then((r) => (r.ok ? r.blob() : null)).then((blob) => {
+          if (blob) img.src = URL.createObjectURL(blob);
+        }).catch(() => {});
       });
     }
 

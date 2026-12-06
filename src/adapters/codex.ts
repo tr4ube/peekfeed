@@ -417,6 +417,9 @@ export class CodexCliAdapter implements PublisherAdapter {
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
+      pinnedDev: session.pinnedDev,
+      pinnedIno: session.pinnedIno,
+      startOffset: session.startOffset,
     });
     return tailer.start((line) => {
       for (const ev of parser.parseLine(line)) {

@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
@@ -27,6 +28,10 @@ import {
 } from "./mcp/publisher-server.ts";
 import { RemoteHttpStreamClient, serveMcpOverStdio } from "./mcp/server.ts";
 import { loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
+import {
+  defaultLauncherControlFilePath,
+  readLauncherControlFile,
+} from "./server/control-file.ts";
 import {
   DEFAULT_HOST_FILE,
   publishHostMetadata,
@@ -97,6 +102,30 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   }
 
   return { command, positionals, flags };
+}
+
+function openBrowserUrl(url: string): void {
+  try {
+    let cmd: string;
+    let args: string[];
+    if (process.platform === "darwin") {
+      cmd = "open";
+      args = [url];
+    } else if (process.platform === "win32") {
+      cmd = "cmd";
+      args = ["/c", "start", "", url];
+    } else {
+      cmd = "xdg-open";
+      args = [url];
+    }
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+    child.on("error", () => {
+      // Fall back quietly to the printed URL when no browser opener is available.
+    });
+    child.unref();
+  } catch {
+    // Printed URL remains available as fallback.
+  }
 }
 
 function getStringFlag(
@@ -424,14 +453,27 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     workspaceRoot: redactionWorkspace,
   });
 
-  const sidecar = new PeekfeedSidecarServer({
+  // Physical L1/L2 split (Host UX v3 §3):
+  // - L2 (guestSidecar, listenerMode: "guest_only") is the ONLY port ever exposed to a tunnel.
+  // - L1 (hostServer, 127.0.0.1:0, NEVER tunneled) serves /host, /api/host/*, ingest, and host.json.
+  const guestSidecar = new PeekfeedSidecarServer({
     session,
     port,
     hostToken,
-    t3ThreadId: t3Push ? threadId : undefined,
+    listenerMode: "guest_only",
   });
-  const started = await sidecar.start();
-  const ingestUrl = `${started.localUrl}/api/host/ingest`;
+  const hostServer = new PeekfeedSidecarServer({
+    session,
+    port: 0,
+    hostToken,
+    t3ThreadId: t3Push ? threadId : undefined,
+    listenerMode: "combined",
+    guestSidecar,
+  });
+  const guestStarted = await guestSidecar.start();
+  const hostStarted = await hostServer.start();
+  hostServer.setPublicBaseUrl(guestStarted.localUrl);
+  const ingestUrl = `${hostStarted.localUrl}/api/host/ingest`;
   const t3IngestUrl = `${ingestUrl}/t3`;
 
   let transportHandle: TransportHandle | undefined;
@@ -440,16 +482,17 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   const cleanupResources = async () => {
     removeHostMetadata?.();
-    session.stop();
+    guestSidecar.stopAndTerminate("stream_stopped");
+    hostServer.stopAndTerminate("stream_stopped");
     await Promise.allSettled(adapterStops.map((stop) => Promise.resolve().then(() => stop())));
     await transportHandle?.close();
-    await sidecar.close();
+    await Promise.allSettled([guestSidecar.close(), hostServer.close()]);
   };
 
   try {
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
-      transportHandle = await adapter.start({ localPort: started.port, streamId: session.id });
+      transportHandle = await adapter.start({ localPort: guestStarted.port, streamId: session.id });
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
       // Never auto-execute cloudflared from an untrusted target --workspace directory.
       let binaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
@@ -462,14 +505,20 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       const adapter = new CloudflareTunnelAdapter({
         binaryPath,
         workspaceDir: TRUSTED_PEEKFEED_ROOT,
+        expectedLocalPort: guestStarted.port,
       });
-      transportHandle = await adapter.start({ localPort: started.port, streamId: session.id });
+      transportHandle = await adapter.start({
+        localPort: guestStarted.port,
+        streamId: session.id,
+        expectedLocalPort: guestStarted.port,
+      });
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
     }
 
     if (transportHandle) {
-      sidecar.setPublicBaseUrl(transportHandle.publicUrl);
+      guestSidecar.setPublicBaseUrl(transportHandle.publicUrl);
+      hostServer.setPublicBaseUrl(transportHandle.publicUrl);
     }
 
     const reportAdapterError = (err: Error) => {
@@ -553,11 +602,11 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       adapterStops.push(stopSensor);
     }
     removeHostMetadata = publishHostMetadata({
-      localUrl: started.localUrl,
-      hostToken: sidecar.hostToken,
+      localUrl: hostStarted.localUrl,
+      hostToken: hostServer.hostToken,
       ingestUrl,
       t3IngestUrl,
-      shareUrl: sidecar.shareUrl,
+      shareUrl: guestSidecar.shareUrl,
       startedAt: now,
     });
   } catch (err) {
@@ -565,7 +614,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     throw err;
   }
 
-  const shareUrl = sidecar.shareUrl;
+  const shareUrl = guestSidecar.shareUrl;
 
   if (agent !== "t3" && !sessionPath && isDemo) {
     const demoEvents: RawAgentEvent[] = [
@@ -654,13 +703,14 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     console.log(
       JSON.stringify({
         shareUrl,
-        localUrl: started.localUrl,
+        localUrl: hostStarted.localUrl,
+        guestLocalUrl: guestStarted.localUrl,
         tunnelActive: Boolean(transportHandle),
         contextUrl,
         ...(includeHostToken
-          ? { hostUiUrl: started.hostUiUrl, hostToken: sidecar.hostToken }
+          ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
           : {}),
-        hostControlUrl: `${started.localUrl}/api/host`,
+        hostControlUrl: `${hostStarted.localUrl}/api/host`,
         ingestUrl,
         t3IngestUrl,
         hostMetaPath: DEFAULT_HOST_FILE,
@@ -682,7 +732,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     const tui = new HostTerminalTui({
       session,
       shareUrl,
-      hostUiUrl: started.hostUiUrl,
+      hostUiUrl: hostStarted.hostUiUrl,
       onStop: shutdown,
     });
     stopTui = tui.start();
@@ -691,7 +741,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   console.log(`\npeekfeed sidecar running!`);
   console.log(`  Guest Share URL : ${shareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
-  console.log(`  Host Preview UI : ${started.hostUiUrl} (local only)`);
+  console.log(`  Host Preview UI : ${hostStarted.hostUiUrl} (local only)`);
   console.log(`  Admission       : ${admissionMode}`);
   console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
   console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
@@ -860,12 +910,68 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
   const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
   const portFlag = getStringFlag(flags, "port");
   const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const controlFileFlag = getStringFlag(flags, "control-file");
+  const controlFilePath = controlFileFlag ? resolve(controlFileFlag) : defaultLauncherControlFilePath(workspaceDir);
   const jsonOutput = flags.json === true;
   // Never auto-execute cloudflared from an untrusted --workspace directory.
   const tunnelBinaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
+
+  // Re-entry path (Host UX v3 §4): if a live launcher daemon already owns this workspace,
+  // mint a fresh 60s #bootstrap=<tok> URL into the existing Live Pill without stopping the share.
+  const existing = readLauncherControlFile(controlFilePath);
+  if (existing && (port === 0 || existing.port === port)) {
+    try {
+      const reentryRes = await fetch(`${existing.localUrl}/api/launcher/reentry`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${existing.controlSecret}`,
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(2000),
+      });
+      if (reentryRes.ok) {
+        const data = (await reentryRes.json()) as {
+          launcherUrl: string;
+          expiresAt: number;
+          activeShareId: string | null;
+        };
+        if (jsonOutput) {
+          console.log(
+            JSON.stringify({
+              reentry: true,
+              pickerUrl: data.launcherUrl,
+              launcherUrl: data.launcherUrl,
+              localUrl: existing.localUrl,
+              port: existing.port,
+              activeShareId: data.activeShareId,
+              expiresAt: data.expiresAt,
+              workspaceDir: basename(workspaceDir),
+              tunnelAvailable: Boolean(tunnelBinaryPath),
+            }),
+          );
+        } else {
+          if (process.stdout.isTTY && flags["no-open"] !== true) {
+            openBrowserUrl(data.launcherUrl);
+          }
+          console.log(`\npeekfeed — Re-entering existing Shutter (127.0.0.1 only)`);
+          console.log(`  Open in browser: ${data.launcherUrl}`);
+          console.log(`  Workspace:       ${basename(workspaceDir)}`);
+          if (data.activeShareId) {
+            console.log(`  Active share:    ${data.activeShareId} (untouched)`);
+          }
+          console.log("");
+        }
+        return;
+      }
+    } catch {
+      // Stale or unreachable daemon — fall through to start a fresh launcher.
+    }
+  }
+
   const launcher = new PeekfeedLauncherServer({
     workspaceDir,
     port,
+    controlFilePath,
     tunnelBinaryPath,
     discoverOptions: {
       workspaceDir,
@@ -879,6 +985,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
   if (jsonOutput) {
     console.log(
       JSON.stringify({
+        reentry: false,
         pickerUrl: started.launcherUrl,
         launcherUrl: started.launcherUrl,
         localUrl: started.localUrl,
@@ -888,7 +995,10 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
       }),
     );
   } else {
-    console.log(`\npeekfeed — Local Session Picker (127.0.0.1 only)`);
+    if (process.stdout.isTTY && flags["no-open"] !== true) {
+      openBrowserUrl(started.launcherUrl);
+    }
+    console.log(`\npeekfeed — Host Shutter (127.0.0.1 only)`);
     console.log(`  Open in browser: ${started.launcherUrl}`);
     console.log(`  Workspace:       ${basename(workspaceDir)}`);
     console.log(`  Online tunnel:   ${tunnelBinaryPath ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);

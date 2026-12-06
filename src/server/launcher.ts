@@ -1,49 +1,128 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AntigravityTranscriptAdapter } from "../adapters/antigravity.ts";
-import { ClaudeCodeAdapter } from "../adapters/claude.ts";
-import { CodexCliAdapter } from "../adapters/codex.ts";
+import { AntigravitySessionParser } from "../adapters/antigravity.ts";
 import {
+  AmbiguousBindNonceError,
+  formatBindCommand,
+  generateBindNonce,
+  scanCandidatesForBindNonce,
+} from "../adapters/bind.ts";
+import { ClaudeSessionParser } from "../adapters/claude.ts";
+import { CodexSessionParser } from "../adapters/codex.ts";
+import { DirectoryConsentStore } from "../adapters/consents.ts";
+import {
+  analyzeDiscoveredSessions,
   discoverSessions,
+  resolveExplicitSourcePath,
+  type DiscoveredAgentKind,
   type DiscoveredSession,
   type DiscoverSessionsOptions,
 } from "../adapters/discover.ts";
-import { GenericJsonlAdapter } from "../adapters/generic.ts";
-import type { PublisherAdapter } from "../adapters/types.ts";
+import { isWithin, verifyEventWorkspaceContainment } from "../adapters/drift-guard.ts";
+import { parseGenericEventLine } from "../adapters/generic.ts";
+import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
+import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
-import type { AdmissionMode, DisclosureLevel, StreamFreshness } from "../core/model.ts";
+import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
 import { SharedStreamSession } from "../core/stream.ts";
 import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
 import type { TransportHandle } from "../transport/types.ts";
 import { formatDiscordShareMessage } from "../web/discord.ts";
+import type { LauncherPickerUiOptions } from "../web/picker-ui.ts";
+import {
+  defaultLauncherControlFilePath,
+  writeLauncherControlFile,
+} from "./control-file.ts";
 import { DEFAULT_HOST_FILE, publishHostMetadata } from "./host-meta.ts";
-import { parseFlexibleDurationMs, PeekfeedSidecarServer } from "./http.ts";
+import {
+  handleHostControlRoute,
+  parseFlexibleDurationMs,
+  PeekfeedSidecarServer,
+} from "./http.ts";
 
 const TRUSTED_PEEKFEED_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+const HOST = "127.0.0.1";
+const MAX_BODY_BYTES = 64 * 1024;
+const MAX_T3_INGEST_BYTES = 4 * 1024 * 1024;
+const BOOTSTRAP_TTL_MS = 60_000;
+const BOOTSTRAP_MAX_FAILURES = 5;
+const SESSION_BEARER_TTL_MS = 15 * 60_000;
+const PIN_TTL_MS = 10 * 60_000;
+const MAX_PIN_GENERATIONS = 3;
+const PREVIEW_TTL_MS = 5 * 60_000;
+const MAX_PREVIEW_BYTES = 8 * 1024 * 1024;
+const BIND_TTL_MS = 60_000;
+const COMPLETED_START_TTL_MS = 5 * 60_000;
+const MAX_COMPLETED_STARTS = 32;
+const VERIFY_PUBLIC_ATTEMPTS = 3;
+const DEFAULT_VERIFY_RETRY_DELAY_MS = 2_000;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_EVENT_KINDS = new Set([
+  "goal_update",
+  "tool_call",
+  "file_change",
+  "message",
+  "subagent_event",
+]);
+
+export interface LauncherTunnelFactoryOptions {
+  localPort: number;
+  streamId: string;
+  expectedLocalPort: number;
+}
 
 export interface LauncherServerOptions {
   workspaceDir: string;
   port?: number;
   host?: string;
-  launcherToken?: string;
   discoverOptions?: DiscoverSessionsOptions;
-  renderHtml: (opts: { launcherToken: string; workspaceName: string; tunnelAvailable: boolean }) => string;
+  renderHtml: (opts: LauncherPickerUiOptions) => string;
   tunnelBinaryPath?: string;
+  /** Optional consent store override (tests pass a temp configDir). */
+  consentStore?: DirectoryConsentStore;
+  consentConfigDir?: string;
+  /** Optional daemon control file path override (tests pass a temp path). */
+  controlFilePath?: string;
+  /** Disable writing the daemon control file (default: false — always written). */
+  disableControlFile?: boolean;
+  /** Optional tunnel factory override for deterministic synthetic tests. */
+  tunnelFactory?: (opts: LauncherTunnelFactoryOptions) => Promise<TransportHandle>;
+  /** Optional fetch override for verifying `GET <publicUrl>/api/info` in tests. */
+  publicInfoFetcher?: (url: string, init?: RequestInit) => Promise<Response>;
+  /** Optional delay between public `/api/info` verification retries (default 2000ms). */
+  verifyRetryDelayMs?: number;
+  /** Optional override for bootstrap token TTL in ms (default 60_000). */
+  bootstrapTtlMs?: number;
+  /** Optional override for max history preview byte limit (default 8 MiB). */
+  maxPreviewBytes?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
 
+export interface PendingKnockSummary {
+  id: string;
+  guestId: string;
+  name: string;
+  displayName: string;
+  agentName?: string;
+  knockedAt: number;
+}
+
 export interface ActiveShareSummary {
+  shareId: string;
   shareUrl: string;
   localUrl: string;
   hostUiUrl: string;
   contextUrl: string;
-  discordShareText: string;
+  scope: "online" | "local";
+  discordShareText: string | null;
   admissionMode: AdmissionMode;
   disclosureLevel: DisclosureLevel;
   tunnelActive: boolean;
@@ -54,48 +133,142 @@ export interface ActiveShareSummary {
   ingestUrl: string;
   hostMetaPath?: string;
   freshness?: StreamFreshness;
+  pendingKnocks: PendingKnockSummary[];
+  redactionCount: number;
+  paused: boolean;
+  pauseReason: "workspace_drift" | "source_lost" | null;
 }
 
-type LaunchTarget =
-  | { kind: "discovered"; id: string }
+export type LaunchTarget =
+  | { kind: "discovered"; pin: string; id?: string }
   | { kind: "workspace_live"; title?: string; includePaths?: boolean }
   | { kind: "t3_ingest"; title?: string }
   | { kind: "demo" };
 
 interface StartRequest {
+  clientRequestId: string;
   target: LaunchTarget;
   level: DisclosureLevel;
   admissionMode: AdmissionMode;
   ttlMs: number;
   online: boolean;
   shareAll: boolean;
+  previewId?: string;
+  fingerprint: string;
+}
+
+interface PinnedCandidate {
+  pin: string;
+  identityHash: string;
+  snapshotId: string;
+  createdAt: number;
+  session: DiscoveredSession;
+}
+
+interface SnapshotGeneration {
+  snapshotId: string;
+  signature: string;
+  createdAt: number;
+  entries: Map<string, PinnedCandidate>;
+  ambiguousPins: string[];
+}
+
+interface StoredPreview {
+  previewId: string;
+  pin: string;
+  disclosure: DisclosureLevel;
+  expiresAt: number;
+  maxByteOffset: number;
+  maxEventCount: number;
+}
+
+interface ActiveBindRecord {
+  nonce: string;
+  command: string;
+  candidates: PinnedCandidate[];
+  expiresAt: number;
 }
 
 interface RunningShare {
+  shareId: string;
   sidecar: PeekfeedSidecarServer;
+  hostToken: string;
+  t3IngestState: T3IngestState;
   agent: string;
+  sourceLocation?: string;
+  canonicalWorkspaceRoot: string;
   transport?: TransportHandle;
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => void;
   hostMetaPath?: string;
+  paused: boolean;
+  pauseReason: "workspace_drift" | "source_lost" | null;
 }
 
-interface LauncherAddress {
+export interface LauncherAddress {
   port: number;
   localUrl: string;
   launcherUrl: string;
+  bootstrapToken: string;
+  controlFilePath?: string;
 }
 
-class BadRequest extends Error {}
+class HttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
 
-const HOST = "127.0.0.1";
-const MAX_BODY_BYTES = 16 * 1024;
-const PROXY_HEADERS = ["cf-connecting-ip", "cf-ray", "x-forwarded-for"];
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
 
-function isLocalRequest(req: IncomingMessage): boolean {
-  return req.socket.remoteAddress === HOST &&
-    /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.host ?? "") &&
-    PROXY_HEADERS.every((header) => req.headers[header] === undefined);
+function sha256Buf(input: string): Buffer {
+  return createHash("sha256").update(input, "utf8").digest();
+}
+
+function safeHashEqual(candidate: string | undefined, expectedHash: Buffer | undefined): boolean {
+  if (!candidate || !expectedHash) return false;
+  const candidateHash = sha256Buf(candidate);
+  return candidateHash.length === expectedHash.length && timingSafeEqual(candidateHash, expectedHash);
+}
+
+function hasProxyHeaders(req: IncomingMessage): boolean {
+  for (const key of Object.keys(req.headers)) {
+    const lower = key.toLowerCase();
+    if (
+      lower === "forwarded" ||
+      lower === "via" ||
+      lower === "x-real-ip" ||
+      lower.startsWith("x-forwarded-") ||
+      lower.startsWith("cf-")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isJsonContentType(req: IncomingMessage): boolean {
+  const ct = req.headers["content-type"];
+  if (typeof ct !== "string") return false;
+  const mediaType = ct.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
+function checkSecFetchSite(req: IncomingMessage): boolean {
+  const header = req.headers["sec-fetch-site"];
+  if (header === undefined) return true;
+  if (typeof header !== "string") return false;
+  return header.trim().toLowerCase() === "same-origin";
+}
+
+function extractBearer(req: IncomingMessage): string | undefined {
+  const auth = req.headers.authorization;
+  if (typeof auth !== "string") return undefined;
+  const match = /^Bearer +(\S+)$/i.exec(auth.trim());
+  return match?.[1];
 }
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
@@ -107,36 +280,55 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
   }
+  return undefined;
 }
 
-async function readStartRequest(req: IncomingMessage): Promise<StartRequest> {
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const text = await new Promise<string>((resolveBody, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         chunks.length = 0;
-        reject(new BadRequest("Request body too large"));
+        reject(new HttpError(413, "Request body too large"));
         return;
       }
       chunks.push(chunk);
     });
     req.once("end", () => resolveBody(Buffer.concat(chunks).toString("utf8")));
-    req.once("aborted", () => reject(new BadRequest("Request body aborted")));
+    req.once("aborted", () => reject(new HttpError(400, "Request body aborted")));
     req.once("error", reject);
   });
 
-  let body: Record<string, unknown> | undefined;
+  if (!text.trim()) return {};
   try {
-    body = asRecord(JSON.parse(text));
+    const parsed = asRecord(JSON.parse(text));
+    if (!parsed) throw new Error("Expected JSON object");
+    return parsed;
   } catch {
-    throw new BadRequest("Invalid JSON body");
+    throw new HttpError(400, "Invalid JSON body");
   }
-  const target = asRecord(body?.target);
+}
+
+function parseStartBody(body: Record<string, unknown>): StartRequest {
+  const rawReqId = body.clientRequestId;
+  if (typeof rawReqId !== "string" || !UUID_RE.test(rawReqId.trim())) {
+    throw new HttpError(400, "clientRequestId must be a valid UUID");
+  }
+  const clientRequestId = rawReqId.trim().toLowerCase();
+
+  const target = asRecord(body.target);
   let validatedTarget: LaunchTarget;
-  if (target?.kind === "discovered" && typeof target.id === "string" && target.id) {
-    validatedTarget = { kind: "discovered", id: target.id };
+  if (target?.kind === "discovered") {
+    if (typeof target.pin !== "string" || !target.pin.trim()) {
+      throw new HttpError(400, "Discovered target requires a valid pin");
+    }
+    validatedTarget = {
+      kind: "discovered",
+      pin: target.pin.trim(),
+      ...(typeof target.id === "string" && target.id.trim() ? { id: target.id.trim() } : {}),
+    };
   } else if (
     target?.kind === "workspace_live" &&
     (target.title === undefined || typeof target.title === "string") &&
@@ -152,53 +344,175 @@ async function readStartRequest(req: IncomingMessage): Promise<StartRequest> {
   } else if (target?.kind === "demo") {
     validatedTarget = { kind: "demo" };
   } else {
-    throw new BadRequest("Invalid share target");
+    throw new HttpError(400, "Invalid share target");
   }
 
-  const { level = "activity_plus_chat", admissionMode = "auto", ttl = "4h", online = false, shareAll = true } = body!;
+  // Mandatory API-boundary safe defaults (Host UX v3 §2):
+  // level = "activity_plus_chat", admissionMode = "manual", ttl = "4h",
+  // online = false, shareAll = false (from_now).
+  const {
+    level = "activity_plus_chat",
+    admissionMode = "manual",
+    ttl = "4h",
+    online = false,
+    shareAll = false,
+    previewId,
+  } = body;
+
   if (level !== "activity_plus_chat" && level !== "chat_only" && level !== "activity_only") {
-    throw new BadRequest("Invalid disclosure level");
+    throw new HttpError(400, "Invalid disclosure level");
   }
   if (admissionMode !== "auto" && admissionMode !== "manual") {
-    throw new BadRequest("Invalid admission mode");
+    throw new HttpError(400, "Invalid admission mode");
   }
   if (typeof online !== "boolean" || typeof shareAll !== "boolean") {
-    throw new BadRequest("online and shareAll must be booleans");
+    throw new HttpError(400, "online and shareAll must be booleans");
+  }
+  if (shareAll && validatedTarget.kind !== "discovered") {
+    throw new HttpError(400, "History opt-in (shareAll) is only supported for previewed discovered transcripts");
+  }
+  if (previewId !== undefined && (typeof previewId !== "string" || !previewId.trim())) {
+    throw new HttpError(400, "previewId must be a non-empty string when provided");
   }
 
   let ttlMs: number;
   try {
     ttlMs = typeof ttl === "string" ? parseFlexibleDurationMs(ttl) : 0;
   } catch {
-    throw new BadRequest("Invalid TTL duration");
+    throw new HttpError(400, "Invalid TTL duration");
   }
   if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
-    throw new BadRequest("Invalid TTL duration");
+    throw new HttpError(400, "Invalid TTL duration");
   }
 
-  return { target: validatedTarget, level, admissionMode, ttlMs, online, shareAll };
+  const normalizedPreviewId = typeof previewId === "string" ? previewId.trim() : undefined;
+  const fingerprint = JSON.stringify({
+    target: validatedTarget,
+    level,
+    admissionMode,
+    ttlMs,
+    online,
+    shareAll,
+    previewId: normalizedPreviewId ?? null,
+  });
+
+  return {
+    clientRequestId,
+    target: validatedTarget,
+    level,
+    admissionMode,
+    ttlMs,
+    online,
+    shareAll,
+    previewId: normalizedPreviewId,
+    fingerprint,
+  };
 }
 
-function summarize({ sidecar, agent, transport, hostMetaPath }: RunningShare): ActiveShareSummary {
+function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAgentEvent[] {
+  if (agent === "claude") {
+    const parser = new ClaudeSessionParser();
+    return (line: string) => parser.parseLine(line);
+  }
+  if (agent === "codex") {
+    const parser = new CodexSessionParser();
+    return (line: string) => parser.parseLine(line);
+  }
+  if (agent === "antigravity") {
+    const parser = new AntigravitySessionParser();
+    return (line: string) => parser.parseLine(line);
+  }
+  let seq = 0;
+  return (line: string) => {
+    seq += 1;
+    const ev = parseGenericEventLine(line, seq);
+    return ev ? [ev] : [];
+  };
+}
+
+function checkRecordBatchContainment(
+  events: readonly RawAgentEvent[],
+  canonicalWorkspaceRoot: string,
+): { allowed: true } | { allowed: false; offendingPath: string } {
+  for (const ev of events) {
+    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
+    if (!check.allowed) {
+      return { allowed: false, offendingPath: check.offendingPath };
+    }
+  }
+  return { allowed: true };
+}
+
+function readBoundedFromOpenFd(fd: number, maxBytes: number): { raw: string; bytesRead: number } {
+  if (maxBytes <= 0) return { raw: "", bytesRead: 0 };
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const chunkSize = Math.min(64 * 1024, maxBytes);
+  while (total < maxBytes) {
+    const toRead = Math.min(chunkSize, maxBytes - total);
+    const buf = Buffer.alloc(toRead);
+    const n = readSync(fd, buf, 0, toRead, total);
+    if (n <= 0) break;
+    chunks.push(n === toRead ? buf : buf.subarray(0, n));
+    total += n;
+  }
+  return { raw: Buffer.concat(chunks, total).toString("utf8"), bytesRead: total };
+}
+
+function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return false;
+  }
+  const ev = candidate as Record<string, unknown>;
+  return (
+    typeof ev.id === "string" &&
+    ev.id.length > 0 &&
+    typeof ev.ts === "number" &&
+    Number.isFinite(ev.ts) &&
+    typeof ev.kind === "string" &&
+    VALID_EVENT_KINDS.has(ev.kind)
+  );
+}
+
+function summarizeShare(share: RunningShare, launcherLocalUrl: string): ActiveShareSummary {
+  const { sidecar, agent, transport, hostMetaPath, shareId, paused, pauseReason } = share;
   const status = sidecar.session.getHostPreviewStatus();
-  const { shareUrl, localUrl, hostUiUrl } = sidecar;
+  const tunnelActive = transport !== undefined;
+  const shareUrl = sidecar.shareUrl;
+  const localUrl = sidecar.localUrl;
   const contextUrl = `${shareUrl}/context.md`;
-  const ingestUrl = `${localUrl}/api/host/ingest`;
+  const ingestUrl = `${launcherLocalUrl}/api/host/ingest`;
+  const pendingKnocks: PendingKnockSummary[] = sidecar.session.listPendingKnocks().map((guest) => ({
+    id: guest.guestId,
+    guestId: guest.guestId,
+    name: guest.guestName,
+    displayName: guest.guestName,
+    agentName: guest.agentName,
+    knockedAt: guest.requestedAt,
+  }));
+  const redactionCount = sidecar.session
+    .getHostPreviewEvents()
+    .reduce((sum, event) => sum + (event.redactions?.count ?? 0), 0);
+
   return {
+    shareId,
     shareUrl,
     localUrl,
-    hostUiUrl,
+    hostUiUrl: launcherLocalUrl,
     contextUrl,
-    discordShareText: formatDiscordShareMessage({
-      shareUrl,
-      contextUrl,
-      goal: status.currentGoal,
-      admissionMode: status.admissionMode,
-      state: status.state,
-    }),
+    scope: tunnelActive ? "online" : "local",
+    discordShareText: tunnelActive
+      ? formatDiscordShareMessage({
+          shareUrl,
+          contextUrl,
+          goal: status.currentGoal,
+          admissionMode: status.admissionMode,
+          state: status.state,
+        })
+      : null,
     admissionMode: status.admissionMode,
     disclosureLevel: status.disclosure.level,
-    tunnelActive: transport !== undefined,
+    tunnelActive,
     title: status.title ?? "",
     agent,
     expiresAt: status.expiresAt,
@@ -206,30 +520,86 @@ function summarize({ sidecar, agent, transport, hostMetaPath }: RunningShare): A
     ingestUrl,
     hostMetaPath,
     freshness: status.freshness,
+    pendingKnocks,
+    redactionCount,
+    paused,
+    pauseReason,
   };
 }
 
-async function disposeShare({ sidecar, transport, stopAdapter, removeHostMetadata }: RunningShare): Promise<void> {
-  removeHostMetadata?.();
-  sidecar.session.stop();
+async function disposeShare(
+  share: RunningShare,
+  opts: { removeHostMeta?: boolean; terminateReason?: string } = {},
+): Promise<void> {
+  if (opts.removeHostMeta !== false) {
+    share.removeHostMetadata?.();
+  }
+  share.sidecar.stopAndTerminate(opts.terminateReason ?? "stream_stopped");
   await Promise.allSettled([
-    Promise.resolve().then(() => stopAdapter?.()),
-    Promise.resolve().then(() => transport?.close()),
-    sidecar.close(),
+    Promise.resolve().then(() => share.stopAdapter?.()),
+    Promise.resolve().then(() => share.transport?.close()),
+    share.sidecar.close(),
   ]);
 }
 
+function canonicalDir(dirPath: string): string {
+  try {
+    return realpathSync.native(resolve(dirPath));
+  } catch {
+    return resolve(dirPath);
+  }
+}
+
 export class PeekfeedLauncherServer {
-  readonly launcherToken: string;
+  readonly controlSecret: string;
   private readonly workspaceDir: string;
+  private readonly canonicalWorkspaceDir: string;
   private readonly options: LauncherServerOptions;
+  private readonly consentStore: DirectoryConsentStore;
+  private readonly pinSecret: Buffer;
+  private readonly bootstrapTtlMs: number;
+  private readonly verifyRetryDelayMs: number;
+  private readonly maxPreviewBytes: number;
+
   private server?: Server;
   private boundPort = 0;
   private listening?: Promise<LauncherAddress>;
   private closing?: Promise<void>;
   private operation: Promise<unknown> = Promise.resolve();
   private lifecycleTimer?: ReturnType<typeof setInterval>;
-  private discovered = new Map<string, DiscoveredSession>();
+  private removeControlFile?: () => void;
+  private controlFilePath?: string;
+
+  // Bootstrap & sliding session bearer state (never embedded in HTML or cookies)
+  private activeBootstrapHash?: Buffer;
+  private activeBootstrapExpiresAt = 0;
+  private activeBootstrapUsed = false;
+  private bootstrapFailures = 0;
+  private initialBootstrapToken = "";
+
+  private activeSessionBearerHash?: Buffer;
+  private activeSessionBearerExpiresAt = 0;
+
+  // Source pinning (last 3 generations, 10m TTL) + explicit pasted paths
+  private snapshotGenerations: SnapshotGeneration[] = [];
+  private explicitPins = new Map<string, PinnedCandidate>();
+
+  // History previews (5m TTL) & Nonce binds (60s TTL)
+  private previews = new Map<string, StoredPreview>();
+  private activeBinds = new Map<string, ActiveBindRecord>();
+
+  // Prepare-then-swap idempotency & revocation cancellation tracking
+  private inFlightStart?: {
+    clientRequestId: string;
+    fingerprint: string;
+    sourceLocation?: string;
+    agent?: string;
+    cancelledByRevoke: boolean;
+    promise: Promise<ActiveShareSummary>;
+  };
+  private completedStarts = new Map<string, { fingerprint: string; summary: ActiveShareSummary; at: number }>();
+
+  // Committed active share
   private active?: RunningShare;
 
   constructor(options: LauncherServerOptions) {
@@ -238,8 +608,15 @@ export class PeekfeedLauncherServer {
     }
     this.options = options;
     this.workspaceDir = resolve(options.workspaceDir);
-    this.launcherToken = options.launcherToken ?? randomBytes(24).toString("hex");
-    if (!this.launcherToken.trim()) throw new Error("Launcher token must be nonempty");
+    this.canonicalWorkspaceDir = canonicalDir(this.workspaceDir);
+    this.consentStore =
+      options.consentStore ?? new DirectoryConsentStore({ configDir: options.consentConfigDir });
+    this.controlSecret = randomBytes(32).toString("hex");
+    this.pinSecret = randomBytes(32);
+    this.bootstrapTtlMs = options.bootstrapTtlMs ?? BOOTSTRAP_TTL_MS;
+    this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
+    this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
+    this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
 
   get localUrl(): string {
@@ -247,7 +624,35 @@ export class PeekfeedLauncherServer {
   }
 
   get launcherUrl(): string {
-    return `${this.localUrl}/?token=${encodeURIComponent(this.launcherToken)}`;
+    return `${this.localUrl}/#bootstrap=${encodeURIComponent(this.initialBootstrapToken)}`;
+  }
+
+  private mintBootstrapToken(): { token: string; expiresAt: number } {
+    const token = randomBytes(32).toString("hex");
+    const expiresAt = Date.now() + this.bootstrapTtlMs;
+    this.activeBootstrapHash = sha256Buf(token);
+    this.activeBootstrapExpiresAt = expiresAt;
+    this.activeBootstrapUsed = false;
+    this.bootstrapFailures = 0;
+    return { token, expiresAt };
+  }
+
+  private mintSessionBearer(): { sessionBearer: string; expiresAt: number } {
+    const sessionBearer = randomBytes(32).toString("hex");
+    const expiresAt = Date.now() + SESSION_BEARER_TTL_MS;
+    this.activeSessionBearerHash = sha256Buf(sessionBearer);
+    this.activeSessionBearerExpiresAt = expiresAt;
+    return { sessionBearer, expiresAt };
+  }
+
+  private isValidSessionBearer(token: string | undefined): boolean {
+    if (!token || !this.activeSessionBearerHash) return false;
+    if (Date.now() > this.activeSessionBearerExpiresAt) {
+      this.activeSessionBearerHash = undefined;
+      this.activeSessionBearerExpiresAt = 0;
+      return false;
+    }
+    return safeHashEqual(token, this.activeSessionBearerHash);
   }
 
   start(): Promise<LauncherAddress> {
@@ -269,13 +674,41 @@ export class PeekfeedLauncherServer {
           return;
         }
         this.boundPort = address.port;
+        this.activeBootstrapExpiresAt = Date.now() + this.bootstrapTtlMs;
+
+        if (!this.options.disableControlFile) {
+          try {
+            const path = this.options.controlFilePath ?? defaultLauncherControlFilePath(this.workspaceDir);
+            this.removeControlFile = writeLauncherControlFile(path, {
+              pid: process.pid,
+              port: this.boundPort,
+              localUrl: this.localUrl,
+              controlSecret: this.controlSecret,
+              workspaceDir: this.canonicalWorkspaceDir,
+              startedAt: Date.now(),
+            });
+            this.controlFilePath = path;
+          } catch (err) {
+            server.close();
+            reject(err instanceof Error ? err : new Error(String(err)));
+            return;
+          }
+        }
+
         this.lifecycleTimer = setInterval(() => {
           if (this.active && this.active.sidecar.session.getState() !== "active") {
             void this.runExclusive(() => this.stopInactiveShare());
           }
         }, 1000);
         this.lifecycleTimer.unref?.();
-        resolveAddress({ port: this.boundPort, localUrl: this.localUrl, launcherUrl: this.launcherUrl });
+
+        resolveAddress({
+          port: this.boundPort,
+          localUrl: this.localUrl,
+          launcherUrl: this.launcherUrl,
+          bootstrapToken: this.initialBootstrapToken,
+          controlFilePath: this.controlFilePath,
+        });
       });
     }).catch((error) => {
       this.listening = undefined;
@@ -293,6 +726,8 @@ export class PeekfeedLauncherServer {
   private async shutdown(): Promise<void> {
     await this.listening?.catch(() => undefined);
     clearInterval(this.lifecycleTimer);
+    this.removeControlFile?.();
+    this.removeControlFile = undefined;
     const closingServer = new Promise<void>((done) => {
       if (!this.server) {
         done();
@@ -320,17 +755,261 @@ export class PeekfeedLauncherServer {
     });
   }
 
-  private async refreshSessions(): Promise<DiscoveredSession[]> {
-    const sessions = await discoverSessions({ ...this.options.discoverOptions, workspaceDir: this.workspaceDir });
-    this.discovered = new Map(sessions.map((session) => [session.id, session]));
-    return sessions;
+  private computeIdentityHash(session: DiscoveredSession): string {
+    const payload = [
+      session.agent,
+      session.sourceLocation,
+      String(session.dev ?? ""),
+      String(session.ino ?? ""),
+      session.resolvedWorkspaceDir ?? "",
+      String(session.wsDev ?? ""),
+      String(session.wsIno ?? ""),
+    ].join("|");
+    return createHmac("sha256", this.pinSecret).update(payload).digest("hex").slice(0, 24);
+  }
+
+  private computePin(snapshotId: string, session: DiscoveredSession): string {
+    const payload = [
+      snapshotId,
+      session.agent,
+      session.sourceLocation,
+      String(session.dev ?? ""),
+      String(session.ino ?? ""),
+      session.resolvedWorkspaceDir ?? "",
+      String(session.wsDev ?? ""),
+      String(session.wsIno ?? ""),
+    ].join("|");
+    return createHmac("sha256", this.pinSecret).update(payload).digest("hex").slice(0, 32);
+  }
+
+  private pruneExpiredState(now = Date.now()): void {
+    this.snapshotGenerations = this.snapshotGenerations
+      .filter((gen) => now - gen.createdAt <= PIN_TTL_MS)
+      .slice(-MAX_PIN_GENERATIONS);
+
+    for (const [pin, entry] of this.explicitPins) {
+      if (now - entry.createdAt > PIN_TTL_MS) {
+        this.explicitPins.delete(pin);
+      }
+    }
+    for (const [id, preview] of this.previews) {
+      if (preview.expiresAt <= now) {
+        this.previews.delete(id);
+      }
+    }
+    for (const [nonce, bind] of this.activeBinds) {
+      if (bind.expiresAt <= now) {
+        this.activeBinds.delete(nonce);
+      }
+    }
+    for (const [reqId, completed] of this.completedStarts) {
+      if (now - completed.at > COMPLETED_START_TTL_MS) {
+        this.completedStarts.delete(reqId);
+      }
+    }
+  }
+
+  private sanitizeSessionForClient(session: DiscoveredSession, pin: string, identityHash: string) {
+    const scrub = (value: string) =>
+      scrubSecretsAndPii(value.replaceAll(session.sourceLocation, "[REDACTED:PATH]"), {
+        workspaceRoot: this.workspaceDir,
+      }).text;
+    return {
+      id: session.id,
+      pin,
+      identityHash,
+      shortId: `sess_${session.id.slice(0, 6)}`,
+      agent: session.agent,
+      title: scrub(session.title),
+      updatedAt: session.updatedAt,
+      matchesWorkspace: session.matchesWorkspace,
+      resolvable: session.resolvable ?? Boolean(session.resolvedWorkspaceDir),
+      branch: session.branch === undefined ? undefined : scrub(session.branch),
+      workspaceHint: session.workspaceHint === undefined ? undefined : scrub(session.workspaceHint),
+    };
+  }
+
+  private async refreshSessionsSnapshot() {
+    this.pruneExpiredState();
+    const rawSessions = await discoverSessions({
+      ...this.options.discoverOptions,
+      workspaceDir: this.workspaceDir,
+      consentStore: this.consentStore,
+    });
+    const analyzed = analyzeDiscoveredSessions(rawSessions);
+    const now = Date.now();
+
+    const identities = analyzed.sessions.map((s) => this.computeIdentityHash(s));
+    const signature = JSON.stringify({
+      identities: [...identities].sort(),
+      ambiguous: analyzed.ambiguous,
+      ambiguousIds: [...analyzed.ambiguousIds].sort(),
+      focusId: analyzed.focusId,
+    });
+
+    const latest = this.snapshotGenerations[this.snapshotGenerations.length - 1];
+    const reuseLatest =
+      latest !== undefined &&
+      latest.signature === signature &&
+      now - latest.createdAt <= PIN_TTL_MS;
+
+    const snapshotId = reuseLatest ? latest.snapshotId : randomBytes(8).toString("hex");
+    const entries = new Map<string, PinnedCandidate>();
+    const idToPin = new Map<string, string>();
+
+    const clientSessions = analyzed.sessions.map((session, idx) => {
+      const identityHash = identities[idx]!;
+      const pin = this.computePin(snapshotId, session);
+      entries.set(pin, { pin, identityHash, snapshotId, createdAt: now, session });
+      idToPin.set(session.id, pin);
+      return this.sanitizeSessionForClient(session, pin, identityHash);
+    });
+
+    const ambiguousPins = analyzed.ambiguousIds
+      .map((id) => idToPin.get(id))
+      .filter((pin): pin is string => Boolean(pin));
+    const focus = analyzed.focusId ? (idToPin.get(analyzed.focusId) ?? null) : null;
+
+    if (reuseLatest) {
+      latest.entries = entries;
+      latest.ambiguousPins = ambiguousPins;
+    } else {
+      this.snapshotGenerations.push({
+        snapshotId,
+        signature,
+        createdAt: now,
+        entries,
+        ambiguousPins,
+      });
+      if (this.snapshotGenerations.length > MAX_PIN_GENERATIONS) {
+        this.snapshotGenerations = this.snapshotGenerations.slice(-MAX_PIN_GENERATIONS);
+      }
+    }
+
+    return {
+      snapshotId,
+      sessions: clientSessions,
+      ambiguous: analyzed.ambiguous,
+      ambiguousPins,
+      focus,
+    };
+  }
+
+  private lookupPin(pin: string): PinnedCandidate {
+    this.pruneExpiredState();
+    for (let i = this.snapshotGenerations.length - 1; i >= 0; i -= 1) {
+      const found = this.snapshotGenerations[i]!.entries.get(pin);
+      if (found) return found;
+    }
+    const explicit = this.explicitPins.get(pin);
+    if (explicit) return explicit;
+    throw new HttpError(409, "stale_selection", "stale_selection");
+  }
+
+  private isAntigravitySourceAuthorized(sourceLocation: string): boolean {
+    const explicitBrainDir = this.options.discoverOptions?.antigravityBrainDir;
+    if (explicitBrainDir) {
+      const canonicalBrain = canonicalDir(explicitBrainDir);
+      if (isWithin(canonicalBrain, sourceLocation)) return true;
+    }
+    const grants = this.consentStore.list();
+    return grants.some(
+      (grant) =>
+        grant.agent === "antigravity" &&
+        isWithin(grant.realpath, sourceLocation) &&
+        this.consentStore.hasValidConsent("antigravity", grant.realpath),
+    );
+  }
+
+  /**
+   * Revalidates a pinned candidate on disk using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat`
+   * and returns the verified open file descriptor (caller owns and MUST close it once).
+   */
+  private openVerifiedPinnedCandidate(candidate: PinnedCandidate): {
+    fd: number;
+    size: number;
+    dev: number;
+    ino: number;
+    canonicalWorkspaceRoot: string;
+  } {
+    const { session } = candidate;
+    if (session.resolvable === false || !session.resolvedWorkspaceDir) {
+      throw new HttpError(
+        422,
+        "Cannot verify workspace boundary for this session; launch peekfeed from its workspace or resolve a verified session",
+        "unresolvable_workspace",
+      );
+    }
+    if (session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(session.sourceLocation)) {
+      throw new HttpError(409, "stale_selection", "consent_revoked");
+    }
+
+    let realPath: string;
+    try {
+      realPath = realpathSync.native(session.sourceLocation);
+    } catch {
+      throw new HttpError(409, "stale_selection", "source_missing");
+    }
+    if (realPath !== session.sourceLocation) {
+      throw new HttpError(409, "stale_selection", "source_changed");
+    }
+
+    let fd: number;
+    try {
+      fd = openSync(
+        session.sourceLocation,
+        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      );
+    } catch {
+      throw new HttpError(409, "stale_selection", "source_unreadable");
+    }
+
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.nlink === 0) {
+        throw new HttpError(409, "stale_selection", "source_invalid");
+      }
+      if (session.dev !== undefined && st.dev !== session.dev) {
+        throw new HttpError(409, "stale_selection", "source_changed");
+      }
+      if (session.ino !== undefined && st.ino !== session.ino) {
+        throw new HttpError(409, "stale_selection", "source_changed");
+      }
+
+      const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
+      const wsStat = statSync(wsReal);
+      if (!wsStat.isDirectory()) {
+        throw new HttpError(409, "stale_selection", "workspace_changed");
+      }
+      if (session.wsDev !== undefined && wsStat.dev !== session.wsDev) {
+        throw new HttpError(409, "stale_selection", "workspace_changed");
+      }
+      if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
+        throw new HttpError(409, "stale_selection", "workspace_changed");
+      }
+
+      return {
+        fd,
+        size: st.size,
+        dev: st.dev,
+        ino: st.ino,
+        canonicalWorkspaceRoot: wsReal,
+      };
+    } catch (err) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
 
   private async stopActiveShare(): Promise<void> {
     const share = this.active;
     if (!share) return;
     this.active = undefined;
-    await disposeShare(share);
+    await disposeShare(share, { removeHostMeta: true, terminateReason: "stream_stopped" });
     try {
       this.options.onShareStopped?.();
     } catch {
@@ -344,33 +1023,98 @@ export class PeekfeedLauncherServer {
     }
   }
 
-  private async launch(request: StartRequest): Promise<ActiveShareSummary> {
-    const { target, level, admissionMode, ttlMs, online, shareAll } = request;
-    let discovered: DiscoveredSession | undefined;
-    if (target.kind === "discovered") {
-      if (!this.discovered.has(target.id)) await this.refreshSessions();
-      discovered = this.discovered.get(target.id);
-      if (!discovered) throw new BadRequest("Unknown session ID");
-      if (!discovered.matchesWorkspace && !discovered.resolvedWorkspaceDir) {
-        throw new BadRequest(
-          "Cannot verify workspace .env boundary for this foreign session; launch peekfeed from its workspace instead",
-        );
-      }
+  private async verifyPublicInfo(publicUrl: string, expectedStreamId: string): Promise<boolean> {
+    const fetcher = this.options.publicInfoFetcher ?? fetch;
+    const targetUrl = `${publicUrl.replace(/\/+$/, "")}/api/info`;
+    for (let attempt = 0; attempt < VERIFY_PUBLIC_ATTEMPTS; attempt += 1) {
       try {
-        const source = discovered.sourceLocation;
-        if (realpathSync(source) !== source || !statSync(source).isFile()) {
-          throw new Error("Session source changed");
+        const res = await fetcher(targetUrl, {
+          method: "GET",
+          signal: AbortSignal.timeout(4000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { streamId?: unknown };
+          if (data && data.streamId === expectedStreamId) {
+            return true;
+          }
         }
       } catch {
-        throw new BadRequest("Session source is no longer available");
+        // Retry until attempts exhausted.
+      }
+      if (attempt < VERIFY_PUBLIC_ATTEMPTS - 1 && this.verifyRetryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, this.verifyRetryDelayMs));
       }
     }
+    return false;
+  }
 
-    const binaryPath = online ? this.tunnelBinary() : undefined;
-    if (online && !binaryPath) throw new BadRequest("Cloudflare tunnel is unavailable");
-    await this.stopActiveShare();
+  /**
+   * Prepare-then-swap launch (Spec §6):
+   * Builds and verifies candidate B completely WITHOUT disturbing active share A,
+   * then commits inside `runExclusive` (revalidating consent & publishing host.json
+   * BEFORE synchronously stopping A's SSE/long-polls).
+   */
+  private async prepareAndCommitStart(
+    request: StartRequest,
+    inFlightMeta: { cancelledByRevoke: boolean; sourceLocation?: string; agent?: string },
+  ): Promise<ActiveShareSummary> {
+    const { target, level, admissionMode, ttlMs, online, shareAll, previewId } = request;
+
+    let pinnedCandidate: PinnedCandidate | undefined;
+    let verifiedInfo:
+      | { size: number; dev: number; ino: number; canonicalWorkspaceRoot: string }
+      | undefined;
+    let openFd: number | undefined;
+    const closeOpenFd = () => {
+      if (openFd !== undefined) {
+        const fd = openFd;
+        openFd = undefined;
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    let boundPreview: StoredPreview | undefined;
+
+    if (target.kind === "discovered") {
+      pinnedCandidate = this.lookupPin(target.pin);
+      inFlightMeta.sourceLocation = pinnedCandidate.session.sourceLocation;
+      inFlightMeta.agent = pinnedCandidate.session.agent;
+
+      if (shareAll) {
+        this.pruneExpiredState();
+        const preview = previewId ? this.previews.get(previewId) : undefined;
+        if (
+          !preview ||
+          preview.expiresAt <= Date.now() ||
+          preview.pin !== pinnedCandidate.pin ||
+          preview.disclosure !== level
+        ) {
+          throw new HttpError(409, "preview_mismatch", "preview_mismatch");
+        }
+        boundPreview = preview;
+      }
+      const opened = this.openVerifiedPinnedCandidate(pinnedCandidate);
+      openFd = opened.fd;
+      verifiedInfo = {
+        size: opened.size,
+        dev: opened.dev,
+        ino: opened.ino,
+        canonicalWorkspaceRoot: opened.canonicalWorkspaceRoot,
+      };
+    }
+
+    const useCustomTunnelFactory = typeof this.options.tunnelFactory === "function";
+    const binaryPath = online && !useCustomTunnelFactory ? this.tunnelBinary() : undefined;
+    if (online && !useCustomTunnelFactory && !binaryPath) {
+      closeOpenFd();
+      throw new HttpError(400, "Cloudflare tunnel is unavailable");
+    }
 
     const now = Date.now();
+    const discovered = pinnedCandidate?.session;
     const agent =
       discovered?.agent ??
       (target.kind === "workspace_live"
@@ -387,7 +1131,7 @@ export class PeekfeedLauncherServer {
           : "Peekfeed demo");
     const kind = agent === "claude" || agent === "codex" ? agent : "custom";
     const hostToken = randomBytes(24).toString("hex");
-    const redactionWorkspace = discovered?.resolvedWorkspaceDir ?? this.workspaceDir;
+    const redactionWorkspace = verifiedInfo?.canonicalWorkspaceRoot ?? this.canonicalWorkspaceDir;
     const freshness: StreamFreshness =
       target.kind === "discovered"
         ? {
@@ -419,12 +1163,14 @@ export class PeekfeedLauncherServer {
                 workspaceLive: false,
                 chatLive: false,
               };
+
     const envLiteralSet = new Set<string>([
       ...loadEnvLiteralsFromDirectory(redactionWorkspace),
       ...loadEnvLiteralsFromDirectory(this.workspaceDir),
-      this.launcherToken,
+      this.controlSecret,
       hostToken,
     ]);
+
     const session = new SharedStreamSession({
       title,
       publisher: { kind, sessionId: discovered?.sessionId },
@@ -439,30 +1185,115 @@ export class PeekfeedLauncherServer {
       envLiterals: Array.from(envLiteralSet),
       workspaceRoot: redactionWorkspace,
     });
-    const sidecar = new PeekfeedSidecarServer({ session, hostToken });
-    const share: RunningShare = { sidecar, agent };
+
+    // Physical L2 guest-only listener: /host, /api/host/*, /api/launcher/* return 404 before auth.
+    const sidecar = new PeekfeedSidecarServer({
+      session,
+      hostToken,
+      listenerMode: "guest_only",
+    });
+
+    const prepared: RunningShare = {
+      shareId: session.id,
+      sidecar,
+      hostToken,
+      t3IngestState: new T3IngestState(),
+      agent,
+      sourceLocation: discovered?.sourceLocation,
+      canonicalWorkspaceRoot: redactionWorkspace,
+      paused: false,
+      pauseReason: null,
+    };
 
     try {
-      if (discovered) {
-        const adapters = {
-          claude: ClaudeCodeAdapter,
-          codex: CodexCliAdapter,
-          antigravity: AntigravityTranscriptAdapter,
-          generic: GenericJsonlAdapter,
-        };
-        const Adapter = adapters[discovered.agent];
-        const adapter: PublisherAdapter = new Adapter();
-        const descriptor = Adapter.descriptorForFile(discovered.sourceLocation, discovered.title);
-        if (shareAll) session.ingestBatch(await adapter.readHistory(descriptor));
-        share.stopAdapter = await adapter.watch(descriptor, (event) => { session.ingest(event); });
+      if (discovered && verifiedInfo && openFd !== undefined) {
+        let initialOffset = verifiedInfo.size;
+        try {
+          if (shareAll && boundPreview) {
+            if (verifiedInfo.size < boundPreview.maxByteOffset) {
+              throw new HttpError(409, "stale_selection", "source_shrunk");
+            }
+            const { raw, bytesRead } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
+            initialOffset = bytesRead;
+            const parseLine = createRecordParser(discovered.agent);
+            let ingested = 0;
+            for (const rawLine of raw.split(/\r?\n/)) {
+              const trimmed = rawLine.trim();
+              if (!trimmed) continue;
+              const recordEvents = parseLine(trimmed);
+              if (recordEvents.length === 0) continue;
+              // Record-level drift guard BEFORE emitting any event from this record (H3).
+              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              if (!batchCheck.allowed) {
+                prepared.paused = true;
+                prepared.pauseReason = "workspace_drift";
+                break;
+              }
+              for (const ev of recordEvents) {
+                if (ingested >= boundPreview.maxEventCount) break;
+                session.ingest(ev);
+                ingested += 1;
+              }
+              // Continue scanning all remaining records in the bounded history buffer
+              // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
+            }
+          }
+        } finally {
+          // Single-owner fd release: clears openFd immediately so outer catch can never double-close (H5).
+          closeOpenFd();
+        }
+
+        if (!prepared.paused) {
+          const liveParser = createRecordParser(discovered.agent);
+          const tailer = new JsonlFileTailer(discovered.sourceLocation, {
+            startFrom: "end",
+            pollIntervalMs: 100,
+            pinnedDev: verifiedInfo.dev,
+            pinnedIno: verifiedInfo.ino,
+            startOffset: initialOffset,
+          });
+          const stopTailer = tailer.start(
+            (line) => {
+              if (prepared.paused) return;
+              const recordEvents = liveParser(line);
+              if (recordEvents.length === 0) return;
+              // Validate ALL events from the complete record BEFORE emitting its first event (H3).
+              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              if (!batchCheck.allowed) {
+                prepared.paused = true;
+                prepared.pauseReason = "workspace_drift";
+                tailer.stop();
+                return;
+              }
+              for (const ev of recordEvents) {
+                if (prepared.paused) break;
+                session.ingest(ev);
+              }
+            },
+            (err) => {
+              if (prepared.paused) return;
+              prepared.paused = true;
+              prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
+              tailer.stop();
+            },
+          );
+          prepared.stopAdapter = stopTailer;
+        }
       } else if (target.kind === "workspace_live") {
         const sensor = new WorkspaceSensorAdapter({
           workspaceDir: this.workspaceDir,
           includePaths: target.includePaths,
         });
         const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(this.workspaceDir, title);
-        if (shareAll) session.ingestBatch(await sensor.readHistory(descriptor));
-        share.stopAdapter = await sensor.watch(descriptor, (event) => {
+        prepared.stopAdapter = await sensor.watch(descriptor, (event) => {
+          if (prepared.paused) return;
+          const check = verifyEventWorkspaceContainment(event, redactionWorkspace);
+          if (!check.allowed) {
+            prepared.paused = true;
+            prepared.pauseReason = "workspace_drift";
+            void Promise.resolve().then(() => prepared.stopAdapter?.());
+            return;
+          }
           session.ingest(event);
         });
       } else if (target.kind === "demo") {
@@ -473,109 +1304,811 @@ export class PeekfeedLauncherServer {
       }
 
       const { port } = await sidecar.start();
-      if (binaryPath) {
-        const tunnel = new CloudflareTunnelAdapter({ binaryPath, workspaceDir: TRUSTED_PEEKFEED_ROOT });
-        share.transport = await tunnel.start({ localPort: port, streamId: session.id });
-        sidecar.setPublicBaseUrl(share.transport.publicUrl);
+      if (online) {
+        if (useCustomTunnelFactory) {
+          prepared.transport = await this.options.tunnelFactory!({
+            localPort: port,
+            streamId: session.id,
+            expectedLocalPort: port,
+          });
+        } else {
+          const tunnel = new CloudflareTunnelAdapter({
+            binaryPath,
+            workspaceDir: TRUSTED_PEEKFEED_ROOT,
+            expectedLocalPort: port,
+          });
+          prepared.transport = await tunnel.start({
+            localPort: port,
+            streamId: session.id,
+            expectedLocalPort: port,
+          });
+        }
+
+        const verified = await this.verifyPublicInfo(prepared.transport.publicUrl, session.id);
+        if (!verified) {
+          throw new HttpError(502, "tunnel_unverified", "tunnel_unverified");
+        }
+        sidecar.setPublicBaseUrl(prepared.transport.publicUrl);
       }
-      const ingestUrl = `${sidecar.localUrl}/api/host/ingest`;
-      share.removeHostMetadata = publishHostMetadata(
-        {
-          localUrl: sidecar.localUrl,
-          hostToken,
-          ingestUrl,
-          t3IngestUrl: `${ingestUrl}/t3`,
-          shareUrl: sidecar.shareUrl,
-          startedAt: now,
-        },
-        this.workspaceDir,
-      );
-      share.hostMetaPath = DEFAULT_HOST_FILE;
-      const summary = summarize(share);
-      this.active = share;
-      try {
-        this.options.onShareStarted?.(summary);
-      } catch {
-        // A listener cannot invalidate a successfully started share.
-      }
-      return summary;
+
+      // Synchronous atomic commit inside runExclusive (Spec §6 step 3 + H4 + H7).
+      return await this.runExclusive(async () => {
+        if (this.closing) {
+          throw new HttpError(503, "Launcher is closing");
+        }
+        // H4: Revalidate Antigravity consent inside runExclusive before touching active share A.
+        if (
+          inFlightMeta.cancelledByRevoke ||
+          (discovered?.agent === "antigravity" && !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
+        ) {
+          throw new HttpError(409, "consent_revoked", "consent_revoked");
+        }
+
+        // H7: Complete fallible metadata publication BEFORE stopping active share A.
+        const ingestUrl = `${this.localUrl}/api/host/ingest`;
+        prepared.removeHostMetadata = publishHostMetadata(
+          {
+            localUrl: this.localUrl,
+            hostToken,
+            ingestUrl,
+            t3IngestUrl: `${ingestUrl}/t3`,
+            shareUrl: sidecar.shareUrl,
+            startedAt: now,
+          },
+          this.workspaceDir,
+        );
+        prepared.hostMetaPath = DEFAULT_HOST_FILE;
+
+        // Now zero fallible steps remain: synchronously terminate A and commit B.
+        const previous = this.active;
+        if (previous) {
+          previous.sidecar.stopAndTerminate("share_replaced");
+        }
+        this.active = prepared;
+        const summary = summarizeShare(prepared, this.localUrl);
+
+        if (previous) {
+          void disposeShare(previous, {
+            removeHostMeta: false,
+            terminateReason: "share_replaced",
+          }).finally(() => {
+            try {
+              this.options.onShareStopped?.();
+            } catch {
+              // ignore
+            }
+          });
+        }
+
+        try {
+          this.options.onShareStarted?.(summary);
+        } catch {
+          // Listener cannot invalidate a committed share.
+        }
+        return summary;
+      });
     } catch (error) {
-      await disposeShare(share);
+      closeOpenFd();
+      await disposeShare(prepared, { removeHostMeta: false });
       throw error;
     }
   }
 
+  private async handlePreview(body: Record<string, unknown>) {
+    const pin = typeof body.pin === "string" ? body.pin.trim() : "";
+    const disclosure = body.disclosure ?? "activity_plus_chat";
+    if (!pin) {
+      throw new HttpError(400, "pin is required for history preview");
+    }
+    if (disclosure !== "activity_plus_chat" && disclosure !== "chat_only" && disclosure !== "activity_only") {
+      throw new HttpError(400, "Invalid disclosure level");
+    }
+
+    const candidate = this.lookupPin(pin);
+    const opened = this.openVerifiedPinnedCandidate(candidate);
+    let raw: string;
+    let bytesRead: number;
+    try {
+      // H2: Never silently truncate preview below EOF (which would allow live tail to drain unpreviewed bytes).
+      if (opened.size > this.maxPreviewBytes) {
+        throw new HttpError(
+          413,
+          "Transcript exceeds history preview size limit; share from_now instead",
+          "preview_too_large",
+        );
+      }
+      ({ raw, bytesRead } = readBoundedFromOpenFd(opened.fd, opened.size));
+    } finally {
+      try {
+        closeSync(opened.fd);
+      } catch {
+        // ignore
+      }
+    }
+
+    const envLiterals = Array.from(
+      new Set([
+        ...loadEnvLiteralsFromDirectory(opened.canonicalWorkspaceRoot),
+        ...loadEnvLiteralsFromDirectory(this.workspaceDir),
+        this.controlSecret,
+      ]),
+    );
+    const tempSession = new SharedStreamSession({
+      title: candidate.session.title,
+      publisher: {
+        kind:
+          candidate.session.agent === "claude" || candidate.session.agent === "codex"
+            ? candidate.session.agent
+            : "custom",
+      },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: disclosure },
+      admissionMode: "manual",
+      ttlMs: 60_000,
+      envLiterals,
+      workspaceRoot: opened.canonicalWorkspaceRoot,
+    });
+
+    const parseLine = createRecordParser(candidate.session.agent);
+    let safeEventCount = 0;
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const recordEvents = parseLine(trimmed);
+      if (recordEvents.length === 0) continue;
+      const batchCheck = checkRecordBatchContainment(recordEvents, opened.canonicalWorkspaceRoot);
+      if (!batchCheck.allowed) {
+        throw new HttpError(
+          422,
+          "Transcript contains paths outside the verified workspace; history opt-in rejected",
+          "workspace_drift",
+        );
+      }
+      for (const ev of recordEvents) {
+        tempSession.ingest(ev);
+        safeEventCount += 1;
+      }
+    }
+
+    const redactedEvents = tempSession.getHostPreviewEvents({ limit: 500 });
+    const sampleLines = redactedEvents.slice(-5).map((ev) => {
+      const payloadText =
+        typeof ev.payload.text === "string"
+          ? ev.payload.text
+          : typeof ev.payload.goal === "string"
+            ? ev.payload.goal
+            : typeof ev.payload.summary === "string"
+              ? ev.payload.summary
+              : typeof ev.payload.filePath === "string"
+                ? `${ev.kind}: ${ev.payload.filePath}`
+                : ev.kind;
+      const singleLine = payloadText.replace(/\s+/g, " ").trim().slice(0, 180);
+      return `[${ev.kind}] ${singleLine}`;
+    });
+    const redactedSample = sampleLines.join("\n").slice(0, 1200);
+
+    const previewId = `prev_${randomBytes(12).toString("hex")}`;
+    const expiresAt = Date.now() + PREVIEW_TTL_MS;
+    this.previews.set(previewId, {
+      previewId,
+      pin,
+      disclosure,
+      expiresAt,
+      maxByteOffset: bytesRead,
+      maxEventCount: safeEventCount,
+    });
+
+    return {
+      previewId,
+      pin,
+      disclosure,
+      expiresAt,
+      maxByteOffset: bytesRead,
+      maxEventCount: safeEventCount,
+      redactedSample,
+    };
+  }
+
+  private async handleRevokeConsent(id: string): Promise<{ revoked: boolean; id: string }> {
+    const revoked = this.consentStore.revoke(id);
+    if (!revoked) {
+      throw new HttpError(404, "Consent not found");
+    }
+
+    // Cancel any in-flight prepare referencing the revoked directory (H4).
+    if (
+      this.inFlightStart &&
+      this.inFlightStart.agent === "antigravity" &&
+      this.inFlightStart.sourceLocation &&
+      isWithin(revoked.realpath, this.inFlightStart.sourceLocation)
+    ) {
+      this.inFlightStart.cancelledByRevoke = true;
+    }
+
+    // Drop cached pins & snapshot ambiguous entries under the revoked directory.
+    for (const gen of this.snapshotGenerations) {
+      for (const [pin, entry] of gen.entries) {
+        if (entry.session.agent === "antigravity" && isWithin(revoked.realpath, entry.session.sourceLocation)) {
+          gen.entries.delete(pin);
+          gen.ambiguousPins = gen.ambiguousPins.filter((p) => p !== pin);
+        }
+      }
+    }
+    for (const [pin, entry] of this.explicitPins) {
+      if (entry.session.agent === "antigravity" && isWithin(revoked.realpath, entry.session.sourceLocation)) {
+        this.explicitPins.delete(pin);
+      }
+    }
+
+    // M8: Invalidate any outstanding Nonce Binds referencing candidates under the revoked directory.
+    for (const [nonce, bind] of this.activeBinds) {
+      if (
+        bind.candidates.some(
+          (c) => c.session.agent === "antigravity" && isWithin(revoked.realpath, c.session.sourceLocation),
+        )
+      ) {
+        this.activeBinds.delete(nonce);
+      }
+    }
+
+    // Immediately stop any active share whose source lives under the revoked directory.
+    await this.runExclusive(async () => {
+      if (
+        this.active &&
+        this.active.agent === "antigravity" &&
+        this.active.sourceLocation &&
+        isWithin(revoked.realpath, this.active.sourceLocation)
+      ) {
+        const share = this.active;
+        this.active = undefined;
+        await disposeShare(share, { removeHostMeta: true, terminateReason: "consent_revoked" });
+        try {
+          this.options.onShareStopped?.();
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    return { revoked: true, id };
+  }
+
+  private ingestEventsWithDriftGate(share: RunningShare, events: readonly RawAgentEvent[]) {
+    if (share.paused) {
+      throw new HttpError(409, "share_paused", share.pauseReason ?? "source_lost");
+    }
+    const batchCheck = checkRecordBatchContainment(events, share.canonicalWorkspaceRoot);
+    if (!batchCheck.allowed) {
+      share.paused = true;
+      share.pauseReason = "workspace_drift";
+      void Promise.resolve().then(() => share.stopAdapter?.());
+      throw new HttpError(409, "workspace_drift", "workspace_drift");
+    }
+    return events.map((event) => share.sidecar.session.ingest(event));
+  }
+
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // L1 NEVER sends Access-Control-* headers.
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "DENY");
+
     try {
-      if (!isLocalRequest(req)) {
+      // Common L1 gate (Spec §4): loopback remoteAddress, exact Host: 127.0.0.1:Pc, zero proxy headers.
+      const expectedHost = `${HOST}:${this.boundPort}`;
+      const expectedOrigin = `http://${expectedHost}`;
+      if (
+        req.socket.remoteAddress !== HOST ||
+        req.headers.host !== expectedHost ||
+        hasProxyHeaders(req)
+      ) {
         sendJson(res, 403, { error: "Direct loopback request required" });
         return;
       }
+
       const url = new URL(req.url ?? "/", this.localUrl);
-      const route = `${req.method} ${url.pathname}`;
-      const token = /^Bearer +(.+)$/i.exec(req.headers.authorization ?? "")?.[1] ??
-        (route === "GET /" ? url.searchParams.get("token") : null);
-      const actual = Buffer.from(token ?? "");
-      const expected = Buffer.from(this.launcherToken);
-      if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
-        sendJson(res, 403, { error: "Launcher token required" });
+      // Query-string tokens are banned everywhere on L1.
+      if (url.searchParams.has("token")) {
+        sendJson(res, 403, { error: "Query-string tokens are forbidden" });
         return;
       }
+
+      const method = req.method ?? "GET";
+      const pathname = url.pathname;
+
       if (this.closing) {
         sendJson(res, 503, { error: "Launcher is closing" });
         return;
       }
 
-      if (route === "GET /") {
+      // 0. Static secret-free Shutter HTML on GET /
+      if (method === "GET" && pathname === "/") {
         const html = this.options.renderHtml({
-          launcherToken: this.launcherToken,
           workspaceName: basename(this.workspaceDir),
-          tunnelAvailable: this.tunnelBinary() !== undefined,
+          workspacePathHint: basename(this.workspaceDir),
+          tunnelAvailable:
+            typeof this.options.tunnelFactory === "function" || this.tunnelBinary() !== undefined,
+          bootstrapMode: true,
         });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(html);
-      } else if (route === "GET /api/launcher/sessions") {
-        const sessions = (await this.refreshSessions()).map(({
-          id, agent, title, updatedAt, matchesWorkspace, branch, workspaceHint, sourceLocation,
-        }) => {
-          const scrub = (value: string) => scrubSecretsAndPii(
-            value.replaceAll(sourceLocation, "[REDACTED:PATH]"),
-            { workspaceRoot: this.workspaceDir },
-          ).text;
-          return {
-            id, agent, title: scrub(title), updatedAt, matchesWorkspace,
-            branch: branch === undefined ? undefined : scrub(branch),
-            workspaceHint: workspaceHint === undefined ? undefined : scrub(workspaceHint),
-          };
+        return;
+      }
+
+      // Class (a): POST /api/launcher/bootstrap
+      if (method === "POST" && pathname === "/api/launcher/bootstrap") {
+        if (
+          req.headers.origin !== expectedOrigin ||
+          !isJsonContentType(req) ||
+          !checkSecFetchSite(req)
+        ) {
+          sendJson(res, 403, { error: "Invalid bootstrap request headers" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rawBootstrap = typeof body.bootstrap === "string" ? body.bootstrap.trim() : "";
+        const now = Date.now();
+        const valid =
+          !this.activeBootstrapUsed &&
+          this.activeBootstrapHash !== undefined &&
+          now <= this.activeBootstrapExpiresAt &&
+          safeHashEqual(rawBootstrap, this.activeBootstrapHash);
+
+        if (!valid) {
+          this.bootstrapFailures += 1;
+          if (this.bootstrapFailures >= BOOTSTRAP_MAX_FAILURES) {
+            this.activeBootstrapHash = undefined;
+            this.activeBootstrapExpiresAt = 0;
+            this.activeBootstrapUsed = true;
+          }
+          sendJson(res, 403, { error: "Invalid or expired bootstrap token" });
+          return;
+        }
+
+        this.activeBootstrapUsed = true;
+        this.activeBootstrapHash = undefined;
+        const { sessionBearer, expiresAt } = this.mintSessionBearer();
+        sendJson(res, 200, { sessionBearer, expiresAt });
+        return;
+      }
+
+      // Class (d): Local CLI / MCP routes — Bearer required, Origin MUST be absent!
+      if (method === "POST" && pathname === "/api/launcher/reentry") {
+        if (req.headers.origin !== undefined) {
+          sendJson(res, 403, { error: "Origin header forbidden on CLI reentry" });
+          return;
+        }
+        const bearer = extractBearer(req);
+        if (!safeHashEqual(bearer, sha256Buf(this.controlSecret))) {
+          sendJson(res, 403, { error: "Control secret required" });
+          return;
+        }
+        const { token, expiresAt } = this.mintBootstrapToken();
+        sendJson(res, 200, {
+          bootstrapToken: token,
+          launcherUrl: `${this.localUrl}/#bootstrap=${encodeURIComponent(token)}`,
+          expiresAt,
+          activeShareId: this.active?.shareId ?? null,
         });
-        sendJson(res, 200, { sessions });
-      } else if (route === "POST /api/launcher/start") {
-        const request = await readStartRequest(req);
-        const share = await this.runExclusive(async () => {
-          if (this.closing) throw new Error("Launcher is closing");
-          return this.launch(request);
+        return;
+      }
+
+      if (method === "POST" && (pathname === "/api/host/ingest" || pathname === "/api/host/ingest/t3")) {
+        if (req.headers.origin !== undefined) {
+          sendJson(res, 403, { error: "Origin header forbidden on local ingest" });
+          return;
+        }
+        const active = this.active;
+        if (!active || active.sidecar.session.getState() !== "active") {
+          sendJson(res, 409, { error: "No active share" });
+          return;
+        }
+        const bearer = extractBearer(req);
+        if (!safeHashEqual(bearer, sha256Buf(active.hostToken))) {
+          sendJson(res, 403, { error: "Host token required" });
+          return;
+        }
+        if (pathname === "/api/host/ingest/t3") {
+          const body = await readJsonBody(req, MAX_T3_INGEST_BYTES);
+          const { updates, ...delta } = active.t3IngestState.ingestPage(
+            Object.hasOwn(body, "payload") ? body.payload : body,
+          );
+          const results = this.ingestEventsWithDriftGate(active, updates);
+          const accepted = results.filter((r) => r.status === "emitted").length;
+          sendJson(res, 200, { ...delta, accepted, dropped: updates.length - accepted });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (Object.hasOwn(body, "events")) {
+          if (!Array.isArray(body.events) || !body.events.every(isValidRawEvent)) {
+            sendJson(res, 400, { error: "events must be an array of valid RawAgentEvent objects" });
+            return;
+          }
+          const results = this.ingestEventsWithDriftGate(active, body.events);
+          const accepted = results.filter((result) => result.status === "emitted").length;
+          sendJson(res, 200, { accepted, dropped: results.length - accepted, results });
+          return;
+        }
+        if (!isValidRawEvent(body)) {
+          sendJson(res, 400, { error: "Invalid RawAgentEvent payload" });
+          return;
+        }
+        const [result] = this.ingestEventsWithDriftGate(active, [body]);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // Determine whether this is Class (b) Browser GET or Class (c) Browser mutation.
+      // Note (M10): Unscoped POST /api/launcher/stop is intentionally removed; use /api/host/shares/:shareId/stop.
+      const isBrowserGet =
+        method === "GET" &&
+        (pathname === "/api/launcher/sessions" ||
+          pathname === "/api/launcher/active" ||
+          pathname === "/api/launcher/consents" ||
+          /^\/api\/launcher\/bind\/[^/]+$/.test(pathname) ||
+          /^\/api\/host\/shares\/[^/]+\/state$/.test(pathname));
+
+      const isBrowserMutation =
+        (method === "POST" &&
+          (pathname === "/api/launcher/start" ||
+            pathname === "/api/launcher/refresh" ||
+            pathname === "/api/launcher/preview" ||
+            pathname === "/api/launcher/bind" ||
+            pathname === "/api/launcher/resolve-path" ||
+            pathname === "/api/launcher/consents" ||
+            pathname.startsWith("/api/host/shares/"))) ||
+        (method === "DELETE" && /^\/api\/launcher\/consents\/[^/]+$/.test(pathname));
+
+      if (!isBrowserGet && !isBrowserMutation) {
+        sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+
+      if (!checkSecFetchSite(req)) {
+        sendJson(res, 403, { error: "Cross-site request rejected" });
+        return;
+      }
+
+      if (isBrowserGet) {
+        if (req.headers.origin !== undefined && req.headers.origin !== expectedOrigin) {
+          sendJson(res, 403, { error: "Origin mismatch" });
+          return;
+        }
+      } else {
+        if (req.headers.origin !== expectedOrigin) {
+          sendJson(res, 403, { error: "Exact Origin header required" });
+          return;
+        }
+        if (!isJsonContentType(req)) {
+          sendJson(res, 403, { error: "application/json Content-Type required" });
+          return;
+        }
+      }
+
+      const bearer = extractBearer(req);
+      if (!this.isValidSessionBearer(bearer)) {
+        sendJson(res, 401, { error: "Session bearer required" });
+        return;
+      }
+
+      this.activeSessionBearerExpiresAt = Date.now() + SESSION_BEARER_TTL_MS;
+
+      // --- Share-scoped host controls (/api/host/shares/:shareId/*) ---
+      if (pathname.startsWith("/api/host/shares/")) {
+        await this.runExclusive(() => this.stopInactiveShare());
+        const current = this.active;
+        const handled = await handleHostControlRoute(req, res, {
+          activeShareId: current?.shareId,
+          session: current?.sidecar.session,
+          sidecar: current?.sidecar,
+          onStop: async () => {
+            await this.runExclusive(async () => {
+              if (this.active && current && this.active.shareId === current.shareId) {
+                this.active = undefined;
+                await disposeShare(current, {
+                  removeHostMeta: true,
+                  terminateReason: "stream_stopped",
+                });
+                try {
+                  this.options.onShareStopped?.();
+                } catch {
+                  // ignore
+                }
+              }
+            });
+          },
         });
-        sendJson(res, 200, share);
-      } else if (route === "GET /api/launcher/active") {
+        if (handled) return;
+        sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/launcher/refresh") {
+        await readJsonBody(req);
+        const refreshed = this.mintSessionBearer();
+        sendJson(res, 200, refreshed);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/launcher/sessions") {
+        const snapshot = await this.refreshSessionsSnapshot();
+        sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/launcher/active") {
         const result = await this.runExclusive(async () => {
           await this.stopInactiveShare();
-          return this.active ? { active: true, share: summarize(this.active) } : { active: false };
+          if (!this.active) return { active: false };
+          const share = summarizeShare(this.active, this.localUrl);
+          return { active: true, share, pendingKnocks: share.pendingKnocks };
         });
         sendJson(res, 200, result);
-      } else if (route === "POST /api/launcher/stop") {
-        await this.runExclusive(() => this.stopActiveShare());
-        sendJson(res, 200, { stopped: true });
-      } else {
-        sendJson(res, 404, { error: "Not found" });
+        return;
       }
+
+      if (method === "POST" && pathname === "/api/launcher/preview") {
+        const body = await readJsonBody(req);
+        const preview = await this.handlePreview(body);
+        sendJson(res, 200, preview);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/launcher/resolve-path") {
+        const body = await readJsonBody(req);
+        const rawPath = typeof body.path === "string" ? body.path.trim() : "";
+        if (!rawPath) {
+          throw new HttpError(400, "path is required");
+        }
+        let resolved: DiscoveredSession;
+        try {
+          resolved = await resolveExplicitSourcePath(rawPath, {
+            workspaceDir: this.workspaceDir,
+            consentStore: this.consentStore,
+          });
+        } catch (err) {
+          throw new HttpError(422, err instanceof Error ? err.message : "Unable to resolve path");
+        }
+        if (resolved.resolvable === false || !resolved.resolvedWorkspaceDir) {
+          throw new HttpError(422, "Cannot verify workspace boundary for this path");
+        }
+        const snapshotId = `explicit-${randomBytes(6).toString("hex")}`;
+        const identityHash = this.computeIdentityHash(resolved);
+        const pin = this.computePin(snapshotId, resolved);
+        this.explicitPins.set(pin, {
+          pin,
+          identityHash,
+          snapshotId,
+          createdAt: Date.now(),
+          session: resolved,
+        });
+        sendJson(res, 200, { session: this.sanitizeSessionForClient(resolved, pin, identityHash) });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/launcher/consents") {
+        const grants = this.consentStore.list();
+        sendJson(res, 200, {
+          consents: grants.map((g) => ({
+            id: g.id,
+            agent: g.agent,
+            path: g.realpath,
+            grantedAt: g.grantedAt,
+          })),
+          suggestions: [],
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/launcher/consents") {
+        const body = await readJsonBody(req);
+        const rawPath = typeof body.path === "string" ? body.path.trim() : "";
+        if (!rawPath) {
+          throw new HttpError(400, "path is required");
+        }
+        let grant;
+        try {
+          grant = this.consentStore.grant("antigravity", rawPath);
+        } catch (err) {
+          throw new HttpError(422, err instanceof Error ? err.message : "Unable to grant directory consent");
+        }
+        sendJson(res, 201, {
+          consent: {
+            id: grant.id,
+            agent: grant.agent,
+            path: grant.realpath,
+            grantedAt: grant.grantedAt,
+          },
+        });
+        return;
+      }
+
+      const consentDeleteMatch = pathname.match(/^\/api\/launcher\/consents\/([^/]+)$/);
+      if (method === "DELETE" && consentDeleteMatch) {
+        await readJsonBody(req);
+        const consentId = decodeURIComponent(consentDeleteMatch[1]!);
+        const result = await this.handleRevokeConsent(consentId);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // M8: Derive the complete ambiguous candidate set strictly from ONE server snapshot.
+      if (method === "POST" && pathname === "/api/launcher/bind") {
+        this.pruneExpiredState();
+        const body = await readJsonBody(req);
+        const requestedSnapshotId =
+          typeof body.snapshotId === "string" && body.snapshotId.trim()
+            ? body.snapshotId.trim()
+            : undefined;
+        const generation = requestedSnapshotId
+          ? this.snapshotGenerations.find((g) => g.snapshotId === requestedSnapshotId)
+          : this.snapshotGenerations[this.snapshotGenerations.length - 1];
+        if (!generation) {
+          throw new HttpError(409, "stale_selection", "stale_selection");
+        }
+        if (generation.ambiguousPins.length < 2) {
+          throw new HttpError(409, "not_ambiguous", "not_ambiguous");
+        }
+        // If caller passed pins, verify it matches the COMPLETE server-derived ambiguous set (reject subsets / pasted pins).
+        if (body.pins !== undefined) {
+          if (!Array.isArray(body.pins) || !body.pins.every((p) => typeof p === "string")) {
+            throw new HttpError(400, "pins must be an array of strings");
+          }
+          const suppliedSet = new Set(body.pins);
+          const expectedSet = new Set(generation.ambiguousPins);
+          if (
+            suppliedSet.size !== expectedSet.size ||
+            [...expectedSet].some((pin) => !suppliedSet.has(pin))
+          ) {
+            throw new HttpError(409, "stale_selection", "ambiguous_set_mismatch");
+          }
+        }
+        const candidates = generation.ambiguousPins
+          .map((pin) => generation.entries.get(pin))
+          .filter((c): c is PinnedCandidate => Boolean(c));
+        if (candidates.length < 2) {
+          throw new HttpError(409, "stale_selection", "stale_selection");
+        }
+        const nonce = generateBindNonce();
+        const command = formatBindCommand(nonce);
+        const expiresAt = Date.now() + BIND_TTL_MS;
+        this.activeBinds.set(nonce, { nonce, command, candidates, expiresAt });
+        sendJson(res, 200, { nonce, command, expiresAt, candidateCount: candidates.length });
+        return;
+      }
+
+      const bindGetMatch = pathname.match(/^\/api\/launcher\/bind\/([^/]+)$/);
+      if (method === "GET" && bindGetMatch) {
+        const nonce = decodeURIComponent(bindGetMatch[1]!);
+        const record = this.activeBinds.get(nonce);
+        if (!record) {
+          sendJson(res, 404, { error: "Bind nonce not found" });
+          return;
+        }
+        if (record.expiresAt <= Date.now()) {
+          this.activeBinds.delete(nonce);
+          sendJson(res, 410, { error: "Bind nonce expired" });
+          return;
+        }
+        // M8: Revalidate Antigravity consent & pinned dev/ino before every scan.
+        for (const c of record.candidates) {
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "consent_revoked" });
+            return;
+          }
+        }
+        try {
+          const matched = scanCandidatesForBindNonce(
+            nonce,
+            record.candidates.map((c) => ({
+              sourceLocation: c.session.sourceLocation,
+              agent: c.session.agent,
+              dev: c.session.dev,
+              ino: c.session.ino,
+              candidate: c,
+            })),
+          );
+          if (!matched) {
+            sendJson(res, 200, { status: "pending", matched: false });
+            return;
+          }
+          this.activeBinds.delete(nonce);
+          sendJson(res, 200, {
+            status: "matched",
+            matched: true,
+            pin: matched.candidate.pin,
+            id: matched.candidate.session.id,
+          });
+          return;
+        } catch (err) {
+          if (err instanceof AmbiguousBindNonceError) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+            return;
+          }
+          throw err;
+        }
+      }
+
+      if (method === "POST" && pathname === "/api/launcher/start") {
+        this.pruneExpiredState();
+        const body = await readJsonBody(req);
+        const request = parseStartBody(body);
+
+        if (this.inFlightStart) {
+          if (this.inFlightStart.clientRequestId === request.clientRequestId) {
+            if (this.inFlightStart.fingerprint !== request.fingerprint) {
+              throw new HttpError(409, "client_request_id_mismatch", "client_request_id_mismatch");
+            }
+            const summary = await this.inFlightStart.promise;
+            sendJson(res, 200, summary);
+            return;
+          }
+          throw new HttpError(409, "start_in_progress", "start_in_progress");
+        }
+
+        const cached = this.completedStarts.get(request.clientRequestId);
+        if (cached) {
+          if (cached.fingerprint !== request.fingerprint) {
+            throw new HttpError(409, "client_request_id_mismatch", "client_request_id_mismatch");
+          }
+          sendJson(res, 200, cached.summary);
+          return;
+        }
+
+        const inFlightMeta: {
+          cancelledByRevoke: boolean;
+          sourceLocation?: string;
+          agent?: string;
+        } = { cancelledByRevoke: false };
+        const promise = this.prepareAndCommitStart(request, inFlightMeta);
+        this.inFlightStart = {
+          clientRequestId: request.clientRequestId,
+          fingerprint: request.fingerprint,
+          get sourceLocation() {
+            return inFlightMeta.sourceLocation;
+          },
+          get agent() {
+            return inFlightMeta.agent;
+          },
+          get cancelledByRevoke() {
+            return inFlightMeta.cancelledByRevoke;
+          },
+          set cancelledByRevoke(v: boolean) {
+            inFlightMeta.cancelledByRevoke = v;
+          },
+          promise,
+        };
+        try {
+          const summary = await promise;
+          this.completedStarts.set(request.clientRequestId, {
+            fingerprint: request.fingerprint,
+            summary,
+            at: Date.now(),
+          });
+          if (this.completedStarts.size > MAX_COMPLETED_STARTS) {
+            const oldestKey = this.completedStarts.keys().next().value;
+            if (oldestKey) this.completedStarts.delete(oldestKey);
+          }
+          sendJson(res, 200, summary);
+        } finally {
+          if (this.inFlightStart?.clientRequestId === request.clientRequestId) {
+            this.inFlightStart = undefined;
+          }
+        }
+        return;
+      }
+
+      sendJson(res, 404, { error: "Not found" });
     } catch (error) {
       if (res.destroyed || res.writableEnded) return;
-      if (error instanceof BadRequest) {
-        sendJson(res, 400, { error: error.message });
+      if (error instanceof HttpError) {
+        sendJson(res, error.status, {
+          error: error.message,
+          ...(error.code ? { code: error.code } : {}),
+        });
       } else {
         sendJson(res, 500, { error: "Launcher request failed" });
       }

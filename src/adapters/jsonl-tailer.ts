@@ -1,22 +1,44 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher } from "node:fs";
 
+export class SourceLostError extends Error {
+  readonly code = "source_lost" as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SourceLostError";
+  }
+}
+
 export interface JsonlTailerOptions {
   /** Start reading from byte 0 ("start") or current EOF ("end"). Defaults to "end". */
   startFrom?: "start" | "end";
   /** Fallback poll interval in ms in case fs.watch misses rapid appends. Defaults to 300ms. */
   pollIntervalMs?: number;
+  /** Expected device ID for strict open-fd pinning. */
+  pinnedDev?: number;
+  /** Expected inode for strict open-fd pinning. */
+  pinnedIno?: number;
+  /** Explicit starting byte offset (overrides startFrom when provided). */
+  startOffset?: number;
+  /** Stop with SourceLostError if file shrinks below current offset (default: true). */
+  failOnShrink?: boolean;
 }
 
 /**
- * Tails a newline-delimited JSON file incrementally, handling partial line writes,
- * file truncation, and platforms where fs.watch events may coalesce.
- * Pins file identity (dev/ino) and refuses symlinks to prevent live TOCTOU file swaps.
+ * Tails a newline-delimited JSON file incrementally from a single pinned open file descriptor.
+ * Opens with O_RDONLY | O_NOFOLLOW | O_NONBLOCK, verifies fstat dev/ino against pin,
+ * and stops with SourceLostError on inode/dev change, symlink swap, nlink === 0, or shrink.
  */
 export class JsonlFileTailer {
   private readonly filePath: string;
   private readonly pollIntervalMs: number;
+  private readonly startFrom: "start" | "end";
+  private readonly explicitStartOffset?: number;
+  private readonly failOnShrink: boolean;
+  private readonly strictPin: boolean;
   private offset = 0;
   private remainder = "";
+  private fd?: number;
   private pinnedDev?: number;
   private pinnedIno?: number;
   private watcher?: FSWatcher;
@@ -26,70 +48,142 @@ export class JsonlFileTailer {
   constructor(filePath: string, options: JsonlTailerOptions = {}) {
     this.filePath = filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.startFrom = options.startFrom ?? "end";
+    this.explicitStartOffset = options.startOffset;
+    this.failOnShrink = options.failOnShrink ?? true;
+    this.pinnedDev = options.pinnedDev;
+    this.pinnedIno = options.pinnedIno;
+    this.strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+
     try {
-      const st = lstatSync(filePath);
-      if (!st.isSymbolicLink() && st.isFile()) {
-        this.pinnedDev = st.dev;
-        this.pinnedIno = st.ino;
-        if (options.startFrom !== "start") {
-          this.offset = st.size;
-        }
+      this.openPinnedFd();
+    } catch (err) {
+      if (this.strictPin) {
+        throw err;
       }
-    } catch {
-      this.offset = 0;
+      // Allow deferred open when tailing a not-yet-created file without an explicit pin.
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        // Leave fd undefined so start() reports on first drain.
+      }
+    }
+  }
+
+  private openPinnedFd(): void {
+    const pathStat = lstatSync(this.filePath);
+    if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+      throw new SourceLostError("Source file is a symlink or non-file");
+    }
+    const fd = openSync(
+      this.filePath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    try {
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+        throw new SourceLostError("Source file identity changed during open");
+      }
+      if (this.pinnedDev !== undefined && fdStat.dev !== this.pinnedDev) {
+        throw new SourceLostError("Source file device does not match pin");
+      }
+      if (this.pinnedIno !== undefined && fdStat.ino !== this.pinnedIno) {
+        throw new SourceLostError("Source file inode does not match pin");
+      }
+      if (fdStat.nlink === 0) {
+        throw new SourceLostError("Source file has been unlinked");
+      }
+      this.pinnedDev = fdStat.dev;
+      this.pinnedIno = fdStat.ino;
+      this.fd = fd;
+      if (this.explicitStartOffset !== undefined) {
+        if (this.explicitStartOffset > fdStat.size) {
+          throw new SourceLostError("Source file shrunk before live tailing started");
+        }
+        this.offset = Math.max(0, this.explicitStartOffset);
+      } else {
+        this.offset = this.startFrom === "start" ? 0 : fdStat.size;
+      }
+    } catch (err) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+      throw err;
     }
   }
 
   start(onLine: (line: string) => void, onError?: (err: Error) => void): () => void {
     this.stopped = false;
 
+    const failLost = (reason: string) => {
+      this.stop();
+      onError?.(new SourceLostError(reason));
+    };
+
     const drain = () => {
       if (this.stopped) {
         return;
       }
       try {
-        const stats = lstatSync(this.filePath);
-        if (stats.isSymbolicLink() || !stats.isFile()) {
-          this.stop();
-          onError?.(new Error("Source file became a symlink or non-file; stopped tailing"));
+        if (this.fd === undefined) {
+          try {
+            this.openPinnedFd();
+          } catch (err) {
+            if (err instanceof SourceLostError) {
+              failLost(err.message);
+              return;
+            }
+            if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+              return;
+            }
+            throw err;
+          }
+        }
+
+        const fdStat = fstatSync(this.fd!);
+        if (!fdStat.isFile() || fdStat.nlink === 0) {
+          failLost("Source file was unlinked during live tailing");
           return;
         }
-        if (this.pinnedIno === undefined) {
-          this.pinnedDev = stats.dev;
-          this.pinnedIno = stats.ino;
-        } else if (stats.ino !== this.pinnedIno || stats.dev !== this.pinnedDev) {
-          this.stop();
-          onError?.(new Error("Source file identity changed during live tailing; stopped for safety"));
+        if (fdStat.ino !== this.pinnedIno || fdStat.dev !== this.pinnedDev) {
+          failLost("Source file descriptor identity mismatch during live tailing");
           return;
         }
-        if (stats.size < this.offset) {
-          // File rotated or truncated
+
+        let pathStat;
+        try {
+          pathStat = lstatSync(this.filePath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            failLost("Source file disappeared during live tailing");
+            return;
+          }
+          throw err;
+        }
+        if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+          failLost("Source file became a symlink or non-file; stopped tailing");
+          return;
+        }
+        if (pathStat.ino !== this.pinnedIno || pathStat.dev !== this.pinnedDev) {
+          failLost("Source file identity changed during live tailing; stopped for safety");
+          return;
+        }
+
+        if (fdStat.size < this.offset) {
+          if (this.failOnShrink) {
+            failLost("Source file shrunk or rotated during live tailing");
+            return;
+          }
           this.offset = 0;
           this.remainder = "";
         }
-        if (stats.size === this.offset) {
+        if (fdStat.size === this.offset) {
           return;
         }
 
-        const bytesToRead = stats.size - this.offset;
+        const bytesToRead = fdStat.size - this.offset;
         const buffer = Buffer.alloc(bytesToRead);
-        const fd = openSync(
-          this.filePath,
-          constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
-        );
-        let bytesRead = 0;
-        try {
-          const fdStat = fstatSync(fd);
-          if (!fdStat.isFile() || fdStat.ino !== this.pinnedIno || fdStat.dev !== this.pinnedDev) {
-            this.stop();
-            onError?.(new Error("Source file descriptor mismatch during live tailing; stopped for safety"));
-            return;
-          }
-          bytesRead = readSync(fd, buffer, 0, bytesToRead, this.offset);
-        } finally {
-          closeSync(fd);
-        }
-
+        const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, this.offset);
         if (bytesRead <= 0) {
           return;
         }
@@ -116,18 +210,21 @@ export class JsonlFileTailer {
     // Immediate drain in case startFrom === "start" or lines arrived before start()
     drain();
 
-    try {
-      this.watcher = watch(this.filePath, () => {
-        drain();
-      });
-      this.watcher.on("error", (err) => {
-        onError?.(err instanceof Error ? err : new Error(String(err)));
-      });
-    } catch {
-      // Fallback to polling only if the file does not exist yet
-    }
+    if (!this.stopped) {
+      try {
+        this.watcher = watch(this.filePath, () => {
+          drain();
+        });
+        this.watcher.on("error", (err) => {
+          onError?.(err instanceof Error ? err : new Error(String(err)));
+        });
+      } catch {
+        // Fallback to polling only if fs.watch cannot attach
+      }
 
-    this.timer = setInterval(drain, this.pollIntervalMs);
+      this.timer = setInterval(drain, this.pollIntervalMs);
+      this.timer.unref?.();
+    }
 
     return () => {
       this.stop();
@@ -143,6 +240,15 @@ export class JsonlFileTailer {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
+    }
+    if (this.fd !== undefined) {
+      const fd = this.fd;
+      this.fd = undefined;
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
     }
   }
 }
