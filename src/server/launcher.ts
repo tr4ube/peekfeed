@@ -180,6 +180,8 @@ interface StoredPreview {
   expiresAt: number;
   maxByteOffset: number;
   maxEventCount: number;
+  /** Hex SHA-256 of the exact raw bytes [0..maxByteOffset] that were previewed. */
+  contentSha256: string;
 }
 
 interface ActiveBindRecord {
@@ -443,8 +445,13 @@ function checkRecordBatchContainment(
   return { allowed: true };
 }
 
-function readBoundedFromOpenFd(fd: number, maxBytes: number): { raw: string; bytesRead: number } {
-  if (maxBytes <= 0) return { raw: "", bytesRead: 0 };
+function readBoundedFromOpenFd(
+  fd: number,
+  maxBytes: number,
+): { raw: string; bytesRead: number; sha256: string } {
+  if (maxBytes <= 0) {
+    return { raw: "", bytesRead: 0, sha256: createHash("sha256").update(Buffer.alloc(0)).digest("hex") };
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   const chunkSize = Math.min(64 * 1024, maxBytes);
@@ -456,7 +463,18 @@ function readBoundedFromOpenFd(fd: number, maxBytes: number): { raw: string; byt
     chunks.push(n === toRead ? buf : buf.subarray(0, n));
     total += n;
   }
-  return { raw: Buffer.concat(chunks, total).toString("utf8"), bytesRead: total };
+  const all = Buffer.concat(chunks, total);
+  return {
+    raw: all.toString("utf8"),
+    bytesRead: total,
+    sha256: createHash("sha256").update(all).digest("hex"),
+  };
+}
+
+function sha256HexEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, "hex");
+  const bb = Buffer.from(b, "hex");
+  return ba.length === 32 && bb.length === 32 && timingSafeEqual(ba, bb);
 }
 
 function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
@@ -1213,7 +1231,12 @@ export class PeekfeedLauncherServer {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
               throw new HttpError(409, "stale_selection", "source_shrunk");
             }
-            const { raw, bytesRead } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
+            const { raw, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
+            // Bind to previewed CONTENT, not just offset/inode: same-length in-place rewrites must fail
+            // BEFORE any event is ingested.
+            if (bytesRead !== boundPreview.maxByteOffset || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
+              throw new HttpError(409, "preview_mismatch", "preview_mismatch");
+            }
             initialOffset = bytesRead;
             const parseLine = createRecordParser(discovered.agent);
             let ingested = 0;
@@ -1408,6 +1431,7 @@ export class PeekfeedLauncherServer {
     const opened = this.openVerifiedPinnedCandidate(candidate);
     let raw: string;
     let bytesRead: number;
+    let contentSha256: string;
     try {
       // H2: Never silently truncate preview below EOF (which would allow live tail to drain unpreviewed bytes).
       if (opened.size > this.maxPreviewBytes) {
@@ -1417,7 +1441,7 @@ export class PeekfeedLauncherServer {
           "preview_too_large",
         );
       }
-      ({ raw, bytesRead } = readBoundedFromOpenFd(opened.fd, opened.size));
+      ({ raw, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
     } finally {
       try {
         closeSync(opened.fd);
@@ -1496,6 +1520,7 @@ export class PeekfeedLauncherServer {
       expiresAt,
       maxByteOffset: bytesRead,
       maxEventCount: safeEventCount,
+      contentSha256,
     });
 
     return {
