@@ -238,6 +238,28 @@ function sameFile(actual: Stats, expected: Stats): boolean {
   return actual.isFile() && actual.dev === expected.dev && actual.ino === expected.ino;
 }
 
+function assertPinnedIdentity(
+  stat: Stats,
+  session: Pick<SessionDescriptor, "pinnedDev" | "pinnedIno">,
+): void {
+  if (session.pinnedDev !== undefined && stat.dev !== session.pinnedDev) {
+    throw new Error("Antigravity transcript device does not match pin");
+  }
+  if (session.pinnedIno !== undefined && stat.ino !== session.pinnedIno) {
+    throw new Error("Antigravity transcript inode does not match pin");
+  }
+}
+
+interface AntigravityHistoryHandoff {
+  path: string;
+  dev: number;
+  ino: number;
+  offset: number;
+  parser: AntigravitySessionParser;
+}
+
+const MAX_HISTORY_HANDOFFS = 64;
+
 function checkedSource(filePath: string, root?: string): { path: string; stat: Stats } {
   const stat = lstatSync(filePath);
   if (!stat.isFile()) throw new Error("Antigravity transcript must be a regular file");
@@ -270,6 +292,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly brainDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyHandoffs = new Map<string, AntigravityHistoryHandoff>();
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
@@ -325,16 +348,69 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     const { path, stat } = checkedSource(session.sourceLocation, this.canonicalBrainDir());
+    assertPinnedIdentity(stat, session);
     const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    let raw: string;
+    let raw: Buffer;
+    let fdStat: Stats;
     try {
-      if (!sameFile(fstatSync(fd), stat)) throw new Error("Antigravity transcript changed before history read");
-      raw = readFileSync(fd, "utf8");
+      fdStat = fstatSync(fd);
+      if (!sameFile(fdStat, stat)) throw new Error("Antigravity transcript changed before history read");
+      assertPinnedIdentity(fdStat, session);
+      raw = readFileSync(fd);
     } finally {
       closeSync(fd);
     }
+
     const parser = new AntigravitySessionParser();
-    return raw.split(/\r?\n/).flatMap((line) => line.trim() ? parser.parseLine(line) : []);
+    const events: RawAgentEvent[] = [];
+    let cursor = 0;
+    let nlIdx = raw.indexOf(0x0a, cursor);
+    while (nlIdx !== -1) {
+      let lineEnd = nlIdx;
+      if (lineEnd > cursor && raw[lineEnd - 1] === 0x0d) {
+        lineEnd -= 1;
+      }
+      const line = raw.subarray(cursor, lineEnd).toString("utf8").trim();
+      if (line) {
+        events.push(...parser.parseLine(line));
+      }
+      cursor = nlIdx + 1;
+      nlIdx = raw.indexOf(0x0a, cursor);
+    }
+
+    let handoffOffset = cursor;
+    if (cursor < raw.length) {
+      const trailing = raw.subarray(cursor).toString("utf8").trim();
+      if (trailing) {
+        let validJson = false;
+        try {
+          JSON.parse(trailing);
+          validJson = true;
+        } catch {
+          validJson = false;
+        }
+        if (validJson) {
+          events.push(...parser.parseLine(trailing));
+          handoffOffset = raw.length;
+        }
+      }
+    }
+
+    this.historyHandoffs.delete(path);
+    this.historyHandoffs.set(path, {
+      path,
+      dev: fdStat.dev,
+      ino: fdStat.ino,
+      offset: handoffOffset,
+      parser,
+    });
+    while (this.historyHandoffs.size > MAX_HISTORY_HANDOFFS) {
+      const oldest = this.historyHandoffs.keys().next().value;
+      if (oldest === undefined) break;
+      this.historyHandoffs.delete(oldest);
+    }
+
+    return events;
   }
 
   async watch(
@@ -345,15 +421,35 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const root = this.canonicalBrainDir();
     const source = resolve(session.sourceLocation);
     const { path, stat } = checkedSource(source, root);
-    const parser = new AntigravitySessionParser();
+    assertPinnedIdentity(stat, session);
+
+    let handoff: AntigravityHistoryHandoff | undefined;
+    if (session.startOffset === undefined) {
+      const candidate = this.historyHandoffs.get(path);
+      if (candidate) {
+        this.historyHandoffs.delete(path);
+        if (candidate.path === path && candidate.dev === stat.dev && candidate.ino === stat.ino) {
+          handoff = candidate;
+        }
+      }
+    }
+
+    const parser = handoff?.parser ?? new AntigravitySessionParser();
     const tailer = new JsonlFileTailer(path, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev: session.pinnedDev ?? stat.dev,
       pinnedIno: session.pinnedIno ?? stat.ino,
-      startOffset: session.startOffset,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
-    if (!sameFile(lstatSync(path), stat)) throw new Error("Antigravity transcript changed before live tailing");
+    try {
+      if (!sameFile(lstatSync(path), stat)) {
+        throw new Error("Antigravity transcript changed before live tailing");
+      }
+    } catch (err) {
+      tailer.stop();
+      throw err;
+    }
     let stopped = false;
     const fail = (error: Error) => {
       if (stopped) return;

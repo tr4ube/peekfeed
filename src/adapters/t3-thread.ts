@@ -87,6 +87,113 @@ function isDelegatedChildThreadId(threadId: unknown): boolean {
   return nonEmptyString(threadId)?.startsWith("thread:delegated-task:") ?? false;
 }
 
+function unquoteDiffPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch === "\\" && i + 1 < inner.length) {
+      const next = inner[i + 1]!;
+      if (next >= "0" && next <= "7") {
+        const oct = inner.slice(i + 1, i + 4).match(/^[0-7]{1,3}/)?.[0] ?? next;
+        bytes.push(parseInt(oct, 8) & 0xff);
+        i += oct.length;
+        continue;
+      }
+      const mapped =
+        next === "t" ? 0x09 :
+        next === "n" ? 0x0a :
+        next === "r" ? 0x0d :
+        next === '"' ? 0x22 :
+        next === "\\" ? 0x5c :
+        undefined;
+      if (mapped !== undefined) {
+        bytes.push(mapped);
+        i += 1;
+        continue;
+      }
+    }
+    for (const byte of Buffer.from(ch, "utf8")) {
+      bytes.push(byte);
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function normalizeDiffHeaderPath(raw: string): string | undefined {
+  const unquoted = unquoteDiffPath(raw);
+  if (!unquoted || unquoted === "/dev/null") return undefined;
+  const stripped = unquoted.replace(/^[ab]\//, "");
+  return stripped && stripped !== "/dev/null" ? stripped : undefined;
+}
+
+function parseDiffGitPaths(rest: string): string[] {
+  const paths: string[] = [];
+  const trimmed = rest.trim();
+  if (!trimmed) return paths;
+
+  if (trimmed.includes('"')) {
+    const tokenRe = /"(?:\\.|[^"\\])*"|\S+/g;
+    for (const match of trimmed.matchAll(tokenRe)) {
+      const norm = normalizeDiffHeaderPath(match[0]);
+      if (norm) paths.push(norm);
+    }
+    return paths;
+  }
+
+  if (trimmed.startsWith("a/")) {
+    let idx = trimmed.indexOf(" b/", 2);
+    if (idx !== -1) {
+      while (idx !== -1) {
+        const left = normalizeDiffHeaderPath(trimmed.slice(0, idx));
+        const right = normalizeDiffHeaderPath(trimmed.slice(idx + 1));
+        if (left) paths.push(left);
+        if (right) paths.push(right);
+        idx = trimmed.indexOf(" b/", idx + 3);
+      }
+      return paths;
+    }
+  }
+
+  for (const part of trimmed.split(/\s+/)) {
+    const norm = normalizeDiffHeaderPath(part);
+    if (norm) paths.push(norm);
+  }
+  return paths;
+}
+
+function extractDiffHeaderPaths(text: string): string[] {
+  const paths: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) {
+      paths.push(...parseDiffGitPaths(line.slice("diff --git ".length)));
+      continue;
+    }
+    if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+      const rawPath = line.slice(4).split("\t", 1)[0]?.trim() ?? "";
+      const norm = normalizeDiffHeaderPath(rawPath);
+      if (norm) paths.push(norm);
+      continue;
+    }
+    if (line.startsWith("rename from ") || line.startsWith("rename to ")) {
+      const rawPath = line.slice(line.indexOf(" ", 7) + 1).trim();
+      const norm = normalizeDiffHeaderPath(rawPath);
+      if (norm) paths.push(norm);
+      continue;
+    }
+    if (line.startsWith("copy from ") || line.startsWith("copy to ")) {
+      const rawPath = line.slice(line.indexOf(" ", 5) + 1).trim();
+      const norm = normalizeDiffHeaderPath(rawPath);
+      if (norm) paths.push(norm);
+    }
+  }
+  return paths;
+}
+
 function referencesBlockedArtifact(values: readonly unknown[]): boolean {
   for (const value of values) {
     if (typeof value !== "string" || !value.trim()) continue;
@@ -175,7 +282,11 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
       const text = typeof item.text === "string" ? item.text : "";
       const firstLine = text.split(/\r?\n/, 1)[0]?.trim();
       const filePath = nonEmptyString(item.filePath ?? firstLine);
-      if (!filePath || referencesBlockedArtifact([filePath, item.title])) {
+      if (
+        !filePath ||
+        referencesBlockedArtifact([filePath, item.title]) ||
+        extractDiffHeaderPaths(text).some((headerPath) => SHARED_BLOCKLIST.isBlockedPath(headerPath))
+      ) {
         return;
       }
       const changeType = text.includes("--- /dev/null")
@@ -201,10 +312,12 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
       const summary = firstLine ? (firstLine.length > 220 ? `${firstLine.slice(0, 217)}...` : firstLine) : title;
       const status =
         item.status === "completed" ? "done" : item.status === "failed" ? "failed" : "running";
+      const parentChildId = nonEmptyString(item.parentChildId ?? item.parentSubagentId);
       return {
         ...base,
         kind: "subagent_event",
         parentEventId: nonEmptyString(item.runId) ?? item.itemId,
+        ...(parentChildId ? { parentChildId } : {}),
         childId: nonEmptyString(item.subagentId) ?? item.itemId,
         title,
         status,
@@ -311,6 +424,7 @@ export function unwrapT3ThreadRead(raw: unknown): T3ThreadReadResult {
 export interface T3DeltaCursor {
   afterPosition: number;
   baseline: Map<string, string>;
+  positions?: Map<string, number>;
 }
 
 interface T3DeltaOptions {
@@ -489,8 +603,22 @@ export class T3IngestState {
     for (const { event, revision } of delta.updates) {
       state.baseline.delete(event.id);
       state.baseline.set(event.id, revision);
-      // Namespace event IDs in unpinned multi-thread push mode so distinct threads never collide in viewers.
-      updates.push(namespaceIds ? { ...event, id: `${threadId}::${event.id}` } : event);
+      // Namespace event and subagent IDs in unpinned multi-thread push mode so distinct threads never collide.
+      if (!namespaceIds) {
+        updates.push(event);
+      } else if (event.kind === "subagent_event") {
+        updates.push({
+          ...event,
+          id: `${threadId}::${event.id}`,
+          childId: `${threadId}::${event.childId}`,
+          parentEventId: `${threadId}::${event.parentEventId}`,
+          ...(event.parentChildId !== undefined
+            ? { parentChildId: `${threadId}::${event.parentChildId}` }
+            : {}),
+        });
+      } else {
+        updates.push({ ...event, id: `${threadId}::${event.id}` });
+      }
     }
     trimMapToMax(state.baseline, MAX_TRACKED_ITEMS_PER_THREAD);
 
@@ -581,7 +709,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
         signal,
       ));
       assertShareableThread(cont, this.options);
-      const chunkItem = cont.items.find((it) => it.itemId === item.itemId) ?? cont.items[0];
+      const chunkItem = cont.items.find((it) => it.itemId === item.itemId);
       if (!chunkItem || typeof chunkItem.text !== "string") {
         break;
       }
@@ -602,7 +730,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const { threadId, environmentId } = this.options;
     const updates: ThreadDelta["updates"] = new Map();
     const baseline = new Map(cursor?.baseline);
-    const positions = new Map<string, number>();
+    const positions = new Map(cursor?.positions);
     let afterPosition = cursor?.afterPosition ?? -1;
     let highWaterMark = afterPosition;
     let firstMutablePosition = Infinity;
@@ -627,11 +755,19 @@ export class T3ThreadAdapter implements PublisherAdapter {
 
       if (!page.hasMore) {
         const nextAfterPosition = Math.min(highWaterMark, firstMutablePosition - 1);
-        // Keep revisions for items that the next poll can see again.
+        // Keep revisions and positions for items that the next poll can see again.
         for (const id of baseline.keys()) {
-          if ((positions.get(id) ?? -1) <= nextAfterPosition) baseline.delete(id);
+          if ((positions.get(id) ?? -1) <= nextAfterPosition) {
+            baseline.delete(id);
+            positions.delete(id);
+          }
         }
-        return { cursor: { afterPosition: nextAfterPosition, baseline }, updates };
+        for (const id of positions.keys()) {
+          if ((positions.get(id) ?? -1) <= nextAfterPosition) {
+            positions.delete(id);
+          }
+        }
+        return { cursor: { afterPosition: nextAfterPosition, baseline, positions }, updates };
       }
       if (page.nextPosition === null || page.nextPosition <= afterPosition) {
         throw new Error("T3 thread pagination cursor did not advance");

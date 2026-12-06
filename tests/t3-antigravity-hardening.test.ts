@@ -1,0 +1,667 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
+import {
+  parseT3ThreadItems,
+  reduceT3ThreadPage,
+  T3IngestState,
+  T3ThreadAdapter,
+  type T3ThreadFetcher,
+  type T3ThreadItem,
+} from "../src/adapters/t3-thread.ts";
+import type { RawAgentEvent } from "../src/core/model.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
+
+const POLL_MS = 10;
+const fixtureDirs: string[] = [];
+
+function createFixture(): string {
+  const dir = mkdtempSync(join(import.meta.dir, ".t3-agy-hardening-"));
+  fixtureDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of fixtureDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function threadItem(position: number, overrides: Partial<T3ThreadItem> = {}): T3ThreadItem {
+  return {
+    itemId: `item-${position}`,
+    position,
+    type: "user_message",
+    status: "completed",
+    text: `Synthetic item ${position}`,
+    updatedAt: new Date(1_700_000_000_000 + position * 1000).toISOString(),
+    ...overrides,
+  };
+}
+
+async function until(predicate: () => boolean, timeoutMs = 800): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error("Timed out waiting for expected condition");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe("T3 thread adapter hardening", () => {
+  test("Bug 1: hydrateTruncatedText ignores unrelated items on continuation ID mismatch", async () => {
+    const fetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-target") {
+        // Server omits msg-target and returns a completely different item at index 0.
+        return {
+          items: [
+            threadItem(99, {
+              itemId: "msg-unrelated",
+              type: "assistant_message",
+              text: "UNRELATED SECRET CONTENT",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      if (req.itemId === "msg-second") {
+        // Matching item is NOT at index 0; must pick exact match, not index 0.
+        return {
+          items: [
+            threadItem(98, {
+              itemId: "msg-decoy",
+              type: "assistant_message",
+              text: "DECOY",
+            }),
+            threadItem(2, {
+              itemId: "msg-second",
+              type: "assistant_message",
+              text: " world",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      if (req.itemId === "msg-null-chunk") {
+        return {
+          items: [
+            threadItem(3, {
+              itemId: "msg-null-chunk",
+              type: "assistant_message",
+              text: null,
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      return {
+        items: [
+          threadItem(1, {
+            itemId: "msg-target",
+            type: "assistant_message",
+            text: "prefix-only",
+            textTruncated: true,
+            nextTextOffset: 11,
+          }),
+          threadItem(2, {
+            itemId: "msg-second",
+            type: "assistant_message",
+            text: "hello",
+            textTruncated: true,
+            nextTextOffset: 5,
+          }),
+          threadItem(3, {
+            itemId: "msg-null-chunk",
+            type: "assistant_message",
+            text: "keep-prefix",
+            textTruncated: true,
+            nextTextOffset: 11,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 3,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({ threadId: "synthetic-hydration", fetcher });
+    const [session] = await adapter.discoverSessions();
+    const events = await adapter.readHistory(session!);
+
+    expect(events).toHaveLength(3);
+    expect(events[0]).toMatchObject({
+      id: "msg-target",
+      kind: "message",
+      text: "prefix-only",
+    });
+    expect(events[1]).toMatchObject({
+      id: "msg-second",
+      kind: "message",
+      text: "hello world",
+    });
+    expect(events[2]).toMatchObject({
+      id: "msg-null-chunk",
+      kind: "message",
+      text: "keep-prefix",
+    });
+  });
+
+  test("Bug 2: readDelta retains baseline across empty and partial polls without duplicate re-emission", async () => {
+    const itemA = threadItem(10, {
+      itemId: "item-A",
+      type: "assistant_message",
+      status: "running",
+      text: "Working...",
+    });
+    const itemB = threadItem(11, {
+      itemId: "item-B",
+      type: "user_message",
+      status: "completed",
+      text: "Follow-up message",
+    });
+
+    let pollCount = 0;
+    const seenAfterPositions: number[] = [];
+    const fetcher: T3ThreadFetcher = async (req) => {
+      pollCount += 1;
+      const after = req.afterPosition ?? -1;
+      seenAfterPositions.push(after);
+      if (pollCount === 1) {
+        // Initial history read sees A (running, pos 10) and B (completed, pos 11) -> nextAfterPosition = 9
+        return {
+          items: [itemA, itemB].filter((i) => i.position > after),
+          hasMore: false,
+          nextPosition: 11,
+        };
+      }
+      if (pollCount === 2) {
+        // Transient empty page during watch: must NOT evict B from baseline!
+        return { items: [], hasMore: false, nextPosition: null };
+      }
+      if (pollCount === 3) {
+        // Partial poll omitting B temporarily: must STILL NOT evict B from baseline!
+        return {
+          items: [itemA].filter((i) => i.position > after),
+          hasMore: false,
+          nextPosition: 10,
+        };
+      }
+      // Poll 4+: A finishes with new text; B reappears unchanged when after < 11.
+      const items = [
+        { ...itemA, status: "completed", text: "Done!" },
+        itemB,
+      ].filter((i) => i.position > after);
+      return {
+        items,
+        hasMore: false,
+        nextPosition: items.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-partial-poll",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+
+    const history = await adapter.readHistory(session!);
+    expect(history.map((e) => e.id)).toEqual(["item-A", "item-B"]);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pollCount >= 5 && live.length >= 1);
+      expect(errors).toEqual([]);
+      expect(seenAfterPositions.slice(0, 5)).toEqual([-1, 9, 9, 9, 11]);
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({ id: "item-A", text: "Done!" });
+    } finally {
+      stop();
+    }
+
+    // Confirm reduceT3ThreadPage remains backwards compatible with cursors lacking `positions`.
+    const reduced = reduceT3ThreadPage(
+      { items: [itemA, itemB], hasMore: false, nextPosition: 11 },
+      undefined,
+      { threadId: "synthetic-compat" },
+    );
+    expect(reduced.nextCursor.afterPosition).toBe(9);
+    expect(reduced.nextCursor.baseline.has("item-A")).toBe(true);
+    expect(reduced.nextCursor.baseline.has("item-B")).toBe(true);
+  });
+
+  test("Bug 3: T3IngestState namespaces subagent childId, parentEventId, and parentChildId in unpinned mode", () => {
+    const ingest = new T3IngestState();
+    const makeSubagentPage = (threadId: string, label: string) => ({
+      thread: { threadId },
+      items: [
+        threadItem(1, {
+          itemId: "sub-1",
+          type: "subagent",
+          subagentId: "node:1",
+          runId: "run:shared",
+          title: `${label} parent`,
+          status: "running",
+          text: `${label} working`,
+        }),
+        threadItem(2, {
+          itemId: "sub-2",
+          type: "subagent",
+          subagentId: "node:2",
+          runId: "run:shared",
+          parentChildId: "node:1",
+          title: `${label} nested`,
+          status: "completed",
+          text: `${label} nested done`,
+        }),
+      ],
+      hasMore: false,
+      nextPosition: 2,
+    });
+
+    const resA = ingest.ingestPage(makeSubagentPage("thread:A", "Alpha"));
+    const resB = ingest.ingestPage(makeSubagentPage("thread:B", "Beta"));
+
+    expect(resA.updates).toMatchObject([
+      {
+        id: "thread:A::sub-1",
+        kind: "subagent_event",
+        childId: "thread:A::node:1",
+        parentEventId: "thread:A::run:shared",
+      },
+      {
+        id: "thread:A::sub-2",
+        kind: "subagent_event",
+        childId: "thread:A::node:2",
+        parentEventId: "thread:A::run:shared",
+        parentChildId: "thread:A::node:1",
+      },
+    ]);
+    expect(resB.updates).toMatchObject([
+      {
+        id: "thread:B::sub-1",
+        kind: "subagent_event",
+        childId: "thread:B::node:1",
+        parentEventId: "thread:B::run:shared",
+      },
+      {
+        id: "thread:B::sub-2",
+        kind: "subagent_event",
+        childId: "thread:B::node:2",
+        parentEventId: "thread:B::run:shared",
+        parentChildId: "thread:B::node:1",
+      },
+    ]);
+    // Ensure parent without parentChildId does not get a fabricated parentChildId.
+    expect(resA.updates[0]).not.toHaveProperty("parentChildId");
+
+    // Verify SharedStreamSession / SubagentTracker keeps both threads' trees distinct.
+    const stream = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "multi-thread-test" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    for (const ev of [...resA.updates, ...resB.updates]) {
+      stream.ingest(ev);
+    }
+    const tracks = stream.getHostPreviewStatus().subagents;
+    expect(tracks).toHaveLength(2);
+    expect(tracks.map((t) => t.childId).sort()).toEqual([
+      "thread:A::node:1",
+      "thread:B::node:1",
+    ]);
+    const trackA = tracks.find((t) => t.childId === "thread:A::node:1");
+    const trackB = tracks.find((t) => t.childId === "thread:B::node:1");
+    expect(trackA?.children.map((c) => c.childId)).toEqual(["thread:A::node:2"]);
+    expect(trackB?.children.map((c) => c.childId)).toEqual(["thread:B::node:2"]);
+
+    // In pinned single-thread mode, IDs remain un-namespaced.
+    const pinnedIngest = new T3IngestState();
+    const pinned = pinnedIngest.ingestPage(makeSubagentPage("thread:pinned", "Pinned"), {
+      threadId: "thread:pinned",
+    });
+    expect(pinned.updates).toMatchObject([
+      { id: "sub-1", childId: "node:1", parentEventId: "run:shared" },
+      { id: "sub-2", childId: "node:2", parentEventId: "run:shared", parentChildId: "node:1" },
+    ]);
+  });
+
+  test("Bug 4: parseItem drops file_change when any multi-file diff header touches a blocked path", () => {
+    const blockedPatches = [
+      // Later +++ b/.env header after benign first file
+      [
+        "src/app.ts",
+        "--- a/src/app.ts",
+        "+++ b/src/app.ts",
+        "@@ -1 +1 @@",
+        "-const a = 1;",
+        "+const a = 2;",
+        "--- /dev/null",
+        "+++ b/.env",
+        "@@ -0,0 +1 @@",
+        "+SYNTHETIC_SECRET=dummy",
+      ].join("\n"),
+      // Later --- a/.ssh/id_rsa header
+      [
+        "src/app.ts",
+        "--- a/.ssh/id_rsa\t2026-01-01 00:00:00 +0000",
+        "+++ /dev/null",
+        "@@ -1 +0,0 @@",
+        "-synthetic-key-material",
+      ].join("\n"),
+      // Later diff --git a/.env.local b/.env.local header
+      [
+        "src/app.ts",
+        "diff --git a/src/app.ts b/src/app.ts",
+        "--- a/src/app.ts",
+        "+++ b/src/app.ts",
+        "diff --git a/.env.local b/.env.local",
+        "@@ -1 +1 @@",
+        "+TOKEN=dummy",
+      ].join("\n"),
+      // Quoted / octal-escaped blocked path in diff --git
+      [
+        "src/app.ts",
+        'diff --git "a/dir with spaces/\\056env" "b/dir with spaces/\\056env"',
+        "@@ -1 +1 @@",
+        "+SECRET=dummy",
+      ].join("\n"),
+      // Rename to blocked path without --- / +++ lines
+      [
+        "src/app.ts",
+        "rename from src/template.txt",
+        "rename to secrets.json",
+      ].join("\n"),
+    ];
+
+    for (const [idx, patch] of blockedPatches.entries()) {
+      const events = parseT3ThreadItems([
+        threadItem(idx, {
+          type: "file_change",
+          title: "Changed files",
+          text: patch,
+        }),
+      ]);
+      expect(events).toEqual([]);
+    }
+
+    // Benign multi-file diff with /dev/null must still be emitted.
+    const benignPatch = [
+      "src/app.ts",
+      "diff --git a/src/app.ts b/src/app.ts",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+      "diff --git a/src/new-helper.ts b/src/new-helper.ts",
+      "--- /dev/null",
+      "+++ b/src/new-helper.ts",
+      "@@ -0,0 +1 @@",
+      "+export const helper = true;",
+    ].join("\n");
+
+    const benignEvents = parseT3ThreadItems([
+      threadItem(99, {
+        type: "file_change",
+        title: "Changed files",
+        text: benignPatch,
+      }),
+    ]);
+    expect(benignEvents).toHaveLength(1);
+    expect(benignEvents[0]).toMatchObject({
+      kind: "file_change",
+      filePath: "src/app.ts",
+      changeType: "create",
+    });
+  });
+});
+
+describe("Antigravity transcript adapter hardening", () => {
+  test("Bug 5: readHistory enforces pinnedDev and pinnedIno against TOCTOU file swaps", async () => {
+    const fixture = createFixture();
+    const brainDir = join(fixture, "brain");
+    mkdirSync(brainDir, { recursive: true });
+    const filePath = join(brainDir, "session.jsonl");
+    writeFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Original history" }) + "\n",
+    );
+
+    const origStat = statSync(filePath);
+    const adapter = new AntigravityTranscriptAdapter({ brainDir });
+    const descriptor = {
+      ...AntigravityTranscriptAdapter.descriptorForFile(filePath),
+      pinnedDev: origStat.dev,
+      pinnedIno: origStat.ino,
+    };
+
+    // Matching pin succeeds.
+    const initial = await adapter.readHistory(descriptor);
+    expect(initial).toMatchObject([{ kind: "message", role: "user", text: "Original history" }]);
+
+    // Wrong dev fails.
+    await expect(
+      adapter.readHistory({ ...descriptor, pinnedDev: origStat.dev + 1 }),
+    ).rejects.toThrow(/device does not match pin/i);
+
+    // Swap file in-place with a different regular file inside brainDir (new inode).
+    const replacementPath = join(brainDir, "replacement.jsonl");
+    writeFileSync(
+      replacementPath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Swapped synthetic secret" }) + "\n",
+    );
+    renameSync(replacementPath, filePath);
+
+    await expect(adapter.readHistory(descriptor)).rejects.toThrow(/inode does not match pin/i);
+  });
+
+  test("Bug 6a: watch rejects immediately on pre-existing pinnedDev/pinnedIno mismatch", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "transcript.jsonl");
+    writeFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Hello" }) + "\n",
+    );
+    const stat = statSync(filePath);
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+    const baseDescriptor = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+
+    const errors: Error[] = [];
+    await expect(
+      adapter.watch(
+        { ...baseDescriptor, pinnedDev: stat.dev, pinnedIno: stat.ino + 999999 },
+        () => {},
+        (err) => errors.push(err),
+      ),
+    ).rejects.toThrow(/inode does not match pin/i);
+
+    await expect(
+      adapter.watch(
+        { ...baseDescriptor, pinnedDev: stat.dev + 1, pinnedIno: stat.ino },
+        () => {},
+        (err) => errors.push(err),
+      ),
+    ).rejects.toThrow(/device does not match pin/i);
+
+    // Rejection happened directly on watch(), not silently via onError with a dead handle.
+    expect(errors).toEqual([]);
+  });
+
+  test("Bug 6b: readHistory -> watch handoff delivers gap events and shares parser state across UTF-8 lines", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "handoff.jsonl");
+    // Unindexed record with multi-byte UTF-8 characters to verify byte-accurate offset tracking.
+    writeFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "History prompt 🚀 日本語" }) + "\n",
+    );
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+    const descriptor = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+
+    const history = await adapter.readHistory(descriptor);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ kind: "message", role: "user", text: "History prompt 🚀 日本語" });
+    const firstId = history[0]!.id;
+    expect(firstId).toMatch(/^agy-unindexed-.+-1-user$/);
+    const sharedPrefix = firstId.replace(/-1-user$/, "");
+
+    // Write a new event AFTER readHistory() and BEFORE watch() starts!
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "Gap event written before watch" }) + "\n",
+    );
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      descriptor,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => live.length >= 1);
+      expect(live[0]).toMatchObject({
+        id: `${sharedPrefix}-2-user`,
+        kind: "message",
+        role: "user",
+        text: "Gap event written before watch",
+      });
+
+      // Live append after watch started continues the same parser sequence.
+      appendFileSync(
+        filePath,
+        JSON.stringify({ type: "USER_INPUT", content: "Live event after watch" }) + "\n",
+      );
+      await until(() => live.length >= 2);
+      expect(live[1]).toMatchObject({
+        id: `${sharedPrefix}-3-user`,
+        kind: "message",
+        role: "user",
+        text: "Live event after watch",
+      });
+      expect(errors).toEqual([]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("Bug 6c: readHistory leaves handoff offset at last newline on incomplete trailing JSON, and advances past valid trailing JSON", async () => {
+    const fixture = createFixture();
+    const partialPath = join(fixture, "partial.jsonl");
+    const line1 = JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Complete first line" }) + "\n";
+    const line2Full = JSON.stringify({ type: "USER_INPUT", step_index: 2, content: "Split mid-write line" }) + "\n";
+    const splitPoint = Math.floor(line2Full.length / 2);
+
+    writeFileSync(partialPath, line1 + line2Full.slice(0, splitPoint));
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+    const partialDesc = AntigravityTranscriptAdapter.descriptorForFile(partialPath);
+
+    // readHistory returns only the complete line and keeps handoff offset at end of line 1.
+    const history = await adapter.readHistory(partialDesc);
+    expect(history.map((e) => e.id)).toEqual(["agy-1-user"]);
+
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(partialDesc, (ev) => live.push(ev));
+    try {
+      // Complete the mid-write fragment after watch attaches.
+      appendFileSync(partialPath, line2Full.slice(splitPoint));
+      await until(() => live.length >= 1);
+      expect(live).toMatchObject([
+        { id: "agy-2-user", kind: "message", role: "user", text: "Split mid-write line" },
+      ]);
+    } finally {
+      stop();
+    }
+
+    // Valid JSON trailing fragment WITHOUT newline is emitted in history and NOT duplicated by watch().
+    const validTrailingPath = join(fixture, "valid-trailing.jsonl");
+    const validLine1 = JSON.stringify({ type: "USER_INPUT", step_index: 10, content: "First" }) + "\n";
+    const validLine2NoNl = JSON.stringify({ type: "USER_INPUT", step_index: 11, content: "Valid no newline" });
+    writeFileSync(validTrailingPath, validLine1 + validLine2NoNl);
+
+    const trailingDesc = AntigravityTranscriptAdapter.descriptorForFile(validTrailingPath);
+    const trailingHistory = await adapter.readHistory(trailingDesc);
+    expect(trailingHistory.map((e) => e.id)).toEqual(["agy-10-user", "agy-11-user"]);
+
+    // Writer later finishes the newline and appends a third line.
+    appendFileSync(
+      validTrailingPath,
+      "\n" + JSON.stringify({ type: "USER_INPUT", step_index: 12, content: "Third" }) + "\n",
+    );
+
+    const trailingLive: RawAgentEvent[] = [];
+    const stopTrailing = await adapter.watch(trailingDesc, (ev) => trailingLive.push(ev));
+    try {
+      await until(() => trailingLive.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(trailingLive.map((e) => e.id)).toEqual(["agy-12-user"]);
+    } finally {
+      stopTrailing();
+    }
+  });
+
+  test("Bug 6d: watch honors explicit startOffset and ignores stale handoff after file replacement", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "explicit-offset.jsonl");
+    const line1 = JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Line one" }) + "\n";
+    writeFileSync(filePath, line1);
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+    const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    await adapter.readHistory(desc);
+
+    // Explicit startOffset=0 overrides handoff and replays from byte 0.
+    const replayed: RawAgentEvent[] = [];
+    const stopExplicit = await adapter.watch({ ...desc, startOffset: 0 }, (ev) => replayed.push(ev));
+    try {
+      await until(() => replayed.length >= 1);
+      expect(replayed.map((e) => e.id)).toEqual(["agy-1-user"]);
+    } finally {
+      stopExplicit();
+    }
+
+    // Replacing the file with a new inode invalidates the previous handoff entry.
+    const swappedPath = join(fixture, "swapped.jsonl");
+    writeFileSync(
+      swappedPath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 99, content: "Brand new inode" }) + "\n",
+    );
+    renameSync(swappedPath, filePath);
+
+    const swappedLive: RawAgentEvent[] = [];
+    const stopSwapped = await adapter.watch(desc, (ev) => swappedLive.push(ev));
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      // Started at EOF of the new inode instead of replaying from the old inode's offset.
+      expect(swappedLive).toEqual([]);
+    } finally {
+      stopSwapped();
+    }
+  });
+});
