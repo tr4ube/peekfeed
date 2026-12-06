@@ -91,22 +91,30 @@ class SyntheticSseResponse extends EventEmitter {
     this.destroyed = true;
     this.emit("close");
   }
-  end() {
+  end(frame?: string) {
+    if (frame) this.write(frame);
     this.writableEnded = true;
+    if (this.blocked) return;
     this.emit("close");
+  }
+  drain() {
+    this.writableLength = 0;
+    this.emit("drain");
   }
 }
 
-async function withSseFixture(run: (fixture: Awaited<ReturnType<typeof openTestSse>>) => Promise<void> | void, backlog = false) {
+async function withSseFixture(
+  run: (fixture: Awaited<ReturnType<typeof openTestSse>>) => Promise<void> | void,
+  { backlog = [], blocked = false }: { backlog?: string[]; blocked?: boolean } = {},
+) {
   const setup = makeSidecar();
   const { sidecar, session } = setup;
   try {
     await sidecar.start();
-    if (backlog) {
-      session.ingest({ id: "backlog-1", kind: "goal_update", ts: session.getStream().createdAt, goal: "Synthetic snapshot" });
-      session.ingest({ id: "backlog-2", kind: "goal_update", ts: session.getStream().createdAt, goal: "Synthetic follow-up" });
+    for (const [index, goal] of backlog.entries()) {
+      session.ingest({ id: `backlog-${index + 1}`, kind: "goal_update", ts: session.getStream().createdAt, goal });
     }
-    await run(await openTestSse(setup, backlog));
+    await run(await openTestSse(setup, blocked));
   } finally {
     await sidecar.close();
   }
@@ -120,15 +128,13 @@ async function openTestSse(setup: ReturnType<typeof makeSidecar>, blocked: boole
     body: JSON.stringify({ guestName: "Synthetic viewer" }),
   });
   expect(knock.status).toBe(201);
-  const { guestToken } = await knock.json();
+  const { guestId, guestToken } = await knock.json();
   const internals = sidecar as unknown as {
     handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void>;
     sseClients: Set<unknown>;
   };
   const response = new SyntheticSseResponse();
   response.blocked = blocked;
-  // Simulate a tight buffer from earlier writes so the backlog reaches the cap.
-  if (blocked) response.writableLength = queueCap - 450;
   const req = { method: "GET", headers: {}, url: "/api/stream/sse?token=" + encodeURIComponent(guestToken) };
   const heartbeatHandle = { unref() {} } as unknown as ReturnType<typeof setInterval>;
   let heartbeat: (() => void) | undefined;
@@ -172,24 +178,59 @@ async function openTestSse(setup: ReturnType<typeof makeSidecar>, blocked: boole
   }
 
   return {
-    ...setup, response, runWithTimerTracking,
+    ...setup, guestId, response, runWithTimerTracking,
     heartbeat: heartbeat!,
     cleanup: () => ({ heartbeatCleared, unsubscribeCalls, clients: internals.sseClients.size }),
-    ingest: (id: string) => session.ingest({ id, kind: "goal_update", goal: "Synthetic live update", ts: session.getStream().createdAt }),
+    ingest: (id: string, goal = "Synthetic live update") =>
+      session.ingest({ id, kind: "goal_update", goal, ts: session.getStream().createdAt }),
   };
 }
 
-test("SSE backlog stops writing at the cap and cleans up immediately", async () => {
+test("SSE drains a backlog larger than the queue cap before delivering queued live events", async () => {
+  const backlog = Array.from({ length: 80 }, (_, i) => `Synthetic snapshot ${i} ${"x".repeat(4096)}`);
   await withSseFixture(({ response, cleanup, ingest }) => {
-    expect(response.destroyed).toBe(true);
-    expect(response.writableLength).toBeLessThanOrEqual(queueCap);
-    expect(response.frames.join("")).toContain("backlog-1");
-    expect(response.frames.join("")).not.toContain("backlog-2");
-    expect(cleanup()).toEqual({ heartbeatCleared: true, unsubscribeCalls: 1, clients: 0 });
+    expect(response.frames).toHaveLength(1);
+    ingest("live-during-replay");
+    expect(response.frames).toHaveLength(1);
+
+    // The response applies backpressure after every write, including queued live frames.
+    for (let expectedFrames = 2; expectedFrames <= backlog.length + 3; expectedFrames++) {
+      response.drain();
+      expect(response.frames).toHaveLength(expectedFrames);
+      expect(response.writableLength).toBeLessThan(queueCap);
+    }
+    ingest("live-after-replay");
+    response.blocked = false;
+    response.drain();
+
+    const backlogFrames = response.frames.slice(2, backlog.length + 2);
+    expect(Buffer.byteLength(backlogFrames.join(""))).toBeGreaterThan(queueCap);
+    expect(backlogFrames.map((frame) => JSON.parse(frame.split("\n")[2]!.slice(6)).id))
+      .toEqual(backlog.map((_, i) => `backlog-${i + 1}`));
+    expect(response.frames.at(-2)).toContain("live-during-replay");
+    expect(response.frames.at(-1)).toContain("live-after-replay");
+    expect(response.destroyed).toBe(false);
+    expect(cleanup().clients).toBe(1);
+  }, { backlog, blocked: true });
+});
+
+test("SSE evicts stalled clients whose pending live queue exceeds the byte cap", async () => {
+  await withSseFixture(({ response, cleanup, ingest, runWithTimerTracking }) => {
+    response.blocked = true;
+    ingest("blocking-write");
     const frameCount = response.frames.length;
+    const goal = "Synthetic live update " + "x".repeat(100 * 1024);
+    ingest("queued-1", goal);
+    ingest("queued-2", goal);
+    expect(response.destroyed).toBe(false);
+    runWithTimerTracking(() => ingest("queue-overflow", goal));
+
+    expect(response.destroyed).toBe(true);
+    response.drain();
     ingest("after-close");
     expect(response.frames).toHaveLength(frameCount);
-  }, true);
+    expect(cleanup()).toEqual({ heartbeatCleared: true, unsubscribeCalls: 1, clients: 0 });
+  });
 });
 
 test("SSE tolerates a drained write and evicts a stalled client during a disclosure update", async () => {
@@ -198,9 +239,8 @@ test("SSE tolerates a drained write and evicts a stalled client during a disclos
     ingest("transient-backpressure");
     expect(response.destroyed).toBe(false);
     expect(response.frames.at(-1)).toContain("transient-backpressure");
-    response.writableLength = 0;
-    response.emit("drain");
     response.blocked = false;
+    response.drain();
     ingest("after-drain");
     expect(response.frames.at(-1)).toContain("after-drain");
 
@@ -215,24 +255,69 @@ test("SSE tolerates a drained write and evicts a stalled client during a disclos
   });
 });
 
-test("persistent SSE backpressure is evicted even below the byte cap", async () => {
-  await withSseFixture(({ response, cleanup, ingest, heartbeat, runWithTimerTracking }) => {
-    let now = Date.now();
-    const clock = spyOn(Date, "now").mockImplementation(() => now);
+test("SSE discards unsent replay and live frames when disclosure changes", async () => {
+  await withSseFixture(({ response, session, ingest, cleanup, runWithTimerTracking }) => {
+    ingest("queued-before-disclosure-change");
+    expect(response.frames).toHaveLength(1);
+    runWithTimerTracking(() => session.setDisclosure({ level: "chat_only" }));
+
+    expect(response.destroyed).toBe(true);
+    response.drain();
+    expect(response.frames).toHaveLength(1);
+    expect(cleanup()).toEqual({ heartbeatCleared: true, unsubscribeCalls: 1, clients: 0 });
+  }, { backlog: ["Synthetic snapshot"], blocked: true });
+});
+
+test("the SSE stall timer evicts a blocked client below the byte cap without further writes", async () => {
+  await withSseFixture(({ response, cleanup, ingest, runWithTimerTracking }) => {
+    const setTimeout = globalThis.setTimeout;
+    let expireStall: (() => void) | undefined;
+    const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation((fn, delay) => {
+      expect(delay).toBe(15_000);
+      expireStall = fn as () => void;
+      return setTimeout(fn, delay);
+    });
     try {
       response.blocked = true;
       ingest("stalled-live-event");
-      expect(response.writableLength).toBeLessThan(queueCap);
-      expect(response.destroyed).toBe(false);
-      now += 15_000;
-      runWithTimerTracking(heartbeat);
-      expect(response.destroyed).toBe(true);
-      expect(cleanup()).toEqual({ heartbeatCleared: true, unsubscribeCalls: 1, clients: 0 });
     } finally {
-      clock.mockRestore();
+      timerSpy.mockRestore();
     }
+    expect(response.writableLength).toBeLessThan(queueCap);
+    expect(response.destroyed).toBe(false);
+    expect(expireStall).toBeDefined();
+    runWithTimerTracking(expireStall!);
+    expect(response.destroyed).toBe(true);
+    expect(cleanup()).toEqual({ heartbeatCleared: true, unsubscribeCalls: 1, clients: 0 });
   });
 });
+
+for (const reason of ["shutdown", "revocation"]) {
+  test(`SSE ${reason} immediately destroys a response whose end would stall`, async () => {
+    await withSseFixture(async ({ sidecar, session, guestId, response, cleanup, ingest, runWithTimerTracking }) => {
+      response.blocked = true;
+      ingest("blocking-write");
+      ingest("queued-at-close");
+      expect(response.writableLength).toBeLessThan(queueCap);
+      expect(response.destroyed).toBe(false);
+      const frameCount = response.frames.length;
+      let shutdown: Promise<void> | undefined;
+      runWithTimerTracking(() => {
+        if (reason === "shutdown") shutdown = sidecar.close();
+        else {
+          session.revokeGuest(guestId);
+          sidecar.closeGuestConnections(guestId);
+        }
+      });
+      expect(response.destroyed).toBe(true);
+      expect(response.writableEnded).toBe(false);
+      expect(cleanup()).toEqual({ heartbeatCleared: true, unsubscribeCalls: 1, clients: 0 });
+      response.drain();
+      expect(response.frames).toHaveLength(frameCount);
+      await shutdown;
+    });
+  });
+}
 
 test("idle SSE pings report the extended deadline and end after authoritative expiry", async () => {
   await withSseFixture(async ({ sidecar, session, response, heartbeat, advance, cleanup, runWithTimerTracking }) => {
