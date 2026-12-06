@@ -476,5 +476,14 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
 
     const blankLine = scrubSecretsAndPii("password:\n\n  later_key: ok", { redactHighEntropy: false });
     expect(blankLine.text).toBe("password:\n\n  later_key: ok");
+
+    const multiWord = scrubSecretsAndPii("password:\n  dummy alpha beta\nnext_key: visible", {
+      redactHighEntropy: false,
+    });
+    expect(multiWord.text).not.toContain("dummy");
+    expect(multiWord.text).not.toContain("alpha");
+    expect(multiWord.text).not.toContain("beta");
+    expect(multiWord.text).toContain("[REDACTED:SECRET]");
+    expect(multiWord.text).toContain("next_key: visible");
   });
 });

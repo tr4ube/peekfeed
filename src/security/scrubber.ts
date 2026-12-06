@@ -49,9 +49,10 @@ const JSON_SECRET_FIELD_RE = new RegExp(
 // Value forms, in order: closed "..." / '...'; an unterminated quote (redacted through end of
 // line so trailing words never leak); or a bare token. After the separator, a single newline
 // followed by indentation is allowed for YAML-style `password:\n  value`, but an unindented next
-// line (another key) or a blank line is never consumed.
+// line (another key) or a blank line is never consumed. An indented-next-line scalar is redacted through end of line
+// so multi-word values never leak past the first space.
 const KV_SECRET_FIELD_RE = new RegExp(
-  `((?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}[ \\t]*[:=][ \\t]*(?:\\r?\\n[ \\t]+)?)(?:(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|(["'])([^\\r\\n]*)|(['"]?)([^\\s'",;}{\`]+)(['"]?))`,
+  `((?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}[ \\t]*[:=][ \\t]*(?:\\r?\\n[ \\t]+)?)(?:(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|(["'])([^\\r\\n]*)|(['"]?)((?<=\\n[ \\t]+)[^\\r\\n]+|[^\\s'",;}{\`]+)(['"]?))`,
   "gi",
 );
 
