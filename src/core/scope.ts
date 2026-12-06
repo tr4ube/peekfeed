@@ -49,7 +49,8 @@ const WIN_DRIVE_RE = /^([A-Za-z]):(.*)$/s;
  * resolution. Returns `null` for inputs whose meaning depends on unknowable state.
  */
 function detectPathFlavor(input: string, relativeFlavor: PathFlavor): PathFlavor | null {
-  if (/^[A-Za-z]:/.test(input) || input.startsWith("\\\\") || /^\/\/[?.]\//.test(input)) {
+  if (/^[A-Za-z]:/.test(input) || input.startsWith("\\\\") || /^\/\/[^/]/.test(input)) {
+    // Drive, UNC (`\\server\share` AND `//server/share`) and `\\?\` / `\\.\` roots are all Windows paths.
     return "win32";
   }
   if (input.startsWith("\\")) {

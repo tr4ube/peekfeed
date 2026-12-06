@@ -403,5 +403,23 @@ describe("scope & cutoff evaluation", () => {
       };
       expect(evaluateScope(sneaky, scope)).toEqual({ allowed: false, reason: "repo_mismatch" });
     });
+
+    test("forward-slash UNC roots use Windows separator rules for relative targets", () => {
+      const scope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "//server/share/repo" },
+      };
+      const mk = (filePath: string): RawAgentEvent => ({
+        id: "u1",
+        ts: 1,
+        kind: "file_change",
+        filePath,
+        changeType: "modify",
+        context: { repoPath: "//server/share/repo" },
+      });
+      expect(evaluateScope(mk("sub\\..\\..\\outside\\x"), scope).allowed).toBe(false);
+      expect(evaluateScope(mk("sub\\inside\\ok.ts"), scope)).toEqual({ allowed: true });
+    });
   });
 });
