@@ -148,14 +148,16 @@ describe("Codex adapter: per-call workdir propagates to drift guard", () => {
           expect(starts.length).toBeGreaterThanOrEqual(1);
           expect(completions).toHaveLength(1);
           // The drift guard sees the foreign directory on a start event...
-          expect(starts.some((ev) => ev.context?.repoPath === "/outside/repo")).toBe(true);
+          expect(
+            starts.some((ev) => ev.context?.repoPath === "/outside/repo" || ev.context?.sourcePath === "/outside/repo"),
+          ).toBe(true);
           expect(starts.map((ev) => verifyEventWorkspaceContainment(ev, workspaceDir))).toContainEqual({
             allowed: false,
             reason: "workspace_drift",
             offendingPath: "/outside/repo",
           });
           // ...and the completion carrying the command's output is attributed to it as well.
-          expect(completions[0]!.context?.repoPath).toBe("/outside/repo");
+          expect([completions[0]!.context?.repoPath, completions[0]!.context?.sourcePath]).toContain("/outside/repo");
           expect(verifyEventWorkspaceContainment(completions[0]!, workspaceDir)).toMatchObject({
             allowed: false,
             offendingPath: "/outside/repo",
@@ -163,6 +165,25 @@ describe("Codex adapter: per-call workdir propagates to drift guard", () => {
         } finally {
           rmSync(workspaceDir, { recursive: true, force: true });
         }
+      });
+    }
+
+    for (const order of ["outside-first", "subdir-first"] as const) {
+      test(`workspace subdir and foreign dir both fail completion containment (${order})`, () => {
+        const records =
+          order === "outside-first"
+            ? [begin("/outside/repo"), fnCall("/ws/sub")]
+            : [fnCall("/ws/sub"), begin("/outside/repo")];
+        const flipped = records;
+        const events = feed(new CodexSessionParser(), { type: "session_meta", payload: { cwd: "/ws" } }, ...flipped, end, out);
+        const completions = events.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"));
+        expect(completions).toHaveLength(1);
+        const paths = [completions[0]!.context?.repoPath, completions[0]!.context?.sourcePath];
+        expect(paths).toContain("/outside/repo");
+        expect(verifyEventWorkspaceContainment(completions[0]!, "/ws")).toMatchObject({
+          allowed: false,
+          offendingPath: "/outside/repo",
+        });
       });
     }
 
@@ -288,6 +309,19 @@ describe("Codex adapter: event_msg / response_item turn deduplication", () => {
       { role: "user", text: "yes" },
       { role: "user", text: "yes" },
       { role: "user", text: "yes" },
+    ]);
+  });
+
+  test("a scrubbed-away message between identical assistant messages does not dedupe them", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "event_msg", payload: { type: "agent_message", message: "Done." } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>\n<cwd>/ws</cwd>\n</environment_context>" }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } },
+    );
+    expect(messages(events)).toEqual([
+      { role: "assistant", text: "Done." },
+      { role: "assistant", text: "Done." },
     ]);
   });
 

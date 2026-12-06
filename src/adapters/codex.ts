@@ -177,6 +177,8 @@ interface StartedCall {
   filePath?: string;
   /** The recorded repoPath came from the record itself (workdir/cwd), not the session cwd. */
   explicitDir: boolean;
+  /** A second, different explicit directory reported by a mirrored start; never dropped. */
+  altDir?: string;
 }
 
 /**
@@ -263,7 +265,11 @@ export class CodexSessionParser {
     rawText: string,
   ): RawAgentEvent[] {
     const text = scrubCodexMessageText(rawText, role);
-    if (!text) return [];
+    if (!text) {
+      // A scrubbed-away record still ends the pending mirror run, so it can't pair across it.
+      this.pendingMirror = undefined;
+      return [];
+    }
     if (this.isMirroredMessage(source, role, text)) return [];
     return [{ id, ts, kind: "message", role, text, context: { ...this.context } }];
   }
@@ -287,18 +293,31 @@ export class CodexSessionParser {
       const fileConflict = filePath !== undefined && filePath !== prior.filePath;
       if (!dirConflict && !fileConflict) return [];
       const pending = this.pendingCalls.get(callId);
-      // Never trade an explicit foreign directory for one that merely equals the session cwd.
-      const keepPriorDir =
-        !dirConflict || (prior.explicitDir && context.repoPath === this.context.repoPath);
-      if (keepPriorDir) {
+      let altDir = prior.altDir;
+      if (dirConflict && prior.explicitDir && context.repoPath !== this.context.repoPath) {
+        // Two different explicit directories: keep BOTH (repoPath + sourcePath) so containment checks
+        // either one, whichever mirror arrived first.
+        altDir = altDir ?? context.repoPath;
+        context = { ...context, repoPath: prior.repoPath };
+        explicitDir = true;
+      } else if (!dirConflict || (prior.explicitDir && context.repoPath === this.context.repoPath)) {
+        // Never trade an explicit foreign directory for one that merely equals the session cwd.
         context = { ...context, repoPath: prior.repoPath };
         explicitDir = prior.explicitDir;
       }
+      if (altDir && altDir !== context.repoPath) context = { ...context, sourcePath: altDir };
+      else altDir = undefined;
+      prior.altDir = altDir;
       filePath = filePath ?? prior.filePath;
       command = command ?? pending?.command;
       name = pending?.name ?? name;
     }
-    this.markCallStarted(callId, { repoPath: context.repoPath, filePath, explicitDir });
+    this.markCallStarted(callId, {
+      repoPath: context.repoPath,
+      filePath,
+      explicitDir,
+      altDir: prior?.altDir,
+    });
     const summary = command
       ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
       : filePath
