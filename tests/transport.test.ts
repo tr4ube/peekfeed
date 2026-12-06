@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ChildProcess, spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
@@ -128,6 +131,107 @@ describe("Pluggable online tunnel transports & remote host-admin lockdown", () =
       expect(guestInfoOk.status).toBe(200);
     } finally {
       await sidecar.close();
+    }
+  });
+});
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    // A zombie that nobody reaped (e.g. container without an init) counts as dead.
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    if (stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) === "Z") return false;
+  } catch {
+    // no /proc: trust kill(0)
+  }
+  return true;
+}
+
+async function waitFor(cond: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return true;
+}
+
+function readPid(file: string): number {
+  return Number.parseInt(readFileSync(file, "utf8").trim(), 10);
+}
+
+const posixTest = process.platform === "win32" ? test.skip : test;
+
+describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
+  posixTest("close() terminates the shell wrapper AND its long-running grandchild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
+    const wrapperPidFile = join(dir, "wrapper.pid");
+    const childPidFile = join(dir, "child.pid");
+    let childPid = 0;
+    try {
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; echo $$ > '${wrapperPidFile}'; echo https://synthetic.example.test; wait`,
+        startupTimeoutMs: 5000,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-pg" });
+      expect(handle.publicUrl).toBe("https://synthetic.example.test");
+
+      const wrapperPid = readPid(wrapperPidFile);
+      childPid = readPid(childPidFile);
+      expect(pidAlive(wrapperPid)).toBe(true);
+      expect(pidAlive(childPid)).toBe(true);
+
+      const t0 = Date.now();
+      await handle.close();
+      expect(Date.now() - t0).toBeLessThan(1500);
+      expect(await waitFor(() => !pidAlive(wrapperPid), 1000)).toBe(true);
+      expect(await waitFor(() => !pidAlive(childPid), 1000)).toBe(true);
+
+      // idempotent, never throws
+      await handle.close();
+    } finally {
+      if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("startup timeout terminates the whole process group", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
+    const childPidFile = join(dir, "child.pid");
+    let childPid = 0;
+    try {
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; wait`,
+        startupTimeoutMs: 400,
+      });
+      await expect(adapter.start({ localPort: 4173, streamId: "s-pg2" })).rejects.toThrow(/Timed out/);
+      childPid = readPid(childPidFile);
+      expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
+    } finally {
+      if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("early wrapper exit leaves no orphaned grandchild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
+    const childPidFile = join(dir, "child.pid");
+    let childPid = 0;
+    try {
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; exit 3`,
+        startupTimeoutMs: 5000,
+      });
+      await expect(adapter.start({ localPort: 4173, streamId: "s-pg3" })).rejects.toThrow(/exited early/);
+      childPid = readPid(childPidFile);
+      expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
+    } finally {
+      if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
