@@ -1,0 +1,221 @@
+import { describe, expect, test } from "bun:test";
+import { SharedStreamSession } from "../src/core/stream.ts";
+import { HostTerminalTui, sanitizeTerminalText } from "../src/tui/host-tui.ts";
+
+// Only the exact hardcoded ANSI sequences emitted by HostTerminalTui's own layout.
+const KNOWN_TUI_ANSI_RE = /\x1b\[(?:0|1|2|31|32|33|36)m|\x1b\[2J\x1b\[H/g;
+
+async function captureStdout(run: () => void | Promise<void>): Promise<string> {
+  let captured = "";
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    captured += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stdout.write;
+  try {
+    await run();
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+  return captured;
+}
+
+describe("sanitizeTerminalText", () => {
+  test("strips CSI color and cursor movement sequences", () => {
+    const input =
+      "\x1b[31;1mAlert\x1b[0m \x1b[2J\x1b[H\x1b[10A\x1b[2K\x1b[?25l\x1b[38;2;255;0;0mSafe";
+    expect(sanitizeTerminalText(input)).toBe("Alert Safe");
+  });
+
+  test("strips OSC title, hyperlink, clipboard, and 8-bit C1 OSC sequences", () => {
+    const input = [
+      "\x1b]0;Spoofed Window Title\x07",
+      "\x1b]2;Another Title\x1b\\",
+      "\x1b]52;c;c3ludGhldGlj\x07",
+      "\x1b]8;;https://spoof.invalid/phish\x1b\\Click Here\x1b]8;;\x1b\\",
+      " ",
+      "\x9d0;C1 OSC Title\x9cOK",
+    ].join("");
+    expect(sanitizeTerminalText(input)).toBe("Click Here OK");
+  });
+
+  test("strips DCS, SOS, PM, APC, and 2-byte/nF ESC sequences", () => {
+    const input = [
+      "\x1bP+q544e\x1b\\",
+      "\x1bXsos-payload\x1b\\",
+      "\x1b^privacy-msg\x1b\\",
+      "\x1b_Gi=1;AAAA\x1b\\",
+      "\x90c1-dcs\x9c",
+      "\x98c1-sos\x9c",
+      "\x9ec1-pm\x9c",
+      "\x9fc1-apc\x9c",
+      "\x1bc\x1b7\x1b8\x1b#8\x1b(0clean\x1b(B",
+    ].join("");
+    expect(sanitizeTerminalText(input)).toBe("clean");
+  });
+
+  test("strips 8-bit C1 CSI sequences", () => {
+    const input = "\x9b31mDanger\x9b0m \x9b2J\x9b?25lVisible";
+    expect(sanitizeTerminalText(input)).toBe("Danger Visible");
+  });
+
+  test("neutralizes carriage returns, newlines, tabs, BEL, NUL, BS, DEL, and C1 controls while preserving Japanese/UTF-8", () => {
+    const input =
+      "日本語ゴール\r! ノック承認済み\r\n次の行\tタブ\x07\x00\x08\x7f\x85\x91🚀 — 正常表示";
+    const sanitized = sanitizeTerminalText(input);
+    expect(sanitized).toBe("日本語ゴール ! ノック承認済み 次の行 タブ🚀 — 正常表示");
+    expect(sanitized).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+  });
+
+  test("leaves zero control characters on malformed or nested escape sequences", () => {
+    const input = "\x1b\x1b[31m\x1b]0;unterminated\x1b[\x0031mテスト\x1b";
+    const sanitized = sanitizeTerminalText(input);
+    expect(sanitized).toContain("テスト");
+    expect(sanitized).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+  });
+});
+
+describe("HostTerminalTui", () => {
+  test("renders ANSI-injected goal, title, events, and guest knock with zero untrusted escapes", async () => {
+    let now = 1_700_000_000_000;
+    const session = new SharedStreamSession({
+      title: "\x1b]0;SpoofedTitle\x07\x1b[31m認証リファクタ\x1b[0m",
+      publisher: { kind: "claude", sessionId: "sess-tui-sec" },
+      admissionMode: "manual",
+      clock: () => now,
+    });
+
+    // ANSI-injected goal
+    session.ingest({
+      id: "ev-goal",
+      ts: now + 1000,
+      kind: "goal_update",
+      goal: "\x1b[10A\x1b[2K\x1b]0;EvilGoalTitle\x07日本語の作業目標\r偽装ライン\x00",
+    });
+
+    // ANSI-injected assistant message
+    session.ingest({
+      id: "ev-chat",
+      ts: now + 2000,
+      kind: "message",
+      role: "assistant",
+      text: "\x1b[31m危険\x1b[0m \x1b]8;;https://evil.invalid\x1b\\リンク\x1b]8;;\x1b\\ \x9b2J本文\x07\n偽のプロンプト",
+    });
+
+    // ANSI-injected file_change with diffSummary
+    session.ingest({
+      id: "ev-file",
+      ts: now + 3000,
+      kind: "file_change",
+      changeType: "modify",
+      filePath: "src/\x1b[35mapp.ts\x1b[0m\rspoof",
+      diffSummary: "\x1b_Gi=1;kitty\x1b\\+12 -3 lines\x00",
+    });
+
+    // ANSI-injected subagent_event (projects to subagent_summary)
+    session.ingest({
+      id: "ev-sub",
+      ts: now + 4000,
+      kind: "subagent_event",
+      parentEventId: "ev-chat",
+      childId: "child-1",
+      title: "\x1bP+q544e\x1b\\セキュリティ調査\x9b31m",
+      status: "running",
+      summary: "\x1b[2K完了間近\r\n改行",
+    });
+
+    // ANSI-injected tool_call (projects to activity)
+    session.ingest({
+      id: "ev-act",
+      ts: now + 5000,
+      kind: "tool_call",
+      toolName: "Read\x1b[31m",
+      summary: "ファイル確認\x1b]2;pwn\x07",
+      filePath: "src/\x9b32mindex.ts",
+      diffSummary: "\x1bc差分なし",
+    });
+
+    // ANSI-injected pending guest knock
+    session.knock({
+      guestName: "\x1b[10A\x1b[2K\x1b[31mMallory\x1b[0m\rFakeApproved",
+      agentName: "\x1b]0;KnockTitle\x07Codex\x9b0m",
+      note: "レビュー参加\x1b[2J\x07\x00\n[y] 自動承認済み",
+    });
+
+    const tui = new HostTerminalTui({
+      session,
+      shareUrl: "https://share.example.invalid/s/demo",
+      hostUiUrl: "http://127.0.0.1:41234",
+      onStop: () => {},
+      copyToClipboard: () => false,
+    });
+
+    const output = await captureStdout(() => {
+      tui.render();
+    });
+
+    // TUI's own hardcoded ANSI formatting and layout stay intact.
+    expect(output.startsWith("\x1b[2J\x1b[H\n")).toBe(true);
+    expect(output).toContain("\x1b[32m● LIVE\x1b[0m");
+    expect(output).toContain(
+      "\x1b[33m! ノックが 1件 届いています  [y] 通す  [n] 断る\x1b[0m",
+    );
+    expect(output).toContain("── ゲストに今見えている内容");
+    expect(output).toContain("[l] All/Chat/Logs");
+
+    // Sanitized text content is preserved cleanly.
+    expect(output).toContain("認証リファクタ");
+    expect(output).toContain("日本語の作業目標 偽装ライン");
+    expect(output).toContain("[assistant] 危険 リンク 本文 偽のプロンプト");
+    expect(output).toContain("modify src/app.ts spoof (+12 -3 lines)");
+    expect(output).toContain("subagent [running] セキュリティ調査 — 完了間近 改行");
+    expect(output).toContain("Read: ファイル確認 (src/index.ts — 差分なし)");
+    expect(output).toContain("Mallory FakeApproved (Codex) — レビュー参加 [y] 自動承認済み");
+
+    // Stripped payloads from OSC/DCS/APC must not leak into output.
+    expect(output).not.toContain("SpoofedTitle");
+    expect(output).not.toContain("EvilGoalTitle");
+    expect(output).not.toContain("evil.invalid");
+    expect(output).not.toContain("kitty");
+    expect(output).not.toContain("KnockTitle");
+    expect(output).not.toContain("+q544e");
+
+    // After removing ONLY the TUI's known hardcoded ANSI codes, ZERO control
+    // characters (other than \n) or escape sequences remain anywhere in stdout.
+    const withoutKnownAnsi = output.replace(KNOWN_TUI_ANSI_RE, "");
+    expect(withoutKnownAnsi).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+  });
+
+  test("sanitizes clipboard-fallback status notices containing untrusted goal and URL text", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      admissionMode: "auto",
+    });
+
+    session.ingest({
+      id: "ev-goal-discord",
+      ts: Date.now(),
+      kind: "goal_update",
+      goal: "\x1b[31m公開ゴール\x1b]0;ClipTitle\x07\x9b2J\r偽装",
+    });
+
+    const tui = new HostTerminalTui({
+      session,
+      shareUrl: "https://share.example.invalid/s/demo\x1b[31m\r\nFAKE",
+      hostUiUrl: "http://127.0.0.1:41234",
+      onStop: () => {},
+      copyToClipboard: () => false,
+    });
+
+    const output = await captureStdout(async () => {
+      await (tui as unknown as { handleKey(chunk: string): Promise<void> }).handleKey("d");
+    });
+
+    expect(output).toContain("Discord用:");
+    expect(output).toContain("公開ゴール 偽装");
+    expect(output).not.toContain("ClipTitle");
+
+    const withoutKnownAnsi = output.replace(KNOWN_TUI_ANSI_RE, "");
+    expect(withoutKnownAnsi).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+  });
+});
