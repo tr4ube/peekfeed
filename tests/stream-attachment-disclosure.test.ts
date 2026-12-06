@@ -82,12 +82,36 @@ test("byte ceilings and event eviction release stored bytes and invalidate shari
     expect(session.getAttachmentForGuest(guestId, a.id)?.bytes.length).toBe(limit);
   }
   session.approveAttachment(kept[0]!.id);
+  session.setAttachmentPolicy("summary_only");
+  for (const unavailable of [old.id, over!.id, "unknown"]) {
+    expect(session.approveAttachment(unavailable)).toBe(false);
+    expect(session.getStream().disclosure.attachmentPolicy).toBe("summary_only");
+    expect(session.getAttachmentForGuest(guestId, kept[0]!.id)).toBeUndefined();
+  }
   for (let i = 0; i < 2; i++) {
     session.ingest({ kind: "goal_update", id: "goal", ts: Date.now(), goal: "Next" });
   }
   for (const a of kept) {
     expect(session.getAttachmentForHost(a.id)).toBeUndefined();
     expect(session.approveAttachment(a.id)).toBe(false);
+  }
+});
+
+test("projection limits each message and the store evicts the oldest tiny attachments", () => {
+  const session = sessionWithAttachments();
+  session.setAttachmentPolicy("auto_share");
+  const batch = Array.from({ length: 1000 }, (_, i) =>
+    attachment(`sample-${i}.txt`, i % 2 ? "YQ==" : " "));
+  const retained = Array.from({ length: 5 }, () => {
+    const items = ingestMessage(session, ...batch);
+    expect(items.map(a => a.name)).toEqual(batch.slice(0, 16).map(a => a.name));
+    return items;
+  }).flat();
+  for (const [index, item] of retained.entries()) {
+    const stored = index >= 16;
+    expect(session.getAttachmentForHost(item.id)?.bytes.length).toBe(stored ? index % 2 : undefined);
+    expect(item.shared).toBe(stored);
+    expect(Boolean(item.url)).toBe(stored);
   }
 });
 

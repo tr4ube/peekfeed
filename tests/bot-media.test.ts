@@ -205,6 +205,12 @@ describe("Bot-style hosts: historical slicing, multi-speaker, per-subagent expan
       });
       expect(blockedImg.status).toBe(403);
 
+      const missing = await fetch(`${localUrl}/api/host/attachments/unknown/approve`, {
+        method: "POST", headers: hostHeaders, body: "{}",
+      });
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({ error: "Attachment unavailable" });
+
       // 2. Host approves single image -> guest can fetch PNG bytes ephemerally
       const approveImg = await fetch(`${localUrl}/api/host/attachments/${key}/approve`, {
         method: "POST",

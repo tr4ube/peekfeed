@@ -287,13 +287,6 @@ function parseExtendMinutes(body: Record<string, unknown>): number {
   return typeof body.minutes === "number" && body.minutes > 0 ? body.minutes : 60;
 }
 
-function approveAttachmentForSession(session: SharedStreamSession, attId: string): void {
-  if (session.getStream().disclosure.attachmentPolicy === "summary_only") {
-    session.setAttachmentPolicy("per_item_approve");
-  }
-  session.approveAttachment(attId);
-}
-
 class RequestBodyTooLargeError extends Error {
   constructor() {
     super("Request body too large");
@@ -774,7 +767,10 @@ export class PeekfeedSidecarServer {
           const attId = decodeURIComponent(attActionMatch[1]!);
           const action = attActionMatch[2]!;
           if (action === "approve") {
-            approveAttachmentForSession(this.session, attId);
+            if (!this.session.approveAttachment(attId)) {
+              sendJson(res, 404, { error: "Attachment unavailable" });
+              return;
+            }
             sendJson(res, 200, { attachmentId: attId, shared: true });
             return;
           }
@@ -1296,7 +1292,10 @@ export async function handleHostControlRoute(
     if (attMatch) {
       const attachmentId = decodeURIComponent(attMatch[1]!);
       if (attMatch[2] === "approve") {
-        approveAttachmentForSession(session, attachmentId);
+        if (!session.approveAttachment(attachmentId)) {
+          sendJsonNoCors(res, 404, { error: "Attachment unavailable" });
+          return true;
+        }
         sendJsonNoCors(res, 200, { shareId, attachmentId, shared: true });
         return true;
       }

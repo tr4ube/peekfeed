@@ -160,6 +160,7 @@ export interface StoredAttachment {
   bytes: Buffer;
 }
 
+const MAX_STORED_ATTACHMENTS = 64;
 const MAX_STORED_ATTACHMENT_BYTES = 16 * 1024 * 1024;
 
 export class SharedStreamSession {
@@ -302,7 +303,11 @@ export class SharedStreamSession {
     }
     if (!this.storedAttachments.has(attachmentId)) return false;
     this.approvedAttachmentIds.add(attachmentId);
-    this.syncAttachmentFlags();
+    if (this.stream.disclosure.attachmentPolicy === "summary_only") {
+      this.setAttachmentPolicy("per_item_approve");
+    } else {
+      this.syncAttachmentFlags();
+    }
     return true;
   }
 
@@ -752,7 +757,8 @@ export class SharedStreamSession {
     this.storedAttachmentBytes += bytes.length;
     // Map iteration follows insertion order, including within a single message.
     for (const key of this.storedAttachments.keys()) {
-      if (this.storedAttachmentBytes <= MAX_STORED_ATTACHMENT_BYTES) break;
+      if (this.storedAttachments.size <= MAX_STORED_ATTACHMENTS &&
+          this.storedAttachmentBytes <= MAX_STORED_ATTACHMENT_BYTES) break;
       this.releaseAttachment(key);
     }
   }

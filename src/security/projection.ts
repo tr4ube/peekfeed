@@ -56,6 +56,7 @@ class RedactionAccumulator {
   }
 }
 
+const MAX_ATTACHMENTS_PER_EVENT = 16;
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 
 function decodeAttachment(encoded: string): Buffer {
@@ -258,7 +259,7 @@ export class RedactionPipeline {
         if (rawEvent.attachments && rawEvent.attachments.length > 0) {
           const safeAttachments: ProjectedAttachment[] = [];
           const accepted: { attachment: ProjectedAttachment; encoded: string }[] = [];
-          for (const att of rawEvent.attachments) {
+          for (const att of rawEvent.attachments.slice(0, MAX_ATTACHMENTS_PER_EVENT)) {
             if (
               this.blocklist.isBlockedPath(att.name) ||
               (att.sourcePath && this.blocklist.isBlockedPath(att.sourcePath))

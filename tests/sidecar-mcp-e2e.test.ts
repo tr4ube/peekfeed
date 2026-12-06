@@ -1110,6 +1110,10 @@ describe("Host UX v3 Wave 1A: L2 guest-only listener, /api/info streamId, share-
       expect(state.status.streamId).toBe(session.getStream().id);
       expect(state.status.state).toBe("active");
 
+      const missing = await post(`/api/host/shares/${activeShareId}/attachments/unknown/approve`);
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({ error: "Attachment unavailable" });
+
       const approve = await post(`/api/host/shares/${activeShareId}/knock/${alice.guestId}/approve`);
       expect(approve.status).toBe(200);
       expect(((await approve.json()) as { guest: { state: string } }).guest.state).toBe("approved");
