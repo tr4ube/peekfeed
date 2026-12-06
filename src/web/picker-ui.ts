@@ -2204,8 +2204,20 @@ const PICKER_SCRIPT = `
             }
           }
           if (sameInode) {
-            // Keep the originally pinned pin intact; only refresh display metadata.
-            pinnedSessionObj = Object.assign({}, sameInode, { pin: pinnedPin || pinnedSessionKey });
+            // Adopt the refreshed server pin for the verified same inode (dev+ino+workspace).
+            const prevKey = pinnedSessionKey;
+            const nextKey = sessionKey(sameInode);
+            const nextPin = typeof sameInode.pin === "string" ? sameInode.pin : "";
+            pinnedSessionObj = sameInode;
+            if (nextKey) {
+              pinnedSessionKey = nextKey;
+              if (explicitlySelectedKey && explicitlySelectedKey === prevKey) {
+                explicitlySelectedKey = nextKey;
+              }
+            }
+            if (nextPin !== pinnedPin) {
+              invalidateHistoryPreview();
+            }
             pinnedSessionStale = false;
             return;
           }
@@ -2259,8 +2271,24 @@ const PICKER_SCRIPT = `
       renderAll();
     }
 
+    function findSessionByPinOrId(pin, id) {
+      if (pin) {
+        for (let i = 0; i < currentSessions.length; i += 1) {
+          const s = currentSessions[i];
+          if (s && (s.pin === pin || sessionKey(s) === pin)) return s;
+        }
+      }
+      if (id) {
+        for (let i = 0; i < currentSessions.length; i += 1) {
+          const s = currentSessions[i];
+          if (s && (s.id === id || sessionKey(s) === id)) return s;
+        }
+      }
+      return null;
+    }
+
     async function maybeRefreshBearer() {
-      if (!bootstrapMode || !sessionBearer || authState !== "ready") return;
+      if (!bootstrapMode || !sessionBearer || authState !== "ready" || isBusy) return;
       if (bearerExpiresAt > 0 && Date.now() < bearerExpiresAt - 120000) return;
       try {
         const res = await fetch("/api/launcher/refresh", {
@@ -2271,6 +2299,7 @@ const PICKER_SCRIPT = `
         if (!handleAuthStatus(res)) return;
         if (!res.ok) return;
         const data = await res.json();
+        if (authState !== "ready") return;
         if (data && typeof data.sessionBearer === "string" && data.sessionBearer.trim()) {
           sessionBearer = data.sessionBearer.trim();
         }
@@ -2714,12 +2743,19 @@ const PICKER_SCRIPT = `
         if (!res.ok) return;
         if (data && (data.matched || data.status === "matched")) {
           stopNoncePolling();
-          const matchedKey = String(data.pin || data.sessionId || data.id || "");
+          const matchedPin = typeof data.pin === "string" ? data.pin : "";
+          const matchedId = String(data.id || data.sessionId || "");
           nonceStatusText = "対象セッションを特定しました。";
-          if (matchedKey) {
-            selectCandidateExplicitly(matchedKey);
-          } else {
+          let matchedSession = findSessionByPinOrId(matchedPin, matchedId);
+          if (!matchedSession) {
             await fetchSessions();
+            if (authState !== "ready") return;
+            matchedSession = findSessionByPinOrId(matchedPin, matchedId);
+          }
+          if (matchedSession) {
+            selectCandidateExplicitly(sessionKey(matchedSession));
+          } else {
+            renderAll();
           }
         }
       } catch {
@@ -3145,7 +3181,7 @@ const PICKER_SCRIPT = `
         const nextAdm = admBtn.getAttribute("data-admission") || "manual";
         selectedOptions.admissionMode = nextAdm;
         if (activeShare && activeShare.shareId) {
-          void updateLiveShareOption("admission", { admissionMode: nextAdm });
+          void updateLiveShareOption("admission", { mode: nextAdm });
         } else {
           renderAll();
         }
@@ -3157,7 +3193,7 @@ const PICKER_SCRIPT = `
         const nextTtl = ttlBtn.getAttribute("data-ttl") || "4h";
         selectedOptions.ttl = nextTtl;
         if (activeShare && activeShare.shareId) {
-          void updateLiveShareOption("ttl", { ttl: nextTtl });
+          void updateLiveShareOption("ttl", { duration: nextTtl });
         } else {
           renderAll();
         }
@@ -3234,6 +3270,7 @@ const PICKER_SCRIPT = `
       void startShare(buildDiscoveredTarget(pinnedSessionObj), "shutter");
     });
 
+    let intervalInFlight = false;
     setInterval(() => {
       if (authState !== "ready") return;
       if (activeShare) {
@@ -3243,10 +3280,20 @@ const PICKER_SCRIPT = `
           if (rem) remEl.textContent = rem;
         }
       }
-      void maybeRefreshBearer();
-      if (!isBusy && document.visibilityState !== "hidden") {
-        void refreshAll();
-      }
+      if (intervalInFlight || isBusy) return;
+      intervalInFlight = true;
+      void (async () => {
+        try {
+          if (authState !== "ready" || isBusy) return;
+          await maybeRefreshBearer();
+          if (authState !== "ready" || isBusy) return;
+          if (document.visibilityState !== "hidden") {
+            await refreshAll();
+          }
+        } finally {
+          intervalInFlight = false;
+        }
+      })();
     }, 10000);
 
     void initBootstrap();
