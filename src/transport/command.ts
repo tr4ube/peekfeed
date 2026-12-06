@@ -56,17 +56,26 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
   });
 }
 
-function taskkillTree(pid: number): Promise<boolean> {
+/** taskkill exit code when the target PID does not exist (already gone). */
+const TASKKILL_NOT_FOUND = 128;
+
+export interface TaskkillResult {
+  code: number | null;
+  error?: Error;
+}
+
+/** Run `taskkill /PID <pid> /T /F`. Never throws; reports exit code or spawn error. */
+export function runTaskkill(pid: number, spawnImpl: typeof spawn = spawn): Promise<TaskkillResult> {
   return new Promise((resolveDone) => {
     try {
-      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      const killer = spawnImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
       });
-      killer.once("error", () => resolveDone(false));
-      killer.once("exit", (code) => resolveDone(code === 0));
-    } catch {
-      resolveDone(false);
+      killer.once("error", (error) => resolveDone({ code: null, error }));
+      killer.once("exit", (code) => resolveDone({ code }));
+    } catch (error) {
+      resolveDone({ code: null, error: error instanceof Error ? error : new Error(String(error)) });
     }
   });
 }
@@ -81,60 +90,87 @@ function destroyStdio(child: ChildProcess): void {
   }
 }
 
-async function terminate(child: ChildProcess, groupKnownGone: () => boolean): Promise<void> {
+export interface TerminateOptions {
+  isWindows?: boolean;
+  taskkill?: (pid: number) => Promise<TaskkillResult>;
+}
+
+/** Tears down the tunnel process tree. Rejects if teardown could not be confirmed. */
+export async function terminate(
+  child: ChildProcess,
+  groupKnownGone: () => boolean,
+  opts: TerminateOptions = {},
+): Promise<void> {
+  const isWindows = opts.isWindows ?? IS_WINDOWS;
+  const taskkill = opts.taskkill ?? ((p: number) => runTaskkill(p));
   const pid = child.pid;
   const leaderGone = child.exitCode !== null || !!child.signalCode;
 
-  if (IS_WINDOWS) {
-    // Always attempt the tree kill: the leader may have exited while descendants survive.
-    // taskkill failing (leader pid already gone) is expected and harmless.
-    const ok = pid !== undefined && (await taskkillTree(pid));
-    if (!ok && !leaderGone) {
+  try {
+    if (isWindows) {
+      // Always attempt the tree kill: the leader may have exited while descendants survive.
+      const res = pid !== undefined ? await taskkill(pid) : { code: null as number | null };
+      if (res.code !== 0) {
+        if (!leaderGone) {
+          // Tree kill failed with a live leader: fall back to killing it and wait for exit.
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          await waitForExit(child, TERM_GRACE_MS);
+          if (child.exitCode === null && !child.signalCode) {
+            throw new Error("Failed to terminate tunnel process: leader did not exit");
+          }
+        } else if (res.code !== TASKKILL_NOT_FOUND) {
+          // Leader already exited; "not found" (128) means the tree is gone, anything else is real.
+          throw new Error(
+            `Failed to terminate tunnel process tree (taskkill ${res.error ? `error: ${res.error.message}` : `exit code ${res.code}`})`,
+          );
+        }
+      }
+    } else if (pid !== undefined) {
+      // Spawned detached: pid is the owned pgid, so signal the whole group even if the
+      // shell leader already exited (descendants may outlive it). The only skip is when the
+      // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
+      if (!groupKnownGone()) {
+        signalGroup(pid, "SIGTERM");
+        if (!(await waitForGroupGone(pid, TERM_GRACE_MS))) {
+          signalGroup(pid, "SIGKILL");
+          if (!(await waitForGroupGone(pid, KILL_WAIT_MS))) {
+            throw new Error("Failed to terminate tunnel process group");
+          }
+        }
+      }
+    } else if (!leaderGone) {
+      // No pid (e.g. injected spawn stub): fall back to signalling the child directly.
+      const exited = waitForExit(child, TERM_GRACE_MS);
       try {
-        child.kill();
+        child.kill("SIGTERM");
       } catch {
         // ignore
       }
-    }
-    if (!leaderGone) await waitForExit(child, TERM_GRACE_MS);
-  } else if (pid !== undefined) {
-    // Spawned detached: pid is the owned pgid, so signal the whole group even if the
-    // shell leader already exited (descendants may outlive it). The only skip is when the
-    // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
-    if (!groupKnownGone()) {
-      signalGroup(pid, "SIGTERM");
-      if (!(await waitForGroupGone(pid, TERM_GRACE_MS))) {
-        signalGroup(pid, "SIGKILL");
-        await waitForGroupGone(pid, KILL_WAIT_MS);
+      await exited;
+      if (child.exitCode === null && !child.signalCode) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
       }
     }
-  } else if (!leaderGone) {
-    // No pid (e.g. injected spawn stub): fall back to signalling the child directly.
-    const exited = waitForExit(child, TERM_GRACE_MS);
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-    await exited;
-    if (child.exitCode === null && !child.signalCode) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }
+  } finally {
+    destroyStdio(child);
   }
-  destroyStdio(child);
 }
 
 const stopping = new WeakMap<ChildProcess, Promise<void>>();
 
-/** Idempotent, never-throwing teardown; every caller gets the exact same promise. */
+/** Idempotent teardown; every caller gets the exact same promise (rejects if teardown fails). */
 function stopProcess(child: ChildProcess, groupKnownGone: () => boolean): Promise<void> {
   let p = stopping.get(child);
   if (!p) {
-    p = terminate(child, groupKnownGone).catch(() => {});
+    p = terminate(child, groupKnownGone);
     stopping.set(child, p);
   }
   return p;
@@ -167,6 +203,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       shell: true,
       // POSIX: own process group so close()/failure can signal the shell AND its children.
       detached: !IS_WINDOWS,
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -189,7 +226,10 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         clearTimeout(timer);
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
-          void stopProcess(child, groupKnownGone).then(() => rejectUrl(err));
+          void stopProcess(child, groupKnownGone).then(
+            () => rejectUrl(err),
+            (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
+          );
         } else {
           resolveUrl(url!);
         }

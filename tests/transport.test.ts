@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess, spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
+import { terminate } from "../src/transport/command.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import {
   CloudflareTunnelAdapter,
@@ -185,11 +186,10 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
       expect(pidAlive(wrapperPid)).toBe(true);
       expect(pidAlive(childPid)).toBe(true);
 
-      const t0 = Date.now();
       await handle.close();
-      expect(Date.now() - t0).toBeLessThan(1500);
-      expect(await waitFor(() => !pidAlive(wrapperPid), 1000)).toBe(true);
-      expect(await waitFor(() => !pidAlive(childPid), 1000)).toBe(true);
+      // close() resolving means teardown was verified: both processes must already be dead.
+      expect(pidAlive(wrapperPid)).toBe(false);
+      expect(pidAlive(childPid)).toBe(false);
 
       // idempotent, never throws
       await handle.close();
@@ -305,5 +305,43 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
       if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("terminate() Windows branch (injected taskkill)", () => {
+  const fakeChild = (exited: boolean) => {
+    const killed: string[] = [];
+    const child = {
+      pid: 4242,
+      exitCode: exited ? 0 : null,
+      signalCode: null,
+      stdout: null,
+      stderr: null,
+      stdin: null,
+      kill: () => {
+        killed.push("kill");
+        (child as any).exitCode = 1;
+        return true;
+      },
+      once: (_e: string, cb: () => void) => queueMicrotask(cb),
+    } as any;
+    return { child, killed };
+  };
+  const win = (taskkill: any) => ({ isWindows: true, taskkill });
+
+  test("leader gone + taskkill not-found (128) resolves", async () => {
+    const { child } = fakeChild(true);
+    await terminate(child, () => false, win(async () => ({ code: 128 })));
+  });
+
+  test("leader gone + other taskkill failure rejects", async () => {
+    const { child } = fakeChild(true);
+    await expect(terminate(child, () => false, win(async () => ({ code: 1 })))).rejects.toThrow(/taskkill/);
+  });
+
+  test("leader alive + taskkill failure falls back to child.kill()", async () => {
+    const { child, killed } = fakeChild(false);
+    await terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") })));
+    expect(killed).toEqual(["kill"]);
   });
 });
