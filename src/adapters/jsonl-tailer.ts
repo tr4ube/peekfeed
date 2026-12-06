@@ -37,7 +37,7 @@ export class JsonlFileTailer {
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private offset = 0;
-  private remainder = "";
+  private remainder: Buffer = Buffer.alloc(0);
   private fd?: number;
   private pinnedDev?: number;
   private pinnedIno?: number;
@@ -175,7 +175,7 @@ export class JsonlFileTailer {
             return;
           }
           this.offset = 0;
-          this.remainder = "";
+          this.remainder = Buffer.alloc(0);
         }
         if (fdStat.size === this.offset) {
           return;
@@ -189,9 +189,25 @@ export class JsonlFileTailer {
         }
         this.offset += bytesRead;
 
-        const chunk = this.remainder + buffer.subarray(0, bytesRead).toString("utf8");
-        const lines = chunk.split(/\r?\n/);
-        this.remainder = lines.pop() ?? "";
+        const incoming = buffer.subarray(0, bytesRead);
+        const combined =
+          this.remainder.length > 0 ? Buffer.concat([this.remainder, incoming]) : incoming;
+
+        const lines: string[] = [];
+        let lineStart = 0;
+        let newlineIdx = combined.indexOf(0x0a, lineStart);
+        while (newlineIdx !== -1) {
+          let lineEnd = newlineIdx;
+          if (lineEnd > lineStart && combined[lineEnd - 1] === 0x0d) {
+            lineEnd -= 1;
+          }
+          lines.push(combined.subarray(lineStart, lineEnd).toString("utf8"));
+          lineStart = newlineIdx + 1;
+          newlineIdx = combined.indexOf(0x0a, lineStart);
+        }
+
+        this.remainder =
+          lineStart < combined.length ? Buffer.from(combined.subarray(lineStart)) : Buffer.alloc(0);
 
         for (const rawLine of lines) {
           const trimmed = rawLine.trim();
