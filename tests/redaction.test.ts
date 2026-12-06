@@ -426,4 +426,64 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(blocklist.isBlockedPath(".peekfeed/host.json")).toBe(true);
     expect(blocklist.isBlockedPath("/home/alice/repo/.peekfeed/host.json")).toBe(true);
   });
+
+  test("redacts unterminated quoted secret values through end of line without leaking trailing words", () => {
+    for (const input of [
+      'password="alpha beta gamma',
+      "password='alpha beta gamma",
+      'db_password: "alpha beta gamma\nnext_key: visible',
+    ]) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toContain("[REDACTED:SECRET]");
+      for (const word of ["alpha", "beta", "gamma"]) {
+        expect(res.text).not.toContain(word);
+      }
+    }
+    // A following line is never consumed by the unterminated-quote branch.
+    const multi = scrubSecretsAndPii('db_password: "alpha beta gamma\nnext_key: visible', {
+      redactHighEntropy: false,
+    });
+    expect(multi.text).toBe('db_password: "[REDACTED:SECRET]\nnext_key: visible');
+    // Properly closed quotes still keep surrounding text intact.
+    const closed = scrubSecretsAndPii('password="alpha beta" mode=fast', { redactHighEntropy: false });
+    expect(closed.text).toBe('password="[REDACTED:SECRET]" mode=fast');
+  });
+
+  test("redacts every credential URL in comma- and semicolon-separated lists", () => {
+    const input =
+      "https://user:dummy-pass-1@a.example,redis://default:dummy-secret-2@b.example;postgres://svc:dummy-pass-3@c.example:5432/db";
+    const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+    expect(res.text).not.toContain("dummy-pass-1");
+    expect(res.text).not.toContain("dummy-secret-2");
+    expect(res.text).not.toContain("dummy-pass-3");
+    expect(res.text).toBe(
+      "https://[REDACTED:CREDENTIALS]@a.example,redis://[REDACTED:CREDENTIALS]@b.example;postgres://[REDACTED:CREDENTIALS]@c.example:5432/db",
+    );
+    expect(res.categories).toContain("connection_string");
+  });
+
+  test("redacts YAML-style indented secret values on the next line without swallowing the next key", () => {
+    const yaml = scrubSecretsAndPii("password:\n  dummy-yaml-secret\nuser: alice", {
+      redactHighEntropy: false,
+    });
+    expect(yaml.text).toBe("password:\n  [REDACTED:SECRET]\nuser: alice");
+
+    const crlf = scrubSecretsAndPii("api_key:\r\n    dummy-yaml-key\r\n", { redactHighEntropy: false });
+    expect(crlf.text).not.toContain("dummy-yaml-key");
+
+    const unindented = scrubSecretsAndPii("password:\nnormal_key: ok", { redactHighEntropy: false });
+    expect(unindented.text).toBe("password:\nnormal_key: ok");
+
+    const blankLine = scrubSecretsAndPii("password:\n\n  later_key: ok", { redactHighEntropy: false });
+    expect(blankLine.text).toBe("password:\n\n  later_key: ok");
+
+    const multiWord = scrubSecretsAndPii("password:\n  dummy alpha beta\nnext_key: visible", {
+      redactHighEntropy: false,
+    });
+    expect(multiWord.text).not.toContain("dummy");
+    expect(multiWord.text).not.toContain("alpha");
+    expect(multiWord.text).not.toContain("beta");
+    expect(multiWord.text).toContain("[REDACTED:SECRET]");
+    expect(multiWord.text).toContain("next_key: visible");
+  });
 });
