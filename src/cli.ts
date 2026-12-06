@@ -62,6 +62,19 @@ export function isValidWatchSeq(seq: unknown): seq is number {
   return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0;
 }
 
+/**
+ * JSON.stringify leaves DEL and C1 controls (U+007F–U+009F, e.g. CSI \x9b, OSC \x9d)
+ * as raw characters. Escape them as \uXXXX so the line stays valid JSON that decodes
+ * identically but cannot inject terminal escapes.
+ */
+export function stringifySafeJsonLine(value: unknown): string {
+  const json = JSON.stringify(value) ?? "null";
+  return json.replace(
+    /[\u007f-\u009f]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 function formatWatchTimestamp(ts: unknown): string {
   if (typeof ts === "number" && Number.isFinite(ts)) {
     const date = new Date(ts);
@@ -79,11 +92,7 @@ function formatWatchTimestamp(ts: unknown): string {
 export function formatWatchEventLine(ev: unknown): string {
   const record = ev && typeof ev === "object" ? (ev as Record<string, unknown>) : {};
   const time = sanitizeTerminalText(formatWatchTimestamp(record.ts));
-  const seq = isValidWatchSeq(record.seq)
-    ? String(record.seq)
-    : typeof record.seq === "string"
-      ? sanitizeTerminalText(record.seq).trim() || "?"
-      : "?";
+  const seq = isValidWatchSeq(record.seq) ? String(record.seq) : "?";
   const kind =
     typeof record.kind === "string"
       ? sanitizeTerminalText(record.kind).trim() || "unknown"
@@ -926,7 +935,7 @@ async function runWatch(
         cursor = ev.seq;
       }
       if (asJson) {
-        console.log(JSON.stringify(ev));
+        console.log(stringifySafeJsonLine(ev));
       } else {
         console.log(formatWatchEventLine(ev));
       }

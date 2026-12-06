@@ -9,6 +9,7 @@ import {
   formatBindAnnouncement,
   formatWatchEventLine,
   isValidWatchSeq,
+  stringifySafeJsonLine,
 } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "../src/tui/host-tui.ts";
@@ -386,7 +387,9 @@ describe("CLI watch event formatting and sanitization", () => {
       kind: "\x1b[31mchat\x9b0m",
       payload: { text: "\x9d0;SpoofedPayload\x9chello\x9b2J" },
     });
-    expect(maliciousSeqLine).toBe('[--:--:--] #99 FAKE (chat) {"text":"hello"}');
+    expect(maliciousSeqLine).toBe('[--:--:--] #? (chat) {"text":"hello"}');
+    expect(maliciousSeqLine).not.toContain("#99");
+    expect(maliciousSeqLine).not.toContain("FAKE");
     expect(maliciousSeqLine).not.toContain("SpoofedWatchTitle");
     expect(maliciousSeqLine).not.toContain("SpoofedPayload");
     expect(maliciousSeqLine).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
@@ -518,12 +521,100 @@ describe("CLI watch event formatting and sanitization", () => {
 
       expect(seenAfterSeqs.slice(0, 2)).toEqual(["0", "2"]);
       expect(stdoutText).toContain('[22:13:20] #2 (chat) {"text":"first"}');
-      expect(stdoutText).toContain('[--:--:--] #99 (chat) {"text":"hello"}');
+      expect(stdoutText).toContain('[--:--:--] #? (chat) {"text":"hello"}');
+      expect(stdoutText).not.toContain("#99");
       expect(stdoutText).toContain('[22:13:21] #5 (chat) {"text":"safe"}');
       expect(stdoutText).not.toContain("EvilWatchTitle");
       expect(stdoutText).not.toContain("EvilPayload");
       expect(stdoutText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
       expect(stderrText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+    } finally {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  });
+
+  test("stringifySafeJsonLine escapes DEL and C1 controls while round-tripping via JSON.parse", () => {
+    const original = {
+      seq: 1,
+      kind: "chat\x9b31m",
+      payload: { text: "\x9d0;pwn\x9c\x7fok", nested: ["\x85", "plain"] },
+    };
+    const line = stringifySafeJsonLine(original);
+    expect(line).not.toMatch(/[\x7f-\x9f]/);
+    expect(line).toContain("\\u009b31m");
+    expect(line).toContain("\\u009d0;pwn\\u009c\\u007f");
+    expect(JSON.parse(line)).toEqual(original);
+    expect(stringifySafeJsonLine(undefined)).toBe("null");
+  });
+
+  test("peekfeed watch --json escapes C1 controls on stdout and stays valid JSON", async () => {
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const original = {
+      seq: 1,
+      ts: 1_700_000_000_000,
+      kind: "chat\x9b31m",
+      payload: { text: "\x9d0;pwn\x9c\x7fdone" },
+    };
+    let pollCount = 0;
+    const server: Server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "POST" && url.pathname === "/api/knock") {
+        res.end(JSON.stringify({ guestId: "g-1", guestToken: "tok-synthetic", state: "approved" }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/stream/events") {
+        pollCount += 1;
+        res.end(JSON.stringify({ events: pollCount === 1 ? [original] : [] }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+
+    const proc = Bun.spawn(["bun", "run", cliPath, "watch", `http://127.0.0.1:${port}`, "--json"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const chunks: Buffer[] = [];
+    const pump = (async () => {
+      const reader = proc.stdout.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    })();
+    const drainErr = new Response(proc.stderr).text().catch(() => "");
+
+    try {
+      const deadline = Date.now() + 8_000;
+      while (!Buffer.concat(chunks).toString("utf8").includes("\n") && Date.now() < deadline) {
+        await Bun.sleep(50);
+      }
+      proc.kill("SIGTERM");
+      await Promise.allSettled([proc.exited, pump, drainErr]);
+
+      const raw = Buffer.concat(chunks);
+      const stdoutText = raw.toString("utf8");
+      expect(stdoutText).not.toMatch(/[\x7f-\x9f]/);
+      expect(stdoutText).toContain("\\u009b31m");
+      expect(stdoutText).toContain("\\u009d0;pwn\\u009c\\u007fdone");
+      const lines = stdoutText.split("\n").filter((l) => l.startsWith("{"));
+      expect(lines.length).toBeGreaterThanOrEqual(1);
+      expect(JSON.parse(lines[0] as string)).toEqual(original);
     } finally {
       try {
         proc.kill("SIGKILL");
