@@ -93,14 +93,26 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(out, "i");
 }
 
+function collapseSingleDotSegments(path: string): string {
+  if (!path.includes(".")) {
+    return path;
+  }
+  const leadingSlash = path.startsWith("/");
+  const rawParts = (leadingSlash ? path.slice(1) : path).split("/");
+  // Collapse redundant `.` segments while preserving `..` so traversal past denied dirs stays blocked.
+  const parts = rawParts.filter((part) => part !== "" && part !== ".");
+  if (parts.length === 0) {
+    return leadingSlash ? "/" : ".";
+  }
+  return leadingSlash ? `/${parts.join("/")}` : parts.join("/");
+}
+
 function normalizeCandidatePath(rawPath: string): string {
   let normalized = normalizePathForMatch(rawPath.trim());
   if (normalized.startsWith("~/")) {
     normalized = `home/${normalized.slice(2)}`;
-  } else if (normalized.startsWith("./")) {
-    normalized = normalized.slice(2);
   }
-  return normalized;
+  return collapseSingleDotSegments(normalized);
 }
 
 function getBasename(normalizedPath: string): string {
@@ -110,13 +122,14 @@ function getBasename(normalizedPath: string): string {
 
 function stripT3WorktreePrefix(candidate: string): string {
   // User git checkouts created by T3 live under `.t3/worktrees/<project>/<branch>/...`.
-  // Strip that outer worktree prefix so normal project files are not over-blocked by `**/.t3/**`,
-  // while still blocking traversal (`..`), nested `.t3/` directories, `.env`, `T3-CONTEXT.md`, etc.
+  // Strip ONLY the first `.t3/worktrees/` segment while preserving any parent prefix (so denied
+  // ancestors like `.ssh/.t3/worktrees/...` or `.t3/userdata/.t3/worktrees/...` remain blocked)
+  // and requiring at least `<project>/<branch>` after it.
   if (/(?:^|\/)\.\.(?:\/|$)/.test(candidate)) {
     return candidate;
   }
-  const match = /^(?:.*\/)?\.t3\/worktrees\/([^/]+(?:\/[^/]+)*)$/i.exec(candidate);
-  return match ? match[1]! : candidate;
+  const match = /^((?:.*?\/)?)\.t3\/worktrees\/([^/]+\/[^/]+(?:\/.*)?)$/i.exec(candidate);
+  return match ? `${match[1]}${match[2]}` : candidate;
 }
 
 export class PathSourceBlocklist {
