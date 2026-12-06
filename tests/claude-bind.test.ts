@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ClaudeSessionParser, stripSystemReminders } from "../src/adapters/claude.ts";
@@ -10,6 +20,7 @@ import {
   formatBindCommand,
   generateBindNonce,
   isStructuredBindExecutionLine,
+  scanCandidatesForBindNonce,
   waitForBindNonce,
 } from "../src/adapters/bind.ts";
 
@@ -424,6 +435,86 @@ describe("isStructuredBindExecutionLine", () => {
     }), "codex", nonce)).toBe(false);
   });
 
+  test("Antigravity: JSON-quoted run_command CommandLine matches; negative cases fail closed", () => {
+    const antigravityRun = (args: Record<string, unknown>, name = "run_command") =>
+      line({ type: "PLANNER_RESPONSE", tool_calls: [{ name, args }] });
+
+    // JSON-quoted CommandLine variants emitted by real Antigravity transcripts.
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`echo ${nonce}`) }),
+      "antigravity",
+      nonce,
+    )).toBe(true);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`echo "${nonce}"`) }),
+      "antigravity",
+      nonce,
+    )).toBe(true);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`echo '${nonce}'`) }),
+      "antigravity",
+      nonce,
+    )).toBe(true);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`cd /repo && echo ${nonce}; true`) }),
+      "antigravity",
+      nonce,
+    )).toBe(true);
+    // Plain unquoted CommandLine and fallback command/cmd keys continue to work.
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: `echo ${nonce}` }),
+      "antigravity",
+      nonce,
+    )).toBe(true);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ command: JSON.stringify(`echo ${nonce}`) }),
+      "antigravity",
+      nonce,
+    )).toBe(true);
+
+    // Negative cases: prefix collision, grep mentioning echo, mismatched quotes, non-run_command, prose/output.
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`echo ${nonce}abcd`) }),
+      "antigravity",
+      nonce,
+    )).toBe(false);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`grep "echo ${nonce}" log.txt`) }),
+      "antigravity",
+      nonce,
+    )).toBe(false);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`echo '${nonce}"`) }),
+      "antigravity",
+      nonce,
+    )).toBe(false);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`echo "${nonce}'`) }),
+      "antigravity",
+      nonce,
+    )).toBe(false);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`echo ${nonce}`) }, "read_file"),
+      "antigravity",
+      nonce,
+    )).toBe(false);
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ Path: JSON.stringify(`/repo/${nonce}`), Content: JSON.stringify(`echo ${nonce}`) }, "write_file"),
+      "antigravity",
+      nonce,
+    )).toBe(false);
+    expect(isStructuredBindExecutionLine(
+      line({ type: "PLANNER_RESPONSE", content: `Please run \`echo ${nonce}\``, tool_calls: [] }),
+      "antigravity",
+      nonce,
+    )).toBe(false);
+    expect(isStructuredBindExecutionLine(
+      line({ type: "USER_INPUT", content: `<USER_REQUEST>${hint}</USER_REQUEST>` }),
+      "antigravity",
+      nonce,
+    )).toBe(false);
+  });
+
   test("Generic: only tool_call.command matches", () => {
     expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", command: `echo ${nonce}` }), "generic", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", command: "peekfeed share --bind", rawStdout: hint }), "generic", nonce)).toBe(false);
@@ -465,6 +556,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
   let foreignWorkspace: string;
   let claudeProjectsDir: string;
   let codexSessionsDir: string;
+  let antigravityBrainDir: string;
 
   const writeJsonl = (path: string, mtimeMs: number, ...records: unknown[]) => {
     mkdirSync(dirname(path), { recursive: true });
@@ -497,6 +589,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     workspaceDir,
     claudeProjectsDir,
     codexSessionsDir,
+    antigravityBrainDir,
     includeDefaultAgentDirs: false,
   });
 
@@ -508,6 +601,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     mkdirSync(foreignWorkspace, { recursive: true });
     claudeProjectsDir = join(root, "claude-projects");
     codexSessionsDir = join(root, "codex-sessions");
+    antigravityBrainDir = join(root, "antigravity-brain");
   });
 
   afterEach(() => {
@@ -697,5 +791,126 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     const filler = JSON.stringify(claudeLine(workspaceDir, "x2", "y".repeat(64))).length + 1;
     expect(await findSessionByBindNonce(nonce, { ...options(), maxScanBytes: filler + 20 })).toBeUndefined();
     expect(await findSessionByBindNonce(nonce, { ...options(), maxScanBytes: filler + execLine.length + 1 })).toBeDefined();
+  });
+
+  test("locates an Antigravity session with JSON-quoted CommandLine and rejects prose/tool output", async () => {
+    const nonce = generateBindNonce();
+    const hint = `[peekfeed] Ask your agent to run once: ${formatBindCommand(nonce)}`;
+
+    // Noise session with prose, user input, and non-run_command tool calls referencing the nonce.
+    const decoyPath = join(antigravityBrainDir, "conv-decoy", ".system_generated", "logs", "transcript.jsonl");
+    writeJsonl(
+      decoyPath,
+      90_000,
+      {
+        type: "USER_INPUT",
+        step_index: 1,
+        content: `<USER_REQUEST>${hint}</USER_REQUEST>`,
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        content: `Run \`${formatBindCommand(nonce)}\` to bind.`,
+        tool_calls: [
+          {
+            name: "read_file",
+            args: {
+              Path: JSON.stringify(join(workspaceDir, "README.md")),
+              CommandLine: JSON.stringify(formatBindCommand(nonce)),
+            },
+          },
+        ],
+      },
+      {
+        type: "TOOL_OUTPUT",
+        step_index: 3,
+        output: `${hint}\n${nonce}\n`,
+      },
+    );
+
+    expect(await findSessionByBindNonce(nonce, options())).toBeUndefined();
+
+    // Real target Antigravity session with JSON-quoted CommandLine and workspace Cwd.
+    const targetPath = writeJsonl(
+      join(antigravityBrainDir, "conv-target", ".system_generated", "logs", "transcript.jsonl"),
+      20_000,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        content: "Binding session.",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              Cwd: JSON.stringify(workspaceDir),
+              CommandLine: JSON.stringify(formatBindCommand(nonce)),
+            },
+          },
+        ],
+      },
+    );
+
+    const found = await findSessionByBindNonce(nonce, options());
+    expect(found?.agent).toBe("antigravity");
+    expect(found?.sourceLocation).toBe(targetPath);
+    expect(found?.matchesWorkspace).toBe(true);
+    expect(found?.dev).toBeTypeOf("number");
+    expect(found?.ino).toBeTypeOf("number");
+  });
+
+  test("scanCandidatesForBindNonce fails closed when pinned (dev, ino) no longer matches after inode replacement", () => {
+    const nonce = generateBindNonce();
+    const record = {
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      tool_calls: [
+        {
+          name: "run_command",
+          args: {
+            Cwd: JSON.stringify(workspaceDir),
+            CommandLine: JSON.stringify(formatBindCommand(nonce)),
+          },
+        },
+      ],
+    };
+    const targetPath = writeJsonl(
+      join(antigravityBrainDir, "conv-pin", ".system_generated", "logs", "transcript.jsonl"),
+      20_000,
+      record,
+    );
+    const originalStat = lstatSync(targetPath);
+    const pinnedCandidate = {
+      sourceLocation: targetPath,
+      agent: "antigravity" as const,
+      dev: originalStat.dev,
+      ino: originalStat.ino,
+    };
+
+    // Matching pinned (dev, ino) succeeds.
+    expect(scanCandidatesForBindNonce(nonce, [pinnedCandidate])).toEqual(pinnedCandidate);
+
+    // Mismatched dev fails closed.
+    expect(
+      scanCandidatesForBindNonce(nonce, [{ ...pinnedCandidate, dev: originalStat.dev + 1 }]),
+    ).toBeUndefined();
+
+    // Create a replacement file while original still exists to guarantee a distinct inode, then swap atomically.
+    const replacementPath = `${targetPath}.replacement`;
+    writeJsonl(replacementPath, 30_000, record);
+    const replacementStat = lstatSync(replacementPath);
+    expect(replacementStat.ino).not.toBe(originalStat.ino);
+    renameSync(replacementPath, targetPath);
+
+    // Candidate pinned to the old inode must now fail closed.
+    expect(scanCandidatesForBindNonce(nonce, [pinnedCandidate])).toBeUndefined();
+
+    // Candidate pinned to the new inode matches.
+    const updatedCandidate = {
+      sourceLocation: targetPath,
+      agent: "antigravity" as const,
+      dev: replacementStat.dev,
+      ino: replacementStat.ino,
+    };
+    expect(scanCandidatesForBindNonce(nonce, [updatedCandidate])).toEqual(updatedCandidate);
   });
 });

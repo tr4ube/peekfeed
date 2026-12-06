@@ -83,6 +83,18 @@ function asObject(value: unknown): JsonObject | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : undefined;
 }
 
+function unwrapJsonQuotedString(value: unknown): unknown {
+  if (typeof value === "string" && value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // Keep original string if not a valid JSON string literal.
+    }
+  }
+  return value;
+}
+
 /** A shell command as a single string (arrays such as `["bash", "-lc", "echo …"]` are joined). */
 function commandText(value: unknown): string | undefined {
   if (typeof value === "string") return value;
@@ -156,7 +168,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): strin
       const c = asObject(call);
       if (c?.name !== "run_command") continue;
       const args = asObject(c.args);
-      const cmd = commandText(args?.CommandLine ?? args?.command ?? args?.cmd);
+      const cmd = commandText(unwrapJsonQuotedString(args?.CommandLine ?? args?.command ?? args?.cmd));
       if (cmd !== undefined) out.push(cmd);
     }
     return out;
@@ -287,7 +299,12 @@ export async function findSessionByBindNonce(
   // Scan every candidate (no early return) so a second match is detected and binding fails closed.
   const matches = new Map<string, DiscoveredSession>();
   for (const session of candidates) {
-    if (fileTailHasBindExecution(session.sourceLocation, session.agent, nonce, scanBytes)) {
+    if (
+      fileTailHasBindExecution(session.sourceLocation, session.agent, nonce, scanBytes, {
+        dev: session.dev,
+        ino: session.ino,
+      })
+    ) {
       matches.set(session.sourceLocation, session);
     }
   }
