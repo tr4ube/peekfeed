@@ -24,6 +24,8 @@ import {
 export const BIND_NONCE_PREFIX = "pf-bind-";
 
 const BIND_NONCE_PATTERN = /^pf-bind-[0-9a-f]{8,32}$/;
+const CLAUDE_SHELL_TOOL_PATTERN = /^(?:bash|shell)$/i;
+const CODEX_SHELL_TOOL_PATTERN = /^(?:shell|shell_command|exec_command|local_shell|container\.exec|bash)$/i;
 const DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
 const DEFAULT_MAX_CANDIDATES = 40;
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -153,9 +155,32 @@ function bindEchoPattern(nonce: string): RegExp {
 }
 
 /**
+ * Advances past the `'...'` body of a bash/zsh/ksh ANSI-C quoted string `$'...'`, starting at the
+ * opening `'` (`quoteIndex`). Inside `$'...'`, backslash escapes the next character (so `\'` and
+ * `\\` stay inside the string, while `\\'` closes it). Returns the index immediately after the
+ * closing `'`, or `command.length` if unclosed.
+ */
+function scanAnsiCQuoteEnd(command: string, quoteIndex: number): number {
+  const n = command.length;
+  let i = quoteIndex + 1;
+  while (i < n) {
+    const c = command[i]!;
+    if (c === "\\") {
+      i = i + 1 < n ? i + 2 : n;
+    } else if (c === "'") {
+      return i + 1;
+    } else {
+      i++;
+    }
+  }
+  return n;
+}
+
+/**
  * Removes backslash-newline (LF) line continuations outside single quotes, which POSIX shells
- * delete before operator recognition (so `<\<newline><EOF` is `<<EOF`). Single-quoted strings and
- * comments are copied verbatim; an escaped backslash (`\\`) never starts a continuation.
+ * delete before operator recognition (so `<\<newline><EOF` is `<<EOF`). Single-quoted strings,
+ * ANSI-C `$'...'` strings, and comments are copied verbatim; an escaped backslash (`\\`) never
+ * starts a continuation.
  *
  * Returns `undefined` (fail closed) on an unquoted backslash-CRLF: Bash does not treat it as a
  * continuation (the backslash quotes the `\r` and the `\n` ends the command), so stripping it
@@ -181,6 +206,19 @@ function collapseLineContinuations(command: string): string | undefined {
       } else {
         out += command.slice(i, i + 2);
         i += 2;
+        atWordBoundary = false;
+      }
+    } else if (c === "$" && !inDouble) {
+      let j = i + 1;
+      while (command[j] === "\\" && command[j + 1] === "\n") j += 2;
+      if (command[j] === "'") {
+        const end = scanAnsiCQuoteEnd(command, j);
+        out += "$" + command.slice(j, end);
+        i = end;
+        atWordBoundary = false;
+      } else {
+        out += c;
+        i++;
         atWordBoundary = false;
       }
     } else if (c === "'" && !inDouble) {
@@ -255,6 +293,8 @@ function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
       const c = command[i];
       if (c === "\\") {
         i += 2;
+      } else if (c === "$" && command[i + 1] === "'") {
+        i = scanAnsiCQuoteEnd(command, i + 1);
       } else if (c === "'") {
         const close = command.indexOf("'", i + 1);
         i = close === -1 ? n : close + 1;
@@ -286,6 +326,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     for (const block of content) {
       const b = asObject(block);
       if (b?.type !== "tool_use") continue;
+      if (typeof b.name !== "string" || !CLAUDE_SHELL_TOOL_PATTERN.test(b.name)) continue;
       out.push(...commandFromFields(asObject(b.input)));
     }
     return out;
@@ -295,6 +336,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     if (!payload) return [];
     if (record.type === "response_item") {
       if (payload.type === "function_call" || payload.type === "custom_tool_call") {
+        if (typeof payload.name !== "string" || !CODEX_SHELL_TOOL_PATTERN.test(payload.name)) return [];
         return commandFromFields(parseArguments(payload.arguments ?? payload.input));
       }
       if (payload.type === "local_shell_call") {

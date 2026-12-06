@@ -3,6 +3,7 @@ import {
   chmodSync,
   closeSync,
   constants,
+  fchmodSync,
   fstatSync,
   linkSync,
   lstatSync,
@@ -39,8 +40,34 @@ function currentUid(): number | undefined {
   return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
+function assertNoSymlinkAncestors(dirPath: string): void {
+  let current = resolve(dirPath);
+  while (true) {
+    let st: Stats | undefined;
+    try {
+      st = lstatSync(current);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        // Non-existent intermediate directory; keep walking upward to inspect existing ancestors.
+      } else if (code === "ENOTDIR") {
+        throw new Error(`Refusing non-directory control ancestor: ${current}`);
+      } else {
+        throw err;
+      }
+    }
+    if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+      throw new Error(`Refusing symlinked or non-directory control ancestor: ${current}`);
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 function ensurePrivateDirNoSymlink(dirPath: string): Stats {
   const abs = resolve(dirPath);
+  assertNoSymlinkAncestors(abs);
   const parent = dirname(abs);
   if (parent !== abs) {
     let parentStat: Stats | undefined;
@@ -80,7 +107,7 @@ function ensurePrivateDirNoSymlink(dirPath: string): Stats {
   if ((stat.mode & 0o777) !== 0o700) {
     chmodSync(abs, 0o700);
     stat = lstatSync(abs);
-    if ((stat.mode & 0o777) !== 0o700) {
+    if (stat.isSymbolicLink() || !stat.isDirectory() || (stat.mode & 0o777) !== 0o700) {
       throw new Error(`Control directory requires mode 0700: ${abs}`);
     }
   }
@@ -180,14 +207,16 @@ function inspectExistingFile(filePath: string): { stat: Stats; record?: Launcher
  */
 export function readLauncherControlFile(filePath: string): LauncherControlRecord | undefined {
   try {
-    const dir = dirname(resolve(filePath));
+    const absPath = resolve(filePath);
+    const dir = dirname(absPath);
+    assertNoSymlinkAncestors(dir);
     const dirStat = lstatSync(dir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return undefined;
     const uid = currentUid();
     if (uid !== undefined && dirStat.uid !== uid) return undefined;
     if ((dirStat.mode & 0o777) !== 0o700) return undefined;
 
-    const inspected = inspectExistingFile(resolve(filePath));
+    const inspected = inspectExistingFile(absPath);
     if (!inspected?.record) return undefined;
     if (!isProcessAlive(inspected.record.pid)) return undefined;
     return inspected.record;
@@ -211,10 +240,20 @@ function acquirePerInodeReclaimLock(dir: string, deadDev: number, deadIno: numbe
   let lockIno = 0;
   try {
     writeFileSync(fd, `${process.pid}\n`, "utf8");
-    chmodSync(lockStage, 0o600);
+    fchmodSync(fd, 0o600);
     const st = fstatSync(fd);
+    if (!st.isFile() || (st.mode & 0o777) !== 0o600) {
+      throw new Error("Failed to enforce 0600 permissions on reclaim lock file");
+    }
     lockDev = st.dev;
     lockIno = st.ino;
+  } catch (err) {
+    try {
+      unlinkSync(lockStage);
+    } catch {
+      // ignore
+    }
+    throw err;
   } finally {
     closeSync(fd);
   }
@@ -239,6 +278,7 @@ function acquirePerInodeReclaimLock(dir: string, deadDev: number, deadIno: numbe
 
   return () => {
     try {
+      assertNoSymlinkAncestors(dir);
       const st = lstatSync(lockPath);
       if (st.isFile() && !st.isSymbolicLink() && st.dev === lockDev && st.ino === lockIno) {
         unlinkSync(lockPath);
@@ -259,6 +299,9 @@ export function writeLauncherControlFile(
   filePath: string,
   record: LauncherControlRecord,
 ): () => void {
+  if (!isValidRecord(record)) {
+    throw new Error("Invalid launcher control record");
+  }
   const absPath = resolve(filePath);
   const dir = dirname(absPath);
   ensurePrivateDirNoSymlink(dir);
@@ -279,7 +322,7 @@ export function writeLauncherControlFile(
       throw new Error("Control staging file is not a regular file");
     }
     writeFileSync(fd, `${JSON.stringify(record)}\n`, "utf8");
-    chmodSync(stagingPath, 0o600);
+    fchmodSync(fd, 0o600);
     const verified = fstatSync(fd);
     if ((verified.mode & 0o777) !== 0o600) {
       throw new Error("Failed to enforce 0600 permissions on control file");
@@ -355,6 +398,10 @@ export function removeLauncherControlFile(
 ): void {
   const absPath = resolve(filePath);
   try {
+    const dir = dirname(absPath);
+    assertNoSymlinkAncestors(dir);
+    const dirStat = lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
     const st = lstatSync(absPath);
     if (st.isSymbolicLink() || !st.isFile()) return;
     if (expected?.dev !== undefined && st.dev !== expected.dev) return;
