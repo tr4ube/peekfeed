@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type { AdmissionMode } from "./model.ts";
 
+export const DEFAULT_MAX_GUESTS = 1000;
+export const MAX_GUEST_NAME_LENGTH = 120;
+export const MAX_AGENT_NAME_LENGTH = 120;
+export const MAX_NOTE_LENGTH = 500;
+export const MAX_REASON_LENGTH = 300;
+
 export type GuestAdmissionState = "pending" | "approved" | "denied" | "revoked";
+
+export interface AdmissionControllerOptions {
+  maxGuests?: number;
+}
 
 export interface KnockInput {
   guestName?: string;
@@ -20,14 +30,62 @@ export interface GuestRecord {
   reason?: string;
 }
 
+function validateAdmissionMode(mode: unknown): AdmissionMode {
+  if (mode !== "manual" && mode !== "auto") {
+    throw new Error(`Invalid admission mode: ${String(mode)}`);
+  }
+  return mode;
+}
+
+function validateMaxGuests(maxGuests: unknown): number {
+  if (maxGuests === undefined) {
+    return DEFAULT_MAX_GUESTS;
+  }
+  if (typeof maxGuests !== "number" || !Number.isSafeInteger(maxGuests) || maxGuests < 1) {
+    throw new RangeError("maxGuests must be a finite integer >= 1");
+  }
+  return maxGuests;
+}
+
+function truncateString(value: string, maxLength: number): string {
+  if (value.length <= maxLength) {
+    return value;
+  }
+  let end = maxLength;
+  const lastCode = value.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
+function normalizeBoundedString(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  return truncateString(trimmed, maxLength).trimEnd();
+}
+
 export class AdmissionController {
   private readonly guests = new Map<string, GuestRecord>();
   private readonly clock: () => number;
+  private readonly maxGuests: number;
   private mode: AdmissionMode;
 
-  constructor(clock: () => number = Date.now, initialMode: AdmissionMode = "manual") {
+  constructor(
+    clock: () => number = Date.now,
+    initialMode: AdmissionMode = "manual",
+    options?: AdmissionControllerOptions,
+  ) {
     this.clock = clock;
-    this.mode = initialMode;
+    this.mode = validateAdmissionMode(initialMode);
+    const rawMaxGuests =
+      options !== null && typeof options === "object" ? options.maxGuests : undefined;
+    this.maxGuests = validateMaxGuests(rawMaxGuests);
   }
 
   getMode(): AdmissionMode {
@@ -35,8 +93,9 @@ export class AdmissionController {
   }
 
   setMode(mode: AdmissionMode): AdmissionMode {
-    this.mode = mode;
-    if (mode === "auto") {
+    const validatedMode = validateAdmissionMode(mode);
+    this.mode = validatedMode;
+    if (validatedMode === "auto") {
       const now = this.clock();
       for (const record of this.guests.values()) {
         if (record.state === "pending") {
@@ -50,15 +109,24 @@ export class AdmissionController {
   }
 
   knock(input: KnockInput = {}): GuestRecord {
-    const guestName = input.guestName?.trim() || "Guest";
+    while (this.guests.size >= this.maxGuests) {
+      if (!this.evictOldestTerminalGuest()) {
+        throw new Error("Maximum guest admission capacity reached");
+      }
+    }
+
+    const safeInput: KnockInput = input !== null && typeof input === "object" ? input : {};
+    const guestName = normalizeBoundedString(safeInput.guestName, MAX_GUEST_NAME_LENGTH) ?? "Guest";
+    const agentName = normalizeBoundedString(safeInput.agentName, MAX_AGENT_NAME_LENGTH);
+    const note = normalizeBoundedString(safeInput.note, MAX_NOTE_LENGTH);
     const now = this.clock();
     const autoApprove = this.mode === "auto";
 
     const record: GuestRecord = {
       guestId: randomUUID(),
       guestName,
-      agentName: input.agentName?.trim() || undefined,
-      note: input.note?.trim() || undefined,
+      agentName,
+      note,
       state: autoApprove ? "approved" : "pending",
       requestedAt: now,
       decidedAt: autoApprove ? now : undefined,
@@ -70,6 +138,12 @@ export class AdmissionController {
 
   approve(guestId: string): GuestRecord {
     const record = this.requireGuest(guestId);
+    if (record.state === "revoked" || record.state === "denied") {
+      throw new Error(`Cannot approve guest in terminal state: ${record.state}`);
+    }
+    if (record.state === "approved") {
+      return { ...record };
+    }
     record.state = "approved";
     record.decidedAt = this.clock();
     record.reason = undefined;
@@ -78,27 +152,37 @@ export class AdmissionController {
 
   deny(guestId: string, reason?: string): GuestRecord {
     const record = this.requireGuest(guestId);
+    if (record.state === "revoked") {
+      throw new Error("Cannot deny guest in terminal state: revoked");
+    }
+    if (record.state === "denied") {
+      return { ...record };
+    }
     record.state = "denied";
     record.decidedAt = this.clock();
-    record.reason = reason;
+    record.reason = normalizeBoundedString(reason, MAX_REASON_LENGTH);
     return { ...record };
   }
 
   revoke(guestId: string, reason?: string): GuestRecord {
     const record = this.requireGuest(guestId);
+    if (record.state === "revoked") {
+      return { ...record };
+    }
     record.state = "revoked";
     record.decidedAt = this.clock();
-    record.reason = reason;
+    record.reason = normalizeBoundedString(reason, MAX_REASON_LENGTH);
     return { ...record };
   }
 
   revokeAll(reason = "stream_closed"): void {
     const now = this.clock();
+    const normalizedReason = normalizeBoundedString(reason, MAX_REASON_LENGTH) ?? "stream_closed";
     for (const record of this.guests.values()) {
       if (record.state === "approved" || record.state === "pending") {
         record.state = "revoked";
         record.decidedAt = now;
-        record.reason = reason;
+        record.reason = normalizedReason;
       }
     }
   }
@@ -126,6 +210,34 @@ export class AdmissionController {
       .map((g) => ({ ...g }));
   }
 
+  private evictOldestTerminalGuest(): boolean {
+    let oldestId: string | undefined;
+    let oldestDecidedTs = Infinity;
+    let oldestRequestedAt = Infinity;
+
+    for (const [guestId, record] of this.guests) {
+      if (record.state !== "denied" && record.state !== "revoked") {
+        continue;
+      }
+      const decidedTs = record.decidedAt ?? record.requestedAt;
+      if (
+        oldestId === undefined ||
+        decidedTs < oldestDecidedTs ||
+        (decidedTs === oldestDecidedTs && record.requestedAt < oldestRequestedAt)
+      ) {
+        oldestId = guestId;
+        oldestDecidedTs = decidedTs;
+        oldestRequestedAt = record.requestedAt;
+      }
+    }
+
+    if (oldestId === undefined) {
+      return false;
+    }
+    this.guests.delete(oldestId);
+    return true;
+  }
+
   private listByState(state: GuestAdmissionState): GuestRecord[] {
     return Array.from(this.guests.values())
       .filter((g) => g.state === state)
@@ -136,7 +248,7 @@ export class AdmissionController {
   private requireGuest(guestId: string): GuestRecord {
     const record = this.guests.get(guestId);
     if (!record) {
-      throw new Error(`Unknown guestId: ${guestId}`);
+      throw new Error(`Unknown guestId: ${String(guestId)}`);
     }
     return record;
   }
