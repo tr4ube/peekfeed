@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
@@ -36,6 +36,13 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
+  private lastHistoryState?: {
+    sourceLocation: string;
+    offset: number;
+    dev: number;
+    ino: number;
+    seq: number;
+  };
 
   constructor(options: { filePath?: string; pollIntervalMs?: number } = {}) {
     this.filePath = options.filePath;
@@ -67,7 +74,40 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const raw = readFileSync(session.sourceLocation, "utf8");
+    this.lastHistoryState = undefined;
+    const fd = openSync(
+      session.sourceLocation,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    let dev: number;
+    let ino: number;
+    let bytesRead = 0;
+    let raw: string;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        throw new Error(`Session source is not a regular file: ${session.sourceLocation}`);
+      }
+      dev = st.dev;
+      ino = st.ino;
+      const chunks: Buffer[] = [];
+      const chunkSize = 64 * 1024;
+      while (true) {
+        const buf = Buffer.alloc(chunkSize);
+        const n = readSync(fd, buf, 0, chunkSize, bytesRead);
+        if (n <= 0) break;
+        chunks.push(n === chunkSize ? buf : buf.subarray(0, n));
+        bytesRead += n;
+      }
+      raw = Buffer.concat(chunks, bytesRead).toString("utf8");
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+
     const events: RawAgentEvent[] = [];
     let seq = 0;
     for (const line of raw.split(/\r?\n/)) {
@@ -81,6 +121,13 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         events.push(ev);
       }
     }
+    this.lastHistoryState = {
+      sourceLocation: session.sourceLocation,
+      offset: bytesRead,
+      dev,
+      ino,
+      seq,
+    };
     return events;
   }
 
@@ -89,13 +136,21 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    let seq = 0;
+    const handoff =
+      session.startOffset === undefined &&
+      this.lastHistoryState?.sourceLocation === session.sourceLocation
+        ? this.lastHistoryState
+        : undefined;
+    if (handoff) {
+      this.lastHistoryState = undefined;
+    }
+    let seq = handoff?.seq ?? 0;
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-      startOffset: session.startOffset,
+      pinnedDev: session.pinnedDev ?? handoff?.dev,
+      pinnedIno: session.pinnedIno ?? handoff?.ino,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
     return tailer.start((line) => {
       seq += 1;
