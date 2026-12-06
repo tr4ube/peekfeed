@@ -1,26 +1,70 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { appendFileSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JsonlFileTailer } from "../src/adapters/jsonl-tailer.ts";
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
+interface LineCollector {
+  readonly lines: string[];
+  readonly onLine: (line: string) => void;
+  waitForCount: (count: number, timeoutMs?: number) => Promise<void>;
 }
 
-async function waitFor(
-  predicate: () => boolean,
+function createLineCollector(): LineCollector {
+  const lines: string[] = [];
+  const waiters: Array<{
+    count: number;
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+
+  const onLine = (line: string) => {
+    lines.push(line);
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      const waiter = waiters[i]!;
+      if (lines.length >= waiter.count) {
+        clearTimeout(waiter.timer);
+        waiters.splice(i, 1);
+        waiter.resolve();
+      }
+    }
+  };
+
+  const waitForCount = (count: number, timeoutMs = 2000): Promise<void> => {
+    if (lines.length >= count) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.findIndex((w) => w.timer === timer);
+        if (idx !== -1) {
+          waiters.splice(idx, 1);
+        }
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${count} lines (got ${lines.length})`));
+      }, timeoutMs);
+      waiters.push({ count, resolve, reject, timer });
+    });
+  };
+
+  return { lines, onLine, waitForCount };
+}
+
+async function waitForOffset(
+  tailer: JsonlFileTailer,
+  expectedOffset: number,
   timeoutMs = 2000,
-  stepMs = 15,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (predicate()) {
+    if (tailer.byteOffset >= expectedOffset) {
       return;
     }
-    await sleep(stepMs);
+    await new Promise((resolve) => setTimeout(resolve, 1));
   }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for byteOffset >= ${expectedOffset} (got ${tailer.byteOffset})`,
+  );
 }
 
 describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
@@ -29,16 +73,13 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
     const filePath = join(tempDir, "session.jsonl");
     writeFileSync(filePath, "");
 
-    const received: string[] = [];
+    const collector = createLineCollector();
     const errors: Error[] = [];
     const tailer = new JsonlFileTailer(filePath, {
       startFrom: "start",
-      pollIntervalMs: 20,
+      pollIntervalMs: 10,
     });
-    const stop = tailer.start(
-      (line) => received.push(line),
-      (err) => errors.push(err),
-    );
+    const stop = tailer.start(collector.onLine, (err) => errors.push(err));
 
     try {
       // Case 1: Split inside a 3-byte Japanese character ("語" = E8 AA 9E) across two writes
@@ -53,16 +94,17 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
       const splitInsideJp = jpOffset + 1; // 1 byte of 3-byte char in chunk 1, 2 bytes in chunk 2
 
       appendFileSync(filePath, bytes1.subarray(0, splitInsideJp));
-      // Wait for multiple poll cycles so the tailer drains the incomplete UTF-8 fragment
-      await sleep(75);
-      expect(received).toHaveLength(0);
+      await waitForOffset(tailer, splitInsideJp);
+      expect(collector.lines).toHaveLength(0);
+      expect(tailer.pendingByteLength).toBe(splitInsideJp);
 
       appendFileSync(filePath, bytes1.subarray(splitInsideJp));
-      await waitFor(() => received.length === 1);
+      await collector.waitForCount(1);
 
-      expect(received[0]).toBe(expectedLine1);
-      expect(received[0]).not.toContain("\uFFFD");
-      expect(JSON.parse(received[0]!)).toEqual(payload1);
+      expect(collector.lines[0]).toBe(expectedLine1);
+      expect(collector.lines[0]).not.toContain("\uFFFD");
+      expect(JSON.parse(collector.lines[0]!)).toEqual(payload1);
+      expect(tailer.pendingByteLength).toBe(0);
 
       // Case 2: Split inside a 4-byte emoji ("🚀" = F0 9F 9A 80) across three writes
       const payload2 = { id: "emoji-split", text: "進捗確認🚀✨完了🙌" };
@@ -77,19 +119,22 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
       const split2 = emojiOffset + 3; // 9F 9A
 
       appendFileSync(filePath, bytes2.subarray(0, split1));
-      await sleep(75);
-      expect(received).toHaveLength(1);
+      await waitForOffset(tailer, bytes1.length + split1);
+      expect(collector.lines).toHaveLength(1);
+      expect(tailer.pendingByteLength).toBe(split1);
 
       appendFileSync(filePath, bytes2.subarray(split1, split2));
-      await sleep(75);
-      expect(received).toHaveLength(1);
+      await waitForOffset(tailer, bytes1.length + split2);
+      expect(collector.lines).toHaveLength(1);
+      expect(tailer.pendingByteLength).toBe(split2);
 
       appendFileSync(filePath, bytes2.subarray(split2));
-      await waitFor(() => received.length === 2);
+      await collector.waitForCount(2);
 
-      expect(received[1]).toBe(expectedLine2);
-      expect(received[1]).not.toContain("\uFFFD");
-      expect(JSON.parse(received[1]!)).toEqual(payload2);
+      expect(collector.lines[1]).toBe(expectedLine2);
+      expect(collector.lines[1]).not.toContain("\uFFFD");
+      expect(JSON.parse(collector.lines[1]!)).toEqual(payload2);
+      expect(tailer.pendingByteLength).toBe(0);
       expect(errors).toHaveLength(0);
     } finally {
       stop();
@@ -102,16 +147,13 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
     const filePath = join(tempDir, "crlf.jsonl");
     writeFileSync(filePath, "");
 
-    const received: string[] = [];
+    const collector = createLineCollector();
     const errors: Error[] = [];
     const tailer = new JsonlFileTailer(filePath, {
       startFrom: "start",
-      pollIntervalMs: 20,
+      pollIntervalMs: 10,
     });
-    const stop = tailer.start(
-      (line) => received.push(line),
-      (err) => errors.push(err),
-    );
+    const stop = tailer.start(collector.onLine, (err) => errors.push(err));
 
     try {
       const line1 = JSON.stringify({ id: "crlf-1", text: "改行コード検証🧪" });
@@ -119,23 +161,45 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
       const line3 = JSON.stringify({ id: "crlf-split", text: "分割されたCRLF🎯" });
 
       // Two CRLF lines in one write
-      appendFileSync(filePath, Buffer.from(`${line1}\r\n${line2}\r\n`, "utf8"));
-      await waitFor(() => received.length === 2);
-      expect(received[0]).toBe(line1);
-      expect(received[1]).toBe(line2);
-      expect(received[0]).not.toContain("\r");
-      expect(received[1]).not.toContain("\r");
+      const initialChunk = Buffer.from(`${line1}\r\n${line2}\r\n`, "utf8");
+      appendFileSync(filePath, initialChunk);
+      await collector.waitForCount(2);
+      expect(collector.lines[0]).toBe(line1);
+      expect(collector.lines[1]).toBe(line2);
+      expect(collector.lines[0]).not.toContain("\r");
+      expect(collector.lines[1]).not.toContain("\r");
 
       // Split right between \r (0x0d) and \n (0x0a)
-      appendFileSync(filePath, Buffer.from(`${line3}\r`, "utf8"));
-      await sleep(75);
-      expect(received).toHaveLength(2);
+      const line3WithCr = Buffer.from(`${line3}\r`, "utf8");
+      appendFileSync(filePath, line3WithCr);
+      await waitForOffset(tailer, initialChunk.length + line3WithCr.length);
+      expect(collector.lines).toHaveLength(2);
+      expect(tailer.pendingByteLength).toBe(line3WithCr.length);
 
       appendFileSync(filePath, Buffer.from("\n", "utf8"));
-      await waitFor(() => received.length === 3);
-      expect(received[2]).toBe(line3);
-      expect(received[2]).not.toContain("\r");
-      expect(received[2]).not.toContain("\uFFFD");
+      await collector.waitForCount(3);
+      expect(collector.lines[2]).toBe(line3);
+      expect(collector.lines[2]).not.toContain("\r");
+      expect(collector.lines[2]).not.toContain("\uFFFD");
+      expect(tailer.pendingByteLength).toBe(0);
+
+      // Multi-chunk partial line ending in \r followed by standalone \n
+      const line4 = JSON.stringify({ id: "crlf-multi-chunk", text: "複数チャンクCRLF🎉" });
+      const line4Bytes = Buffer.from(`${line4}\r`, "utf8");
+      const mid = Math.floor(line4Bytes.length / 2);
+      const baseOffset = initialChunk.length + line3WithCr.length + 1;
+      appendFileSync(filePath, line4Bytes.subarray(0, mid));
+      await waitForOffset(tailer, baseOffset + mid);
+      appendFileSync(filePath, line4Bytes.subarray(mid));
+      await waitForOffset(tailer, baseOffset + line4Bytes.length);
+      expect(collector.lines).toHaveLength(3);
+
+      appendFileSync(filePath, Buffer.from("\n", "utf8"));
+      await collector.waitForCount(4);
+      expect(collector.lines[3]).toBe(line4);
+      expect(collector.lines[3]).not.toContain("\r");
+      expect(collector.lines[3]).not.toContain("\uFFFD");
+      expect(tailer.pendingByteLength).toBe(0);
       expect(errors).toHaveLength(0);
     } finally {
       stop();
@@ -148,16 +212,13 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
     const filePath = join(tempDir, "burst.jsonl");
     writeFileSync(filePath, "");
 
-    const received: string[] = [];
+    const collector = createLineCollector();
     const errors: Error[] = [];
     const tailer = new JsonlFileTailer(filePath, {
       startFrom: "start",
-      pollIntervalMs: 20,
+      pollIntervalMs: 10,
     });
-    const stop = tailer.start(
-      (line) => received.push(line),
-      (err) => errors.push(err),
-    );
+    const stop = tailer.start(collector.onLine, (err) => errors.push(err));
 
     try {
       const burstLines = [
@@ -178,22 +239,94 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
       ]);
       appendFileSync(filePath, burstBuffer);
 
-      await waitFor(() => received.length === 3);
-      expect(received).toEqual(burstLines);
-
-      // Ensure partial line 4 is not emitted early
-      await sleep(75);
-      expect(received).toHaveLength(3);
+      await collector.waitForCount(3);
+      await waitForOffset(tailer, burstBuffer.length);
+      expect(collector.lines).toEqual(burstLines);
+      expect(tailer.pendingByteLength).toBe(splitIdx);
 
       // Finish line 4
       appendFileSync(filePath, trailingBytes.subarray(splitIdx));
-      await waitFor(() => received.length === 4);
+      await collector.waitForCount(4);
 
-      expect(received[3]).toBe(trailingLine);
-      expect(received[3]).not.toContain("\uFFFD");
-      expect(JSON.parse(received[3]!)).toEqual({ seq: 4, msg: "末尾の絵文字分割テスト🐙日本語" });
+      expect(collector.lines[3]).toBe(trailingLine);
+      expect(collector.lines[3]).not.toContain("\uFFFD");
+      expect(JSON.parse(collector.lines[3]!)).toEqual({ seq: 4, msg: "末尾の絵文字分割テスト🐙日本語" });
+      expect(tailer.pendingByteLength).toBe(0);
       expect(errors).toHaveLength(0);
     } finally {
+      stop();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("reassembles a long fragmented multi-byte UTF-8 record across many small chunks with a single concat and clears pending chunks on stop", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-jsonl-utf8-long-frag-"));
+    const filePath = join(tempDir, "long-fragmented.jsonl");
+    writeFileSync(filePath, "");
+
+    const collector = createLineCollector();
+    const errors: Error[] = [];
+    const tailer = new JsonlFileTailer(filePath, {
+      startFrom: "start",
+      pollIntervalMs: 5,
+    });
+    const stop = tailer.start(collector.onLine, (err) => errors.push(err));
+    const concatSpy = spyOn(Buffer, "concat");
+
+    try {
+      // ~36 KB record packed with 3-byte Japanese characters and 4-byte emojis
+      const payload = {
+        id: "long-fragmented-utf8",
+        text: "日本語ログ出力🚀✨進捗テスト🐙🎉".repeat(750),
+      };
+      const expectedLine = JSON.stringify(payload);
+      const fullBytes = Buffer.from(`${expectedLine}\n`, "utf8");
+      expect(fullBytes.length).toBeGreaterThan(30_000);
+
+      // Prime chunk size (137 bytes) splits repeatedly inside 3-byte and 4-byte UTF-8 sequences
+      const chunkSize = 137;
+      const chunks: Buffer[] = [];
+      for (let pos = 0; pos < fullBytes.length; pos += chunkSize) {
+        chunks.push(fullBytes.subarray(pos, Math.min(pos + chunkSize, fullBytes.length)));
+      }
+      expect(chunks.length).toBeGreaterThan(200);
+
+      let written = 0;
+      // Deliver every chunk except the final newline-bearing chunk one drain at a time
+      for (let i = 0; i < chunks.length - 1; i += 1) {
+        const chunk = chunks[i]!;
+        appendFileSync(filePath, chunk);
+        written += chunk.length;
+        await waitForOffset(tailer, written);
+      }
+
+      // No newline has arrived yet: zero emissions and zero Buffer.concat calls
+      expect(collector.lines).toHaveLength(0);
+      expect(tailer.pendingByteLength).toBe(written);
+      expect(concatSpy).toHaveBeenCalledTimes(0);
+
+      // Deliver the final chunk containing the newline -> exactly one Buffer.concat call
+      const finalChunk = chunks[chunks.length - 1]!;
+      appendFileSync(filePath, finalChunk);
+      await collector.waitForCount(1);
+
+      expect(concatSpy).toHaveBeenCalledTimes(1);
+      expect(tailer.pendingByteLength).toBe(0);
+      expect(collector.lines[0]).toBe(expectedLine);
+      expect(collector.lines[0]).not.toContain("\uFFFD");
+      expect(JSON.parse(collector.lines[0]!)).toEqual(payload);
+
+      // Verify stop() clears any buffered partial chunks
+      const trailingPartial = Buffer.from('{"id":"stopped-partial","text":"中断テスト🚀', "utf8");
+      appendFileSync(filePath, trailingPartial);
+      await waitForOffset(tailer, fullBytes.length + trailingPartial.length);
+      expect(tailer.pendingByteLength).toBe(trailingPartial.length);
+
+      stop();
+      expect(tailer.pendingByteLength).toBe(0);
+      expect(errors).toHaveLength(0);
+    } finally {
+      concatSpy.mockRestore();
       stop();
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -204,17 +337,14 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
     const filePath = join(tempDir, "shrink.jsonl");
     writeFileSync(filePath, "");
 
-    const received: string[] = [];
+    const collector = createLineCollector();
     const errors: Error[] = [];
     const tailer = new JsonlFileTailer(filePath, {
       startFrom: "start",
-      pollIntervalMs: 20,
+      pollIntervalMs: 10,
       failOnShrink: false,
     });
-    const stop = tailer.start(
-      (line) => received.push(line),
-      (err) => errors.push(err),
-    );
+    const stop = tailer.start(collector.onLine, (err) => errors.push(err));
 
     try {
       // Write a long incomplete line ending mid-3-byte Japanese character (no newline)
@@ -222,20 +352,23 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
         '{"id":"stale-partial-that-should-be-discarded-on-truncate","text":"日本語テスト',
         "utf8",
       );
-      // Drop the last byte of the final 3-byte char ("ト") so remainder ends mid-character
-      appendFileSync(filePath, longPartial.subarray(0, longPartial.length - 1));
-      await sleep(75);
-      expect(received).toHaveLength(0);
+      // Drop the last byte of the final 3-byte char ("ト") so pendingChunks ends mid-character
+      const truncatedPartial = longPartial.subarray(0, longPartial.length - 1);
+      appendFileSync(filePath, truncatedPartial);
+      await waitForOffset(tailer, truncatedPartial.length);
+      expect(collector.lines).toHaveLength(0);
+      expect(tailer.pendingByteLength).toBe(truncatedPartial.length);
 
       // Truncate in-place (same inode) and write a shorter complete UTF-8 line
       const freshLine = JSON.stringify({ id: "fresh", text: "再開🚀" });
-      expect(Buffer.byteLength(`${freshLine}\n`, "utf8")).toBeLessThan(longPartial.length - 1);
+      expect(Buffer.byteLength(`${freshLine}\n`, "utf8")).toBeLessThan(truncatedPartial.length);
       truncateSync(filePath, 0);
       appendFileSync(filePath, Buffer.from(`${freshLine}\n`, "utf8"));
 
-      await waitFor(() => received.length === 1);
-      expect(received[0]).toBe(freshLine);
-      expect(received[0]).not.toContain("\uFFFD");
+      await collector.waitForCount(1);
+      expect(collector.lines[0]).toBe(freshLine);
+      expect(collector.lines[0]).not.toContain("\uFFFD");
+      expect(tailer.pendingByteLength).toBe(0);
       expect(errors).toHaveLength(0);
     } finally {
       stop();
