@@ -193,7 +193,7 @@ export class RedactionPipeline {
             ts: rawEvent.ts,
             kind: "activity",
             payload: {
-              toolName: rawEvent.toolName,
+              toolName: this.redactText(rawEvent.toolName, disclosure, acc),
               summary: this.redactText(rawEvent.summary, disclosure, acc),
               filePath: rawEvent.filePath === undefined ? undefined : cleanPath(rawEvent.filePath),
               command: clean(rawEvent.command),
@@ -247,7 +247,7 @@ export class RedactionPipeline {
           ? {
               name: this.redactText(rawEvent.speaker.name, disclosure, acc),
               kind: rawEvent.speaker.kind,
-              id: rawEvent.speaker.id,
+              id: clean(rawEvent.speaker.id),
             }
           : {
               name: safeRole === "user" ? "user" : "assistant",
