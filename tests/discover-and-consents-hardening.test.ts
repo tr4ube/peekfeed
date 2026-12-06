@@ -1,0 +1,520 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DirectoryConsentStore, type DirectoryConsent } from "../src/adapters/consents.ts";
+import {
+  analyzeDiscoveredSessions, discoverSessions, resolveExplicitSourcePath, type DiscoveredSession,
+} from "../src/adapters/discover.ts";
+
+const fixtures: string[] = [];
+
+function fixture(parent = tmpdir()): string {
+  const path = mkdtempSync(join(realpathSync(parent), "peekfeed-hardening-"));
+  fixtures.push(path);
+  return path;
+}
+
+afterEach(() => {
+  for (const path of fixtures.splice(0)) {
+    rmSync(path, { recursive: true, force: true });
+  }
+});
+
+function writeJsonl(path: string, updatedAt: number, ...records: unknown[]): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, records.map((record) => JSON.stringify(record) + "\n").join(""));
+  utimesSync(path, updatedAt / 1000, updatedAt / 1000);
+  return path;
+}
+
+function planner(...args: Record<string, string>[]): string {
+  return JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: args.map((arg) => ({ args: arg })) }) + "\n";
+}
+
+function writeConsentStoreFile(configDir: string, content: string, fileMode = 0o600): string {
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  chmodSync(configDir, 0o700);
+  const filePath = join(configDir, "consents.json");
+  writeFileSync(filePath, content, { mode: fileMode });
+  chmodSync(filePath, fileMode);
+  return filePath;
+}
+
+describe("discover.ts hardening", () => {
+  test("inspects lowercase cwd in Antigravity transcripts for both conflict detection and resolution", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const foreignDir = join(root, "foreign");
+    const brainDir = join(root, "brain");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const workspaceFile = join(workspaceDir, "src", "app.ts");
+    mkdirSync(dirname(workspaceFile), { recursive: true });
+    writeFileSync(workspaceFile, "export const ok = true;\n");
+
+    const conflictingLowerCwd = join(brainDir, "conflict-lower-cwd.jsonl");
+    writeFileSync(
+      conflictingLowerCwd,
+      planner({ Path: workspaceFile, cwd: foreignDir }),
+    );
+
+    const conflictingBothCwds = join(brainDir, "conflict-both-cwds.jsonl");
+    writeFileSync(
+      conflictingBothCwds,
+      planner({ Cwd: workspaceDir, cwd: foreignDir }),
+    );
+
+    const lowerCwdOnly = join(brainDir, "lower-cwd-only.jsonl");
+    writeFileSync(
+      lowerCwdOnly,
+      planner({ cwd: workspaceDir }),
+    );
+
+    const quotedLowerCwd = join(brainDir, "quoted-lower-cwd.jsonl");
+    writeFileSync(
+      quotedLowerCwd,
+      planner({ cwd: JSON.stringify(workspaceDir) }),
+    );
+
+    const consentStore = new DirectoryConsentStore({ configDir });
+    consentStore.grant("antigravity", brainDir);
+
+    const options = { workspaceDir, consentStore, includeDefaultAgentDirs: false };
+    const sessions = await discoverSessions(options);
+    const byId = new Map(sessions.map((session) => [session.sessionId, session]));
+
+    expect(byId.get("conflict-lower-cwd")).toMatchObject({
+      resolvable: false,
+      matchesWorkspace: false,
+      resolvedWorkspaceDir: undefined,
+    });
+    expect(byId.get("conflict-both-cwds")).toMatchObject({
+      resolvable: false,
+      matchesWorkspace: false,
+      resolvedWorkspaceDir: undefined,
+    });
+    expect(byId.get("lower-cwd-only")).toMatchObject({
+      resolvable: true,
+      matchesWorkspace: true,
+      resolvedWorkspaceDir: workspaceDir,
+    });
+    expect(byId.get("quoted-lower-cwd")).toMatchObject({
+      resolvable: true,
+      matchesWorkspace: true,
+      resolvedWorkspaceDir: workspaceDir,
+    });
+
+    await expect(resolveExplicitSourcePath(conflictingLowerCwd, { workspaceDir, consentStore }))
+      .rejects.toThrow(/verify.*workspace/i);
+    await expect(resolveExplicitSourcePath(conflictingBothCwds, { workspaceDir, consentStore }))
+      .rejects.toThrow(/verify.*workspace/i);
+    expect(await resolveExplicitSourcePath(lowerCwdOnly, { workspaceDir, consentStore })).toMatchObject({
+      agent: "antigravity",
+      resolvable: true,
+      matchesWorkspace: true,
+      resolvedWorkspaceDir: workspaceDir,
+    });
+  });
+
+  test("fails closed on broken consent stores without breaking discovery or in-workspace explicit resolution", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const claudeProjectsDir = join(root, "claude-projects");
+    const codexSessionsDir = join(root, "codex-sessions");
+    const brainDir = join(root, "brain");
+    mkdirSync(join(workspaceDir, ".peekfeed"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const claudePath = writeJsonl(
+      join(claudeProjectsDir, "proj", "claude.jsonl"),
+      20_000,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+    const codexPath = writeJsonl(
+      join(codexSessionsDir, "2026", "rollout.jsonl"),
+      30_000,
+      { type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+    );
+    const genericPath = writeJsonl(
+      join(workspaceDir, ".peekfeed", "local.jsonl"),
+      25_000,
+      { id: "1", ts: 1, kind: "message", role: "assistant", text: "ok" },
+    );
+    const antigravityPath = join(brainDir, "agy.jsonl");
+    writeFileSync(antigravityPath, planner({ cwd: workspaceDir }));
+
+    const brokenCases: Array<{ name: string; setup: (configDir: string) => void }> = [
+      {
+        name: "corrupted JSON",
+        setup: (configDir) => {
+          writeConsentStoreFile(configDir, "{not valid json");
+        },
+      },
+      {
+        name: "permissive file mode 0644",
+        setup: (configDir) => {
+          writeConsentStoreFile(configDir, "[]\n", 0o644);
+        },
+      },
+      {
+        name: "symlinked consents.json",
+        setup: (configDir) => {
+          mkdirSync(configDir, { recursive: true, mode: 0o700 });
+          chmodSync(configDir, 0o700);
+          const target = join(root, "symlink-target-consents.json");
+          writeFileSync(target, "[]\n", { mode: 0o600 });
+          symlinkSync(target, join(configDir, "consents.json"), "file");
+        },
+      },
+    ];
+
+    for (const [index, broken] of brokenCases.entries()) {
+      const configDir = join(root, `broken-config-${index}`);
+      broken.setup(configDir);
+      const consentStore = new DirectoryConsentStore({ configDir });
+
+      const discovered = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir,
+        codexSessionsDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+      });
+      expect(discovered.map((session) => session.sourceLocation).sort()).toEqual(
+        [claudePath, codexPath, genericPath].sort(),
+      );
+      expect(discovered.some((session) => session.agent === "antigravity")).toBe(false);
+
+      const resolvedLocal = await resolveExplicitSourcePath(genericPath, { workspaceDir, consentStore });
+      expect(resolvedLocal).toMatchObject({
+        agent: "generic",
+        matchesWorkspace: true,
+        resolvable: true,
+        sourceLocation: genericPath,
+      });
+
+      await expect(resolveExplicitSourcePath(antigravityPath, { workspaceDir, consentStore }))
+        .rejects.toThrow(/consent/i);
+    }
+  });
+
+  test("falls back from empty or non-absolute cwd to valid absolute projectPath", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const foreignDir = join(root, "foreign");
+    const claudeProjectsDir = join(root, "claude-projects");
+    const codexSessionsDir = join(root, "codex-sessions");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(foreignDir, { recursive: true });
+
+    const claudeEmptyCwd = writeJsonl(
+      join(claudeProjectsDir, "proj", "empty-cwd.jsonl"),
+      50_000,
+      { type: "assistant", cwd: "", projectPath: workspaceDir, gitBranch: "main" },
+    );
+    const claudeRelativeCwd = writeJsonl(
+      join(claudeProjectsDir, "proj", "relative-cwd.jsonl"),
+      40_000,
+      { type: "assistant", cwd: "relative/dir", projectPath: workspaceDir },
+    );
+    const claudePrefersValidCwd = writeJsonl(
+      join(claudeProjectsDir, "proj", "valid-cwd.jsonl"),
+      30_000,
+      { type: "assistant", cwd: workspaceDir, projectPath: foreignDir },
+    );
+    const claudeSecondLineFallback = writeJsonl(
+      join(claudeProjectsDir, "proj", "second-line.jsonl"),
+      20_000,
+      { type: "assistant", cwd: "", projectPath: "still-relative" },
+      { type: "assistant", projectPath: workspaceDir },
+    );
+    const codexEmptyCwd = writeJsonl(
+      join(codexSessionsDir, "2026", "rollout-empty-cwd.jsonl"),
+      45_000,
+      { type: "session_meta", payload: { cwd: "", projectPath: workspaceDir, git: { branch: "dev" } } },
+    );
+
+    const sessions = await discoverSessions({
+      workspaceDir,
+      claudeProjectsDir,
+      codexSessionsDir,
+      includeDefaultAgentDirs: false,
+    });
+    const byPath = new Map(sessions.map((session) => [session.sourceLocation, session]));
+
+    for (const path of [
+      claudeEmptyCwd,
+      claudeRelativeCwd,
+      claudePrefersValidCwd,
+      claudeSecondLineFallback,
+      codexEmptyCwd,
+    ]) {
+      expect(byPath.get(path)).toMatchObject({
+        matchesWorkspace: true,
+        resolvable: true,
+        resolvedWorkspaceDir: workspaceDir,
+      });
+    }
+    expect(byPath.get(codexEmptyCwd)?.branch).toBe("dev");
+  });
+
+  test("normalizes non-finite and negative limits in discoverSessions", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const genericDir = join(workspaceDir, ".peekfeed");
+    mkdirSync(genericDir, { recursive: true });
+
+    for (let i = 0; i < 35; i++) {
+      writeJsonl(
+        join(genericDir, `session-${String(i).padStart(2, "0")}.jsonl`),
+        10_000 + i * 1_000,
+        { id: `msg-${i}`, ts: i, kind: "message", role: "assistant", text: `line ${i}` },
+      );
+    }
+
+    const base = { workspaceDir, includeDefaultAgentDirs: false };
+    expect(await discoverSessions(base)).toHaveLength(30);
+    expect(await discoverSessions({ ...base, limit: Number.NaN })).toHaveLength(30);
+    expect(await discoverSessions({ ...base, limit: Number.POSITIVE_INFINITY })).toHaveLength(35);
+    expect(await discoverSessions({ ...base, limit: 2.9 })).toHaveLength(2);
+    expect(await discoverSessions({ ...base, limit: 0 })).toHaveLength(0);
+    expect(await discoverSessions({ ...base, limit: -5 })).toHaveLength(0);
+    expect(await discoverSessions({ ...base, limit: Number.NEGATIVE_INFINITY })).toHaveLength(0);
+  });
+
+  test("normalizes NaN, negative, and infinite windowMs in analyzeDiscoveredSessions", () => {
+    const mk = (id: string, updatedAt: number): DiscoveredSession => ({
+      id,
+      agent: "generic",
+      sessionId: id,
+      title: id,
+      sourceLocation: `${id}.jsonl`,
+      updatedAt,
+      matchesWorkspace: true,
+      resolvable: true,
+    });
+
+    const newest = mk("newest", 1_000_000);
+    const withinDefault = mk("within-default", newest.updatedAt - 60_000);
+    const older = mk("older", newest.updatedAt - 600_000);
+    const tied = mk("tied", newest.updatedAt);
+
+    // NaN falls back to default 5 minute window.
+    expect(analyzeDiscoveredSessions([withinDefault, newest], Number.NaN)).toMatchObject({
+      ambiguous: true,
+      focusId: null,
+      ambiguousIds: ["newest", "within-default"],
+    });
+    expect(analyzeDiscoveredSessions([older, newest], Number.NaN)).toMatchObject({
+      ambiguous: false,
+      focusId: "newest",
+      ambiguousIds: [],
+    });
+
+    // Negative finite and -Infinity clamp to 0: distinct timestamps focus on newest, tied timestamps stay ambiguous.
+    for (const neg of [-100, Number.NEGATIVE_INFINITY, 0]) {
+      expect(analyzeDiscoveredSessions([withinDefault, newest], neg)).toMatchObject({
+        ambiguous: false,
+        focusId: "newest",
+        ambiguousIds: [],
+      });
+      expect(analyzeDiscoveredSessions([tied, newest], neg)).toMatchObject({
+        ambiguous: true,
+        focusId: null,
+      });
+    }
+
+    // +Infinity acts as an unbounded window.
+    expect(analyzeDiscoveredSessions([older, newest], Number.POSITIVE_INFINITY)).toMatchObject({
+      ambiguous: true,
+      focusId: null,
+      ambiguousIds: ["newest", "older"],
+    });
+  });
+});
+
+describe("consents.ts hardening", () => {
+  test("rejects symlink traversal with .. segments while allowing clean non-symlink .. and trailing slashes", () => {
+    const root = fixture();
+    const configDir = join(root, "config", "peekfeed");
+    const real = join(root, "real");
+    const other = join(root, "other");
+    const sub = join(root, "sub");
+    const link = join(root, "link");
+    const dangling = join(root, "dangling");
+    mkdirSync(real);
+    mkdirSync(other);
+    mkdirSync(sub);
+    symlinkSync(other, link, "dir");
+    symlinkSync(join(root, "does-not-exist"), dangling, "dir");
+
+    const store = new DirectoryConsentStore({ configDir });
+
+    expect(() => store.grant("antigravity", `${link}/../real`)).toThrow(/symlink/i);
+    expect(() => store.grant("antigravity", `${link}/..`)).toThrow(/symlink/i);
+    expect(() => store.grant("antigravity", `${dangling}/../real`)).toThrow(/symlink/i);
+    expect(() => store.grant("antigravity", "")).toThrow(/directory|symlink/i);
+
+    // Legitimate grants for real and root must not validate paths traversing through symlinks.
+    const realGrant = store.grant("antigravity", `${sub}/../real/`);
+    expect(realGrant.realpath).toBe(real);
+    expect(store.hasValidConsent("antigravity", real)).toBe(true);
+    expect(store.hasValidConsent("antigravity", `${sub}/../real`)).toBe(true);
+    expect(store.hasValidConsent("antigravity", `${link}/../real`)).toBe(false);
+
+    store.grant("antigravity", root);
+    expect(store.hasValidConsent("antigravity", `${link}/..`)).toBe(false);
+
+    // Relative path checks against cwd.
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(root);
+      expect(() => store.grant("antigravity", "link/../real")).toThrow(/symlink/i);
+      expect(store.hasValidConsent("antigravity", "link/../real")).toBe(false);
+      expect(store.hasValidConsent("antigravity", "sub/../real")).toBe(true);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  test("rejects empty/whitespace configDir and symlinked homedir agent-config bypasses", () => {
+    expect(() => new DirectoryConsentStore({ configDir: "" })).toThrow(/non-empty/i);
+    expect(() => new DirectoryConsentStore({ configDir: "   \t\n " })).toThrow(/non-empty/i);
+
+    const root = fixture();
+    const realHome = join(root, "real-home");
+    const linkHome = join(root, "link-home");
+    mkdirSync(realHome);
+    symlinkSync(realHome, linkHome, "dir");
+
+    const consentsModule = fileURLToPath(new URL("../src/adapters/consents.ts", import.meta.url));
+    const probe = (homeValue: string, configDir: string) => {
+      const script = [
+        `import { DirectoryConsentStore } from ${JSON.stringify(consentsModule)};`,
+        `try {`,
+        `  const store = new DirectoryConsentStore({ configDir: process.env.TEST_CONFIG_DIR });`,
+        `  console.log(JSON.stringify({ ok: true, count: store.list().length }));`,
+        `} catch (error) {`,
+        `  console.log(JSON.stringify({ ok: false, message: error instanceof Error ? error.message : String(error) }));`,
+        `}`,
+      ].join("\n");
+      const result = spawnSync(process.execPath, ["-e", script], {
+        env: { ...process.env, HOME: homeValue, TEST_CONFIG_DIR: configDir },
+        encoding: "utf8",
+      });
+      expect(result.status).toBe(0);
+      return JSON.parse(result.stdout.trim()) as { ok: boolean; message?: string; count?: number };
+    };
+
+    // Case 1: HOME goes through a symlink, configDir uses canonical realpath (or symlinked path).
+    for (const agentDir of [".claude", ".codex", ".gemini", ".antigravity", ".t3"]) {
+      const viaReal = probe(linkHome, join(realHome, agentDir, "peekfeed"));
+      expect(viaReal.ok).toBe(false);
+      expect(viaReal.message).toMatch(/agent config/i);
+
+      const viaLink = probe(linkHome, join(linkHome, agentDir, "peekfeed"));
+      expect(viaLink.ok).toBe(false);
+      expect(viaLink.message).toMatch(/agent config/i);
+    }
+
+    // Case 2: HOME is canonical realpath, configDir goes through symlink to HOME (or canonical path).
+    for (const agentDir of [".claude", ".codex", ".gemini", ".antigravity", ".t3"]) {
+      const viaLink = probe(realHome, join(linkHome, agentDir, "peekfeed"));
+      expect(viaLink.ok).toBe(false);
+      expect(viaLink.message).toMatch(/agent config/i);
+
+      const viaReal = probe(realHome, join(realHome, agentDir));
+      expect(viaReal.ok).toBe(false);
+      expect(viaReal.message).toMatch(/agent config/i);
+    }
+
+    // Outside agent config dirs still works.
+    expect(probe(realHome, join(realHome, ".config", "peekfeed"))).toEqual({ ok: true, count: 0 });
+    expect(probe(linkHome, join(realHome, ".config", "peekfeed"))).toEqual({ ok: true, count: 0 });
+  });
+
+  test("validates agent at runtime in grant() and cleans up all duplicate entries for a realpath", () => {
+    const root = fixture();
+    const configDir = join(root, "config", "peekfeed");
+    const brain = join(root, "brain");
+    const otherBrain = join(root, "other-brain");
+    mkdirSync(brain);
+    mkdirSync(otherBrain);
+
+    const store = new DirectoryConsentStore({ configDir });
+    const invalidAgent = "claude" as unknown as "antigravity";
+    expect(() => store.grant(invalidAgent, brain)).toThrow(/Unsupported consent agent/);
+    expect(store.hasValidConsent(invalidAgent, brain)).toBe(false);
+    // Store remains unbricked and empty.
+    expect(store.list()).toEqual([]);
+
+    const otherGrant = store.grant("antigravity", otherBrain);
+    const brainStat = lstatSync(brain);
+
+    // Seed two stale duplicates for `brain` alongside `otherGrant`.
+    const staleDupes: DirectoryConsent[] = [
+      otherGrant,
+      { id: "stale-1", agent: "antigravity", realpath: brain, dev: brainStat.dev + 1, ino: brainStat.ino + 1, grantedAt: 100 },
+      { id: "stale-2", agent: "antigravity", realpath: brain, dev: brainStat.dev + 2, ino: brainStat.ino + 2, grantedAt: 200 },
+    ];
+    writeConsentStoreFile(configDir, JSON.stringify(staleDupes) + "\n");
+
+    const freshGrant = store.grant("antigravity", brain);
+    expect(store.list()).toEqual([otherGrant, freshGrant]);
+
+    // Seed one stale duplicate plus the matching grant -> grant() still deduplicates the stale entry.
+    writeConsentStoreFile(
+      configDir,
+      JSON.stringify([
+        otherGrant,
+        { id: "stale-3", agent: "antigravity", realpath: brain, dev: brainStat.dev + 3, ino: brainStat.ino + 3, grantedAt: 300 },
+        freshGrant,
+      ]) + "\n",
+    );
+    const kept = store.grant("antigravity", brain);
+    expect(kept).toEqual(freshGrant);
+    expect(store.list()).toEqual([otherGrant, freshGrant]);
+    expect(lstatSync(join(configDir, "consents.json")).mode & 0o777).toBe(0o600);
+  });
+
+  test("enforces strict schema validation and maximum file size in list()", () => {
+    const root = fixture();
+    const brain = join(root, "brain");
+    mkdirSync(brain);
+    const { dev, ino } = lstatSync(brain);
+
+    const invalidEntries: unknown[] = [
+      { id: "", agent: "antigravity", realpath: brain, dev, ino, grantedAt: 1 },
+      { id: "   ", agent: "antigravity", realpath: brain, dev, ino, grantedAt: 1 },
+      { id: "trailing-sep", agent: "antigravity", realpath: `${brain}/`, dev, ino, grantedAt: 1 },
+      { id: "unnormalized", agent: "antigravity", realpath: `${root}/sub/../brain`, dev, ino, grantedAt: 1 },
+      { id: "relative", agent: "antigravity", realpath: "brain", dev, ino, grantedAt: 1 },
+      { id: "neg-dev", agent: "antigravity", realpath: brain, dev: -1, ino, grantedAt: 1 },
+      { id: "neg-ino", agent: "antigravity", realpath: brain, dev, ino: -1, grantedAt: 1 },
+      { id: "unsafe-dev", agent: "antigravity", realpath: brain, dev: Number.MAX_SAFE_INTEGER + 2, ino, grantedAt: 1 },
+      { id: "float-ino", agent: "antigravity", realpath: brain, dev, ino: 1.5, grantedAt: 1 },
+    ];
+
+    for (const [index, entry] of invalidEntries.entries()) {
+      const configDir = join(root, `invalid-schema-${index}`);
+      writeConsentStoreFile(configDir, JSON.stringify([entry]) + "\n");
+      const store = new DirectoryConsentStore({ configDir });
+      expect(() => store.list()).toThrow(/Invalid consent store/);
+    }
+
+    // Oversized consents.json is rejected before loading unbounded memory.
+    const oversizedConfigDir = join(root, "oversized-config");
+    const oversizedPayload = "[" + " ".repeat(1024 * 1024 + 16) + "]";
+    writeConsentStoreFile(oversizedConfigDir, oversizedPayload);
+    const oversizedStore = new DirectoryConsentStore({ configDir: oversizedConfigDir });
+    expect(() => oversizedStore.list()).toThrow(/exceeds maximum size/i);
+  });
+});

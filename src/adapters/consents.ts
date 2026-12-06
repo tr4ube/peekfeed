@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
-  chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats,
+  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+
+const AGENT_CONFIG_DIRS = [".claude", ".codex", ".gemini", ".antigravity", ".t3"] as const;
+const MAX_CONSENT_STORE_BYTES = 1024 * 1024;
 
 export interface DirectoryConsent {
   id: string;
@@ -24,19 +27,81 @@ function missing(error: unknown): boolean {
 }
 
 function directoryIdentity(rawDir: string): { path: string; stat: Stats } {
-  // A trailing separator would cause lstat to follow a final directory symlink.
-  const root = parse(rawDir).root;
-  let supplied = rawDir;
-  while (supplied.length > root.length && supplied.endsWith(sep)) supplied = supplied.slice(0, -1);
-  const stat = lstatSync(supplied);
+  if (typeof rawDir !== "string" || rawDir.length === 0) {
+    throw new Error("Consent requires a directory without a symlink");
+  }
+  let current: string;
+  let remainder: string;
+  if (isAbsolute(rawDir)) {
+    const { root } = parse(rawDir);
+    current = root;
+    remainder = rawDir.slice(root.length);
+  } else {
+    const cwd = process.cwd();
+    if (realpathSync.native(cwd) !== cwd) {
+      throw new Error("Consent directory must not pass through a symlink");
+    }
+    current = cwd;
+    remainder = rawDir;
+  }
+
+  let stat = lstatSync(current);
+  if (stat.isSymbolicLink()) throw new Error("Consent directory must not pass through a symlink");
   if (!stat.isDirectory()) throw new Error("Consent requires a directory without a symlink");
-  const path = realpathSync.native(supplied);
-  if (path !== resolve(supplied)) throw new Error("Consent directory must not pass through a symlink");
-  const current = lstatSync(path);
-  if (!current.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino) {
+
+  const segments = (sep === "\\" ? remainder.split(/[\\/]/) : remainder.split(sep)).filter(Boolean);
+  for (const segment of segments) {
+    if (segment === ".") continue;
+    current = segment === ".." ? dirname(current) : join(current, segment);
+    stat = lstatSync(current);
+    if (stat.isSymbolicLink()) throw new Error("Consent directory must not pass through a symlink");
+    if (!stat.isDirectory()) throw new Error("Consent requires a directory without a symlink");
+  }
+
+  const resolved = resolve(rawDir);
+  const path = realpathSync.native(current);
+  if (path !== current || path !== resolved) {
+    throw new Error("Consent directory must not pass through a symlink");
+  }
+  const verified = lstatSync(path);
+  if (!verified.isDirectory() || verified.dev !== stat.dev || verified.ino !== stat.ino) {
     throw new Error("Consent directory changed during verification");
   }
   return { path, stat };
+}
+
+function tryCanonicalizePath(target: string): string | undefined {
+  const resolved = resolve(target);
+  const tail: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      return join(realpathSync.native(cursor), ...tail);
+    } catch (error) {
+      if (!missing(error)) return undefined;
+      const parent = dirname(cursor);
+      if (parent === cursor) return undefined;
+      tail.unshift(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function readBoundedUtf8(fd: number, maxBytes: number): string {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const scratch = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
+  while (true) {
+    const remaining = maxBytes + 1 - total;
+    const bytesRead = readSync(fd, scratch, 0, Math.min(scratch.length, remaining), null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw new Error(`Consent store exceeds maximum size of ${maxBytes} bytes`);
+    }
+    chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 function checkedConfigDir(path: string, create: boolean): Stats | undefined {
@@ -60,12 +125,24 @@ function checkedConfigDir(path: string, create: boolean): Stats | undefined {
   return stat;
 }
 
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isNormalizedAbsolutePath(path: string): boolean {
+  if (!isAbsolute(path) || resolve(path) !== path) return false;
+  const { root } = parse(path);
+  return path.length === root.length || !path.endsWith(sep);
+}
+
 function isDirectoryConsent(value: unknown): value is DirectoryConsent {
   if (!value || typeof value !== "object") return false;
   const grant = value as Partial<DirectoryConsent>;
-  return typeof grant.id === "string" && grant.agent === "antigravity" &&
-    typeof grant.realpath === "string" && isAbsolute(grant.realpath) &&
-    Number.isInteger(grant.dev) && Number.isInteger(grant.ino) && Number.isFinite(grant.grantedAt);
+  return typeof grant.id === "string" && grant.id.trim().length > 0 &&
+    grant.agent === "antigravity" &&
+    typeof grant.realpath === "string" && isNormalizedAbsolutePath(grant.realpath) &&
+    isNonNegativeSafeInteger(grant.dev) && isNonNegativeSafeInteger(grant.ino) &&
+    typeof grant.grantedAt === "number" && Number.isFinite(grant.grantedAt);
 }
 
 export class DirectoryConsentStore {
@@ -73,12 +150,32 @@ export class DirectoryConsentStore {
   private readonly filePath: string;
 
   constructor(options: ConsentStoreOptions = {}) {
+    if (options.configDir !== undefined && (typeof options.configDir !== "string" || options.configDir.trim().length === 0)) {
+      throw new Error("Consent configDir must be a non-empty path");
+    }
     const xdg = process.env.XDG_CONFIG_HOME;
     this.configDir = resolve(options.configDir ?? join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".config"), "peekfeed"));
-    for (const name of [".claude", ".codex", ".gemini", ".antigravity", ".t3"]) {
-      const rel = relative(join(homedir(), name), this.configDir);
-      if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
-        throw new Error("Consent config must be outside agent config directories");
+
+    const home = homedir();
+    const homeRoots = new Set<string>([resolve(home)]);
+    try {
+      homeRoots.add(realpathSync.native(home));
+    } catch {
+      // Ignore if homedir does not exist or cannot be canonicalized.
+    }
+    const configCandidates = new Set<string>([this.configDir]);
+    const canonicalConfigDir = tryCanonicalizePath(this.configDir);
+    if (canonicalConfigDir !== undefined) configCandidates.add(canonicalConfigDir);
+
+    for (const homeRoot of homeRoots) {
+      for (const name of AGENT_CONFIG_DIRS) {
+        const agentDir = join(homeRoot, name);
+        for (const candidate of configCandidates) {
+          const rel = relative(agentDir, candidate);
+          if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+            throw new Error("Consent config must be outside agent config directories");
+          }
+        }
       }
     }
     this.filePath = join(this.configDir, "consents.json");
@@ -106,7 +203,10 @@ export class DirectoryConsentStore {
       if ((config.mode & 0o777) !== 0o700 || (opened.mode & 0o777) !== 0o600) {
         throw new Error("Consent store requires directory mode 0700 and file mode 0600");
       }
-      const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
+      if (opened.size > MAX_CONSENT_STORE_BYTES) {
+        throw new Error(`Consent store exceeds maximum size of ${MAX_CONSENT_STORE_BYTES} bytes`);
+      }
+      const parsed: unknown = JSON.parse(readBoundedUtf8(fd, MAX_CONSENT_STORE_BYTES));
       if (!Array.isArray(parsed) || !parsed.every(isDirectoryConsent)) {
         throw new Error("Invalid consent store");
       }
@@ -117,14 +217,23 @@ export class DirectoryConsentStore {
   }
 
   grant(agent: "antigravity", rawDir: string): DirectoryConsent {
+    if (agent !== "antigravity") {
+      throw new Error(`Unsupported consent agent: ${String(agent)}`);
+    }
     const { path, stat } = directoryIdentity(rawDir);
     const grants = this.list();
-    const existing = grants.find((grant) => grant.agent === agent && grant.realpath === path);
-    if (existing?.dev === stat.dev && existing.ino === stat.ino) return existing;
+    const matching = grants.filter((grant) => grant.agent === agent && grant.realpath === path);
+    const existing = matching.find((grant) => grant.dev === stat.dev && grant.ino === stat.ino);
+    if (existing && matching.length === 1) return existing;
+    const remaining = grants.filter((entry) => !(entry.agent === agent && entry.realpath === path));
+    if (existing) {
+      this.persist([...remaining, existing]);
+      return existing;
+    }
     const grant: DirectoryConsent = {
       id: randomUUID(), agent, realpath: path, dev: stat.dev, ino: stat.ino, grantedAt: Date.now(),
     };
-    this.persist([...grants.filter((entry) => entry !== existing), grant]);
+    this.persist([...remaining, grant]);
     return grant;
   }
 
@@ -136,6 +245,7 @@ export class DirectoryConsentStore {
   }
 
   hasValidConsent(agent: "antigravity", dir: string): boolean {
+    if (agent !== "antigravity") return false;
     try {
       const { path, stat } = directoryIdentity(dir);
       return this.list().some((grant) =>
@@ -154,8 +264,8 @@ export class DirectoryConsentStore {
       const temporaryFile = join(temporaryDir, "consents.json");
       const fd = openSync(temporaryFile, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
       try {
+        fchmodSync(fd, 0o600);
         writeFileSync(fd, JSON.stringify(grants) + "\n");
-        chmodSync(temporaryFile, 0o600);
       } finally {
         closeSync(fd);
       }
