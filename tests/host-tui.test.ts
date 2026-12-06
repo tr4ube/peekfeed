@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
-import { formatBindAnnouncement } from "../src/cli.ts";
+import {
+  formatBindAnnouncement,
+  formatWatchEventLine,
+  isValidWatchSeq,
+} from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "../src/tui/host-tui.ts";
 
@@ -352,6 +357,180 @@ describe("CLI bind announcement sanitization", () => {
         // already exited
       }
       rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("CLI watch event formatting and sanitization", () => {
+  test("validates watch seq and strips ANSI/C1/control escapes from untrusted watch events", () => {
+    expect(isValidWatchSeq(0)).toBe(true);
+    expect(isValidWatchSeq(42)).toBe(true);
+    expect(isValidWatchSeq(-1)).toBe(false);
+    expect(isValidWatchSeq(1.5)).toBe(false);
+    expect(isValidWatchSeq(Number.NaN)).toBe(false);
+    expect(isValidWatchSeq(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isValidWatchSeq(Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+    expect(isValidWatchSeq("\x1b[31m99\x1b[0m")).toBe(false);
+
+    const validLine = formatWatchEventLine({
+      seq: 5,
+      ts: 1_700_000_000_000,
+      kind: "chat",
+      payload: { role: "assistant", text: "ok" },
+    });
+    expect(validLine).toBe('[22:13:20] #5 (chat) {"role":"assistant","text":"ok"}');
+
+    const maliciousSeqLine = formatWatchEventLine({
+      seq: "\x1b]0;SpoofedWatchTitle\x07\x1b[31m99\x1b[0m\r\nFAKE",
+      ts: "not-a-timestamp",
+      kind: "\x1b[31mchat\x9b0m",
+      payload: { text: "\x9d0;SpoofedPayload\x9chello\x9b2J" },
+    });
+    expect(maliciousSeqLine).toBe('[--:--:--] #99 FAKE (chat) {"text":"hello"}');
+    expect(maliciousSeqLine).not.toContain("SpoofedWatchTitle");
+    expect(maliciousSeqLine).not.toContain("SpoofedPayload");
+    expect(maliciousSeqLine).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+
+    const invalidTypesLine = formatWatchEventLine({
+      seq: -5,
+      ts: 1e20,
+      kind: null,
+      payload: undefined,
+    });
+    expect(invalidTypesLine).toBe("[--:--:--] #? (unknown) null");
+    expect(invalidTypesLine).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+
+    const ansiOnlySeqLine = formatWatchEventLine({
+      seq: "\x1b[31m\x1b[0m",
+      ts: Number.NaN,
+      kind: "\x1b[2J",
+      payload: {},
+    });
+    expect(ansiOnlySeqLine).toBe("[--:--:--] #? (unknown) {}");
+    expect(ansiOnlySeqLine).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+  });
+
+  test("peekfeed watch strips ANSI escapes from malicious string ev.seq and does not corrupt cursor", async () => {
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const seenAfterSeqs: string[] = [];
+    let pollCount = 0;
+
+    const server: Server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "POST" && url.pathname === "/api/knock") {
+        res.end(JSON.stringify({ guestId: "g-1", guestToken: "tok-synthetic", state: "approved" }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/stream/events") {
+        pollCount += 1;
+        seenAfterSeqs.push(url.searchParams.get("afterSeq") ?? "");
+        if (pollCount === 1) {
+          res.end(
+            JSON.stringify({
+              events: [
+                {
+                  seq: 2,
+                  ts: 1_700_000_000_000,
+                  kind: "chat",
+                  payload: { text: "first" },
+                },
+                {
+                  seq: "\x1b]0;EvilWatchTitle\x07\x1b[31m99\x1b[0m",
+                  ts: "invalid-ts",
+                  kind: "chat\x9b31m",
+                  payload: { text: "\x9d0;EvilPayload\x9chello\x9b2J" },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (pollCount === 2) {
+          res.end(
+            JSON.stringify({
+              events: [
+                {
+                  seq: 5,
+                  ts: 1_700_000_001_000,
+                  kind: "chat",
+                  payload: { text: "safe" },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.end(JSON.stringify({ events: [] }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const proc = Bun.spawn(["bun", "run", cliPath, "watch", baseUrl], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    let stdoutText = "";
+    let stderrText = "";
+
+    const readStream = async (
+      stream: ReadableStream<Uint8Array>,
+      onChunk: (chunk: string) => void,
+    ) => {
+      const decoder = new TextDecoder();
+      const reader = stream.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          onChunk(decoder.decode(value, { stream: true }));
+        }
+        const tail = decoder.decode();
+        if (tail) onChunk(tail);
+      } finally {
+        reader.releaseLock();
+      }
+    };
+
+    try {
+      const stdoutPump = readStream(proc.stdout, (chunk) => {
+        stdoutText += chunk;
+      });
+      const stderrPump = readStream(proc.stderr, (chunk) => {
+        stderrText += chunk;
+      });
+
+      const deadline = Date.now() + 8_000;
+      while (!stdoutText.includes('#5 (chat) {"text":"safe"}') && Date.now() < deadline) {
+        await Bun.sleep(50);
+      }
+
+      proc.kill("SIGTERM");
+      await Promise.allSettled([proc.exited, stdoutPump, stderrPump]);
+
+      expect(seenAfterSeqs.slice(0, 2)).toEqual(["0", "2"]);
+      expect(stdoutText).toContain('[22:13:20] #2 (chat) {"text":"first"}');
+      expect(stdoutText).toContain('[--:--:--] #99 (chat) {"text":"hello"}');
+      expect(stdoutText).toContain('[22:13:21] #5 (chat) {"text":"safe"}');
+      expect(stdoutText).not.toContain("EvilWatchTitle");
+      expect(stdoutText).not.toContain("EvilPayload");
+      expect(stdoutText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+      expect(stderrText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+    } finally {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
   });
 });

@@ -58,6 +58,46 @@ export function formatBindAnnouncement(bound: { agent: string; title: string }):
   return `[peekfeed] Bound to ${safeAgent} session: ${safeTitle}`;
 }
 
+export function isValidWatchSeq(seq: unknown): seq is number {
+  return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0;
+}
+
+function formatWatchTimestamp(ts: unknown): string {
+  if (typeof ts === "number" && Number.isFinite(ts)) {
+    const date = new Date(ts);
+    if (!Number.isNaN(date.getTime())) {
+      const iso = date.toISOString();
+      const tIdx = iso.indexOf("T");
+      if (tIdx !== -1) {
+        return iso.slice(tIdx + 1, tIdx + 9);
+      }
+    }
+  }
+  return "--:--:--";
+}
+
+export function formatWatchEventLine(ev: unknown): string {
+  const record = ev && typeof ev === "object" ? (ev as Record<string, unknown>) : {};
+  const time = sanitizeTerminalText(formatWatchTimestamp(record.ts));
+  const seq = isValidWatchSeq(record.seq)
+    ? String(record.seq)
+    : typeof record.seq === "string"
+      ? sanitizeTerminalText(record.seq).trim() || "?"
+      : "?";
+  const kind =
+    typeof record.kind === "string"
+      ? sanitizeTerminalText(record.kind).trim() || "unknown"
+      : "unknown";
+  let rawPayload: string;
+  try {
+    rawPayload = JSON.stringify(record.payload) ?? "null";
+  } catch {
+    rawPayload = "[unserializable]";
+  }
+  const payload = sanitizeTerminalText(rawPayload);
+  return sanitizeTerminalText(`[${time}] #${seq} (${kind}) ${payload}`);
+}
+
 export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TTL_MS): number {
   if (!input) {
     return fallback;
@@ -881,15 +921,14 @@ async function runWatch(
 
   while (true) {
     const events = await client.getRecentEvents({ afterSeq: cursor, limit: 50 });
-    for (const ev of events) {
-      cursor = ev.seq;
+    for (const ev of Array.isArray(events) ? events : []) {
+      if (ev && typeof ev === "object" && isValidWatchSeq(ev.seq) && ev.seq > cursor) {
+        cursor = ev.seq;
+      }
       if (asJson) {
         console.log(JSON.stringify(ev));
       } else {
-        const time = new Date(ev.ts).toISOString().slice(11, 19);
-        console.log(
-          `[${time}] #${ev.seq} (${sanitizeTerminalText(ev.kind)}) ${sanitizeTerminalText(JSON.stringify(ev.payload))}`,
-        );
+        console.log(formatWatchEventLine(ev));
       }
     }
     await new Promise((r) => setTimeout(r, 1000));
