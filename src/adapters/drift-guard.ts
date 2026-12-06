@@ -44,6 +44,14 @@ function escapesRelativeRoot(path: string): boolean {
   return false;
 }
 
+function isUnsafeOrCrossPlatformPath(path: string): boolean {
+  if (path === "" || path.includes("\0")) return true;
+  if (sep === "/" && (/^[A-Za-z]:/.test(path) || path.startsWith("\\") || /^\/\/[^/]/.test(path))) {
+    return true;
+  }
+  return false;
+}
+
 export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
@@ -55,9 +63,17 @@ export function verifyEventWorkspaceContainment(
   let paths = [event.context?.repoPath, event.context?.sourcePath, ...(event.context?.extraPaths ?? [])];
   if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
   if (event.kind === "subagent_event" && event.touchedFiles) paths = paths.concat(event.touchedFiles);
+  if (event.kind === "message" && event.attachments) {
+    for (const att of event.attachments) {
+      if (att.sourcePath !== undefined) paths.push(att.sourcePath);
+    }
+  }
 
   for (const path of paths) {
     if (path === undefined) continue;
+    if (isUnsafeOrCrossPlatformPath(path)) {
+      return { allowed: false, reason: "workspace_drift", offendingPath: path };
+    }
     try {
       const absolute = isAbsolute(path);
       // Preserve intermediate symlinks and dot segments for the filesystem lookup.

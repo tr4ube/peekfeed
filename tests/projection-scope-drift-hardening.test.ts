@@ -1,0 +1,607 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, sep } from "node:path";
+import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
+import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent, type RawMessageEvent, type StreamScope } from "../src/core/model.ts";
+import { evaluateScope, sliceEventsForScope } from "../src/core/scope.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
+
+const tempDirs: string[] = [];
+
+function createFixtureDir(): string {
+  const dir = mkdtempSync(join(realpathSync(import.meta.dir), ".proj-scope-drift-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("RedactionPipeline speaker.id and toolName redaction", () => {
+  const envLiteral = "SYNTHETIC_ENV_LITERAL_999";
+  const apiKey = "sk-proj-syntheticDummyKey1234567890";
+  const pipeline = new RedactionPipeline({
+    envLiterals: [envLiteral],
+    workspaceRoot: "/work/demo-repo",
+  });
+
+  test("preserves normal non-secret and undefined speaker.id values unchanged", () => {
+    for (const id of ["user-1", "bot_42", undefined]) {
+      const msg: RawMessageEvent = {
+        id: `m-${id ?? "none"}`,
+        ts: 100,
+        kind: "message",
+        role: "user",
+        speaker: { name: "alice", kind: "human", id },
+        text: "Hello team",
+      };
+      const result = pipeline.project(msg, 1, DEFAULT_DISCLOSURE_CONFIG);
+      expect(result.status).toBe("emitted");
+      if (result.status !== "emitted" || result.event.kind !== "chat") {
+        throw new Error("Expected chat event");
+      }
+      expect(result.event.payload.speaker.id).toBe(id);
+      expect(result.event.redactions.count).toBe(0);
+    }
+  });
+
+  test("redacts PII, env literals, secrets, and local paths in speaker.id and counts redactions", () => {
+    const cases: Array<{
+      label: string;
+      id: string;
+      expected: string;
+      category: string;
+    }> = [
+      {
+        label: "email",
+        id: "alice.example@example.test",
+        expected: "[REDACTED:EMAIL]",
+        category: "pii_email",
+      },
+      {
+        label: "phone",
+        id: "+1-555-234-5678",
+        expected: "[REDACTED:PHONE]",
+        category: "pii_phone",
+      },
+      {
+        label: "env literal",
+        id: `bot-${envLiteral}`,
+        expected: "bot-[REDACTED:ENV]",
+        category: "env_literal",
+      },
+      {
+        label: "api key",
+        id: apiKey,
+        expected: "[REDACTED:API_KEY]",
+        category: "api_key",
+      },
+      {
+        label: "bearer token",
+        id: "Bearer SyntheticToken987654321",
+        expected: "Bearer [REDACTED:BEARER]",
+        category: "bearer_token",
+      },
+      {
+        label: "local home path",
+        id: "/home/alice/sessions/bot-1",
+        expected: "[REDACTED:HOME]/sessions/bot-1",
+        category: "local_path",
+      },
+    ];
+
+    for (const tc of cases) {
+      const msg: RawMessageEvent = {
+        id: `m-${tc.label}`,
+        ts: 200,
+        kind: "message",
+        role: "assistant",
+        speaker: { name: "helper", kind: "bot", id: tc.id },
+        text: "Status ok",
+      };
+      const result = pipeline.project(msg, 1, DEFAULT_DISCLOSURE_CONFIG);
+      expect(result.status).toBe("emitted");
+      if (result.status !== "emitted" || result.event.kind !== "chat") {
+        throw new Error("Expected chat event");
+      }
+      expect(result.event.payload.speaker.id).toBe(tc.expected);
+      expect(result.event.redactions.count).toBeGreaterThanOrEqual(1);
+      expect(result.event.redactions.categories).toContain(tc.category);
+    }
+  });
+
+  test("respects disclosure.redactPii for speaker.id while still redacting secrets", () => {
+    const msg: RawMessageEvent = {
+      id: "m-pii-off",
+      ts: 201,
+      kind: "message",
+      role: "user",
+      speaker: { name: "alice", kind: "human", id: `alice@example.test:${apiKey}` },
+      text: "Check status",
+    };
+    const result = pipeline.project(msg, 1, {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      redactPii: false,
+    });
+    expect(result.status).toBe("emitted");
+    if (result.status !== "emitted" || result.event.kind !== "chat") {
+      throw new Error("Expected chat event");
+    }
+    expect(result.event.payload.speaker.id).toBe("alice@example.test:[REDACTED:API_KEY]");
+    expect(result.event.redactions.categories).toEqual(["api_key"]);
+  });
+
+  test("redacts local paths, env literals, secrets, and PII in toolName while leaving clean names intact", () => {
+    const cleanTool: RawAgentEvent = {
+      id: "t-clean",
+      ts: 300,
+      kind: "tool_call",
+      toolName: "mcp__docs__search",
+      summary: "Searched docs",
+    };
+    const cleanRes = pipeline.project(cleanTool, 1, DEFAULT_DISCLOSURE_CONFIG);
+    expect(cleanRes.status).toBe("emitted");
+    if (cleanRes.status !== "emitted" || cleanRes.event.kind !== "activity") {
+      throw new Error("Expected activity event");
+    }
+    expect(cleanRes.event.payload.toolName).toBe("mcp__docs__search");
+    expect(cleanRes.event.redactions.count).toBe(0);
+
+    const dirtyCases: Array<{
+      toolName: string;
+      expected: string;
+      category: string;
+    }> = [
+      {
+        toolName: "/Users/alice/bin/custom-tool",
+        expected: "[REDACTED:HOME]/bin/custom-tool",
+        category: "local_path",
+      },
+      {
+        toolName: "/work/demo-repo/scripts/check.sh",
+        expected: "scripts/check.sh",
+        category: "local_path",
+      },
+      {
+        toolName: `mcp_${envLiteral}`,
+        expected: "mcp_[REDACTED:ENV]",
+        category: "env_literal",
+      },
+      {
+        toolName: `tool:${apiKey}`,
+        expected: "tool:[REDACTED:API_KEY]",
+        category: "api_key",
+      },
+      {
+        toolName: "notify:bob@example.test",
+        expected: "notify:[REDACTED:EMAIL]",
+        category: "pii_email",
+      },
+    ];
+
+    for (const tc of dirtyCases) {
+      const ev: RawAgentEvent = {
+        id: `t-${tc.category}`,
+        ts: 301,
+        kind: "tool_call",
+        toolName: tc.toolName,
+        summary: "Ran tool",
+      };
+      const res = pipeline.project(ev, 2, DEFAULT_DISCLOSURE_CONFIG);
+      expect(res.status).toBe("emitted");
+      if (res.status !== "emitted" || res.event.kind !== "activity") {
+        throw new Error("Expected activity event");
+      }
+      expect(res.event.payload.toolName).toBe(tc.expected);
+      expect(res.event.redactions.count).toBeGreaterThanOrEqual(1);
+      expect(res.event.redactions.categories).toContain(tc.category);
+    }
+  });
+});
+
+describe("scope evaluation attachment sourcePath and non-finite cutoff hardening", () => {
+  test("repoPath filter checks every defined message attachment sourcePath", () => {
+    const scope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "/work/app" },
+    };
+
+    const makeMessage = (
+      attachments: RawMessageEvent["attachments"],
+      context: RawMessageEvent["context"] = { repoPath: "/work/app" },
+    ): RawMessageEvent => ({
+      id: "m1",
+      ts: 100,
+      kind: "message",
+      role: "assistant",
+      text: "Attached file",
+      attachments,
+      context,
+    });
+
+    // Out-of-repo attachment must fail closed even when message context is in-repo.
+    expect(
+      evaluateScope(
+        makeMessage([
+          {
+            id: "a1",
+            name: "secret.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: "/work/other-repo/secret.png",
+          },
+        ]),
+        scope,
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // One bad attachment alongside a valid one must fail closed.
+    expect(
+      evaluateScope(
+        makeMessage([
+          {
+            id: "a1",
+            name: "ok.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: "/work/app/assets/ok.png",
+          },
+          {
+            id: "a2",
+            name: "leak.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: "../other-repo/leak.png",
+          },
+        ]),
+        scope,
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // Unresolvable / empty / NUL attachment sourcePaths must fail closed.
+    for (const badPath of ["", "/work/app/a\0b.png", "\\Windows\\System32\\x", "C:\\other\\x.png"]) {
+      expect(
+        evaluateScope(
+          makeMessage([
+            {
+              id: "a-bad",
+              name: "file.png",
+              mimeType: "image/png",
+              kind: "image",
+              sourcePath: badPath,
+            },
+          ]),
+          scope,
+        ),
+      ).toEqual({ allowed: false, reason: "repo_mismatch" });
+    }
+
+    // Relative attachment sourcePath without event.context.repoPath fails closed.
+    expect(
+      evaluateScope(
+        makeMessage(
+          [
+            {
+              id: "a-rel-no-root",
+              name: "shot.png",
+              mimeType: "image/png",
+              kind: "image",
+              sourcePath: "assets/shot.png",
+            },
+          ],
+          { sourcePath: "/work/app/session.jsonl" },
+        ),
+        scope,
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // Out-of-scope message context cannot be rescued by an in-scope attachment.
+    expect(
+      evaluateScope(
+        makeMessage(
+          [
+            {
+              id: "a-in",
+              name: "shot.png",
+              mimeType: "image/png",
+              kind: "image",
+              sourcePath: "/work/app/assets/shot.png",
+            },
+          ],
+          { repoPath: "/work/other-repo" },
+        ),
+        scope,
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // Valid absolute, relative (against in-scope repoPath), and inline (no sourcePath) attachments pass.
+    expect(
+      evaluateScope(
+        makeMessage([
+          {
+            id: "a-abs",
+            name: "abs.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: "/work/app/docs/abs.png",
+          },
+          {
+            id: "a-rel",
+            name: "rel.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: "docs/./rel.png",
+          },
+          {
+            id: "a-inline",
+            name: "inline.png",
+            mimeType: "image/png",
+            kind: "image",
+          },
+        ]),
+        scope,
+      ),
+    ).toEqual({ allowed: true });
+  });
+
+  test("from_now and time_window cutoffs fail closed on NaN and non-finite timestamps or bounds", () => {
+    const goal = (ts: number): RawAgentEvent => ({
+      id: "g1",
+      ts,
+      kind: "goal_update",
+      goal: "Ship feature",
+    });
+
+    const fromNowValid: StreamScope = {
+      kind: "session",
+      cutoff: { mode: "from_now", sinceTs: 1_000 },
+    };
+    for (const badTs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(evaluateScope(goal(badTs), fromNowValid)).toEqual({
+        allowed: false,
+        reason: "before_cutoff",
+      });
+    }
+    for (const badSince of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(
+        evaluateScope(goal(2_000), {
+          kind: "session",
+          cutoff: { mode: "from_now", sinceTs: badSince },
+        }),
+      ).toEqual({ allowed: false, reason: "before_cutoff" });
+    }
+
+    const windowValid: StreamScope = {
+      kind: "session",
+      cutoff: { mode: "time_window", sinceTs: 1_000, untilTs: 2_000 },
+    };
+    expect(evaluateScope(goal(1_500), windowValid)).toEqual({ allowed: true });
+    for (const badTs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(evaluateScope(goal(badTs), windowValid)).toEqual({
+        allowed: false,
+        reason: "before_cutoff",
+      });
+    }
+    for (const badSince of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(
+        evaluateScope(goal(1_500), {
+          kind: "session",
+          cutoff: { mode: "time_window", sinceTs: badSince, untilTs: 2_000 },
+        }),
+      ).toEqual({ allowed: false, reason: "before_cutoff" });
+    }
+    for (const badUntil of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(
+        evaluateScope(goal(1_500), {
+          kind: "session",
+          cutoff: { mode: "time_window", sinceTs: 1_000, untilTs: badUntil },
+        }),
+      ).toEqual({ allowed: false, reason: "after_cutoff" });
+    }
+  });
+
+  test("sliceEventsForScope fails closed for non-finite and non-positive last_n counts", () => {
+    const events: RawAgentEvent[] = [
+      { id: "e1", ts: 1, kind: "goal_update", goal: "One" },
+      { id: "e2", ts: 2, kind: "goal_update", goal: "Two" },
+      { id: "e3", ts: 3, kind: "goal_update", goal: "Three" },
+    ];
+
+    for (const badCount of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -5,
+      0,
+      0.5,
+    ]) {
+      expect(
+        sliceEventsForScope(events, {
+          kind: "session",
+          cutoff: { mode: "last_n", count: badCount },
+        }),
+      ).toEqual([]);
+    }
+
+    expect(
+      sliceEventsForScope(events, {
+        kind: "session",
+        cutoff: { mode: "last_n", count: 2 },
+      }).map((e) => e.id),
+    ).toEqual(["e2", "e3"]);
+
+    expect(
+      sliceEventsForScope(events, {
+        kind: "session",
+        cutoff: { mode: "last_n", count: 2.9 },
+      }).map((e) => e.id),
+    ).toEqual(["e2", "e3"]);
+  });
+});
+
+describe("verifyEventWorkspaceContainment hardening", () => {
+  test("checks message attachment sourcePaths including symlink escapes", () => {
+    const root = createFixtureDir();
+    const workspace = join(root, "repo");
+    const outside = join(root, "outside");
+    mkdirSync(join(workspace, "assets"), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    const insideFile = join(workspace, "assets", "diagram.png");
+    const outsideFile = join(outside, "secret.png");
+    writeFileSync(insideFile, "");
+    writeFileSync(outsideFile, "");
+    symlinkSync(outside, join(workspace, "escape"), "dir");
+    symlinkSync(join(outside, "missing"), join(workspace, "dangling"), "dir");
+
+    const msgWithAttachments = (attachments: RawMessageEvent["attachments"]): RawMessageEvent => ({
+      id: "m1",
+      ts: 1,
+      kind: "message",
+      role: "assistant",
+      text: "Look at this",
+      attachments,
+      context: { repoPath: workspace },
+    });
+
+    // Inside absolute, inside relative, and undefined sourcePath are allowed.
+    expect(
+      verifyEventWorkspaceContainment(
+        msgWithAttachments([
+          { id: "a1", name: "diagram.png", mimeType: "image/png", kind: "image", sourcePath: insideFile },
+          { id: "a2", name: "rel.png", mimeType: "image/png", kind: "image", sourcePath: "assets/diagram.png" },
+          { id: "a3", name: "inline.png", mimeType: "image/png", kind: "image" },
+        ]),
+        workspace,
+      ),
+    ).toEqual({ allowed: true });
+
+    // Out-of-workspace attachments fail closed with the offending sourcePath.
+    for (const badPath of [
+      outsideFile,
+      "../outside/secret.png",
+      "escape/secret.png",
+      join(workspace, "escape", "secret.png"),
+      "dangling/new.png",
+    ]) {
+      expect(
+        verifyEventWorkspaceContainment(
+          msgWithAttachments([
+            { id: "a-ok", name: "ok.png", mimeType: "image/png", kind: "image", sourcePath: "assets/diagram.png" },
+            { id: "a-bad", name: "bad.png", mimeType: "image/png", kind: "image", sourcePath: badPath },
+          ]),
+          workspace,
+        ),
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: badPath,
+      });
+    }
+  });
+
+  test("rejects empty strings and NUL bytes across event path fields", () => {
+    const root = createFixtureDir();
+    const workspace = join(root, "repo");
+    mkdirSync(workspace, { recursive: true });
+
+    const fileChangeEvents: RawAgentEvent[] = [
+      { id: "e1", ts: 1, kind: "file_change", filePath: "", changeType: "modify" },
+      { id: "e2", ts: 1, kind: "file_change", filePath: "index.ts\0.txt", changeType: "modify" },
+      { id: "e3", ts: 1, kind: "file_change", filePath: join(workspace, "a\0b.ts"), changeType: "modify" },
+      { id: "e4", ts: 1, kind: "tool_call", toolName: "Read", summary: "Read", filePath: "" },
+      { id: "e5", ts: 1, kind: "tool_call", toolName: "Read", summary: "Read", context: { repoPath: "" } },
+      { id: "e6", ts: 1, kind: "tool_call", toolName: "Read", summary: "Read", context: { sourcePath: "" } },
+      { id: "e7", ts: 1, kind: "tool_call", toolName: "Read", summary: "Read", context: { extraPaths: [""] } },
+      {
+        id: "e8",
+        ts: 1,
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Check",
+        status: "done",
+        touchedFiles: [""],
+      },
+      {
+        id: "e9",
+        ts: 1,
+        kind: "message",
+        role: "user",
+        text: "hi",
+        attachments: [{ id: "a1", name: "x", mimeType: "image/png", kind: "image", sourcePath: "" }],
+      },
+      {
+        id: "e10",
+        ts: 1,
+        kind: "message",
+        role: "user",
+        text: "hi",
+        attachments: [{ id: "a2", name: "x", mimeType: "image/png", kind: "image", sourcePath: "ok\0bad.png" }],
+      },
+    ];
+
+    for (const ev of fileChangeEvents) {
+      const res = verifyEventWorkspaceContainment(ev, workspace);
+      expect(res.allowed).toBe(false);
+      if (res.allowed) throw new Error("Expected workspace_drift");
+      expect(res.reason).toBe("workspace_drift");
+    }
+  });
+
+  test("rejects Windows drive, UNC, and leading-backslash paths on POSIX", () => {
+    if (sep !== "/") {
+      return;
+    }
+
+    const root = createFixtureDir();
+    const workspace = join(root, "repo");
+    mkdirSync(workspace, { recursive: true });
+
+    const crossPlatformPaths = [
+      "C:\\secret\\a.txt",
+      "C:/secret/a.txt",
+      "c:relative.txt",
+      "\\\\server\\share\\a.txt",
+      "//server/share/a.txt",
+      "\\\\?\\C:\\secret\\a.txt",
+      "\\Windows\\System32",
+    ];
+
+    for (const badPath of crossPlatformPaths) {
+      expect(
+        verifyEventWorkspaceContainment(
+          { id: "fc", ts: 1, kind: "file_change", filePath: badPath, changeType: "modify" },
+          workspace,
+        ),
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: badPath,
+      });
+
+      expect(
+        verifyEventWorkspaceContainment(
+          {
+            id: "msg",
+            ts: 1,
+            kind: "message",
+            role: "assistant",
+            text: "file",
+            context: { repoPath: workspace },
+            attachments: [{ id: "a1", name: "f.txt", mimeType: "text/plain", kind: "file", sourcePath: badPath }],
+          },
+          workspace,
+        ),
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: badPath,
+      });
+    }
+  });
+});
