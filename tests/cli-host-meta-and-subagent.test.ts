@@ -1,0 +1,521 @@
+import { describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parsePortFlag } from "../src/cli.ts";
+import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
+import { SubagentTracker } from "../src/core/subagent.ts";
+import { publishHostMetadata, type HostMetadata } from "../src/server/host-meta.ts";
+
+const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), `peekfeed-${prefix}-`));
+}
+
+async function readFirstJsonLine(proc: Bun.Subprocess<"ignore", "pipe", "pipe">): Promise<any> {
+  const decoder = new TextDecoder();
+  const reader = proc.stdout.getReader();
+  let output = "";
+  try {
+    while (!output.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) {
+        const stderrText = await new Response(proc.stderr).text();
+        throw new Error(`Process exited before printing startup JSON. stderr=${stderrText}`);
+      }
+      output += decoder.decode(value, { stream: true });
+    }
+    return JSON.parse(output.slice(0, output.indexOf("\n")));
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function collectIds(tracks: SubagentTrack[]): string[] {
+  const out: string[] = [];
+  const walk = (node: SubagentTrack) => {
+    out.push(node.childId);
+    for (const child of node.children) {
+      walk(child);
+    }
+  };
+  for (const root of tracks) {
+    walk(root);
+  }
+  return out;
+}
+
+function makeSubagentEvent(opts: {
+  seq: number;
+  ts: number;
+  childId: string;
+  parentChildId?: string;
+  title?: string;
+  status?: "running" | "done" | "failed";
+}): ProjectedStreamEvent {
+  return {
+    seq: opts.seq,
+    ts: opts.ts,
+    kind: "subagent_summary",
+    payload: {
+      childId: opts.childId,
+      parentEventId: `evt-${opts.seq}`,
+      parentChildId: opts.parentChildId,
+      title: opts.title ?? `Task ${opts.childId}`,
+      status: opts.status ?? "running",
+      touchedFiles: [],
+    },
+  };
+}
+
+describe("parsePortFlag", () => {
+  test("accepts undefined and valid integer ports in 0..65535", () => {
+    expect(parsePortFlag(undefined)).toBe(0);
+    expect(parsePortFlag("0")).toBe(0);
+    expect(parsePortFlag("80")).toBe(80);
+    expect(parsePortFlag(" 8080 ")).toBe(8080);
+    expect(parsePortFlag("65535")).toBe(65535);
+  });
+
+  test("rejects NaN, negative, fractional, scientific, hex, empty, and > 65535 ports", () => {
+    for (const bad of ["", "   ", "abc", "NaN", "-1", "3.14", "65536", "70000", "1e3", "0x50", "Infinity"]) {
+      expect(() => parsePortFlag(bad)).toThrow(/Invalid --port/);
+    }
+  });
+});
+
+describe("CLI --workspace host.json placement, ingest t3 hardening, and --port validation", () => {
+  test("peekfeed share --demo --workspace <tempWs> --json writes host.json inside <tempWs>, not cwd, and cleans up on SIGTERM", async () => {
+    const cwdDir = makeTempDir("cli-cwd");
+    const wsDir = makeTempDir("cli-ws");
+    const proc = Bun.spawn(
+      [process.execPath, CLI_PATH, "share", "--demo", "--workspace", wsDir, "--json"],
+      { cwd: cwdDir, env: {}, stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      const startup = await readFirstJsonLine(proc);
+      expect(startup.hostMetaPath).toBe(".peekfeed/host.json");
+
+      const wsHostFile = resolve(wsDir, ".peekfeed/host.json");
+      const cwdHostFile = resolve(cwdDir, ".peekfeed/host.json");
+      expect(existsSync(wsHostFile)).toBe(true);
+      expect(existsSync(cwdHostFile)).toBe(false);
+      expect(statSync(wsHostFile).mode & 0o777).toBe(0o600);
+
+      const meta = JSON.parse(readFileSync(wsHostFile, "utf8"));
+      expect(meta.localUrl).toBe(startup.localUrl);
+      expect(meta.hostToken).toMatch(/^[0-9a-f]{48}$/);
+
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(0);
+      expect(existsSync(wsHostFile)).toBe(false);
+    } finally {
+      proc.kill();
+      await proc.exited;
+      rmSync(cwdDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("peekfeed ingest t3 supports --workspace <tempWs> from a different cwd", async () => {
+    const cwdDir = makeTempDir("ingest-cwd");
+    const wsDir = makeTempDir("ingest-ws");
+    const shareProc = Bun.spawn(
+      [
+        process.execPath,
+        CLI_PATH,
+        "share",
+        "--agent",
+        "t3",
+        "--source",
+        "ingest",
+        "--workspace",
+        wsDir,
+        "--json",
+      ],
+      { cwd: cwdDir, env: {}, stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      await readFirstJsonLine(shareProc);
+      const wsHostFile = resolve(wsDir, ".peekfeed/host.json");
+      expect(existsSync(wsHostFile)).toBe(true);
+      expect(existsSync(resolve(cwdDir, ".peekfeed/host.json"))).toBe(false);
+
+      const payloadPath = resolve(cwdDir, "page.json");
+      writeFileSync(
+        payloadPath,
+        JSON.stringify({
+          thread: { threadId: "thread:ws-test" },
+          items: [{ itemId: "item-1", position: 1, type: "user_message", text: "Hello workspace" }],
+          hasMore: false,
+          nextPosition: 1,
+        }),
+      );
+
+      const ingestProc = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--workspace", wsDir, "--file", payloadPath],
+        { cwd: cwdDir, env: {}, stdout: "pipe", stderr: "pipe" },
+      );
+      const stdout = await new Response(ingestProc.stdout).text();
+      const exitCode = await ingestProc.exited;
+      expect(exitCode).toBe(0);
+      expect(JSON.parse(stdout)).toMatchObject({ accepted: 1, skipped: 0 });
+    } finally {
+      shareProc.kill("SIGTERM");
+      await shareProc.exited;
+      rmSync(cwdDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("peekfeed ingest t3 refuses symlinked .peekfeed directory and symlinked host.json", async () => {
+    const baseDir = makeTempDir("ingest-symlink");
+    const targetDir = makeTempDir("ingest-target");
+    try {
+      const dummyMeta = JSON.stringify({
+        localUrl: "http://127.0.0.1:19999",
+        hostToken: "dummy-token-symlink-test",
+        ingestUrl: "http://127.0.0.1:19999/api/host/ingest",
+        t3IngestUrl: "http://127.0.0.1:19999/api/host/ingest/t3",
+        shareUrl: "http://127.0.0.1:19998",
+        startedAt: Date.now(),
+      });
+      const realHostFile = resolve(targetDir, "host.json");
+      writeFileSync(realHostFile, dummyMeta, { mode: 0o600 });
+
+      const payloadPath = resolve(baseDir, "payload.json");
+      writeFileSync(payloadPath, JSON.stringify({ thread: { threadId: "t:1" }, items: [] }));
+
+      // Case 1: symlinked .peekfeed directory
+      const wsSymDir = resolve(baseDir, "ws-sym-dir");
+      mkdirSync(wsSymDir, { recursive: true });
+      symlinkSync(targetDir, resolve(wsSymDir, ".peekfeed"));
+      const procSymDir = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--workspace", wsSymDir, "--file", payloadPath],
+        { cwd: baseDir, env: {}, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(await procSymDir.exited).toBe(1);
+      expect(await new Response(procSymDir.stderr).text()).toContain("No valid peekfeed host metadata");
+
+      // Case 2: symlinked host.json inside real .peekfeed directory
+      const wsSymFile = resolve(baseDir, "ws-sym-file");
+      mkdirSync(resolve(wsSymFile, ".peekfeed"), { recursive: true });
+      symlinkSync(realHostFile, resolve(wsSymFile, ".peekfeed/host.json"));
+      const procSymFile = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--workspace", wsSymFile, "--file", payloadPath],
+        { cwd: baseDir, env: {}, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(await procSymFile.exited).toBe(1);
+      expect(await new Response(procSymFile.stderr).text()).toContain("No valid peekfeed host metadata");
+
+      // Case 3: explicit --host-file pointing to a symlink
+      const explicitSym = resolve(baseDir, "link-host.json");
+      symlinkSync(realHostFile, explicitSym);
+      const procExplicitSym = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--host-file", explicitSym, "--file", payloadPath],
+        { cwd: baseDir, env: {}, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(await procExplicitSym.exited).toBe(1);
+      expect(await new Response(procExplicitSym.stderr).text()).toContain("No valid peekfeed host metadata");
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  test("peekfeed ingest t3 rejects partial env vars and handles non-JSON error responses cleanly", async () => {
+    const dir = makeTempDir("ingest-env-nonjson");
+    const fakeServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response("Upstream Gateway Error", {
+          status: 502,
+          headers: { "Content-Type": "text/plain" },
+        });
+      },
+    });
+    try {
+      const payloadPath = resolve(dir, "payload.json");
+      writeFileSync(payloadPath, JSON.stringify({ thread: { threadId: "t:1" }, items: [] }));
+
+      // Partial env var: only PEEKFEED_HOST_URL set
+      const onlyUrl = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--file", payloadPath],
+        {
+          cwd: dir,
+          env: { PEEKFEED_HOST_URL: `http://127.0.0.1:${fakeServer.port}` },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      expect(await onlyUrl.exited).toBe(1);
+      expect(await new Response(onlyUrl.stderr).text()).toContain("PEEKFEED_HOST_URL");
+
+      // Partial env var: only PEEKFEED_HOST_TOKEN set
+      const onlyToken = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--file", payloadPath],
+        {
+          cwd: dir,
+          env: { PEEKFEED_HOST_TOKEN: "dummy-token-only" },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      expect(await onlyToken.exited).toBe(1);
+      expect(await new Response(onlyToken.stderr).text()).toContain("PEEKFEED_HOST_TOKEN");
+
+      // Non-JSON error response does not crash with SyntaxError
+      const nonJson = Bun.spawn(
+        [process.execPath, CLI_PATH, "ingest", "t3", "--file", payloadPath],
+        {
+          cwd: dir,
+          env: {
+            PEEKFEED_HOST_URL: `http://127.0.0.1:${fakeServer.port}`,
+            PEEKFEED_HOST_TOKEN: "dummy-token-nonjson",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const stdout = await new Response(nonJson.stdout).text();
+      const stderr = await new Response(nonJson.stderr).text();
+      expect(await nonJson.exited).toBe(1);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({ error: "Upstream Gateway Error" });
+    } finally {
+      fakeServer.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CLI rejects invalid --port values in share and picker modes", async () => {
+    const dir = makeTempDir("cli-bad-port");
+    try {
+      for (const badPort of ["abc", "-1", "70000", "3.14"]) {
+        const shareProc = Bun.spawn(
+          [process.execPath, CLI_PATH, "share", "--demo", "--port", badPort, "--json"],
+          { cwd: dir, env: {}, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(await shareProc.exited).toBe(1);
+        expect(await new Response(shareProc.stderr).text()).toContain("Invalid --port");
+
+        const pickerProc = Bun.spawn(
+          [process.execPath, CLI_PATH, "--port", badPort, "--json"],
+          { cwd: dir, env: {}, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(await pickerProc.exited).toBe(1);
+        expect(await new Response(pickerProc.stderr).text()).toContain("Invalid --port");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("publishHostMetadata symlink-safe write and cleanup", () => {
+  const sampleMeta = (token: string, port = 41001): HostMetadata => ({
+    localUrl: `http://127.0.0.1:${port}`,
+    hostToken: token,
+    ingestUrl: `http://127.0.0.1:${port}/api/host/ingest`,
+    t3IngestUrl: `http://127.0.0.1:${port}/api/host/ingest/t3`,
+    shareUrl: `http://127.0.0.1:${port + 1}`,
+    startedAt: 1700000000000,
+  });
+
+  test("writes mode 0600 file and cleanup removes only matching owned file", () => {
+    const dir = makeTempDir("host-meta-basic");
+    try {
+      const cleanup = publishHostMetadata(sampleMeta("dummy-token-basic"), dir);
+      const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe("dummy-token-basic");
+
+      cleanup();
+      expect(existsSync(hostMetaPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cleanup refuses to follow or delete a symlink swapped into host.json", () => {
+    const dir = makeTempDir("host-meta-symlink");
+    const victimDir = makeTempDir("host-meta-victim");
+    try {
+      const meta = sampleMeta("dummy-token-symlink-swap");
+      const cleanup = publishHostMetadata(meta, dir);
+      const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+
+      // Create a victim file with the EXACT same JSON payload (including matching hostToken!)
+      const victimFile = resolve(victimDir, "precious.json");
+      writeFileSync(victimFile, `${JSON.stringify(meta)}\n`, { mode: 0o600 });
+
+      // Swap host.json with a symlink pointing to victimFile
+      unlinkSync(hostMetaPath);
+      symlinkSync(victimFile, hostMetaPath);
+
+      cleanup();
+
+      // Neither the symlink nor the victim file should be deleted or modified
+      expect(lstatSync(hostMetaPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(victimFile)).toBe(true);
+      expect(JSON.parse(readFileSync(victimFile, "utf8")).hostToken).toBe(meta.hostToken);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(victimDir, { recursive: true, force: true });
+    }
+  });
+
+  test("cleanup refuses to delete a newer share's replaced host.json", () => {
+    const dir = makeTempDir("host-meta-replace");
+    try {
+      const cleanupFirst = publishHostMetadata(sampleMeta("dummy-token-first", 42001), dir);
+      const cleanupSecond = publishHostMetadata(sampleMeta("dummy-token-second", 42003), dir);
+      const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+
+      cleanupFirst();
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe("dummy-token-second");
+
+      cleanupSecond();
+      expect(existsSync(hostMetaPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses to publish when .peekfeed is a symlink", () => {
+    const dir = makeTempDir("host-meta-symdir");
+    const targetDir = makeTempDir("host-meta-symdir-target");
+    try {
+      symlinkSync(targetDir, resolve(dir, ".peekfeed"));
+      expect(() => publishHostMetadata(sampleMeta("dummy-token-symdir"), dir)).toThrow(
+        /non-directory or symlink/,
+      );
+      expect(existsSync(resolve(targetDir, "host.json"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("SubagentTracker.getTree() cycle safety", () => {
+  test("preserves self-parented node as a root without vanishing or recursing infinitely", () => {
+    const tracker = new SubagentTracker();
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 1, ts: 1000, childId: "a", parentChildId: "a" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 2, ts: 1100, childId: "b", parentChildId: "a" }),
+    );
+
+    const tree = tracker.getTree();
+    expect(tree).toHaveLength(1);
+    expect(tree[0]!.childId).toBe("a");
+    expect(tree[0]!.children.map((c) => c.childId)).toEqual(["b"]);
+    expect(collectIds(tree).sort()).toEqual(["a", "b"]);
+  });
+
+  test("handles mutual 2-node cycle with attached child and preserves every node", () => {
+    const tracker = new SubagentTracker();
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 1, ts: 1000, childId: "a", parentChildId: "b" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 2, ts: 2000, childId: "b", parentChildId: "a" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 3, ts: 3000, childId: "c", parentChildId: "a" }),
+    );
+
+    const tree = tracker.getTree();
+    expect(tree).toHaveLength(1);
+    expect(tree[0]!.childId).toBe("a");
+    expect(tree[0]!.children.map((c) => c.childId)).toEqual(["b", "c"]);
+    expect(collectIds(tree).sort()).toEqual(["a", "b", "c"]);
+  });
+
+  test("handles mutual 2-node cycle even when attached child has an earlier timestamp", () => {
+    const tracker = new SubagentTracker();
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 1, ts: 500, childId: "c", parentChildId: "a" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 2, ts: 1000, childId: "a", parentChildId: "b" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 3, ts: 2000, childId: "b", parentChildId: "a" }),
+    );
+
+    const tree = tracker.getTree();
+    expect(tree).toHaveLength(1);
+    expect(tree[0]!.childId).toBe("a");
+    expect(tree[0]!.children.map((c) => c.childId)).toEqual(["c", "b"]);
+    expect(collectIds(tree).sort()).toEqual(["a", "b", "c"]);
+  });
+
+  test("handles mutual 3-node cycle with nested descendant and normal roots together", () => {
+    const tracker = new SubagentTracker();
+    // Normal root + child
+    tracker.applyProjectedEvent(makeSubagentEvent({ seq: 1, ts: 100, childId: "root-1" }));
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 2, ts: 200, childId: "child-1", parentChildId: "root-1" }),
+    );
+    // 3-node cycle: x -> y -> z -> x, plus leaf d -> y
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 3, ts: 300, childId: "x", parentChildId: "z" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 4, ts: 400, childId: "y", parentChildId: "x" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 5, ts: 500, childId: "z", parentChildId: "y" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 6, ts: 600, childId: "d", parentChildId: "y" }),
+    );
+
+    const tree = tracker.getTree();
+    expect(tree.map((r) => r.childId)).toEqual(["root-1", "x"]);
+    expect(collectIds(tree).sort()).toEqual(["child-1", "d", "root-1", "x", "y", "z"]);
+    expect(tree[0]!.children.map((c) => c.childId)).toEqual(["child-1"]);
+    const xNode = tree[1]!;
+    expect(xNode.children.map((c) => c.childId)).toEqual(["y"]);
+    expect(xNode.children[0]!.children.map((c) => c.childId)).toEqual(["z", "d"]);
+  });
+
+  test("preserves normal nested trees identically", () => {
+    const tracker = new SubagentTracker();
+    tracker.applyProjectedEvent(makeSubagentEvent({ seq: 1, ts: 10, childId: "r1" }));
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 2, ts: 20, childId: "c2", parentChildId: "r1" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 3, ts: 15, childId: "c1", parentChildId: "r1" }),
+    );
+    tracker.applyProjectedEvent(
+      makeSubagentEvent({ seq: 4, ts: 30, childId: "gc1", parentChildId: "c1" }),
+    );
+
+    const tree = tracker.getTree();
+    expect(tree).toHaveLength(1);
+    expect(tree[0]!.childId).toBe("r1");
+    expect(tree[0]!.children.map((c) => c.childId)).toEqual(["c1", "c2"]);
+    expect(tree[0]!.children[0]!.children.map((c) => c.childId)).toEqual(["gc1"]);
+  });
+});
