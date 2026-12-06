@@ -114,6 +114,75 @@ describe("Codex adapter: per-call workdir propagates to drift guard", () => {
     ]);
   });
 
+  describe("a mirrored start naming a different directory is not hidden", () => {
+    const begin = (cwd?: string) => ({
+      type: "event_msg",
+      payload: { type: "exec_command_begin", call_id: "m1", command: ["cat", "secret.txt"], ...(cwd ? { cwd } : {}) },
+    });
+    const fnCall = (workdir?: string) => ({
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "shell",
+        call_id: "m1",
+        arguments: JSON.stringify({ command: ["cat", "secret.txt"], ...(workdir ? { workdir } : {}) }),
+      },
+    });
+    const end = { type: "event_msg", payload: { type: "exec_command_end", call_id: "m1", stdout: "foreign" } };
+    const out = { type: "response_item", payload: { type: "function_call_output", call_id: "m1", output: "foreign" } };
+
+    const cases: Array<[string, (ws: string) => unknown[]]> = [
+      ["function_call (inherits cwd) then exec_command_begin (/outside/repo)", () => [fnCall(), begin("/outside/repo"), end, out]],
+      ["exec_command_begin (/outside/repo) then function_call (inherits cwd)", () => [begin("/outside/repo"), fnCall(), out, end]],
+      ["exec_command_begin (inherits cwd) then function_call (/outside/repo)", () => [begin(), fnCall("/outside/repo"), end, out]],
+      ["function_call (/outside/repo) then exec_command_begin (explicit session cwd)", (ws) => [fnCall("/outside/repo"), begin(ws), out, end]],
+      ["function_call (workspace subdir) then exec_command_begin (/outside/repo)", (ws) => [fnCall(`${ws}/sub`), begin("/outside/repo"), end, out]],
+    ];
+    for (const [label, records] of cases) {
+      test(label, () => {
+        const workspaceDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-ws-"));
+        try {
+          const events = feed(new CodexSessionParser(), { type: "session_meta", payload: { cwd: workspaceDir } }, ...records(workspaceDir));
+          const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+          const completions = events.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"));
+          expect(starts.length).toBeGreaterThanOrEqual(1);
+          expect(completions).toHaveLength(1);
+          // The drift guard sees the foreign directory on a start event...
+          expect(starts.some((ev) => ev.context?.repoPath === "/outside/repo")).toBe(true);
+          expect(starts.map((ev) => verifyEventWorkspaceContainment(ev, workspaceDir))).toContainEqual({
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: "/outside/repo",
+          });
+          // ...and the completion carrying the command's output is attributed to it as well.
+          expect(completions[0]!.context?.repoPath).toBe("/outside/repo");
+          expect(verifyEventWorkspaceContainment(completions[0]!, workspaceDir)).toMatchObject({
+            allowed: false,
+            offendingPath: "/outside/repo",
+          });
+        } finally {
+          rmSync(workspaceDir, { recursive: true, force: true });
+        }
+      });
+    }
+
+    test("a mirrored start that adds a file path is emitted and the completion carries it", () => {
+      const events = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "/ws" } },
+        { type: "event_msg", payload: { type: "exec_command_begin", call_id: "f1", command: ["cat", "x"] } },
+        { type: "response_item", payload: { type: "function_call", name: "read", call_id: "f1", arguments: JSON.stringify({ path: "/outside/x" }) } },
+        { type: "event_msg", payload: { type: "exec_command_end", call_id: "f1", stdout: "x" } },
+      );
+      expect(events).toHaveLength(3);
+      expect(events.map((ev) => (ev.kind === "tool_call" ? ev.filePath : undefined))).toEqual([
+        undefined,
+        "/outside/x",
+        "/outside/x",
+      ]);
+    });
+  });
+
   test("turn_context updates repoPath for subsequent events", () => {
     const parser = new CodexSessionParser();
     const events = feed(
@@ -220,6 +289,61 @@ describe("Codex adapter: event_msg / response_item turn deduplication", () => {
       { role: "user", text: "yes" },
       { role: "user", text: "yes" },
     ]);
+  });
+
+  test("identical text in a later turn from the other source is not dropped as a mirror", () => {
+    const eventUser = (message: string) => ({ type: "event_msg", payload: { type: "user_message", message } });
+    const itemUser = (text: string) => ({
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+    });
+    const eventAgent = (message: string) => ({ type: "event_msg", payload: { type: "agent_message", message } });
+    const itemAgent = (text: string) => ({
+      type: "response_item",
+      payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] },
+    });
+
+    // Turn boundary.
+    expect(messages(feed(
+      new CodexSessionParser(),
+      eventUser("continue"),
+      { type: "turn_context", payload: { cwd: "/ws" } },
+      itemUser("continue"),
+    ))).toEqual([{ role: "user", text: "continue" }, { role: "user", text: "continue" }]);
+
+    // Tool call / output in between.
+    expect(messages(feed(
+      new CodexSessionParser(),
+      eventAgent("Checking."),
+      { type: "response_item", payload: { type: "function_call", name: "shell", call_id: "x1", arguments: JSON.stringify({ command: ["ls"] }) } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "x1", output: "ok" } },
+      itemAgent("Checking."),
+    ))).toEqual([{ role: "assistant", text: "Checking." }, { role: "assistant", text: "Checking." }]);
+
+    // Opposite role in between.
+    expect(messages(feed(
+      new CodexSessionParser(),
+      eventUser("ok"),
+      itemAgent("Sure."),
+      itemUser("ok"),
+    ))).toEqual([{ role: "user", text: "ok" }, { role: "assistant", text: "Sure." }, { role: "user", text: "ok" }]);
+
+    // A different message from the same source in between.
+    expect(messages(feed(
+      new CodexSessionParser(),
+      eventUser("a"),
+      eventUser("b"),
+      itemUser("a"),
+    ))).toEqual([{ role: "user", text: "a" }, { role: "user", text: "b" }, { role: "user", text: "a" }]);
+
+    // Task boundary in between.
+    expect(messages(feed(
+      new CodexSessionParser(),
+      eventAgent("Done."),
+      { type: "event_msg", payload: { type: "task_complete" } },
+      { type: "event_msg", payload: { type: "task_started" } },
+      itemAgent("Done."),
+    ))).toEqual([{ role: "assistant", text: "Done." }, { role: "assistant", text: "Done." }]);
   });
 
   test("event_msg-only and response_item-only rollouts still emit every turn", () => {

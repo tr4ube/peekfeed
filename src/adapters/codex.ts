@@ -169,8 +169,30 @@ interface PendingCall {
 }
 
 type MessageSource = "event_msg" | "response_item";
-const DEDUP_WINDOW = 16;
 const MAX_TRACKED_CALL_IDS = 4096;
+
+/** What a started call_id has recorded so far, used to spot mirrored starts that disagree. */
+interface StartedCall {
+  repoPath?: string;
+  filePath?: string;
+  /** The recorded repoPath came from the record itself (workdir/cwd), not the session cwd. */
+  explicitDir: boolean;
+}
+
+/**
+ * Records that may sit between a message and its mirror from the other source without ending the
+ * turn. Every other record (turn_context, tool calls/outputs, task boundaries, unknown types) clears
+ * the pending mirror so identical text in a later turn is never mistaken for a duplicate.
+ */
+const MIRROR_NEUTRAL_EVENT_MSGS = new Set([
+  "user_message",
+  "agent_message",
+  "token_count",
+  "agent_reasoning",
+  "agent_reasoning_raw_content",
+  "agent_reasoning_section_break",
+]);
+const MIRROR_NEUTRAL_RESPONSE_ITEMS = new Set(["message", "reasoning"]);
 
 /**
  * Stateful parser for Codex CLI rollout JSONL records (`session_meta`, `turn_context`,
@@ -187,39 +209,49 @@ export class CodexSessionParser {
     { title: string; parentEventId: string; context: EventContext }
   >();
   /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
-  private readonly startedCallIds = new Set<string>();
-  /** Recent emitted messages not yet paired with their mirror from the other record source. */
-  private readonly recentMessages: Array<{ source: MessageSource; role: string; text: string }> = [];
+  private readonly startedCalls = new Map<string, StartedCall>();
+  /**
+   * The current run of identical emitted messages still awaiting their mirror from the other
+   * record source. Scoped to the current turn: cleared by any turn/tool boundary or other message.
+   */
+  private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
   private seq = 0;
 
-  private callContext(...dirs: unknown[]): EventContext {
+  private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
     const dir = resolveCallDir(pickString(...dirs), this.context.repoPath);
-    return dir ? { ...this.context, repoPath: dir } : { ...this.context };
+    return dir
+      ? { context: { ...this.context, repoPath: dir }, explicitDir: true }
+      : { context: { ...this.context }, explicitDir: false };
   }
 
-  private markCallStarted(callId: string): void {
-    if (this.startedCallIds.size >= MAX_TRACKED_CALL_IDS) {
-      const oldest = this.startedCallIds.values().next().value;
-      if (oldest !== undefined) this.startedCallIds.delete(oldest);
+  private markCallStarted(callId: string, started: StartedCall): void {
+    this.startedCalls.delete(callId);
+    if (this.startedCalls.size >= MAX_TRACKED_CALL_IDS) {
+      const oldest = this.startedCalls.keys().next().value;
+      if (oldest !== undefined) this.startedCalls.delete(oldest);
     }
-    this.startedCallIds.add(callId);
+    this.startedCalls.set(callId, started);
   }
 
   /**
    * Codex records most turns twice: once as an `event_msg` (`user_message`/`agent_message`) and once
    * as a `response_item` `message`. Emit whichever arrives first and drop its mirror from the other
-   * source; repeats from the same source (a user genuinely saying "yes" twice) are kept.
+   * source, but only within the same turn: a mirror must match the pending run's role and text and
+   * arrive before any turn/tool boundary or other message. Repeats from the same source (a user
+   * genuinely saying "yes" twice) are kept and pair up one-to-one with their mirrors.
    */
   private isMirroredMessage(source: MessageSource, role: string, text: string): boolean {
-    const mirrorIndex = this.recentMessages.findIndex(
-      (m) => m.source !== source && m.role === role && m.text === text,
-    );
-    if (mirrorIndex !== -1) {
-      this.recentMessages.splice(mirrorIndex, 1);
-      return true;
+    const pending = this.pendingMirror;
+    if (pending && pending.role === role && pending.text === text) {
+      if (pending.source !== source) {
+        pending.count -= 1;
+        if (pending.count === 0) this.pendingMirror = undefined;
+        return true;
+      }
+      pending.count += 1;
+      return false;
     }
-    this.recentMessages.push({ source, role, text });
-    if (this.recentMessages.length > DEDUP_WINDOW) this.recentMessages.shift();
+    this.pendingMirror = { source, role, text, count: 1 };
     return false;
   }
 
@@ -243,16 +275,39 @@ export class CodexSessionParser {
     name: string,
     command: string | undefined,
     filePath: string | undefined,
-    context: EventContext,
+    call: { context: EventContext; explicitDir: boolean },
   ): RawAgentEvent[] {
-    if (this.startedCallIds.has(callId)) return [];
-    this.markCallStarted(callId);
+    let { context, explicitDir } = call;
+    const prior = this.startedCalls.get(callId);
+    if (prior) {
+      // A mirrored start (function_call vs. exec_command_begin) is dropped only when it agrees with
+      // what was recorded. A record naming a different directory, or a new file path, is emitted so
+      // the drift guard sees it, and the pending call adopts it so the completion carries it too.
+      const dirConflict = explicitDir && context.repoPath !== prior.repoPath;
+      const fileConflict = filePath !== undefined && filePath !== prior.filePath;
+      if (!dirConflict && !fileConflict) return [];
+      const pending = this.pendingCalls.get(callId);
+      // Never trade an explicit foreign directory for one that merely equals the session cwd.
+      const keepPriorDir =
+        !dirConflict || (prior.explicitDir && context.repoPath === this.context.repoPath);
+      if (keepPriorDir) {
+        context = { ...context, repoPath: prior.repoPath };
+        explicitDir = prior.explicitDir;
+      }
+      filePath = filePath ?? prior.filePath;
+      command = command ?? pending?.command;
+      name = pending?.name ?? name;
+    }
+    this.markCallStarted(callId, { repoPath: context.repoPath, filePath, explicitDir });
     const summary = command
       ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
       : filePath
         ? `${name} ${filePath}`
         : `${name} call`;
-    this.pendingCalls.set(callId, { name, command, filePath, summary, context });
+    // A start arriving after its call already completed is still emitted but opens no new call.
+    if (!prior || this.pendingCalls.has(callId)) {
+      this.pendingCalls.set(callId, { name, command, filePath, summary, context });
+    }
     return [
       {
         id: `${id}:call`,
@@ -304,6 +359,14 @@ export class CodexSessionParser {
       record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
         ? record.payload
         : {};
+
+    // Anything other than a message (or reasoning/accounting) ends the window in which a message's
+    // mirror from the other record source may still arrive.
+    const payloadType = typeof payload.type === "string" ? payload.type : "";
+    const mirrorNeutral =
+      (record.type === "event_msg" && MIRROR_NEUTRAL_EVENT_MSGS.has(payloadType)) ||
+      (record.type === "response_item" && MIRROR_NEUTRAL_RESPONSE_ITEMS.has(payloadType));
+    if (!mirrorNeutral) this.pendingMirror = undefined;
 
     if (record.type === "session_meta" || record.type === "turn_context") {
       const cwd = pickString(payload.cwd);
@@ -382,7 +445,8 @@ export class CodexSessionParser {
         const name = typeof payload.name === "string" ? payload.name : "tool";
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
         const args = parseJsonSafe(payload.arguments ?? payload.input);
-        const context = this.callContext(args?.workdir, args?.cwd, payload.workdir, payload.cwd);
+        const call = this.callContext(args?.workdir, args?.cwd, payload.workdir, payload.cwd);
+        const context = call.context;
 
         if (name === "spawn_agent" || name === "subagent") {
           const title =
@@ -440,7 +504,7 @@ export class CodexSessionParser {
             : typeof args?.file_path === "string"
               ? args.file_path
               : undefined;
-        return this.startToolCall(id, ts, callId, name, command, filePath, context);
+        return this.startToolCall(id, ts, callId, name, command, filePath, call);
       }
 
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
