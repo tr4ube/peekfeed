@@ -274,10 +274,16 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     // a fallback for events that name no file.
     const explicitTargets = collectExplicitTargets(event);
     const eventRoot = event.context?.repoPath;
+    // Every additional observed path (extra directories/files from a multi-start call) must be
+    // contained as well, and an overflowed (incomplete) observed-path list never matches.
+    const extrasContained =
+      !event.context?.observedPathsOverflowed &&
+      (event.context?.extraPaths ?? []).every((p) => isPathWithin(p, repoFilter, eventRoot));
     const matched =
-      explicitTargets.length > 0
+      extrasContained &&
+      (explicitTargets.length > 0
         ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot))
-        : collectContextPaths(event).some((p) => isPathWithin(p, repoFilter));
+        : collectContextPaths(event).some((p) => isPathWithin(p, repoFilter)));
     if (!matched) {
       return { allowed: false, reason: "repo_mismatch" };
     }

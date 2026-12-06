@@ -112,6 +112,11 @@ export interface EventContext {
    * Internal-only metadata for drift and blocklist checks; never projected to viewers.
    */
   extraPaths?: string[];
+  /**
+   * Set when a single tool call named more distinct paths than the adapter retains. The retained
+   * list is then incomplete, so drift, scope and blocklist checks must fail closed. Internal-only.
+   */
+  observedPathsOverflowed?: true;
 }
 
 export type SpeakerKind = "human" | "agent" | "bot" | "subagent";

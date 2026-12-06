@@ -6,6 +6,9 @@ export type DriftCheckResult =
   | { allowed: true }
   | { allowed: false; reason: "workspace_drift"; offendingPath: string };
 
+/** Placeholder offending path reported when a call's observed-path list overflowed. */
+export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
+
 export function isWithin(root: string, path: string): boolean {
   const remainder = relative(root, path);
   return remainder !== ".." && !remainder.startsWith(`..${sep}`) && !isAbsolute(remainder);
@@ -45,6 +48,10 @@ export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
 ): DriftCheckResult {
+  if (event.context?.observedPathsOverflowed) {
+    // The retained observed-path list is incomplete, so containment cannot be proven.
+    return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
+  }
   let paths = [event.context?.repoPath, event.context?.sourcePath, ...(event.context?.extraPaths ?? [])];
   if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
   if (event.kind === "subagent_event" && event.touchedFiles) paths = paths.concat(event.touchedFiles);

@@ -160,27 +160,48 @@ function commandToString(value: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Bounded record of every distinct directory and file path the starts of one call_id named. Lives on
+ * the pending call (so call-id churn can never erase it) and is also kept in `startedCalls` to
+ * dedupe late mirrored starts after completion.
+ */
+interface CallTrack {
+  /** Effective directory of the first start (explicit workdir/cwd, else the session cwd). */
+  primaryDir?: string;
+  /** The first file path any start named, resolved against that start's own directory. */
+  primaryFile?: string;
+  /** The effective directory of the start that named `primaryFile`. */
+  primaryFileDir?: string;
+  /** Distinct EXPLICIT directories any start named, in arrival order. */
+  observedDirs: string[];
+  /** Distinct file paths any start named, each resolved against its own start's directory. */
+  observedFiles: string[];
+  /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
+  overflowed: boolean;
+}
+
 interface PendingCall {
   name: string;
   command?: string;
   filePath?: string;
   summary: string;
   context: EventContext;
+  track: CallTrack;
 }
 
 type MessageSource = "event_msg" | "response_item";
 const MAX_TRACKED_CALL_IDS = 4096;
+/** Cap on distinct observed directories + files retained per call; beyond it the call fails closed. */
+const MAX_OBSERVED_PATHS_PER_CALL = 64;
 
-/** What a started call_id has recorded so far, used to spot mirrored starts that disagree. */
-interface StartedCall {
-  repoPath?: string;
-  filePath?: string;
-  /** The recorded repoPath came from the record itself (workdir/cwd), not the session cwd. */
-  explicitDir: boolean;
-  /** Every distinct explicit directory any start for this call named, in arrival order; never dropped. */
-  observedDirs: string[];
-  /** Every distinct file path any start for this call named, in arrival order; never dropped. */
-  observedFiles: string[];
+/** Add a path to one of a track's lists, flagging overflow instead of growing past the cap. */
+function recordObserved(track: CallTrack, list: string[], path: string): void {
+  if (list.includes(path)) return;
+  if (track.observedDirs.length + track.observedFiles.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+    track.overflowed = true;
+    return;
+  }
+  list.push(path);
 }
 
 /** Copy a context so later mutation of one emitted event can never alias another (incl. `extraPaths`). */
@@ -220,7 +241,7 @@ export class CodexSessionParser {
     { title: string; parentEventId: string; context: EventContext }
   >();
   /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
-  private readonly startedCalls = new Map<string, StartedCall>();
+  private readonly startedCalls = new Map<string, CallTrack>();
   /**
    * The current run of identical emitted messages still awaiting their mirror from the other
    * record source. Scoped to the current turn: cleared by any turn/tool boundary or other message.
@@ -235,13 +256,21 @@ export class CodexSessionParser {
       : { context: { ...this.context }, explicitDir: false };
   }
 
-  private markCallStarted(callId: string, started: StartedCall): void {
+  private markCallStarted(callId: string, track: CallTrack): void {
     this.startedCalls.delete(callId);
     if (this.startedCalls.size >= MAX_TRACKED_CALL_IDS) {
-      const oldest = this.startedCalls.keys().next().value;
-      if (oldest !== undefined) this.startedCalls.delete(oldest);
+      // Prefer evicting a completed call; a pending call keeps its own track regardless.
+      let victim: string | undefined;
+      for (const key of this.startedCalls.keys()) {
+        victim ??= key;
+        if (!this.pendingCalls.has(key)) {
+          victim = key;
+          break;
+        }
+      }
+      if (victim !== undefined) this.startedCalls.delete(victim);
     }
-    this.startedCalls.set(callId, started);
+    this.startedCalls.set(callId, track);
   }
 
   /**
@@ -292,55 +321,60 @@ export class CodexSessionParser {
     filePath: string | undefined,
     call: { context: EventContext; explicitDir: boolean },
   ): RawAgentEvent[] {
-    let { context, explicitDir } = call;
-    const prior = this.startedCalls.get(callId);
-    let observedDirs = explicitDir && context.repoPath ? [context.repoPath] : [];
-    let observedFiles = filePath !== undefined ? [filePath] : [];
-    if (prior) {
-      // A mirrored start (function_call vs. exec_command_begin) is dropped only when every directory
-      // and file it names was already observed for this call. A record naming any new directory or
-      // file is emitted so the drift guard sees it, and the pending call remembers ALL of them so the
-      // completion carries every observed path (repoPath, sourcePath, then extraPaths).
-      const dir = explicitDir ? context.repoPath : undefined;
-      const knownDir =
-        dir === undefined ||
-        prior.observedDirs.includes(dir) ||
-        (!prior.explicitDir && dir === prior.repoPath);
-      const knownFile = filePath === undefined || prior.observedFiles.includes(filePath);
-      if (knownDir && knownFile) return [];
-      const pending = this.pendingCalls.get(callId);
-      observedDirs = [...prior.observedDirs];
-      if (!knownDir && dir !== undefined) observedDirs.push(dir);
-      observedFiles = [...prior.observedFiles];
-      if (!knownFile && filePath !== undefined) observedFiles.push(filePath);
-      explicitDir = observedDirs.length > 0;
-      context = { ...context, repoPath: observedDirs[0] ?? prior.repoPath };
-      filePath = filePath ?? prior.filePath;
-      command = command ?? pending?.command;
-      name = pending?.name ?? name;
-    }
-    const extraPaths = [
-      ...observedDirs.slice(2),
-      ...observedFiles.filter((observed) => observed !== filePath),
-    ];
-    if (observedDirs.length > 1) context = { ...context, sourcePath: observedDirs[1] };
-    if (extraPaths.length > 0) context = { ...context, extraPaths };
-    this.markCallStarted(callId, {
-      repoPath: context.repoPath,
-      filePath,
-      explicitDir,
-      observedDirs,
-      observedFiles,
-    });
+    const { context, explicitDir } = call;
+    const dir = context.repoPath;
+    // A relative file belongs to THIS start's directory: resolve it there (keeping dot segments and
+    // symlinks for the drift guard) before it is retained next to other starts' paths. Without an
+    // absolute directory it stays relative and fails closed downstream.
+    const absFile = filePath !== undefined ? (resolveCallDir(filePath, dir) ?? filePath) : undefined;
+    const explicit = explicitDir ? dir : undefined;
+    const pending = this.pendingCalls.get(callId);
+    const prior = pending?.track ?? this.startedCalls.get(callId);
+    const track: CallTrack = prior ?? {
+      primaryDir: dir,
+      primaryFile: absFile,
+      primaryFileDir: absFile !== undefined ? dir : undefined,
+      observedDirs: [],
+      observedFiles: [],
+      overflowed: false,
+    };
+
+    // A mirrored start (function_call vs. exec_command_begin) is dropped only when every directory
+    // and file it names was already observed for this call. The session cwd shown by an implicit
+    // first start counts as seen, but is still recorded once a start names it explicitly.
+    const dirSeen =
+      explicit === undefined || track.observedDirs.includes(explicit) || (prior !== undefined && explicit === track.primaryDir);
+    const fileSeen = absFile === undefined || track.observedFiles.includes(absFile);
+    if (explicit !== undefined) recordObserved(track, track.observedDirs, explicit);
+    if (absFile !== undefined) recordObserved(track, track.observedFiles, absFile);
+    if (prior && dirSeen && fileSeen) return [];
+
+    name = pending?.name ?? name;
+    command = command ?? pending?.command;
     const summary = command
       ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
       : filePath
         ? `${name} ${filePath}`
         : `${name} call`;
     // A start arriving after its call already completed is still emitted but opens no new call.
-    if (!prior || this.pendingCalls.has(callId)) {
-      this.pendingCalls.set(callId, { name, command, filePath, summary, context });
+    if (!prior) {
+      this.pendingCalls.set(callId, { name, command, filePath, summary, context: { ...context }, track });
+    } else if (pending) {
+      if (command && !pending.command) {
+        pending.command = command;
+        pending.summary = summary;
+      }
+      if (absFile !== undefined && track.primaryFile === undefined) {
+        track.primaryFile = absFile;
+        track.primaryFileDir = dir;
+        pending.filePath = filePath;
+      }
     }
+    this.markCallStarted(callId, track);
+    // The emitted start carries only its own directory and file (O(1)); the completion carries the
+    // call's full observed set, built once from the track.
+    const eventContext = cloneContext(context);
+    if (track.overflowed) eventContext.observedPathsOverflowed = true;
     return [
       {
         id: `${id}:call`,
@@ -350,7 +384,7 @@ export class CodexSessionParser {
         summary,
         filePath,
         command,
-        context: cloneContext(context),
+        context: eventContext,
       },
     ];
   }
@@ -359,6 +393,24 @@ export class CodexSessionParser {
     const call = this.pendingCalls.get(callId);
     if (!call) return [];
     this.pendingCalls.delete(callId);
+    const context = cloneContext(call.context);
+    const { track } = call;
+    // The completion is attributed to the first explicit directory any start named (else the first
+    // start's own directory). Every other observed directory and every file beyond the primary one
+    // goes into `extraPaths`, so scope, drift and blocklist checks see ALL of them, and `sourcePath`
+    // keeps its transcript-path meaning. Built once per call, so it is O(K) in the capped set.
+    const dirs = new Set<string>(track.observedDirs);
+    if (track.primaryDir !== undefined) dirs.add(track.primaryDir);
+    const repoPath = track.observedDirs[0] ?? track.primaryDir;
+    if (repoPath !== undefined) context.repoPath = repoPath;
+    // A relative primary file is only meaningful next to its own directory.
+    const filePath = repoPath === track.primaryFileDir ? call.filePath : (track.primaryFile ?? call.filePath);
+    const extraPaths = [
+      ...[...dirs].filter((observed) => observed !== repoPath),
+      ...track.observedFiles.filter((observed) => observed !== track.primaryFile),
+    ];
+    if (extraPaths.length > 0) context.extraPaths = extraPaths;
+    if (track.overflowed) context.observedPathsOverflowed = true;
     return [
       {
         id: `${id}:out`,
@@ -366,10 +418,10 @@ export class CodexSessionParser {
         kind: "tool_call",
         toolName: call.name,
         summary: `${call.summary} (completed)`,
-        filePath: call.filePath,
+        filePath,
         command: call.command,
         rawStdout: output || undefined,
-        context: cloneContext(call.context),
+        context,
       },
     ];
   }
