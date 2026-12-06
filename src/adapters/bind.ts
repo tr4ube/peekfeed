@@ -109,7 +109,10 @@ function commandText(value: unknown): string | undefined {
     if (parts.length >= 3 && /^(?:.*\/)?(?:ba|z|da|k)?sh$/.test(parts[0]!) && /^-[a-z]*c$/.test(parts[1]!)) {
       return parts[2];
     }
-    return parts.join(" ");
+    // Any other argv keeps its boundaries: only a direct `echo <nonce>` invocation counts. Joining
+    // with spaces would let `["printf", "; echo <nonce>"]` masquerade as a shell command.
+    if (parts.length === 2 && /^(?:.*\/)?echo$/.test(parts[0]!)) return `echo ${parts[1]}`;
+    return undefined;
   }
   return undefined;
 }
@@ -152,6 +155,7 @@ function commandRunsBindEcho(command: string, nonce: string): boolean {
   const n = command.length;
   let i = 0;
   let atCommandStart = true;
+  let found = false;
   while (i < n) {
     const ch = command[i];
     if (ch === "\n" || ch === ";" || ch === "|") {
@@ -172,13 +176,13 @@ function commandRunsBindEcho(command: string, nonce: string): boolean {
     if (ch === "#") {
       // `#` at the start of a word introduces a comment through the end of the line.
       const nl = command.indexOf("\n", i);
-      if (nl === -1) return false;
+      if (nl === -1) break;
       i = nl;
       continue;
     }
     if (atCommandStart) {
       pattern.lastIndex = i;
-      if (pattern.test(command)) return true;
+      if (pattern.test(command)) found = true;
       atCommandStart = false;
     }
     // Consume one shell word (honouring quotes/escapes) so separators or `#` inside it are inert.
@@ -193,6 +197,10 @@ function commandRunsBindEcho(command: string, nonce: string): boolean {
         i++;
         while (i < n && command[i] !== '"') i += command[i] === "\\" ? 2 : 1;
         i++;
+      } else if (c === "<" && command[i + 1] === "<") {
+        // Unquoted here-document / here-string: bodies are not commands. Real bind commands never
+        // use them, so fail closed rather than parse here-doc bodies.
+        return false;
       } else if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "|" || c === "&") {
         break;
       } else {
@@ -200,7 +208,7 @@ function commandRunsBindEcho(command: string, nonce: string): boolean {
       }
     }
   }
-  return false;
+  return found;
 }
 
 /** Commands from structured command-execution records only (never tool output or prose). */

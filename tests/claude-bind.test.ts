@@ -396,6 +396,32 @@ describe("isStructuredBindExecutionLine", () => {
     }
   });
 
+  test("Claude: argv arrays keep boundaries; only shell wrappers or direct echo bind", () => {
+    const argv = (v: unknown) =>
+      line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: v } }] } });
+    expect(isStructuredBindExecutionLine(argv(["printf", `; echo ${nonce}`]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(argv(["printf", "%s", `; echo ${nonce}`]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["/bin/echo", nonce]), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `true; echo ${nonce}`]), "claude", nonce)).toBe(true);
+  });
+
+  test("Claude: here-documents never bind", () => {
+    const heredoc = `cat <<EOF\necho ${nonce}\nEOF`;
+    for (const command of [
+      heredoc,
+      `cat <<-EOF\n\techo ${nonce}\nEOF`,
+      `cat <<'EOF'\necho ${nonce}\nEOF`,
+      `cat <<"EOF"\necho ${nonce}\nEOF`,
+      `echo ${nonce}\ncat <<EOF\nx\nEOF`,
+    ]) {
+      expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+    }
+    expect(isStructuredBindExecutionLine(claudeToolUse(["bash", "-lc", heredoc] as unknown as string), "claude", nonce)).toBe(false);
+    // A quoted `<<` is inert text.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<<'; echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
+
   test("Claude: launcher output, prose and non-execution records never match", () => {
     // Launcher stderr landing in a tool_result.
     expect(isStructuredBindExecutionLine(line({
