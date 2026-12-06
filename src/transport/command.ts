@@ -2,6 +2,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>]*)?/i;
+const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
+const URL_SETTLE_MS = 50;
+
+function assertValidLocalPort(port: number): void {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid localPort ${String(port)}: must be an integer between 1 and 65535.`);
+  }
+}
 
 export interface CommandTunnelOptions {
   /**
@@ -14,6 +22,11 @@ export interface CommandTunnelOptions {
   /** Timeout in ms waiting for public URL. Defaults to 20000ms. */
   startupTimeoutMs?: number;
   spawnImpl?: typeof spawn;
+  /**
+   * When set, `start()` refuses any `localPort` other than this one. Pin it to the guest-only
+   * (L2) listener port so the never-tunneled host-control listener (L1) can't be exposed.
+   */
+  expectedLocalPort?: number;
 }
 
 const IS_WINDOWS = process.platform === "win32";
@@ -193,11 +206,35 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     this.options = options;
   }
 
-  async start(params: { localPort: number; streamId: string }): Promise<TransportHandle> {
+  async start(params: {
+    localPort: number;
+    streamId: string;
+    expectedLocalPort?: number;
+  }): Promise<TransportHandle> {
+    assertValidLocalPort(params.localPort);
+    const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
+    if (expectedPort !== undefined && params.localPort !== expectedPort) {
+      throw new Error(
+        `Refusing to tunnel port ${params.localPort}: only the guest-only listener port ${expectedPort} may be exposed.`,
+      );
+    }
+    if (
+      this.options.commandTemplate.includes("{streamId}") &&
+      !SAFE_STREAM_ID_RE.test(params.streamId)
+    ) {
+      throw new Error(
+        `Invalid streamId for command template substitution: must match ${SAFE_STREAM_ID_RE.source}.`,
+      );
+    }
+
     const command = this.options.commandTemplate
       .replaceAll("{port}", String(params.localPort))
       .replaceAll("{streamId}", params.streamId);
-    const urlPattern = this.options.urlPattern ?? GENERIC_HTTPS_URL_RE;
+    const rawPattern = this.options.urlPattern ?? GENERIC_HTTPS_URL_RE;
+    const urlPattern =
+      rawPattern.global || rawPattern.sticky
+        ? new RegExp(rawPattern.source, rawPattern.flags.replace(/[gy]/g, ""))
+        : rawPattern;
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
 
@@ -221,11 +258,22 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let logs = "";
+      const streamCleanups: Array<() => void> = [];
+      const pendingReaders: Array<() => string | undefined> = [];
+
+      const detachListeners = () => {
+        for (const cleanup of streamCleanups) {
+          cleanup();
+        }
+        child.off("error", onError);
+        child.off("exit", onExit);
+      };
 
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        detachListeners();
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
           void stopProcess(child, groupKnownGone).then(
@@ -233,29 +281,89 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
           );
         } else {
+          child.stdout?.resume();
+          child.stderr?.resume();
           resolveUrl(url!);
         }
       };
 
-      const onData = (chunk: Buffer | string) => {
-        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        logs = (logs + text).slice(-4000);
-        const m = text.match(urlPattern) ?? logs.match(urlPattern);
-        if (m?.[0]) {
-          finish(null, m[0].replace(/\/+$/, ""));
+      const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
+        if (!stream) return;
+        let streamLogs = "";
+        let pendingUrl: string | undefined;
+        let settleTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const clearSettleTimer = () => {
+          if (settleTimer !== undefined) {
+            clearTimeout(settleTimer);
+            settleTimer = undefined;
+          }
+        };
+
+        const onData = (chunk: Buffer | string) => {
+          if (settled) return;
+          const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+          logs = (logs + text).slice(-4000);
+          streamLogs = (streamLogs + text).slice(-4000);
+          clearSettleTimer();
+
+          const m = streamLogs.match(urlPattern);
+          if (m?.[0] && m.index !== undefined) {
+            const candidate = m[0].replace(/\/+$/, "");
+            if (m.index + m[0].length < streamLogs.length) {
+              finish(null, candidate);
+            } else {
+              pendingUrl = candidate;
+              settleTimer = setTimeout(() => {
+                settleTimer = undefined;
+                finish(null, candidate);
+              }, URL_SETTLE_MS);
+            }
+          } else {
+            pendingUrl = undefined;
+          }
+        };
+
+        const onStreamEnd = () => {
+          if (settled) return;
+          if (pendingUrl) {
+            clearSettleTimer();
+            finish(null, pendingUrl);
+          }
+        };
+
+        pendingReaders.push(() => pendingUrl);
+        stream.on("data", onData);
+        stream.once("end", onStreamEnd);
+        stream.once("close", onStreamEnd);
+
+        streamCleanups.push(() => {
+          clearSettleTimer();
+          stream.off("data", onData);
+          stream.off("end", onStreamEnd);
+          stream.off("close", onStreamEnd);
+        });
+      };
+
+      const onError = (err: Error) => {
+        finish(err);
+      };
+
+      const onExit = (code: number | null) => {
+        if (code === 0 && pendingReaders.some((read) => read() !== undefined)) {
+          return;
         }
+        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
       };
 
       const timer = setTimeout(() => {
         finish(new Error(`Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${logs}`));
       }, timeoutMs);
 
-      child.stdout?.on("data", onData);
-      child.stderr?.on("data", onData);
-      child.once("error", (err) => finish(err));
-      child.once("exit", (code) => {
-        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
-      });
+      attachStream(child.stdout);
+      attachStream(child.stderr);
+      child.once("error", onError);
+      child.once("exit", onExit);
     });
 
     let closePromise: Promise<void> | undefined;
