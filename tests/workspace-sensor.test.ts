@@ -382,6 +382,33 @@ fi
     expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
   });
 
+  test("protects popped startup content when a live edit lands in the same debounce window", async () => {
+    const { root } = fixture();
+    write(root, "tracked.ts", "before\n");
+    commit(root);
+    write(root, "tracked.ts", "synthetic private hunk\n");
+    git(root, "stash", "push");
+    git(root, "stash", "apply");
+    const { events } = await start(adapterFor(root, { debounceMs: 150 }));
+    git(root, "restore", "--", "tracked.ts");
+    await waitFor(() => findChange(events, "tracked.ts", "modify"));
+    write(root, "tracked.ts", "live edit after restore\n");
+    await waitFor(() => events.find((event) => event.kind === "file_change" &&
+      event.diffPatch?.includes("+live edit after restore")));
+
+    let offset = events.length;
+    git(root, "restore", "--", "tracked.ts");
+    await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    offset = events.length;
+    git(root, "stash", "pop");
+    // No wait: the edit must land before the adapter observes the pop.
+    write(root, "tracked.ts", "synthetic private hunk\nnext live edit\n");
+    const dirty = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    expect(dirty.diffPatch).toBeUndefined();
+    expect(dirty.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
+    expect(JSON.stringify(events.slice(offset))).not.toContain("synthetic private hunk");
+  });
+
   test.each([
     ["an empty stash stack", false],
     ["an older unrelated stash", true],

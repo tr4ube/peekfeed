@@ -48,7 +48,9 @@ type Changes = Map<string, ChangeType>;
 type Snapshot = Map<string, Pick<Stats, "mtimeMs" | "size">>;
 type GitState = { branch?: string; head?: string };
 type GitRepository = { top: string; gitDir: string; prefix: string };
-type StashState = { entries: string[]; fingerprint: string };
+// `stable` omits the git directory root, whose mtime changes on every commit or
+// index lock, so it can be compared across flushes to detect stash changes.
+type StashState = { entries: string[]; fingerprint: string; stable: string };
 
 function canonicalDirectory(path: string): string {
   const root = realpathSync(path);
@@ -108,12 +110,13 @@ function gitCommonDirectory(repo: GitRepository): string {
   return statPath(commonPath) ? gitDirectoryFromFile(commonPath, "") : repo.gitDir;
 }
 
-function stashFingerprint(repo: GitRepository): string | undefined {
+function stashFingerprint(repo: GitRepository): { full: string; stable: string } | undefined {
   try {
     const commonDir = gitCommonDirectory(repo);
     // This fingerprint only covers the files backend.
     if (statPath(join(commonDir, "reftable"))) return undefined;
     const fingerprint = [commonDir];
+    const stable = [commonDir];
     for (const [path, file] of [
       ["", false], ["refs", false], ["refs/stash", true],
       ["logs", false], ["logs/refs", false], ["logs/refs/stash", true],
@@ -122,9 +125,11 @@ function stashFingerprint(repo: GitRepository): string | undefined {
       if (stat && !(file ? stat.isFile() : stat.isDirectory())) return undefined;
       // Directory changes can reveal a push and pop, but both can happen
       // within one timestamp tick and leave the same fingerprint.
-      fingerprint.push(stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "");
+      const entry = stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "";
+      fingerprint.push(entry);
+      if (path !== "") stable.push(entry);
     }
-    return JSON.stringify(fingerprint);
+    return { full: JSON.stringify(fingerprint), stable: JSON.stringify(stable) };
   } catch {
     return undefined;
   }
@@ -366,15 +371,19 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
   }
 
   private async gitStashState(repo: GitRepository, signal: AbortSignal): Promise<StashState | undefined> {
-    const fingerprint = stashFingerprint(repo);
-    if (fingerprint === undefined) return undefined;
+    const before = stashFingerprint(repo);
+    if (before === undefined) return undefined;
     const output = await this.git(repo, [
       "stash", "list", "--format=%H", "--no-patch", "--no-show-signature", "--no-notes",
     ], signal);
-    if (output === undefined || fingerprint !== stashFingerprint(repo)) return undefined;
+    if (output === undefined || before.full !== stashFingerprint(repo)?.full) return undefined;
     const entries = output.trim().split("\n").filter(Boolean);
     if (entries.some((entry) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entry))) return undefined;
-    return { entries, fingerprint: JSON.stringify([fingerprint, entries]) };
+    return {
+      entries,
+      fingerprint: JSON.stringify([before.full, entries]),
+      stable: JSON.stringify([before.stable, entries]),
+    };
   }
 
   private canDiff(path: string): boolean {
@@ -513,6 +522,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
       }
     }
     const initialStashIds = new Set(initialStashes?.entries);
+    let lastStashState = baselineStashes || undefined;
     const protectRestoredContent = (path: string): boolean => {
       const baselineHash = preExistingDirtyHashes.get(path);
       if (baselineHash === undefined) return false;
@@ -561,6 +571,20 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
 
         let diffRepo = hasDiffBaseline && (nextGit.branch || nextGit.head) ? sameRepo : undefined;
         const cleanHashes = new Map<string, string | null>();
+        let stashChanged = false;
+        if (diffRepo && (preExistingDirtyHashes.size || preExistingDirtyPaths.size)) {
+          // Check on every flush, even after a path was released: a pop plus a
+          // live edit inside one debounce window looks like an ordinary edit.
+          const currentStashState = await this.gitStashState(diffRepo, signal);
+          if (stopped) return;
+          stashChanged = !currentStashState || !lastStashState ||
+            currentStashState.stable !== lastStashState.stable;
+          if (stashChanged) {
+            for (const path of preExistingDirtyHashes.keys()) preExistingDirtyPaths.add(path);
+          }
+          if (currentStashState) lastStashState = currentStashState;
+          else diffRepo = undefined;
+        }
         if (diffRepo && preExistingDirtyPaths.size) {
           // Only release a clean path after a stable status check with no new
           // stash that could still restore its pre-existing contents.
@@ -571,7 +595,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
             const cleanPaths = [...preExistingDirtyPaths].filter((path) =>
               !status.has(path) && preExistingDirtyHashes.has(path)
             );
-            if (cleanPaths.length && beforeStatus?.entries.every((entry) => initialStashIds.has(entry)) &&
+            if (cleanPaths.length && !stashChanged && beforeStatus?.entries.every((entry) => initialStashIds.has(entry)) &&
                 beforeStatus.fingerprint === (await this.gitStashState(diffRepo, signal))?.fingerprint) {
               // A stash round trip can leave identical metadata. Check the
               // worktree and index again before releasing any clean path.
@@ -622,10 +646,20 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
         if (!diffRepo) return;
         for (const [path, changeType] of diffQueue) {
           if (stopped) return;
-          const diff = !protectRestoredContent(path) && this.canDiff(path)
+          let diff = !protectRestoredContent(path) && this.canDiff(path)
             ? await this.diff(diffRepo, path, signal)
             : {};
           if (stopped) return;
+          if (preExistingDirtyHashes.size) {
+            // A stash change while the diff ran may have mixed restored WIP into it.
+            const afterDiff = await this.gitStashState(diffRepo, signal);
+            if (stopped) return;
+            if (!afterDiff || !lastStashState || afterDiff.stable !== lastStashState.stable) {
+              for (const hashed of preExistingDirtyHashes.keys()) preExistingDirtyPaths.add(hashed);
+              if (afterDiff) lastStashState = afterDiff;
+              diff = { diffSummary: PRE_EXISTING_DIRTY_SUMMARY };
+            }
+          }
           onEvent(this.fileEvent(path, changeType, context, preExistingDirtyPaths.has(path) || protectRestoredContent(path)
             ? { diffSummary: PRE_EXISTING_DIRTY_SUMMARY }
             : diff));
