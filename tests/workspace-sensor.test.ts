@@ -410,6 +410,84 @@ fi
     expect(errors).toEqual([]);
   });
 
+  test.each([
+    ["an empty stash stack", false],
+    ["an older unrelated stash", true],
+  ])("keeps WIP private when stash push and pop bracket reconciliation with %s", async (_scenario, olderStash) => {
+    const { directory, root } = fixture();
+    const privateWip = "PRE_EXISTING_WIP_DUMMY";
+    for (const path of ["app.ts", "other.ts"]) write(root, path, "before\n");
+    commit(root);
+    if (olderStash) {
+      write(root, "other.ts", "unrelated stash\n");
+      git(root, "stash", "push");
+    }
+    const originalStashes = git(root, "stash", "list", "--format=%H");
+    const runRace = quoteShell(join(directory, "run-race"));
+    const cleanStatus = quoteShell(join(directory, "clean-status"));
+    const fixtureGit = `${quoteShell(realGit)} -C ${quoteShell(root)}`;
+    recordGit(directory, `
+case "$*" in
+  *" status --porcelain=v1 "*)
+    if [ -f ${runRace} ]; then
+      set -e
+      rm ${runRace}
+      ${fixtureGit} stash push --quiet
+      ${quoteShell(realGit)} "$@" > ${cleanStatus}
+      ${fixtureGit} stash pop --quiet
+      cat ${cleanStatus}
+      exit
+    fi
+    ;;
+esac
+`);
+    write(root, "app.ts", `${privateWip}\n`);
+    const { events, errors } = await start(adapterFor(root, { reconcileIntervalMs: 10_000, debounceMs: 25 }));
+
+    write(directory, "run-race", "");
+    write(root, "app.ts", `${privateWip}\nlive edit\n`);
+    const restored = await waitFor(() => findChange(events, "app.ts", "modify"));
+    expect(readFileSync(join(directory, "clean-status"), "utf8")).toBe("");
+    expect(git(root, "stash", "list", "--format=%H")).toBe(originalStashes);
+    expect(readFileSync(join(root, "app.ts"), "utf8")).toContain(privateWip);
+    expect(restored.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
+    expect(restored.diffPatch).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain(privateWip);
+    expect(errors).toEqual([]);
+  });
+
+  test("keeps the watch metadata-only when a stash push hides WIP from startup status", async () => {
+    const { directory, root } = fixture();
+    const privateWip = "PRE_EXISTING_WIP_DUMMY";
+    for (const path of ["app.ts", "other.ts"]) write(root, path, "before\n");
+    commit(root);
+    write(root, "app.ts", `${privateWip}\n`);
+    const pushMarker = quoteShell(join(directory, "pushed"));
+    const calls = recordGit(directory, `
+case "$*" in
+  *" status --porcelain=v1 "*)
+    if [ ! -f ${pushMarker} ]; then
+      set -e
+      ${quoteShell(realGit)} -C ${quoteShell(root)} stash push --quiet
+      : > ${pushMarker}
+    fi
+    ;;
+esac
+`);
+    const { events, errors } = await start(adapterFor(root, { debounceMs: 25 }));
+    expect(git(root, "status", "--porcelain")).toBe("");
+    git(root, "stash", "pop");
+    write(root, "app.ts", `${privateWip}\nlive edit\n`);
+    const restored = await waitFor(() => findChange(events, "app.ts", "modify"));
+    write(root, "other.ts", "unrelated live edit\n");
+    const unrelated = await waitFor(() => findChange(events, "other.ts", "modify"));
+    expect(restored.diffPatch).toBeUndefined();
+    expect(unrelated.diffPatch).toBeUndefined();
+    expect(calls().some((line) => line.includes(" diff --no-ext-diff "))).toBe(false);
+    expect(JSON.stringify(events)).not.toContain(privateWip);
+    expect(errors).toEqual([]);
+  });
+
   test("reconciliation independently detects file edits, branch switches and commits", async () => {
     const { root } = fixture();
     write(root, "tracked.ts", "before\n");

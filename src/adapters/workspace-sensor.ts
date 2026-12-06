@@ -46,6 +46,7 @@ type Changes = Map<string, ChangeType>;
 type Snapshot = Map<string, Pick<Stats, "mtimeMs" | "size">>;
 type GitState = { branch?: string; head?: string };
 type GitRepository = { top: string; gitDir: string; prefix: string };
+type StashState = { entries: string[]; fingerprint: string };
 
 function canonicalDirectory(path: string): string {
   const root = realpathSync(path);
@@ -89,6 +90,33 @@ function gitDirectoryFromFile(path: string, prefix: string): string {
     throw new Error("Invalid Git directory pointer");
   }
   return canonicalDirectory(resolve(dirname(path), target));
+}
+
+function gitCommonDirectory(repo: GitRepository): string {
+  const commonPath = join(repo.gitDir, "commondir");
+  return statPath(commonPath) ? gitDirectoryFromFile(commonPath, "") : repo.gitDir;
+}
+
+function stashFingerprint(repo: GitRepository): string | undefined {
+  try {
+    const commonDir = gitCommonDirectory(repo);
+    // This fingerprint only covers the files backend.
+    if (statPath(join(commonDir, "reftable"))) return undefined;
+    const fingerprint = [commonDir];
+    for (const [path, file] of [
+      ["", false], ["refs", false], ["refs/stash", true],
+      ["logs", false], ["logs/refs", false], ["logs/refs/stash", true],
+    ] as const) {
+      const stat = lstatSync(join(commonDir, path), { bigint: true, throwIfNoEntry: false });
+      if (stat && !(file ? stat.isFile() : stat.isDirectory())) return undefined;
+      // Even when pop removes the last stash, the parent directories record
+      // the creation and removal of the ref and reflog.
+      fingerprint.push(stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "");
+    }
+    return JSON.stringify(fingerprint);
+  } catch {
+    return undefined;
+  }
 }
 
 function safeGitConfig(path: string): boolean {
@@ -267,8 +295,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     try {
       if (signal?.aborted) return undefined;
       // Linked worktrees inherit the common config and may add a per-worktree config.
-      const commonPath = join(repo.gitDir, "commondir");
-      const commonDir = statPath(commonPath) ? gitDirectoryFromFile(commonPath, "") : repo.gitDir;
+      const commonDir = gitCommonDirectory(repo);
       if (!statPath(join(repo.gitDir, "HEAD"))?.isFile() ||
           !statPath(join(commonDir, "objects"))?.isDirectory()) return undefined;
       if (!safeGitConfig(join(commonDir, "config"))) return undefined;
@@ -327,14 +354,16 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     return paths;
   }
 
-  private async gitStashEntries(repo: GitRepository, signal: AbortSignal): Promise<string[] | undefined> {
+  private async gitStashState(repo: GitRepository, signal: AbortSignal): Promise<StashState | undefined> {
+    const fingerprint = stashFingerprint(repo);
+    if (fingerprint === undefined) return undefined;
     const output = await this.git(repo, [
       "stash", "list", "--format=%H", "--no-patch", "--no-show-signature", "--no-notes",
     ], signal);
-    if (output === undefined) return undefined;
+    if (output === undefined || fingerprint !== stashFingerprint(repo)) return undefined;
     const entries = output.trim().split("\n").filter(Boolean);
     if (entries.some((entry) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entry))) return undefined;
-    return entries;
+    return { entries, fingerprint: JSON.stringify([fingerprint, entries]) };
   }
 
   private canDiff(path: string): boolean {
@@ -431,20 +460,19 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    let files = this.scan().files;
     const controller = new AbortController();
     const { signal } = controller;
     const repo = this.gitRepository();
-    const initialStashes = repo && this.includeDiffs ? await this.gitStashEntries(repo, signal) : undefined;
-    const initialStatus = repo && this.includeDiffs ? await this.gitStatus(repo, signal) : undefined;
-    const hasDiffBaseline = initialStatus !== undefined;
+    const diffBaselineRepo = repo && this.includeDiffs ? repo : undefined;
+    const initialStashes = diffBaselineRepo && await this.gitStashState(diffBaselineRepo, signal);
+    let files = this.scan().files;
+    const initialStatus = diffBaselineRepo && initialStashes && await this.gitStatus(diffBaselineRepo, signal);
+    const baselineStashes = diffBaselineRepo && initialStatus && await this.gitStashState(diffBaselineRepo, signal);
+    // A push may hide dirty paths from the initial status. Without a reliable
+    // baseline, keep the entire watch in metadata-only mode.
+    const hasDiffBaseline = baselineStashes !== undefined && baselineStashes.fingerprint === initialStashes?.fingerprint;
     const preExistingDirtyPaths = new Set(initialStatus?.keys());
-    const initialStashIds = new Set(initialStashes);
-    const hasNoNewStashes = async (repo: GitRepository): Promise<boolean> => {
-      if (!initialStashes) return false;
-      const entries = await this.gitStashEntries(repo, signal);
-      return entries?.every((entry) => initialStashIds.has(entry)) === true;
-    };
+    const initialStashIds = new Set(initialStashes?.entries);
     let git = repo ? await this.gitState(repo, signal) : {};
     let stopped = false;
     let flushing = false;
@@ -483,17 +511,17 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           milestone = `Commit ${nextGit.head}${subject ? `: ${subject}` : ""}`;
         }
 
-        // A stash created during the watch can restore pre-existing WIP even
-        // after Git reports a clean path or HEAD moves. Check both sides of
-        // status so a pop during the check cannot release the path early.
-        let diffRepo = nextGit.branch || nextGit.head ? sameRepo : undefined;
+        let diffRepo = hasDiffBaseline && (nextGit.branch || nextGit.head) ? sameRepo : undefined;
         if (diffRepo && preExistingDirtyPaths.size) {
-          const noNewStashes = await hasNoNewStashes(diffRepo);
+          // Only release a clean path after a stable status check with no new
+          // stash that could still restore its pre-existing contents.
+          const beforeStatus = await this.gitStashState(diffRepo, signal);
           const status = await this.gitStatus(diffRepo, signal);
           if (stopped) return;
           if (status) {
             const cleanPaths = [...preExistingDirtyPaths].filter((path) => !status.has(path));
-            if (noNewStashes && cleanPaths.length && await hasNoNewStashes(diffRepo)) {
+            if (cleanPaths.length && beforeStatus?.entries.every((entry) => initialStashIds.has(entry)) &&
+                beforeStatus.fingerprint === (await this.gitStashState(diffRepo, signal))?.fingerprint) {
               for (const path of cleanPaths) preExistingDirtyPaths.delete(path);
             }
             if (stopped) return;
@@ -518,7 +546,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           let diff: Pick<RawFileChangeEvent, "diffSummary" | "diffPatch"> = {};
           if (preExistingDirtyPaths.has(path)) {
             diff = { diffSummary: "modified (pre-existing dirty file; patch omitted)" };
-          } else if (diffRepo && hasDiffBaseline && this.canDiff(path)) {
+          } else if (diffRepo && this.canDiff(path)) {
             if (diffQueue.length < this.maxDiffsPerBatch) {
               diffQueue.push([path, changeType]);
               continue;
