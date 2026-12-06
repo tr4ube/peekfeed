@@ -43,33 +43,80 @@ export class LocalGuestStreamClient implements ReadOnlyStreamClient {
   }
 }
 
+const DEFAULT_REMOTE_TIMEOUT_MS = 15_000;
+const MAX_REMOTE_TIMEOUT_MS = 2_147_483_647;
+
+export interface RemoteHttpStreamClientOptions {
+  timeoutMs?: number;
+}
+
+function normalizeRemoteBaseUrl(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("peekfeed remote baseUrl is not a valid URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("peekfeed remote baseUrl must use http or https");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("peekfeed remote baseUrl must not contain credentials");
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+}
+
 export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
   private readonly baseUrl: string;
   private readonly guestToken: string;
+  private readonly timeoutMs: number;
 
-  constructor(baseUrl: string, guestToken: string) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  constructor(
+    baseUrl: string,
+    guestToken: string,
+    options?: RemoteHttpStreamClientOptions,
+  ) {
+    this.baseUrl = normalizeRemoteBaseUrl(baseUrl);
     this.guestToken = guestToken;
+    const rawTimeout = options?.timeoutMs;
+    this.timeoutMs =
+      typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(MAX_REMOTE_TIMEOUT_MS, Math.max(1, Math.floor(rawTimeout)))
+        : DEFAULT_REMOTE_TIMEOUT_MS;
+  }
+
+  private scrubToken(text: string): string {
+    return this.guestToken ? text.split(this.guestToken).join("[REDACTED]") : text;
   }
 
   private async fetchJson<T>(path: string): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      headers: {
-        Authorization: `Bearer ${this.guestToken}`,
-        Accept: "application/json",
-      },
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        headers: {
+          Authorization: `Bearer ${this.guestToken}`,
+          Accept: "application/json",
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (err) {
+      if (this.guestToken && err instanceof Error && err.message.includes(this.guestToken)) {
+        throw new Error(this.scrubToken(err.message));
+      }
+      throw err;
+    }
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
       try {
-        const body = (await res.json()) as { error?: string };
-        if (body.error) {
+        const body = (await res.json()) as { error?: unknown };
+        if (typeof body?.error === "string" && body.error) {
           detail = body.error;
         }
       } catch {
         // ignore body parse failure
       }
-      throw new Error(`peekfeed remote error (${res.status}): ${detail}`);
+      throw new Error(`peekfeed remote error (${res.status}): ${this.scrubToken(detail)}`);
     }
     return (await res.json()) as T;
   }
@@ -191,6 +238,17 @@ export const READONLY_MCP_TOOLS = [
   },
 ] as const;
 
+function isValidJsonRpcId(id: unknown): id is string | number | null | undefined {
+  if (id === undefined || id === null || typeof id === "string") {
+    return true;
+  }
+  return typeof id === "number" && Number.isFinite(id);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export async function handleMcpJsonRpcRequest(
   request: JsonRpcRequest,
   client: ReadOnlyStreamClient,
@@ -201,6 +259,13 @@ export async function handleMcpJsonRpcRequest(
       jsonrpc: "2.0",
       id: null,
       error: { code: -32600, message: "Invalid Request" },
+    };
+  }
+  if (!isValidJsonRpcId((request as { id?: unknown }).id)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id" },
     };
   }
   const isNotification = request.id === undefined;
@@ -250,12 +315,25 @@ export async function handleMcpJsonRpcRequest(
   }
 
   if (request.method === "tools/call") {
-    const params = request.params ?? {};
+    const rawParams: unknown = request.params;
+    if (rawParams !== undefined && !isPlainObject(rawParams)) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params" },
+      };
+    }
+    const params = rawParams ?? {};
+    const rawArgs: unknown = params.arguments;
+    if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params" },
+      };
+    }
     const toolName = typeof params.name === "string" ? params.name : "";
-    const args =
-      params.arguments && typeof params.arguments === "object"
-        ? (params.arguments as Record<string, unknown>)
-        : {};
+    const args = rawArgs ?? {};
 
     try {
       let data: unknown;

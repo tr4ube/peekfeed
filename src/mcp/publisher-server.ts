@@ -1,6 +1,6 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import type {
   RawGoalUpdateEvent,
@@ -24,6 +24,7 @@ const MAX_TEXT_CHARS = 4000;
 const MAX_SPEAKER_CHARS = 100;
 const MAX_TITLE_CHARS = 200;
 const MAX_CHILD_ID_CHARS = 128;
+const MAX_HOST_META_BYTES = 64 * 1024;
 const REQUEST_TIMEOUT_MS = 5000;
 
 export interface PublisherMcpOptions {
@@ -108,18 +109,34 @@ export function resolveLocalHostConnection(
   let parsed: unknown;
   let fd: number | undefined;
   try {
-    if (!options.hostFilePath) {
-      const dirStat = lstatSync(resolve(defaultWorkspaceDir, ".peekfeed"));
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-        return undefined;
-      }
+    const dirStat = lstatSync(dirname(filePath));
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return undefined;
     }
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     const stat = fstatSync(fd);
     if (!stat.isFile()) {
       return undefined;
     }
-    parsed = JSON.parse(readFileSync(fd, "utf8"));
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+      return undefined;
+    }
+    if (stat.size > MAX_HOST_META_BYTES) {
+      return undefined;
+    }
+    const buf = Buffer.allocUnsafe(MAX_HOST_META_BYTES + 1);
+    let totalRead = 0;
+    while (totalRead < buf.length) {
+      const bytesRead = readSync(fd, buf, totalRead, buf.length - totalRead, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalRead += bytesRead;
+    }
+    if (totalRead > MAX_HOST_META_BYTES) {
+      return undefined;
+    }
+    parsed = JSON.parse(buf.subarray(0, totalRead).toString("utf8"));
   } catch {
     return undefined;
   } finally {
@@ -131,7 +148,7 @@ export function resolveLocalHostConnection(
       }
     }
   }
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return undefined;
   }
   const meta = parsed as Record<string, unknown>;
@@ -234,6 +251,17 @@ function errorResult(message: string) {
   return { isError: true, content: [{ type: "text", text: message }] };
 }
 
+function isValidJsonRpcId(id: unknown): id is string | number | null | undefined {
+  if (id === undefined || id === null || typeof id === "string") {
+    return true;
+  }
+  return typeof id === "number" && Number.isFinite(id);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export class PeekfeedPublisherMcpServer {
   private readonly options: PublisherMcpOptions;
 
@@ -245,6 +273,9 @@ export class PeekfeedPublisherMcpServer {
     // JSON.parse can yield null, arrays, strings, or numbers; none are valid JSON-RPC requests.
     if (!request || typeof request !== "object" || Array.isArray(request)) {
       return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+    }
+    if (!isValidJsonRpcId((request as { id?: unknown }).id)) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id" } };
     }
     const isNotification = request.id === undefined;
     const id = request.id ?? null;
@@ -273,12 +304,17 @@ export class PeekfeedPublisherMcpServer {
       return { jsonrpc: "2.0", id, result: { tools: PUBLISHER_MCP_TOOLS } };
     }
     if (request.method === "tools/call") {
-      const params = request.params ?? {};
+      const rawParams: unknown = request.params;
+      if (rawParams !== undefined && !isPlainObject(rawParams)) {
+        return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } };
+      }
+      const params = rawParams ?? {};
+      const rawArgs: unknown = params.arguments;
+      if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
+        return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } };
+      }
       const toolName = typeof params.name === "string" ? params.name : "";
-      const args =
-        params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
-          ? (params.arguments as Record<string, unknown>)
-          : {};
+      const args = rawArgs ?? {};
       if (!PUBLISHER_MCP_TOOLS.some((tool) => tool.name === toolName)) {
         return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } };
       }
