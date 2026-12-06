@@ -779,7 +779,7 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
       admissionMode: "auto",
     });
 
-    session.ingest({
+    const result = session.ingest({
       id: "att-msg",
       ts: Date.now(),
       kind: "message",
@@ -802,6 +802,8 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
         },
       ],
     });
+    if (result.status !== "emitted" || result.event.kind !== "chat") throw new Error("Expected chat");
+    const [png, svg] = result.event.payload.attachments!;
 
     for (let i = 1; i <= 65; i += 1) {
       session.ingest({
@@ -827,7 +829,7 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
       const hostHeaders = { Authorization: `Bearer ${sidecar.hostToken}` };
 
       // Valid PNG served inline with nosniff + sandbox CSP
-      const guestPng = await fetch(`${localUrl}/api/stream/attachments/valid-png`, { headers: guestHeaders });
+      const guestPng = await fetch(`${localUrl}/api/stream/attachments/${png!.id}`, { headers: guestHeaders });
       expect(guestPng.status).toBe(200);
       expect(guestPng.headers.get("content-type")).toBe("image/png");
       expect(guestPng.headers.get("content-disposition")).toBe("inline");
@@ -836,8 +838,8 @@ describe("Sidecar HTTP server + Read-only MCP (HTTP & stdio client) E2E", () => 
 
       // Active SVG (even claiming image/png) is forced to octet-stream attachment download on BOTH host and guest routes
       for (const [url, hdrs] of [
-        [`${localUrl}/api/stream/attachments/forged-svg`, guestHeaders],
-        [`${localUrl}/api/host/attachments/forged-svg`, hostHeaders],
+        [`${localUrl}/api/stream/attachments/${svg!.id}`, guestHeaders],
+        [`${localUrl}/api/host/attachments/${svg!.id}`, hostHeaders],
       ] as const) {
         const res = await fetch(url, { headers: hdrs });
         expect(res.status).toBe(200);

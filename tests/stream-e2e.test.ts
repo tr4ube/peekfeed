@@ -174,7 +174,7 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
       disclosure: { attachmentPolicy: "auto_share" },
     });
     const { guestId } = session.knock();
-    session.ingest({
+    const result = session.ingest({
       id: "msg",
       ts: Date.now(),
       kind: "message",
@@ -188,12 +188,14 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
         dataBase64: Buffer.from("Dummy notes").toString("base64"),
       }],
     });
-    expect(session.getAttachmentForGuest(guestId, "notes")?.bytes.toString()).toBe("Dummy notes");
+    if (result.status !== "emitted" || result.event.kind !== "chat") throw new Error("Expected chat");
+    const key = result.event.payload.attachments![0]!.id;
+    expect(session.getAttachmentForGuest(guestId, key)?.bytes.toString()).toBe("Dummy notes");
     session.setDisclosure({ level: "activity_only" });
-    expect(session.getAttachmentForGuest(guestId, "notes")).toBeUndefined();
-    expect(session.getAttachmentForHost("notes")).toBeDefined();
+    expect(session.getAttachmentForGuest(guestId, key)).toBeUndefined();
+    expect(session.getAttachmentForHost(key)).toBeDefined();
     session.setDisclosure({ level: "chat_only" });
-    expect(session.getAttachmentForGuest(guestId, "notes")?.bytes.toString()).toBe("Dummy notes");
+    expect(session.getAttachmentForGuest(guestId, key)?.bytes.toString()).toBe("Dummy notes");
   });
 
   test("host live preview compares activity_only vs activity_plus_chat without mutating stream state", () => {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   DEFAULT_DISCLOSURE_CONFIG,
   type DisclosureConfig,
@@ -55,9 +56,21 @@ class RedactionAccumulator {
   }
 }
 
+const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+
+function decodeAttachment(encoded: string): Buffer {
+  const decoded = Buffer.from(encoded, "base64");
+  if (decoded.byteLength === decoded.buffer.byteLength) return decoded;
+  // Node may return a slice of a pool or of a much larger allocation for
+  // whitespace-heavy base64. Charge the store for exactly what it retains.
+  const bytes = Buffer.allocUnsafeSlow(decoded.length);
+  decoded.copy(bytes);
+  return bytes;
+}
+
 export interface ProjectionContext {
   expandedSubagentIds?: ReadonlySet<string>;
-  approvedAttachmentIds?: ReadonlySet<string>;
+  onAttachment?: (attachment: ProjectedAttachment, bytes: Buffer) => void;
 }
 
 export class RedactionPipeline {
@@ -240,9 +253,11 @@ export class RedactionPipeline {
               kind: safeRole === "user" ? "human" : "agent",
             };
 
+        const text = this.redactText(rawEvent.text, disclosure, acc);
         let attachments: ProjectedAttachment[] | undefined;
         if (rawEvent.attachments && rawEvent.attachments.length > 0) {
           const safeAttachments: ProjectedAttachment[] = [];
+          const accepted: { attachment: ProjectedAttachment; encoded: string }[] = [];
           for (const att of rawEvent.attachments) {
             if (
               this.blocklist.isBlockedPath(att.name) ||
@@ -251,20 +266,30 @@ export class RedactionPipeline {
               acc.add("blocked_path");
               continue;
             }
-            const shared =
-              disclosure.attachmentPolicy === "auto_share" ||
-              (disclosure.attachmentPolicy === "per_item_approve" &&
-                (ctx.approvedAttachmentIds?.has(att.id) ?? false));
-            const rawSummary = att.summary ?? att.altText;
-            safeAttachments.push({
-              id: att.id,
+            const id = randomUUID();
+            const encoded = att.dataBase64;
+            // Bound input length first, including padding and ignored base64 characters.
+            const withinLimit = typeof encoded === "string" && encoded.length > 0 &&
+              encoded.length <= 4 * Math.ceil(MAX_ATTACHMENT_BYTES / 3) &&
+              Buffer.byteLength(encoded, "base64") <= MAX_ATTACHMENT_BYTES;
+            const shared = withinLimit && disclosure.attachmentPolicy === "auto_share";
+            const attachment: ProjectedAttachment = {
+              id,
               name: this.redactText(att.name, disclosure, acc),
               mimeType: att.mimeType,
               kind: att.kind,
-              summary: clean(rawSummary),
+              summary: clean(att.summary ?? att.altText),
               shared,
-              url: shared ? `/api/stream/attachments/${encodeURIComponent(att.id)}` : undefined,
-            });
+              url: shared ? `/api/stream/attachments/${id}` : undefined,
+            };
+            safeAttachments.push(attachment);
+            if (withinLimit && ctx.onAttachment) {
+              accepted.push({ attachment, encoded });
+            }
+          }
+          // Decode one at a time after the whole message passes projection.
+          for (const { attachment, encoded } of accepted) {
+            ctx.onAttachment!(attachment, decodeAttachment(encoded));
           }
           if (safeAttachments.length > 0) {
             attachments = safeAttachments;
@@ -281,7 +306,7 @@ export class RedactionPipeline {
             payload: {
               role: safeRole,
               speaker,
-              text: this.redactText(rawEvent.text, disclosure, acc),
+              text,
               attachments,
             },
             redactions: acc.toReport(),
