@@ -48,6 +48,11 @@ export interface BindSearchOptions extends DiscoverSessionsOptions {
   maxScanBytes?: number;
   /** Maximum number of (newest) candidate files scanned per search (default 40). */
   maxCandidates?: number;
+  /**
+   * Test seam: invoked after discovery pinned each candidate's `(dev, ino)` and before any file
+   * is scanned, so tests can swap a file and prove the pinned identity is enforced.
+   */
+  onCandidatesDiscovered?: (candidates: readonly DiscoveredSession[]) => void | Promise<void>;
 }
 
 export interface BindWaitOptions extends BindSearchOptions {
@@ -98,7 +103,14 @@ function unwrapJsonQuotedString(value: unknown): unknown {
 /** A shell command as a single string (arrays such as `["bash", "-lc", "echo …"]` are joined). */
 function commandText(value: unknown): string | undefined {
   if (typeof value === "string") return value;
-  if (Array.isArray(value) && value.every((part) => typeof part === "string")) return value.join(" ");
+  if (Array.isArray(value) && value.every((part) => typeof part === "string")) {
+    const parts = value as string[];
+    // `["bash", "-lc", "<script>"]`: the script is the shell command string, not an argument list.
+    if (parts.length >= 3 && /^(?:.*\/)?(?:ba|z|da|k)?sh$/.test(parts[0]!) && /^-[a-z]*c$/.test(parts[1]!)) {
+      return parts[2];
+    }
+    return parts.join(" ");
+  }
   return undefined;
 }
 
@@ -125,9 +137,70 @@ function parseArguments(value: unknown): JsonObject | undefined {
 
 function bindEchoPattern(nonce: string): RegExp {
   // Nonce is validated as `pf-bind-[0-9a-f]+`, so it contains no regex metacharacters except `-`.
-  // Quotes must be balanced and the nonce must end at a shell token boundary (exact match: a
-  // longer nonce sharing our prefix never counts).
-  return new RegExp(String.raw`\becho\s+(['"]?)${nonce}\1(?=\s|$|;|&|\|)`);
+  // Anchored at the scan position (sticky); quotes must be balanced and the nonce must end at a
+  // shell token boundary (exact match: a longer nonce sharing our prefix never counts).
+  return new RegExp(String.raw`echo[ \t]+(['"]?)${nonce}\1(?=\s|$|;|&|\|)`, "y");
+}
+
+/**
+ * True when `command` runs `echo <nonce>` at an actual executable command position: at the start
+ * of the string/line or right after an unquoted `;`, `&&`, `||`, `|`, `&` or newline. Text inside
+ * quotes, arguments of other commands, and anything after an unquoted `#` comment never counts.
+ */
+function commandRunsBindEcho(command: string, nonce: string): boolean {
+  const pattern = bindEchoPattern(nonce);
+  const n = command.length;
+  let i = 0;
+  let atCommandStart = true;
+  while (i < n) {
+    const ch = command[i];
+    if (ch === "\n" || ch === ";" || ch === "|") {
+      atCommandStart = true;
+      i++;
+      continue;
+    }
+    if (ch === "&") {
+      // `2>&1`, `<&3`, `&>file` are redirections, not command separators.
+      if (command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">") atCommandStart = true;
+      i++;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i++;
+      continue;
+    }
+    if (ch === "#") {
+      // `#` at the start of a word introduces a comment through the end of the line.
+      const nl = command.indexOf("\n", i);
+      if (nl === -1) return false;
+      i = nl;
+      continue;
+    }
+    if (atCommandStart) {
+      pattern.lastIndex = i;
+      if (pattern.test(command)) return true;
+      atCommandStart = false;
+    }
+    // Consume one shell word (honouring quotes/escapes) so separators or `#` inside it are inert.
+    while (i < n) {
+      const c = command[i];
+      if (c === "\\") {
+        i += 2;
+      } else if (c === "'") {
+        const close = command.indexOf("'", i + 1);
+        i = close === -1 ? n : close + 1;
+      } else if (c === '"') {
+        i++;
+        while (i < n && command[i] !== '"') i += command[i] === "\\" ? 2 : 1;
+        i++;
+      } else if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "|" || c === "&") {
+        break;
+      } else {
+        i++;
+      }
+    }
+  }
+  return false;
 }
 
 /** Commands from structured command-execution records only (never tool output or prose). */
@@ -195,8 +268,7 @@ export function isStructuredBindExecutionLine(line: string, agent: DiscoveredAge
     return false;
   }
   if (!record) return false;
-  const pattern = bindEchoPattern(nonce);
-  return executedCommands(record, agent).some((command) => pattern.test(command));
+  return executedCommands(record, agent).some((command) => commandRunsBindEcho(command, nonce));
 }
 
 /** True when the last `maxScanBytes` of a regular, non-symlinked file hold a bind execution record. */
@@ -278,7 +350,7 @@ export async function findSessionByBindNonce(
   options: BindSearchOptions = {},
 ): Promise<DiscoveredSession | undefined> {
   assertBindNonce(nonce);
-  const { allowAnyWorkspace = false, maxScanBytes, maxCandidates, ...discoverOptions } = options;
+  const { allowAnyWorkspace = false, maxScanBytes, maxCandidates, onCandidatesDiscovered, ...discoverOptions } = options;
   const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
   const candidateCap = positiveInt(maxCandidates, DEFAULT_MAX_CANDIDATES);
 
@@ -295,6 +367,8 @@ export async function findSessionByBindNonce(
     )
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, candidateCap);
+
+  await onCandidatesDiscovered?.(candidates);
 
   // Scan every candidate (no early return) so a second match is detected and binding fails closed.
   const matches = new Map<string, DiscoveredSession>();

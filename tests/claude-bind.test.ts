@@ -366,7 +366,37 @@ describe("isStructuredBindExecutionLine", () => {
     expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`, "cmd"), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo '${nonce}'; true`), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(claudeToolUse(`echo "${nonce}" | cat`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true; echo "${nonce}"`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`false || echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`sleep 1 & echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`# setup\necho ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`  echo ${nonce}   # trailing comment`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`ls 2>&1 | echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
 
+  test("Claude: echo <nonce> that never occupies an executable command position does not match", () => {
+    for (const command of [
+      `true # echo ${nonce}`,
+      `true #echo ${nonce}`,
+      `# echo ${nonce}`,
+      `true; # echo ${nonce}`,
+      `echo "not a bind: echo ${nonce}"`,
+      `echo 'not a bind: echo ${nonce}'`,
+      `printf '# echo ${nonce}'`,
+      `printf "; echo ${nonce}"`,
+      `printf 'a\n echo ${nonce}'`,
+      `ls echo ${nonce}`,
+      `ls 2>&1 echo ${nonce}`,
+      `cat \\; echo-not ${nonce}`,
+      `true\\; echo ${nonce}`,
+      `echo ok # && echo ${nonce}`,
+    ]) {
+      expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+    }
+  });
+
+  test("Claude: launcher output, prose and non-execution records never match", () => {
     // Launcher stderr landing in a tool_result.
     expect(isStructuredBindExecutionLine(line({
       type: "user",
@@ -472,6 +502,14 @@ describe("isStructuredBindExecutionLine", () => {
       nonce,
     )).toBe(true);
 
+    // Shell comments / quoted text are not executable command positions.
+    for (const command of [`true # echo ${nonce}`, `printf '# echo ${nonce}'`, `echo "not a bind: echo ${nonce}"`]) {
+      expect(isStructuredBindExecutionLine(
+        antigravityRun({ CommandLine: JSON.stringify(command) }),
+        "antigravity",
+        nonce,
+      )).toBe(false);
+    }
     // Negative cases: prefix collision, grep mentioning echo, mismatched quotes, non-run_command, prose/output.
     expect(isStructuredBindExecutionLine(
       antigravityRun({ CommandLine: JSON.stringify(`echo ${nonce}abcd`) }),
@@ -856,6 +894,54 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     expect(found?.matchesWorkspace).toBe(true);
     expect(found?.dev).toBeTypeOf("number");
     expect(found?.ino).toBeTypeOf("number");
+  });
+
+  test("findSessionByBindNonce enforces the (dev, ino) pinned at discovery when the file is replaced", async () => {
+    const nonce = generateBindNonce();
+    const record = {
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      tool_calls: [
+        {
+          name: "run_command",
+          args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(formatBindCommand(nonce)) },
+        },
+      ],
+    };
+    const targetPath = writeJsonl(
+      join(antigravityBrainDir, "conv-swap", ".system_generated", "logs", "transcript.jsonl"),
+      20_000,
+      record,
+    );
+
+    // Control: with no swap the session binds, so the failure below is attributable to the swap only.
+    const control = await findSessionByBindNonce(nonce, options());
+    expect(control?.sourceLocation).toBe(targetPath);
+    const pinnedIno = control?.ino;
+    expect(pinnedIno).toBeTypeOf("number");
+
+    // Replace the file (new inode, same path and same matching content) after discovery pinned the old one.
+    let hookCalls = 0;
+    const swapped = await findSessionByBindNonce(nonce, {
+      ...options(),
+      onCandidatesDiscovered: (candidates) => {
+        hookCalls++;
+        expect(candidates.map((c) => c.sourceLocation)).toEqual([targetPath]);
+        expect(candidates[0]?.ino).toBe(pinnedIno);
+        const replacementPath = `${targetPath}.replacement`;
+        writeJsonl(replacementPath, 30_000, record);
+        expect(lstatSync(replacementPath).ino).not.toBe(pinnedIno);
+        renameSync(replacementPath, targetPath);
+      },
+    });
+    expect(hookCalls).toBe(1);
+    expect(swapped).toBeUndefined();
+
+    // A fresh discovery pins the replacement's inode and binds again.
+    const rebound = await findSessionByBindNonce(nonce, options());
+    expect(rebound?.sourceLocation).toBe(targetPath);
+    expect(rebound?.ino).toBe(lstatSync(targetPath).ino);
+    expect(rebound?.ino).not.toBe(pinnedIno);
   });
 
   test("scanCandidatesForBindNonce fails closed when pinned (dev, ino) no longer matches after inode replacement", () => {
