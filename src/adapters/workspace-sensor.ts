@@ -388,12 +388,14 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
 
   // Workspace-relative paths a stash commit touches (worktree, index and
   // untracked parts). undefined means inspection failed: callers fail closed.
+  // --no-relative keeps output repo-root-relative even when diff.relative=true
+  // is configured and the workspace is a subdirectory of the repository.
   private async gitStashTouchedPaths(
     repo: GitRepository, oid: string, signal: AbortSignal,
   ): Promise<Set<string> | undefined> {
     const outputs = [
-      await this.git(repo, ["stash", "show", "--include-untracked", "--name-only", "-z", oid], signal),
-      await this.git(repo, ["diff", "--no-ext-diff", "--name-only", "-z", `${oid}^1`, `${oid}^2`], signal),
+      await this.git(repo, ["stash", "show", "--include-untracked", "--name-only", "-z", "--no-relative", oid], signal),
+      await this.git(repo, ["diff", "--no-ext-diff", "--no-relative", "--name-only", "-z", `${oid}^1`, `${oid}^2`], signal),
     ];
     const paths = new Set<string>();
     for (const output of outputs) {

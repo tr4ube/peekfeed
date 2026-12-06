@@ -415,6 +415,37 @@ fi
     expect(errors).toEqual([]);
   });
 
+  test.each([
+    ["index-only", false],
+    ["staged plus worktree", true],
+  ])("keeps stash-held nested-workspace files private under diff.relative=true (%s)", async (_name, alsoWorktree) => {
+    const { root: repoRoot } = fixture();
+    git(repoRoot, "config", "diff.relative", "true");
+    const sub = join(repoRoot, "sub");
+    mkdirSync(sub);
+    write(repoRoot, "sub/tracked.ts", "before\n");
+    commit(repoRoot);
+    write(repoRoot, "sub/tracked.ts", "synthetic private hunk\n");
+    git(repoRoot, "add", "--", "sub/tracked.ts");
+    if (alsoWorktree) write(repoRoot, "sub/tracked.ts", "synthetic private hunk\nsynthetic private worktree hunk\n");
+    git(sub, "stash", "push");
+    git(sub, "stash", "apply", "--index");
+    const { events, errors } = await start(adapterFor(sub, { debounceMs: 150, reconcileIntervalMs: 50 }));
+    git(repoRoot, "reset", "-q", "--hard");
+    await waitFor(() => findChange(events, "tracked.ts", "modify"));
+    await delay(400);
+
+    const offset = events.length;
+    git(sub, "stash", "apply", "--index");
+    // No wait: the edit must land before the adapter observes the restore.
+    write(repoRoot, "sub/tracked.ts", "synthetic private hunk\nnext live edit\n");
+    const dirty = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    expect(dirty.diffPatch).toBeUndefined();
+    await delay(400);
+    expect(JSON.stringify(events)).not.toContain("synthetic private");
+    expect(errors).toEqual([]);
+  });
+
   test("does not release clean candidates when a stash changes while another diff runs", async () => {
     const { directory, root } = fixture();
     write(root, "tracked.ts", "before\n");
