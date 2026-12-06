@@ -114,6 +114,25 @@ export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TT
   return parseFlexibleDurationMs(input);
 }
 
+export function parsePortFlag(portFlag: string | undefined): number {
+  if (portFlag === undefined) {
+    return 0;
+  }
+  const trimmed = portFlag.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid --port "${sanitizeTerminalText(portFlag)}": expected an integer between 0 and 65535.`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+    throw new Error(
+      `Invalid --port "${sanitizeTerminalText(portFlag)}": expected an integer between 0 and 65535.`,
+    );
+  }
+  return parsed;
+}
+
 interface ParsedArgs {
   command: string;
   positionals: string[];
@@ -246,7 +265,7 @@ Commands:
   peekfeed tunnel install
     Download official cloudflared binary into .peekfeed/bin/cloudflared (repo-local).
 
-  peekfeed ingest t3 [--file <path>] [--host-file <path>]
+  peekfeed ingest t3 [--file <path>] [--host-file <path>] [--workspace <dir>]
     Push a T3 thread-read page from a file or stdin using .peekfeed/host.json or
     PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.
 
@@ -336,8 +355,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   }
   const admissionMode: AdmissionMode = flags.auto === true ? "auto" : "manual";
   const ttlMs = parseDurationMs(getStringFlag(flags, "ttl"));
-  const portFlag = getStringFlag(flags, "port");
-  const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const port = parsePortFlag(getStringFlag(flags, "port"));
   const workspaceFlag = getStringFlag(flags, "workspace");
   const workspaceDir = resolve(workspaceFlag ?? process.cwd());
   const shareAll = flags.all === true;
@@ -659,14 +677,17 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       );
       adapterStops.push(stopSensor);
     }
-    removeHostMetadata = publishHostMetadata({
-      localUrl: hostStarted.localUrl,
-      hostToken: hostServer.hostToken,
-      ingestUrl,
-      t3IngestUrl,
-      shareUrl: guestSidecar.shareUrl,
-      startedAt: now,
-    });
+    removeHostMetadata = publishHostMetadata(
+      {
+        localUrl: hostStarted.localUrl,
+        hostToken: hostServer.hostToken,
+        ingestUrl,
+        t3IngestUrl,
+        shareUrl: guestSidecar.shareUrl,
+        startedAt: now,
+      },
+      workspaceDir,
+    );
   } catch (err) {
     await cleanupResources();
     throw err;
@@ -868,45 +889,52 @@ function runPublisherMcp(flags: Record<string, string | boolean>): void {
 }
 
 async function runT3Ingest(flags: Record<string, string | boolean>): Promise<void> {
-  if (flags.file === true || flags["host-file"] === true) {
-    throw new Error("Provide a path for --file or --host-file.");
-  }
-  let localUrl: unknown = process.env.PEEKFEED_HOST_URL;
-  let hostToken: unknown = process.env.PEEKFEED_HOST_TOKEN;
-  if (localUrl === undefined && hostToken === undefined) {
-    const path = typeof flags["host-file"] === "string" ? flags["host-file"] : DEFAULT_HOST_FILE;
-    const metadata = await readFile(path, "utf8");
-    try {
-      ({ localUrl, hostToken } = JSON.parse(metadata));
-    } catch {
-      throw new Error("Invalid peekfeed host metadata");
+  const filePath = getStringFlag(flags, "file");
+  const hostFilePath = getStringFlag(flags, "host-file");
+  const workspaceFlag = getStringFlag(flags, "workspace");
+
+  let connection;
+  if (hostFilePath) {
+    connection = resolveLocalHostConnection({ hostFilePath, env: {} });
+  } else if (workspaceFlag) {
+    connection = resolveLocalHostConnection({ workspaceDir: resolve(workspaceFlag), env: {} });
+  } else {
+    const rawEnvUrl = process.env.PEEKFEED_HOST_URL;
+    const rawEnvToken = process.env.PEEKFEED_HOST_TOKEN;
+    if (rawEnvUrl !== undefined || rawEnvToken !== undefined) {
+      if (!rawEnvUrl?.trim() || !rawEnvToken?.trim()) {
+        throw new Error(
+          "Provide both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN, or unset both to use .peekfeed/host.json.",
+        );
+      }
+      connection = resolveLocalHostConnection({
+        env: { PEEKFEED_HOST_URL: rawEnvUrl, PEEKFEED_HOST_TOKEN: rawEnvToken },
+      });
+    } else {
+      connection = resolveLocalHostConnection({ workspaceDir: process.cwd(), env: {} });
     }
   }
-  if (typeof localUrl !== "string" || typeof hostToken !== "string" || !hostToken.trim()) {
-    throw new Error("Provide localUrl and hostToken in the host file or set both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.");
+
+  if (!connection) {
+    throw new Error(
+      "No valid peekfeed host metadata found. Provide localUrl and hostToken in a regular .peekfeed/host.json file or set both PEEKFEED_HOST_URL and PEEKFEED_HOST_TOKEN.",
+    );
   }
-  const invalidHost = "The peekfeed host URL must be an HTTP loopback URL.";
-  let url: URL;
-  try {
-    url = new URL(localUrl);
-  } catch {
-    throw new Error(invalidHost);
-  }
-  if (
-    (url.protocol !== "http:" && url.protocol !== "https:") ||
-    !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
-    url.username || url.password
-  ) {
-    throw new Error(invalidHost);
-  }
-  const body = typeof flags.file === "string" ? await readFile(flags.file, "utf8") : await text(process.stdin);
-  const response = await fetch(new URL("/api/host/ingest/t3", url), {
+
+  const body = filePath ? await readFile(filePath, "utf8") : await text(process.stdin);
+  const response = await fetch(new URL("/api/host/ingest/t3", connection.localUrl), {
     method: "POST",
-    headers: { Authorization: `Bearer ${hostToken}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${connection.hostToken}`, "Content-Type": "application/json" },
     body,
     redirect: "error",
   });
-  console.log(JSON.stringify(await response.json()));
+  const rawText = await response.text();
+  try {
+    const parsed = JSON.parse(rawText);
+    console.log(JSON.stringify(parsed));
+  } catch {
+    console.log(JSON.stringify({ error: rawText || `HTTP ${response.status}` }));
+  }
   if (!response.ok) process.exitCode = 1;
 }
 
@@ -971,8 +999,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
   const workspaceDir = resolve(getStringFlag(flags, "workspace") ?? process.cwd());
   const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
   const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
-  const portFlag = getStringFlag(flags, "port");
-  const port = portFlag !== undefined ? Number(portFlag) : 0;
+  const port = parsePortFlag(getStringFlag(flags, "port"));
   const controlFileFlag = getStringFlag(flags, "control-file");
   const controlFilePath = controlFileFlag ? resolve(controlFileFlag) : defaultLauncherControlFilePath(workspaceDir);
   const jsonOutput = flags.json === true;
