@@ -18,7 +18,7 @@ const PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
 const CONNECTION_STRING_RE =
-  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql):\/\/([^:\s/@"']+):([^@\s"'`]+)@([^\s"'`]+)/gi;
+  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\/\/([^:\s/@"'`]*):([^@\s"'`/]+)@([^\s"'`]+)/gi;
 
 const BEARER_TOKEN_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
 
@@ -36,11 +36,18 @@ const API_KEY_PATTERNS: readonly RegExp[] = [
   /\bnpm_[A-Za-z0-9]{20,}\b/g,
 ];
 
-const JSON_SECRET_FIELD_RE =
-  /("(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
+const SECRET_FIELD_KEY_PATTERN =
+  "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
 
-const KV_SECRET_FIELD_RE =
-  /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token)\s*[:=]\s*['"]?)([^\s'",;}{`]+)(['"]?)/gi;
+const JSON_SECRET_FIELD_RE = new RegExp(
+  `("${SECRET_FIELD_KEY_PATTERN}"\\s*:\\s*")([^"\\\\]*(?:\\\\.[^"\\\\]*)*)(")`,
+  "gi",
+);
+
+const KV_SECRET_FIELD_RE = new RegExp(
+  `((?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}[ \\t]*[:=][ \\t]*)(?:(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|(['"]?)([^\\s'",;}{\`]+)(['"]?))`,
+  "gi",
+);
 
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
@@ -53,6 +60,7 @@ const HIGH_ENTROPY_TOKEN_RE = /(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{28,}={0,2})(
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PURE_HEX_RE = /^[0-9a-f]{32,64}$/i;
 const ALREADY_REDACTED_PREFIX = "[REDACTED:";
+const ALREADY_REDACTED_EXACT_RE = /^\[REDACTED:[A-Z0-9_]+\]$/;
 
 // Keep relative paths such as src/home/example intact. Also recognize local file URLs.
 const PATH_START = String.raw`(?<![\p{L}\p{N}_.@~/\\-])(?:file://(?:/(?=[A-Za-z]:))?)?`;
@@ -186,7 +194,10 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
     return "[REDACTED:PRIVATE_KEY]";
   });
 
-  text = text.replace(CONNECTION_STRING_RE, (_m, scheme: string, _u: string, _p: string, host: string) => {
+  text = text.replace(CONNECTION_STRING_RE, (full, scheme: string, user: string, pass: string, host: string) => {
+    if (ALREADY_REDACTED_EXACT_RE.test(`${user}:${pass}`)) {
+      return full;
+    }
     record("connection_string");
     return `${scheme}://[REDACTED:CREDENTIALS]@${host}`;
   });
@@ -212,20 +223,38 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
   }
 
   text = text.replace(JSON_SECRET_FIELD_RE, (full, prefix: string, value: string, suffix: string) => {
-    if (!value || value.startsWith(ALREADY_REDACTED_PREFIX)) {
+    if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
       return full;
     }
     record("secret_field");
     return `${prefix}[REDACTED:SECRET]${suffix}`;
   });
 
-  text = text.replace(KV_SECRET_FIELD_RE, (full, prefix: string, value: string, suffix: string) => {
-    if (!value || value.startsWith(ALREADY_REDACTED_PREFIX)) {
-      return full;
-    }
-    record("secret_field");
-    return `${prefix}[REDACTED:SECRET]${suffix}`;
-  });
+  text = text.replace(
+    KV_SECRET_FIELD_RE,
+    (
+      full,
+      prefix: string,
+      dqOpen: string | undefined,
+      dqVal: string | undefined,
+      dqClose: string | undefined,
+      sqOpen: string | undefined,
+      sqVal: string | undefined,
+      sqClose: string | undefined,
+      uqOpen: string | undefined,
+      uqVal: string | undefined,
+      uqClose: string | undefined,
+    ) => {
+      const openQuote = dqOpen ?? sqOpen ?? uqOpen ?? "";
+      const value = dqVal ?? sqVal ?? uqVal ?? "";
+      const closeQuote = dqClose ?? sqClose ?? uqClose ?? "";
+      if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
+        return full;
+      }
+      record("secret_field");
+      return `${prefix}${openQuote}[REDACTED:SECRET]${closeQuote}`;
+    },
+  );
 
   if (options.redactLocalPaths ?? true) {
     const localPaths = scrubLocalPaths(text, options.workspaceRoot);

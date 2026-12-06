@@ -59,6 +59,10 @@ function globToRegExp(glob: string): RegExp {
   let i = 0;
 
   while (i < normalized.length) {
+    if (i > 0 && normalized.slice(i) === "/**") {
+      out += "(?:/.*)?";
+      break;
+    }
     const ch = normalized[i]!;
     if (ch === "*") {
       if (normalized[i + 1] === "*") {
