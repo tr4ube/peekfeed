@@ -406,6 +406,35 @@ describe("isStructuredBindExecutionLine", () => {
     expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `true; echo ${nonce}`]), "claude", nonce)).toBe(true);
   });
 
+  test("Claude: direct echo argv compares the argument exactly; shell wrappers accept only -c / -lc", () => {
+    const argv = (v: unknown) =>
+      line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: v } }] } });
+    expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["echo", `${nonce} extra`]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(argv(["echo", `'${nonce}'`]), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-c", `echo ${nonce}`]), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `echo ${nonce}`]), "claude", nonce)).toBe(true);
+    for (const flag of ["-nc", "-xc", "-ec", "-cn", "-c ", "-lcx"]) {
+      expect(isStructuredBindExecutionLine(argv(["bash", flag, `echo ${nonce}`]), "claude", nonce)).toBe(false);
+    }
+  });
+
+  test("Claude: backslash-newline before << / <<< cannot smuggle a here-document", () => {
+    for (const command of [
+      `cat <\\\n<EOF\necho ${nonce}\nEOF`,
+      `cat <\\\r\n<EOF\r\necho ${nonce}\r\nEOF`,
+      `cat <\\\n<<'echo ${nonce}'`,
+      `cat <<< 'echo ${nonce}'`,
+      `cat <<< "echo ${nonce}"`,
+    ]) {
+      expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+    }
+    // Continuations elsewhere, and quoted/escaped backslash-newline, do not break normal matching.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo \\\n${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true && \\\n  echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<\\\n<'; echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
+
   test("Claude: here-documents never bind", () => {
     const heredoc = `cat <<EOF\necho ${nonce}\nEOF`;
     for (const command of [

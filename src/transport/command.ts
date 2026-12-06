@@ -104,13 +104,15 @@ export async function terminate(
   const isWindows = opts.isWindows ?? IS_WINDOWS;
   const taskkill = opts.taskkill ?? ((p: number) => runTaskkill(p));
   const pid = child.pid;
-  const leaderGone = child.exitCode !== null || !!child.signalCode;
+  const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
 
   try {
     if (isWindows) {
       // Always attempt the tree kill: the leader may have exited while descendants survive.
       const res = pid !== undefined ? await taskkill(pid) : { code: null as number | null };
       if (res.code !== 0) {
+        // Re-read leader state: it may have exited while taskkill was running.
+        const leaderGone = child.exitCode !== null || !!child.signalCode;
         if (!leaderGone) {
           // Tree kill failed with a live leader: fall back to killing it and wait for exit.
           try {
@@ -142,7 +144,7 @@ export async function terminate(
           }
         }
       }
-    } else if (!leaderGone) {
+    } else if (!leaderGoneAtStart) {
       // No pid (e.g. injected spawn stub): fall back to signalling the child directly.
       const exited = waitForExit(child, TERM_GRACE_MS);
       try {

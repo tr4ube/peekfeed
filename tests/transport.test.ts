@@ -339,6 +339,16 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     await expect(terminate(child, () => false, win(async () => ({ code: 1 })))).rejects.toThrow(/taskkill/);
   });
 
+  test("leader exits DURING a failing taskkill: tree-kill failure still rejects", async () => {
+    const { child, killed } = fakeChild(false);
+    const taskkill = async () => {
+      (child as any).exitCode = 0;
+      return { code: 1 };
+    };
+    await expect(terminate(child, () => false, win(taskkill))).rejects.toThrow(/taskkill/);
+    expect(killed).toEqual([]);
+  });
+
   test("leader alive + taskkill failure falls back to child.kill()", async () => {
     const { child, killed } = fakeChild(false);
     await terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") })));
