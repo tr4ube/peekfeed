@@ -385,4 +385,24 @@ describe("AntigravityTranscriptAdapter", () => {
     expect(bound?.agent).toBe("antigravity");
     expect(bound?.sourceLocation).toBe(targetLog);
   });
+
+  test("strips <t3_code_instructions> and <runtime_info> and unwraps JSON-quoted tool args", () => {
+    const cleaned = sanitizeAntigravityUserContent(
+      `<USER_REQUEST><t3_code_instructions>INTERNAL INSTRUCTIONS</t3_code_instructions><user_request>Hello real user</user_request><runtime_info>INTERNAL RUNTIME</runtime_info></USER_REQUEST>`,
+    );
+    expect(cleaned).toBe("Hello real user");
+    const parser = new AntigravitySessionParser();
+    const events = parser.parseLine(JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 9,
+      tool_calls: [
+        { name: "read_file", args: { Path: JSON.stringify("docs/design/ui.md") } },
+        { name: "invoke_subagent", args: { Role: JSON.stringify("Phone Input Auditor") } },
+        { name: "update_steps", args: { steps: JSON.stringify([{ title: "Verify audio", status: "in_progress" }]) } },
+      ],
+    }));
+    expect(events[0]).toMatchObject({ kind: "tool_call", filePath: "docs/design/ui.md", summary: "Read docs/design/ui.md" });
+    expect(events[1]).toMatchObject({ kind: "subagent_event", title: "Phone Input Auditor" });
+    expect(events[2]).toMatchObject({ kind: "goal_update", goal: "Verify audio" });
+  });
 });

@@ -16,7 +16,7 @@ export interface AntigravityAdapterOptions {
 }
 
 // Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
-const INTERNAL_TAG = /<\s*(\/?)\s*(ADDITIONAL_METADATA|CONTEXT_SUMMARY|t3_context|RULE|system-reminder)(?=[\s/>]|$)(?:(?:[^<>"']|"[^"]*"|'[^']*')*(>))?/gi;
+const INTERNAL_TAG = /<\s*(\/?)\s*(ADDITIONAL_METADATA|CONTEXT_SUMMARY|t3_context|t3_code_instructions|runtime_info|RULE|system-reminder|SYSTEM_MESSAGE)(?=[\s/>]|$)(?:(?:[^<>"']|"[^"]*"|'[^']*')*(>))?/gi;
 const USER_REQUEST_TAG = /<\s*(\/?)\s*USER_REQUEST\s*>/gi;
 const DELEGATED_TASK = /^Delegated task (\S+) \(([^\r\n]*?)\) \[([^\]\r\n]+)\]:/;
 
@@ -76,8 +76,22 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function unwrapArgString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  let text = value;
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed === "string") text = parsed;
+    } catch {
+      // Keep original string if not valid JSON string literal.
+    }
+  }
+  return text.trim() ? text : undefined;
+}
+
 function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value : undefined;
+  return unwrapArgString(value);
 }
 
 function parseTimestamp(value: unknown, fallback: number): number {
@@ -100,7 +114,7 @@ function parseToolCall(
   if (!name) return undefined;
   const args = asRecord(tool?.args);
   const filePath = nonEmptyString(args?.Path);
-  const summary = scrubText(args?.toolSummary);
+  const summary = scrubText(unwrapArgString(args?.toolSummary));
 
   switch (name) {
     case "edit_file":
@@ -119,8 +133,12 @@ function parseToolCall(
     case "read_file":
       return { id, ts, kind: "tool_call", toolName: name, filePath, summary: filePath ? `Read ${filePath}` : "read_file call" };
     case "update_steps": {
-      if (!Array.isArray(args?.steps)) break;
-      const steps = args.steps.map(asRecord);
+      let rawSteps: unknown = args?.steps;
+      if (typeof rawSteps === "string") {
+        try { rawSteps = JSON.parse(rawSteps); } catch { rawSteps = undefined; }
+      }
+      if (!Array.isArray(rawSteps)) break;
+      const steps = rawSteps.map(asRecord);
       const goal = scrubText(steps.find((step) => step?.status === "in_progress")?.title);
       if (goal) return { id, ts, kind: "goal_update", goal };
       const done = steps.filter((step) => step?.status === "done" || step?.status === "completed").length;
@@ -128,12 +146,12 @@ function parseToolCall(
     }
     case "mcp_t3-code_delegate_task":
     case "invoke_subagent": {
-      const role = scrubText(args?.Role);
+      const role = scrubText(unwrapArgString(args?.Role));
       const taskId = nonEmptyString(args?.taskId);
       return {
         id, ts, kind: "subagent_event", parentEventId,
         childId: taskId ? childIdForTask(taskId) : id,
-        title: (scrubText(args?.title) || role || "Subagent task").slice(0, 80),
+        title: (scrubText(unwrapArgString(args?.title)) || role || "Subagent task").slice(0, 80),
         status: "running",
         summary: summary || role,
       };
