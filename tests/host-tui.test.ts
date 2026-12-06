@@ -1,4 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
+import { formatBindAnnouncement } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "../src/tui/host-tui.ts";
 
@@ -217,5 +223,135 @@ describe("HostTerminalTui", () => {
 
     const withoutKnownAnsi = output.replace(KNOWN_TUI_ANSI_RE, "");
     expect(withoutKnownAnsi).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+  });
+});
+
+describe("CLI bind announcement sanitization", () => {
+  test("sanitizes ANSI and control characters from generic filename-derived session titles", () => {
+    const descriptor = GenericJsonlAdapter.descriptorForFile(
+      "/tmp/workspace/.peekfeed/evil\x1b]0;SpoofedBindTitle\x07\x1b[31mred\x1b[0m\rspoof\x9b2J.jsonl",
+    );
+    const announcement = formatBindAnnouncement({
+      agent: "generic\x1b[31m",
+      title: descriptor.title,
+    });
+
+    expect(announcement).toBe("[peekfeed] Bound to generic session: Generic Stream (evilred spoof)");
+    expect(announcement).not.toContain("SpoofedBindTitle");
+    expect(announcement).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+  });
+
+  test("sanitizes stderr bind announcement end-to-end for ANSI-injected generic JSONL filenames", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const workspaceDir = mkdtempSync(join(tmpdir(), "pf-bind-ansi-"));
+    const peekfeedDir = join(workspaceDir, ".peekfeed");
+    mkdirSync(peekfeedDir, { recursive: true });
+
+    const proc = Bun.spawn(
+      [
+        "bun",
+        "run",
+        cliPath,
+        "share",
+        "--bind",
+        "--no-default-dirs",
+        "--no-tui",
+        "--bind-timeout",
+        "15s",
+        "--workspace",
+        workspaceDir,
+      ],
+      {
+        cwd: workspaceDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    let stderrText = "";
+    let stdoutText = "";
+    let nonceWritten = false;
+    let boundSeen = false;
+    let readySeen = false;
+    const maliciousFilename = "session-\x1b]0;SpoofedBindTitle\x07\x1b[31minjected\x1b[0m\rspoof.jsonl";
+
+    const readStream = async (
+      stream: ReadableStream<Uint8Array>,
+      onChunk: (chunk: string) => void,
+    ) => {
+      const decoder = new TextDecoder();
+      const reader = stream.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          onChunk(decoder.decode(value, { stream: true }));
+        }
+        const tail = decoder.decode();
+        if (tail) onChunk(tail);
+      } finally {
+        reader.releaseLock();
+      }
+    };
+
+    try {
+      const stderrPump = readStream(proc.stderr, (chunk) => {
+        stderrText += chunk;
+        if (!nonceWritten) {
+          const match = stderrText.match(/echo (pf-bind-[0-9a-f]+)/);
+          if (match) {
+            nonceWritten = true;
+            const nonce = match[1]!;
+            const record = JSON.stringify({
+              id: "bind-1",
+              ts: Date.now(),
+              kind: "tool_call",
+              toolName: "Bash",
+              command: `echo ${nonce}`,
+              summary: "bind",
+            });
+            writeFileSync(join(peekfeedDir, maliciousFilename), `${record}\n`, "utf8");
+          }
+        }
+        if (stderrText.includes("[peekfeed] Bound to generic session:")) {
+          boundSeen = true;
+        }
+      });
+
+      const stdoutPump = readStream(proc.stdout, (chunk) => {
+        stdoutText += chunk;
+        if (stdoutText.includes("peekfeed sidecar running!")) {
+          readySeen = true;
+        }
+      });
+
+      const deadline = Date.now() + 12_000;
+      while (!(boundSeen && readySeen) && Date.now() < deadline) {
+        await Bun.sleep(50);
+      }
+
+      proc.kill("SIGTERM");
+      await Promise.allSettled([proc.exited, stderrPump, stdoutPump]);
+
+      expect(boundSeen).toBe(true);
+      expect(readySeen).toBe(true);
+      expect(stderrText).toContain(
+        "[peekfeed] Bound to generic session: Generic Stream (session-injected spoof)",
+      );
+      expect(stderrText).not.toContain("SpoofedBindTitle");
+      expect(stderrText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+      expect(stdoutText).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+    } finally {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
   });
 });

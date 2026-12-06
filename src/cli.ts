@@ -48,9 +48,15 @@ import {
   resolveCloudflaredBinary,
   type TransportHandle,
 } from "./transport/index.ts";
-import { HostTerminalTui } from "./tui/host-tui.ts";
+import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
 import { formatDiscordShareMessage } from "./web/discord.ts";
 import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
+
+export function formatBindAnnouncement(bound: { agent: string; title: string }): string {
+  const safeAgent = sanitizeTerminalText(bound.agent).trim() || "session";
+  const safeTitle = sanitizeTerminalText(bound.title).trim();
+  return `[peekfeed] Bound to ${safeAgent} session: ${safeTitle}`;
+}
 
 export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TTL_MS): number {
   if (!input) {
@@ -216,7 +222,7 @@ async function knockAndWaitForApproval(
     body: JSON.stringify({ guestName, agentName }),
   });
   if (!knockRes.ok) {
-    throw new Error(`Knock failed: ${knockRes.status} ${await knockRes.text()}`);
+    throw new Error(`Knock failed: ${knockRes.status} ${sanitizeTerminalText(await knockRes.text())}`);
   }
   const { guestId, guestToken, state } = (await knockRes.json()) as {
     guestId: string;
@@ -224,10 +230,12 @@ async function knockAndWaitForApproval(
     state: string;
   };
   if (state === "approved") {
-    log(`[peekfeed] Auto-approved! Connected as "${guestName}".`);
+    log(`[peekfeed] Auto-approved! Connected as "${sanitizeTerminalText(guestName)}".`);
     return { guestId, guestToken };
   }
-  log(`[peekfeed] Knocked as "${guestName}" (${agentName}). Waiting for host approval...`);
+  log(
+    `[peekfeed] Knocked as "${sanitizeTerminalText(guestName)}" (${sanitizeTerminalText(agentName)}). Waiting for host approval...`,
+  );
 
   while (true) {
     const statusRes = await fetch(`${cleanBase}/api/knock/${encodeURIComponent(guestId)}/status`, {
@@ -246,10 +254,11 @@ async function knockAndWaitForApproval(
       return { guestId, guestToken };
     }
     if (status.state === "denied" || status.state === "revoked") {
-      throw new Error(`Access ${status.state}${status.reason ? `: ${status.reason}` : ""}`);
+      const safeReason = status.reason ? sanitizeTerminalText(status.reason) : "";
+      throw new Error(`Access ${sanitizeTerminalText(status.state)}${safeReason ? `: ${safeReason}` : ""}`);
     }
     if (status.streamState !== "active") {
-      throw new Error(`Stream is ${status.streamState}`);
+      throw new Error(`Stream is ${sanitizeTerminalText(status.streamState)}`);
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
@@ -349,7 +358,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     sessionPath = bound.sourceLocation;
     autoTitle = bound.title;
     boundWorkspaceDir = bound.resolvedWorkspaceDir;
-    console.error(`[peekfeed] Bound to ${bound.agent} session: ${bound.title}`);
+    console.error(formatBindAnnouncement(bound));
   }
 
   // Zero-arg workspace auto-detection when no explicit session/thread/demo/workspace-live is given.
@@ -370,7 +379,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       boundWorkspaceDir = best.resolvedWorkspaceDir;
     } else if (!explicitAgent) {
       throw new Error(
-        `No active session found for workspace "${basename(workspaceDir)}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
+        `No active session found for workspace "${sanitizeTerminalText(basename(workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
       );
     }
   }
@@ -499,7 +508,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       if (!binaryPath && installTunnel) {
         binaryPath = await ensureCloudflaredBinary({
           workspaceDir: TRUSTED_PEEKFEED_ROOT,
-          onLog: (m) => console.error(m),
+          onLog: (m) => console.error(sanitizeTerminalText(m)),
         });
       }
       const adapter = new CloudflareTunnelAdapter({
@@ -522,7 +531,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     }
 
     const reportAdapterError = (err: Error) => {
-      console.error(`[peekfeed] adapter error: ${err.message}`);
+      console.error(`[peekfeed] adapter error: ${sanitizeTerminalText(err.message)}`);
     };
 
     if (!workspaceLiveOnly && agent === "t3" && !t3Push) {
@@ -739,17 +748,21 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     return;
   }
 
+  const safeShareUrl = sanitizeTerminalText(shareUrl);
+  const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
+  const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
+
   console.log(`\npeekfeed sidecar running!`);
-  console.log(`  Guest Share URL : ${shareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
-  console.log(`  Host Preview UI : ${hostStarted.hostUiUrl} (local only)`);
+  console.log(`  Guest Share URL : ${safeShareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
+  console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
   console.log(`  Admission       : ${admissionMode}`);
   console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
   console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
   console.log(`  .env literals   : ${envLiterals.length} values armed`);
   console.log(`\nPass to ANY agent (simplest):`);
-  console.log(`  ${guestAgentPrompt}`);
+  console.log(`  ${safeGuestAgentPrompt}`);
   console.log(`\nOr connect via Read-only MCP:`);
-  console.log(`  bun run src/cli.ts mcp ${shareUrl}`);
+  console.log(`  bun run src/cli.ts mcp ${safeShareUrl}`);
 }
 
 async function runHostNote(
@@ -874,7 +887,9 @@ async function runWatch(
         console.log(JSON.stringify(ev));
       } else {
         const time = new Date(ev.ts).toISOString().slice(11, 19);
-        console.log(`[${time}] #${ev.seq} (${ev.kind}) ${JSON.stringify(ev.payload)}`);
+        console.log(
+          `[${time}] #${ev.seq} (${sanitizeTerminalText(ev.kind)}) ${sanitizeTerminalText(JSON.stringify(ev.payload))}`,
+        );
       }
     }
     await new Promise((r) => setTimeout(r, 1000));
@@ -900,7 +915,7 @@ async function runMcp(
   }
 
   const client = new RemoteHttpStreamClient(shareUrl, guestToken);
-  console.error(`[peekfeed] Read-only MCP stdio server ready for ${shareUrl}`);
+  console.error(`[peekfeed] Read-only MCP stdio server ready for ${sanitizeTerminalText(shareUrl)}`);
   serveMcpOverStdio(client);
 }
 
@@ -954,10 +969,10 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
             openBrowserUrl(data.launcherUrl);
           }
           console.log(`\npeekfeed — Re-entering existing Shutter (127.0.0.1 only)`);
-          console.log(`  Open in browser: ${data.launcherUrl}`);
-          console.log(`  Workspace:       ${basename(workspaceDir)}`);
+          console.log(`  Open in browser: ${sanitizeTerminalText(data.launcherUrl)}`);
+          console.log(`  Workspace:       ${sanitizeTerminalText(basename(workspaceDir))}`);
           if (data.activeShareId) {
-            console.log(`  Active share:    ${data.activeShareId} (untouched)`);
+            console.log(`  Active share:    ${sanitizeTerminalText(data.activeShareId)} (untouched)`);
           }
           console.log("");
         }
@@ -999,8 +1014,8 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
       openBrowserUrl(started.launcherUrl);
     }
     console.log(`\npeekfeed — Host Shutter (127.0.0.1 only)`);
-    console.log(`  Open in browser: ${started.launcherUrl}`);
-    console.log(`  Workspace:       ${basename(workspaceDir)}`);
+    console.log(`  Open in browser: ${sanitizeTerminalText(started.launcherUrl)}`);
+    console.log(`  Workspace:       ${sanitizeTerminalText(basename(workspaceDir))}`);
     console.log(`  Online tunnel:   ${tunnelBinaryPath ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
     console.log(`  Press Ctrl+C to stop.\n`);
   }
@@ -1032,9 +1047,9 @@ async function main(): Promise<void> {
   } else if (command === "tunnel" && positionals[0] === "install") {
     const bin = await ensureCloudflaredBinary({
       workspaceDir: TRUSTED_PEEKFEED_ROOT,
-      onLog: (m) => console.log(m),
+      onLog: (m) => console.log(sanitizeTerminalText(m)),
     });
-    console.log(`Installed: ${bin}`);
+    console.log(`Installed: ${sanitizeTerminalText(bin)}`);
   } else {
     printHelp();
   }
@@ -1042,7 +1057,7 @@ async function main(): Promise<void> {
 
 if (import.meta.main) {
   main().catch((err) => {
-    console.error(`[peekfeed] Error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[peekfeed] Error: ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`);
     process.exit(1);
   });
 }
