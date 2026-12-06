@@ -242,6 +242,10 @@ export class PeekfeedPublisherMcpServer {
   }
 
   async handle(request: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+    // JSON.parse can yield null, arrays, strings, or numbers; none are valid JSON-RPC requests.
+    if (!request || typeof request !== "object" || Array.isArray(request)) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+    }
     const isNotification = request.id === undefined;
     const id = request.id ?? null;
 
@@ -452,27 +456,48 @@ class ConnectionError extends Error {
 }
 
 /** Runs the publisher MCP server over newline-delimited JSON-RPC on stdin/stdout. */
-export function servePublisherMcpOverStdio(options: PublisherMcpOptions = {}): void {
+export function servePublisherMcpOverStdio(
+  options: PublisherMcpOptions = {},
+  input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stdout,
+): { close: () => void } {
   const server = new PeekfeedPublisherMcpServer(options);
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const rl = createInterface({ input, crlfDelay: Infinity });
 
   rl.on("line", async (line) => {
     const trimmed = line.trim();
     if (!trimmed) {
       return;
     }
-    let req: JsonRpcRequest;
     try {
-      req = JSON.parse(trimmed) as JsonRpcRequest;
+      let req: JsonRpcRequest;
+      try {
+        req = JSON.parse(trimmed) as JsonRpcRequest;
+      } catch {
+        output.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
+        );
+        return;
+      }
+      const resp = await server.handle(req);
+      if (resp) {
+        output.write(`${JSON.stringify(resp)}\n`);
+      }
     } catch {
-      process.stdout.write(
-        `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
-      );
-      return;
-    }
-    const resp = await server.handle(req);
-    if (resp) {
-      process.stdout.write(`${JSON.stringify(resp)}\n`);
+      // Never let a malformed or unexpected request become an unhandled rejection.
+      try {
+        output.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } })}\n`,
+        );
+      } catch {
+        // Output stream is gone; nothing more to do.
+      }
     }
   });
+
+  return {
+    close: () => {
+      rl.close();
+    },
+  };
 }

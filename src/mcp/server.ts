@@ -194,6 +194,14 @@ export async function handleMcpJsonRpcRequest(
   request: JsonRpcRequest,
   client: ReadOnlyStreamClient,
 ): Promise<JsonRpcResponse | null> {
+  // JSON.parse can yield null, arrays, strings, or numbers; none are valid JSON-RPC requests.
+  if (!request || typeof request !== "object" || Array.isArray(request)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request" },
+    };
+  }
   const isNotification = request.id === undefined;
   const id = request.id ?? null;
 
@@ -358,22 +366,36 @@ export function serveMcpOverStdio(
     if (!trimmed) {
       return;
     }
-    let req: JsonRpcRequest;
     try {
-      req = JSON.parse(trimmed) as JsonRpcRequest;
-    } catch {
-      const errResp: JsonRpcResponse = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error" },
-      };
-      output.write(`${JSON.stringify(errResp)}\n`);
-      return;
-    }
+      let req: JsonRpcRequest;
+      try {
+        req = JSON.parse(trimmed) as JsonRpcRequest;
+      } catch {
+        const errResp: JsonRpcResponse = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        };
+        output.write(`${JSON.stringify(errResp)}\n`);
+        return;
+      }
 
-    const resp = await handleMcpJsonRpcRequest(req, client);
-    if (resp) {
-      output.write(`${JSON.stringify(resp)}\n`);
+      const resp = await handleMcpJsonRpcRequest(req, client);
+      if (resp) {
+        output.write(`${JSON.stringify(resp)}\n`);
+      }
+    } catch {
+      // Never let a malformed or unexpected request become an unhandled rejection.
+      try {
+        const errResp: JsonRpcResponse = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32603, message: "Internal error" },
+        };
+        output.write(`${JSON.stringify(errResp)}\n`);
+      } catch {
+        // Output stream is gone; nothing more to do.
+      }
     }
   });
 
