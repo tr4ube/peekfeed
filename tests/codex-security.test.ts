@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexSessionParser, scrubCodexMessageText } from "../src/adapters/codex.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
+import { evaluateScope } from "../src/core/scope.ts";
+import { PathSourceBlocklist } from "../src/security/blocklist.ts";
 
 function feed(parser: CodexSessionParser, ...records: unknown[]): RawAgentEvent[] {
   return records.flatMap((r, i) => parser.parseLine(JSON.stringify(r), 1_000 + i));
@@ -157,7 +159,7 @@ describe("Codex adapter: per-call workdir propagates to drift guard", () => {
             offendingPath: "/outside/repo",
           });
           // ...and the completion carrying the command's output is attributed to it as well.
-          expect([completions[0]!.context?.repoPath, completions[0]!.context?.sourcePath]).toContain("/outside/repo");
+          expect([completions[0]!.context?.repoPath, ...(completions[0]!.context?.extraPaths ?? [])]).toContain("/outside/repo");
           expect(verifyEventWorkspaceContainment(completions[0]!, workspaceDir)).toMatchObject({
             allowed: false,
             offendingPath: "/outside/repo",
@@ -178,7 +180,7 @@ describe("Codex adapter: per-call workdir propagates to drift guard", () => {
         const events = feed(new CodexSessionParser(), { type: "session_meta", payload: { cwd: "/ws" } }, ...flipped, end, out);
         const completions = events.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"));
         expect(completions).toHaveLength(1);
-        const paths = [completions[0]!.context?.repoPath, completions[0]!.context?.sourcePath];
+        const paths = [completions[0]!.context?.repoPath, ...(completions[0]!.context?.extraPaths ?? [])];
         expect(paths).toContain("/outside/repo");
         expect(verifyEventWorkspaceContainment(completions[0]!, "/ws")).toMatchObject({
           allowed: false,
@@ -216,6 +218,150 @@ describe("Codex adapter: per-call workdir propagates to drift guard", () => {
     );
     expect(events.map((ev) => ev.context?.repoPath)).toEqual(["/ws/one", "/ws/two", "/ws/two"]);
     expect(events.every((ev) => ev.context?.branch === "feature")).toBe(true);
+  });
+});
+
+describe("Codex adapter: completion preserves every observed directory and file", () => {
+  const begin = (cwd: string, callId = "n1") => ({
+    type: "event_msg",
+    payload: { type: "exec_command_begin", call_id: callId, command: ["ls"], cwd },
+  });
+  const readCall = (path: string, callId = "n1") => ({
+    type: "response_item",
+    payload: { type: "function_call", name: "read", call_id: callId, arguments: JSON.stringify({ path }) },
+  });
+  const end = (callId = "n1") => ({ type: "event_msg", payload: { type: "exec_command_end", call_id: callId, stdout: "x" } });
+  const split = (events: RawAgentEvent[]) => ({
+    starts: events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)")),
+    completions: events.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)")),
+  });
+
+  test("three starts (/ws, /ws/sub, /outside/repo) keep /outside/repo on the completion", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws"),
+      begin("/ws/sub"),
+      begin("/outside/repo"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts).toHaveLength(3);
+    expect(completions).toHaveLength(1);
+    // The third start itself carries the foreign directory too.
+    expect(verifyEventWorkspaceContainment(starts[2]!, "/ws")).toMatchObject({ allowed: false, offendingPath: "/outside/repo" });
+    expect(verifyEventWorkspaceContainment(completions[0]!, "/ws")).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/outside/repo",
+    });
+  });
+
+  test("four starts (/ws/a, /ws/b, /outside/repo, /ws/c) still fail completion containment", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws/a"),
+      begin("/ws/b"),
+      begin("/outside/repo"),
+      begin("/ws/c"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts).toHaveLength(4);
+    expect(completions).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(completions[0]!, "/ws")).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/outside/repo",
+    });
+  });
+
+  test("exact duplicates of already-observed directories and files are still deduped", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws/a"),
+      begin("/ws/b"),
+      begin("/outside/repo"),
+      begin("/ws/b"),
+      begin("/outside/repo"),
+      begin("/ws/a"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts).toHaveLength(3);
+    expect(completions).toHaveLength(1);
+    const ctx = completions[0]!.context!;
+    expect([ctx.repoPath, ...(ctx.extraPaths ?? [])]).toEqual(["/ws/a", "/ws/b", "/outside/repo"]);
+  });
+
+  test("later distinct file paths are not dropped from the completion", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      readCall("/ws/ok.txt"),
+      readCall("/outside/secret.txt"),
+      readCall("/ws/other.txt"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    expect(starts).toHaveLength(3);
+    expect(completions).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(completions[0]!, "/ws")).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/outside/secret.txt",
+    });
+  });
+
+  test("a denied path in a third start is blocked on the completion", () => {
+    const blocklist = new PathSourceBlocklist();
+    for (const denied of ["/ws/.env", "~/.ssh/id_rsa"]) {
+      const events = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "/ws" } },
+        begin("/ws"),
+        begin("/ws/sub"),
+        begin(denied),
+        end(),
+      );
+      const { completions } = split(events);
+      expect(completions).toHaveLength(1);
+      expect(blocklist.checkEvent(completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    }
+    // Same for an extra denied file path.
+    const fileEvents = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      readCall("/ws/a.txt"),
+      readCall("/ws/b.txt"),
+      readCall("/ws/.env"),
+      readCall("/ws/c.txt"),
+      end(),
+    );
+    expect(blocklist.checkEvent(split(fileEvents).completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
+  });
+
+  test("emitted events never alias extraPaths", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws"),
+      begin("/ws/sub"),
+      begin("/outside/one"),
+      begin("/outside/two"),
+      end(),
+    );
+    const { starts, completions } = split(events);
+    // Intermediate starts carry only their own directory (O(1)); the completion carries them all.
+    expect(starts[2]!.context!.repoPath).toBe("/outside/one");
+    expect(starts[2]!.context!.extraPaths).toBeUndefined();
+    expect(starts[3]!.context!.repoPath).toBe("/outside/two");
+    expect(starts[3]!.context!.extraPaths).toBeUndefined();
+    expect(completions[0]!.context!.repoPath).toBe("/ws");
+    expect(completions[0]!.context!.extraPaths).toEqual(["/ws/sub", "/outside/one", "/outside/two"]);
+    expect(completions[0]!.context!.extraPaths).not.toBe(starts[3]!.context!.extraPaths);
   });
 });
 
@@ -394,5 +540,248 @@ describe("Codex adapter: event_msg / response_item turn deduplication", () => {
     const expected = [{ role: "user", text: "a" }, { role: "assistant", text: "b" }];
     expect(messages(onlyEvents)).toEqual(expected);
     expect(messages(onlyItems)).toEqual(expected);
+  });
+});
+
+describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", () => {
+  const begin = (cwd: string | undefined, callId = "n1") => ({
+    type: "event_msg",
+    payload: { type: "exec_command_begin", call_id: callId, command: ["ls"], ...(cwd ? { cwd } : {}) },
+  });
+  const fnCall = (callId: string, args: Record<string, unknown>) => ({
+    type: "response_item",
+    payload: { type: "function_call", name: "read", call_id: callId, arguments: JSON.stringify(args) },
+  });
+  const end = (callId = "n1") => ({ type: "event_msg", payload: { type: "exec_command_end", call_id: callId, stdout: "x" } });
+  const completionsOf = (events: RawAgentEvent[]) =>
+    events.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"));
+  const scope = (repoPath: string) => ({ cutoff: { mode: "all" as const }, filter: { repoPath } });
+
+  test("blocklist checks context.repoPath: a denied workspace directory is blocked in any position", () => {
+    const blocklist = new PathSourceBlocklist();
+    for (const denied of ["/ws/.ssh", "/ws/.env"]) {
+      for (const dirs of [
+        [denied, "/ws/a", "/ws/b"],
+        ["/ws/a", denied, "/ws/b"],
+        ["/ws/a", "/ws/b", denied],
+      ]) {
+        const events = feed(
+          new CodexSessionParser(),
+          { type: "session_meta", payload: { cwd: "/ws" } },
+          ...dirs.map((d) => begin(d)),
+          end(),
+        );
+        const completion = completionsOf(events)[0]!;
+        expect(blocklist.checkEvent(completion)).toEqual({ blocked: true, reason: "blocked_path" });
+        // Containment alone would have passed: the directory is inside the workspace.
+        expect(verifyEventWorkspaceContainment(completion, "/ws")).toEqual({ allowed: true });
+      }
+    }
+    // A bare repoPath on any event is checked too.
+    expect(blocklist.checkEvent({ id: "x", ts: 1, kind: "tool_call", toolName: "t", summary: "s", context: { repoPath: "/ws/.ssh" } }))
+      .toEqual({ blocked: true, reason: "blocked_path" });
+  });
+
+  test("implicit start, explicit start naming the session cwd, then a subdir keeps BOTH on completion", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin(undefined),
+      begin("/ws"),
+      begin("/ws/sub"),
+      end(),
+    );
+    const completion = completionsOf(events)[0]!;
+    const ctx = completion.context!;
+    expect(ctx.repoPath).toBe("/ws");
+    expect(ctx.extraPaths).toContain("/ws/sub");
+    expect([ctx.repoPath, ...(ctx.extraPaths ?? [])]).toEqual(["/ws", "/ws/sub"]);
+    // Narrowing the scope to the subdirectory must reject the call that also ran in /ws.
+    expect(evaluateScope(completion, scope("/ws/sub"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+  });
+
+  test("two starts naming files in different directories: every file must be in scope", () => {
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      fnCall("n1", { path: "/ws/other/secret.ts" }),
+      fnCall("n1", { path: "/ws/shared/ok.ts" }),
+      end(),
+    );
+    const completion = completionsOf(events)[0]!;
+    expect(completion.kind === "tool_call" && completion.filePath).toBe("/ws/other/secret.ts");
+    expect(completion.context!.extraPaths).toEqual(["/ws/shared/ok.ts"]);
+    expect(evaluateScope(completion, scope("/ws/shared"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+    // The reverse order also fails: the primary file is fine, the extra one is not.
+    const reversed = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      fnCall("n1", { path: "/ws/shared/ok.ts" }),
+      fnCall("n1", { path: "/ws/other/secret.ts" }),
+      end(),
+    );
+    expect(evaluateScope(completionsOf(reversed)[0]!, scope("/ws/shared"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+  });
+
+  test("relative file paths resolve against their own start's directory", () => {
+    // start 1: foreign dir + relative file; start 2: workspace dir + relative file.
+    const events = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      fnCall("n1", { path: "secret.txt", workdir: "/outside/repo" }),
+      fnCall("n1", { path: "ok.txt", workdir: "/ws" }),
+      end(),
+    );
+    const completion = completionsOf(events)[0]!;
+    expect(completion.context!.extraPaths).toEqual(["/ws", "/ws/ok.txt"]);
+    expect(completion.context!.repoPath).toBe("/outside/repo");
+    expect(verifyEventWorkspaceContainment(completion, "/ws")).toMatchObject({ allowed: false, offendingPath: "/outside/repo" });
+
+    // Swapped: a workspace dir first, the relative foreign file second.
+    const swapped = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      fnCall("n1", { path: "ok.txt", workdir: "/ws" }),
+      fnCall("n1", { path: "secret.txt", workdir: "/outside/repo" }),
+      end(),
+    );
+    const swappedCompletion = completionsOf(swapped)[0]!;
+    expect(swappedCompletion.context!.extraPaths).toContain("/outside/repo/secret.txt");
+    expect(swappedCompletion.context!.extraPaths).not.toContain("secret.txt");
+    expect(verifyEventWorkspaceContainment(swappedCompletion, "/ws")).toMatchObject({ allowed: false });
+    expect(evaluateScope(swappedCompletion, scope("/ws"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // `..` climbing out of the narrowed scope is attributed to the start's own directory.
+    const climb = feed(
+      new CodexSessionParser(),
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      fnCall("n1", { path: "../other/x.ts", workdir: "/ws/sub" }),
+      fnCall("n1", { path: "y.ts", workdir: "/ws/sub" }),
+      end(),
+    );
+    const climbCompletion = completionsOf(climb)[0]!;
+    expect(evaluateScope(climbCompletion, scope("/ws/sub"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+  });
+
+  test("a pending call survives more than 4,096 intervening calls", () => {
+    const parser = new CodexSessionParser();
+    const records: unknown[] = [
+      { type: "session_meta", payload: { cwd: "/ws" } },
+      begin("/ws", "keep"),
+      begin("/ws/sub", "keep"),
+      begin("/outside/repo", "keep"),
+    ];
+    for (let i = 0; i < 4_100; i++) records.push(begin("/ws", `other-${i}`), end(`other-${i}`));
+    // A late mirrored start of the long-pending call must still be recognized as already seen.
+    records.push(begin("/outside/repo", "keep"), end("keep"));
+    const events = feed(parser, ...records);
+    const completion = completionsOf(events).at(-1)!;
+    expect(completion.context!.extraPaths).toContain("/outside/repo");
+    expect(verifyEventWorkspaceContainment(completion, "/ws")).toMatchObject({ allowed: false, offendingPath: "/outside/repo" });
+    expect(events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)") && ev.context?.repoPath === "/outside/repo"))
+      .toHaveLength(1);
+  });
+
+  test("more than 64 distinct observed paths on one call fails closed without unbounded growth", () => {
+    const records: unknown[] = [{ type: "session_meta", payload: { cwd: "/ws" } }];
+    for (let i = 0; i < 200; i++) records.push(begin(`/ws/d${i}`));
+    records.push(end());
+    const events = feed(new CodexSessionParser(), ...records);
+    const completion = completionsOf(events)[0]!;
+    const extras = completion.context!.extraPaths ?? [];
+    expect(extras.length).toBeLessThanOrEqual(64);
+    expect(completion.context!.observedPathsOverflowed).toBe(true);
+    expect(verifyEventWorkspaceContainment(completion, "/ws")).toMatchObject({ allowed: false, reason: "workspace_drift" });
+    expect(evaluateScope(completion, scope("/ws"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+    expect(new PathSourceBlocklist().checkEvent(completion)).toEqual({ blocked: true, reason: "blocked_path" });
+    // Every start emitted after the overflow is flagged as well; early starts stay clean and O(1).
+    const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+    expect(starts.at(-1)!.context!.observedPathsOverflowed).toBe(true);
+    expect(starts[0]!.context!.observedPathsOverflowed).toBeUndefined();
+    for (const start of starts) expect(start.context!.extraPaths).toBeUndefined();
+  });
+
+  test("file paths count toward the per-call cap too", () => {
+    const records: unknown[] = [{ type: "session_meta", payload: { cwd: "/ws" } }];
+    for (let i = 0; i < 100; i++) records.push(fnCall("n1", { path: `/ws/f${i}.txt` }));
+    records.push(end());
+    const completion = completionsOf(feed(new CodexSessionParser(), ...records))[0]!;
+    expect(completion.context!.observedPathsOverflowed).toBe(true);
+    expect((completion.context!.extraPaths ?? []).length).toBeLessThanOrEqual(64);
+  });
+
+  test("a relative primary file is anchored to its own start's directory on starts AND completions", () => {
+    const root = mkdtempSync(join(tmpdir(), "peekfeed-codex-anchor-"));
+    try {
+      const ws = join(root, "ws");
+      const outside = join(root, "outside");
+      mkdirSync(join(ws, "sub"), { recursive: true });
+      mkdirSync(outside);
+      writeFileSync(join(outside, "secret.txt"), "synthetic");
+      symlinkSync(join(outside, "secret.txt"), join(ws, "sub", "link.txt"));
+      const events = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        fnCall("n1", { path: "link.txt", workdir: join(ws, "sub") }),
+        end(),
+      );
+      const start = events.find((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"))!;
+      const completion = completionsOf(events)[0]!;
+      for (const ev of [start, completion]) {
+        expect(ev.kind === "tool_call" && ev.filePath).toBe(join(ws, "sub", "link.txt"));
+        expect(verifyEventWorkspaceContainment(ev, ws)).toMatchObject({ allowed: false });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a session cwd change between two implicit starts is emitted and preserved", () => {
+    for (const changed of ["/outside/repo", "/ws/.ssh"]) {
+      const events = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "/ws" } },
+        begin(undefined),
+        { type: "turn_context", payload: { cwd: changed } },
+        begin(undefined),
+        end(),
+      );
+      const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+      expect(starts.map((ev) => ev.context?.repoPath)).toEqual(["/ws", changed]);
+      const completion = completionsOf(events)[0]!;
+      expect([completion.context!.repoPath, ...(completion.context!.extraPaths ?? [])]).toContain(changed);
+      if (changed === "/ws/.ssh") {
+        // Inside the workspace (drift guard allows it) but a denied directory: the blocklist stops it.
+        expect(new PathSourceBlocklist().checkEvent(completion)).toEqual({ blocked: true, reason: "blocked_path" });
+      } else {
+        expect(verifyEventWorkspaceContainment(completion, "/ws")).toMatchObject({ allowed: false });
+        expect(evaluateScope(completion, scope("/ws"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      }
+    }
+  });
+
+  test("implicit then explicit directories are all retained on the completion", () => {
+    const run = (...dirs: Array<string | undefined>) =>
+      completionsOf(
+        feed(new CodexSessionParser(), { type: "session_meta", payload: { cwd: "/ws" } }, ...dirs.map((d) => begin(d)), end()),
+      )[0]!;
+    const both = run(undefined, "/ws", "/ws/sub");
+    expect(new Set([both.context!.repoPath, ...(both.context!.extraPaths ?? [])])).toEqual(new Set(["/ws", "/ws/sub"]));
+    const sub = run(undefined, "/ws/sub");
+    expect(sub.context!.repoPath).toBe("/ws/sub");
+    expect(sub.context!.extraPaths).toContain("/ws");
+  });
+
+  test("an overflowed completion fails closed under unfiltered and branch-only scopes", () => {
+    const records: unknown[] = [{ type: "session_meta", payload: { cwd: "/ws", git: { branch: "main" } } }];
+    for (let i = 0; i < 100; i++) records.push(begin(`/ws/d${i}`));
+    records.push(end());
+    const completion = completionsOf(feed(new CodexSessionParser(), ...records))[0]!;
+    expect(completion.context!.observedPathsOverflowed).toBe(true);
+    expect(evaluateScope(completion, { cutoff: { mode: "all" } })).toEqual({ allowed: false, reason: "repo_mismatch" });
+    expect(evaluateScope(completion, { cutoff: { mode: "all" }, filter: { branch: "main" } })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
   });
 });

@@ -184,7 +184,16 @@ export class PathSourceBlocklist {
   }
 
   checkEvent(event: RawAgentEvent): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+    if (event.context?.observedPathsOverflowed) {
+      return { blocked: true, reason: "blocked_path" };
+    }
+    if (event.context?.repoPath && this.isBlockedPath(event.context.repoPath)) {
+      return { blocked: true, reason: "blocked_path" };
+    }
     if (event.context?.sourcePath && this.isBlockedPath(event.context.sourcePath)) {
+      return { blocked: true, reason: "blocked_path" };
+    }
+    if (event.context?.extraPaths?.some((path) => this.isBlockedPath(path))) {
       return { blocked: true, reason: "blocked_path" };
     }
 
