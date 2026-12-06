@@ -168,11 +168,11 @@ function commandToString(value: unknown): string | undefined {
 interface CallTrack {
   /** Effective directory of the first start (explicit workdir/cwd, else the session cwd). */
   primaryDir?: string;
-  /** The first file path any start named, resolved against that start's own directory. */
+  /** The first file path any start named, anchored to that start's own directory. */
   primaryFile?: string;
-  /** The effective directory of the start that named `primaryFile`. */
-  primaryFileDir?: string;
-  /** Distinct EXPLICIT directories any start named, in arrival order. */
+  /** The first EXPLICIT directory any start named; preferred for attributing the completion. */
+  firstExplicitDir?: string;
+  /** Distinct EFFECTIVE directories (implicit session cwd or explicit workdir) of all starts. */
   observedDirs: string[];
   /** Distinct file paths any start named, each resolved against its own start's directory. */
   observedFiles: string[];
@@ -327,25 +327,23 @@ export class CodexSessionParser {
     // symlinks for the drift guard) before it is retained next to other starts' paths. Without an
     // absolute directory it stays relative and fails closed downstream.
     const absFile = filePath !== undefined ? (resolveCallDir(filePath, dir) ?? filePath) : undefined;
-    const explicit = explicitDir ? dir : undefined;
     const pending = this.pendingCalls.get(callId);
     const prior = pending?.track ?? this.startedCalls.get(callId);
     const track: CallTrack = prior ?? {
       primaryDir: dir,
       primaryFile: absFile,
-      primaryFileDir: absFile !== undefined ? dir : undefined,
       observedDirs: [],
       observedFiles: [],
       overflowed: false,
     };
 
-    // A mirrored start (function_call vs. exec_command_begin) is dropped only when every directory
-    // and file it names was already observed for this call. The session cwd shown by an implicit
-    // first start counts as seen, but is still recorded once a start names it explicitly.
-    const dirSeen =
-      explicit === undefined || track.observedDirs.includes(explicit) || (prior !== undefined && explicit === track.primaryDir);
+    // A mirrored start (function_call vs. exec_command_begin) is dropped only when its effective
+    // directory (implicit session cwd or explicit workdir) and file were already observed for this
+    // call. A changed session cwd between two implicit starts is therefore a new, emitted directory.
+    const dirSeen = dir === undefined || track.observedDirs.includes(dir);
     const fileSeen = absFile === undefined || track.observedFiles.includes(absFile);
-    if (explicit !== undefined) recordObserved(track, track.observedDirs, explicit);
+    if (dir !== undefined) recordObserved(track, track.observedDirs, dir);
+    if (explicitDir && track.firstExplicitDir === undefined) track.firstExplicitDir = dir;
     if (absFile !== undefined) recordObserved(track, track.observedFiles, absFile);
     if (prior && dirSeen && fileSeen) return [];
 
@@ -358,7 +356,7 @@ export class CodexSessionParser {
         : `${name} call`;
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
-      this.pendingCalls.set(callId, { name, command, filePath, summary, context: { ...context }, track });
+      this.pendingCalls.set(callId, { name, command, filePath: absFile, summary, context: { ...context }, track });
     } else if (pending) {
       if (command && !pending.command) {
         pending.command = command;
@@ -366,8 +364,7 @@ export class CodexSessionParser {
       }
       if (absFile !== undefined && track.primaryFile === undefined) {
         track.primaryFile = absFile;
-        track.primaryFileDir = dir;
-        pending.filePath = filePath;
+        pending.filePath = absFile;
       }
     }
     this.markCallStarted(callId, track);
@@ -382,7 +379,7 @@ export class CodexSessionParser {
         kind: "tool_call",
         toolName: name,
         summary,
-        filePath,
+        filePath: absFile,
         command,
         context: eventContext,
       },
@@ -401,10 +398,10 @@ export class CodexSessionParser {
     // keeps its transcript-path meaning. Built once per call, so it is O(K) in the capped set.
     const dirs = new Set<string>(track.observedDirs);
     if (track.primaryDir !== undefined) dirs.add(track.primaryDir);
-    const repoPath = track.observedDirs[0] ?? track.primaryDir;
+    const repoPath = track.firstExplicitDir ?? track.primaryDir;
     if (repoPath !== undefined) context.repoPath = repoPath;
-    // A relative primary file is only meaningful next to its own directory.
-    const filePath = repoPath === track.primaryFileDir ? call.filePath : (track.primaryFile ?? call.filePath);
+    // The primary file was anchored to its own start's directory when that start was parsed.
+    const filePath = call.filePath ?? track.primaryFile;
     const extraPaths = [
       ...[...dirs].filter((observed) => observed !== repoPath),
       ...track.observedFiles.filter((observed) => observed !== track.primaryFile),

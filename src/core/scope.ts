@@ -261,6 +261,11 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     }
   }
 
+  // An incomplete observed-path list can never be verified, so it fails closed under ANY scope.
+  if (event.context?.observedPathsOverflowed) {
+    return { allowed: false, reason: "repo_mismatch" };
+  }
+
   const filter = scope.filter;
   if (!filter) {
     return { allowed: true };
@@ -275,10 +280,8 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     const explicitTargets = collectExplicitTargets(event);
     const eventRoot = event.context?.repoPath;
     // Every additional observed path (extra directories/files from a multi-start call) must be
-    // contained as well, and an overflowed (incomplete) observed-path list never matches.
-    const extrasContained =
-      !event.context?.observedPathsOverflowed &&
-      (event.context?.extraPaths ?? []).every((p) => isPathWithin(p, repoFilter, eventRoot));
+    // contained as well, (overflow is rejected above).
+    const extrasContained = (event.context?.extraPaths ?? []).every((p) => isPathWithin(p, repoFilter, eventRoot));
     const matched =
       extrasContained &&
       (explicitTargets.length > 0

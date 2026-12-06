@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexSessionParser, scrubCodexMessageText } from "../src/adapters/codex.ts";
@@ -708,5 +708,80 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
     const completion = completionsOf(feed(new CodexSessionParser(), ...records))[0]!;
     expect(completion.context!.observedPathsOverflowed).toBe(true);
     expect((completion.context!.extraPaths ?? []).length).toBeLessThanOrEqual(64);
+  });
+
+  test("a relative primary file is anchored to its own start's directory on starts AND completions", () => {
+    const root = mkdtempSync(join(tmpdir(), "peekfeed-codex-anchor-"));
+    try {
+      const ws = join(root, "ws");
+      const outside = join(root, "outside");
+      mkdirSync(join(ws, "sub"), { recursive: true });
+      mkdirSync(outside);
+      writeFileSync(join(outside, "secret.txt"), "synthetic");
+      symlinkSync(join(outside, "secret.txt"), join(ws, "sub", "link.txt"));
+      const events = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: ws } },
+        fnCall("n1", { path: "link.txt", workdir: join(ws, "sub") }),
+        end(),
+      );
+      const start = events.find((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"))!;
+      const completion = completionsOf(events)[0]!;
+      for (const ev of [start, completion]) {
+        expect(ev.kind === "tool_call" && ev.filePath).toBe(join(ws, "sub", "link.txt"));
+        expect(verifyEventWorkspaceContainment(ev, ws)).toMatchObject({ allowed: false });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a session cwd change between two implicit starts is emitted and preserved", () => {
+    for (const changed of ["/outside/repo", "/ws/.ssh"]) {
+      const events = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "/ws" } },
+        begin(undefined),
+        { type: "turn_context", payload: { cwd: changed } },
+        begin(undefined),
+        end(),
+      );
+      const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+      expect(starts.map((ev) => ev.context?.repoPath)).toEqual(["/ws", changed]);
+      const completion = completionsOf(events)[0]!;
+      expect([completion.context!.repoPath, ...(completion.context!.extraPaths ?? [])]).toContain(changed);
+      if (changed === "/ws/.ssh") {
+        // Inside the workspace (drift guard allows it) but a denied directory: the blocklist stops it.
+        expect(new PathSourceBlocklist().checkEvent(completion)).toEqual({ blocked: true, reason: "blocked_path" });
+      } else {
+        expect(verifyEventWorkspaceContainment(completion, "/ws")).toMatchObject({ allowed: false });
+        expect(evaluateScope(completion, scope("/ws"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      }
+    }
+  });
+
+  test("implicit then explicit directories are all retained on the completion", () => {
+    const run = (...dirs: Array<string | undefined>) =>
+      completionsOf(
+        feed(new CodexSessionParser(), { type: "session_meta", payload: { cwd: "/ws" } }, ...dirs.map((d) => begin(d)), end()),
+      )[0]!;
+    const both = run(undefined, "/ws", "/ws/sub");
+    expect(new Set([both.context!.repoPath, ...(both.context!.extraPaths ?? [])])).toEqual(new Set(["/ws", "/ws/sub"]));
+    const sub = run(undefined, "/ws/sub");
+    expect(sub.context!.repoPath).toBe("/ws/sub");
+    expect(sub.context!.extraPaths).toContain("/ws");
+  });
+
+  test("an overflowed completion fails closed under unfiltered and branch-only scopes", () => {
+    const records: unknown[] = [{ type: "session_meta", payload: { cwd: "/ws", git: { branch: "main" } } }];
+    for (let i = 0; i < 100; i++) records.push(begin(`/ws/d${i}`));
+    records.push(end());
+    const completion = completionsOf(feed(new CodexSessionParser(), ...records))[0]!;
+    expect(completion.context!.observedPathsOverflowed).toBe(true);
+    expect(evaluateScope(completion, { cutoff: { mode: "all" } })).toEqual({ allowed: false, reason: "repo_mismatch" });
+    expect(evaluateScope(completion, { cutoff: { mode: "all" }, filter: { branch: "main" } })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
   });
 });
