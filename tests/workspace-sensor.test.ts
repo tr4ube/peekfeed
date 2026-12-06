@@ -351,13 +351,11 @@ fi
       event.diffPatch?.includes("+post-commit live edit")));
   });
 
-  test("resumes diffing after a revert and protects the startup content again when popped", async () => {
+  test("resumes diffing a pre-existing dirty file after a revert without a commit", async () => {
     const { root } = fixture();
     write(root, "tracked.ts", "before\n");
     commit(root);
     write(root, "tracked.ts", "synthetic private hunk\n");
-    git(root, "stash", "push");
-    git(root, "stash", "apply");
     const { events } = await start(adapterFor(root, { debounceMs: 25 }));
     git(root, "restore", "--", "tracked.ts");
     await waitFor(() => findChange(events, "tracked.ts", "modify"));
@@ -365,48 +363,89 @@ fi
     const diff = await waitFor(() => events.find((event) => event.kind === "file_change" &&
       event.diffPatch?.includes("+live edit after restore")));
     expect(JSON.stringify(diff)).not.toContain("synthetic private hunk");
-
-    let offset = events.length;
-    git(root, "restore", "--", "tracked.ts");
-    await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
-    offset = events.length;
-    git(root, "stash", "pop");
-    const restored = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
-    expect(restored.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
-    expect(restored.diffPatch).toBeUndefined();
-
-    offset = events.length;
-    write(root, "tracked.ts", "synthetic private hunk\nnext live edit\n");
-    const dirty = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
-    expect(dirty.diffPatch).toBeUndefined();
     expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
   });
 
-  test("protects popped startup content when a live edit lands in the same debounce window", async () => {
+  test.each([
+    ["apply", false],
+    ["pop", true],
+  ])("keeps a file private while a startup stash still holds it, across %s plus a same-window live edit", async (_name, pop) => {
     const { root } = fixture();
     write(root, "tracked.ts", "before\n");
     commit(root);
     write(root, "tracked.ts", "synthetic private hunk\n");
     git(root, "stash", "push");
     git(root, "stash", "apply");
-    const { events } = await start(adapterFor(root, { debounceMs: 150 }));
+    const { events, errors } = await start(adapterFor(root, { debounceMs: 150, reconcileIntervalMs: 50 }));
     git(root, "restore", "--", "tracked.ts");
     await waitFor(() => findChange(events, "tracked.ts", "modify"));
-    write(root, "tracked.ts", "live edit after restore\n");
-    await waitFor(() => events.find((event) => event.kind === "file_change" &&
-      event.diffPatch?.includes("+live edit after restore")));
+    await delay(400);
 
+    // The stash still touches tracked.ts, so a clean worktree must not release it.
     let offset = events.length;
+    write(root, "tracked.ts", "live edit while stash exists\n");
+    const live = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    expect(live.diffPatch).toBeUndefined();
+    expect(live.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
     git(root, "restore", "--", "tracked.ts");
-    await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    await waitFor(() => findChange(events.slice(offset + 1), "tracked.ts", "modify"));
+    await delay(400);
+
     offset = events.length;
-    git(root, "stash", "pop");
-    // No wait: the edit must land before the adapter observes the pop.
+    git(root, "stash", pop ? "pop" : "apply");
+    // No wait: the edit must land before the adapter observes the restore.
     write(root, "tracked.ts", "synthetic private hunk\nnext live edit\n");
     const dirty = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
     expect(dirty.diffPatch).toBeUndefined();
     expect(dirty.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
-    expect(JSON.stringify(events.slice(offset))).not.toContain("synthetic private hunk");
+    await delay(400);
+    expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
+
+    // Once the stash is gone and the file is clean, live edits resume diffing.
+    if (!pop) git(root, "stash", "drop");
+    await delay(400);
+    offset = events.length;
+    git(root, "restore", "--", "tracked.ts");
+    await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    await delay(400);
+    write(root, "tracked.ts", "live edit after stash is gone\n");
+    await waitFor(() => events.find((event) => event.kind === "file_change" &&
+      event.diffPatch?.includes("+live edit after stash is gone")));
+    expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
+    expect(errors).toEqual([]);
+  });
+
+  test("does not release clean candidates when a stash changes while another diff runs", async () => {
+    const { directory, root } = fixture();
+    write(root, "tracked.ts", "before\n");
+    write(root, "other.ts", "before\n");
+    commit(root);
+    write(root, "tracked.ts", "synthetic private hunk\n");
+    const marker = join(directory, "stashed-mid-diff");
+    recordGit(directory, `
+case "$*" in
+  *--unified=3*other.ts*)
+    if [ ! -e ${quoteShell(marker)} ]; then
+      : > ${quoteShell(marker)}
+      ${quoteShell(realGit)} -C ${quoteShell(root)} stash push --quiet -- other.ts
+    fi
+    ;;
+esac
+`);
+    const { events } = await start(adapterFor(root, { debounceMs: 150 }));
+    git(root, "restore", "--", "tracked.ts");
+    write(root, "other.ts", "mid-diff live edit\n");
+    await waitFor(() => findChange(events, "other.ts", "modify"));
+    expect(existsSync(marker)).toBe(true);
+    await waitFor(() => findChange(events, "tracked.ts", "modify"));
+    await delay(400);
+
+    const offset = events.length;
+    write(root, "tracked.ts", "synthetic private hunk\nlive edit\n");
+    const dirty = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    expect(dirty.diffPatch).toBeUndefined();
+    expect(dirty.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
+    expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
   });
 
   test.each([

@@ -386,6 +386,25 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     };
   }
 
+  // Workspace-relative paths a stash commit touches (worktree, index and
+  // untracked parts). undefined means inspection failed: callers fail closed.
+  private async gitStashTouchedPaths(
+    repo: GitRepository, oid: string, signal: AbortSignal,
+  ): Promise<Set<string> | undefined> {
+    const outputs = [
+      await this.git(repo, ["stash", "show", "--include-untracked", "--name-only", "-z", oid], signal),
+      await this.git(repo, ["diff", "--no-ext-diff", "--name-only", "-z", `${oid}^1`, `${oid}^2`], signal),
+    ];
+    const paths = new Set<string>();
+    for (const output of outputs) {
+      if (output === undefined || output.includes("\ufffd")) return undefined;
+      for (const path of output.split("\0")) {
+        if (path.startsWith(repo.prefix) && path.length > repo.prefix.length) paths.add(path.slice(repo.prefix.length));
+      }
+    }
+    return paths;
+  }
+
   private canDiff(path: string): boolean {
     if (!this.includeDiffs || LOCKFILES.has(basename(path).toLowerCase())) return false;
     const stat = this.eligibleStat(path);
@@ -522,6 +541,16 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
       }
     }
     const initialStashIds = new Set(initialStashes?.entries);
+    const stashTouched = new Map<string, Set<string> | null>();
+    // True only if every stash inspected cleanly and none touches the path.
+    const stashesLeavePathAlone = async (repo: GitRepository, entries: string[], paths: string[]): Promise<boolean> => {
+      for (const oid of entries) {
+        if (!stashTouched.has(oid)) stashTouched.set(oid, (await this.gitStashTouchedPaths(repo, oid, signal)) ?? null);
+        const touched = stashTouched.get(oid);
+        if (!touched || paths.some((path) => touched.has(path))) return false;
+      }
+      return true;
+    };
     let lastStashState = baselineStashes || undefined;
     const protectRestoredContent = (path: string): boolean => {
       const baselineHash = preExistingDirtyHashes.get(path);
@@ -592,9 +621,19 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           const status = await this.gitStatus(diffRepo, signal);
           if (stopped) return;
           if (status) {
-            const cleanPaths = [...preExistingDirtyPaths].filter((path) =>
+            let cleanPaths = [...preExistingDirtyPaths].filter((path) =>
               !status.has(path) && preExistingDirtyHashes.has(path)
             );
+            // A stash that still holds a path's pre-existing content can be
+            // re-applied (even without touching refs/stash), so keep it protected.
+            if (cleanPaths.length && beforeStatus?.entries.every((entry) => initialStashIds.has(entry))) {
+              const releasable: string[] = [];
+              for (const path of cleanPaths) {
+                if (await stashesLeavePathAlone(diffRepo, beforeStatus.entries, [path])) releasable.push(path);
+                if (stopped) return;
+              }
+              cleanPaths = releasable;
+            }
             if (cleanPaths.length && !stashChanged && beforeStatus?.entries.every((entry) => initialStashIds.has(entry)) &&
                 beforeStatus.fingerprint === (await this.gitStashState(diffRepo, signal))?.fingerprint) {
               // A stash round trip can leave identical metadata. Check the
@@ -656,6 +695,8 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
             if (stopped) return;
             if (!afterDiff || !lastStashState || afterDiff.stable !== lastStashState.stable) {
               for (const hashed of preExistingDirtyHashes.keys()) preExistingDirtyPaths.add(hashed);
+              // A stash change or read failure mid-diff invalidates release candidates.
+              cleanHashes.clear();
               if (afterDiff) lastStashState = afterDiff;
               diff = { diffSummary: PRE_EXISTING_DIRTY_SUMMARY };
             }
