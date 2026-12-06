@@ -248,15 +248,28 @@ function collectContextPaths(event: RawAgentEvent): string[] {
 }
 
 export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEvaluation {
-  if (scope.cutoff.mode === "from_now" && event.ts < scope.cutoff.sinceTs) {
-    return { allowed: false, reason: "before_cutoff" };
+  if (scope.cutoff.mode === "from_now") {
+    if (
+      !Number.isFinite(event.ts) ||
+      !Number.isFinite(scope.cutoff.sinceTs) ||
+      event.ts < scope.cutoff.sinceTs
+    ) {
+      return { allowed: false, reason: "before_cutoff" };
+    }
   }
 
   if (scope.cutoff.mode === "time_window") {
-    if (event.ts < scope.cutoff.sinceTs) {
+    if (
+      !Number.isFinite(event.ts) ||
+      !Number.isFinite(scope.cutoff.sinceTs) ||
+      event.ts < scope.cutoff.sinceTs
+    ) {
       return { allowed: false, reason: "before_cutoff" };
     }
-    if (scope.cutoff.untilTs !== undefined && event.ts > scope.cutoff.untilTs) {
+    if (
+      scope.cutoff.untilTs !== undefined &&
+      (!Number.isFinite(scope.cutoff.untilTs) || event.ts > scope.cutoff.untilTs)
+    ) {
       return { allowed: false, reason: "after_cutoff" };
     }
   }
@@ -279,9 +292,17 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     // a fallback for events that name no file.
     const explicitTargets = collectExplicitTargets(event);
     const eventRoot = event.context?.repoPath;
-    // Every additional observed path (extra directories/files from a multi-start call) must be
-    // contained as well, (overflow is rejected above).
-    const extrasContained = (event.context?.extraPaths ?? []).every((p) => isPathWithin(p, repoFilter, eventRoot));
+    const attachmentPaths =
+      event.kind === "message" && event.attachments
+        ? event.attachments
+            .map((att) => att.sourcePath)
+            .filter((p): p is string => p !== undefined)
+        : [];
+    // Every additional observed path (extra directories/files from a multi-start call) and
+    // every message attachment sourcePath must be contained as well (overflow is rejected above).
+    const extrasContained = [...(event.context?.extraPaths ?? []), ...attachmentPaths].every((p) =>
+      isPathWithin(p, repoFilter, eventRoot),
+    );
     const matched =
       extrasContained &&
       (explicitTargets.length > 0
@@ -350,8 +371,11 @@ export function sliceEventsForScope(
   const filtered = candidates.filter((ev) => evaluateScope(ev, scope).allowed);
 
   if (cutoff.mode === "last_n") {
-    const count = Math.max(0, Math.floor(cutoff.count));
-    return count === 0 ? [] : filtered.slice(-count);
+    if (!Number.isFinite(cutoff.count) || cutoff.count <= 0) {
+      return [];
+    }
+    const count = Math.floor(cutoff.count);
+    return count <= 0 ? [] : filtered.slice(-count);
   }
 
   return filtered;
