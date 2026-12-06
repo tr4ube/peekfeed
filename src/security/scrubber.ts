@@ -17,8 +17,10 @@ export interface ScrubResult {
 const PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
+// The authority capture stops at `,` `;` `@` quotes, angle brackets and whitespace so a second
+// credential URL in a comma/semicolon-separated list is scanned on its own, never copied verbatim.
 const CONNECTION_STRING_RE =
-  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\/\/([^:\s/@"'`]*):([^@\s"'`/]+)@([^\s"'`]+)/gi;
+  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\/\/([^:\s/@"'`]*):([^@\s"'`/]+)@([^\s"'`<>@,;]*)/gi;
 
 const BEARER_TOKEN_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
 
@@ -44,8 +46,12 @@ const JSON_SECRET_FIELD_RE = new RegExp(
   "gi",
 );
 
+// Value forms, in order: closed "..." / '...'; an unterminated quote (redacted through end of
+// line so trailing words never leak); or a bare token. After the separator, a single newline
+// followed by indentation is allowed for YAML-style `password:\n  value`, but an unindented next
+// line (another key) or a blank line is never consumed.
 const KV_SECRET_FIELD_RE = new RegExp(
-  `((?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}[ \\t]*[:=][ \\t]*)(?:(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|(['"]?)([^\\s'",;}{\`]+)(['"]?))`,
+  `((?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}[ \\t]*[:=][ \\t]*(?:\\r?\\n[ \\t]+)?)(?:(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|(["'])([^\\r\\n]*)|(['"]?)([^\\s'",;}{\`]+)(['"]?))`,
   "gi",
 );
 
@@ -241,12 +247,14 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
       sqOpen: string | undefined,
       sqVal: string | undefined,
       sqClose: string | undefined,
+      utOpen: string | undefined,
+      utVal: string | undefined,
       uqOpen: string | undefined,
       uqVal: string | undefined,
       uqClose: string | undefined,
     ) => {
-      const openQuote = dqOpen ?? sqOpen ?? uqOpen ?? "";
-      const value = dqVal ?? sqVal ?? uqVal ?? "";
+      const openQuote = dqOpen ?? sqOpen ?? utOpen ?? uqOpen ?? "";
+      const value = dqVal ?? sqVal ?? utVal ?? uqVal ?? "";
       const closeQuote = dqClose ?? sqClose ?? uqClose ?? "";
       if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
         return full;
