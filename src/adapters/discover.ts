@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { AntigravityTranscriptAdapter } from "./antigravity.ts";
 import { ClaudeCodeAdapter } from "./claude.ts";
 import { CodexCliAdapter } from "./codex.ts";
-import type { DirectoryConsentStore } from "./consents.ts";
+import type { DirectoryConsent, DirectoryConsentStore } from "./consents.ts";
 import { canonicalizePath, isWithin } from "./drift-guard.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
 import type { SessionDescriptor } from "./types.ts";
@@ -55,6 +55,33 @@ export interface DiscoveryAnalysis {
 // Read up to 64 KiB so large Codex `session_meta` lines (> 4 KiB) are not dropped.
 const METADATA_BYTES = 64 * 1024;
 const ANTIGRAVITY_METADATA_BYTES = 1024 * 1024;
+const DEFAULT_DISCOVER_LIMIT = 30;
+const DEFAULT_AMBIGUITY_WINDOW_MS = 5 * 60 * 1000;
+
+function safeListConsents(store?: DirectoryConsentStore): DirectoryConsent[] {
+  if (!store) return [];
+  try {
+    return store.list();
+  } catch {
+    return [];
+  }
+}
+
+function normalizeLimit(limit: number | undefined): number {
+  if (limit === undefined || typeof limit !== "number" || Number.isNaN(limit)) {
+    return DEFAULT_DISCOVER_LIMIT;
+  }
+  if (limit === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
+  return Math.max(0, Math.floor(limit));
+}
+
+function normalizeWindowMs(windowMs: number): number {
+  if (typeof windowMs !== "number" || Number.isNaN(windowMs)) {
+    return DEFAULT_AMBIGUITY_WINDOW_MS;
+  }
+  if (windowMs === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
+  return Math.max(0, windowMs);
+}
 
 interface VerifiedPath {
   path: string;
@@ -100,9 +127,11 @@ function metadataForFile(
       const record = JSON.parse(line);
       if (agent === "codex" && record?.type !== "session_meta") continue;
       const metadata = agent === "codex" ? record?.payload : record;
-      const path = metadata?.cwd ?? metadata?.projectPath;
+      const path = [metadata?.cwd, metadata?.projectPath].find(
+        (value): value is string => typeof value === "string" && isAbsolute(value),
+      );
       const gitBranch = agent === "codex" ? metadata?.git?.branch : metadata?.gitBranch;
-      if (typeof path === "string" && isAbsolute(path)) cwd ??= path;
+      if (path !== undefined) cwd ??= path;
       if (typeof gitBranch === "string" && gitBranch) branch ??= gitBranch;
       if (cwd && branch) break;
     } catch {
@@ -162,7 +191,7 @@ function metadataForAntigravity(
       const record = JSON.parse(line);
       if (record?.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) continue;
       for (const call of record.tool_calls) {
-        for (const value of [call?.args?.Cwd, call?.args?.Path]) {
+        for (const value of [call?.args?.Cwd, call?.args?.cwd, call?.args?.Path]) {
           const path = absoluteToolPath(value);
           if (path !== undefined) extracted.add(path);
         }
@@ -297,7 +326,7 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
   };
 
   const antigravityDirs = options.antigravityBrainDir === undefined
-    ? (options.consentStore?.list() ?? []).map((grant) => grant.realpath)
+    ? safeListConsents(options.consentStore).map((grant) => grant.realpath)
     : [options.antigravityBrainDir];
   await Promise.all([
     discoverAgent("claude", claudeDir),
@@ -332,7 +361,7 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
 
   return [...sessions.values()]
     .sort((a, b) => Number(b.matchesWorkspace) - Number(a.matchesWorkspace) || b.updatedAt - a.updatedAt)
-    .slice(0, Math.max(0, options.limit ?? 30));
+    .slice(0, normalizeLimit(options.limit));
 }
 
 export function pickBestWorkspaceSession(sessions: readonly DiscoveredSession[]): DiscoveredSession | undefined {
@@ -347,13 +376,14 @@ export function pickBestWorkspaceSession(sessions: readonly DiscoveredSession[])
 
 export function analyzeDiscoveredSessions(
   sessions: readonly DiscoveredSession[],
-  windowMs = 5 * 60 * 1000,
+  windowMs = DEFAULT_AMBIGUITY_WINDOW_MS,
 ): DiscoveryAnalysis {
+  const normalizedWindowMs = normalizeWindowMs(windowMs);
   const candidates = sessions
     .filter((session) => session.matchesWorkspace && session.resolvable !== false)
     .sort((a, b) => b.updatedAt - a.updatedAt);
   const top = candidates[0];
-  const recent = top ? candidates.filter((session) => session.updatedAt >= top.updatedAt - windowMs) : [];
+  const recent = top ? candidates.filter((session) => session.updatedAt >= top.updatedAt - normalizedWindowMs) : [];
   const ambiguous = recent.length >= 2;
   return {
     sessions: [...sessions],
@@ -374,9 +404,11 @@ export async function resolveExplicitSourcePath(
   if (!suppliedPath.endsWith(".jsonl")) throw new Error("Source path must be a .jsonl file");
 
   const { consentStore } = options;
-  const consent = consentStore?.list().find((grant) =>
-    isWithin(grant.realpath, path) && consentStore.hasValidConsent("antigravity", grant.realpath),
-  );
+  const consent = consentStore
+    ? safeListConsents(consentStore).find((grant) =>
+        isWithin(grant.realpath, path) && consentStore.hasValidConsent("antigravity", grant.realpath),
+      )
+    : undefined;
   if (!consent && !isWithin(workspace.path, path)) {
     throw new Error("Cannot verify workspace for a source outside it without Antigravity directory consent");
   }
