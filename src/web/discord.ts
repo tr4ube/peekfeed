@@ -21,8 +21,23 @@ const MAX_DISCORD_GOAL_CHARS = 100;
 const MAX_OG_TITLE_CHARS = 80;
 const MAX_OG_DESCRIPTION_CHARS = 160;
 
+const DISCORD_URL_UNSAFE_RE = /[\x00-\x1f\x7f-\x9f`]+/g;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
 function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
+}
+
+function sanitizeDiscordUrl(url: string): string {
+  return url.replace(DISCORD_URL_UNSAFE_RE, "").trim();
+}
+
+function neutralizeDiscordMentions(text: string): string {
+  return text
+    .replace(CONTROL_CHARS_RE, "")
+    .replace(/@(everyone|here)\b/gi, "@\u200b$1")
+    .replace(/<@(!?&?\d+)>/g, "<@\u200b$1>")
+    .trim();
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -34,7 +49,11 @@ function escapeHtmlAttr(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
-function sanitizeInlineText(value: string | undefined, maxChars: number): string | undefined {
+function sanitizeInlineText(
+  value: string | undefined,
+  maxChars: number,
+  transform?: (text: string) => string,
+): string | undefined {
   if (!value) {
     return undefined;
   }
@@ -43,10 +62,14 @@ function sanitizeInlineText(value: string | undefined, maxChars: number): string
   if (!collapsed) {
     return undefined;
   }
-  if (collapsed.length <= maxChars) {
-    return collapsed;
+  const processed = transform ? transform(collapsed) : collapsed;
+  if (!processed) {
+    return undefined;
   }
-  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  if (processed.length <= maxChars) {
+    return processed;
+  }
+  return `${processed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
 /**
@@ -57,7 +80,7 @@ function sanitizeInlineText(value: string | undefined, maxChars: number): string
  * context is not leaked before host knock approval.
  */
 export function formatDiscordShareMessage(options: DiscordShareMessageOptions): string {
-  const cleanShareUrl = normalizeBaseUrl(options.shareUrl);
+  const cleanShareUrl = normalizeBaseUrl(sanitizeDiscordUrl(options.shareUrl));
   const state = options.state ?? "active";
 
   if (state !== "active") {
@@ -72,8 +95,13 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
     ].join("\n");
   }
 
-  const contextUrl = options.contextUrl?.trim() || `${cleanShareUrl}/context.md`;
-  const safeGoal = sanitizeInlineText(options.goal, MAX_DISCORD_GOAL_CHARS);
+  const sanitizedContextUrl = options.contextUrl ? sanitizeDiscordUrl(options.contextUrl) : "";
+  const contextUrl = sanitizedContextUrl || `${cleanShareUrl}/context.md`;
+  const safeGoal = sanitizeInlineText(
+    options.goal,
+    MAX_DISCORD_GOAL_CHARS,
+    neutralizeDiscordMentions,
+  );
 
   const lines = ["**peekfeed** — ライブ共有（Read-Only）"];
   if (safeGoal) {

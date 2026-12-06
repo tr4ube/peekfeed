@@ -1,0 +1,628 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { SharedStreamSession } from "../src/core/stream.ts";
+import {
+  PeekfeedPublisherMcpServer,
+  resolveLocalHostConnection,
+} from "../src/mcp/publisher-server.ts";
+import {
+  handleMcpJsonRpcRequest,
+  RemoteHttpStreamClient,
+  type ReadOnlyStreamClient,
+} from "../src/mcp/server.ts";
+import { HostTerminalTui } from "../src/tui/host-tui.ts";
+import { formatDiscordShareMessage, renderOpenGraphMetaTags } from "../src/web/discord.ts";
+
+async function startTempServer(
+  handler: Parameters<typeof createServer>[0],
+): Promise<{ server: Server; baseUrl: string; close: () => Promise<void> }> {
+  const server = createServer(handler);
+  await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((res) => {
+        server.closeAllConnections?.();
+        server.close(() => res());
+      }),
+  };
+}
+
+const dummyClient: ReadOnlyStreamClient = {
+  getStatus: () => ({
+    streamId: "s-1",
+    publisher: { kind: "custom" },
+    state: "active",
+    admissionMode: "auto",
+    disclosure: {
+      level: "activity_plus_chat",
+      includeRawStdout: false,
+      includeRawFileContent: false,
+      attachmentPolicy: "summary_only",
+    },
+    allowedGuestViews: ["full", "chat", "logs"],
+    createdAt: 1_700_000_000_000,
+    expiresAt: 1_700_003_600_000,
+    remainingMs: 3_600_000,
+    viewerCount: 1,
+    pendingKnockCount: 0,
+    activeFiles: [],
+    subagents: [],
+    latestSeq: 0,
+  }),
+  getRecentEvents: () => [],
+  getDiffSummary: () => [],
+  searchEvents: () => [],
+};
+
+describe("RemoteHttpStreamClient hardening", () => {
+  test("rejects non-http(s) URLs, malformed URLs, and embedded credentials", () => {
+    const invalidUrls = [
+      "not-a-url",
+      "ftp://127.0.0.1:4000",
+      "file:///etc/hosts",
+      "javascript:alert(1)",
+      "ws://127.0.0.1:4000",
+      "http://user:pass@127.0.0.1:4000",
+      "https://user@example.test/share",
+      "https://:secret@example.test/share",
+    ];
+    for (const bad of invalidUrls) {
+      expect(() => new RemoteHttpStreamClient(bad, "DUMMY_GUEST_TOKEN")).toThrow();
+    }
+  });
+
+  test("normalizes baseUrl by stripping query, fragment, and trailing slashes before appending API path", async () => {
+    const seenPaths: string[] = [];
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      seenPaths.push(req.url ?? "");
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ streamId: "ok" }));
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(
+        `${baseUrl}/prefix/share///?ignored=1&foo=bar#section`,
+        "DUMMY_GUEST_TOKEN",
+      );
+      await client.getStatus();
+      expect(seenPaths).toEqual(["/prefix/share/api/stream/status"]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("rejects HTTP 302 redirects without following them", async () => {
+    let targetHit = false;
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      if (req.url?.startsWith("/redirected")) {
+        targetHit = true;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ streamId: "ssrf-target" }));
+        return;
+      }
+      res.statusCode = 302;
+      res.setHeader("Location", `${baseUrl}/redirected`);
+      res.end();
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, "DUMMY_GUEST_TOKEN");
+      await expect(client.getStatus()).rejects.toThrow();
+      expect(targetHit).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test("times out cleanly when remote server hangs", async () => {
+    const { baseUrl, close } = await startTempServer((_req, _res) => {
+      // Intentionally never respond.
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, "DUMMY_GUEST_TOKEN", { timeoutMs: 80 });
+      const started = Date.now();
+      await expect(client.getStatus()).rejects.toThrow();
+      expect(Date.now() - started).toBeLessThan(3_000);
+
+      // Invalid timeout values should construct safely (falling back to default).
+      expect(() => new RemoteHttpStreamClient(baseUrl, "DUMMY_GUEST_TOKEN", { timeoutMs: 0 })).not.toThrow();
+      expect(() => new RemoteHttpStreamClient(baseUrl, "DUMMY_GUEST_TOKEN", { timeoutMs: -10 })).not.toThrow();
+      expect(() => new RemoteHttpStreamClient(baseUrl, "DUMMY_GUEST_TOKEN", { timeoutMs: Number.NaN })).not.toThrow();
+      expect(() => new RemoteHttpStreamClient(baseUrl, "DUMMY_GUEST_TOKEN", { timeoutMs: Number.POSITIVE_INFINITY })).not.toThrow();
+    } finally {
+      await close();
+    }
+  });
+
+  test("scrubs guestToken when remote server reflects it in body.error or statusText", async () => {
+    const token = "DUMMY_GUEST_SECRET_987654";
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      if (req.url?.includes("/diff")) {
+        res.statusCode = 403;
+        res.statusMessage = `Forbidden for token ${token}`;
+        res.end("plain text failure");
+        return;
+      }
+      res.statusCode = 401;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: `Invalid credentials: ${token} rejected (${token})` }));
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, token);
+
+      let jsonErr: Error | undefined;
+      try {
+        await client.getStatus();
+      } catch (err) {
+        jsonErr = err as Error;
+      }
+      expect(jsonErr).toBeDefined();
+      expect(jsonErr!.message).not.toContain(token);
+      expect(jsonErr!.message).toContain("[REDACTED]");
+
+      let statusErr: Error | undefined;
+      try {
+        await client.getDiffSummary();
+      } catch (err) {
+        statusErr = err as Error;
+      }
+      expect(statusErr).toBeDefined();
+      expect(statusErr!.message).not.toContain(token);
+      expect(statusErr!.message).toContain("[REDACTED]");
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe("MCP JSON-RPC 2.0 id and params validation", () => {
+  const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir: tmpdir() });
+  const badIds: unknown[] = [true, false, {}, [], Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+
+  for (const badId of badIds) {
+    test(`rejects invalid JSON-RPC id (${String(badId)}) with -32600 and id null on both servers`, async () => {
+      const req = { jsonrpc: "2.0", id: badId, method: "ping" };
+      const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+      const pubResp = await publisher.handle(req as never);
+
+      for (const resp of [roResp, pubResp]) {
+        expect(resp?.error?.code).toBe(-32600);
+        expect(resp?.id).toBeNull();
+      }
+    });
+  }
+
+  const badParams: unknown[] = [null, [], "peek_status", 123, true];
+
+  for (const params of badParams) {
+    test(`rejects non-object tools/call params (${JSON.stringify(params)}) with -32602`, async () => {
+      const req = { jsonrpc: "2.0", id: 10, method: "tools/call", params };
+      const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+      const pubResp = await publisher.handle(req as never);
+
+      for (const resp of [roResp, pubResp]) {
+        expect(resp?.id).toBe(10);
+        expect(resp?.error?.code).toBe(-32602);
+        expect(resp?.error?.message).toBe("Invalid params");
+      }
+    });
+  }
+
+  const badArguments: unknown[] = [null, [], "arg", 42, false];
+
+  for (const args of badArguments) {
+    test(`rejects non-object tools/call arguments (${JSON.stringify(args)}) with -32602`, async () => {
+      const roReq = {
+        jsonrpc: "2.0",
+        id: "req-ro",
+        method: "tools/call",
+        params: { name: "peek_status", arguments: args },
+      };
+      const pubReq = {
+        jsonrpc: "2.0",
+        id: "req-pub",
+        method: "tools/call",
+        params: { name: "peek_publish_status", arguments: args },
+      };
+
+      const roResp = await handleMcpJsonRpcRequest(roReq as never, dummyClient);
+      const pubResp = await publisher.handle(pubReq as never);
+
+      expect(roResp?.id).toBe("req-ro");
+      expect(roResp?.error?.code).toBe(-32602);
+      expect(roResp?.error?.message).toBe("Invalid params");
+
+      expect(pubResp?.id).toBe("req-pub");
+      expect(pubResp?.error?.code).toBe(-32602);
+      expect(pubResp?.error?.message).toBe("Invalid params");
+    });
+  }
+
+  test("accepts valid id types and omitted arguments on tools/call", async () => {
+    const roResp = await handleMcpJsonRpcRequest(
+      { jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "peek_status" } },
+      dummyClient,
+    );
+    expect(roResp?.id).toBe(0);
+    expect(roResp?.error).toBeUndefined();
+    expect((roResp?.result as { isError?: boolean })?.isError).toBe(false);
+
+    const pubResp = await publisher.handle({
+      jsonrpc: "2.0",
+      id: null,
+      method: "tools/call",
+      params: { name: "peek_publish_status" },
+    });
+    expect(pubResp?.id).toBeNull();
+    expect(pubResp?.error).toBeUndefined();
+    expect((pubResp?.result as { isError?: boolean })?.isError).toBe(false);
+  });
+});
+
+describe("resolveLocalHostConnection hardening", () => {
+  test("rejects symlinked parent directory for explicit hostFilePath while allowing real parent directory", () => {
+    const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-hostfile-sym-"));
+    try {
+      const realDir = join(tmpBase, "real-dir");
+      mkdirSync(realDir, { recursive: true });
+      const realFile = join(realDir, "host.json");
+      writeFileSync(
+        realFile,
+        JSON.stringify({ localUrl: "http://127.0.0.1:4555", hostToken: "DUMMY_LOCAL_TOKEN" }),
+        { mode: 0o600 },
+      );
+
+      const symDir = join(tmpBase, "sym-dir");
+      symlinkSync(realDir, symDir);
+      const viaSymlinkParent = join(symDir, "host.json");
+
+      expect(resolveLocalHostConnection({ env: {}, hostFilePath: viaSymlinkParent })).toBeUndefined();
+      expect(resolveLocalHostConnection({ env: {}, hostFilePath: realFile })).toEqual({
+        localUrl: "http://127.0.0.1:4555",
+        hostToken: "DUMMY_LOCAL_TOKEN",
+      });
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects oversized (> 64 KiB) host metadata files", () => {
+    const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-hostfile-size-"));
+    try {
+      const peekDir = join(tmpBase, ".peekfeed");
+      mkdirSync(peekDir, { recursive: true });
+      const oversizedPayload = JSON.stringify({
+        localUrl: "http://127.0.0.1:4666",
+        hostToken: "DUMMY_LOCAL_TOKEN",
+        padding: "A".repeat(70 * 1024),
+      });
+      const defaultPath = join(peekDir, "host.json");
+      writeFileSync(defaultPath, oversizedPayload, { mode: 0o600 });
+
+      expect(resolveLocalHostConnection({ env: {}, workspaceDir: tmpBase })).toBeUndefined();
+      expect(resolveLocalHostConnection({ env: {}, hostFilePath: defaultPath })).toBeUndefined();
+
+      // A valid file under 64 KiB succeeds.
+      const normalPayload = JSON.stringify({
+        localUrl: "http://127.0.0.1:4666",
+        hostToken: "DUMMY_LOCAL_TOKEN",
+      });
+      writeFileSync(defaultPath, normalPayload, { mode: 0o600 });
+      expect(resolveLocalHostConnection({ env: {}, workspaceDir: tmpBase })).toEqual({
+        localUrl: "http://127.0.0.1:4666",
+        hostToken: "DUMMY_LOCAL_TOKEN",
+      });
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+});
+
+interface MockTtyContext {
+  output: () => string;
+  emitKey: (chunk: string) => void;
+  calls: {
+    setRawMode: boolean[];
+    resumeCount: number;
+    pauseCount: number;
+    listenerCount: () => number;
+  };
+  restore: () => void;
+}
+
+function mockTtyEnvironment(): MockTtyContext {
+  const stdin = process.stdin as unknown as Record<string, unknown>;
+  const stdout = process.stdout as unknown as Record<string, unknown>;
+
+  const origStdinIsTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+  const origStdoutIsTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  const origSetRawMode = stdin.setRawMode;
+  const origResume = stdin.resume;
+  const origPause = stdin.pause;
+  const origSetEncoding = stdin.setEncoding;
+  const origOn = stdin.on;
+  const origOff = stdin.off;
+  const origWrite = process.stdout.write.bind(process.stdout);
+
+  const listeners = new Set<(chunk: string) => void>();
+  const setRawModeCalls: boolean[] = [];
+  let resumeCount = 0;
+  let pauseCount = 0;
+  let captured = "";
+
+  Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+  Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+  stdin.setRawMode = (flag: boolean) => {
+    setRawModeCalls.push(flag);
+    return process.stdin;
+  };
+  stdin.resume = () => {
+    resumeCount += 1;
+    return process.stdin;
+  };
+  stdin.pause = () => {
+    pauseCount += 1;
+    return process.stdin;
+  };
+  stdin.setEncoding = () => process.stdin;
+  stdin.on = (event: string, fn: (chunk: string) => void) => {
+    if (event === "data") listeners.add(fn);
+    return process.stdin;
+  };
+  stdin.off = (event: string, fn: (chunk: string) => void) => {
+    if (event === "data") listeners.delete(fn);
+    return process.stdin;
+  };
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    captured += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stdout.write;
+
+  return {
+    output: () => captured,
+    emitKey: (chunk: string) => {
+      for (const fn of [...listeners]) {
+        fn(chunk);
+      }
+    },
+    calls: {
+      setRawMode: setRawModeCalls,
+      get resumeCount() {
+        return resumeCount;
+      },
+      get pauseCount() {
+        return pauseCount;
+      },
+      listenerCount: () => listeners.size,
+    },
+    restore: () => {
+      if (origStdinIsTTY) Object.defineProperty(process.stdin, "isTTY", origStdinIsTTY);
+      else delete stdin.isTTY;
+      if (origStdoutIsTTY) Object.defineProperty(process.stdout, "isTTY", origStdoutIsTTY);
+      else delete stdout.isTTY;
+      stdin.setRawMode = origSetRawMode;
+      stdin.resume = origResume;
+      stdin.pause = origPause;
+      stdin.setEncoding = origSetEncoding;
+      stdin.on = origOn;
+      stdin.off = origOff;
+      process.stdout.write = origWrite;
+    },
+  };
+}
+
+describe("HostTerminalTui hardening", () => {
+  test("pressing t or y on an expired/stopped stream does not throw or reject and renders an error notice", async () => {
+    const tty = mockTtyEnvironment();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    let cleanup: (() => void) | undefined;
+    try {
+      let now = 1_700_000_000_000;
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        admissionMode: "manual",
+        ttlMs: 1_000,
+        clock: () => now,
+      });
+      // Advance clock past TTL so session is expired.
+      now += 5_000;
+
+      const tui = new HostTerminalTui({
+        session,
+        shareUrl: "https://share.example.test/s/demo",
+        hostUiUrl: "http://127.0.0.1:41234",
+        onStop: () => {},
+        copyToClipboard: () => false,
+      });
+
+      cleanup = tui.start();
+      tty.emitKey("t");
+      tty.emitKey("y");
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(unhandled).toHaveLength(0);
+      expect(tty.output()).toContain("Cannot set TTL when stream is expired");
+      expect(tty.output()).toContain("Cannot approve guest when stream is expired");
+    } finally {
+      cleanup?.();
+      process.off("unhandledRejection", onUnhandled);
+      tty.restore();
+    }
+  });
+
+  test("repeated q and Ctrl-C invokes async onStop only once, and handles onStop rejection safely", async () => {
+    const tty = mockTtyEnvironment();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    let cleanup: (() => void) | undefined;
+    try {
+      const session = new SharedStreamSession({ publisher: { kind: "custom" } });
+      let stopCalls = 0;
+      let resolveStop!: () => void;
+      const tui = new HostTerminalTui({
+        session,
+        shareUrl: "https://share.example.test/s/demo",
+        hostUiUrl: "http://127.0.0.1:41234",
+        onStop: () => {
+          stopCalls += 1;
+          return new Promise<void>((res) => {
+            resolveStop = res;
+          });
+        },
+        copyToClipboard: () => true,
+      });
+
+      cleanup = tui.start();
+      tty.emitKey("q");
+      tty.emitKey("q");
+      tty.emitKey("\x03");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(stopCalls).toBe(1);
+      resolveStop();
+      await new Promise((r) => setTimeout(r, 15));
+      // Subsequent q after resolved stop still does not re-trigger.
+      tty.emitKey("q");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(stopCalls).toBe(1);
+      cleanup();
+      cleanup = undefined;
+
+      // Also verify rejecting onStop does not cause unhandled rejection and allows retry.
+      let rejectCalls = 0;
+      const failingTui = new HostTerminalTui({
+        session,
+        shareUrl: "https://share.example.test/s/demo",
+        hostUiUrl: "http://127.0.0.1:41234",
+        onStop: async () => {
+          rejectCalls += 1;
+          throw new Error("\x1b[31mstop failed\x1b[0m");
+        },
+        copyToClipboard: () => true,
+      });
+      cleanup = failingTui.start();
+      tty.emitKey("\x03");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(rejectCalls).toBe(1);
+      expect(unhandled).toHaveLength(0);
+      expect(tty.output()).toContain("stop failed");
+    } finally {
+      cleanup?.();
+      process.off("unhandledRejection", onUnhandled);
+      tty.restore();
+    }
+  });
+
+  test("failed copyToClipboard on start() does not falsely claim copy success, and cleanup pauses stdin", () => {
+    const tty = mockTtyEnvironment();
+    let cleanup: (() => void) | undefined;
+    try {
+      const session = new SharedStreamSession({ publisher: { kind: "custom" } });
+      const shareUrl = "https://share.example.test/s/no-clip";
+      const tui = new HostTerminalTui({
+        session,
+        shareUrl,
+        hostUiUrl: "http://127.0.0.1:41234",
+        onStop: () => {},
+        copyToClipboard: () => false,
+      });
+
+      cleanup = tui.start();
+      expect(tty.output()).not.toContain("共有URLをコピーしました");
+      expect(tty.output()).toContain(`URL: ${shareUrl}`);
+      expect(tty.calls.resumeCount).toBe(1);
+      expect(tty.calls.pauseCount).toBe(0);
+      expect(tty.calls.setRawMode).toEqual([true]);
+      expect(tty.calls.listenerCount()).toBe(1);
+
+      cleanup();
+      cleanup = undefined;
+      expect(tty.calls.pauseCount).toBe(1);
+      expect(tty.calls.setRawMode).toEqual([true, false]);
+      expect(tty.calls.listenerCount()).toBe(0);
+    } finally {
+      cleanup?.();
+      tty.restore();
+    }
+  });
+});
+
+describe("formatDiscordShareMessage hardening", () => {
+  test("neutralizes @everyone, @here, user, and role mentions in goals without pinging", () => {
+    const msg = formatDiscordShareMessage({
+      shareUrl: "https://share.example.test/s/demo",
+      goal: "Ping @everyone @HERE <@12345> <@!67890> <@&999> check deploy",
+      admissionMode: "auto",
+      state: "active",
+    });
+
+    const quoteLine = msg.split("\n").find((l) => l.startsWith("> "));
+    expect(quoteLine).toBeDefined();
+    expect(quoteLine).not.toMatch(/@(everyone|here)\b/i);
+    expect(quoteLine).not.toMatch(/<@!?&?\d+>/);
+    expect(quoteLine).toContain("@\u200beveryone");
+    expect(quoteLine).toContain("@\u200bHERE");
+    expect(quoteLine).toContain("<@\u200b12345>");
+    expect(quoteLine).toContain("<@\u200b!67890>");
+    expect(quoteLine).toContain("<@\u200b&999>");
+  });
+
+  test("strips newlines, backticks, and control chars from shareUrl and contextUrl while preserving query params", () => {
+    const autoMsg = formatDiscordShareMessage({
+      shareUrl: "https://share.example.test/s/demo\r\n`breakout`\x00\x9b31m/",
+      contextUrl: "https://share.example.test/context.md?token=dummy_tok_123\n`evil`\t\x07",
+      goal: "Normal goal",
+      admissionMode: "auto",
+      state: "active",
+    });
+
+    const autoLines = autoMsg.split("\n");
+    expect(autoLines).toHaveLength(4);
+    expect(autoMsg).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+    // Inline code span on Agent line must have exactly 2 backticks (opening & closing).
+    const agentLine = autoLines[3]!;
+    expect(agentLine.split("`")).toHaveLength(3);
+    expect(agentLine).toContain("https://share.example.test/context.md?token=dummy_tok_123evil");
+
+    const manualMsg = formatDiscordShareMessage({
+      shareUrl: "https://manual.example.test\r\n`inject`\x1b[31m///",
+      admissionMode: "manual",
+      state: "active",
+    });
+    const manualLines = manualMsg.split("\n");
+    expect(manualLines).toHaveLength(3);
+    expect(manualMsg).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+    const mcpLine = manualLines[2]!;
+    expect(mcpLine.split("`")).toHaveLength(3);
+  });
+
+  test("preserves normal OpenGraph meta tags output", () => {
+    const html = renderOpenGraphMetaTags({
+      shareUrl: "https://live.example.test/",
+      title: "Pairing Session",
+      goal: "Check status with team",
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(html).toContain('<meta property="og:title" content="peekfeed — Pairing Session" />');
+    expect(html).toContain('<meta property="og:description" content="Check status with team" />');
+    expect(html).toContain('<meta property="og:url" content="https://live.example.test" />');
+  });
+});
