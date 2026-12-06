@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
@@ -362,6 +363,276 @@ fi
     const diff = await waitFor(() => events.find((event) => event.kind === "file_change" &&
       event.diffPatch?.includes("+live edit after restore")));
     expect(JSON.stringify(diff)).not.toContain("synthetic private hunk");
+    expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
+  });
+
+  test.each([
+    ["apply", false],
+    ["pop", true],
+  ])("keeps a file private while a startup stash still holds it, across %s plus a same-window live edit", async (_name, pop) => {
+    const { root } = fixture();
+    write(root, "tracked.ts", "before\n");
+    commit(root);
+    write(root, "tracked.ts", "synthetic private hunk\n");
+    git(root, "stash", "push");
+    git(root, "stash", "apply");
+    const { events, errors } = await start(adapterFor(root, { debounceMs: 150, reconcileIntervalMs: 50 }));
+    git(root, "restore", "--", "tracked.ts");
+    await waitFor(() => findChange(events, "tracked.ts", "modify"));
+    await delay(400);
+
+    // The stash still touches tracked.ts, so a clean worktree must not release it.
+    let offset = events.length;
+    write(root, "tracked.ts", "live edit while stash exists\n");
+    const live = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    expect(live.diffPatch).toBeUndefined();
+    expect(live.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
+    git(root, "restore", "--", "tracked.ts");
+    await waitFor(() => findChange(events.slice(offset + 1), "tracked.ts", "modify"));
+    await delay(400);
+
+    offset = events.length;
+    git(root, "stash", pop ? "pop" : "apply");
+    // No wait: the edit must land before the adapter observes the restore.
+    write(root, "tracked.ts", "synthetic private hunk\nnext live edit\n");
+    const dirty = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    expect(dirty.diffPatch).toBeUndefined();
+    expect(dirty.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
+    await delay(400);
+    expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
+
+    // Once the stash is gone and the file is clean, live edits resume diffing.
+    if (!pop) git(root, "stash", "drop");
+    await delay(400);
+    offset = events.length;
+    git(root, "restore", "--", "tracked.ts");
+    await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    await delay(400);
+    write(root, "tracked.ts", "live edit after stash is gone\n");
+    await waitFor(() => events.find((event) => event.kind === "file_change" &&
+      event.diffPatch?.includes("+live edit after stash is gone")));
+    expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
+    expect(errors).toEqual([]);
+  });
+
+  test.each([
+    ["index-only", false],
+    ["staged plus worktree", true],
+  ])("keeps stash-held nested-workspace files private under diff.relative=true (%s)", async (_name, alsoWorktree) => {
+    const { root: repoRoot } = fixture();
+    git(repoRoot, "config", "diff.relative", "true");
+    const sub = join(repoRoot, "sub");
+    mkdirSync(sub);
+    write(repoRoot, "sub/tracked.ts", "before\n");
+    commit(repoRoot);
+    write(repoRoot, "sub/tracked.ts", "synthetic private hunk\n");
+    git(repoRoot, "add", "--", "sub/tracked.ts");
+    if (alsoWorktree) write(repoRoot, "sub/tracked.ts", "synthetic private hunk\nsynthetic private worktree hunk\n");
+    git(sub, "stash", "push");
+    git(sub, "stash", "apply", "--index");
+    const { events, errors } = await start(adapterFor(sub, { debounceMs: 150, reconcileIntervalMs: 50 }));
+    git(repoRoot, "reset", "-q", "--hard");
+    await waitFor(() => findChange(events, "tracked.ts", "modify"));
+    await delay(400);
+
+    const offset = events.length;
+    git(sub, "stash", "apply", "--index");
+    // No wait: the edit must land before the adapter observes the restore.
+    write(repoRoot, "sub/tracked.ts", "synthetic private hunk\nnext live edit\n");
+    const dirty = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    expect(dirty.diffPatch).toBeUndefined();
+    await delay(400);
+    expect(JSON.stringify(events)).not.toContain("synthetic private");
+    expect(errors).toEqual([]);
+  });
+
+  test("does not release clean candidates when a stash changes while another diff runs", async () => {
+    const { directory, root } = fixture();
+    write(root, "tracked.ts", "before\n");
+    write(root, "other.ts", "before\n");
+    commit(root);
+    write(root, "tracked.ts", "synthetic private hunk\n");
+    const marker = join(directory, "stashed-mid-diff");
+    recordGit(directory, `
+case "$*" in
+  *--unified=3*other.ts*)
+    if [ ! -e ${quoteShell(marker)} ]; then
+      : > ${quoteShell(marker)}
+      ${quoteShell(realGit)} -C ${quoteShell(root)} stash push --quiet -- other.ts
+    fi
+    ;;
+esac
+`);
+    const { events } = await start(adapterFor(root, { debounceMs: 150 }));
+    git(root, "restore", "--", "tracked.ts");
+    write(root, "other.ts", "mid-diff live edit\n");
+    await waitFor(() => findChange(events, "other.ts", "modify"));
+    expect(existsSync(marker)).toBe(true);
+    await waitFor(() => findChange(events, "tracked.ts", "modify"));
+    await delay(400);
+
+    const offset = events.length;
+    write(root, "tracked.ts", "synthetic private hunk\nlive edit\n");
+    const dirty = await waitFor(() => findChange(events.slice(offset), "tracked.ts", "modify"));
+    expect(dirty.diffPatch).toBeUndefined();
+    expect(dirty.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
+    expect(JSON.stringify(events)).not.toContain("synthetic private hunk");
+  });
+
+  test.each([
+    ["an empty stash stack", false],
+    ["an older unrelated stash", true],
+  ])("keeps pre-existing WIP private across stash and pop with %s", async (_scenario, olderStash) => {
+    const { root } = fixture();
+    const privateWip = "PRE_EXISTING_WIP_DUMMY";
+    write(root, "app.ts", "before\n");
+    write(root, "other.ts", "before\n");
+    commit(root);
+    if (olderStash) {
+      write(root, "other.ts", "older unrelated stash\n");
+      git(root, "stash", "push");
+    }
+    write(root, "app.ts", `before\n${privateWip}\n`);
+    const { events, errors } = await start(adapterFor(root, { debounceMs: 25, reconcileIntervalMs: 50 }));
+
+    git(root, "stash", "push");
+    await waitFor(() => findChange(events, "app.ts", "modify"));
+    expect(git(root, "status", "--porcelain")).toBe("");
+
+    write(root, "other.ts", "unrelated commit while WIP is stashed\n");
+    commit(root, "Commit while stashed");
+    await waitFor(() => events.find((event) => event.kind === "tool_call" && event.summary.endsWith("Commit while stashed")));
+
+    let offset = events.length;
+    git(root, "stash", "pop");
+    const restored = await waitFor(() => findChange(events.slice(offset), "app.ts", "modify"));
+    expect(readFileSync(join(root, "app.ts"), "utf8")).toContain(privateWip);
+    expect(restored.diffPatch).toBeUndefined();
+
+    offset = events.length;
+    write(root, "app.ts", `before\n${privateWip}\nlive edit alongside restored WIP\n`);
+    const dirty = await waitFor(() => findChange(events.slice(offset), "app.ts", "modify"));
+    expect(dirty.diffPatch).toBeUndefined();
+
+    offset = events.length;
+    git(root, "restore", "--", "app.ts");
+    await waitFor(() => findChange(events.slice(offset), "app.ts", "modify"));
+    write(root, "app.ts", "live edit after restore\n");
+    await waitFor(() => events.find((event) => event.kind === "file_change" &&
+      event.filePath === "app.ts" && event.diffPatch?.includes("+live edit after restore")));
+
+    expect(events.every((event) => event.kind !== "file_change" || !event.diffPatch?.includes(privateWip))).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  test.each([
+    ["an empty stash stack", false, false],
+    ["an older unrelated stash", true, false],
+    ["an empty stash stack and identical stash metadata", false, true],
+  ])("keeps WIP private when stash push and pop bracket reconciliation with %s", async (_scenario, olderStash, coarseTimestamps) => {
+    const { directory, root } = fixture();
+    const privateWip = "PRE_EXISTING_WIP_DUMMY";
+    for (const path of ["app.ts", "other.ts"]) write(root, path, "before\n");
+    commit(root);
+    if (olderStash) {
+      write(root, "other.ts", "unrelated stash\n");
+      git(root, "stash", "push");
+    }
+    const originalStashes = git(root, "stash", "list", "--format=%H");
+    const statsRead: string[] = [];
+    if (coarseTimestamps) {
+      const lstat = fs.lstatSync;
+      const gitDir = join(root, ".git");
+      const metadataPaths = new Set(["", "refs", "refs/stash", "logs", "logs/refs", "logs/refs/stash"]
+        .map((path) => join(gitDir, path)));
+      const spy = spyOn(fs, "lstatSync").mockImplementation((path, options) => {
+        if (typeof path === "string" && metadataPaths.has(path) && options?.bigint) {
+          const stat = lstat(path, { bigint: true, throwIfNoEntry: false });
+          if (stat?.isDirectory()) {
+            // Keep the stat fields seen by the fingerprint fixed across the round trip.
+            stat.mtimeNs = stat.ctimeNs = stat.size = 0n;
+          }
+          statsRead.push(stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "");
+          return stat;
+        }
+        return lstat(path, options);
+      });
+      envRestorers.push(() => spy.mockRestore());
+    }
+    const runRace = quoteShell(join(directory, "run-race"));
+    const cleanStatus = quoteShell(join(directory, "clean-status"));
+    const fixtureGit = `${quoteShell(realGit)} -C ${quoteShell(root)}`;
+    recordGit(directory, `
+case "$*" in
+  *" status --porcelain=v1 "*)
+    if [ -f ${runRace} ]; then
+      set -e
+      rm ${runRace}
+      ${fixtureGit} stash push --quiet
+      ${quoteShell(realGit)} "$@" > ${cleanStatus}
+      ${fixtureGit} stash pop --quiet
+      cat ${cleanStatus}
+      exit
+    fi
+    ;;
+esac
+`);
+    write(root, "app.ts", `${privateWip}\n`);
+    const { events, errors } = await start(adapterFor(root, { reconcileIntervalMs: 10_000, debounceMs: 25 }));
+
+    statsRead.length = 0;
+    write(directory, "run-race", "");
+    write(root, "app.ts", `${privateWip}\nlive edit\n`);
+    const restored = await waitFor(() => findChange(events, "app.ts", "modify"));
+    expect(readFileSync(join(directory, "clean-status"), "utf8")).toBe("");
+    expect(git(root, "stash", "list", "--format=%H")).toBe(originalStashes);
+    if (coarseTimestamps) {
+      expect(statsRead.length).toBeGreaterThanOrEqual(24);
+      expect(statsRead.slice(12, 24)).toEqual(statsRead.slice(0, 12));
+    }
+    expect(readFileSync(join(root, "app.ts"), "utf8")).toContain(privateWip);
+    expect(restored.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
+    expect(restored.diffPatch).toBeUndefined();
+
+    const offset = events.length;
+    write(root, "app.ts", `${privateWip}\nlive edit\nanother live edit\n`);
+    const dirty = await waitFor(() => findChange(events.slice(offset), "app.ts", "modify"));
+    expect(dirty.diffSummary).toBe("modified (pre-existing dirty file; patch omitted)");
+    expect(dirty.diffPatch).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain(privateWip);
+    expect(errors).toEqual([]);
+  });
+
+  test("keeps the watch metadata-only when a stash push hides WIP from startup status", async () => {
+    const { directory, root } = fixture();
+    const privateWip = "PRE_EXISTING_WIP_DUMMY";
+    for (const path of ["app.ts", "other.ts"]) write(root, path, "before\n");
+    commit(root);
+    write(root, "app.ts", `${privateWip}\n`);
+    const pushMarker = quoteShell(join(directory, "pushed"));
+    const calls = recordGit(directory, `
+case "$*" in
+  *" status --porcelain=v1 "*)
+    if [ ! -f ${pushMarker} ]; then
+      set -e
+      ${quoteShell(realGit)} -C ${quoteShell(root)} stash push --quiet
+      : > ${pushMarker}
+    fi
+    ;;
+esac
+`);
+    const { events, errors } = await start(adapterFor(root, { debounceMs: 25 }));
+    expect(git(root, "status", "--porcelain")).toBe("");
+    git(root, "stash", "pop");
+    write(root, "app.ts", `${privateWip}\nlive edit\n`);
+    const restored = await waitFor(() => findChange(events, "app.ts", "modify"));
+    write(root, "other.ts", "unrelated live edit\n");
+    const unrelated = await waitFor(() => findChange(events, "other.ts", "modify"));
+    expect(restored.diffPatch).toBeUndefined();
+    expect(unrelated.diffPatch).toBeUndefined();
+    expect(calls().some((line) => line.includes(" diff --no-ext-diff "))).toBe(false);
+    expect(JSON.stringify(events)).not.toContain(privateWip);
+    expect(errors).toEqual([]);
   });
 
   test("reconciliation independently detects file edits, branch switches and commits", async () => {
