@@ -15,7 +15,7 @@ import {
   type GuestViewMode,
   type ProjectedStreamEvent,
   type RawAgentEvent,
-  type RawAttachment,
+  type ProjectedAttachment,
   type SharedStream,
   type StreamFreshness,
   type StreamLifecycleState,
@@ -119,8 +119,25 @@ export function isProjectedEventVisibleForDisclosure(
 
 export function sanitizeProjectedEventForDisclosure(
   event: ProjectedStreamEvent,
-  level: DisclosureLevel,
+  disclosure: DisclosureConfig | DisclosureLevel,
 ): ProjectedStreamEvent {
+  const level = typeof disclosure === "string" ? disclosure : disclosure.level;
+  if (typeof disclosure !== "string" && event.kind === "activity") {
+    const payload = { ...event.payload, suppressedFields: [...event.payload.suppressedFields] };
+    for (const field of ["rawStdout", "rawFileContent"] as const) {
+      const enabled = field === "rawStdout" ? disclosure.includeRawStdout : disclosure.includeRawFileContent;
+      if (!enabled) {
+        if (payload[field] !== undefined) payload.suppressedFields.push(field);
+        delete payload[field];
+      }
+    }
+    return { ...event, payload };
+  }
+  if (typeof disclosure !== "string" && event.kind === "file_change" && !disclosure.includeRawFileContent) {
+    const { rawFileContent, ...payload } = event.payload;
+    if (rawFileContent !== undefined) payload.suppressedFields = [...payload.suppressedFields, "rawFileContent"];
+    return { ...event, payload };
+  }
   if (
     level === "activity_only" &&
     event.kind === "subagent_summary" &&
@@ -143,6 +160,9 @@ export interface StoredAttachment {
   bytes: Buffer;
 }
 
+const MAX_STORED_ATTACHMENTS = 64;
+const MAX_STORED_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+
 export class SharedStreamSession {
   private readonly stream: SharedStream;
   private readonly clock: () => number;
@@ -155,7 +175,8 @@ export class SharedStreamSession {
   private readonly disclosureListeners = new Set<(level: DisclosureLevel) => void>();
   private readonly expandedSubagentIds = new Set<string>();
   private readonly approvedAttachmentIds = new Set<string>();
-  private readonly storedAttachments = new Map<string, StoredAttachment>();
+  private readonly storedAttachments = new Map<string, { stored: StoredAttachment; projected: ProjectedAttachment }>();
+  private storedAttachmentBytes = 0;
   private readonly maxBufferedEvents: number;
   private nextSeq = 1;
   private currentGoal?: string;
@@ -280,8 +301,13 @@ export class SharedStreamSession {
     if (this.stream.state !== "active") {
       return false;
     }
+    if (!this.storedAttachments.has(attachmentId)) return false;
     this.approvedAttachmentIds.add(attachmentId);
-    this.syncAttachmentFlags();
+    if (this.stream.disclosure.attachmentPolicy === "summary_only") {
+      this.setAttachmentPolicy("per_item_approve");
+    } else {
+      this.syncAttachmentFlags();
+    }
     return true;
   }
 
@@ -308,12 +334,12 @@ export class SharedStreamSession {
     if (this.stream.disclosure.level === "activity_only" || !this.isAttachmentShared(attachmentId)) {
       return undefined;
     }
-    return this.storedAttachments.get(attachmentId);
+    return this.storedAttachments.get(attachmentId)?.stored;
   }
 
   getAttachmentForHost(attachmentId: string): StoredAttachment | undefined {
     this.syncLifecycle();
-    return this.storedAttachments.get(attachmentId);
+    return this.storedAttachments.get(attachmentId)?.stored;
   }
 
   setAdmissionMode(mode: AdmissionMode): AdmissionMode {
@@ -356,8 +382,7 @@ export class SharedStreamSession {
       this.stream.stoppedAt = this.clock();
       this.admission.revokeAll("stream_stopped");
       this.guestListeners.clear();
-      this.storedAttachments.clear();
-      this.approvedAttachmentIds.clear();
+      for (const id of this.storedAttachments.keys()) this.releaseAttachment(id);
     }
     return this.getStream();
   }
@@ -497,15 +522,11 @@ export class SharedStreamSession {
       this.stream.disclosure,
       {
         expandedSubagentIds: this.expandedSubagentIds,
-        approvedAttachmentIds: this.approvedAttachmentIds,
+        onAttachment: (attachment, bytes) => this.storeAttachment(attachment, bytes),
       },
     );
     if (projection.status === "dropped") {
       return { status: "dropped", reason: projection.reason };
-    }
-
-    if (rawEvent.kind === "message" && rawEvent.attachments && projection.event.kind === "chat") {
-      this.storeSafeAttachments(rawEvent.attachments, projection.event.payload.attachments ?? []);
     }
 
     const event = projection.event;
@@ -680,7 +701,7 @@ export class SharedStreamSession {
     const { level } = this.stream.disclosure;
     const filtered = this.events
       .filter((event) => event.seq > afterSeq && isProjectedEventVisibleForDisclosure(event, level))
-      .map((event) => sanitizeProjectedEventForDisclosure(event, level));
+      .map((event) => sanitizeProjectedEventForDisclosure(event, this.stream.disclosure));
     if (options.limit !== undefined && options.limit >= 0) {
       // Explicit forward-cursor paging returns the earliest N matches so callers never skip events.
       // Initial snapshot requests (afterSeq === 0 without explicit forward direction) keep latest-N semantics.
@@ -711,7 +732,7 @@ export class SharedStreamSession {
       if (!isProjectedEventVisibleForDisclosure(event, level)) {
         continue;
       }
-      const sanitized = sanitizeProjectedEventForDisclosure(event, level);
+      const sanitized = sanitizeProjectedEventForDisclosure(event, this.stream.disclosure);
       if (JSON.stringify(sanitized.payload).toLowerCase().includes(needle)) {
         matches.push(sanitized);
       }
@@ -726,43 +747,36 @@ export class SharedStreamSession {
       this.stream.state = "expired";
       this.admission.revokeAll("stream_expired");
       this.guestListeners.clear();
-      this.storedAttachments.clear();
-      this.approvedAttachmentIds.clear();
+      for (const id of this.storedAttachments.keys()) this.releaseAttachment(id);
     }
   }
 
-  private storeSafeAttachments(
-    rawAttachments: readonly RawAttachment[],
-    projected: readonly { id: string }[],
-  ): void {
-    const allowedIds = new Set(projected.map((a) => a.id));
-    for (const att of rawAttachments) {
-      if (!allowedIds.has(att.id) || !att.dataBase64) {
-        continue;
-      }
-      this.storedAttachments.set(att.id, {
-        id: att.id,
-        name: att.name,
-        mimeType: att.mimeType,
-        kind: att.kind,
-        bytes: Buffer.from(att.dataBase64, "base64"),
-      });
+  private storeAttachment(projected: ProjectedAttachment, bytes: Buffer): void {
+    const { id, name, mimeType, kind } = projected;
+    this.storedAttachments.set(id, { projected, stored: { id, name, mimeType, kind, bytes } });
+    this.storedAttachmentBytes += bytes.length;
+    // Map iteration follows insertion order, including within a single message.
+    for (const key of this.storedAttachments.keys()) {
+      if (this.storedAttachments.size <= MAX_STORED_ATTACHMENTS &&
+          this.storedAttachmentBytes <= MAX_STORED_ATTACHMENT_BYTES) break;
+      this.releaseAttachment(key);
     }
+  }
+
+  private releaseAttachment(id: string): void {
+    const entry = this.storedAttachments.get(id);
+    if (!entry) return;
+    this.storedAttachmentBytes -= entry.stored.bytes.length;
+    this.storedAttachments.delete(id);
+    this.approvedAttachmentIds.delete(id);
+    entry.projected.shared = false;
+    delete entry.projected.url;
   }
 
   private syncAttachmentFlags(): void {
-    const policy = this.stream.disclosure.attachmentPolicy;
-    for (const ev of this.events) {
-      if (ev.kind !== "chat" || !ev.payload.attachments) {
-        continue;
-      }
-      for (const att of ev.payload.attachments) {
-        const shared =
-          policy === "auto_share" ||
-          (policy === "per_item_approve" && this.approvedAttachmentIds.has(att.id));
-        att.shared = shared;
-        att.url = shared ? `/api/stream/attachments/${encodeURIComponent(att.id)}` : undefined;
-      }
+    for (const [id, { projected }] of this.storedAttachments) {
+      projected.shared = this.isAttachmentShared(id);
+      projected.url = projected.shared ? `/api/stream/attachments/${id}` : undefined;
     }
   }
 
@@ -785,7 +799,10 @@ export class SharedStreamSession {
   private recordEvent(event: ProjectedStreamEvent): void {
     this.events.push(event);
     if (this.events.length > this.maxBufferedEvents) {
-      this.events.shift();
+      const evicted = this.events.shift();
+      if (evicted?.kind === "chat") {
+        for (const attachment of evicted.payload.attachments ?? []) this.releaseAttachment(attachment.id);
+      }
     }
 
     switch (event.kind) {

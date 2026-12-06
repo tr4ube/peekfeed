@@ -196,24 +196,30 @@ describe("Bot-style hosts: historical slicing, multi-speaker, per-subagent expan
       ).json()) as { events: Array<{ payload: { attachments?: Array<{ id: string; shared: boolean; url?: string }> } }> };
       const atts1 = events1.events[0]!.payload.attachments ?? [];
       expect(atts1).toHaveLength(1);
-      expect(atts1[0]!.id).toBe("att-1");
+      const key = atts1[0]!.id;
       expect(atts1[0]!.shared).toBe(false);
       expect(atts1[0]!.url).toBeUndefined();
 
-      const blockedImg = await fetch(`${localUrl}/api/stream/attachments/att-1`, {
+      const blockedImg = await fetch(`${localUrl}/api/stream/attachments/${key}`, {
         headers: guestHeaders,
       });
       expect(blockedImg.status).toBe(403);
 
+      const missing = await fetch(`${localUrl}/api/host/attachments/unknown/approve`, {
+        method: "POST", headers: hostHeaders, body: "{}",
+      });
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({ error: "Attachment unavailable" });
+
       // 2. Host approves single image -> guest can fetch PNG bytes ephemerally
-      const approveImg = await fetch(`${localUrl}/api/host/attachments/att-1/approve`, {
+      const approveImg = await fetch(`${localUrl}/api/host/attachments/${key}/approve`, {
         method: "POST",
         headers: hostHeaders,
         body: "{}",
       });
       expect(approveImg.status).toBe(200);
 
-      const allowedImg = await fetch(`${localUrl}/api/stream/attachments/att-1`, {
+      const allowedImg = await fetch(`${localUrl}/api/stream/attachments/${key}`, {
         headers: guestHeaders,
       });
       expect(allowedImg.status).toBe(200);
@@ -222,23 +228,23 @@ describe("Bot-style hosts: historical slicing, multi-speaker, per-subagent expan
       // Markdown context now includes attachment URL
       const md = await (await fetch(`${localUrl}/context.md`, { headers: guestHeaders })).text();
       expect(md).toContain("button-ui.png");
-      expect(md).toContain("/api/stream/attachments/att-1");
+      expect(md).toContain(`/api/stream/attachments/${key}`);
       expect(md).not.toContain(".env.local");
 
       // 3. Host revokes single image -> immediately 403 again
-      await fetch(`${localUrl}/api/host/attachments/att-1/revoke`, {
+      await fetch(`${localUrl}/api/host/attachments/${key}/revoke`, {
         method: "POST",
         headers: hostHeaders,
         body: "{}",
       });
-      const revokedImg = await fetch(`${localUrl}/api/stream/attachments/att-1`, {
+      const revokedImg = await fetch(`${localUrl}/api/stream/attachments/${key}`, {
         headers: guestHeaders,
       });
       expect(revokedImg.status).toBe(403);
 
       // 4. Stop wipes ephemeral attachment store completely
       await fetch(`${localUrl}/api/host/stop`, { method: "POST", headers: hostHeaders, body: "{}" });
-      expect(session.getAttachmentForHost("att-1")).toBeUndefined();
+      expect(session.getAttachmentForHost(key)).toBeUndefined();
     } finally {
       await sidecar.close();
     }
