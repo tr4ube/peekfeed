@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
@@ -571,6 +571,13 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   readonly kind = "claude" as const;
   private readonly projectsDir?: string;
   private readonly pollIntervalMs: number;
+  private lastHistoryState?: {
+    sourceLocation: string;
+    offset: number;
+    dev: number;
+    ino: number;
+    parser: ClaudeSessionParser;
+  };
 
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
@@ -621,7 +628,40 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const raw = readFileSync(session.sourceLocation, "utf8");
+    this.lastHistoryState = undefined;
+    const fd = openSync(
+      session.sourceLocation,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    let dev: number;
+    let ino: number;
+    let bytesRead = 0;
+    let raw: string;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        throw new Error(`Session source is not a regular file: ${session.sourceLocation}`);
+      }
+      dev = st.dev;
+      ino = st.ino;
+      const chunks: Buffer[] = [];
+      const chunkSize = 64 * 1024;
+      while (true) {
+        const buf = Buffer.alloc(chunkSize);
+        const n = readSync(fd, buf, 0, chunkSize, bytesRead);
+        if (n <= 0) break;
+        chunks.push(n === chunkSize ? buf : buf.subarray(0, n));
+        bytesRead += n;
+      }
+      raw = Buffer.concat(chunks, bytesRead).toString("utf8");
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+
     const parser = new ClaudeSessionParser();
     const events: RawAgentEvent[] = [];
     for (const line of raw.split(/\r?\n/)) {
@@ -631,6 +671,13 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       }
       events.push(...parser.parseLine(trimmed));
     }
+    this.lastHistoryState = {
+      sourceLocation: session.sourceLocation,
+      offset: bytesRead,
+      dev,
+      ino,
+      parser,
+    };
     return events;
   }
 
@@ -639,13 +686,21 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    const parser = new ClaudeSessionParser();
+    const handoff =
+      session.startOffset === undefined &&
+      this.lastHistoryState?.sourceLocation === session.sourceLocation
+        ? this.lastHistoryState
+        : undefined;
+    if (handoff) {
+      this.lastHistoryState = undefined;
+    }
+    const parser = handoff?.parser ?? new ClaudeSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-      startOffset: session.startOffset,
+      pinnedDev: session.pinnedDev ?? handoff?.dev,
+      pinnedIno: session.pinnedIno ?? handoff?.ino,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
     return tailer.start((line) => {
       for (const ev of parser.parseLine(line)) {

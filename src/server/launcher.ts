@@ -274,6 +274,14 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(JSON.stringify(value));
 }
 
+function safeDecodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "Invalid URL encoding");
+  }
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
@@ -1207,6 +1215,7 @@ export class PeekfeedLauncherServer {
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
+        const recordParser = createRecordParser(discovered.agent);
         try {
           if (shareAll && boundPreview) {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
@@ -1219,12 +1228,11 @@ export class PeekfeedLauncherServer {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
             initialOffset = bytesRead;
-            const parseLine = createRecordParser(discovered.agent);
             let ingested = 0;
             for (const rawLine of raw.split(/\r?\n/)) {
               const trimmed = rawLine.trim();
               if (!trimmed) continue;
-              const recordEvents = parseLine(trimmed);
+              const recordEvents = recordParser(trimmed);
               if (recordEvents.length === 0) continue;
               // Record-level drift guard BEFORE emitting any event from this record (H3).
               const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
@@ -1241,6 +1249,23 @@ export class PeekfeedLauncherServer {
               // Continue scanning all remaining records in the bounded history buffer
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
             }
+          } else if (verifiedInfo.size > 0) {
+            // Prime parser state (session_meta, turn_context, pending calls/subagents, seq counters)
+            // without emitting pre-cutoff events or tripping drift on pre-cutoff history.
+            const primeBytes =
+              verifiedInfo.size <= this.maxPreviewBytes
+                ? verifiedInfo.size
+                : Math.min(verifiedInfo.size, 64 * 1024);
+            const { raw, bytesRead } = readBoundedFromOpenFd(openFd, primeBytes);
+            const lines = raw.split(/\r?\n/);
+            if (bytesRead < verifiedInfo.size) {
+              lines.pop();
+            }
+            for (const rawLine of lines) {
+              const trimmed = rawLine.trim();
+              if (!trimmed) continue;
+              recordParser(trimmed);
+            }
           }
         } finally {
           // Single-owner fd release: clears openFd immediately so outer catch can never double-close (H5).
@@ -1248,7 +1273,6 @@ export class PeekfeedLauncherServer {
         }
 
         if (!prepared.paused) {
-          const liveParser = createRecordParser(discovered.agent);
           const tailer = new JsonlFileTailer(discovered.sourceLocation, {
             startFrom: "end",
             pollIntervalMs: 100,
@@ -1259,7 +1283,7 @@ export class PeekfeedLauncherServer {
           const stopTailer = tailer.start(
             (line) => {
               if (prepared.paused) return;
-              const recordEvents = liveParser(line);
+              const recordEvents = recordParser(line);
               if (recordEvents.length === 0) return;
               // Validate ALL events from the complete record BEFORE emitting its first event (H3).
               const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
@@ -1613,7 +1637,13 @@ export class PeekfeedLauncherServer {
         return;
       }
 
-      const url = new URL(req.url ?? "/", this.localUrl);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", this.localUrl);
+      } catch {
+        sendJson(res, 400, { error: "Invalid request URL" });
+        return;
+      }
       // Query-string tokens are banned everywhere on L1.
       if (url.searchParams.has("token")) {
         sendJson(res, 403, { error: "Query-string tokens are forbidden" });
@@ -1696,6 +1726,28 @@ export class PeekfeedLauncherServer {
           launcherUrl: `${this.localUrl}/#bootstrap=${encodeURIComponent(token)}`,
           expiresAt,
           activeShareId: this.active?.shareId ?? null,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/host/state") {
+        if (req.headers.origin !== undefined) {
+          sendJson(res, 403, { error: "Origin header forbidden on local host state" });
+          return;
+        }
+        const active = this.active;
+        if (!active || active.sidecar.session.getState() !== "active") {
+          sendJson(res, 409, { error: "No active share" });
+          return;
+        }
+        const bearer = extractBearer(req);
+        if (!safeHashEqual(bearer, sha256Buf(active.hostToken))) {
+          sendJson(res, 403, { error: "Host token required" });
+          return;
+        }
+        sendJson(res, 200, {
+          shareUrl: active.sidecar.shareUrl,
+          status: active.sidecar.session.getHostPreviewStatus(),
         });
         return;
       }
@@ -1933,7 +1985,7 @@ export class PeekfeedLauncherServer {
       const consentDeleteMatch = pathname.match(/^\/api\/launcher\/consents\/([^/]+)$/);
       if (method === "DELETE" && consentDeleteMatch) {
         await readJsonBody(req);
-        const consentId = decodeURIComponent(consentDeleteMatch[1]!);
+        const consentId = safeDecodeParam(consentDeleteMatch[1]!);
         const result = await this.handleRevokeConsent(consentId);
         sendJson(res, 200, result);
         return;
@@ -1986,7 +2038,7 @@ export class PeekfeedLauncherServer {
 
       const bindGetMatch = pathname.match(/^\/api\/launcher\/bind\/([^/]+)$/);
       if (method === "GET" && bindGetMatch) {
-        const nonce = decodeURIComponent(bindGetMatch[1]!);
+        const nonce = safeDecodeParam(bindGetMatch[1]!);
         const record = this.activeBinds.get(nonce);
         if (!record) {
           sendJson(res, 404, { error: "Bind nonce not found" });

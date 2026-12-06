@@ -238,6 +238,9 @@ export class JsonlFileTailer {
         }
 
         for (const rawLine of lines) {
+          if (this.stopped) {
+            break;
+          }
           const trimmed = rawLine.trim();
           if (trimmed) {
             onLine(trimmed);
