@@ -33,20 +33,119 @@ export interface EnvMaskResult {
   count: number;
 }
 
-function unquoteEnvValue(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return "";
-  }
-  const first = trimmed[0];
-  if (first === '"' || first === "'") {
-    const closingIdx = trimmed.indexOf(first, 1);
-    if (closingIdx > 0) {
-      return trimmed.slice(1, closingIdx);
+const ENV_QUOTES = new Set(['"', "'", "`"]);
+
+/** A dotenv-style identifier key (what `dotenv` and Bun accept without ambiguity). */
+const STRICT_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function isInlineSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t";
+}
+
+/** Find the first unescaped `quote` at or after `from` (dotenv / Bun style `\"` escapes). */
+function findEscapeAwareClose(src: string, quote: string, from: number): number {
+  for (let i = from; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      return i;
     }
   }
-  const commentIdx = trimmed.indexOf(" #");
-  return (commentIdx === -1 ? trimmed : trimmed.slice(0, commentIdx)).trim();
+  return -1;
+}
+
+/**
+ * Dotenv-compatible assignment parser (modelled on Node's `util.parseEnv`, which Bun and the
+ * `dotenv` package agree with for the cases that matter here):
+ *
+ * - `#` starts a comment in unquoted values even without preceding whitespace
+ *   (`TOKEN=dummy-value#comment` exposes `dummy-value` to the app);
+ * - `'...'`, `"..."` and `` `...` `` values keep `#` literally and may span multiple lines;
+ * - `export KEY=...` prefixes are stripped;
+ * - a key that is not a plain identifier (`SOME BAD KEY`, `MY-KEY`, `1KEY`) never swallows the
+ *   following lines into a multiline quoted value on its own authority: runtimes disagree (Bun drops
+ *   `SOME BAD KEY="` and loads the next line's `TOKEN=...`, Node keeps the multiline value), so both
+ *   readings are reported and parsing resumes on the very next line;
+ * - double-quoted values expand `\n`; both the expanded and the raw on-disk form are returned so
+ *   either rendering is masked. Where runtimes disagree on `\"` escapes, both readings are returned.
+ *
+ * Over-reporting candidate values is safe for a masker; under-reporting leaks.
+ */
+function parseEnvAssignments(content: string): Array<{ key: string; values: string[] }> {
+  const src = content.replace(/\r\n?/g, "\n");
+  const out: Array<{ key: string; values: string[] }> = [];
+  let pos = 0;
+
+  while (pos < src.length) {
+    let lineEnd = src.indexOf("\n", pos);
+    if (lineEnd === -1) {
+      lineEnd = src.length;
+    }
+    const line = src.slice(pos, lineEnd);
+    const trimmedLine = line.trim();
+    const eqIndex = line.indexOf("=");
+    if (!trimmedLine || trimmedLine.startsWith("#") || eqIndex === -1) {
+      pos = lineEnd + 1;
+      continue;
+    }
+
+    const key = line.slice(0, eqIndex).trim().replace(/^export\s+/, "").trim();
+    if (!key) {
+      pos = lineEnd + 1;
+      continue;
+    }
+
+    const strictKey = STRICT_ENV_KEY_RE.test(key);
+
+    let i = pos + eqIndex + 1;
+    while (i < lineEnd && isInlineSpace(src[i])) {
+      i += 1;
+    }
+    const first = src[i];
+
+    if (first !== undefined && i < lineEnd && ENV_QUOTES.has(first)) {
+      const close = src.indexOf(first, i + 1);
+      if (close !== -1) {
+        const inner = src.slice(i + 1, close);
+        const values = [inner];
+        if (first === '"') {
+          const expanded = inner.replace(/\\n/g, "\n");
+          if (expanded !== inner) {
+            values.push(expanded);
+          }
+          const escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
+          if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
+            values.push(src.slice(i + 1, escapeAwareClose));
+          }
+        }
+        out.push({ key, values });
+        if (!strictKey && close > lineEnd) {
+          // Malformed key: also parse the "swallowed" lines as standalone assignments, because a
+          // runtime that rejects this key (Bun / dotenv) will load them.
+          pos = lineEnd + 1;
+          continue;
+        }
+        const nextNewline = src.indexOf("\n", close + 1);
+        pos = nextNewline === -1 ? src.length : nextNewline + 1;
+        continue;
+      }
+      // Unclosed quote: runtimes take the rest of the line verbatim (quote included).
+      out.push({ key, values: [src.slice(i, lineEnd).trim()] });
+      pos = lineEnd + 1;
+      continue;
+    }
+
+    const rawValue = src.slice(i, lineEnd);
+    const hashIdx = rawValue.indexOf("#");
+    const value = (hashIdx === -1 ? rawValue : rawValue.slice(0, hashIdx)).trim();
+    out.push({ key, values: [value] });
+    pos = lineEnd + 1;
+  }
+
+  return out;
 }
 
 /**
@@ -59,35 +158,20 @@ function unquoteEnvValue(raw: string): string {
 export function parseEnvLiterals(content: string): string[] {
   const literals = new Set<string>();
 
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) {
-      continue;
-    }
-
-    const cleaned = line.startsWith("export ") ? line.slice("export ".length).trim() : line;
-    const eqIndex = cleaned.indexOf("=");
-    if (eqIndex <= 0) {
-      continue;
-    }
-
-    const key = cleaned.slice(0, eqIndex).trim();
-    const value = unquoteEnvValue(cleaned.slice(eqIndex + 1));
-    if (!value) {
-      continue;
-    }
-
-    const lowered = value.toLowerCase();
-    if (SAFE_COMMON_VALUES.has(lowered)) {
-      continue;
-    }
-
+  for (const { key, values } of parseEnvAssignments(content)) {
     const minLen = SENSITIVE_KEY_HINT.test(key) ? 4 : 8;
-    if (value.length < minLen) {
-      continue;
+    for (const value of values) {
+      if (!value.trim()) {
+        continue;
+      }
+      if (SAFE_COMMON_VALUES.has(value.toLowerCase())) {
+        continue;
+      }
+      if (value.length < minLen) {
+        continue;
+      }
+      literals.add(value);
     }
-
-    literals.add(value);
   }
 
   return Array.from(literals).sort((a, b) => b.length - a.length);
