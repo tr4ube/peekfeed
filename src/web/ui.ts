@@ -2889,6 +2889,7 @@ ${SHARED_VIEWER_JS}
     let sseErrored = false;
     let pollInFlight = false;
     let fallbackPollTimer = null;
+    let ttlTimer = null;
     let statusRefreshTimer = null;
     let statusRefreshInFlight = false;
     let statusRefreshQueued = false;
@@ -2947,6 +2948,10 @@ ${SHARED_VIEWER_JS}
         clearInterval(fallbackPollTimer);
         fallbackPollTimer = null;
       }
+      if (ttlTimer !== null) {
+        clearInterval(ttlTimer);
+        ttlTimer = null;
+      }
       if (statusRefreshTimer !== null) {
         clearTimeout(statusRefreshTimer);
         statusRefreshTimer = null;
@@ -2974,13 +2979,24 @@ ${SHARED_VIEWER_JS}
     function updateTtlDisplay() {
       if (expiresAtMs == null) return;
       const remMs = Math.max(0, expiresAtMs - Date.now());
-      const remLabel = fmtRem(remMs);
+      const remLabel = remMs === 0 && streamState === "active" ? "0s" : fmtRem(remMs);
       document.getElementById("g-meta").textContent = "read-only · " + remLabel;
-      document.getElementById("g-ttl-eyebrow").textContent = remMs > 0 ? "残り " + remLabel : "期限終了";
-      if (remMs <= 0 && streamState === "active") {
-        setHeaderState("expired");
-        document.getElementById("g-wait").textContent = "共有期限が終了しました";
+      document.getElementById("g-ttl-eyebrow").textContent =
+        streamState === "expired" ? "期限終了" : "残り " + remLabel;
+    }
+
+    function applyLifetimeSnapshot(st) {
+      if (typeof st.remainingMs === "number") {
+        expiresAtMs = Date.now() + st.remainingMs;
+      } else if (typeof st.expiresAt === "number") {
+        expiresAtMs = st.expiresAt;
       }
+      if (st.state === "expired" || st.state === "stopped") {
+        setHeaderState(st.state);
+        document.getElementById("g-wait").textContent =
+          st.state === "expired" ? "共有期限が終了しました" : "共有が終了しました";
+      }
+      updateTtlDisplay();
     }
 
     function buildGuestAgentCopyText() {
@@ -3354,20 +3370,8 @@ ${SHARED_VIEWER_JS}
       if (!st) return;
       const fromResync = Boolean(opts && opts.fromResync);
       if (st.admissionMode) admissionMode = st.admissionMode;
-      if (st.state) {
-        setHeaderState(st.state);
-        if (st.state === "expired") {
-          document.getElementById("g-wait").textContent = "共有期限が終了しました";
-        } else if (st.state !== "active") {
-          document.getElementById("g-wait").textContent = "共有が終了しました";
-        }
-      }
-      if (typeof st.expiresAt === "number") {
-        expiresAtMs = st.expiresAt;
-      } else if (typeof st.remainingMs === "number") {
-        expiresAtMs = Date.now() + st.remainingMs;
-      }
-      updateTtlDisplay();
+      if (st.state === "active" && streamState === "active") setHeaderState(st.state);
+      applyLifetimeSnapshot(st);
 
       const pubKind = st.publisher && st.publisher.kind ? st.publisher.kind : "agent";
       const barTitle = st.title ? st.title : (pubKind + " session");
@@ -3414,9 +3418,16 @@ ${SHARED_VIEWER_JS}
         const res = await fetch("/api/stream/status", {
           headers: { "Authorization": "Bearer " + guestToken },
         });
+        if (res.status === 403) {
+          const { code } = await res.json();
+          if (epoch !== syncEpoch || streamState !== "active") return;
+          if (code === "STREAM_EXPIRED") applyLifetimeSnapshot({ state: "expired", remainingMs: 0 });
+          if (code === "STREAM_STOPPED") applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
+          return;
+        }
         if (epoch !== syncEpoch || !res.ok) return;
         const st = await res.json();
-        if (epoch !== syncEpoch) return;
+        if (epoch !== syncEpoch || streamState !== "active") return;
         lastStatusRefreshAt = Date.now();
         applyStatusSnapshot(st);
       } catch {} finally {
@@ -3697,9 +3708,13 @@ ${SHARED_VIEWER_JS}
         sseErrored = true;
       });
 
-      es.addEventListener("ping", () => {
+      es.addEventListener("ping", (msg) => {
+        if (activeEventSource !== es) return;
         lastSseMessageAt = Date.now();
         sseErrored = false;
+        let data;
+        try { data = JSON.parse(msg.data); } catch { return; }
+        if (data) applyLifetimeSnapshot(data);
       });
 
       es.addEventListener("disclosure", (msg) => {
@@ -3783,7 +3798,12 @@ ${SHARED_VIEWER_JS}
       document.getElementById("btn-copy-agent").classList.remove("hidden");
       document.getElementById("btn-open-agent").classList.remove("hidden");
       updateAgentSheet();
-      setInterval(updateTtlDisplay, 15000);
+      ttlTimer = setInterval(() => {
+        updateTtlDisplay();
+        if (streamState === "active" && expiresAtMs !== null && Date.now() >= expiresAtMs) {
+          void refreshStatus();
+        }
+      }, 15000);
       openLiveStream();
     }
 

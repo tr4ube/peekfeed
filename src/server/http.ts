@@ -116,14 +116,27 @@ export function isGuestAllowlistedRoute(method: string, pathname: string): boole
 
 interface SseClient {
   guestId: string;
-  res: ServerResponse;
-  unsubscribe: () => void;
-  heartbeatTimer: ReturnType<typeof setInterval>;
+  writeDisclosure: (frame: string) => void;
+  close: (finalFrame?: string) => void;
 }
+
+const SSE_HEARTBEAT_MS = 15_000;
+const SSE_MAX_BUFFERED_BYTES = 256 * 1024;
+const SSE_MAX_PENDING_FRAMES = 1024;
 
 function formatDisclosureEvent(level: DisclosureLevel): string {
   const payload = { level, allowedGuestViews: allowedGuestViewsForDisclosure(level) };
   return `event: disclosure\ndata: ${JSON.stringify(payload)}\n\n`;
+}
+
+function formatStreamEvent(ev: ProjectedStreamEvent): string {
+  return `id: ${ev.seq}\nevent: stream_event\ndata: ${JSON.stringify(ev)}\n\n`;
+}
+
+function* replaySseBacklog(backlog: ProjectedStreamEvent[], level: DisclosureLevel): Generator<string> {
+  yield ": connected\nretry: 3000\n\n";
+  yield formatDisclosureEvent(level);
+  for (const ev of backlog) yield formatStreamEvent(ev);
 }
 
 const PASSIVE_IMAGE_CSP = "default-src 'none'; img-src 'self'; sandbox";
@@ -404,7 +417,7 @@ export class PeekfeedSidecarServer {
     }
 
     this.server = createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch(() => res.destroy());
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -425,12 +438,8 @@ export class PeekfeedSidecarServer {
       const approvedGuestIds = new Set(this.session.listApprovedGuests().map((g) => g.guestId));
       const event = formatDisclosureEvent(level);
       for (const client of this.sseClients) {
-        if (
-          approvedGuestIds.has(client.guestId) &&
-          !client.res.destroyed &&
-          !client.res.writableEnded
-        ) {
-          client.res.write(event);
+        if (approvedGuestIds.has(client.guestId)) {
+          client.writeDisclosure(event);
         }
       }
     });
@@ -482,15 +491,7 @@ export class PeekfeedSidecarServer {
     }
     for (const client of this.sseClients) {
       if (client.guestId === guestId) {
-        clearInterval(client.heartbeatTimer);
-        client.unsubscribe();
-        try {
-          client.res.write(`event: revoked\ndata: {"reason":"revoked"}\n\n`);
-          client.res.end();
-        } catch {
-          // ignore closed socket
-        }
-        this.sseClients.delete(client);
+        client.close(`event: revoked\ndata: {"reason":"revoked"}\n\n`);
       }
     }
   }
@@ -500,15 +501,134 @@ export class PeekfeedSidecarServer {
       wake();
     }
     for (const client of this.sseClients) {
-      clearInterval(client.heartbeatTimer);
-      client.unsubscribe();
-      try {
-        client.res.write(`event: closed\ndata: ${JSON.stringify({ reason })}\n\n`);
-        client.res.end();
-      } catch {
-        // ignore closed socket
+      client.close(`event: closed\ndata: ${JSON.stringify({ reason })}\n\n`);
+    }
+  }
+
+  private openSseClient(
+    guestId: string,
+    res: ServerResponse,
+    backlog: ProjectedStreamEvent[],
+    level: DisclosureLevel,
+  ): void {
+    // Keep a cursor over the session's bounded snapshot and serialize each event as it is sent.
+    let replay: Generator<string> | undefined = replaySseBacklog(backlog, level);
+    // Bound the live queue and the response buffer independently.
+    const pending: Array<{ frame: string; bytes: number }> = [];
+    let pendingBytes = 0;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const disconnect = (destroy: boolean, finalFrame?: string) => {
+      if (!this.sseClients.delete(client)) return;
+      clearInterval(heartbeatTimer);
+      clearTimeout(stallTimer);
+      unsubscribe();
+      res.off("drain", onDrain);
+      replay = undefined;
+      pending.length = 0;
+      if (res.destroyed) return;
+      if (destroy || stallTimer !== undefined || res.writableLength > 0) res.destroy();
+      else if (!res.writableEnded) res.end(finalFrame);
+    };
+
+    const writeFrame = (frame: string): boolean => {
+      if (
+        res.destroyed || res.writableEnded ||
+        res.writableLength + Buffer.byteLength(frame) > SSE_MAX_BUFFERED_BYTES
+      ) {
+        disconnect(true);
+        return false;
       }
-      this.sseClients.delete(client);
+      try {
+        const ready = res.write(frame);
+        if (res.writableLength <= SSE_MAX_BUFFERED_BYTES) {
+          if (!ready && this.sseClients.has(client)) {
+            stallTimer = setTimeout(() => disconnect(true), SSE_HEARTBEAT_MS);
+            stallTimer.unref?.();
+          }
+          return ready;
+        }
+      } catch {
+        // A socket can fail during a write.
+      }
+      disconnect(true);
+      return false;
+    };
+
+    const pump = () => {
+      while (replay) {
+        const next = replay.next();
+        if (next.done) replay = undefined;
+        else if (!writeFrame(next.value)) return;
+      }
+      while (pending.length > 0) {
+        const { frame, bytes } = pending.shift()!;
+        pendingBytes -= bytes;
+        if (!writeFrame(frame)) return;
+      }
+    };
+
+    const onDrain = () => {
+      if (stallTimer === undefined) return;
+      if (!this.session.listApprovedGuests().some((guest) => guest.guestId === guestId)) {
+        disconnect(true);
+        return;
+      }
+      clearTimeout(stallTimer);
+      stallTimer = undefined;
+      pump();
+    };
+
+    const write = (frame: string) => {
+      if (stallTimer === undefined) {
+        writeFrame(frame);
+        return;
+      }
+      const bytes = Buffer.byteLength(frame);
+      if (pending.length >= SSE_MAX_PENDING_FRAMES || pendingBytes + bytes > SSE_MAX_BUFFERED_BYTES) {
+        disconnect(true);
+        return;
+      }
+      pending.push({ frame, bytes });
+      pendingBytes += bytes;
+    };
+
+    const client: SseClient = {
+      guestId,
+      writeDisclosure: (frame) => {
+        // A reconnect takes a fresh snapshot under the new policy.
+        if (replay || pending.length > 0) disconnect(true);
+        else write(frame);
+      },
+      close: (finalFrame) => disconnect(false, finalFrame),
+    };
+    const unsubscribe = this.session.subscribeGuest(guestId, (ev) => write(formatStreamEvent(ev)));
+    const heartbeatTimer = setInterval(() => {
+      const { expiresAt, remainingMs, state } = this.session.getHostPreviewStatus();
+      const frame = `event: ping\ndata: ${JSON.stringify({ expiresAt, remainingMs, state })}\n\n`;
+      if (state === "active") write(frame);
+      else client.close(frame);
+    }, SSE_HEARTBEAT_MS);
+    heartbeatTimer.unref?.();
+    this.sseClients.add(client);
+    res.on("drain", onDrain);
+    res.once("close", () => disconnect(true));
+    res.once("error", () => disconnect(true));
+
+    try {
+      // Avoid HTTP/2-forbidden Connection header and disable proxy buffering for Cloudflare/nginx.
+      res.socket?.setNoDelay(true);
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.flushHeaders?.();
+
+      pump();
+    } catch {
+      disconnect(true);
     }
   }
 
@@ -563,8 +683,14 @@ export class PeekfeedSidecarServer {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", this.localUrl);
+    } catch {
+      sendJson(res, 400, { error: "Invalid request target" });
+      return;
+    }
     const method = req.method ?? "GET";
-    const url = new URL(req.url ?? "/", this.localUrl);
     const pathname = url.pathname;
 
     if (this.listenerMode === "guest_only") {
@@ -1057,44 +1183,7 @@ export class PeekfeedSidecarServer {
           const backlog = this.session.getRecentEventsForGuest(guestId, { afterSeq });
           const { level } = this.session.getStream().disclosure;
 
-          const writeEvent = (ev: ProjectedStreamEvent) => {
-            res.write(`id: ${ev.seq}\nevent: stream_event\ndata: ${JSON.stringify(ev)}\n\n`);
-          };
-          const unsubscribe = this.session.subscribeGuest(guestId, writeEvent);
-
-          // Avoid HTTP/2-forbidden Connection header and disable proxy buffering for Cloudflare/nginx.
-          res.socket?.setNoDelay(true);
-          res.writeHead(200, {
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-            "Access-Control-Allow-Origin": "*",
-          });
-          res.flushHeaders?.();
-          res.write(": connected\nretry: 3000\n\n");
-
-          res.write(formatDisclosureEvent(level));
-          for (const ev of backlog) {
-            writeEvent(ev);
-          }
-
-          const heartbeatTimer = setInterval(() => {
-            try {
-              res.write("event: ping\ndata: {}\n\n");
-            } catch {
-              clearInterval(heartbeatTimer);
-            }
-          }, 15_000);
-          heartbeatTimer.unref?.();
-
-          const clientRecord: SseClient = { guestId, res, unsubscribe, heartbeatTimer };
-          this.sseClients.add(clientRecord);
-
-          res.on("close", () => {
-            clearInterval(heartbeatTimer);
-            unsubscribe();
-            this.sseClients.delete(clientRecord);
-          });
+          this.openSseClient(guestId, res, backlog, level);
           return;
         }
       }
@@ -1138,7 +1227,7 @@ const SHARE_ROUTE_RE = /^\/api\/host\/shares\/([^/]+)(\/.*)?$/;
  * calling. Responses carry no `Access-Control-*` headers. A `:shareId` that differs from
  * `activeShareId` yields `409 { error: "share_mismatch" }`.
  *
- * @returns `true` when the path belongs to `/api/host/shares/*` and a response was sent,
+ * @returns `true` when a share route or invalid request target received a response,
  *          `false` otherwise (caller continues routing).
  */
 export async function handleHostControlRoute(
@@ -1147,7 +1236,13 @@ export async function handleHostControlRoute(
   options: HostControlRouteOptions,
 ): Promise<boolean> {
   const method = req.method ?? "GET";
-  const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+  let pathname: string;
+  try {
+    pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+  } catch {
+    sendJsonNoCors(res, 400, { error: "Invalid request target" });
+    return true;
+  }
   const shareMatch = pathname.match(SHARE_ROUTE_RE);
   if (!shareMatch) {
     return false;
