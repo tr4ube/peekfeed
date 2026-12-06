@@ -16,7 +16,7 @@ export interface AntigravityAdapterOptions {
 }
 
 // Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
-const INTERNAL_TAG = /<\s*(\/?)\s*(ADDITIONAL_METADATA|CONTEXT_SUMMARY|t3_context|t3_code_instructions|runtime_info|RULE|system-reminder|SYSTEM_MESSAGE)(?=[\s/>]|$)(?:(?:[^<>"']|"[^"]*"|'[^']*')*(>))?/gi;
+const INTERNAL_TAG = /<\s*(\/?)\s*(ADDITIONAL_METADATA|CONTEXT_SUMMARY|t3_context|t3_code_instructions|runtime_info|RULE|user_rules|USER_SETTINGS_CHANGE|system-reminder|SYSTEM_MESSAGE)(?=[\s/\[>]|$)(?:(?:[^<>"']|"[^"]*"|'[^']*')*(>))?/gi;
 const USER_REQUEST_TAG = /<\s*(\/?)\s*USER_REQUEST\s*>/gi;
 const DELEGATED_TASK = /^Delegated task (\S+) \(([^\r\n]*?)\) \[([^\]\r\n]+)\]:/;
 
@@ -34,7 +34,7 @@ function stripInternalBlocks(text: string): string {
     if (!match[3]) return visible.join("");
     const name = match[2]!.toLowerCase();
     if (!match[1]) {
-      openTags.push(name);
+      if (!/\/\s*>$/.test(match[0])) openTags.push(name);
     } else if (openTags.at(-1) === name) {
       openTags.pop();
     }
