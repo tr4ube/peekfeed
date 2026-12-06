@@ -423,6 +423,8 @@ describe("isStructuredBindExecutionLine", () => {
     for (const command of [
       `cat <\\\n<EOF\necho ${nonce}\nEOF`,
       `cat <\\\r\n<EOF\r\necho ${nonce}\r\nEOF`,
+      `cat <\\\r\n<EOF\necho ${nonce}\nEOF`,
+      `cat a\\ #notcomment <\\\n<EOF\necho ${nonce}\nEOF`,
       `cat <\\\n<<'echo ${nonce}'`,
       `cat <<< 'echo ${nonce}'`,
       `cat <<< "echo ${nonce}"`,
@@ -433,6 +435,20 @@ describe("isStructuredBindExecutionLine", () => {
     expect(isStructuredBindExecutionLine(claudeToolUse(`echo \\\n${nonce}`), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(claudeToolUse(`true && \\\n  echo ${nonce}`), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<\\\n<'; echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
+
+  test("Claude: unquoted backslash-CRLF fails closed instead of manufacturing a match", () => {
+    for (const command of [`ec\\\r\nho ${nonce}`, `echo \\\r\n${nonce}`, `echo\\\r\n ${nonce}`]) {
+      expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
+    }
+    // Single-quoted backslash-CRLF is literal and does not trip the guard.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '\\\r\n'; echo ${nonce}`), "claude", nonce)).toBe(true);
+  });
+
+  test("Claude: # after an escaped space is part of the word, not a comment", () => {
+    expect(isStructuredBindExecutionLine(claudeToolUse(`cat a\\ #x <\\\n<EOF\necho ${nonce}\nEOF`), "claude", nonce)).toBe(false);
+    // A real word-start comment still ends the line.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true # c\necho ${nonce}`), "claude", nonce)).toBe(true);
   });
 
   test("Claude: here-documents never bind", () => {

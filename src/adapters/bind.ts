@@ -153,36 +153,48 @@ function bindEchoPattern(nonce: string): RegExp {
 }
 
 /**
- * Removes backslash-newline line continuations (LF or CRLF) outside single quotes, which POSIX
- * shells delete before operator recognition (so `<\<newline><EOF` is `<<EOF`). Single-quoted strings
- * and comments are copied verbatim; an escaped backslash (`\\`) never starts a continuation.
+ * Removes backslash-newline (LF) line continuations outside single quotes, which POSIX shells
+ * delete before operator recognition (so `<\<newline><EOF` is `<<EOF`). Single-quoted strings and
+ * comments are copied verbatim; an escaped backslash (`\\`) never starts a continuation.
+ *
+ * Returns `undefined` (fail closed) on an unquoted backslash-CRLF: Bash does not treat it as a
+ * continuation (the backslash quotes the `\r` and the `\n` ends the command), so stripping it
+ * could manufacture a match such as `ec\<CR><LF>ho <nonce>`.
+ *
+ * A `#` only starts a comment at a word boundary (tracked in `atWordBoundary`): after unescaped
+ * whitespace or an operator character, never after a word character, quote or escaped character
+ * such as `\ `. A removed continuation leaves the boundary state unchanged.
  */
-function collapseLineContinuations(command: string): string {
+function collapseLineContinuations(command: string): string | undefined {
   const n = command.length;
   let out = "";
   let i = 0;
   let inDouble = false;
+  let atWordBoundary = true;
   while (i < n) {
     const c = command[i]!;
     if (c === "\\") {
       if (command[i + 1] === "\n") {
         i += 2;
       } else if (command[i + 1] === "\r" && command[i + 2] === "\n") {
-        i += 3;
+        return undefined;
       } else {
         out += command.slice(i, i + 2);
         i += 2;
+        atWordBoundary = false;
       }
     } else if (c === "'" && !inDouble) {
       const close = command.indexOf("'", i + 1);
       const end = close === -1 ? n : close + 1;
       out += command.slice(i, end);
       i = end;
+      atWordBoundary = false;
     } else if (c === '"') {
       inDouble = !inDouble;
       out += c;
       i++;
-    } else if (c === "#" && !inDouble && (out === "" || /[\s;&|()<>]/.test(out[out.length - 1]!))) {
+      atWordBoundary = false;
+    } else if (c === "#" && !inDouble && atWordBoundary) {
       const nl = command.indexOf("\n", i);
       const end = nl === -1 ? n : nl;
       out += command.slice(i, end);
@@ -190,6 +202,7 @@ function collapseLineContinuations(command: string): string {
     } else {
       out += c;
       i++;
+      if (!inDouble) atWordBoundary = /[ \t\n;&|()<>]/.test(c);
     }
   }
   return out;
@@ -202,6 +215,7 @@ function collapseLineContinuations(command: string): string {
  */
 function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
   const command = collapseLineContinuations(rawCommand);
+  if (command === undefined) return false;
   const pattern = bindEchoPattern(nonce);
   const n = command.length;
   let i = 0;
