@@ -42,7 +42,7 @@ function isInlineSpace(ch: string | undefined): boolean {
   return ch === " " || ch === "\t";
 }
 
-/** Find the first unescaped `quote` at or after `from` (dotenv / Bun style `\"` escapes). */
+/** Find the first unescaped `quote` at or after `from` (dotenv / Bun style `\"` / `\'` escapes). */
 function findEscapeAwareClose(src: string, quote: string, from: number): number {
   for (let i = from; i < src.length; i += 1) {
     const ch = src[i];
@@ -57,11 +57,39 @@ function findEscapeAwareClose(src: string, quote: string, from: number): number 
   return -1;
 }
 
-function expandDoubleQuotedEscapes(
+/**
+ * Find the first `quote` at or after `from` that is not directly preceded by `\` (matching
+ * `python-dotenv`'s `'((?:\\'|[^'])*)'` single-quoted regex, where `\\'` still escapes `'`).
+ */
+function findBackslashQuoteClose(src: string, quote: string, from: number): number {
+  for (let i = from; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === "\\" && src[i + 1] === quote) {
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function expandQuotedEscapes(
   raw: string,
   escapes: Readonly<Record<string, string>>,
 ): string {
   return raw.replace(/\\(.)/g, (match, ch: string) => escapes[ch] ?? match);
+}
+
+function addSingleQuotedVariants(values: Set<string>, raw: string): void {
+  values.add(raw);
+  // Unescape `\'` only while keeping `\\` intact.
+  values.add(raw.replace(/\\(\\|')/g, (match, ch: string) => (ch === "'" ? "'" : match)));
+  // Naive `\'` -> `'` replacement without consuming a preceding backslash (python-dotenv style).
+  values.add(raw.replace(/\\'/g, "'"));
+  // Unescape both `\'` and `\\`.
+  values.add(expandQuotedEscapes(raw, { "'": "'", "\\": "\\" }));
 }
 
 function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
@@ -81,18 +109,18 @@ function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
   // npm `dotenv`: global `\n` and `\r` replacement without consuming preceding backslashes.
   values.add(raw.replace(/\\n/g, "\n").replace(/\\r/g, "\r"));
   // Unescape `\"` and `\\` only.
-  values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\" }));
+  values.add(expandQuotedEscapes(raw, { '"': '"', "\\": "\\" }));
   // Unescape `\"`, `\\`, and `\n` (leaving `\r` literal).
-  values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n" }));
+  values.add(expandQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n" }));
   // Unescape `\"`, `\\`, `\n`, and `\r` (dotenv / Bun / godotenv).
-  values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r" }));
+  values.add(expandQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r" }));
   // Unescape `\"`, `\\`, `\n`, `\r`, and `\t` (Ruby dotenv / common subset).
   values.add(
-    expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r", t: "\t" }),
+    expandQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r", t: "\t" }),
   );
   // Unescape `\"`, `\'`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\v` (C-style subset without `\a`).
   values.add(
-    expandDoubleQuotedEscapes(raw, {
+    expandQuotedEscapes(raw, {
       '"': '"',
       "'": "'",
       "\\": "\\",
@@ -106,7 +134,7 @@ function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
   );
   // Complete python-dotenv double-quoted escapes (`\\[\\'"abfnrtv]` via `unicode-escape`).
   values.add(
-    expandDoubleQuotedEscapes(raw, {
+    expandQuotedEscapes(raw, {
       '"': '"',
       "'": "'",
       "\\": "\\",
@@ -141,9 +169,11 @@ function nextLineOffset(src: string, from: number): number {
  * - double-quoted values expand `\n`, `\r` (including `\r\n`), and (across dotenv runtimes such as
  *   dotenv, Bun, godotenv, Ruby dotenv, and python-dotenv) `\t`, `\"`, `\'`, `\\`, `\a`, `\b`,
  *   `\f`, and `\v`; raw, newline/CR-expanded, and unescaped forms are all returned so every
- *   runtime rendering is masked. Where `close` and `escapeAwareClose` land on different
- *   lines, both continuation line offsets are explored via a visited-offset worklist so neither
- *   interpretation skips subsequent secrets.
+ *   runtime rendering is masked;
+ * - single-quoted values report both the POSIX/dotenv literal reading (up to the first `'`) and
+ *   escape-aware / `python-dotenv` readings (handling `\'` and `\\` without expanding `\n`/`\r`).
+ *   Where literal and escape-aware closing quotes land on different lines, every continuation line
+ *   offset is explored via a visited-offset worklist so no interpretation skips subsequent secrets.
  *
  * Over-reporting candidate values is safe for a masker; under-reporting leaks.
  */
@@ -195,25 +225,50 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
         if (close !== -1) {
           const inner = src.slice(i + 1, close);
           const valueSet = new Set<string>();
-          let escapeAwareClose = -1;
+          let escapeAwareClose = close;
+          let naiveClose = close;
           if (first === '"') {
             addDoubleQuotedVariants(valueSet, inner);
-            escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
-            if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
-              addDoubleQuotedVariants(valueSet, src.slice(i + 1, escapeAwareClose));
+            if (close > i + 1 && src[close - 1] === "\\") {
+              escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
+              if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
+                addDoubleQuotedVariants(valueSet, src.slice(i + 1, escapeAwareClose));
+              }
+            }
+          } else if (first === "'") {
+            addSingleQuotedVariants(valueSet, inner);
+            if (close > i + 1 && src[close - 1] === "\\") {
+              escapeAwareClose = findEscapeAwareClose(src, first, i + 1);
+              if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
+                addSingleQuotedVariants(valueSet, src.slice(i + 1, escapeAwareClose));
+              }
+              naiveClose = findBackslashQuoteClose(src, first, i + 1);
+              if (naiveClose !== -1 && naiveClose !== close && naiveClose !== escapeAwareClose) {
+                addSingleQuotedVariants(valueSet, src.slice(i + 1, naiveClose));
+              }
             }
           } else {
             valueSet.add(inner);
           }
+
+          if (escapeAwareClose === -1 || naiveClose === -1) {
+            valueSet.add(src.slice(i, lineEnd).trim());
+          }
           out.push({ key, values: Array.from(valueSet) });
 
           const afterClose = nextLineOffset(src, close + 1);
-          if (escapeAwareClose !== -1 && escapeAwareClose !== close) {
-            const afterEscClose = nextLineOffset(src, escapeAwareClose + 1);
-            if (afterEscClose !== afterClose) {
-              enqueue(afterEscClose);
+          let hasUnclosedEscapeView = false;
+          for (const altClose of [escapeAwareClose, naiveClose]) {
+            if (altClose === -1) {
+              hasUnclosedEscapeView = true;
+            } else if (altClose !== close) {
+              const afterAltClose = nextLineOffset(src, altClose + 1);
+              if (afterAltClose !== afterClose) {
+                enqueue(afterAltClose);
+              }
             }
-          } else if (first === '"' && escapeAwareClose === -1 && close > lineEnd) {
+          }
+          if (hasUnclosedEscapeView && close > lineEnd) {
             enqueue(lineEnd + 1);
           }
 

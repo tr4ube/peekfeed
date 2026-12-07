@@ -435,14 +435,29 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
     expect(spacedPipeEmailWithPii.count).toBe(1);
     expect(spacedPipeEmailWithPii.categories).toEqual(["pii_email"]);
 
-    // With PII enabled, valid WHATWG pipe-password URL still redacts as credentials
-    const pipeCredWithPii = scrubSecretsAndPii("https://alice.smith:443|dummy@db.example", {
-      redactPii: true,
-      redactHighEntropy: false,
-    });
-    expect(pipeCredWithPii.text).toBe("https://[REDACTED:CREDENTIALS]@db.example");
-    expect(pipeCredWithPii.count).toBe(1);
-    expect(pipeCredWithPii.categories).toEqual(["connection_string"]);
+    // With PII enabled, valid WHATWG pipe-password URLs still redact as credentials
+    for (const { input, expected } of [
+      {
+        input: "https://alice.smith:443|dummy@db.example",
+        expected: "https://[REDACTED:CREDENTIALS]@db.example",
+      },
+      {
+        input: "https://alice.smith:443|secret@db.example/app",
+        expected: "https://[REDACTED:CREDENTIALS]@db.example/app",
+      },
+      {
+        input: "https://alice.smith:443|secret@db.example:5432",
+        expected: "https://[REDACTED:CREDENTIALS]@db.example:5432",
+      },
+    ]) {
+      const pipeCredWithPii = scrubSecretsAndPii(input, {
+        redactPii: true,
+        redactHighEntropy: false,
+      });
+      expect(pipeCredWithPii.text).toBe(expected);
+      expect(pipeCredWithPii.count).toBe(1);
+      expect(pipeCredWithPii.categories).toEqual(["connection_string"]);
+    }
   });
 
   test('redacts URL credentials containing ", `, <, or > while preserving non-credential wrapped URLs', () => {
@@ -2420,6 +2435,115 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
       expect(masked.text).toBe("leaked=[REDACTED:ENV];");
       expect(masked.count).toBe(1);
     }
+  });
+
+  test("extracts and masks single-quoted dotenv values with escaped apostrophes and backslashes under POSIX and python-dotenv semantics", () => {
+    const content = [
+      String.raw`SQ_APOS_SECRET='dummy\'secret'`,
+      String.raw`SQ_LEAD_APOS_SECRET='\'dummy-lead'`,
+      String.raw`SQ_TRAIL_APOS_SECRET='dummy-trail\''`,
+      String.raw`SQ_BS_SECRET='dummy\\slash'`,
+      String.raw`SQ_COMBO_SECRET='dummy\'part\\dir'`,
+      String.raw`SQ_BS_APOS_SECRET='dummy\\\'tail'`,
+      String.raw`SQ_EVEN_BS_SECRET='dummy\\'tail'`,
+      String.raw`SQ_KEEP_NL_SECRET='dummy\'part\nliteral'`,
+      "SQ_MULTI_SECRET='first\\'line\nsecond\\\\line'",
+    ].join("\n");
+
+    const parsed = parseEnvLiterals(content);
+    const masker = new EnvLiteralMasker(parsed);
+
+    const expectedVariants = [
+      // POSIX / dotenv literal readings (up to the first `'`)
+      "dummy\\",
+      "dummy-trail\\",
+      "dummy\\\\slash",
+      "dummy\\\\\\",
+      "dummy\\\\",
+      // Escape-aware raw readings
+      String.raw`dummy\'secret`,
+      String.raw`\'dummy-lead`,
+      String.raw`dummy-trail\'`,
+      String.raw`dummy\'part\\dir`,
+      String.raw`dummy\\\'tail`,
+      String.raw`dummy\\'tail`,
+      String.raw`dummy\'part\nliteral`,
+      "first\\'line\nsecond\\\\line",
+      // Runtime decoded readings (python-dotenv `\'` -> `'` and `\\` -> `\`)
+      "dummy'secret",
+      "'dummy-lead",
+      "dummy-trail'",
+      "dummy\\slash",
+      "dummy'part\\\\dir",
+      "dummy'part\\dir",
+      "dummy\\\\'tail",
+      "dummy\\'tail",
+      String.raw`dummy'part\nliteral`,
+      "first'line\nsecond\\\\line",
+      "first'line\nsecond\\line",
+    ];
+
+    for (const variant of expectedVariants) {
+      expect(parsed).toContain(variant);
+      const masked = masker.mask(`leaked=${variant};`);
+      expect(masked.text).toBe("leaked=[REDACTED:ENV];");
+      expect(masked.count).toBe(1);
+    }
+
+    // Single quotes still do not expand `\n` into a newline character
+    expect(parsed).not.toContain("dummy'part\nliteral");
+  });
+
+  test("does not skip subsequent secrets when single-quoted escape closes land on different lines", () => {
+    const cases = [
+      {
+        content: [
+          String.raw`A='foo\'`,
+          "B='",
+          "REAL_SECRET=DummySecretAfterSingleEscClose99",
+          "# '",
+        ].join("\n"),
+        secret: "DummySecretAfterSingleEscClose99",
+      },
+      {
+        content: [
+          String.raw`A='foo\\'`,
+          "B='",
+          "REAL_SECRET=DummySecretAfterSingleNaiveClose99",
+          "# '",
+        ].join("\n"),
+        secret: "DummySecretAfterSingleNaiveClose99",
+      },
+      {
+        content: [
+          "A='unclosed",
+          String.raw`REAL_SECRET=DummySecretOnUnclosedSingleEsc\'`,
+        ].join("\n"),
+        secret: String.raw`DummySecretOnUnclosedSingleEsc\'`,
+      },
+    ];
+
+    for (const { content, secret } of cases) {
+      const parsed = parseEnvLiterals(content);
+      expect(parsed).toContain(secret);
+      const masker = new EnvLiteralMasker(parsed);
+      const masked = masker.mask(`token=${secret}`);
+      expect(masked.text).toBe("token=[REDACTED:ENV]");
+      expect(masked.count).toBe(1);
+    }
+
+    // Linear-time scaling on many single-quoted escaped-apostrophe lines
+    const lines: string[] = [];
+    for (let i = 0; i < 200; i += 1) {
+      lines.push(`SK_${i}='val_${i}\\'`);
+    }
+    lines.push("FINAL_SQ_SECRET=DummyFinalSingleSecretValue99");
+    const start = performance.now();
+    const parsedMany = parseEnvLiterals(lines.join("\n"));
+    const elapsedMs = performance.now() - start;
+
+    expect(parsedMany).toContain("DummyFinalSingleSecretValue99");
+    expect(elapsedMs).toBeLessThan(200);
   });
 
   test("does not skip subsequent secrets when close and escapeAwareClose land on different lines", () => {
