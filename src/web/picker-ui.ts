@@ -1228,6 +1228,8 @@ const PICKER_SCRIPT = `
     const activeReadTimeouts = new Set();
     const activeShareReadTimeouts = new Set();
     let activeShareRequestSeq = 0;
+    const sessionsReadTimeouts = new Set();
+    let sessionsRequestSeq = 0;
     let sessionBearer = "";
     let bearerExpiresAt = 0;
     let bearerGeneration = 0;
@@ -1563,9 +1565,21 @@ const PICKER_SCRIPT = `
       return activeShareRequestSeq;
     }
 
+    function invalidateSessionReads(reason) {
+      sessionsRequestSeq += 1;
+      for (const reqTimeout of Array.from(sessionsReadTimeouts)) {
+        sessionsReadTimeouts.delete(reqTimeout);
+        activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error(reason || "Sessions read superseded")); } catch {}
+        reqTimeout.cleanup();
+      }
+      return sessionsRequestSeq;
+    }
+
     function enterReauthState() {
       stopNoncePolling();
       invalidateActiveShareReads("Reauth required");
+      invalidateSessionReads("Reauth required");
       for (const reqTimeout of Array.from(activeReadTimeouts)) {
         activeReadTimeouts.delete(reqTimeout);
         try { reqTimeout.abort(new Error("Reauth required")); } catch {}
@@ -2561,27 +2575,30 @@ const PICKER_SCRIPT = `
 
     async function fetchSessions() {
       if (authState !== "ready") return false;
+      const reqSeq = invalidateSessionReads("Superseded by newer sessions read");
       const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Sessions fetch");
       activeReadTimeouts.add(reqTimeout);
+      sessionsReadTimeouts.add(reqTimeout);
       try {
         const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
         const res = await reqTimeout.race(authenticatedFetch("/api/launcher/sessions", fetchOpts, false));
-        if (!res || authState !== "ready" || reqTimeout.isAborted()) return false;
+        if (!res || authState !== "ready" || reqTimeout.isAborted() || reqSeq !== sessionsRequestSeq) return false;
         if (!res.ok) {
           showBanner("セッション一覧の取得に失敗しました (" + res.status + ")", "error");
           return false;
         }
         const data = await reqTimeout.race(res.json());
-        if (authState !== "ready" || reqTimeout.isAborted()) return false;
+        if (authState !== "ready" || reqTimeout.isAborted() || reqSeq !== sessionsRequestSeq) return false;
         reconcilePinnedSelection(data);
         renderAll();
         return true;
       } catch {
-        if (authState === "ready") {
+        if (authState === "ready" && reqSeq === sessionsRequestSeq && (!reqTimeout.isAborted() || reqTimeout.isTimedOut())) {
           showBanner("ローカルサーバーに接続できませんでした", "error");
         }
         return false;
       } finally {
+        sessionsReadTimeouts.delete(reqTimeout);
         activeReadTimeouts.delete(reqTimeout);
         reqTimeout.cleanup();
       }

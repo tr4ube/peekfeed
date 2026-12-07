@@ -915,7 +915,11 @@ const SHARED_VIEWER_JS = String.raw`
       "subagent_summary",
     ]);
     const VALID_WIRE_CHAT_ROLES = new Set(["user", "assistant"]);
+    const VALID_WIRE_SPEAKER_KINDS = new Set(["human", "agent", "bot", "subagent"]);
     const VALID_WIRE_FILE_CHANGE_TYPES = new Set(["create", "modify", "delete", "rename"]);
+    const VALID_WIRE_SUBAGENT_STATUSES = new Set(["running", "done", "failed"]);
+    const VALID_WIRE_ACTIVITY_SUPPRESSED_FIELDS = new Set(["rawStdout", "rawFileContent"]);
+    const VALID_WIRE_FILE_CHANGE_SUPPRESSED_FIELDS = new Set(["rawFileContent"]);
     const SAFE_ATTACHMENT_ID_RE = /^[A-Za-z0-9._-]+$/;
     function isPlainRecordObject(value) {
       return (
@@ -934,11 +938,17 @@ const SHARED_VIEWER_JS = String.raw`
     function isOptionalBoolean(value) {
       return value === undefined || typeof value === "boolean";
     }
-    function isOptionalStringArray(value) {
-      if (value === undefined) return true;
+    function isStringArray(value) {
       if (!Array.isArray(value)) return false;
       for (let i = 0; i < value.length; i += 1) {
         if (typeof value[i] !== "string") return false;
+      }
+      return true;
+    }
+    function isEnumStringArray(value, allowedSet) {
+      if (!Array.isArray(value)) return false;
+      for (let i = 0; i < value.length; i += 1) {
+        if (typeof value[i] !== "string" || !allowedSet.has(value[i])) return false;
       }
       return true;
     }
@@ -961,25 +971,20 @@ const SHARED_VIEWER_JS = String.raw`
       if (!isPlainRecordObject(att)) return false;
       if (!isValidAttachmentId(att.id)) return false;
       if (
-        !isOptionalString(att.name) ||
-        !isOptionalString(att.mimeType) ||
-        !isOptionalString(att.kind) ||
+        !isNonEmptyString(att.name) ||
+        !isNonEmptyString(att.mimeType) ||
+        (att.kind !== "image" && att.kind !== "file") ||
         !isOptionalString(att.summary) ||
-        !isOptionalBoolean(att.shared) ||
+        typeof att.shared !== "boolean" ||
         !isOptionalString(att.url)
       ) {
-        return false;
-      }
-      if (att.kind !== undefined && att.kind !== "image" && att.kind !== "file") {
         return false;
       }
       const expectedUrl = buildGuestAttachmentPath(att.id);
       if (!expectedUrl) return false;
       if (att.shared === true) {
         if (att.url !== expectedUrl) return false;
-      } else if (att.shared === false) {
-        if (att.url !== undefined) return false;
-      } else if (att.url !== undefined && att.url !== expectedUrl) {
+      } else if (att.url !== undefined) {
         return false;
       }
       return true;
@@ -998,15 +1003,14 @@ const SHARED_VIEWER_JS = String.raw`
       if (ev.kind === "chat") {
         if (typeof p.role !== "string" || !VALID_WIRE_CHAT_ROLES.has(p.role)) return false;
         if (typeof p.text !== "string") return false;
-        if (p.speaker !== undefined) {
-          if (
-            !isPlainRecordObject(p.speaker) ||
-            !isOptionalString(p.speaker.name) ||
-            !isOptionalString(p.speaker.kind) ||
-            !isOptionalString(p.speaker.id)
-          ) {
-            return false;
-          }
+        if (
+          !isPlainRecordObject(p.speaker) ||
+          !isNonEmptyString(p.speaker.name) ||
+          typeof p.speaker.kind !== "string" ||
+          !VALID_WIRE_SPEAKER_KINDS.has(p.speaker.kind) ||
+          !isOptionalString(p.speaker.id)
+        ) {
+          return false;
         }
         if (p.attachments !== undefined) {
           if (!Array.isArray(p.attachments)) return false;
@@ -1017,18 +1021,16 @@ const SHARED_VIEWER_JS = String.raw`
         return true;
       }
       if (ev.kind === "activity") {
-        if (!isNonEmptyString(p.toolName) && !isNonEmptyString(p.summary)) return false;
+        if (!isNonEmptyString(p.toolName) || typeof p.summary !== "string") return false;
         return (
-          isOptionalString(p.toolName) &&
-          isOptionalString(p.summary) &&
+          isEnumStringArray(p.suppressedFields, VALID_WIRE_ACTIVITY_SUPPRESSED_FIELDS) &&
           isOptionalString(p.filePath) &&
           isOptionalString(p.command) &&
           isOptionalString(p.diffSummary) &&
           isOptionalString(p.diffPatch) &&
           isOptionalString(p.rawStdout) &&
           isOptionalString(p.rawFileContent) &&
-          isOptionalString(p.rawOutput) &&
-          isOptionalStringArray(p.suppressedFields)
+          isOptionalString(p.rawOutput)
         );
       }
       if (ev.kind === "file_change") {
@@ -1037,25 +1039,28 @@ const SHARED_VIEWER_JS = String.raw`
           return false;
         }
         return (
+          isEnumStringArray(p.suppressedFields, VALID_WIRE_FILE_CHANGE_SUPPRESSED_FIELDS) &&
           isOptionalString(p.diffSummary) &&
           isOptionalString(p.diffPatch) &&
           isOptionalString(p.rawFileContent) &&
-          isOptionalString(p.rawOutput) &&
-          isOptionalStringArray(p.suppressedFields)
+          isOptionalString(p.rawOutput)
         );
       }
       if (ev.kind === "subagent_summary") {
-        if (!isNonEmptyString(p.title)) return false;
-        if (p.status !== undefined && !isNonEmptyString(p.status)) return false;
+        if (
+          !isNonEmptyString(p.parentEventId) ||
+          !isNonEmptyString(p.childId) ||
+          !isNonEmptyString(p.title) ||
+          typeof p.status !== "string" ||
+          !VALID_WIRE_SUBAGENT_STATUSES.has(p.status) ||
+          !isStringArray(p.touchedFiles) ||
+          typeof p.logsHidden !== "boolean"
+        ) {
+          return false;
+        }
         return (
-          isOptionalString(p.parentEventId) &&
           isOptionalString(p.parentChildId) &&
-          isOptionalString(p.childId) &&
-          isOptionalString(p.title) &&
-          isOptionalString(p.status) &&
-          isOptionalStringArray(p.touchedFiles) &&
           isOptionalString(p.summary) &&
-          isOptionalBoolean(p.logsHidden) &&
           isOptionalString(p.transcript) &&
           isOptionalString(p.toolLog)
         );
@@ -3181,6 +3186,7 @@ ${SHARED_VIEWER_JS}
     let sseErrored = false;
     let pollInFlight = false;
     let activePollAbortController = null;
+    const activeTerminalInfoAbortControllers = new Set();
     let pollRearmTimer = null;
     let fallbackPollTimer = null;
     let ttlTimer = null;
@@ -3265,6 +3271,16 @@ ${SHARED_VIEWER_JS}
       if (pollRearmTimer !== null) {
         clearTimeout(pollRearmTimer);
         pollRearmTimer = null;
+      }
+    }
+
+    function abortActiveTerminalInfoLookups(isTeardown) {
+      for (const ctrl of Array.from(activeTerminalInfoAbortControllers)) {
+        activeTerminalInfoAbortControllers.delete(ctrl);
+        if (isTeardown && typeof ctrl._markTeardown === "function") {
+          ctrl._markTeardown();
+        }
+        try { ctrl.abort(); } catch {}
       }
     }
 
@@ -3607,6 +3623,7 @@ ${SHARED_VIEWER_JS}
       clearDisclosureResyncRetry();
       clearSseReconnectTimer();
       abortActiveResync();
+      abortActiveTerminalInfoLookups(true);
       abortActivePoll();
       if (fallbackPollTimer !== null) {
         clearInterval(fallbackPollTimer);
@@ -4017,7 +4034,7 @@ ${SHARED_VIEWER_JS}
       return status === 401 || status === 403 || status === 410;
     }
 
-    async function applyTerminalStreamStatus(status, errBody, activeEpoch) {
+    async function applyTerminalStreamStatus(status, errBody, activeEpoch, opts) {
       if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
       if (streamState !== "active") return;
       clearDisclosureResyncState();
@@ -4052,19 +4069,61 @@ ${SHARED_VIEWER_JS}
         return;
       }
 
-      try {
-        const infoRes = await fetch("/api/info");
-        if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
-        if (infoRes && infoRes.ok) {
-          const info = await infoRes.json();
+      const options = opts && typeof opts === "object" ? opts : {};
+      const externalSignal = options.signal;
+      const timeoutMs =
+        typeof options.timeoutMs === "number" && options.timeoutMs > 0
+          ? options.timeoutMs
+          : DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS;
+      let abortedByTeardown = false;
+
+      if (!externalSignal || !externalSignal.aborted) {
+        const infoController = typeof AbortController === "function" ? new AbortController() : null;
+        const onExternalAbort = () => {
+          if (infoController && !infoController.signal.aborted) {
+            try { infoController.abort(); } catch {}
+          }
+        };
+        if (infoController) {
+          infoController._markTeardown = () => {
+            abortedByTeardown = true;
+          };
+          activeTerminalInfoAbortControllers.add(infoController);
+        }
+        if (externalSignal && typeof externalSignal.addEventListener === "function") {
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+        const infoTimeout = createFetchTimeout(
+          timeoutMs,
+          infoController ? infoController.signal : externalSignal,
+        );
+        try {
+          const infoFetchOpts = infoTimeout.signal ? { signal: infoTimeout.signal } : {};
+          const infoRes = await infoTimeout.race(fetch("/api/info", infoFetchOpts));
           if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
-          if (info && info.state && info.state !== "active") {
-            applyLifetimeSnapshot({ state: info.state, remainingMs: 0 });
-            return;
+          if (streamState !== "active") return;
+          if (infoRes && infoRes.ok) {
+            const info = await infoTimeout.race(infoRes.json());
+            if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
+            if (streamState !== "active") return;
+            if (info && info.state && info.state !== "active") {
+              applyLifetimeSnapshot({ state: info.state, remainingMs: 0 });
+              return;
+            }
+          }
+        } catch {} finally {
+          infoTimeout.cleanup();
+          if (externalSignal && typeof externalSignal.removeEventListener === "function") {
+            externalSignal.removeEventListener("abort", onExternalAbort);
+          }
+          if (infoController) {
+            activeTerminalInfoAbortControllers.delete(infoController);
           }
         }
-      } catch {}
+      }
       if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
+      if (streamState !== "active") return;
+      if (abortedByTeardown) return;
       setHeaderState("stopped");
       const waitEl = document.getElementById("g-wait");
       if (waitEl) waitEl.textContent = "切断されました";
@@ -5892,7 +5951,10 @@ ${SHARED_VIEWER_JS}
           let errBody = null;
           try { errBody = await statusTimeout.race(res.json()); } catch {}
           if (epoch !== syncEpoch || streamState !== "active") return;
-          await applyTerminalStreamStatus(res.status, errBody, epoch);
+          await applyTerminalStreamStatus(res.status, errBody, epoch, {
+            signal: statusTimeout.signal,
+            timeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+          });
           return;
         }
         if (epoch !== syncEpoch || !res.ok) return;
@@ -5972,7 +6034,10 @@ ${SHARED_VIEWER_JS}
           let errBody = null;
           try { errBody = await pollTimeout.race(res.json()); } catch {}
           if (activeEpoch !== syncEpoch || streamState !== "active" || (pollController && pollController.signal.aborted)) return;
-          await applyTerminalStreamStatus(res.status, errBody, activeEpoch);
+          await applyTerminalStreamStatus(res.status, errBody, activeEpoch, {
+            signal: pollTimeout.signal,
+            timeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+          });
           return;
         }
         if (!res.ok) return;

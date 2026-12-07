@@ -386,6 +386,10 @@ function matchHeading(line) {
     if (ech !== 32 && ech !== 9) break;
     end -= 1;
   }
+  for (var j = i; j < end; j += 1) {
+    var c = line.charCodeAt(j);
+    if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) return null;
+  }
   var hashEnd = end;
   while (hashEnd > i && line.charCodeAt(hashEnd - 1) === 35) {
     hashEnd -= 1;

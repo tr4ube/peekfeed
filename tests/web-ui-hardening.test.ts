@@ -251,6 +251,8 @@ function createPickerHarness(opts: PickerHarnessOptions) {
         isBusy,
         activeShare,
         activeShareRequestSeq,
+        sessionsRequestSeq,
+        currentSnapshotId,
         pinnedSessionKey,
         explicitlySelectedKey,
         pinnedSessionObj,
@@ -314,6 +316,8 @@ function createPickerHarness(opts: PickerHarnessOptions) {
       isBusy: boolean;
       activeShare: Record<string, unknown> | null;
       activeShareRequestSeq: number;
+      sessionsRequestSeq: number;
+      currentSnapshotId: string;
       pinnedSessionKey: string;
       explicitlySelectedKey: string;
       pinnedSessionObj: Record<string, unknown> | null;
@@ -483,6 +487,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
       eventMatchesQuery,
       isValidWireAttachment,
       isValidWireEventPayload,
+      isValidStreamEventsPage,
       enterLive,
       setGuestAuth: (id, tok) => { guestId = id; guestToken = tok; },
       setSseErrored: (v) => { sseErrored = v; },
@@ -570,6 +575,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     eventMatchesQuery: (ev: unknown, qLower: string) => boolean;
     isValidWireAttachment: (att: unknown) => boolean;
     isValidWireEventPayload: (ev: unknown) => boolean;
+    isValidStreamEventsPage: (payload: unknown, requestedCursor: number) => boolean;
     enterLive: () => void;
     setGuestAuth: (id: string, tok: string) => void;
     setSseErrored: (v: boolean) => void;
@@ -1470,14 +1476,36 @@ describe("Web UI Hardening regressions", () => {
           const allEvents = serverWidened
             ? [
                 // Older revision of sub_1 (seq 2) must NOT overwrite latest revision (seq 5)
-                { id: "sub_1", seq: 2, kind: "subagent_summary", ts: 200, payload: { title: "old rev" }, redactions: [] },
+                {
+                  id: "sub_1",
+                  seq: 2,
+                  kind: "subagent_summary",
+                  ts: 200,
+                  payload: {
+                    parentEventId: "root_sub_1",
+                    childId: "child_sub_1",
+                    title: "old rev",
+                    status: "running",
+                    touchedFiles: [],
+                    logsHidden: true,
+                  },
+                  redactions: [],
+                },
                 // Latest revision of sub_1 (seq 5) now has widened transcript + updated redactions
                 {
                   id: "sub_1",
                   seq: 5,
                   kind: "subagent_summary",
                   ts: 500,
-                  payload: { title: "Worker", transcript: "Full approved transcript" },
+                  payload: {
+                    parentEventId: "root_sub_1",
+                    childId: "child_sub_1",
+                    title: "Worker",
+                    status: "done",
+                    touchedFiles: [],
+                    logsHidden: false,
+                    transcript: "Full approved transcript",
+                  },
                   redactions: [{ kind: "token", count: 1 }],
                 },
                 // Attachment on chat event (seq 6) approved with url
@@ -1488,8 +1516,18 @@ describe("Web UI Hardening regressions", () => {
                   ts: 600,
                   payload: {
                     role: "assistant",
+                    speaker: { name: "Assistant", kind: "agent" },
                     text: "Screenshot",
-                    attachments: [{ id: "att_1", name: "shot.png", url: "/api/stream/attachments/att_1" }],
+                    attachments: [
+                      {
+                        id: "att_1",
+                        name: "shot.png",
+                        mimeType: "image/png",
+                        kind: "image",
+                        shared: true,
+                        url: "/api/stream/attachments/att_1",
+                      },
+                    ],
                   },
                   redactions: [],
                 },
@@ -1498,7 +1536,12 @@ describe("Web UI Hardening regressions", () => {
                   seq: 7,
                   kind: "activity",
                   ts: 700,
-                  payload: { summary: "Updated no-id summary", detail: "revealed" },
+                  payload: {
+                    toolName: "bash",
+                    summary: "Updated no-id summary",
+                    detail: "revealed",
+                    suppressedFields: [],
+                  },
                   redactions: [{ kind: "env", count: 2 }],
                 },
               ]
@@ -1521,7 +1564,14 @@ describe("Web UI Hardening regressions", () => {
         seq: 5,
         kind: "subagent_summary",
         ts: 500,
-        payload: { title: "Worker" },
+        payload: {
+          parentEventId: "root_sub_1",
+          childId: "child_sub_1",
+          title: "Worker",
+          status: "running",
+          touchedFiles: [],
+          logsHidden: true,
+        },
         redactions: [],
       }),
     ).toBe(true);
@@ -1531,7 +1581,14 @@ describe("Web UI Hardening regressions", () => {
         seq: 6,
         kind: "chat",
         ts: 600,
-        payload: { role: "assistant", text: "Screenshot", attachments: [{ id: "att_1", name: "shot.png" }] },
+        payload: {
+          role: "assistant",
+          speaker: { name: "Assistant", kind: "agent" },
+          text: "Screenshot",
+          attachments: [
+            { id: "att_1", name: "shot.png", mimeType: "image/png", kind: "image", shared: false },
+          ],
+        },
         redactions: [],
       }),
     ).toBe(true);
@@ -1540,7 +1597,7 @@ describe("Web UI Hardening regressions", () => {
         seq: 7,
         kind: "activity",
         ts: 700,
-        payload: { summary: "Initial no-id summary" },
+        payload: { toolName: "bash", summary: "Initial no-id summary", suppressedFields: [] },
         redactions: [],
       }),
     ).toBe(true);
@@ -1552,7 +1609,14 @@ describe("Web UI Hardening regressions", () => {
         seq: 5,
         kind: "subagent_summary",
         ts: 500,
-        payload: { title: "Should be ignored on normal dedup" },
+        payload: {
+          parentEventId: "root_sub_1",
+          childId: "child_sub_1",
+          title: "Should be ignored on normal dedup",
+          status: "done",
+          touchedFiles: [],
+          logsHidden: true,
+        },
         redactions: [],
       }),
     ).toBe(false);
@@ -1561,7 +1625,7 @@ describe("Web UI Hardening regressions", () => {
         seq: 7,
         kind: "activity",
         ts: 700,
-        payload: { summary: "Should be ignored on normal dedup" },
+        payload: { toolName: "bash", summary: "Should be ignored on normal dedup", suppressedFields: [] },
         redactions: [],
       }),
     ).toBe(false);
@@ -1620,7 +1684,7 @@ describe("Web UI Hardening regressions", () => {
         seq: 503,
         kind: "subagent_summary",
         ts: 2503,
-        payload: { childId: "c1", title: "Sub", status: "done", touchedFiles: [], logsHidden: true },
+        payload: { parentEventId: "root_p2", childId: "c1", title: "Sub", status: "done", touchedFiles: [], logsHidden: true },
         redactions: { count: 0, categories: [] },
       },
       {
@@ -1630,8 +1694,9 @@ describe("Web UI Hardening regressions", () => {
         ts: 2504,
         payload: {
           role: "assistant",
+          speaker: { name: "Assistant", kind: "agent" },
           text: "Attached file",
-          attachments: [{ id: "att_rev", name: "shot.png", shared: false }],
+          attachments: [{ id: "att_rev", name: "shot.png", mimeType: "image/png", kind: "image", shared: false }],
         },
         redactions: { count: 0, categories: [] },
       },
@@ -1722,6 +1787,7 @@ describe("Web UI Hardening regressions", () => {
         kind: "subagent_summary",
         ts: 2503,
         payload: {
+          parentEventId: "root_p2",
           childId: "c1",
           title: "Sub",
           status: "done",
@@ -1741,8 +1807,18 @@ describe("Web UI Hardening regressions", () => {
         ts: 2504,
         payload: {
           role: "assistant",
+          speaker: { name: "Assistant", kind: "agent" },
           text: "Attached file",
-          attachments: [{ id: "att_rev", name: "shot.png", shared: true, url: "/api/stream/attachments/att_rev" }],
+          attachments: [
+            {
+              id: "att_rev",
+              name: "shot.png",
+              mimeType: "image/png",
+              kind: "image",
+              shared: true,
+              url: "/api/stream/attachments/att_rev",
+            },
+          ],
         },
         redactions: { count: 0, categories: [] },
       }),
@@ -1946,6 +2022,11 @@ describe("Web UI Hardening regressions", () => {
     // Single trailing whitespace after hashes did not match base regex (.+? requires >= 1 char after [ \t]+)
     expect(renderSafeMarkdown("# ")).toBe('<div class="md-body"><p># </p></div>');
     expect(renderSafeMarkdown("## ")).toBe('<div class="md-body"><p>## </p></div>');
+    // Unicode line separators (U+2028 / U+2029) are excluded by JS RegExp `.` and must render as paragraphs, not headings
+    expect(renderSafeMarkdown("# first\u2028second")).toBe('<div class="md-body"><p># first\u2028second</p></div>');
+    expect(renderSafeMarkdown("# first\u2029second")).toBe('<div class="md-body"><p># first\u2029second</p></div>');
+    expect(renderSafeMarkdown("## \u2028")).toBe('<div class="md-body"><p>## \u2028</p></div>');
+    expect(renderSafeMarkdown("### title\u2029###")).toBe('<div class="md-body"><p>### title\u2029###</p></div>');
     const headingSpacesAdversarial = "#" + " ".repeat(99995);
     const t4 = performance.now();
     const hSpacesOut = renderSafeMarkdown(headingSpacesAdversarial);
@@ -2220,7 +2301,7 @@ describe("Web UI Hardening regressions", () => {
       seq: idx + 1,
       kind: "activity",
       ts: 1000 + idx,
-      payload: { toolName: "bash", summary: `Step ${idx + 1}`, rawStdout: `SYNTHETIC_LEAKED_STDOUT_${idx + 1}` },
+      payload: { toolName: "bash", summary: `Step ${idx + 1}`, rawStdout: `SYNTHETIC_LEAKED_STDOUT_${idx + 1}`, suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     }));
     const page1Restricted = Array.from({ length: 500 }, (_, idx) => ({
@@ -2362,7 +2443,7 @@ describe("Web UI Hardening regressions", () => {
                   seq: 1,
                   kind: "activity",
                   ts: 1001,
-                  payload: { toolName: "bash", summary: statusRedacted ? "Redacted [EMAIL]" : "Unredacted" },
+                  payload: { toolName: "bash", summary: statusRedacted ? "Redacted [EMAIL]" : "Unredacted", suppressedFields: [] },
                   redactions: { count: statusRedacted ? 1 : 0, categories: [] },
                 },
               ],
@@ -2385,7 +2466,7 @@ describe("Web UI Hardening regressions", () => {
       seq: 1,
       kind: "activity",
       ts: 1001,
-      payload: { toolName: "bash", summary: "Unredacted", rawStdout: "SYNTHETIC_RAW_BEFORE_TOGGLE" },
+      payload: { toolName: "bash", summary: "Unredacted", rawStdout: "SYNTHETIC_RAW_BEFORE_TOGGLE", suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     });
     expect(resyncEventsFetched).toBe(0);
@@ -2501,8 +2582,8 @@ describe("Web UI Hardening regressions", () => {
           finalPageStarted = true;
           await finalPageHold;
           const allEvents = [
-            { id: "bk_1", seq: 1, kind: "activity", ts: 1001, payload: { toolName: "bash", summary: "Backlog 1" }, redactions: { count: 0, categories: [] } },
-            { id: "bk_2", seq: 2, kind: "activity", ts: 1002, payload: { toolName: "bash", summary: "Backlog 2" }, redactions: { count: 0, categories: [] } },
+            { id: "bk_1", seq: 1, kind: "activity", ts: 1001, payload: { toolName: "bash", summary: "Backlog 1", suppressedFields: [] }, redactions: { count: 0, categories: [] } },
+            { id: "bk_2", seq: 2, kind: "activity", ts: 1002, payload: { toolName: "bash", summary: "Backlog 2", suppressedFields: [] }, redactions: { count: 0, categories: [] } },
           ];
           const events = allEvents.filter((e) => e.seq > afterSeq);
           const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
@@ -2553,7 +2634,7 @@ describe("Web UI Hardening regressions", () => {
       seq: 2,
       kind: "activity",
       ts: 1002,
-      payload: { toolName: "bash", summary: "Backlog 2 SSE dup" },
+      payload: { toolName: "bash", summary: "Backlog 2 SSE dup", suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     });
     emitSse("stream_event", {
@@ -2561,7 +2642,7 @@ describe("Web UI Hardening regressions", () => {
       seq: 3,
       kind: "activity",
       ts: 1003,
-      payload: { toolName: "bash", summary: "Live event during resync", rawStdout: "SYNTHETIC_SHOULD_STRIP" },
+      payload: { toolName: "bash", summary: "Live event during resync", rawStdout: "SYNTHETIC_SHOULD_STRIP", suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     });
     expect(h.api.getState().activeResyncLiveBuffer.length).toBe(2);
@@ -2583,7 +2664,7 @@ describe("Web UI Hardening regressions", () => {
       seq: 4,
       kind: "activity",
       ts: 1004,
-      payload: { toolName: "bash", summary: "After commit" },
+      payload: { toolName: "bash", summary: "After commit", suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     });
     expect(h.api.getState().received.map((e) => e.id)).toEqual(["bk_1", "bk_2", "live_3", "live_4"]);
@@ -2620,8 +2701,8 @@ describe("Web UI Hardening regressions", () => {
               jsonParseStarted = true;
               await jsonParseHold;
               const allEvents = [
-                { id: "jp_1", seq: 1, kind: "activity", ts: 2001, payload: { toolName: "bash", summary: "Backlog 1" }, redactions: { count: 0, categories: [] } },
-                { id: "jp_2", seq: 2, kind: "activity", ts: 2002, payload: { toolName: "bash", summary: "Backlog 2" }, redactions: { count: 0, categories: [] } },
+                { id: "jp_1", seq: 1, kind: "activity", ts: 2001, payload: { toolName: "bash", summary: "Backlog 1", suppressedFields: [] }, redactions: { count: 0, categories: [] } },
+                { id: "jp_2", seq: 2, kind: "activity", ts: 2002, payload: { toolName: "bash", summary: "Backlog 2", suppressedFields: [] }, redactions: { count: 0, categories: [] } },
               ];
               const events = allEvents.filter((e) => e.seq > afterSeq);
               const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
@@ -2666,7 +2747,7 @@ describe("Web UI Hardening regressions", () => {
       seq: 3,
       kind: "activity",
       ts: 2003,
-      payload: { toolName: "bash", summary: "Live during json()", rawStdout: "SYNTHETIC_STRIP_JSON" },
+      payload: { toolName: "bash", summary: "Live during json()", rawStdout: "SYNTHETIC_STRIP_JSON", suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     });
     expect(hJson.api.getState().activeResyncLiveBuffer.length).toBe(1);
@@ -2715,7 +2796,7 @@ describe("Web UI Hardening regressions", () => {
                 seq,
                 kind: "activity",
                 ts: 10000 + seq,
-                payload: { toolName: "bash", summary: `Step ${seq}` },
+                payload: { toolName: "bash", summary: `Step ${seq}`, suppressedFields: [] },
                 redactions: { count: 0, categories: [] },
               };
             });
@@ -3101,24 +3182,45 @@ describe("Web UI Hardening regressions", () => {
     expect(colAfter.transcript).toBeUndefined();
     expect(colAfter.toolLog).toBeUndefined();
 
-    // Client-side defense-in-depth: an event with logsHidden !== false (omitted or true) under includeSubagentLogs=false
-    // must strip BOTH transcript and toolLog (never leaving transcript behind).
-    h.api.addEventDedup({
-      id: "sub_unauth_direct",
-      seq: 99,
-      kind: "subagent_summary",
-      ts: now + 99,
-      payload: {
-        parentEventId: "root_1",
-        childId: "child-unauth",
-        title: "Unauth Worker",
-        status: "done",
-        touchedFiles: [],
-        transcript: "SYNTHETIC_UNAUTH_TRANSCRIPT",
-        toolLog: "SYNTHETIC_UNAUTH_TOOLLOG",
-      },
-      redactions: { count: 0, categories: [] },
-    });
+    // Client-side defense-in-depth: an event omitting required logsHidden is rejected outright,
+    // and an event with logsHidden=true under includeSubagentLogs=false strips BOTH transcript and toolLog.
+    expect(
+      h.api.addEventDedup({
+        id: "sub_unauth_omitted",
+        seq: 98,
+        kind: "subagent_summary",
+        ts: now + 98,
+        payload: {
+          parentEventId: "root_1",
+          childId: "child-unauth",
+          title: "Unauth Worker",
+          status: "done",
+          touchedFiles: [],
+          transcript: "SYNTHETIC_UNAUTH_TRANSCRIPT",
+          toolLog: "SYNTHETIC_UNAUTH_TOOLLOG",
+        },
+        redactions: { count: 0, categories: [] },
+      }),
+    ).toBe(false);
+    expect(
+      h.api.addEventDedup({
+        id: "sub_unauth_direct",
+        seq: 99,
+        kind: "subagent_summary",
+        ts: now + 99,
+        payload: {
+          parentEventId: "root_1",
+          childId: "child-unauth",
+          title: "Unauth Worker",
+          status: "done",
+          touchedFiles: [],
+          logsHidden: true,
+          transcript: "SYNTHETIC_UNAUTH_TRANSCRIPT",
+          toolLog: "SYNTHETIC_UNAUTH_TOOLLOG",
+        },
+        redactions: { count: 0, categories: [] },
+      }),
+    ).toBe(true);
     const unauthPayload = h.api.getState().received.find((e) => e.id === "sub_unauth_direct")!.payload as Record<
       string,
       unknown
@@ -3317,7 +3419,7 @@ describe("Web UI Hardening regressions", () => {
       seq,
       kind: "activity",
       ts: 50_000 + seq,
-      payload: { toolName: "bash", summary: `Overflow event ${seq}`, ...extraPayload },
+      payload: { toolName: "bash", summary: `Overflow event ${seq}`, suppressedFields: [], ...extraPayload },
       redactions: { count: 0, categories: [] },
     });
 
@@ -3695,6 +3797,7 @@ describe("Web UI Hardening regressions", () => {
                 ts: 1000,
                 payload: withLogs
                   ? {
+                      parentEventId: "root_p1",
                       childId: "child_p1",
                       title: "Paged child",
                       status: "running",
@@ -3705,6 +3808,7 @@ describe("Web UI Hardening regressions", () => {
                       toolLog: "SYNTHETIC_PAGED_BOOT_TOOLLOG",
                     }
                   : {
+                      parentEventId: "root_p1",
                       childId: "child_p1",
                       title: "Paged child",
                       status: "running",
@@ -3719,7 +3823,7 @@ describe("Web UI Hardening regressions", () => {
                 seq: i + 1,
                 kind: "activity",
                 ts: 1000 + i,
-                payload: { toolName: "bash", summary: `Item ${i + 1}` },
+                payload: { toolName: "bash", summary: `Item ${i + 1}`, suppressedFields: [] },
                 redactions: { count: 0, categories: [] },
               },
         );
@@ -3729,7 +3833,7 @@ describe("Web UI Hardening regressions", () => {
           seq: 501,
           kind: "activity",
           ts: 2000,
-          payload: { toolName: "bash", summary: "Item 501" },
+          payload: { toolName: "bash", summary: "Item 501", suppressedFields: [] },
           redactions: { count: 0, categories: [] },
         },
       ];
@@ -4240,7 +4344,7 @@ describe("Web UI Hardening regressions", () => {
       seq: 60,
       kind: "chat",
       ts: Date.now(),
-      payload: { role: "assistant", text: "Confirmed rev-2 live event" },
+      payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Confirmed rev-2 live event" },
       redactions: { count: 0, categories: [] },
     });
     expect(h.api.getState().received.find((e) => e.id === "live_rev2_ok")).toBeDefined();
@@ -4254,7 +4358,7 @@ describe("Web UI Hardening regressions", () => {
       seq,
       kind: "activity",
       ts: 60_000 + seq,
-      payload: { toolName: "bash", summary: `Burst event ${seq}`, ...extraPayload },
+      payload: { toolName: "bash", summary: `Burst event ${seq}`, suppressedFields: [], ...extraPayload },
       redactions: { count: 0, categories: [] },
     });
 
@@ -4458,7 +4562,7 @@ describe("Web UI Hardening regressions", () => {
                   seq: 2,
                   kind: "activity",
                   ts: 2002,
-                  payload: { toolName: "bash", summary: "Recent item" },
+                  payload: { toolName: "bash", summary: "Recent item", suppressedFields: [] },
                   redactions: { count: 0, categories: [] },
                 },
               ]
@@ -4468,7 +4572,11 @@ describe("Web UI Hardening regressions", () => {
                   seq: 1,
                   kind: "chat",
                   ts: 2001,
-                  payload: { role: "assistant", text: "SYNTHETIC_RETAINED_HISTORY_ITEM" },
+                  payload: {
+                    role: "assistant",
+                    speaker: { name: "Assistant", kind: "agent" },
+                    text: "SYNTHETIC_RETAINED_HISTORY_ITEM",
+                  },
                   redactions: { count: 0, categories: [] },
                 },
                 {
@@ -4476,7 +4584,7 @@ describe("Web UI Hardening regressions", () => {
                   seq: 2,
                   kind: "activity",
                   ts: 2002,
-                  payload: { toolName: "bash", summary: "Recent item" },
+                  payload: { toolName: "bash", summary: "Recent item", suppressedFields: [] },
                   redactions: { count: 0, categories: [] },
                 },
               ];
@@ -4579,6 +4687,7 @@ describe("Web UI Hardening regressions", () => {
           payload: {
             toolName: "bash",
             summary: opts?.summaryOverride ?? `Pre-eviction event ${seq}`,
+            suppressedFields: [],
             ...(opts?.rawStdout ? { rawStdout: opts.rawStdout } : {}),
           },
           redactions: { count: 0, categories: [] },
@@ -4751,7 +4860,7 @@ describe("Web UI Hardening regressions", () => {
         seq,
         kind: "activity",
         ts: 70_000 + seq,
-        payload: { toolName: "bash", summary: `Pre-overflow event ${seq}` },
+        payload: { toolName: "bash", summary: `Pre-overflow event ${seq}`, suppressedFields: [] },
         redactions: { count: 0, categories: [] },
       });
 
@@ -5144,7 +5253,7 @@ describe("Web UI Hardening regressions", () => {
             seq,
             kind: "chat",
             ts: 80_000 + seq,
-            payload: { role: "assistant", text: `Mixed chat ${seq}` },
+            payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: `Mixed chat ${seq}` },
             redactions: { count: 0, categories: [] },
           };
         }
@@ -5153,7 +5262,7 @@ describe("Web UI Hardening regressions", () => {
           seq,
           kind: "activity",
           ts: 80_000 + seq,
-          payload: { toolName: "bash", summary: `Mixed activity ${seq}` },
+          payload: { toolName: "bash", summary: `Mixed activity ${seq}`, suppressedFields: [] },
           redactions: { count: 0, categories: [] },
         };
       };
@@ -5620,8 +5729,8 @@ describe("Web UI Hardening regressions", () => {
       const html = renderGuestUiHtml({ shareUrl: "https://example.test/s" });
       let currentRev = 1;
       const initialBacklogEvents: Array<Record<string, unknown>> = [
-        { id: "ev-1", seq: 1, ts: 1001, kind: "chat", payload: { role: "assistant", text: "init-1" } },
-        { id: "ev-2", seq: 2, ts: 1002, kind: "chat", payload: { role: "assistant", text: "init-2" } },
+        { id: "ev-1", seq: 1, ts: 1001, kind: "chat", payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "init-1" } },
+        { id: "ev-2", seq: 2, ts: 1002, kind: "chat", payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "init-2" } },
       ];
       let catchUpServerEvents: Array<Record<string, unknown>> | null = null;
       let holdFirstBacklogPage = false;
@@ -5708,10 +5817,10 @@ describe("Web UI Hardening regressions", () => {
       for (let seq = 3; seq <= 1004; seq += 1) {
         const ev =
           seq === 1002
-            ? { id: "shared-rec", seq: 1002, ts: 2002, kind: "chat", payload: { role: "assistant", text: "v1" } }
+            ? { id: "shared-rec", seq: 1002, ts: 2002, kind: "chat", payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "v1" } }
             : seq === 1004
-              ? { id: "shared-rec", seq: 1004, ts: 2004, kind: "chat", payload: { role: "assistant", text: "v2" } }
-              : { id: `ev-${seq}`, seq, ts: 1000 + seq, kind: "chat", payload: { role: "assistant", text: `m-${seq}` } };
+              ? { id: "shared-rec", seq: 1004, ts: 2004, kind: "chat", payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "v2" } }
+              : { id: `ev-${seq}`, seq, ts: 1000 + seq, kind: "chat", payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: `m-${seq}` } };
         emittedBurst.push(ev);
         emitSse("stream_event", ev);
       }
@@ -5763,7 +5872,7 @@ describe("Web UI Hardening regressions", () => {
             seq,
             ts: 1000 + seq,
             kind: "chat",
-            payload: { role: "assistant", text: `chat-${seq}` },
+            payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: `chat-${seq}` },
           };
         }
         if (mod === 1) {
@@ -5902,7 +6011,7 @@ describe("Web UI Hardening regressions", () => {
         seq,
         kind: "activity",
         ts: 95_000 + seq,
-        payload: { toolName: "bash", summary: `Pre-gap activity ${seq}` },
+        payload: { toolName: "bash", summary: `Pre-gap activity ${seq}`, suppressedFields: [] },
         redactions: { count: 0, categories: [] },
       });
 
@@ -6038,7 +6147,7 @@ describe("Web UI Hardening regressions", () => {
             seq,
             kind: "chat",
             ts: 100_000 + seq,
-            payload: { role: "assistant", text: `Hidden chat ${seq}` },
+            payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: `Hidden chat ${seq}` },
             redactions: { count: 0, categories: [] },
           };
         }
@@ -6047,7 +6156,7 @@ describe("Web UI Hardening regressions", () => {
           seq,
           kind: "activity",
           ts: 100_000 + seq,
-          payload: { toolName: "bash", summary: `Activity ${seq}` },
+          payload: { toolName: "bash", summary: `Activity ${seq}`, suppressedFields: [] },
           redactions: { count: 0, categories: [] },
         };
       };
@@ -6475,7 +6584,7 @@ describe("Web UI Hardening regressions", () => {
       seq: i + 1,
       kind: "activity",
       ts: 10_000 + i + 1,
-      payload: { toolName: "bash", summary: `Page 1 step ${i + 1}` },
+      payload: { toolName: "bash", summary: `Page 1 step ${i + 1}`, suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     }));
     const page2Events = [501, 502, 503, 504].map((seq) => ({
@@ -6483,7 +6592,7 @@ describe("Web UI Hardening regressions", () => {
       seq,
       kind: "activity",
       ts: 10_000 + seq,
-      payload: { toolName: "bash", summary: `Page 2 step ${seq}` },
+      payload: { toolName: "bash", summary: `Page 2 step ${seq}`, suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     }));
 
@@ -6954,7 +7063,7 @@ describe("Web UI Hardening regressions", () => {
       seq: i + 1,
       kind: "activity",
       ts: 20_000 + i + 1,
-      payload: { toolName: "bash", summary: `Page 1 step ${i + 1}` },
+      payload: { toolName: "bash", summary: `Page 1 step ${i + 1}`, suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     }));
     const page2Events = [501, 502, 503, 504].map((seq) => ({
@@ -6962,7 +7071,7 @@ describe("Web UI Hardening regressions", () => {
       seq,
       kind: "activity",
       ts: 20_000 + seq,
-      payload: { toolName: "bash", summary: `Page 2 step ${seq}` },
+      payload: { toolName: "bash", summary: `Page 2 step ${seq}`, suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     }));
 
@@ -7351,7 +7460,7 @@ describe("Web UI Hardening regressions", () => {
       seq,
       kind: "activity",
       ts: 30_000 + seq,
-      payload: { toolName: "bash", summary: `Step ${seq}` },
+      payload: { toolName: "bash", summary: `Step ${seq}`, suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     });
     const page1Events = Array.from({ length: 500 }, (_, i) => makeEv(i + 1));
@@ -7612,7 +7721,7 @@ describe("Web UI Hardening regressions", () => {
       seq,
       kind: "activity",
       ts: 40_000 + seq,
-      payload: { toolName: "bash", summary: `Step ${seq}` },
+      payload: { toolName: "bash", summary: `Step ${seq}`, suppressedFields: [] },
       redactions: { count: 0, categories: [] },
       ...extra,
     });
@@ -8078,6 +8187,39 @@ describe("Web UI Hardening regressions", () => {
         },
       },
       {
+        label: "activity row with only { summary: 'build' } missing toolName and suppressedFields (Astra R16 Finding 2)",
+        badRow: {
+          id: "r16_partial_activity_summary_only",
+          seq: 2,
+          kind: "activity",
+          ts: 50_002,
+          payload: { summary: "build" },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "activity row missing suppressedFields",
+        badRow: {
+          id: "r16_partial_activity_no_suppressed",
+          seq: 2,
+          kind: "activity",
+          ts: 50_002,
+          payload: { toolName: "bash", summary: "build" },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "activity row with invalid suppressedFields enum value",
+        badRow: {
+          id: "r16_activity_bad_suppressed_enum",
+          seq: 2,
+          kind: "activity",
+          ts: 50_002,
+          payload: { toolName: "bash", summary: "build", suppressedFields: ["bogusField"] },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
         label: "file_change row with empty payload: {}",
         badRow: {
           id: "r14_empty_fc",
@@ -8089,6 +8231,28 @@ describe("Web UI Hardening regressions", () => {
         },
       },
       {
+        label: "file_change row missing suppressedFields",
+        badRow: {
+          id: "r16_fc_missing_suppressed",
+          seq: 2,
+          kind: "file_change",
+          ts: 50_002,
+          payload: { filePath: "src/app.ts", changeType: "modify" },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "file_change row with invalid suppressedFields enum value (rawStdout not allowed on file_change)",
+        badRow: {
+          id: "r16_fc_bad_suppressed_enum",
+          seq: 2,
+          kind: "file_change",
+          ts: 50_002,
+          payload: { filePath: "src/app.ts", changeType: "modify", suppressedFields: ["rawStdout"] },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
         label: "subagent_summary row with empty payload: {}",
         badRow: {
           id: "r14_empty_sub",
@@ -8096,6 +8260,124 @@ describe("Web UI Hardening regressions", () => {
           kind: "subagent_summary",
           ts: 50_002,
           payload: {},
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary row with { title: 'Worker', status: 'typo' } (Astra R16 Finding 2)",
+        badRow: {
+          id: "r16_sub_typo_partial",
+          seq: 2,
+          kind: "subagent_summary",
+          ts: 50_002,
+          payload: { title: "Worker", status: "typo" },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary row with all required fields except invalid status enum 'typo'",
+        badRow: {
+          id: "r16_sub_typo_full",
+          seq: 2,
+          kind: "subagent_summary",
+          ts: 50_002,
+          payload: {
+            parentEventId: "ev_1",
+            childId: "sub_2",
+            title: "Worker",
+            status: "typo",
+            touchedFiles: [],
+            logsHidden: true,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary row missing parentEventId",
+        badRow: {
+          id: "r16_sub_no_parent",
+          seq: 2,
+          kind: "subagent_summary",
+          ts: 50_002,
+          payload: {
+            childId: "sub_2",
+            title: "Worker",
+            status: "running",
+            touchedFiles: [],
+            logsHidden: true,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary row missing touchedFiles",
+        badRow: {
+          id: "r16_sub_no_touched",
+          seq: 2,
+          kind: "subagent_summary",
+          ts: 50_002,
+          payload: {
+            parentEventId: "ev_1",
+            childId: "sub_2",
+            title: "Worker",
+            status: "done",
+            logsHidden: true,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary row missing logsHidden",
+        badRow: {
+          id: "r16_sub_no_logs_hidden",
+          seq: 2,
+          kind: "subagent_summary",
+          ts: 50_002,
+          payload: {
+            parentEventId: "ev_1",
+            childId: "sub_2",
+            title: "Worker",
+            status: "done",
+            touchedFiles: [],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row missing required speaker object",
+        badRow: {
+          id: "r16_chat_no_speaker",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: { role: "assistant", text: "Missing speaker" },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with invalid speaker.kind enum",
+        badRow: {
+          id: "r16_chat_bad_speaker_kind",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: { role: "assistant", speaker: { name: "Bot", kind: "alien" }, text: "Bad speaker kind" },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with attachment missing required mimeType/kind/shared",
+        badRow: {
+          id: "r16_chat_partial_att",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            speaker: { name: "Assistant", kind: "agent" },
+            text: "Partial attachment",
+            attachments: [{ id: "att_partial", name: "a.png" }],
+          },
           redactions: { count: 0, categories: [] },
         },
       },
@@ -8642,6 +8924,7 @@ describe("Web UI Hardening regressions", () => {
         ts: 60_002,
         payload: {
           role: "assistant",
+          speaker: { name: "Assistant", kind: "agent" },
           text: "Clean shared image",
           attachments: [validAtt],
         },
@@ -8692,6 +8975,7 @@ describe("Web UI Hardening regressions", () => {
       ts: 70_001,
       payload: {
         role: "assistant",
+        speaker: { name: "Assistant", kind: "agent" },
         text: "Updated src/app.ts cleanly",
         summary: nullProtoPoison,
         command: plainPoison,
@@ -8707,6 +8991,7 @@ describe("Web UI Hardening regressions", () => {
       ts: 70_002,
       payload: {
         role: "user",
+        speaker: { name: "User", kind: "human" },
         text: "Unrelated question",
         summary: plainPoison,
         command: nullProtoPoison,
@@ -8888,7 +9173,7 @@ describe("Web UI Hardening regressions", () => {
       seq,
       kind: "chat",
       ts: 60_000 + seq,
-      payload: { role: "assistant", text: `Recovered event ${seq}` },
+      payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: `Recovered event ${seq}` },
       redactions: { count: 0, categories: [] },
     });
 
@@ -9089,5 +9374,411 @@ describe("Web UI Hardening regressions", () => {
       expect(h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared), teardownEvent).toHaveLength(0);
       expect(h.scheduledTimeouts.filter((t) => t.ms === 50 && !t.cleared), teardownEvent).toHaveLength(0);
     }
+  });
+
+  test("Astra R16-1: 403 terminal poll response with stalling /api/info (headers or body) is bounded by deadline, releases pollInFlight, settles stopped state, and aborts on teardown", async () => {
+    // Part A: /api/stream/events returns 403 ("Approved guest token required") and /api/info stalls on headers or body.
+    // Both the info deadline (10000ms) and the active poll deadline (30000ms) abort /api/info, settle stopped state, and release pollInFlight.
+    for (const stallMode of ["hanging_headers", "hanging_body"] as const) {
+      for (const triggerTimer of ["info_deadline", "poll_deadline"] as const) {
+        const label = `${stallMode}:${triggerTimer}`;
+        let infoSignal: AbortSignal | undefined;
+        let infoCalls = 0;
+
+        const h = createGuestHarness({
+          fetchImpl: async (url, init) => {
+            if (url === "/api/stream/status") {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  state: "active",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                  activeFiles: [],
+                }),
+              };
+            }
+            if (url === "/api/info") {
+              infoCalls += 1;
+              infoSignal = init?.signal ?? undefined;
+              if (stallMode === "hanging_headers") {
+                return await new Promise(() => {});
+              }
+              return {
+                ok: true,
+                status: 200,
+                json: () => new Promise(() => {}),
+              };
+            }
+            if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+              return {
+                ok: false,
+                status: 403,
+                json: async () => ({ error: "Approved guest token required" }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [],
+                nextCursor: 0,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          },
+        });
+
+        h.api.setGuestAuth("g_r16_term", "tok_r16_term");
+        h.api.enterLive();
+        await new Promise((r) => setTimeout(r, 15));
+        h.api.setSseErrored(true);
+        h.scheduledTimeouts.length = 0;
+
+        const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
+        expect(pollInterval, label).toBeDefined();
+
+        pollInterval!.fn();
+        for (let i = 0; i < 20 && infoCalls < 1; i += 1) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        expect(infoCalls, label).toBe(1);
+        expect(h.api.getState().pollInFlight, label).toBe(true);
+        expect(infoSignal, label).toBeDefined();
+        expect(infoSignal!.aborted, label).toBe(false);
+
+        const targetMs = triggerTimer === "info_deadline" ? 10000 : 30000;
+        const deadlineTimers = h.scheduledTimeouts.filter((t) => t.ms === targetMs && !t.cleared);
+        expect(deadlineTimers, label).toHaveLength(1);
+        deadlineTimers[0]!.cleared = true;
+        deadlineTimers[0]!.fn();
+        await new Promise((r) => setTimeout(r, 15));
+
+        expect(infoSignal!.aborted, label).toBe(true);
+        expect(h.api.getState().streamState, label).toBe("stopped");
+        expect(h.getEl("g-wait").textContent, label).toBe("切断されました");
+        expect(h.api.getState().pollInFlight, label).toBe(false);
+        expect(h.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared), label).toHaveLength(0);
+      }
+    }
+
+    // Part B: Page teardown (pagehide and beforeunload) aborts an in-flight terminal /api/info lookup and releases pollInFlight
+    for (const teardownEvent of ["pagehide", "beforeunload"] as const) {
+      let infoSignal: AbortSignal | undefined;
+      let infoCalls = 0;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url, init) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url === "/api/info") {
+            infoCalls += 1;
+            infoSignal = init?.signal ?? undefined;
+            return await new Promise(() => {});
+          }
+          if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+            return {
+              ok: false,
+              status: 403,
+              json: async () => ({ error: "Approved guest token required" }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: 0,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        },
+      });
+
+      h.api.setGuestAuth("g_r16_td", "tok_r16_td");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 15));
+      h.api.setSseErrored(true);
+      h.scheduledTimeouts.length = 0;
+
+      const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
+      expect(pollInterval, teardownEvent).toBeDefined();
+      pollInterval!.fn();
+      for (let i = 0; i < 20 && infoCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(h.api.getState().pollInFlight, teardownEvent).toBe(true);
+      expect(infoSignal!.aborted, teardownEvent).toBe(false);
+
+      h.dispatchWinEvent(teardownEvent);
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(infoSignal!.aborted, teardownEvent).toBe(true);
+      expect(h.api.getState().pollInFlight, teardownEvent).toBe(false);
+      expect(h.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared), teardownEvent).toHaveLength(0);
+    }
+  });
+
+  test("Astra R16-2: isValidStreamEventsPage rejects one-row cursor-0 partial/invalid-enum projected rows and accepts all valid server-emitted ProjectedStreamEvent kinds", () => {
+    const h = createGuestHarness({
+      fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+    });
+
+    // Exact Astra repros: one-row page at cursor 0 with nextCursor: 1
+    expect(
+      h.api.isValidStreamEventsPage(
+        {
+          events: [{ id: "a1", seq: 1, ts: 1000, kind: "activity", payload: { summary: "build" } }],
+          nextCursor: 1,
+        },
+        0,
+      ),
+    ).toBe(false);
+    expect(
+      h.api.isValidStreamEventsPage(
+        {
+          events: [{ id: "s1", seq: 1, ts: 1000, kind: "subagent_summary", payload: { title: "Worker", status: "typo" } }],
+          nextCursor: 1,
+        },
+        0,
+      ),
+    ).toBe(false);
+
+    // Positive control: real SharedStreamSession projected events across all 5 kinds MUST pass validation
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat", attachmentPolicy: "auto_share" },
+    });
+    const guest = session.knock({ guestName: "SchemaCheckGuest" });
+    const now = Date.now();
+    session.ingest({ id: "g1", ts: now, kind: "goal_update", goal: "Verify schema" });
+    session.ingest({ id: "t1", ts: now + 1, kind: "tool_call", toolName: "Read", summary: "" });
+    session.ingest({ id: "f1", ts: now + 2, kind: "file_change", filePath: "src/app.ts", changeType: "modify" });
+    session.ingest({
+      id: "m1",
+      ts: now + 3,
+      kind: "message",
+      role: "assistant",
+      text: "Here is the file",
+      attachments: [
+        {
+          id: "raw-att-1",
+          name: "diagram.png",
+          mimeType: "image/png",
+          kind: "image",
+          dataBase64: Buffer.from("synthetic-png").toString("base64"),
+        },
+      ],
+    });
+    session.ingest({
+      id: "sub1",
+      ts: now + 4,
+      kind: "subagent_event",
+      parentEventId: "t1",
+      childId: "child-1",
+      title: "Worker",
+      status: "done",
+      touchedFiles: ["src/app.ts"],
+    });
+
+    const projected = session.getRecentEventsForGuest(guest.guestId, { afterSeq: 0, limit: 50, direction: "forward" });
+    expect(projected.map((e) => e.kind)).toEqual([
+      "goal_update",
+      "activity",
+      "file_change",
+      "chat",
+      "subagent_summary",
+    ]);
+    expect(
+      h.api.isValidStreamEventsPage(
+        {
+          events: projected,
+          nextCursor: projected[projected.length - 1]!.seq,
+        },
+        0,
+      ),
+    ).toBe(true);
+  });
+
+  test("Astra R16-3: older overlapping fetchSessions response carrying pin A cannot roll back rotated pin B, snapshotId, or history preview", async () => {
+    const html = renderLauncherPickerHtml({
+      bootstrapMode: true,
+      workspaceName: "sessions-race-ws",
+      tunnelAvailable: false,
+    });
+
+    const sharedIdentity = "ident_same_inode_r16";
+    const makeSession = (pin: string) => ({
+      id: "sess_1",
+      pin,
+      identityHash: sharedIdentity,
+      agent: "claude",
+      title: "Synthetic Session",
+      workspaceMatch: true,
+      matchesWorkspace: true,
+      updatedAt: Date.now(),
+    });
+
+    let sessionsCallIndex = 0;
+    let olderSignal: AbortSignal | undefined;
+    let resolveOlderSessions: ((val: { ok: boolean; status: number; json: () => Promise<unknown> }) => void) | null = null;
+    let newerSignal: AbortSignal | undefined;
+    let resolveNewerSessions: ((val: { ok: boolean; status: number; json: () => Promise<unknown> }) => void) | null = null;
+
+    const h = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_r16_3",
+      useFakeTimeouts: true,
+      fetchImpl: async (url, init) => {
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sessionBearer: "bearer_r16_3",
+              expiresAt: Date.now() + 600_000,
+            }),
+          };
+        }
+        if (url === "/api/launcher/active") {
+          return { ok: true, status: 200, json: async () => ({ active: false }) };
+        }
+        if (url === "/api/launcher/consents") {
+          return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+        }
+        if (url === "/api/launcher/preview") {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as { pin?: string };
+          expect(parsed.pin).toBe("pin_B");
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              previewId: "prev_for_pin_B",
+              totalEvents: 5,
+              redactionCount: 0,
+              redactionCategories: [],
+              samples: [],
+            }),
+          };
+        }
+        if (url === "/api/launcher/sessions") {
+          sessionsCallIndex += 1;
+          if (sessionsCallIndex === 1) {
+            // Initial bootstrap load pins pin_A
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                snapshotId: "snap-init",
+                focus: "pin:pin_A",
+                ambiguous: false,
+                sessions: [makeSession("pin_A")],
+              }),
+            };
+          }
+          if (sessionsCallIndex === 2) {
+            // Older overlapping refresh (will resolve SECOND with stale pin_A)
+            olderSignal = init?.signal ?? undefined;
+            return await new Promise((resolve) => {
+              resolveOlderSessions = resolve;
+            });
+          }
+          if (sessionsCallIndex === 3) {
+            // Newer overlapping refresh (will resolve FIRST with rotated pin_B)
+            newerSignal = init?.signal ?? undefined;
+            return await new Promise((resolve) => {
+              resolveNewerSessions = resolve;
+            });
+          }
+          return { ok: true, status: 200, json: async () => ({ snapshotId: "snap-extra", sessions: [] }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    for (let i = 0; i < 20 && sessionsCallIndex < 1; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(h.api.getState().authState).toBe("ready");
+    expect(h.api.getState().pinnedSessionObj?.pin).toBe("pin_A");
+    expect(h.api.getState().currentSnapshotId).toBe("snap-init");
+
+    // 1. Start older periodic fetchSessions (call #2)
+    const olderPromise = h.api.fetchSessions();
+    for (let i = 0; i < 20 && !resolveOlderSessions; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(olderSignal).toBeDefined();
+    expect(olderSignal!.aborted).toBe(false);
+
+    // 2. Manual refresh starts newer fetchSessions (call #3) -> supersedes & aborts call #2
+    const newerPromise = h.api.fetchSessions();
+    for (let i = 0; i < 20 && !resolveNewerSessions; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(olderSignal!.aborted).toBe(true);
+    expect(newerSignal!.aborted).toBe(false);
+    expect(await olderPromise).toBe(false);
+
+    // 3. Newer response resolves FIRST carrying rotated pin_B and snap-B
+    resolveNewerSessions!({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        snapshotId: "snap-B",
+        focus: "pin:pin_B",
+        ambiguous: false,
+        sessions: [makeSession("pin_B")],
+      }),
+    });
+    expect(await newerPromise).toBe(true);
+    expect(h.api.getState().pinnedSessionObj?.pin).toBe("pin_B");
+    expect(h.api.getState().currentSnapshotId).toBe("snap-B");
+
+    // 4. Obtain history preview for pin_B
+    await h.api.requestHistoryPreview();
+    expect(h.api.getState().approvedPreviewId).toBe("prev_for_pin_B");
+    expect(h.api.getState().previewData).not.toBeNull();
+
+    // 5. Older response finally resolves SECOND carrying stale pin_A and snap-A -> MUST be ignored!
+    resolveOlderSessions!({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        snapshotId: "snap-A",
+        focus: "pin:pin_A",
+        ambiguous: false,
+        sessions: [makeSession("pin_A")],
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(h.api.getState().authState).toBe("ready");
+    expect(h.api.getState().pinnedSessionObj?.pin).toBe("pin_B");
+    expect(h.api.getState().currentSnapshotId).toBe("snap-B");
+    expect(h.api.getState().approvedPreviewId).toBe("prev_for_pin_B");
+    expect(h.api.getState().previewData).not.toBeNull();
+    expect(h.getEl("banner").textContent).toBe("");
   });
 });
