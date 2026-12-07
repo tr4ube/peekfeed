@@ -9,8 +9,19 @@ const URL_AUTHORITY_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s"<>`\x00-\x1f\
 // while leaving normal host:port and IPv6 literals intact.
 const INCOMPLETE_URL_CREDENTIALS_RE =
   /([a-z][a-z0-9+.-]*:\/\/)(?!\[REDACTED:CREDENTIALS\])(?!\[[0-9a-f:.]+\](?::\d+)?(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#@:]*:(?!\d+(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#]*/gi;
-const SECRET_KEY_ONLY_LINE_RE =
-  /(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)[ \t]*[:=][ \t]*$/i;
+const SECRET_KEY_CORE =
+  "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
+const SECRET_KEY_ONLY_LINE_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(?:#.*)?$`,
+  "i",
+);
+const YAML_BLOCK_SCALAR_SECRET_RE = new RegExp(
+  `^(([ \\t]*(?:-[ \\t]+)?)(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*:[ \\t]*)(?:(?:![^\\s]*|&[^\\s]+)[ \\t]+)*[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?[ \\t]*(?:#.*)?$`,
+  "i",
+);
+const LEADING_INDENT_RE = /^([ \t]*)/;
+const LEADING_KEY_PREFIX_RE = /^([ \t]*(?:-[ \t]+)?)/;
+const BLANK_LINE_RE = /^[ \t]*$/;
 const PRIVATE_KEY_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const PRIVATE_KEY_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
 const SINGLE_QUOTE_PREFIX_BOUNDARY_RE = /[=:(\[{,]$/;
@@ -43,6 +54,14 @@ function sanitizeDiagnosticLine(line: string): string {
   }).text;
 }
 
+function measureIndent(prefix: string): number {
+  let cols = 0;
+  for (let i = 0; i < prefix.length; i += 1) {
+    cols += prefix[i] === "\t" ? 4 - (cols % 4) : 1;
+  }
+  return cols;
+}
+
 function createDiagnosticLogBuffer() {
   const sanitizedLines: string[] = [];
   let sanitizedChars = 0;
@@ -50,7 +69,8 @@ function createDiagnosticLogBuffer() {
   let discardLineUntilNewline = false;
   let pendingCr = false;
   let inPrivateKeyBlock = false;
-  let pendingSecretKeyLine: string | null = null;
+  let yamlSecretBlockIndent: number | null = null;
+  let pendingSecretKeyIndent: number | null = null;
 
   const pushSanitizedLine = (cleanLine: string) => {
     let entry = cleanLine;
@@ -68,25 +88,31 @@ function createDiagnosticLogBuffer() {
     }
   };
 
-  const processLine = (rawLine: string, mutateState: boolean): string | null => {
+  const processLine = (rawLine: string): string | null => {
     let line = rawLine;
-    let privKey = inPrivateKeyBlock;
-    let prevSecretKey = pendingSecretKeyLine;
 
-    if (privKey) {
+    if (inPrivateKeyBlock) {
       const endMatch = PRIVATE_KEY_END_RE.exec(line);
       if (!endMatch) {
         return null;
       }
-      privKey = false;
+      inPrivateKeyBlock = false;
+      pendingSecretKeyIndent = null;
       line = line.slice(endMatch.index + endMatch[0].length);
       if (!line) {
-        if (mutateState) {
-          inPrivateKeyBlock = false;
-          pendingSecretKeyLine = null;
-        }
         return null;
       }
+    }
+
+    if (yamlSecretBlockIndent !== null) {
+      if (BLANK_LINE_RE.test(line)) {
+        return null;
+      }
+      const lineIndent = measureIndent(LEADING_INDENT_RE.exec(line)?.[1] ?? "");
+      if (lineIndent > yamlSecretBlockIndent) {
+        return null;
+      }
+      yamlSecretBlockIndent = null;
     }
 
     const beginMatch = PRIVATE_KEY_BEGIN_RE.exec(line);
@@ -95,29 +121,33 @@ function createDiagnosticLogBuffer() {
       if (!PRIVATE_KEY_END_RE.test(afterBegin)) {
         const prefix = line.slice(0, beginMatch.index);
         const sanitizedPrefix = prefix ? sanitizeDiagnosticLine(prefix) : "";
-        if (mutateState) {
-          inPrivateKeyBlock = true;
-          pendingSecretKeyLine = null;
-        }
+        inPrivateKeyBlock = true;
+        pendingSecretKeyIndent = null;
         return `${sanitizedPrefix}[REDACTED:PRIVATE_KEY]`;
       }
     }
 
-    let sanitized: string;
-    if (prevSecretKey !== null && /^[ \t]+\S/.test(line)) {
-      // Redact YAML-style multiline `password:\n  value` records intact before truncation.
-      const combined = sanitizeDiagnosticLine(`${prevSecretKey}\n${line}`);
-      const nlIdx = combined.indexOf("\n");
-      sanitized = nlIdx === -1 ? combined : combined.slice(nlIdx + 1);
-      prevSecretKey = null;
-    } else {
-      sanitized = sanitizeDiagnosticLine(line);
-      prevSecretKey = SECRET_KEY_ONLY_LINE_RE.test(line) ? line : null;
+    const yamlBlockMatch = YAML_BLOCK_SCALAR_SECRET_RE.exec(line);
+    if (yamlBlockMatch) {
+      pendingSecretKeyIndent = null;
+      yamlSecretBlockIndent = measureIndent(yamlBlockMatch[2] ?? "");
+      const sanitizedPrefix = sanitizeDiagnosticLine(yamlBlockMatch[1]!);
+      return `${sanitizedPrefix}[REDACTED:SECRET]`;
     }
 
-    if (mutateState) {
-      inPrivateKeyBlock = privKey;
-      pendingSecretKeyLine = prevSecretKey;
+    if (pendingSecretKeyIndent !== null) {
+      if (!BLANK_LINE_RE.test(line)) {
+        const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+        if (measureIndent(leadingWs) > pendingSecretKeyIndent) {
+          return `${leadingWs}[REDACTED:SECRET]`;
+        }
+      }
+      pendingSecretKeyIndent = null;
+    }
+
+    const sanitized = sanitizeDiagnosticLine(line);
+    if (SECRET_KEY_ONLY_LINE_RE.test(line)) {
+      pendingSecretKeyIndent = measureIndent(LEADING_KEY_PREFIX_RE.exec(line)?.[1] ?? "");
     }
     return sanitized;
   };
@@ -126,14 +156,54 @@ function createDiagnosticLogBuffer() {
     if (discardLineUntilNewline) {
       discardLineUntilNewline = false;
       pendingLine = "";
-      pendingSecretKeyLine = null;
       return;
     }
     const line = pendingLine;
     pendingLine = "";
-    const sanitized = processLine(line, true);
+    const sanitized = processLine(line);
     if (sanitized !== null) {
       pushSanitizedLine(sanitized);
+    }
+  };
+
+  const handleOversizedPendingLine = () => {
+    const line = pendingLine;
+    pendingLine = "";
+    discardLineUntilNewline = true;
+
+    if (inPrivateKeyBlock) {
+      return;
+    }
+    if (yamlSecretBlockIndent !== null) {
+      if (!BLANK_LINE_RE.test(line)) {
+        const lineIndent = measureIndent(LEADING_INDENT_RE.exec(line)?.[1] ?? "");
+        if (lineIndent <= yamlSecretBlockIndent) {
+          yamlSecretBlockIndent = null;
+        } else {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+    if (PRIVATE_KEY_BEGIN_RE.test(line) && !PRIVATE_KEY_END_RE.test(line)) {
+      inPrivateKeyBlock = true;
+      pendingSecretKeyIndent = null;
+      return;
+    }
+    const yamlBlockMatch = YAML_BLOCK_SCALAR_SECRET_RE.exec(line);
+    if (yamlBlockMatch) {
+      yamlSecretBlockIndent = measureIndent(yamlBlockMatch[2] ?? "");
+      pendingSecretKeyIndent = null;
+      return;
+    }
+    if (pendingSecretKeyIndent !== null) {
+      if (
+        BLANK_LINE_RE.test(line) ||
+        measureIndent(LEADING_INDENT_RE.exec(line)?.[1] ?? "") <= pendingSecretKeyIndent
+      ) {
+        pendingSecretKeyIndent = null;
+      }
     }
   };
 
@@ -160,35 +230,14 @@ function createDiagnosticLogBuffer() {
         pendingLine += ch;
         if (pendingLine.length > MAX_PENDING_LOG_LINE_CHARS) {
           // Drop the entire oversized unredacted line rather than slicing into a secret key or URL.
-          discardLineUntilNewline = true;
-          pendingLine = "";
+          handleOversizedPendingLine();
         }
       }
     },
-    flushEnd() {
-      if (pendingLine.length > 0 || discardLineUntilNewline) {
-        commitPendingLine();
-      }
-    },
-    getSanitized(includeUnfinishedLine: boolean): string {
-      if (!includeUnfinishedLine || discardLineUntilNewline || pendingLine.length === 0) {
-        return sanitizedLines.join("\n");
-      }
-      const sanitizedTail = processLine(pendingLine, false);
-      if (sanitizedTail === null) {
-        return sanitizedLines.join("\n");
-      }
-      const combined = sanitizedLines.length > 0 ? [...sanitizedLines, sanitizedTail] : [sanitizedTail];
-      let total =
-        combined.reduce((sum, l) => sum + l.length, 0) + Math.max(0, combined.length - 1);
-      while (total > MAX_DIAGNOSTIC_LOG_CHARS && combined.length > 1) {
-        const removed = combined.shift()!;
-        total -= removed.length + 1;
-      }
-      if (combined.length === 1 && combined[0]!.length > MAX_DIAGNOSTIC_LOG_CHARS) {
-        return combined[0]!.slice(-MAX_DIAGNOSTIC_LOG_CHARS);
-      }
-      return combined.join("\n");
+    getSanitized(): string {
+      // Only return completed (newline-terminated) lines; never flush unfinished trailing lines
+      // that may have been cut off mid-credential or mid-JSON string.
+      return sanitizedLines.join("\n");
     },
   };
 }
@@ -380,6 +429,13 @@ function destroyStdio(child: ChildProcess): void {
 export interface TerminateOptions {
   isWindows?: boolean;
   taskkill?: (pid: number) => Promise<TaskkillResult>;
+  /**
+   * True (default) when `child` is a shell wrapper (`shell: true`) that may have spawned
+   * descendant processes. On Windows, `taskkill /T /F` returning 128 (process not found) only
+   * proves the shell PID is absent — not that its descendants terminated — so teardown fails
+   * closed unless `shellWrapped` is explicitly `false`.
+   */
+  shellWrapped?: boolean;
 }
 
 /** Tears down the tunnel process tree. Rejects if teardown could not be confirmed. */
@@ -390,6 +446,7 @@ export async function terminate(
 ): Promise<void> {
   const isWindows = opts.isWindows ?? IS_WINDOWS;
   const taskkill = opts.taskkill ?? ((p: number) => runTaskkill(p));
+  const shellWrapped = opts.shellWrapped ?? true;
   const pid = child.pid;
   const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
 
@@ -418,10 +475,13 @@ export async function terminate(
           throw new Error(
             `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); fallback only terminated shell leader`,
           );
-        } else if (res.code !== TASKKILL_NOT_FOUND) {
-          // Leader already exited; "not found" (128) means the tree is gone, anything else is real.
+        } else if (res.code !== TASKKILL_NOT_FOUND || shellWrapped) {
+          // For a shell-wrapped command on Windows, exit code 128 ("not found") only proves the
+          // shell PID was absent when taskkill ran; descendant tunnel processes may still be alive.
           throw new Error(
-            `Failed to terminate tunnel process tree (taskkill ${taskkillDetail})`,
+            res.code === TASKKILL_NOT_FOUND
+              ? `Failed to confirm tunnel process tree termination (taskkill ${taskkillDetail}; shell leader exited before tree kill could confirm descendants)`
+              : `Failed to terminate tunnel process tree (taskkill ${taskkillDetail})`,
           );
         }
       }
@@ -577,7 +637,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           }
 
           if (flushRemaining && !settled) {
-            diagnosticLogs.flushEnd();
+            // Never flush unfinished (non-newline-terminated) diagnostic lines on stream EOF.
             if (discardUntilDelimiter) {
               discardUntilDelimiter = false;
               pending = "";
@@ -596,18 +656,14 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const remaining = decoder.end();
             consumeText(remaining, true);
           },
-          getSanitizedLogs: (includeUnfinishedLine: boolean) =>
-            diagnosticLogs.getSanitized(includeUnfinishedLine),
+          getSanitizedLogs: () => diagnosticLogs.getSanitized(),
         };
       };
 
       const stdoutScanner = createStreamScanner();
       const stderrScanner = createStreamScanner();
-      const getDiagnosticOutput = (includeUnfinishedLine: boolean) =>
-        [
-          stdoutScanner.getSanitizedLogs(includeUnfinishedLine),
-          stderrScanner.getSanitizedLogs(includeUnfinishedLine),
-        ]
+      const getDiagnosticOutput = () =>
+        [stdoutScanner.getSanitizedLogs(), stderrScanner.getSanitizedLogs()]
           .filter((part) => part.length > 0)
           .join("\n");
 
@@ -636,7 +692,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       const timer = setTimeout(() => {
         finish(
           new Error(
-            `Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${getDiagnosticOutput(false)}`,
+            `Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${getDiagnosticOutput()}`,
           ),
         );
       }, timeoutMs);
@@ -649,7 +705,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       child.once("exit", (code) => {
         finish(
           new Error(
-            `Tunnel command exited early (code=${code ?? "null"}). Output:\n${getDiagnosticOutput(true)}`,
+            `Tunnel command exited early (code=${code ?? "null"}). Output:\n${getDiagnosticOutput()}`,
           ),
         );
       });

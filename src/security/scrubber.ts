@@ -42,7 +42,7 @@ const SECRET_FIELD_KEY_PATTERN =
   "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
 
 const JSON_SECRET_FIELD_RE = new RegExp(
-  `("${SECRET_FIELD_KEY_PATTERN}"\\s*:\\s*")([^"\\\\]*(?:\\\\.[^"\\\\]*)*)(")`,
+  `("${SECRET_FIELD_KEY_PATTERN}"\\s*:\\s*")(?:([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|([^\\r\\n]*))`,
   "gi",
 );
 
@@ -229,13 +229,24 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
     });
   }
 
-  text = text.replace(JSON_SECRET_FIELD_RE, (full, prefix: string, value: string, suffix: string) => {
-    if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
-      return full;
-    }
-    record("secret_field");
-    return `${prefix}[REDACTED:SECRET]${suffix}`;
-  });
+  text = text.replace(
+    JSON_SECRET_FIELD_RE,
+    (
+      full,
+      prefix: string,
+      closedVal: string | undefined,
+      closedQuote: string | undefined,
+      unterminatedVal: string | undefined,
+    ) => {
+      const value = closedVal ?? unterminatedVal ?? "";
+      const suffix = closedQuote ?? "";
+      if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
+        return full;
+      }
+      record("secret_field");
+      return `${prefix}[REDACTED:SECRET]${suffix}`;
+    },
+  );
 
   text = text.replace(
     KV_SECRET_FIELD_RE,

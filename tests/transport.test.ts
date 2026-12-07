@@ -329,9 +329,34 @@ describe("terminate() Windows branch (injected taskkill)", () => {
   };
   const win = (taskkill: any) => ({ isWindows: true, taskkill });
 
-  test("leader gone + taskkill not-found (128) resolves", async () => {
+  test("shell-wrapped leader already gone + taskkill not-found (128) rejects because descendant teardown is unconfirmed", async () => {
+    const { child, killed } = fakeChild(true);
+    await expect(terminate(child, () => false, win(async () => ({ code: 128 })))).rejects.toThrow(
+      /Failed to confirm tunnel process tree termination.*taskkill exit code 128/i,
+    );
+    expect(killed).toEqual([]);
+  });
+
+  test("shell-wrapped leader exits while taskkill is starting (exit code 128): rejects because descendants may still be alive", async () => {
+    const { child, killed } = fakeChild(false);
+    const taskkill = async () => {
+      // Simulate the shell wrapper exiting right as `taskkill /T /F` starts, so taskkill reports PID not found (128).
+      (child as any).exitCode = 0;
+      return { code: 128 };
+    };
+    await expect(terminate(child, () => false, win(taskkill))).rejects.toThrow(
+      /Failed to confirm tunnel process tree termination.*taskkill exit code 128/i,
+    );
+    expect(killed).toEqual([]);
+  });
+
+  test("non-shell direct child gone + taskkill not-found (128) resolves", async () => {
     const { child } = fakeChild(true);
-    await terminate(child, () => false, win(async () => ({ code: 128 })));
+    await terminate(child, () => false, {
+      isWindows: true,
+      shellWrapped: false,
+      taskkill: async () => ({ code: 128 }),
+    });
   });
 
   test("leader gone + other taskkill failure rejects", async () => {

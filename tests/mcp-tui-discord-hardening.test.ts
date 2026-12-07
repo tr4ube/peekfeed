@@ -5053,12 +5053,84 @@ describe("PR #28 Astra re-review regression tests", () => {
       expect(err!.message).not.toContain("844399");
     }
 
-    // 3. Early exit with incomplete URL userinfo (no "@host" and no trailing newline) must still redact.
+    // 3. Early exit with unfinished (non-newline-terminated) diagnostic lines must withhold them
+    //    even when stream EOF arrives before child exit (e.g. numeric password URLs or unterminated JSON).
+    const unfinishedEarlyExitCases: Array<{
+      label: string;
+      payload: string;
+      endBeforeExit: boolean;
+      forbidden: string[];
+    }> = [
+      {
+        label: "incomplete credential URL with EOF before exit",
+        payload: "INFO booting tunnel\nForwarding https://dummy-user:synthetic-pass",
+        endBeforeExit: true,
+        forbidden: ["synthetic-pass", "dummy-user"],
+      },
+      {
+        label: "numeric-looking password URL (https://dummy-user:844399) with EOF before exit",
+        payload: "INFO booting tunnel\nForwarding https://dummy-user:844399",
+        endBeforeExit: true,
+        forbidden: ["dummy-user", "844399"],
+      },
+      {
+        label: "numeric-looking password URL (https://dummy-user:844399) with exit before EOF",
+        payload: "INFO booting tunnel\nForwarding https://dummy-user:844399",
+        endBeforeExit: false,
+        forbidden: ["dummy-user", "844399"],
+      },
+      {
+        label: 'unterminated JSON secret ({"token":"synthetic-pass) with EOF before exit',
+        payload: 'INFO booting tunnel\n{"token":"synthetic-pass',
+        endBeforeExit: true,
+        forbidden: ["synthetic-pass"],
+      },
+      {
+        label: 'unterminated JSON secret ({"token":"synthetic-pass) with exit before EOF',
+        payload: 'INFO booting tunnel\n{"token":"synthetic-pass',
+        endBeforeExit: false,
+        forbidden: ["synthetic-pass"],
+      },
+    ];
+
+    for (const [idx, testCase] of unfinishedEarlyExitCases.entries()) {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write(testCase.payload);
+          if (testCase.endBeforeExit) {
+            stdout.end();
+          }
+          setTimeout(() => proc.emit("exit", 1, null), 10);
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 1_000,
+        spawnImpl: spawnStub,
+      });
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: `s-exit-unfinished-${idx}` });
+      } catch (e) {
+        err = e as Error;
+      }
+      expect(err, testCase.label).toBeDefined();
+      expect(err!.message, testCase.label).toMatch(/exited early/i);
+      expect(err!.message, testCase.label).toContain("INFO booting tunnel");
+      for (const secret of testCase.forbidden) {
+        expect(err!.message, testCase.label).not.toContain(secret);
+      }
+    }
+
+    // 4. Completed (newline-terminated) lines with incomplete URL credentials or unterminated JSON still redact cleanly.
     {
       const { proc, stdout } = createMockProc();
       const spawnStub = (() => {
         setTimeout(() => {
-          stdout.write("Forwarding https://dummy-user:synthetic-pass");
+          stdout.write('Forwarding https://dummy-user:synthetic-pass\n{"token":"synthetic-json-pass\n');
           stdout.end();
           setTimeout(() => proc.emit("exit", 1, null), 10);
         }, 5);
@@ -5072,15 +5144,147 @@ describe("PR #28 Astra re-review regression tests", () => {
       });
       let err: Error | undefined;
       try {
-        await adapter.start({ localPort: 4173, streamId: "s-exit-incomplete-cred" });
+        await adapter.start({ localPort: 4173, streamId: "s-exit-completed-incomplete-cred" });
       } catch (e) {
         err = e as Error;
       }
       expect(err).toBeDefined();
       expect(err!.message).toMatch(/exited early/i);
       expect(err!.message).toContain("[REDACTED:CREDENTIALS]");
+      expect(err!.message).toContain("[REDACTED:SECRET]");
       expect(err!.message).not.toContain("synthetic-pass");
+      expect(err!.message).not.toContain("synthetic-json-pass");
       expect(err!.message).not.toContain("dummy-user");
+    }
+  });
+
+  test("CommandTunnelAdapter redacts YAML literal (|) and folded (>) block scalar secret bodies across indented and blank lines", async () => {
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr };
+    };
+
+    const yamlCases: Array<{
+      label: string;
+      payload: string;
+      forbidden: string[];
+      expectedVisible: string[];
+    }> = [
+      {
+        label: "literal block scalar (|) with blank lines inside body",
+        payload: [
+          "password: |",
+          "  synthetic-literal-one",
+          "",
+          "  synthetic-literal-two",
+          "username: public-literal-user",
+          "",
+        ].join("\n"),
+        forbidden: ["synthetic-literal-one", "synthetic-literal-two"],
+        expectedVisible: ["password: [REDACTED:SECRET]", "username: public-literal-user"],
+      },
+      {
+        label: "folded block scalar with strip chomping (>-) and nested indentation",
+        payload: [
+          "config:",
+          "  password: >-",
+          "    synthetic-folded-one",
+          "      synthetic-folded-nested",
+          "  ",
+          "    synthetic-folded-two",
+          "  username: public-folded-user",
+          "",
+        ].join("\n"),
+        forbidden: ["synthetic-folded-one", "synthetic-folded-nested", "synthetic-folded-two"],
+        expectedVisible: ["config:", "  password: [REDACTED:SECRET]", "  username: public-folded-user"],
+      },
+      {
+        label: "explicit indentation and chomping indicators (|2-, >+2, |-2, >2+)",
+        payload: [
+          "password: |2-",
+          "  synthetic-indented-literal",
+          "api_key: >+2 # trailing comment",
+          "",
+          "  synthetic-indented-folded",
+          "db_secret: |-2",
+          "  synthetic-strip-first",
+          "auth_token: >2+",
+          "  synthetic-keep-second",
+          "status: public-ok",
+          "",
+        ].join("\n"),
+        forbidden: [
+          "synthetic-indented-literal",
+          "synthetic-indented-folded",
+          "synthetic-strip-first",
+          "synthetic-keep-second",
+          "trailing comment",
+        ],
+        expectedVisible: ["status: public-ok"],
+      },
+      {
+        label: "sequence item YAML block scalar and quoted secret key",
+        payload: [
+          "entries:",
+          "  - client_secret: |+",
+          "      synthetic-seq-secret",
+          "    role: public-entry",
+          '  "access_token": >',
+          "    synthetic-quoted-key-secret",
+          "  region: eu-central",
+          "",
+        ].join("\n"),
+        forbidden: ["synthetic-seq-secret", "synthetic-quoted-key-secret"],
+        expectedVisible: ["    role: public-entry", "  region: eu-central"],
+      },
+    ];
+
+    for (const [idx, testCase] of yamlCases.entries()) {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write(testCase.payload);
+          stdout.end();
+          setTimeout(() => proc.emit("exit", 1, null), 10);
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 1_000,
+        spawnImpl: spawnStub,
+      });
+
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: `s-yaml-block-${idx}` });
+      } catch (e) {
+        err = e as Error;
+      }
+      expect(err, testCase.label).toBeDefined();
+      expect(err!.message, testCase.label).toMatch(/exited early/i);
+      for (const secret of testCase.forbidden) {
+        expect(err!.message, testCase.label).not.toContain(secret);
+      }
+      for (const visible of testCase.expectedVisible) {
+        expect(err!.message, testCase.label).toContain(visible);
+      }
     }
   });
 
