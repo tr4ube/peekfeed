@@ -1466,6 +1466,42 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(performance.now() - t0).toBeLessThan(250);
     expect(advRes.text).toBe("password: [REDACTED:SECRET]");
     expect(advRes.count).toBe(1);
+
+    // Depth-boundary regression: >1,024 nested flow brackets under a secret key must fail closed
+    // and never terminate early to expose trailing secret values.
+    const deepOverflow = `password: [${"[".repeat(1_030)}inner_dummy_val${"]".repeat(1_030)}, trailing_dummy_secret_value]`;
+    const deepOverflowRes = scrubSecretsAndPii(deepOverflow, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(deepOverflowRes.text).toBe("password: [REDACTED:SECRET]");
+    expect(deepOverflowRes.text).not.toContain("inner_dummy_val");
+    expect(deepOverflowRes.text).not.toContain("trailing_dummy_secret_value");
+    expect(deepOverflowRes.count).toBe(1);
+
+    // Also verify deeply nested flow sequence inside an outer flow mapping fails closed
+    const deepInFlowMap = `{password: [${"[".repeat(1_030)}nested_dummy${"]".repeat(1_030)}, trailing_dummy_secret_value], ok: keep}`;
+    const deepInFlowMapRes = scrubSecretsAndPii(deepInFlowMap, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(deepInFlowMapRes.text).not.toContain("nested_dummy");
+    expect(deepInFlowMapRes.text).not.toContain("trailing_dummy_secret_value");
+    expect(deepInFlowMapRes.count).toBe(1);
+
+    // Exact 1,024 depth (1 outer + 1,023 inner) still closes cleanly and preserves sibling keys
+    const exactBound = `{password: [${"[".repeat(1_023)}bound_dummy${"]".repeat(1_023)}, trailing_dummy_secret_value], ok: keep}`;
+    const exactBoundRes = scrubSecretsAndPii(exactBound, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(exactBoundRes.text).toBe("{password: [REDACTED:SECRET], ok: keep}");
+    expect(exactBoundRes.text).not.toContain("bound_dummy");
+    expect(exactBoundRes.text).not.toContain("trailing_dummy_secret_value");
+    expect(exactBoundRes.count).toBe(1);
   });
 
   test("scans many uncommented YAML secret block-scalar headers in linear time (no O(N^2) # lookup)", () => {

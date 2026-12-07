@@ -2300,7 +2300,8 @@ const EMPTY_FLOW_SEQ_RE = /^\[\s*\]$/;
  * nested `[...]`/`{...}`, YAML single- and double-quoted scalars (with `''` and `\` escapes),
  * verbatim tags (`!<...>`), and `# ...` inline comments. Stops cleanly at the matching `]` (or
  * before an unmatched enclosing `}` or column-0 YAML document marker if unclosed) in strictly
- * O(n) total work.
+ * O(n) total work. Fails closed to `input.length` if nesting depth exceeds 1,024 so deeply nested
+ * flow sequences can never terminate early and expose trailing values under a secret key.
  */
 function scanYamlFlowSequenceEnd(
   input: string,
@@ -2432,9 +2433,10 @@ function scanYamlFlowSequenceEnd(
     }
 
     if (code === 91 || code === 123) {
-      if (stack.length < 1024) {
-        stack.push(code as 91 | 123);
+      if (stack.length >= 1024) {
+        return { end: input.length, closed: false };
       }
+      stack.push(code as 91 | 123);
       tokenState = "expect_node";
       lastContentEnd = i + 1;
       atColZero = false;
