@@ -60,6 +60,7 @@ const SHARED_BLOCKLIST = new PathSourceBlocklist();
 const NON_TERMINAL_STATUSES = new Set(["running", "pending", "waiting", "starting", "queued"]);
 export const MAX_TEXT_CONTINUATION_PAGES = 32;
 export const MAX_HYDRATION_TOTAL_BYTES = 2 * 1024 * 1024;
+export const HYDRATION_TRUNCATION_MARKER = "\n...[truncated: exceeded 2 MiB hydration limit]";
 export const MAX_ACTIVE_HYDRATIONS = 64;
 const MAX_DIFF_HEADER_LENGTH = 4096;
 const MAX_DIFF_GIT_SPLIT_CANDIDATES = 16;
@@ -357,12 +358,61 @@ function referencesBlockedArtifact(values: readonly unknown[]): boolean {
   return false;
 }
 
+function getItemSourceThreadId(item: T3ThreadItem): { valid: boolean; value?: string } {
+  const rawSource = item.sourceThreadId;
+  const rawThread = item.threadId;
+  if (rawSource != null && typeof rawSource !== "string") return { valid: false };
+  if (rawThread != null && typeof rawThread !== "string") return { valid: false };
+  const sourceId = nonEmptyString(rawSource);
+  const threadId = nonEmptyString(rawThread);
+  if (rawSource != null && !sourceId) return { valid: false };
+  if (rawThread != null && !threadId) return { valid: false };
+  if (sourceId && threadId && sourceId !== threadId) return { valid: false };
+  return { valid: true, value: sourceId ?? threadId };
+}
+
+function truncateUtf8ToBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) return "";
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so the prefix within maxBytes
+  // cannot exceed maxBytes UTF-16 code units. Avoid slicing in the middle of a surrogate pair.
+  let sliceEnd = Math.min(text.length, maxBytes);
+  if (sliceEnd < text.length) {
+    const lastCode = text.charCodeAt(sliceEnd - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      sliceEnd -= 1;
+    }
+  }
+  const candidate = sliceEnd < text.length ? text.slice(0, sliceEnd) : text;
+  const buf = Buffer.from(candidate, "utf8");
+  if (buf.length <= maxBytes) return candidate;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function capHydratedText(prefixText: string, prefixBytes: number, nextChunk?: string): string {
+  const markerBytes = Buffer.byteLength(HYDRATION_TRUNCATION_MARKER, "utf8");
+  const maxContentBytes = Math.max(0, MAX_HYDRATION_TOTAL_BYTES - markerBytes);
+  if (prefixBytes >= maxContentBytes) {
+    return `${truncateUtf8ToBytes(prefixText, maxContentBytes)}${HYDRATION_TRUNCATION_MARKER}`;
+  }
+  const remainingBytes = maxContentBytes - prefixBytes;
+  const chunkPrefix = nextChunk ? truncateUtf8ToBytes(nextChunk, remainingBytes) : "";
+  return `${prefixText}${chunkPrefix}${HYDRATION_TRUNCATION_MARKER}`;
+}
+
 function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent | undefined {
+  const sourceThread = getItemSourceThreadId(item);
+  if (!sourceThread.valid) {
+    return;
+  }
   const timestamp = Date.parse(item.updatedAt ?? "");
   const base = {
     id: item.itemId,
     ts: Number.isFinite(timestamp) ? timestamp : fallbackTs,
-    context: item.sourceThreadId ? { threadId: item.sourceThreadId } : undefined,
+    context: sourceThread.value ? { threadId: sourceThread.value } : undefined,
   };
   switch (item.type) {
     case "user_message":
@@ -576,7 +626,8 @@ export function unwrapT3ThreadRead(raw: unknown): T3ThreadReadResult {
       (item.text != null && typeof item.text !== "string") ||
       (item.title != null && typeof item.title !== "string") ||
       (item.updatedAt != null && typeof item.updatedAt !== "string") ||
-      (item.sourceThreadId != null && typeof item.sourceThreadId !== "string")
+      (item.sourceThreadId != null && typeof item.sourceThreadId !== "string") ||
+      (item.threadId != null && typeof item.threadId !== "string")
     ) {
       throw new Error("Invalid item in t3_thread_read");
     }
@@ -598,6 +649,7 @@ export interface T3DeltaCursor {
   mutablePositions?: Map<string, number>;
   hydrations?: Map<string, T3HydrationProgress>;
   hydratedFingerprints?: Map<string, string>;
+  cappedHydrationFingerprints?: Map<string, string>;
   suppressedPreShareFingerprints?: Map<string, string>;
   unresolvedFloor?: number;
   unresolvedCeiling?: number;
@@ -661,6 +713,7 @@ function isHydratableItemType(type: string): boolean {
 function isHydratableTruncatedItem(item: T3ThreadItem): boolean {
   return (
     isHydratableItemType(item.type) &&
+    getItemSourceThreadId(item).valid &&
     item.textTruncated === true &&
     typeof item.nextTextOffset === "number" &&
     Number.isSafeInteger(item.nextTextOffset) &&
@@ -673,24 +726,13 @@ function isMutableItem(
   options?: { requireNextTextOffset?: boolean },
 ): boolean {
   if (isRunningItem(item)) return true;
-  if (!isHydratableItemType(item.type) || item.textTruncated !== true) return false;
+  if (!isHydratableItemType(item.type) || !getItemSourceThreadId(item).valid || item.textTruncated !== true) {
+    return false;
+  }
   if (options?.requireNextTextOffset) {
     return isHydratableTruncatedItem(item);
   }
   return true;
-}
-
-function getItemSourceThreadId(item: T3ThreadItem): { valid: boolean; value?: string } {
-  const rawSource = item.sourceThreadId;
-  const rawThread = item.threadId;
-  if (rawSource != null && typeof rawSource !== "string") return { valid: false };
-  if (rawThread != null && typeof rawThread !== "string") return { valid: false };
-  const sourceId = nonEmptyString(rawSource);
-  const threadId = nonEmptyString(rawThread);
-  if (rawSource != null && !sourceId) return { valid: false };
-  if (rawThread != null && !threadId) return { valid: false };
-  if (sourceId && threadId && sourceId !== threadId) return { valid: false };
-  return { valid: true, value: sourceId ?? threadId };
 }
 
 function selectMatchingContinuationChunk(
@@ -802,10 +844,11 @@ function collectPageDelta(
     const event = parseItem(item, fallbackTs);
     if (!event) continue;
 
-    if (threadId) {
+    const fallbackThreadId = nonEmptyString(threadId);
+    if (fallbackThreadId) {
       event.context = event.context
-        ? { ...event.context, threadId: event.context.threadId ?? threadId }
-        : { threadId };
+        ? { ...event.context, threadId: event.context.threadId ?? fallbackThreadId }
+        : { threadId: fallbackThreadId };
     }
     // Ignore timestamps so a status-only transition with identical content is a duplicate.
     const { ts: _ts, ...content } = event;
@@ -991,6 +1034,7 @@ function pruneSettledReplayEntries(
   settledThrough: number,
   hydrations?: Map<string, T3HydrationProgress>,
   hydratedFingerprints?: Map<string, string>,
+  cappedHydrationFingerprints?: Map<string, string>,
   suppressedPreShareFingerprints?: Map<string, string>,
 ): void {
   for (const id of baseline.keys()) {
@@ -999,6 +1043,7 @@ function pruneSettledReplayEntries(
       positions.delete(id);
       hydrations?.delete(id);
       hydratedFingerprints?.delete(id);
+      cappedHydrationFingerprints?.delete(id);
       suppressedPreShareFingerprints?.delete(id);
     }
   }
@@ -1007,6 +1052,7 @@ function pruneSettledReplayEntries(
       positions.delete(id);
       hydrations?.delete(id);
       hydratedFingerprints?.delete(id);
+      cappedHydrationFingerprints?.delete(id);
       suppressedPreShareFingerprints?.delete(id);
     }
   }
@@ -1021,6 +1067,13 @@ function pruneSettledReplayEntries(
     for (const id of hydratedFingerprints.keys()) {
       if ((positions.get(id) ?? -1) <= settledThrough && !mutablePositions.has(id)) {
         hydratedFingerprints.delete(id);
+      }
+    }
+  }
+  if (cappedHydrationFingerprints) {
+    for (const id of cappedHydrationFingerprints.keys()) {
+      if ((positions.get(id) ?? -1) <= settledThrough && !mutablePositions.has(id)) {
+        cappedHydrationFingerprints.delete(id);
       }
     }
   }
@@ -1375,6 +1428,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     item: T3ThreadItem,
     hydrations: Map<string, T3HydrationProgress>,
     hydratedFingerprints: Map<string, string>,
+    cappedHydrationFingerprints: Map<string, string>,
     baseFingerprint: string,
     signal?: AbortSignal,
   ): Promise<T3ThreadItem> {
@@ -1406,11 +1460,17 @@ export class T3ThreadAdapter implements PublisherAdapter {
       byteLength = Buffer.byteLength(baseText, "utf8");
     }
 
-    if (byteLength >= MAX_HYDRATION_TOTAL_BYTES) {
+    const finishCapped = (nextChunk?: string): T3ThreadItem => {
+      const cappedText = capHydratedText(fullText, byteLength, nextChunk);
       hydrations.delete(item.itemId);
       hydratedFingerprints.delete(item.itemId);
-      hydratedFingerprints.set(item.itemId, baseFingerprint);
-      return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
+      cappedHydrationFingerprints.delete(item.itemId);
+      cappedHydrationFingerprints.set(item.itemId, baseFingerprint);
+      return { ...item, text: cappedText, textTruncated: true, nextTextOffset: null };
+    };
+
+    if (byteLength >= MAX_HYDRATION_TOTAL_BYTES) {
+      return finishCapped();
     }
 
     let pages = 0;
@@ -1448,11 +1508,11 @@ export class T3ThreadAdapter implements PublisherAdapter {
       }
 
       const chunkBytes = Buffer.byteLength(chunkItem.text, "utf8");
-      if (byteLength + chunkBytes > MAX_HYDRATION_TOTAL_BYTES) {
-        hydrations.delete(item.itemId);
-        hydratedFingerprints.delete(item.itemId);
-        hydratedFingerprints.set(item.itemId, baseFingerprint);
-        return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
+      if (
+        byteLength + chunkBytes > MAX_HYDRATION_TOTAL_BYTES ||
+        (byteLength + chunkBytes === MAX_HYDRATION_TOTAL_BYTES && chunkItem.textTruncated)
+      ) {
+        return finishCapped(chunkItem.text);
       }
 
       fullText += chunkItem.text;
@@ -1460,6 +1520,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
 
       if (!chunkItem.textTruncated) {
         hydrations.delete(item.itemId);
+        cappedHydrationFingerprints.delete(item.itemId);
         hydratedFingerprints.delete(item.itemId);
         hydratedFingerprints.set(item.itemId, baseFingerprint);
         return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
@@ -1483,6 +1544,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const mutablePositions = new Map(cursor?.mutablePositions);
     const hydrations = new Map(cursor?.hydrations);
     const hydratedFingerprints = new Map(cursor?.hydratedFingerprints);
+    const cappedHydrationFingerprints = new Map(cursor?.cappedHydrationFingerprints);
     const suppressedPreShareFingerprints = new Map(cursor?.suppressedPreShareFingerprints);
     const overflowTracker = createOverflowPollTracker(mutablePositions, cursor);
     let afterPosition = cursor?.afterPosition ?? -1;
@@ -1506,6 +1568,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           mutablePositions.has(item.itemId) ||
           hydrations.has(item.itemId) ||
           hydratedFingerprints.has(item.itemId) ||
+          cappedHydrationFingerprints.has(item.itemId) ||
           suppressedPreShareFingerprints.has(item.itemId)
         ) {
           positions.delete(item.itemId);
@@ -1514,22 +1577,28 @@ export class T3ThreadAdapter implements PublisherAdapter {
         if (isRunningItem(item)) {
           hydrations.delete(item.itemId);
           hydratedFingerprints.delete(item.itemId);
+          cappedHydrationFingerprints.delete(item.itemId);
           suppressedPreShareFingerprints.delete(item.itemId);
           suppressedOnThisPage.delete(item.itemId);
           items.push(item);
         } else if (isHydratableTruncatedItem(item)) {
           const baseFingerprint = computeHydrationBaseFingerprint(item);
-          if (hydratedFingerprints.get(item.itemId) === baseFingerprint) {
-            // Already fully hydrated for this exact base item: avoid restarting hydration
-            // or emitting a shorter baseText when an earlier running item pins the cursor.
+          const alreadyHydrated = hydratedFingerprints.get(item.itemId) === baseFingerprint;
+          const alreadyCapped =
+            !alreadyHydrated && cappedHydrationFingerprints.get(item.itemId) === baseFingerprint;
+          if (alreadyHydrated || alreadyCapped) {
+            // Already settled (fully hydrated or capped at MAX_HYDRATION_TOTAL_BYTES) for this
+            // exact base item: avoid restarting hydration or emitting a shorter baseText when an
+            // earlier running item pins the cursor.
             hydrations.delete(item.itemId);
             suppressedPreShareFingerprints.delete(item.itemId);
             positions.delete(item.itemId);
             positions.set(item.itemId, item.position);
             skipDeltaIndices.add(idx);
-            items.push({ ...item, textTruncated: false, nextTextOffset: null });
+            items.push({ ...item, textTruncated: alreadyCapped, nextTextOffset: null });
           } else {
             hydratedFingerprints.delete(item.itemId);
+            cappedHydrationFingerprints.delete(item.itemId);
             let isSuppressedPreShare = suppressedPreShareFingerprints.get(item.itemId) === baseFingerprint;
             if (!isSuppressedPreShare) {
               suppressedPreShareFingerprints.delete(item.itemId);
@@ -1545,13 +1614,17 @@ export class T3ThreadAdapter implements PublisherAdapter {
               item,
               hydrations,
               hydratedFingerprints,
+              cappedHydrationFingerprints,
               baseFingerprint,
               signal,
             );
             if (isSuppressedPreShare) {
               suppressedOnThisPage.add(item.itemId);
-              if (hydratedFingerprints.get(item.itemId) === baseFingerprint) {
-                // Hydration finished; hydratedFingerprints + baseline now suppress future polls.
+              if (
+                hydratedFingerprints.get(item.itemId) === baseFingerprint ||
+                cappedHydrationFingerprints.get(item.itemId) === baseFingerprint
+              ) {
+                // Hydration settled; fingerprint + baseline now suppress future polls.
                 suppressedPreShareFingerprints.delete(item.itemId);
               } else {
                 // Hydration spans another poll; remember suppression so finishing later never emits pre-share history.
@@ -1564,6 +1637,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             if (
               hydrations.has(item.itemId) ||
               hydratedFingerprints.has(item.itemId) ||
+              cappedHydrationFingerprints.has(item.itemId) ||
               suppressedPreShareFingerprints.has(item.itemId)
             ) {
               positions.delete(item.itemId);
@@ -1574,6 +1648,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
         } else {
           hydrations.delete(item.itemId);
           hydratedFingerprints.delete(item.itemId);
+          cappedHydrationFingerprints.delete(item.itemId);
           suppressedPreShareFingerprints.delete(item.itemId);
           suppressedOnThisPage.delete(item.itemId);
           items.push(item);
@@ -1628,6 +1703,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           nextAfterPosition,
           hydrations,
           hydratedFingerprints,
+          cappedHydrationFingerprints,
           suppressedPreShareFingerprints,
         );
         // Never evict entries still inside the active replay window; fail closed instead of
@@ -1643,6 +1719,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             mutablePositions,
             ...(hydrations.size > 0 ? { hydrations } : {}),
             ...(hydratedFingerprints.size > 0 ? { hydratedFingerprints } : {}),
+            ...(cappedHydrationFingerprints.size > 0 ? { cappedHydrationFingerprints } : {}),
             ...(suppressedPreShareFingerprints.size > 0 ? { suppressedPreShareFingerprints } : {}),
             ...overflow,
           },
@@ -1664,6 +1741,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           settledThrough,
           hydrations,
           hydratedFingerprints,
+          cappedHydrationFingerprints,
           suppressedPreShareFingerprints,
         );
         if (baseline.size > MAX_REPLAY_WINDOW_REVISIONS || positions.size > MAX_REPLAY_WINDOW_REVISIONS) {

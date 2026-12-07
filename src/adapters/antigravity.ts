@@ -183,8 +183,17 @@ function parseToolCall(
 }
 
 export class AntigravitySessionParser {
-  private readonly unindexedPrefix = `agy-unindexed-${randomUUID()}`;
-  private unindexedSequence = 0;
+  private readonly unindexedPrefix: string;
+  private unindexedSequence: number;
+
+  constructor(unindexedPrefix = `agy-unindexed-${randomUUID()}`, unindexedSequence = 0) {
+    this.unindexedPrefix = unindexedPrefix;
+    this.unindexedSequence = unindexedSequence;
+  }
+
+  clone(): AntigravitySessionParser {
+    return new AntigravitySessionParser(this.unindexedPrefix, this.unindexedSequence);
+  }
 
   parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
     let record: Record<string, unknown> | undefined;
@@ -262,6 +271,7 @@ interface AntigravityHistoryHandoff {
   ino: number;
   offset: number;
   parser: AntigravitySessionParser;
+  pendingEvents?: RawAgentEvent[];
 }
 
 function checkedSource(filePath: string, root?: string): { path: string; stat: Stats } {
@@ -425,6 +435,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     assertPinnedIdentity(stat, session);
 
     let handoff: AntigravityHistoryHandoff | undefined;
+    let callerRepinnedAway = false;
     let startOffset = session.startOffset;
     if (startOffset === undefined && candidate) {
       const candidateMatchesFile =
@@ -433,7 +444,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         handoff = candidate;
         startOffset = candidate.offset;
       } else {
-        const callerRepinnedAway =
+        callerRepinnedAway =
           (session.pinnedDev !== undefined && session.pinnedDev !== candidate.dev) ||
           (session.pinnedIno !== undefined && session.pinnedIno !== candidate.ino);
         if (!callerRepinnedAway) {
@@ -447,7 +458,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
     const pinnedDev = session.pinnedDev ?? handoff?.dev ?? stat.dev;
     const pinnedIno = session.pinnedIno ?? handoff?.ino ?? stat.ino;
-    const parser = handoff?.parser ?? new AntigravitySessionParser();
+    // Clone the handoff parser so a startup open/drain or initial-delivery failure never mutates
+    // the preserved handoff sequence state before a caller retries watch().
+    const parser = handoff ? handoff.parser.clone() : new AntigravitySessionParser();
     try {
       if (!sameFile(lstatSync(path), stat)) {
         throw new SourceLostError("Antigravity transcript changed before live tailing");
@@ -471,7 +484,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
     let starting = true;
     let startupError: Error | undefined;
-    const initialEvents: RawAgentEvent[] = [];
+    const initialEvents: RawAgentEvent[] = handoff?.pendingEvents ? [...handoff.pendingEvents] : [];
     let stopped = false;
     const fail = (error: Error) => {
       if (stopped) return;
@@ -510,28 +523,54 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       tailer.stop();
       throw err;
     }
-    starting = false;
 
     // start() may detect an open/identity failure in its synchronous first drain; never
-    // consume the history handoff until the initial pinned open actually succeeded.
+    // consume the history handoff until the initial pinned open AND initial delivery succeed.
     if (startupError || stopped || !tailer.isOpen) {
       stopped = true;
       stop();
       throw startupError ?? new SourceLostError("Antigravity transcript failed to open during startup");
     }
 
-    if (candidate) {
-      this.historyHandoffs.delete(session);
+    const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);
+
+    for (let i = 0; i < initialEvents.length; i += 1) {
+      if (stopped) {
+        stop();
+        if (i > 0 && (handoff || callerRepinnedAway)) {
+          this.historyHandoffs.set(session, {
+            path,
+            dev: stat.dev,
+            ino: stat.ino,
+            offset: drainedOffset,
+            parser,
+            pendingEvents: initialEvents.slice(i),
+          });
+        }
+        throw startupError ?? new SourceLostError("Antigravity transcript stopped during startup delivery");
+      }
+      try {
+        onEvent(initialEvents[i]!);
+      } catch (error) {
+        stopped = true;
+        stop();
+        if (i > 0 && (handoff || callerRepinnedAway)) {
+          this.historyHandoffs.set(session, {
+            path,
+            dev: stat.dev,
+            ino: stat.ino,
+            offset: drainedOffset,
+            parser,
+            pendingEvents: initialEvents.slice(i),
+          });
+        }
+        throw error instanceof Error ? error : new Error(String(error));
+      }
     }
 
-    for (const event of initialEvents) {
-      if (stopped) break;
-      try {
-        onEvent(event);
-      } catch (error) {
-        fail(error instanceof Error ? error : new Error(String(error)));
-        break;
-      }
+    starting = false;
+    if (candidate) {
+      this.historyHandoffs.delete(session);
     }
 
     return () => {

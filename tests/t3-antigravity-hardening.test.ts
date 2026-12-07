@@ -12,6 +12,8 @@ import { join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import {
+  HYDRATION_TRUNCATION_MARKER,
+  MAX_HYDRATION_TOTAL_BYTES,
   MAX_OBSERVED_DIFF_PATHS,
   MAX_REPLAY_WINDOW_REVISIONS,
   MAX_TEXT_CONTINUATION_PAGES,
@@ -23,7 +25,8 @@ import {
   type T3ThreadFetcher,
   type T3ThreadItem,
 } from "../src/adapters/t3-thread.ts";
-import type { RawAgentEvent } from "../src/core/model.ts";
+import type { RawAgentEvent, StreamScope } from "../src/core/model.ts";
+import { evaluateScope } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 
@@ -3021,6 +3024,381 @@ describe("T3 thread adapter hardening", () => {
     expect(repeatOldest.updates).toEqual([]);
     expect(repeatOldest.skipped).toBe(5);
   });
+
+  test("Astra 6: item.threadId attributes event context without outer-thread overwrite, scope filter pinned to A excludes B, and conflicting sourceThreadId vs threadId is rejected", async () => {
+    const scopePinnedToA: StreamScope = {
+      kind: "channel",
+      cutoff: { mode: "all" },
+      filter: { threadId: "thread-A" },
+    };
+
+    const mixedItems: T3ThreadItem[] = [
+      // 1. No per-item thread identity -> falls back to outer page thread-A.
+      threadItem(1, {
+        itemId: "msg-outer-A",
+        type: "assistant_message",
+        text: "Native thread A message",
+      }),
+      // 2. Only item.threadId === "thread-B" (no sourceThreadId) -> MUST stay attributed to thread-B!
+      threadItem(2, {
+        itemId: "msg-only-threadid-B",
+        type: "assistant_message",
+        threadId: "thread-B",
+        text: "Foreign thread B secret",
+      }),
+      // 3. Conflicting sourceThreadId vs threadId -> MUST be rejected/dropped!
+      threadItem(3, {
+        itemId: "msg-conflicting",
+        type: "assistant_message",
+        sourceThreadId: "thread-A",
+        threadId: "thread-B",
+        text: "Conflicting identity payload",
+      }),
+      // 4. Matching sourceThreadId and threadId -> accepted and attributed to thread-A.
+      threadItem(4, {
+        itemId: "msg-matching-A",
+        type: "assistant_message",
+        sourceThreadId: "thread-A",
+        threadId: "thread-A",
+        text: "Consistent thread A message",
+      }),
+      // 5. Whitespace-only item.threadId -> rejected/dropped!
+      threadItem(5, {
+        itemId: "msg-blank-threadid",
+        type: "assistant_message",
+        threadId: "   ",
+        text: "Blank identity payload",
+      }),
+      // 6. Truncated item identified only via item.threadId === "thread-B".
+      threadItem(6, {
+        itemId: "msg-trunc-B",
+        type: "assistant_message",
+        threadId: "thread-B",
+        text: "Truncated B ",
+        textTruncated: true,
+        nextTextOffset: 12,
+      }),
+    ];
+
+    // Direct parseT3ThreadItems check: drops conflicting and blank identities, preserves item.threadId.
+    const parsedDirect = parseT3ThreadItems(mixedItems);
+    expect(parsedDirect.map((e) => e.id)).toEqual([
+      "msg-outer-A",
+      "msg-only-threadid-B",
+      "msg-matching-A",
+      "msg-trunc-B",
+    ]);
+    expect(parsedDirect.find((e) => e.id === "msg-only-threadid-B")?.context).toEqual({
+      threadId: "thread-B",
+    });
+
+    // reduceT3ThreadPage check: outer thread-A does NOT overwrite item.threadId === "thread-B".
+    const reduced = reduceT3ThreadPage(
+      { threadId: "thread-A", items: mixedItems, hasMore: false, nextPosition: 6 },
+      undefined,
+      { threadId: "thread-A" },
+    );
+    expect(reduced.updates.map((u) => u.event.id)).toEqual([
+      "msg-outer-A",
+      "msg-only-threadid-B",
+      "msg-matching-A",
+      "msg-trunc-B",
+    ]);
+    const reducedB = reduced.updates.find((u) => u.event.id === "msg-only-threadid-B")!.event;
+    expect(reducedB.context?.threadId).toBe("thread-B");
+    expect(evaluateScope(reducedB, scopePinnedToA)).toEqual({
+      allowed: false,
+      reason: "thread_mismatch",
+    });
+
+    // T3IngestState check: same behavior + rejects non-string item.threadId.
+    const ingest = new T3IngestState();
+    const ingested = ingest.ingestPage(
+      { thread: { threadId: "thread-A" }, items: mixedItems, hasMore: false, nextPosition: 6 },
+      { threadId: "thread-A" },
+    );
+    expect(ingested.updates.map((e) => e.id)).toEqual([
+      "msg-outer-A",
+      "msg-only-threadid-B",
+      "msg-matching-A",
+      "msg-trunc-B",
+    ]);
+    expect(ingested.updates.find((e) => e.id === "msg-only-threadid-B")?.context?.threadId).toBe(
+      "thread-B",
+    );
+    expect(() =>
+      ingest.ingestPage(
+        {
+          thread: { threadId: "thread-A" },
+          items: [
+            threadItem(99, {
+              itemId: "msg-non-string-threadid",
+              threadId: 12345 as unknown as string,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 99,
+        },
+        { threadId: "thread-A" },
+      ),
+    ).toThrow(/Invalid item in t3_thread_read/i);
+
+    // T3ThreadAdapter + SharedStreamSession pinned to thread-A:
+    // Hydrated item with item.threadId === "thread-B" AND non-truncated thread-B item are BOTH excluded,
+    // and conflicting sourceThreadId vs threadId is dropped before emission.
+    const adapter = new T3ThreadAdapter({
+      threadId: "thread-A",
+      fetcher: async (req) => {
+        if (req.itemId === "msg-trunc-B") {
+          return {
+            threadId: "thread-A",
+            items: [
+              threadItem(6, {
+                itemId: "msg-trunc-B",
+                type: "assistant_message",
+                threadId: "thread-B",
+                text: "suffix",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "thread-A",
+          items: mixedItems,
+          hasMore: false,
+          nextPosition: 6,
+        };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history.map((e) => e.id)).toEqual([
+      "msg-outer-A",
+      "msg-only-threadid-B",
+      "msg-matching-A",
+      "msg-trunc-B",
+    ]);
+    expect(history.find((e) => e.id === "msg-only-threadid-B")?.context?.threadId).toBe("thread-B");
+    expect(history.find((e) => e.id === "msg-trunc-B")).toMatchObject({
+      text: "Truncated B suffix",
+      context: { threadId: "thread-B" },
+    });
+
+    const stream = new SharedStreamSession({
+      title: "Thread A scoped stream",
+      publisher: { kind: "custom", sessionId: "thread-A" },
+      scope: scopePinnedToA,
+    });
+    const acceptedIds: string[] = [];
+    const droppedByThreadMismatch: string[] = [];
+    for (const ev of history) {
+      const result = stream.ingest(ev);
+      if (result.status === "emitted") {
+        acceptedIds.push(ev.id);
+      } else if (result.status === "dropped" && result.reason === "thread_mismatch") {
+        droppedByThreadMismatch.push(ev.id);
+      }
+    }
+    expect(acceptedIds).toEqual(["msg-outer-A", "msg-matching-A"]);
+    expect(droppedByThreadMismatch).toEqual(["msg-only-threadid-B", "msg-trunc-B"]);
+    const publishedTexts = stream
+      .getHostPreviewEvents()
+      .map((ev) => (ev.kind === "chat" ? ev.payload.text : ""));
+    expect(publishedTexts).toEqual([
+      "Native thread A message",
+      "Consistent thread A message",
+    ]);
+  });
+
+  test("Astra 7: crossing MAX_HYDRATION_TOTAL_BYTES truncates cleanly at UTF-8 boundary with explicit indicator and settles deterministically on next poll", async () => {
+    const baseText = "BASE|";
+    // 4-byte UTF-8 astral emoji repeated past MAX_HYDRATION_TOTAL_BYTES so the byte limit cuts mid-codepoint.
+    const emojiCount = Math.ceil(MAX_HYDRATION_TOTAL_BYTES / 4) + 64;
+    const hugeEmojiChunk = "🚀".repeat(emojiCount);
+    expect(Buffer.byteLength(hugeEmojiChunk, "utf8")).toBeGreaterThan(MAX_HYDRATION_TOTAL_BYTES);
+
+    // Part 1: Tiny base + one huge final chunk + an earlier running item pinning the cursor.
+    let pagePolls = 0;
+    let continuationCalls = 0;
+    const seenAfterPositions: number[] = [];
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-byte-cap",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "msg-over-cap") {
+          continuationCalls += 1;
+          return {
+            threadId: "synthetic-byte-cap",
+            items: [
+              threadItem(2, {
+                itemId: "msg-over-cap",
+                type: "assistant_message",
+                status: "completed",
+                text: hugeEmojiChunk,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+
+        pagePolls += 1;
+        const after = req.afterPosition ?? -1;
+        seenAfterPositions.push(after);
+        const allItems: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "msg-running-pin",
+            type: "assistant_message",
+            status: pagePolls <= 2 ? "running" : "completed",
+            text: pagePolls <= 2 ? "Still running..." : "Pin completed",
+          }),
+          threadItem(2, {
+            itemId: "msg-over-cap",
+            type: "assistant_message",
+            status: "completed",
+            text: baseText,
+            textTruncated: true,
+            nextTextOffset: baseText.length,
+          }),
+        ];
+        const items = allItems.filter((item) => item.position > after);
+        return {
+          threadId: "synthetic-byte-cap",
+          items,
+          hasMore: false,
+          nextPosition: items.at(-1)?.position ?? null,
+        };
+      },
+    });
+
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(2);
+    expect(continuationCalls).toBe(1);
+
+    const cappedEvent = history.find((e) => e.id === "msg-over-cap")!;
+    expect(cappedEvent.kind).toBe("message");
+    if (cappedEvent.kind !== "message") throw new Error("expected message event");
+
+    // Must NOT discard the entire chunk and publish just "BASE|"!
+    expect(cappedEvent.text.startsWith(`${baseText}🚀`)).toBe(true);
+    // Must end with the explicit truncation indicator.
+    expect(cappedEvent.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(true);
+    // Must stay strictly within MAX_HYDRATION_TOTAL_BYTES and preserve ~2 MiB of valid UTF-8 content.
+    const publishedBytes = Buffer.byteLength(cappedEvent.text, "utf8");
+    expect(publishedBytes).toBeLessThanOrEqual(MAX_HYDRATION_TOTAL_BYTES);
+    expect(publishedBytes).toBeGreaterThan(MAX_HYDRATION_TOTAL_BYTES - 16);
+    // Clean UTF-8 boundary: no replacement character and exact Buffer round-trip.
+    expect(cappedEvent.text.includes("\uFFFD")).toBe(false);
+    expect(Buffer.from(cappedEvent.text, "utf8").toString("utf8")).toBe(cappedEvent.text);
+
+    // Next polls via watch():
+    // - Poll 2: running item at pos 1 pins afterPosition=0 so msg-over-cap reappears; must NOT re-fetch
+    //   continuation chunks and must NOT re-emit msg-over-cap.
+    // - Poll 3: running item at pos 1 completes -> emits ONLY msg-running-pin update, and poll 4 advances
+    //   cursor cleanly to 2 (msg-over-cap did NOT pin the cursor indefinitely).
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pagePolls >= 4 && live.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(continuationCalls).toBe(1);
+      expect(seenAfterPositions.slice(0, 4)).toEqual([-1, 0, 0, 2]);
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({ id: "msg-running-pin", text: "Pin completed" });
+    } finally {
+      stop();
+    }
+
+    // Part 2: Exact 2 MiB boundary with textTruncated=false completes WITHOUT marker,
+    // while exact 2 MiB with textTruncated=true IS explicitly capped with the marker.
+    const exactRemaining = MAX_HYDRATION_TOTAL_BYTES - Buffer.byteLength(baseText, "utf8");
+    const exactChunk = "a".repeat(exactRemaining);
+
+    const exactCompleteAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-exact-2mib",
+      fetcher: async (req) => {
+        if (req.itemId === "msg-exact-ok") {
+          return {
+            threadId: "synthetic-exact-2mib",
+            items: [
+              threadItem(1, {
+                itemId: "msg-exact-ok",
+                type: "assistant_message",
+                text: exactChunk,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "msg-exact-more") {
+          return {
+            threadId: "synthetic-exact-2mib",
+            items: [
+              threadItem(2, {
+                itemId: "msg-exact-more",
+                type: "assistant_message",
+                text: exactChunk,
+                textTruncated: true,
+                nextTextOffset: MAX_HYDRATION_TOTAL_BYTES,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "synthetic-exact-2mib",
+          items: [
+            threadItem(1, {
+              itemId: "msg-exact-ok",
+              type: "assistant_message",
+              text: baseText,
+              textTruncated: true,
+              nextTextOffset: baseText.length,
+            }),
+            threadItem(2, {
+              itemId: "msg-exact-more",
+              type: "assistant_message",
+              text: baseText,
+              textTruncated: true,
+              nextTextOffset: baseText.length,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 2,
+        };
+      },
+    });
+    const [exactSession] = await exactCompleteAdapter.discoverSessions();
+    const exactHistory = await exactCompleteAdapter.readHistory(exactSession!);
+    expect(exactHistory).toHaveLength(2);
+    const exactOk = exactHistory[0]!;
+    const exactMore = exactHistory[1]!;
+    if (exactOk.kind !== "message" || exactMore.kind !== "message") {
+      throw new Error("expected message events");
+    }
+    expect(Buffer.byteLength(exactOk.text, "utf8")).toBe(MAX_HYDRATION_TOTAL_BYTES);
+    expect(exactOk.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(false);
+    expect(Buffer.byteLength(exactMore.text, "utf8")).toBeLessThanOrEqual(MAX_HYDRATION_TOTAL_BYTES);
+    expect(exactMore.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(true);
+  });
 });
 
 describe("Antigravity transcript adapter hardening", () => {
@@ -3658,5 +4036,91 @@ describe("Antigravity transcript adapter hardening", () => {
           startOffset: 0,
         }),
     ).toThrow(SourceLostError);
+  });
+
+  test("Astra 8: watch rejects on initial gap-delivery throw (even without onError) and retains handoff state to resume at the first undelivered record", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "startup-delivery-throw.jsonl");
+    writeFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "History record 1" }) + "\n",
+    );
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+    const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    const history = await adapter.readHistory(desc);
+    expect(history).toHaveLength(1);
+    const prefix = history[0]!.id.replace(/-1-user$/, "");
+
+    // Append TWO gap records between readHistory() and watch().
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "Gap record 2" }) +
+        "\n" +
+        JSON.stringify({ type: "USER_INPUT", content: "Gap record 3" }) +
+        "\n",
+    );
+
+    // Case 1: onEvent throws on the FIRST gap record, with onError OMITTED.
+    // watch() MUST reject (never resolve with a stopped watcher!) and preserve handoff at Gap record 2.
+    const failedDelivered: RawAgentEvent[] = [];
+    await expect(
+      adapter.watch(desc, (ev) => {
+        if (failedDelivered.length === 0) {
+          throw new Error("synthetic first-gap failure");
+        }
+        failedDelivered.push(ev);
+      }),
+    ).rejects.toThrow("synthetic first-gap failure");
+    expect(failedDelivered).toEqual([]);
+
+    // Confirm the failed watcher is truly stopped: appending while stopped does not deliver to it.
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "Gap record 4 while stopped" }) + "\n",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(failedDelivered).toEqual([]);
+
+    // Case 2: Next watch() succeeds on Gap record 2, then throws on Gap record 3 (still without onError).
+    // Must reject AND advance handoff past delivered Gap record 2 so Gap record 3 is the next resume point!
+    const partialDelivered: RawAgentEvent[] = [];
+    await expect(
+      adapter.watch(desc, (ev) => {
+        if (partialDelivered.length === 1) {
+          throw new Error("synthetic second-gap failure");
+        }
+        partialDelivered.push(ev);
+      }),
+    ).rejects.toThrow("synthetic second-gap failure");
+    expect(partialDelivered).toMatchObject([
+      { id: `${prefix}-2-user`, kind: "message", text: "Gap record 2" },
+    ]);
+
+    // Subsequent watch() must resume cleanly from Gap record 3 (NO duplication of Gap record 2,
+    // NO loss of Gap record 3 or Gap record 4) and continue delivering subsequent live records!
+    const resumed: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc, (ev) => resumed.push(ev));
+    try {
+      await until(() => resumed.length >= 2);
+      expect(resumed.slice(0, 2)).toMatchObject([
+        { id: `${prefix}-3-user`, kind: "message", text: "Gap record 3" },
+        { id: `${prefix}-4-user`, kind: "message", text: "Gap record 4 while stopped" },
+      ]);
+
+      appendFileSync(
+        filePath,
+        JSON.stringify({ type: "USER_INPUT", content: "Live record 5 after recovery" }) + "\n",
+      );
+      await until(() => resumed.length >= 3);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(resumed).toMatchObject([
+        { id: `${prefix}-3-user`, kind: "message", text: "Gap record 3" },
+        { id: `${prefix}-4-user`, kind: "message", text: "Gap record 4 while stopped" },
+        { id: `${prefix}-5-user`, kind: "message", text: "Live record 5 after recovery" },
+      ]);
+    } finally {
+      stop();
+    }
   });
 });
