@@ -17,7 +17,11 @@ import { findSessionByBindNonce } from "../src/adapters/bind.ts";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
 import { CodexCliAdapter } from "../src/adapters/codex.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
-import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
+import {
+  computeByteFingerprint,
+  JsonlFileTailer,
+  SourceLostError,
+} from "../src/adapters/jsonl-tailer.ts";
 import { runShare } from "../src/cli.ts";
 import {
   HYDRATION_TRUNCATION_MARKER,
@@ -10775,5 +10779,545 @@ describe("Antigravity transcript adapter hardening", () => {
       }),
     ]);
     expect(rejected).toEqual([]);
+  });
+
+  test("readHistory() -> watch() rejects same-inode overwrite with a different, longer valid record across Antigravity, Codex, Claude, Generic, and JsonlFileTailer", async () => {
+    const fixture = createFixture();
+
+    const adapters = [
+      {
+        kind: "antigravity" as const,
+        incompleteFirst: '{"type":"USER_INPUT","step_index":1,"content":"original incomplete prefix',
+        longerReplacement: JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 99,
+          content:
+            "completely different and strictly longer replacement antigravity transcript record after in-place truncate",
+        }),
+        completeFirst: JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 1,
+          content: "First complete antigravity record",
+        }),
+        makeAdapter: () => new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS }),
+        makeDesc: (p: string) => AntigravityTranscriptAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "codex" as const,
+        incompleteFirst:
+          '{"timestamp":"2026-12-07T11:00:00.000Z","type":"event_msg","payload":{"type":"agent_message","message":"original incomplete',
+        longerReplacement: JSON.stringify({
+          timestamp: "2026-12-07T11:00:01.000Z",
+          type: "event_msg",
+          payload: {
+            type: "agent_message",
+            message:
+              "completely different and strictly longer replacement codex transcript record after in-place truncate",
+          },
+        }),
+        completeFirst: JSON.stringify({
+          timestamp: "2026-12-07T11:00:00.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "First complete codex record" },
+        }),
+        makeAdapter: () => new CodexCliAdapter({ pollIntervalMs: POLL_MS }),
+        makeDesc: (p: string) => CodexCliAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "claude" as const,
+        incompleteFirst:
+          '{"type":"assistant","uuid":"c-orig-1","timestamp":"2026-12-07T11:00:00.000Z","message":{"role":"assistant","content":"orig incomplete',
+        longerReplacement: JSON.stringify({
+          type: "assistant",
+          uuid: "c-repl-99",
+          timestamp: "2026-12-07T11:00:01.000Z",
+          message: {
+            role: "assistant",
+            content:
+              "completely different and strictly longer replacement claude transcript record after in-place truncate",
+          },
+        }),
+        completeFirst: JSON.stringify({
+          type: "assistant",
+          uuid: "c-complete-1",
+          timestamp: "2026-12-07T11:00:00.000Z",
+          message: { role: "assistant", content: "First complete claude record" },
+        }),
+        makeAdapter: () => new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS }),
+        makeDesc: (p: string) => ClaudeCodeAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "generic" as const,
+        incompleteFirst: '{"id":"g-orig-1","ts":1700000060000,"kind":"message","role":"assistant","text":"orig incomplete',
+        longerReplacement: JSON.stringify({
+          id: "g-repl-99",
+          ts: 1_700_000_060_001,
+          kind: "message",
+          role: "assistant",
+          text: "completely different and strictly longer replacement generic transcript record after in-place truncate",
+        }),
+        completeFirst: JSON.stringify({
+          id: "g-complete-1",
+          ts: 1_700_000_060_000,
+          kind: "message",
+          role: "assistant",
+          text: "First complete generic record",
+        }),
+        makeAdapter: (p: string) => new GenericJsonlAdapter({ filePath: p, pollIntervalMs: POLL_MS }),
+        makeDesc: (p: string) => GenericJsonlAdapter.descriptorForFile(p),
+      },
+    ];
+
+    // 1. Pre-watch same-inode truncate + DIFFERENT, LONGER valid record on incomplete first line (offset=0)
+    //    AND on complete first line + incomplete second line (offset > 0).
+    for (const entry of adapters) {
+      // 1a. Incomplete first record (offset = 0, observedByteLength > 0)
+      {
+        const filePath = join(fixture, `${entry.kind}-rewrite-longer-first.jsonl`);
+        writeFileSync(filePath, entry.incompleteFirst, "utf8");
+        const beforeStat = statSync(filePath);
+
+        const adapter = entry.makeAdapter(filePath);
+        const desc = entry.makeDesc(filePath);
+        expect(await adapter.readHistory(desc)).toEqual([]);
+
+        // Truncate same inode to 0 and write a DIFFERENT, strictly LONGER valid record.
+        truncateSync(filePath, 0);
+        appendFileSync(filePath, `${entry.longerReplacement}\n`, "utf8");
+        const afterStat = statSync(filePath);
+        expect(afterStat.dev).toBe(beforeStat.dev);
+        expect(afterStat.ino).toBe(beforeStat.ino);
+        expect(afterStat.size).toBeGreaterThan(beforeStat.size);
+
+        const emitted: RawAgentEvent[] = [];
+        const errors: Error[] = [];
+        await expect(
+          adapter.watch(
+            desc,
+            (ev) => emitted.push(ev),
+            (err) => errors.push(err),
+          ),
+        ).rejects.toThrow(SourceLostError);
+        expect(emitted).toEqual([]);
+        expect(errors).toEqual([]);
+      }
+
+      // 1b. Complete first line + incomplete second line (offset > 0, observedByteLength > offset)
+      {
+        const filePath = join(fixture, `${entry.kind}-rewrite-longer-second.jsonl`);
+        const initialContent = `${entry.completeFirst}\n${entry.incompleteFirst}`;
+        writeFileSync(filePath, initialContent, "utf8");
+        const beforeStat = statSync(filePath);
+
+        const adapter = entry.makeAdapter(filePath);
+        const desc = entry.makeDesc(filePath);
+        const history = await adapter.readHistory(desc);
+        expect(history).toHaveLength(1);
+
+        // Truncate same inode and rewrite with a DIFFERENT, strictly LONGER second record.
+        truncateSync(filePath, 0);
+        appendFileSync(filePath, `${entry.completeFirst}\n${entry.longerReplacement}\n`, "utf8");
+        const afterStat = statSync(filePath);
+        expect(afterStat.dev).toBe(beforeStat.dev);
+        expect(afterStat.ino).toBe(beforeStat.ino);
+        expect(afterStat.size).toBeGreaterThan(beforeStat.size);
+
+        const emitted: RawAgentEvent[] = [];
+        const errors: Error[] = [];
+        await expect(
+          adapter.watch(
+            desc,
+            (ev) => emitted.push(ev),
+            (err) => errors.push(err),
+          ),
+        ).rejects.toThrow(SourceLostError);
+        expect(emitted).toEqual([]);
+        expect(errors).toEqual([]);
+      }
+    }
+
+    // 2. Antigravity: same-inode truncate + DIFFERENT, LONGER valid record inside beforeTailerStart and beforeTailerDrain
+    for (const seam of ["beforeTailerStart", "beforeTailerDrain"] as const) {
+      const filePath = join(fixture, `agy-rewrite-longer-${seam}.jsonl`);
+      const incompletePrefix = '{"type":"USER_INPUT","step_index":1,"content":"original incomplete prefix';
+      const longerReplacement = `${JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 42,
+        content:
+          "different strictly longer replacement record written on the same inode inside watch startup seam",
+      })}\n`;
+      writeFileSync(filePath, incompletePrefix, "utf8");
+      const beforeStat = statSync(filePath);
+      expect(Buffer.byteLength(longerReplacement, "utf8")).toBeGreaterThan(beforeStat.size);
+
+      let rewrote = false;
+      const rewriteInSeam = () => {
+        if (rewrote) return;
+        rewrote = true;
+        truncateSync(filePath, 0);
+        appendFileSync(filePath, longerReplacement, "utf8");
+      };
+
+      const adapter = new AntigravityTranscriptAdapter({
+        pollIntervalMs: POLL_MS,
+        ...(seam === "beforeTailerStart"
+          ? { beforeTailerStart: rewriteInSeam }
+          : { beforeTailerDrain: rewriteInSeam }),
+      });
+      const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+      expect(await adapter.readHistory(desc)).toEqual([]);
+
+      const emitted: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      await expect(
+        adapter.watch(
+          desc,
+          (ev) => emitted.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+      expect(rewrote).toBe(true);
+      expect(emitted).toEqual([]);
+      expect(errors).toEqual([]);
+    }
+
+    // 3. Direct JsonlFileTailer: observedFingerprint rejects same-inode longer overwrite both on open and on initial drain
+    {
+      const tailerPath = join(fixture, "tailer-observed-fingerprint.jsonl");
+      const incompletePrefix = '{"partial":"original-prefix-before-rewrite"';
+      const rawPrefix = Buffer.from(incompletePrefix, "utf8");
+      writeFileSync(tailerPath, rawPrefix);
+      const st = statSync(tailerPath);
+      const fp = computeByteFingerprint(rawPrefix, 0, rawPrefix.length);
+      expect(fp).toBeDefined();
+
+      // Open while prefix still matches, then overwrite in-place with a DIFFERENT, LONGER valid line before start().
+      const tailer = new JsonlFileTailer(tailerPath, {
+        startFrom: "end",
+        pollIntervalMs: POLL_MS,
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: 0,
+        observedByteLength: rawPrefix.length,
+        observedFingerprint: fp,
+      });
+
+      const longerLine = `${JSON.stringify({ replacement: "different-and-strictly-longer-record-payload-1234567890" })}\n`;
+      expect(Buffer.byteLength(longerLine, "utf8")).toBeGreaterThan(rawPrefix.length);
+      truncateSync(tailerPath, 0);
+      appendFileSync(tailerPath, longerLine, "utf8");
+
+      const lines: string[] = [];
+      const errors: Error[] = [];
+      const stop = tailer.start(
+        (line) => lines.push(line),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(lines).toEqual([]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toBeInstanceOf(SourceLostError);
+      } finally {
+        stop();
+      }
+
+      // Opening a fresh tailer against the already-rewritten inode throws SourceLostError immediately.
+      expect(
+        () =>
+          new JsonlFileTailer(tailerPath, {
+            startFrom: "end",
+            pollIntervalMs: POLL_MS,
+            pinnedDev: st.dev,
+            pinnedIno: st.ino,
+            startOffset: 0,
+            observedByteLength: rawPrefix.length,
+            observedFingerprint: fp,
+          }),
+      ).toThrow(SourceLostError);
+    }
+  });
+
+  test("partially pinned startOffset:0 retry rejects same-device swap between pre-check and open without mixing transcripts, while unpinned retry on unchanged file resumes cleanly", async () => {
+    const fixture = createFixture();
+
+    const cases = [
+      {
+        kind: "generic" as const,
+        origLines: [
+          JSON.stringify({ id: "g-orig-1", ts: 1_700_000_070_001, kind: "message", role: "assistant", text: "Original msg 1" }),
+          JSON.stringify({ id: "g-orig-2", ts: 1_700_000_070_002, kind: "message", role: "assistant", text: "Original msg 2" }),
+        ],
+        liveLine: JSON.stringify({ id: "g-orig-3", ts: 1_700_000_070_003, kind: "message", role: "assistant", text: "Original live msg 3" }),
+        replacementLines: [
+          JSON.stringify({ id: "g-rep-1", ts: 1_700_000_071_001, kind: "message", role: "assistant", text: "Replacement transcript message 1 with extra padding bytes" }),
+          JSON.stringify({ id: "g-rep-2", ts: 1_700_000_071_002, kind: "message", role: "assistant", text: "Replacement transcript message 2 with extra padding bytes" }),
+          JSON.stringify({ id: "g-rep-3", ts: 1_700_000_071_003, kind: "message", role: "assistant", text: "Replacement transcript message 3 with extra padding bytes" }),
+        ],
+        makeAdapter: (p: string, beforeTailerStart?: () => void) =>
+          new GenericJsonlAdapter({ filePath: p, pollIntervalMs: POLL_MS, beforeTailerStart }),
+        makeDesc: (p: string) => GenericJsonlAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "claude" as const,
+        origLines: [
+          JSON.stringify({ type: "assistant", uuid: "c-orig-1", timestamp: "2026-12-07T12:00:01.000Z", message: { role: "assistant", content: "Original msg 1" } }),
+          JSON.stringify({ type: "assistant", uuid: "c-orig-2", timestamp: "2026-12-07T12:00:02.000Z", message: { role: "assistant", content: "Original msg 2" } }),
+        ],
+        liveLine: JSON.stringify({ type: "assistant", uuid: "c-orig-3", timestamp: "2026-12-07T12:00:03.000Z", message: { role: "assistant", content: "Original live msg 3" } }),
+        replacementLines: [
+          JSON.stringify({ type: "assistant", uuid: "c-rep-1", timestamp: "2026-12-07T12:01:01.000Z", message: { role: "assistant", content: "Replacement transcript message 1 with extra padding bytes" } }),
+          JSON.stringify({ type: "assistant", uuid: "c-rep-2", timestamp: "2026-12-07T12:01:02.000Z", message: { role: "assistant", content: "Replacement transcript message 2 with extra padding bytes" } }),
+          JSON.stringify({ type: "assistant", uuid: "c-rep-3", timestamp: "2026-12-07T12:01:03.000Z", message: { role: "assistant", content: "Replacement transcript message 3 with extra padding bytes" } }),
+        ],
+        makeAdapter: (_p: string, beforeTailerStart?: () => void) =>
+          new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS, beforeTailerStart }),
+        makeDesc: (p: string) => ClaudeCodeAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "codex" as const,
+        origLines: [
+          JSON.stringify({ timestamp: "2026-12-07T12:00:01.000Z", type: "event_msg", payload: { type: "agent_message", message: "Original msg 1" } }),
+          JSON.stringify({ timestamp: "2026-12-07T12:00:02.000Z", type: "event_msg", payload: { type: "agent_message", message: "Original msg 2" } }),
+        ],
+        liveLine: JSON.stringify({ timestamp: "2026-12-07T12:00:03.000Z", type: "event_msg", payload: { type: "agent_message", message: "Original live msg 3" } }),
+        replacementLines: [
+          JSON.stringify({ timestamp: "2026-12-07T12:01:01.000Z", type: "event_msg", payload: { type: "agent_message", message: "Replacement transcript message 1 with extra padding bytes" } }),
+          JSON.stringify({ timestamp: "2026-12-07T12:01:02.000Z", type: "event_msg", payload: { type: "agent_message", message: "Replacement transcript message 2 with extra padding bytes" } }),
+          JSON.stringify({ timestamp: "2026-12-07T12:01:03.000Z", type: "event_msg", payload: { type: "agent_message", message: "Replacement transcript message 3 with extra padding bytes" } }),
+        ],
+        makeAdapter: (_p: string, beforeTailerStart?: () => void) =>
+          new CodexCliAdapter({ pollIntervalMs: POLL_MS, beforeTailerStart }),
+        makeDesc: (p: string) => CodexCliAdapter.descriptorForFile(p),
+      },
+      {
+        kind: "antigravity" as const,
+        origLines: [
+          JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 1, content: "Original msg 1" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, content: "Original msg 2" }),
+        ],
+        liveLine: JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 3, content: "Original live msg 3" }),
+        replacementLines: [
+          JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 101, content: "Replacement transcript message 1 with extra padding bytes" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 102, content: "Replacement transcript message 2 with extra padding bytes" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 103, content: "Replacement transcript message 3 with extra padding bytes" }),
+        ],
+        makeAdapter: (_p: string, beforeTailerStart?: () => void) =>
+          new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS, beforeTailerStart }),
+        makeDesc: (p: string) => AntigravityTranscriptAdapter.descriptorForFile(p),
+      },
+    ];
+
+    for (const c of cases) {
+      // (a) Partially pinned (pinnedDev only, no pinnedIno) startOffset: 0 retry with same-device swap between pre-check and tailer open.
+      {
+        const filePath = join(fixture, `${c.kind}-partial-pin-swap.jsonl`);
+        const replacementPath = join(fixture, `${c.kind}-partial-pin-replacement.jsonl`);
+        writeFileSync(filePath, `${c.origLines.join("\n")}\n`, "utf8");
+        writeFileSync(replacementPath, `${c.replacementLines.join("\n")}\n`, "utf8");
+        const origStat = statSync(filePath);
+        const repStat = statSync(replacementPath);
+        expect(repStat.dev).toBe(origStat.dev);
+        expect(repStat.ino).not.toBe(origStat.ino);
+        expect(repStat.size).toBeGreaterThanOrEqual(origStat.size);
+
+        let swapOnNextOpen = false;
+        let swapped = false;
+        const adapter = c.makeAdapter(filePath, () => {
+          if (!swapOnNextOpen || swapped) return;
+          swapped = true;
+          renameSync(replacementPath, filePath);
+        });
+        const desc = {
+          ...c.makeDesc(filePath),
+          pinnedDev: origStat.dev,
+          startOffset: 0,
+        };
+        expect(desc.pinnedIno).toBeUndefined();
+
+        // Attempt 1: accept event 1, throw on event 2 -> checkpoints { dev, ino, offset, pendingEvents: [event2] }.
+        const firstAccepted: RawAgentEvent[] = [];
+        let seen = 0;
+        await expect(
+          adapter.watch(desc, (ev) => {
+            seen += 1;
+            if (seen === 2) throw new Error(`${c.kind} partial-pin fail on #2`);
+            firstAccepted.push(ev);
+          }),
+        ).rejects.toThrow(`${c.kind} partial-pin fail on #2`);
+        expect(firstAccepted).toMatchObject([{ kind: "message", text: "Original msg 1" }]);
+
+        // Attempt 2: swap in same-device replacement between pre-check lstat and JsonlFileTailer open.
+        // MUST reject with SourceLostError and emit ZERO events (never mix original pendingEvents with replacement!).
+        swapOnNextOpen = true;
+        const retryDelivered: RawAgentEvent[] = [];
+        const retryErrors: Error[] = [];
+        await expect(
+          adapter.watch(
+            desc,
+            (ev) => retryDelivered.push(ev),
+            (err) => retryErrors.push(err),
+          ),
+        ).rejects.toThrow(SourceLostError);
+        expect(swapped).toBe(true);
+        expect(retryDelivered).toEqual([]);
+        expect(retryErrors).toEqual([]);
+      }
+
+      // (b) Unpinned (no pinnedDev, no pinnedIno) startOffset: 0 retry on the SAME unchanged file
+      //     resumes cleanly delivering ONLY the remaining undelivered event without duplicating event 1.
+      {
+        const filePath = join(fixture, `${c.kind}-unpinned-same-file-retry.jsonl`);
+        writeFileSync(filePath, `${c.origLines.join("\n")}\n`, "utf8");
+
+        const adapter = c.makeAdapter(filePath);
+        const desc = {
+          ...c.makeDesc(filePath),
+          startOffset: 0,
+        };
+        expect(desc.pinnedDev).toBeUndefined();
+        expect(desc.pinnedIno).toBeUndefined();
+
+        const firstAccepted: RawAgentEvent[] = [];
+        let seen = 0;
+        await expect(
+          adapter.watch(desc, (ev) => {
+            seen += 1;
+            if (seen === 2) throw new Error(`${c.kind} unpinned fail on #2`);
+            firstAccepted.push(ev);
+          }),
+        ).rejects.toThrow(`${c.kind} unpinned fail on #2`);
+        expect(firstAccepted).toMatchObject([{ kind: "message", text: "Original msg 1" }]);
+
+        const retryDelivered: RawAgentEvent[] = [];
+        const retryErrors: Error[] = [];
+        const stop = await adapter.watch(
+          desc,
+          (ev) => retryDelivered.push(ev),
+          (err) => retryErrors.push(err),
+        );
+        try {
+          expect(retryDelivered).toHaveLength(1);
+          expect(retryDelivered[0]).toMatchObject({ kind: "message", text: "Original msg 2" });
+
+          appendFileSync(filePath, `${c.liveLine}\n`, "utf8");
+          await until(() => retryDelivered.length >= 2);
+          expect(retryErrors).toEqual([]);
+          expect(retryDelivered[1]).toMatchObject({ kind: "message", text: "Original live msg 3" });
+        } finally {
+          stop();
+        }
+      }
+    }
+  });
+
+  test("T3IngestState rejects intra-page revision rollback from running rev 3 to older completed rev 2 and keeps cursor pinned", () => {
+    const ingest = new T3IngestState();
+    const thread = { threadId: "synthetic-single-page-rollback" };
+    const t1 = "2026-12-07T13:01:00.000Z";
+    const t2 = "2026-12-07T13:02:00.000Z";
+    const t3 = "2026-12-07T13:03:00.000Z";
+
+    // Page 1: completed revision 1 at position 5.
+    const page1 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "rev 1 completed",
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page1.updates).toMatchObject([
+      { id: "item-x", kind: "message", text: "rev 1 completed" },
+    ]);
+    expect(page1.nextAfterPosition).toBe(5);
+
+    // Page 2 (single page): running revision 3 (later updatedAt t3) followed by stale completed
+    // revision 2 (earlier updatedAt t2) for the same item/key at position 5.
+    // MUST emit ONLY revision 3, ignore revision 2, and keep nextAfterPosition pinned at 4!
+    const page2 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "running",
+            text: "rev 3 running",
+            updatedAt: t3,
+          }),
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "rev 2 stale completed",
+            updatedAt: t2,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page2.updates).toHaveLength(1);
+    expect(page2.updates[0]).toMatchObject({
+      id: "item-x",
+      kind: "message",
+      text: "rev 3 running",
+    });
+    expect(page2.skipped).toBe(1);
+    expect(page2.runningItemIds).toEqual(["item-x"]);
+    expect(page2.nextAfterPosition).toBe(4);
+
+    // Page 3: completion of revision 3 (t3) followed in the SAME page by stale completed rev 2 (t2)
+    // and stale running rev 3 (t3) -> emits only completed rev 3, ignores both rollbacks, advances cursor to 5.
+    const page3 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "rev 3 completed",
+            updatedAt: t3,
+          }),
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "completed",
+            text: "rev 2 stale completed again",
+            updatedAt: t2,
+          }),
+          threadItem(5, {
+            itemId: "item-x",
+            type: "assistant_message",
+            status: "running",
+            text: "rev 3 stale running replay",
+            updatedAt: t3,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page3.updates).toHaveLength(1);
+    expect(page3.updates[0]).toMatchObject({
+      id: "item-x",
+      kind: "message",
+      text: "rev 3 completed",
+    });
+    expect(page3.skipped).toBe(2);
+    expect(page3.runningItemIds).toEqual([]);
+    expect(page3.nextAfterPosition).toBe(5);
   });
 });

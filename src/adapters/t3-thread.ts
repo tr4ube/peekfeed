@@ -1995,13 +1995,16 @@ export class T3IngestState {
     };
 
     // Validate item thread identity BEFORE mutating per-item state, ignore stale retries of
-    // items already seen at a newer/completed revision (while accepting demonstrably newer
-    // revisions even if mutable/truncated), and ignore already-settled items behind
-    // prunedThroughPosition whose revisions were evicted to keep the settled window bounded.
+    // items already seen at a newer/completed revision (across previous pages AND earlier in
+    // the current page, while accepting demonstrably newer revisions even if mutable/truncated),
+    // and ignore already-settled items behind prunedThroughPosition whose revisions were evicted
+    // to keep the settled window bounded.
     let staleSkipped = 0;
     let rawHighWaterMark = Math.max(state.highWaterMark, page.nextPosition ?? -1);
     const validItems: T3ThreadItem[] = [];
     const filteredItems: T3ThreadItem[] = [];
+    const pageRunningTimestamps = new Map<string, ParsedItemTimestamp | null>();
+    const pageCompletedItems = new Map<string, T3CompletedItemState>();
     for (const item of page.items) {
       rawHighWaterMark = Math.max(rawHighWaterMark, item.position);
       const eff = getEffectiveSourceThreadId(item, threadId);
@@ -2011,12 +2014,14 @@ export class T3IngestState {
       validItems.push(item);
       const key = itemTrackingKey(eff.value, item.itemId);
       const incomingTs = parseItemTimestamp(item);
-      const activeRunningTs = state.runningTimestamps.get(key);
+      const pageRunningTs = pageRunningTimestamps.get(key);
+      const activeRunningTs =
+        pageRunningTs === undefined ? state.runningTimestamps.get(key) : (pageRunningTs ?? undefined);
       if (activeRunningTs && incomingTs && compareItemTimestamps(incomingTs, activeRunningTs) < 0) {
         staleSkipped += 1;
         continue;
       }
-      const completed = state.completedItems.get(key);
+      const completed = pageCompletedItems.get(key) ?? state.completedItems.get(key);
       if (completed) {
         const tsCmp =
           incomingTs && completed.timestamp
@@ -2045,6 +2050,7 @@ export class T3IngestState {
       }
       if (
         !state.baseline.has(key) &&
+        !pageCompletedItems.has(key) &&
         !state.completedItems.has(key) &&
         item.position <= state.prunedThroughPosition
       ) {
@@ -2052,6 +2058,16 @@ export class T3IngestState {
         continue;
       }
       filteredItems.push(item);
+      if (isMutableItem(item)) {
+        if (incomingTs) {
+          if (!activeRunningTs || compareItemTimestamps(incomingTs, activeRunningTs) > 0) {
+            pageRunningTimestamps.set(key, incomingTs);
+          }
+        }
+      } else {
+        pageRunningTimestamps.set(key, null);
+        pageCompletedItems.set(key, createCompletedItemState(item));
+      }
     }
 
     const filteredPage: T3ThreadReadResult =

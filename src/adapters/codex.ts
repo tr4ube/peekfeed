@@ -3,7 +3,13 @@ import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer, readPinnedFile, SourceLostError } from "./jsonl-tailer.ts";
+import {
+  computeHistoryObservedFingerprint,
+  JsonlFileTailer,
+  readPinnedFile,
+  SourceLostError,
+  type ObservedByteFingerprint,
+} from "./jsonl-tailer.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -12,6 +18,8 @@ export interface CodexAdapterOptions {
    */
   sessionsDir?: string;
   pollIntervalMs?: number;
+  /** Test seam: invoked right before opening JsonlFileTailer during watch(). */
+  beforeTailerStart?: () => void;
 }
 
 interface CodexRolloutLine {
@@ -769,6 +777,7 @@ interface CodexHistoryHandoff {
   sourceLocation: string;
   offset: number;
   observedByteLength: number;
+  observedFingerprint?: ObservedByteFingerprint;
   dev: number;
   ino: number;
   parser: CodexSessionParser;
@@ -780,15 +789,23 @@ export class CodexCliAdapter implements PublisherAdapter {
   readonly kind = "codex" as const;
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly beforeTailerStart?: () => void;
   private readonly historyPins = new WeakMap<
     SessionDescriptor,
-    { path: string; dev: number; ino: number; observedByteLength: number }
+    {
+      path: string;
+      dev: number;
+      ino: number;
+      observedByteLength: number;
+      observedFingerprint?: ObservedByteFingerprint;
+    }
   >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, CodexHistoryHandoff>();
 
   constructor(options: CodexAdapterOptions = {}) {
     this.sessionsDir = options.sessionsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.beforeTailerStart = options.beforeTailerStart;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -881,16 +898,19 @@ export class CodexCliAdapter implements PublisherAdapter {
     }
 
     const observedByteLength = Math.max(st.size, fullBuffer.length);
+    const observedFingerprint = computeHistoryObservedFingerprint(fullBuffer, handoffOffset);
     this.historyPins.set(session, {
       path: session.sourceLocation,
       dev: st.dev,
       ino: st.ino,
       observedByteLength,
+      observedFingerprint,
     });
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
       observedByteLength,
+      observedFingerprint,
       dev: st.dev,
       ino: st.ino,
       parser,
@@ -950,7 +970,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       matchingHistoryPin !== undefined &&
       pinnedDev === matchingHistoryPin.dev &&
       pinnedIno === matchingHistoryPin.ino;
-    let observedByteLength =
+    const observedByteLength =
       handoff !== undefined
         ? Math.max(
             handoff.observedByteLength,
@@ -959,32 +979,36 @@ export class CodexCliAdapter implements PublisherAdapter {
         : historyPinMatchesEffectivePin
           ? matchingHistoryPin.observedByteLength
           : undefined;
+    const observedFingerprint =
+      handoff !== undefined
+        ? (handoff.observedFingerprint ??
+            (historyPinMatchesEffectivePin ? matchingHistoryPin.observedFingerprint : undefined))
+        : historyPinMatchesEffectivePin
+          ? matchingHistoryPin.observedFingerprint
+          : undefined;
 
-    let tailer = new JsonlFileTailer(session.sourceLocation, {
+    this.beforeTailerStart?.();
+
+    const effectivePinnedDev = handoff !== undefined ? handoff.dev : pinnedDev;
+    const effectivePinnedIno = handoff !== undefined ? handoff.ino : pinnedIno;
+    const effectiveStrictPin =
+      strictPin || effectivePinnedDev !== undefined || effectivePinnedIno !== undefined;
+
+    const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev,
-      pinnedIno,
+      pinnedDev: effectivePinnedDev,
+      pinnedIno: effectivePinnedIno,
       startOffset: handoff !== undefined ? handoff.offset : session.startOffset,
       observedByteLength,
+      observedFingerprint,
     });
     if (
       handoff !== undefined &&
-      !strictPin &&
-      tailer.isOpen &&
-      (tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino)
+      (!tailer.isOpen || tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino)
     ) {
       tailer.stop();
-      this.historyHandoffs.delete(session);
-      handoff = undefined;
-      observedByteLength = undefined;
-      tailer = new JsonlFileTailer(session.sourceLocation, {
-        startFrom: "end",
-        pollIntervalMs: this.pollIntervalMs,
-        pinnedDev,
-        pinnedIno,
-        startOffset: session.startOffset,
-      });
+      throw new SourceLostError("Codex transcript identity changed before checkpoint resumption");
     }
     const parser = handoff ? handoff.parser.clone() : new CodexSessionParser();
     let starting = true;
@@ -1007,7 +1031,7 @@ export class CodexCliAdapter implements PublisherAdapter {
         },
         (err) => {
           if (stopped) return;
-          if (starting && (strictPin || err instanceof SourceLostError)) {
+          if (starting && (effectiveStrictPin || err instanceof SourceLostError)) {
             stopped = true;
             tailer.stop();
             startupError = err;
@@ -1021,7 +1045,13 @@ export class CodexCliAdapter implements PublisherAdapter {
       tailer.stop();
       throw err;
     }
-    if (startupError || stopped || (strictPin && !tailer.isOpen)) {
+    if (
+      startupError ||
+      stopped ||
+      (effectiveStrictPin && !tailer.isOpen) ||
+      (handoff !== undefined &&
+        (!tailer.isOpen || tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino))
+    ) {
       stopped = true;
       stop();
       throw startupError ?? new SourceLostError("Codex transcript failed to open during startup");
@@ -1032,8 +1062,9 @@ export class CodexCliAdapter implements PublisherAdapter {
       observedByteLength ?? 0,
       tailer.observedByteLength,
     );
-    const checkpointDev = tailer.openedDev ?? pinnedDev;
-    const checkpointIno = tailer.openedIno ?? pinnedIno;
+    const checkpointObservedFingerprint = tailer.getTrailingFingerprint() ?? observedFingerprint;
+    const checkpointDev = tailer.openedDev ?? effectivePinnedDev;
+    const checkpointIno = tailer.openedIno ?? effectivePinnedIno;
     const saveRetryCheckpoint = (fromIndex: number) => {
       if (checkpointDev === undefined || checkpointIno === undefined) {
         return;
@@ -1042,6 +1073,7 @@ export class CodexCliAdapter implements PublisherAdapter {
         sourceLocation: session.sourceLocation,
         offset: drainedOffset,
         observedByteLength: checkpointObservedByteLength,
+        observedFingerprint: checkpointObservedFingerprint,
         dev: checkpointDev,
         ino: checkpointIno,
         parser,
@@ -1076,6 +1108,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       this.historyPins.set(session, {
         ...matchingHistoryPin,
         observedByteLength: checkpointObservedByteLength,
+        observedFingerprint: checkpointObservedFingerprint,
       });
     }
     return () => {

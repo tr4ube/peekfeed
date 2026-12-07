@@ -6,7 +6,12 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
-import { JsonlFileTailer, SourceLostError } from "./jsonl-tailer.ts";
+import {
+  computeHistoryObservedFingerprint,
+  JsonlFileTailer,
+  SourceLostError,
+  type ObservedByteFingerprint,
+} from "./jsonl-tailer.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface AntigravityAdapterOptions {
@@ -285,6 +290,7 @@ interface AntigravityHistoryHandoff {
   ino: number;
   offset: number;
   observedByteLength: number;
+  observedFingerprint?: ObservedByteFingerprint;
   parser: AntigravitySessionParser;
   pendingEvents?: RawAgentEvent[];
   requestedStartOffset?: number;
@@ -335,7 +341,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   private readonly beforeTailerDrain?: () => void;
   private readonly historyPins = new WeakMap<
     SessionDescriptor,
-    { path: string; dev: number; ino: number; observedByteLength: number }
+    {
+      path: string;
+      dev: number;
+      ino: number;
+      observedByteLength: number;
+      observedFingerprint?: ObservedByteFingerprint;
+    }
   >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, AntigravityHistoryHandoff>();
 
@@ -515,11 +527,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     }
 
     const observedByteLength = Math.max(fdStat.size, raw.length);
+    const observedFingerprint = computeHistoryObservedFingerprint(raw, handoffOffset);
     this.historyPins.set(session, {
       path,
       dev: fdStat.dev,
       ino: fdStat.ino,
       observedByteLength,
+      observedFingerprint,
     });
     this.historyHandoffs.set(session, {
       path,
@@ -527,6 +541,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       ino: fdStat.ino,
       offset: handoffOffset,
       observedByteLength,
+      observedFingerprint,
       parser,
     });
 
@@ -551,26 +566,36 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     let callerRepinnedAway = false;
     let startOffset = session.startOffset;
     let observedByteLength: number | undefined;
+    let observedFingerprint: ObservedByteFingerprint | undefined;
     if (cachedPin) {
       const cachedPinMatchesFile =
         cachedPin.path === path && stat.dev === cachedPin.dev && stat.ino === cachedPin.ino;
       if (cachedPinMatchesFile) {
-        const historyPinObserved =
+        const matchingHistoryPin =
           historyPin &&
           historyPin.path === path &&
           historyPin.dev === stat.dev &&
           historyPin.ino === stat.ino
-            ? historyPin.observedByteLength
-            : 0;
-        observedByteLength = Math.max(cachedPin.observedByteLength, historyPinObserved);
+            ? historyPin
+            : undefined;
+        observedByteLength = Math.max(
+          cachedPin.observedByteLength,
+          matchingHistoryPin?.observedByteLength ?? 0,
+        );
         if (stat.size < observedByteLength) {
           throw new SourceLostError("Antigravity transcript shrunk after history read");
         }
         if (candidate && candidate.requestedStartOffset === session.startOffset) {
           handoff = candidate;
           startOffset = candidate.offset;
-        } else if (candidate) {
-          this.historyHandoffs.delete(session);
+          observedFingerprint =
+            candidate.observedFingerprint ?? matchingHistoryPin?.observedFingerprint;
+        } else {
+          if (candidate) {
+            this.historyHandoffs.delete(session);
+          }
+          observedFingerprint =
+            matchingHistoryPin?.observedFingerprint ?? cachedPin.observedFingerprint;
         }
       } else {
         const devChanged = stat.dev !== cachedPin.dev;
@@ -595,9 +620,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     }
 
     const pinnedDev =
-      session.pinnedDev ?? (callerRepinnedAway ? stat.dev : cachedPin?.dev) ?? stat.dev;
+      handoff !== undefined
+        ? handoff.dev
+        : (session.pinnedDev ?? (callerRepinnedAway ? stat.dev : cachedPin?.dev) ?? stat.dev);
     const pinnedIno =
-      session.pinnedIno ?? (callerRepinnedAway ? stat.ino : cachedPin?.ino) ?? stat.ino;
+      handoff !== undefined
+        ? handoff.ino
+        : (session.pinnedIno ?? (callerRepinnedAway ? stat.ino : cachedPin?.ino) ?? stat.ino);
     // Clone the handoff parser so a startup open/drain or initial-delivery failure never mutates
     // the preserved handoff sequence state before a caller retries watch().
     const parser = handoff ? handoff.parser.clone() : new AntigravitySessionParser();
@@ -622,7 +651,15 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       pinnedIno,
       startOffset,
       observedByteLength,
+      observedFingerprint,
     });
+    if (
+      handoff !== undefined &&
+      (!tailer.isOpen || tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino)
+    ) {
+      tailer.stop();
+      throw new SourceLostError("Antigravity transcript identity changed before checkpoint resumption");
+    }
 
     try {
       this.beforeTailerDrain?.();
@@ -676,7 +713,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
     // start() may detect an open/identity failure in its synchronous first drain; never
     // consume the history handoff until the initial pinned open AND initial delivery succeed.
-    if (startupError || stopped || !tailer.isOpen) {
+    if (
+      startupError ||
+      stopped ||
+      !tailer.isOpen ||
+      (handoff !== undefined &&
+        (tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino))
+    ) {
       stopped = true;
       stop();
       throw startupError ?? new SourceLostError("Antigravity transcript failed to open during startup");
@@ -699,14 +742,18 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       observedByteLength ?? 0,
       tailer.observedByteLength,
     );
+    const checkpointObservedFingerprint = tailer.getTrailingFingerprint() ?? observedFingerprint;
+    const checkpointDev = tailer.openedDev ?? pinnedDev;
+    const checkpointIno = tailer.openedIno ?? pinnedIno;
 
     const saveRetryCheckpoint = (fromIndex: number) => {
       this.historyHandoffs.set(session, {
         path,
-        dev: pinnedDev,
-        ino: pinnedIno,
+        dev: checkpointDev,
+        ino: checkpointIno,
         offset: drainedOffset,
         observedByteLength: checkpointObservedByteLength,
+        observedFingerprint: checkpointObservedFingerprint,
         parser,
         pendingEvents: initialEvents.slice(fromIndex),
         requestedStartOffset: session.startOffset,
@@ -736,9 +783,10 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     if (cachedPin) {
       this.historyPins.set(session, {
         path,
-        dev: pinnedDev,
-        ino: pinnedIno,
+        dev: checkpointDev,
+        ino: checkpointIno,
         observedByteLength: checkpointObservedByteLength,
+        observedFingerprint: checkpointObservedFingerprint,
       });
     }
 

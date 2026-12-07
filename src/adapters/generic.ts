@@ -2,7 +2,13 @@ import { lstatSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer, readPinnedFile, SourceLostError } from "./jsonl-tailer.ts";
+import {
+  computeHistoryObservedFingerprint,
+  JsonlFileTailer,
+  readPinnedFile,
+  SourceLostError,
+  type ObservedByteFingerprint,
+} from "./jsonl-tailer.ts";
 
 const VALID_KINDS = new Set([
   "goal_update",
@@ -36,6 +42,7 @@ interface GenericHistoryHandoff {
   sourceLocation: string;
   offset: number;
   observedByteLength: number;
+  observedFingerprint?: ObservedByteFingerprint;
   dev: number;
   ino: number;
   seq: number;
@@ -47,15 +54,23 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
+  private readonly beforeTailerStart?: () => void;
   private readonly historyPins = new WeakMap<
     SessionDescriptor,
-    { path: string; dev: number; ino: number; observedByteLength: number }
+    {
+      path: string;
+      dev: number;
+      ino: number;
+      observedByteLength: number;
+      observedFingerprint?: ObservedByteFingerprint;
+    }
   >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, GenericHistoryHandoff>();
 
-  constructor(options: { filePath?: string; pollIntervalMs?: number } = {}) {
+  constructor(options: { filePath?: string; pollIntervalMs?: number; beforeTailerStart?: () => void } = {}) {
     this.filePath = options.filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.beforeTailerStart = options.beforeTailerStart;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -144,16 +159,19 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     }
 
     const observedByteLength = Math.max(stat.size, raw.length);
+    const observedFingerprint = computeHistoryObservedFingerprint(raw, handoffOffset);
     this.historyPins.set(session, {
       path: session.sourceLocation,
       dev: stat.dev,
       ino: stat.ino,
       observedByteLength,
+      observedFingerprint,
     });
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
       observedByteLength,
+      observedFingerprint,
       dev: stat.dev,
       ino: stat.ino,
       seq,
@@ -211,7 +229,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       matchingHistoryPin !== undefined &&
       pinnedDev === matchingHistoryPin.dev &&
       pinnedIno === matchingHistoryPin.ino;
-    let observedByteLength =
+    const observedByteLength =
       handoff !== undefined
         ? Math.max(
             handoff.observedByteLength,
@@ -220,32 +238,36 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         : historyPinMatchesEffectivePin
           ? matchingHistoryPin.observedByteLength
           : undefined;
+    const observedFingerprint =
+      handoff !== undefined
+        ? (handoff.observedFingerprint ??
+            (historyPinMatchesEffectivePin ? matchingHistoryPin.observedFingerprint : undefined))
+        : historyPinMatchesEffectivePin
+          ? matchingHistoryPin.observedFingerprint
+          : undefined;
 
-    let tailer = new JsonlFileTailer(session.sourceLocation, {
+    this.beforeTailerStart?.();
+
+    const effectivePinnedDev = handoff !== undefined ? handoff.dev : pinnedDev;
+    const effectivePinnedIno = handoff !== undefined ? handoff.ino : pinnedIno;
+    const effectiveStrictPin =
+      strictPin || effectivePinnedDev !== undefined || effectivePinnedIno !== undefined;
+
+    const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev,
-      pinnedIno,
+      pinnedDev: effectivePinnedDev,
+      pinnedIno: effectivePinnedIno,
       startOffset: handoff !== undefined ? handoff.offset : session.startOffset,
       observedByteLength,
+      observedFingerprint,
     });
     if (
       handoff !== undefined &&
-      !strictPin &&
-      tailer.isOpen &&
-      (tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino)
+      (!tailer.isOpen || tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino)
     ) {
       tailer.stop();
-      this.historyHandoffs.delete(session);
-      handoff = undefined;
-      observedByteLength = undefined;
-      tailer = new JsonlFileTailer(session.sourceLocation, {
-        startFrom: "end",
-        pollIntervalMs: this.pollIntervalMs,
-        pinnedDev,
-        pinnedIno,
-        startOffset: session.startOffset,
-      });
+      throw new SourceLostError("Generic transcript identity changed before checkpoint resumption");
     }
     let seq = handoff?.seq ?? 0;
     let starting = true;
@@ -269,7 +291,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         },
         (err) => {
           if (stopped) return;
-          if (starting && (strictPin || err instanceof SourceLostError)) {
+          if (starting && (effectiveStrictPin || err instanceof SourceLostError)) {
             stopped = true;
             tailer.stop();
             startupError = err;
@@ -283,7 +305,13 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       tailer.stop();
       throw err;
     }
-    if (startupError || stopped || (strictPin && !tailer.isOpen)) {
+    if (
+      startupError ||
+      stopped ||
+      (effectiveStrictPin && !tailer.isOpen) ||
+      (handoff !== undefined &&
+        (!tailer.isOpen || tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino))
+    ) {
       stopped = true;
       stop();
       throw startupError ?? new SourceLostError("Generic transcript failed to open during startup");
@@ -294,8 +322,9 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       observedByteLength ?? 0,
       tailer.observedByteLength,
     );
-    const checkpointDev = tailer.openedDev ?? pinnedDev;
-    const checkpointIno = tailer.openedIno ?? pinnedIno;
+    const checkpointObservedFingerprint = tailer.getTrailingFingerprint() ?? observedFingerprint;
+    const checkpointDev = tailer.openedDev ?? effectivePinnedDev;
+    const checkpointIno = tailer.openedIno ?? effectivePinnedIno;
     const saveRetryCheckpoint = (fromIndex: number) => {
       if (checkpointDev === undefined || checkpointIno === undefined) {
         return;
@@ -304,6 +333,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         sourceLocation: session.sourceLocation,
         offset: drainedOffset,
         observedByteLength: checkpointObservedByteLength,
+        observedFingerprint: checkpointObservedFingerprint,
         dev: checkpointDev,
         ino: checkpointIno,
         seq,
@@ -338,6 +368,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       this.historyPins.set(session, {
         ...matchingHistoryPin,
         observedByteLength: checkpointObservedByteLength,
+        observedFingerprint: checkpointObservedFingerprint,
       });
     }
     return () => {
