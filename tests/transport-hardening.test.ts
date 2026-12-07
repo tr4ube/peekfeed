@@ -13,12 +13,13 @@ import {
   statSync,
   symlinkSync,
   truncateSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { spawn as realSpawn, type ChildProcess, type spawn } from "node:child_process";
+import { spawn as realSpawn, spawnSync, type ChildProcess, type spawn } from "node:child_process";
 import { createServer } from "node:http";
 import {
   cleanupShareResources,
@@ -42,6 +43,7 @@ import {
   ensureCloudflaredBinary,
   extractTryCloudflareUrl,
   getLocalCloudflaredPath,
+  isAbsolutePathEntry,
   resolveCloudflaredBinary,
   terminateChild,
   trimTrailingUrlPunctuation,
@@ -7786,5 +7788,316 @@ describe("Astra review regression tests (Windows taskkill retryability, relative
       expect(handle.publicUrl).toBe(expected);
       await handle.close();
     }
+  });
+});
+
+describe("Astra re-review regression tests (multi-line arg arrays, spaced quoted --flag=value, quoted flag names, POSIX FIFO O_NONBLOCK, Windows forward-slash UNC PATH)", () => {
+  test("Finding 1: redacts values in pretty-printed multi-line argument arrays (double-quoted, single-quoted, escaped-quote, comments, and clearing on ])", () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    // 1. Pretty-printed JSON array: JSON.stringify(["--password", "dummy"], null, 2)
+    collector.push(`${JSON.stringify(["--password", "dummy"], null, 2)}\n`);
+
+    // 2. Multi-element pretty-printed JSON array with subsequent non-secret args and chained flags
+    collector.push(
+      `${JSON.stringify(
+        {
+          args: ["--password", "ml_secret_alpha phrase", "--region", "eu", "--token", "ml_tok_beta"],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+
+    // 3. Single-quoted pretty-printed JS/Python array with trailing comments and blank line
+    collector.push(
+      [
+        "[",
+        "  '--password', // auth password",
+        "",
+        "  // value follows",
+        "  'ml_sq_secret_gamma',",
+        "  '--region',",
+        "  'us-east'",
+        "]",
+        "",
+      ].join("\n"),
+    );
+
+    // 4. Escaped-quote multi-line array (`\"--password\",\n  \"dummy\"`)
+    collector.push(
+      [
+        "[",
+        '  \\"--password\\",',
+        '  \\"ml_esc_secret_delta\\",',
+        '  \\"--region\\",',
+        '  \\"ap\\"',
+        "]",
+        "",
+      ].join("\n"),
+    );
+
+    // 5. Chained flag on the same line as the pending secret value
+    collector.push(
+      [
+        '["--password",',
+        '  "ml_chain_pw_1", "--token",',
+        '  "ml_chain_tok_2"',
+        "]",
+        "",
+      ].join("\n"),
+    );
+
+    // 6. Pending state clears on `]` so a subsequent quoted string is NOT falsely redacted
+    collector.push(
+      [
+        "[",
+        '  "--password",',
+        "]",
+        '"visible_after_closing_bracket"',
+        "",
+      ].join("\n"),
+    );
+
+    // 7. JSON object field with `"flag": "--password",` does NOT trigger array value redaction on next line
+    collector.push(
+      [
+        "{",
+        '  "flag": "--password",',
+        '  "status": "visible_json_sibling"',
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    for (const secret of [
+      "dummy",
+      "ml_secret_alpha",
+      "ml_tok_beta",
+      "ml_sq_secret_gamma",
+      "ml_esc_secret_delta",
+      "ml_chain_pw_1",
+      "ml_chain_tok_2",
+    ]) {
+      expect(formatted).not.toContain(secret);
+    }
+
+    expect(formatted).toContain('[\n  "--password",\n  "[REDACTED:SECRET]"\n]');
+    expect(formatted).toContain('    "--password",\n    "[REDACTED:SECRET]",\n    "--region",\n    "eu",\n    "--token",\n    "[REDACTED:SECRET]"');
+    expect(formatted).toContain("  '[REDACTED:SECRET]',\n  '--region',\n  'us-east'");
+    expect(formatted).toContain('  \\"--password\\",\n  \\"[REDACTED:SECRET]\\",\n  \\"--region\\",\n  \\"ap\\"');
+    expect(formatted).toContain('  "[REDACTED:SECRET]", "--token",\n  "[REDACTED:SECRET]"');
+    expect(formatted).toContain('"visible_after_closing_bracket"');
+    expect(formatted).toContain('"status": "visible_json_sibling"');
+  });
+
+  test("Finding 2: redacts complete value with internal spaces inside quoted and escaped-quote --flag=value tokens", () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    collector.push('["--password=dummy phrase"]\n');
+    collector.push('"--password=dummy phrase"\n');
+    collector.push("'--password=sq spaced secret'\n");
+    collector.push('Running tool "--password=cli spaced secret" --region eu\n');
+    collector.push('{"args":["--password=arr_pw_one arr_pw_two","--region=eu"]}\n');
+    collector.push('{"args":["--password=arr_esc \\"inner_word\\" arr_end","--region=us"]}\n');
+    collector.push('{"msg":"exec [\\"--password=jesc_sp_one jesc_sp_two\\",\\"--region=ap\\"]"}\n');
+    collector.push('{"msg":"exec [\'--password=nested_sq_one nested_sq_two\',\'--region=ca\']"}\n');
+
+    const formatted = log.format();
+    for (const secret of [
+      "dummy",
+      "phrase",
+      "sq spaced secret",
+      "spaced",
+      "cli spaced secret",
+      "arr_pw_one",
+      "arr_pw_two",
+      "arr_esc",
+      "inner_word",
+      "arr_end",
+      "jesc_sp_one",
+      "jesc_sp_two",
+      "nested_sq_one",
+      "nested_sq_two",
+    ]) {
+      expect(formatted).not.toContain(secret);
+    }
+
+    expect(formatted).toContain('["--password=[REDACTED:SECRET]"]');
+    expect(formatted).toContain('"--password=[REDACTED:SECRET]"');
+    expect(formatted).toContain("'--password=[REDACTED:SECRET]'");
+    expect(formatted).toContain('Running tool "--password=[REDACTED:SECRET]" --region eu');
+    expect(formatted).toContain('{"args":["--password=[REDACTED:SECRET]","--region=eu"]}');
+    expect(formatted).toContain('{"args":["--password=[REDACTED:SECRET]","--region=us"]}');
+    expect(formatted).toContain('{"msg":"exec [\\"--password=[REDACTED:SECRET]');
+    expect(formatted).toContain(',\\"--region=ap\\"]"}');
+    expect(formatted).toContain('{"msg":"exec [\'--password=[REDACTED:SECRET]\',\'--region=ca\']"}');
+  });
+
+  test("Finding 3: redacts values following quoted flag names (double-quoted, single-quoted, and escaped-quote)", () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    collector.push('tool "--password" dummy --region eu\n');
+    collector.push("tool '--token' secretval --ok\n");
+    collector.push('tool "--password" "quoted dummy phrase" --after-qflag\n');
+    collector.push("tool '--secret' 'sq secret phrase' --after-sqflag\n");
+    collector.push('tool \\"--password\\" esc_dummy --after-escflag\n');
+    collector.push('{"cmd":"tool \\"--password\\" json_esc_dummy --region ap"}\n');
+    collector.push('{"cmd":"tool \\"--password\\" \\"json_esc_quoted phrase\\" --region us"}\n');
+    collector.push('{"cmd":"tool \'--token\' \'json_sq_quoted phrase\' --region ca"}\n');
+    collector.push('tool "-p" short_qflag_pw --host example.test\n');
+    collector.push('tool "--password"=eq_after_qflag --after-eqq\n');
+    collector.push('tool "--password" qfirst "--token" qsecond --tail ok\n');
+
+    const formatted = log.format();
+    for (const secret of [
+      "dummy",
+      "secretval",
+      "quoted dummy phrase",
+      "sq secret phrase",
+      "esc_dummy",
+      "json_esc_dummy",
+      "json_esc_quoted",
+      "json_sq_quoted",
+      "short_qflag_pw",
+      "eq_after_qflag",
+      "qfirst",
+      "qsecond",
+    ]) {
+      expect(formatted).not.toContain(secret);
+    }
+
+    expect(formatted).toContain('tool "--password" [REDACTED:SECRET] --region eu');
+    expect(formatted).toContain("tool '--token' [REDACTED:SECRET] --ok");
+    expect(formatted).toContain('tool "--password" [REDACTED:SECRET] --after-qflag');
+    expect(formatted).toContain("tool '--secret' [REDACTED:SECRET] --after-sqflag");
+    expect(formatted).toContain('tool \\"--password\\" [REDACTED:SECRET] --after-escflag');
+    expect(formatted).toContain('{"cmd":"tool \\"--password\\" [REDACTED:SECRET] --region ap"}');
+    expect(formatted).toContain('{"cmd":"tool \\"--password\\" [REDACTED:SECRET] --region us"}');
+    expect(formatted).toContain('{"cmd":"tool \'--token\' [REDACTED:SECRET] --region ca"}');
+    expect(formatted).toContain('tool "-p" [REDACTED:SECRET] --host example.test');
+    expect(formatted).toContain('tool "--password"=[REDACTED:SECRET] --after-eqq');
+    expect(formatted).toContain('tool "--password" [REDACTED:SECRET] "--token" [REDACTED:SECRET] --tail ok');
+  });
+
+  posixTest(
+    "Finding 4: publishHostMetadata lock inspection and cleanup open with O_NONBLOCK and never hang when swapped with a POSIX FIFO",
+    () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-fifo-nonblock-"));
+      try {
+        const peekfeedDir = join(tempRoot, ".peekfeed");
+        mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+        const lockPath = join(peekfeedDir, "host.json.lock");
+        const hostMetaPath = join(peekfeedDir, "host.json");
+
+        const sampleMeta = {
+          localUrl: "http://127.0.0.1:4173",
+          hostToken: "syn-host-token-fifo-nonblock",
+          ingestUrl: "http://127.0.0.1:4173/api/ingest",
+          t3IngestUrl: "http://127.0.0.1:4173/api/ingest/t3",
+          shareUrl: "https://fifo-nonblock.example.test",
+          startedAt: Date.now(),
+        };
+
+        const createFifo = (targetPath: string) => {
+          const res = spawnSync("mkfifo", [targetPath], { encoding: "utf8" });
+          expect(res.status).toBe(0);
+        };
+
+        // Case A: Regular host.json.lock is swapped with a POSIX FIFO between lstatSync and openSync.
+        // Without O_NONBLOCK, openSync(O_RDONLY | O_NOFOLLOW) on a FIFO with no writer blocks forever.
+        writeFileSync(
+          lockPath,
+          `${JSON.stringify({ pid: process.pid, owner: "synthetic", token: "tok", createdAt: Date.now() })}\n`,
+          "utf8",
+        );
+        let lockSwapped = false;
+        const tLockStart = Date.now();
+        expect(() =>
+          publishHostMetadata(sampleMeta, tempRoot, {
+            lockTimeoutMs: 1000,
+            staleLockMs: 10_000,
+            onBeforeLockOpen: () => {
+              if (!lockSwapped) {
+                lockSwapped = true;
+                unlinkSync(lockPath);
+                createFifo(lockPath);
+              }
+            },
+          }),
+        ).toThrow(/Refusing to use symlinked or non-file host metadata lock/i);
+        expect(lockSwapped).toBe(true);
+        expect(Date.now() - tLockStart).toBeLessThan(1000);
+        expect(lstatSync(lockPath).isFIFO()).toBe(true);
+        unlinkSync(lockPath);
+
+        // Case B: Regular host.json is swapped with a POSIX FIFO between lstatSync and openSync during cleanup.
+        // Without O_NONBLOCK, cleanup would block forever; with O_NONBLOCK it returns immediately and leaves the FIFO untouched.
+        let metaSwapped = false;
+        const cleanup = publishHostMetadata(sampleMeta, tempRoot, {
+          lockTimeoutMs: 1000,
+          staleLockMs: 10_000,
+          onBeforeCleanupOpen: () => {
+            if (!metaSwapped) {
+              metaSwapped = true;
+              unlinkSync(hostMetaPath);
+              createFifo(hostMetaPath);
+            }
+          },
+        });
+        const tCleanupStart = Date.now();
+        cleanup();
+        expect(metaSwapped).toBe(true);
+        expect(Date.now() - tCleanupStart).toBeLessThan(1000);
+        expect(lstatSync(hostMetaPath).isFIFO()).toBe(true);
+      } finally {
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("Finding 5: isAbsolutePathEntry accepts Windows forward-slash UNC entries while still rejecting relative entries", () => {
+    // Valid Windows absolute entries: drive-qualified, backslash UNC, and forward-slash UNC.
+    expect(isAbsolutePathEntry("//server/share/bin", "win32")).toBe(true);
+    expect(isAbsolutePathEntry("//server/share", "win32")).toBe(true);
+    expect(isAbsolutePathEntry("\\\\server\\share\\bin", "win32")).toBe(true);
+    expect(isAbsolutePathEntry("\\\\server\\share", "win32")).toBe(true);
+    expect(isAbsolutePathEntry("C:\\tools\\bin", "win32")).toBe(true);
+    expect(isAbsolutePathEntry("C:/tools/bin", "win32")).toBe(true);
+
+    // Invalid / relative / drive-relative / malformed UNC entries on Windows.
+    for (const invalid of [
+      "",
+      ".",
+      "./bin",
+      "../bin",
+      ".\\bin",
+      "..\\bin",
+      "bin",
+      "C:rel",
+      "C:relative\\bin",
+      "\\relative",
+      "/relative",
+      "//",
+      "///share/bin",
+      "//server/",
+      "//server",
+      "\\\\",
+      "\\\\\\share\\bin",
+      "\\\\server\\",
+      "\\\\server",
+    ]) {
+      expect(isAbsolutePathEntry(invalid, "win32")).toBe(false);
+    }
+
+    // POSIX behavior remains intact.
+    expect(isAbsolutePathEntry("/usr/local/bin", "linux")).toBe(true);
+    expect(isAbsolutePathEntry(".", "linux")).toBe(false);
+    expect(isAbsolutePathEntry("./bin", "linux")).toBe(false);
+    expect(isAbsolutePathEntry("", "linux")).toBe(false);
   });
 });

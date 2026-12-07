@@ -203,7 +203,11 @@ interface LockInspection {
   stale: boolean;
 }
 
-function inspectLockFile(lockPath: string, staleLockMs: number): LockInspection {
+function inspectLockFile(
+  lockPath: string,
+  staleLockMs: number,
+  onBeforeOpen?: () => void,
+): LockInspection {
   let lstat;
   try {
     lstat = lstatSync(lockPath);
@@ -218,11 +222,16 @@ function inspectLockFile(lockPath: string, staleLockMs: number): LockInspection 
     throw new Error(`Refusing to use symlinked or non-file host metadata lock: ${lockPath}`);
   }
 
+  onBeforeOpen?.();
+
   let fd: number | undefined;
   let stat;
   let raw = "";
   try {
-    fd = openSync(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      lockPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
     stat = fstatSync(fd);
     if (!stat.isFile()) {
       throw new Error(`Refusing to use symlinked or non-file host metadata lock: ${lockPath}`);
@@ -597,6 +606,7 @@ function withHostMetadataLock<T>(
     staleLockMs?: number;
     onLockContended?: () => void;
     onReclaimPhase?: (event: ReclaimPhaseEvent) => void;
+    onBeforeLockOpen?: () => void;
   },
 ): T {
   const lockPath = resolve(directory, HOST_META_LOCK_NAME);
@@ -622,7 +632,7 @@ function withHostMetadataLock<T>(
       }
     }
 
-    const info = inspectLockFile(lockPath, staleLockMs);
+    const info = inspectLockFile(lockPath, staleLockMs, options?.onBeforeLockOpen);
     if (!info.exists) {
       continue;
     }
@@ -664,6 +674,10 @@ export interface PublishHostMetadataOptions {
   staleLockMs?: number;
   /** Optional test hook invoked after cleanup verifies token ownership and right before unlink. */
   onBeforeCleanupUnlink?: () => void;
+  /** Optional test hook invoked between `lstatSync` and `openSync` when inspecting a contended lockfile. */
+  onBeforeLockOpen?: () => void;
+  /** Optional test hook invoked between `lstatSync` and `openSync` during cleanup verification. */
+  onBeforeCleanupOpen?: () => void;
   /** Optional test hook invoked when acquiring `.peekfeed/host.json.lock` observes an active held lock. */
   onLockContended?: () => void;
   /** Optional test hook invoked at deterministic stages during stale-lock reclamation. */
@@ -759,10 +773,15 @@ export function publishHostMetadata(
           return;
         }
 
+        options?.onBeforeCleanupOpen?.();
+
         let raw: string;
         let fd: number | undefined;
         try {
-          fd = openSync(hostMetaPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          fd = openSync(
+            hostMetaPath,
+            constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+          );
           const fdStat = fstatSync(fd);
           if (!fdStat.isFile()) {
             return;

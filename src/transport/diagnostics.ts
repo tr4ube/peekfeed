@@ -151,14 +151,14 @@ function readCliFlagToken(text: string, start: number): { nameEnd: number; sensi
   };
 }
 
-function scanQuotedStringElement(
+function scanQuotedContent(
   text: string,
-  openIndex: number,
+  startIndex: number,
   quote: string,
   outerQuote: string | null = null,
 ): { contentEnd: number; end: number; closed: boolean } {
   const len = text.length;
-  let i = openIndex + 1;
+  let i = startIndex;
   while (i < len) {
     const c = text[i]!;
     if (c === "\r" || c === "\n") {
@@ -179,14 +179,23 @@ function scanQuotedStringElement(
   return { contentEnd: i, end: i, closed: false };
 }
 
-function scanEscapedQuotedStringElement(
+function scanQuotedStringElement(
   text: string,
   openIndex: number,
+  quote: string,
+  outerQuote: string | null = null,
+): { contentEnd: number; end: number; closed: boolean } {
+  return scanQuotedContent(text, openIndex + 1, quote, outerQuote);
+}
+
+function scanEscapedQuotedContent(
+  text: string,
+  startIndex: number,
   quoteChar: '"' | "'",
   outerQuote: string | null,
 ): { contentEnd: number; end: number; closed: boolean } {
   const len = text.length;
-  let i = openIndex + 2;
+  let i = startIndex;
   while (i < len) {
     const c = text[i]!;
     if (c === "\r" || c === "\n") {
@@ -218,12 +227,72 @@ function scanEscapedQuotedStringElement(
   return { contentEnd: i, end: i, closed: false };
 }
 
+function scanEscapedQuotedStringElement(
+  text: string,
+  openIndex: number,
+  quoteChar: '"' | "'",
+  outerQuote: string | null,
+): { contentEnd: number; end: number; closed: boolean } {
+  return scanEscapedQuotedContent(text, openIndex + 2, quoteChar, outerQuote);
+}
+
+function isValidArrayElementPrefix(text: string, start: number): boolean {
+  let pos = start - 1;
+  while (pos >= 0 && (text[pos] === " " || text[pos] === "\t")) {
+    pos -= 1;
+  }
+  if (pos < 0) {
+    return true;
+  }
+  const prev = text[pos]!;
+  return prev !== ":" && prev !== "=";
+}
+
+function isTrailingArrayLineEnd(text: string, startPos: number): boolean {
+  const len = text.length;
+  let pos = startPos;
+  while (pos < len) {
+    while (pos < len && (text[pos] === " " || text[pos] === "\t")) {
+      pos += 1;
+    }
+    if (pos >= len) {
+      return true;
+    }
+    const ch = text[pos]!;
+    if (ch === "#") {
+      return true;
+    }
+    if (ch === "/" && pos + 1 < len) {
+      const next = text[pos + 1]!;
+      if (next === "/") {
+        return true;
+      }
+      if (next === "*") {
+        const closeIdx = text.indexOf("*/", pos + 2);
+        if (closeIdx === -1) {
+          return true;
+        }
+        pos = closeIdx + 2;
+        continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+interface ArrayFlagPairResult {
+  replacement: string;
+  nextIndex: number;
+  pendingNextLineValue?: boolean;
+}
+
 function tryRedactQuotedArrayFlagPair(
   text: string,
   start: number,
   quote: '"' | "'",
   outerQuote: string | null = null,
-): { replacement: string; nextIndex: number } | null {
+): ArrayFlagPairResult | null {
   const len = text.length;
   if (start + 1 >= len || text[start + 1] !== "-") {
     return null;
@@ -242,6 +311,13 @@ function tryRedactQuotedArrayFlagPair(
   pos += 1;
   while (pos < len && (text[pos] === " " || text[pos] === "\t")) {
     pos += 1;
+  }
+  if (isValidArrayElementPrefix(text, start) && isTrailingArrayLineEnd(text, pos)) {
+    return {
+      replacement: text.slice(start, len),
+      nextIndex: len,
+      pendingNextLineValue: true,
+    };
   }
   if (pos >= len || (text[pos] !== '"' && text[pos] !== "'")) {
     return null;
@@ -269,7 +345,7 @@ function tryRedactEscapedArrayFlagPair(
   start: number,
   quoteChar: '"' | "'",
   outerQuote: string | null,
-): { replacement: string; nextIndex: number } | null {
+): ArrayFlagPairResult | null {
   const len = text.length;
   if (start + 2 >= len || text[start + 2] !== "-") {
     return null;
@@ -294,6 +370,13 @@ function tryRedactEscapedArrayFlagPair(
   while (pos < len && (text[pos] === " " || text[pos] === "\t")) {
     pos += 1;
   }
+  if (isValidArrayElementPrefix(text, start) && isTrailingArrayLineEnd(text, pos)) {
+    return {
+      replacement: text.slice(start, len),
+      nextIndex: len,
+      pendingNextLineValue: true,
+    };
+  }
   if (pos + 1 >= len || text[pos] !== "\\" || text[pos + 1] !== quoteChar) {
     return null;
   }
@@ -312,6 +395,58 @@ function tryRedactEscapedArrayFlagPair(
   };
 }
 
+function redactLeadingArrayElement(
+  line: string,
+): { line: string; keepPending: boolean } {
+  const len = line.length;
+  let pos = 0;
+  while (pos < len && (line[pos] === " " || line[pos] === "\t")) {
+    pos += 1;
+  }
+  if (pos >= len) {
+    return { line, keepPending: true };
+  }
+
+  const ch = line[pos]!;
+  if (isTrailingArrayLineEnd(line, pos)) {
+    return { line, keepPending: true };
+  }
+
+  if (ch === "]" || ch === ")" || ch === "}") {
+    return { line, keepPending: false };
+  }
+
+  if (ch === '"' || ch === "'") {
+    const scanned = scanQuotedStringElement(line, pos, ch, null);
+    const rawInner = line.slice(pos + 1, scanned.contentEnd);
+    if (rawInner.length === 0 || isAlreadyRedactedToken(rawInner)) {
+      return { line, keepPending: false };
+    }
+    const replacement = `${ch}[REDACTED:SECRET]${scanned.closed ? ch : ""}`;
+    return {
+      line: line.slice(0, pos) + replacement + line.slice(scanned.end),
+      keepPending: false,
+    };
+  }
+
+  if (ch === "\\" && pos + 1 < len && (line[pos + 1] === '"' || line[pos + 1] === "'")) {
+    const quoteChar = line[pos + 1] as '"' | "'";
+    const scanned = scanEscapedQuotedStringElement(line, pos, quoteChar, null);
+    const rawInner = line.slice(pos + 2, scanned.contentEnd);
+    if (rawInner.length === 0 || isAlreadyRedactedToken(rawInner)) {
+      return { line, keepPending: false };
+    }
+    const escapedQuote = `\\${quoteChar}`;
+    const replacement = `${escapedQuote}[REDACTED:SECRET]${scanned.closed ? escapedQuote : ""}`;
+    return {
+      line: line.slice(0, pos) + replacement + line.slice(scanned.end),
+      keepPending: false,
+    };
+  }
+
+  return { line, keepPending: false };
+}
+
 /**
  * Scans a single POSIX-like CLI flag argument value through its argument boundary in O(n),
  * consuming all adjacent unquoted, single-quoted, double-quoted, escaped-quote (`\"...\"`),
@@ -323,6 +458,7 @@ function scanCliArgValue(
   outerQuote: string | null,
   escapedOuterQuoteChar: '"' | "'" | null,
   lastEscapedDoubleQuote: number,
+  lastEscapedSingleQuote: number,
 ): number {
   const len = text.length;
   let i = start;
@@ -410,7 +546,10 @@ function scanCliArgValue(
         continue;
       }
 
-      if (next === "'" && outerQuote === "'") {
+      if (
+        next === "'" &&
+        (outerQuote === "'" || (outerQuote === null && i < lastEscapedSingleQuote))
+      ) {
         const scanned = scanEscapedQuotedStringElement(text, i, "'", outerQuote);
         i = scanned.end;
         continue;
@@ -454,16 +593,24 @@ function scanCliArgValue(
  * Single-pass O(n) redactor for sensitive CLI flags in shell commands, JSON-embedded commands,
  * and structured argument arrays (`["--password","..."]`, `['--token','...']`, `[\"--password\",\"...\"]`).
  */
-function redactCliSecretFlags(text: string): string {
+function redactCliSecretFlags(
+  text: string,
+): { text: string; pendingArraySecretValue: boolean } {
   const len = text.length;
   if (len < 4 || text.indexOf("-") === -1) {
-    return text;
+    return { text, pendingArraySecretValue: false };
   }
 
   const lastEscapedDoubleQuote = text.lastIndexOf('\\"');
+  const lastEscapedSingleQuote = text.lastIndexOf("\\'");
   let out = "";
   let chunkStart = 0;
   let outerQuote: '"' | "'" | "`" | null = null;
+  let lastOpeningQuoteIndex = -1;
+  let lastOpeningQuoteChar: '"' | "'" | "`" | null = null;
+  let lastOpeningEscapedQuoteIndex = -1;
+  let lastOpeningEscapedQuoteChar: '"' | "'" | null = null;
+  let pendingArraySecretValue = false;
   let i = 0;
 
   while (i < len) {
@@ -479,13 +626,20 @@ function redactCliSecretFlags(text: string): string {
           out += text.slice(chunkStart, i) + escapedPair.replacement;
           i = escapedPair.nextIndex;
           chunkStart = i;
+          if (escapedPair.pendingNextLineValue) {
+            pendingArraySecretValue = true;
+          }
           continue;
+        }
+        if (canOpenOuterQuote(text, i)) {
+          lastOpeningEscapedQuoteIndex = i + 1;
+          lastOpeningEscapedQuoteChar = next;
         }
         // Skip the escaped quote pair so `\"` does not falsely open or close an outer quote.
         i += 2;
         continue;
       }
-      if (outerQuote !== null && next !== "\r" && next !== "\n") {
+      if (next === "\\" || (outerQuote !== null && next !== "\r" && next !== "\n")) {
         i += 2;
         continue;
       }
@@ -501,25 +655,116 @@ function redactCliSecretFlags(text: string): string {
           out += text.slice(chunkStart, i) + arrayPair.replacement;
           i = arrayPair.nextIndex;
           chunkStart = i;
+          if (arrayPair.pendingNextLineValue) {
+            pendingArraySecretValue = true;
+          }
           continue;
         }
       }
       if (outerQuote === null) {
         if (canOpenOuterQuote(text, i)) {
           outerQuote = ch;
+          lastOpeningQuoteIndex = i;
+          lastOpeningQuoteChar = ch;
         }
       } else if (ch === outerQuote) {
         outerQuote = null;
+      } else if (canOpenOuterQuote(text, i)) {
+        lastOpeningQuoteIndex = i;
+        lastOpeningQuoteChar = ch;
       }
       i += 1;
       continue;
     }
 
-    // Check for inline CLI secret flag (`--flag value`, `--flag=value`, `-p value`, `-p=value`).
+    // Check for inline CLI secret flag (`--flag value`, `--flag=value`, `-p value`, `-p=value`),
+    // including quoted flag names (`"--password" dummy`, `'--token' val`, `\"--password\" dummy`)
+    // and quoted `--flag=value` tokens (`"--password=dummy phrase"`).
     if (ch === "-" && isCliFlagBoundaryBefore(text, i)) {
       const flag = readCliFlagToken(text, i);
       if (!flag.sensitive) {
         i = Math.max(i + 1, flag.nameEnd);
+        continue;
+      }
+
+      const tokenQuote: '"' | "'" | "`" | null =
+        lastOpeningQuoteIndex === i - 1 ? lastOpeningQuoteChar : null;
+      const escapedTokenQuoteChar: '"' | "'" | null =
+        tokenQuote === null && lastOpeningEscapedQuoteIndex === i - 1
+          ? lastOpeningEscapedQuoteChar
+          : null;
+
+      // Quoted flag name followed by whitespace or `=` and a value argument.
+      let flagClosed = false;
+      let afterFlagPos = flag.nameEnd;
+      if (
+        (tokenQuote === '"' || tokenQuote === "'") &&
+        flag.nameEnd < len &&
+        text[flag.nameEnd] === tokenQuote
+      ) {
+        flagClosed = true;
+        afterFlagPos = flag.nameEnd + 1;
+      } else if (
+        escapedTokenQuoteChar !== null &&
+        flag.nameEnd + 1 < len &&
+        text[flag.nameEnd] === "\\" &&
+        text[flag.nameEnd + 1] === escapedTokenQuoteChar
+      ) {
+        flagClosed = true;
+        afterFlagPos = flag.nameEnd + 2;
+      }
+
+      if (flagClosed) {
+        let sepPos = afterFlagPos;
+        while (sepPos < len && (text[sepPos] === " " || text[sepPos] === "\t")) {
+          sepPos += 1;
+        }
+
+        let hasSeparator = false;
+        if (sepPos < len && text[sepPos] === "=") {
+          hasSeparator = true;
+          sepPos += 1;
+          while (sepPos < len && (text[sepPos] === " " || text[sepPos] === "\t")) {
+            sepPos += 1;
+          }
+        } else if (sepPos > afterFlagPos && sepPos < len) {
+          const nextCh = text[sepPos]!;
+          if (
+            nextCh !== ":" &&
+            nextCh !== "," &&
+            nextCh !== "]" &&
+            nextCh !== "}" &&
+            nextCh !== ")" &&
+            nextCh !== "\r" &&
+            nextCh !== "\n"
+          ) {
+            hasSeparator = true;
+          }
+        }
+
+        if (!hasSeparator) {
+          i = flag.nameEnd;
+          continue;
+        }
+
+        if (tokenQuote !== null && tokenQuote === outerQuote) {
+          outerQuote = null;
+        }
+
+        const valueEnd = scanCliArgValue(
+          text,
+          sepPos,
+          outerQuote,
+          null,
+          lastEscapedDoubleQuote,
+          lastEscapedSingleQuote,
+        );
+        const rawValue = text.slice(sepPos, valueEnd);
+        if (rawValue.length > 0 && !isAlreadyRedactedToken(rawValue)) {
+          out += text.slice(chunkStart, sepPos) + "[REDACTED:SECRET]";
+          chunkStart = valueEnd;
+        }
+        i = valueEnd;
         continue;
       }
 
@@ -529,8 +774,10 @@ function redactCliSecretFlags(text: string): string {
       }
 
       let hasSeparator = false;
+      let isEqualsForm = false;
       if (sepPos < len && text[sepPos] === "=") {
         hasSeparator = true;
+        isEqualsForm = true;
         sepPos += 1;
         while (sepPos < len && (text[sepPos] === " " || text[sepPos] === "\t")) {
           sepPos += 1;
@@ -544,18 +791,25 @@ function redactCliSecretFlags(text: string): string {
         continue;
       }
 
-      const escapedOuterQuoteChar: '"' | "'" | null =
-        i >= 2 && text[i - 2] === "\\" && (text[i - 1] === '"' || text[i - 1] === "'")
-          ? (text[i - 1] as '"' | "'")
-          : null;
+      // When a `--flag=value` token begins inside quotes or escaped quotes, scan through
+      // the matching closing quote so spaces inside the quoted value do not terminate early.
+      let valueEnd: number;
+      if (isEqualsForm && tokenQuote !== null) {
+        const outerBound = outerQuote !== null && outerQuote !== tokenQuote ? outerQuote : null;
+        valueEnd = scanQuotedContent(text, sepPos, tokenQuote, outerBound).contentEnd;
+      } else if (isEqualsForm && escapedTokenQuoteChar !== null) {
+        valueEnd = scanEscapedQuotedContent(text, sepPos, escapedTokenQuoteChar, outerQuote).contentEnd;
+      } else {
+        valueEnd = scanCliArgValue(
+          text,
+          sepPos,
+          outerQuote,
+          escapedTokenQuoteChar,
+          lastEscapedDoubleQuote,
+          lastEscapedSingleQuote,
+        );
+      }
 
-      const valueEnd = scanCliArgValue(
-        text,
-        sepPos,
-        outerQuote,
-        escapedOuterQuoteChar,
-        lastEscapedDoubleQuote,
-      );
       const rawValue = text.slice(sepPos, valueEnd);
       if (rawValue.length > 0 && !isAlreadyRedactedToken(rawValue)) {
         out += text.slice(chunkStart, sepPos) + "[REDACTED:SECRET]";
@@ -569,12 +823,15 @@ function redactCliSecretFlags(text: string): string {
   }
 
   if (chunkStart === 0) {
-    return text;
+    return { text, pendingArraySecretValue };
   }
-  return out + text.slice(chunkStart);
+  return { text: out + text.slice(chunkStart), pendingArraySecretValue };
 }
 
-function scrubDiagnosticLine(cleanLine: string, workspaceRoot?: string): string {
+function scrubDiagnosticLine(
+  cleanLine: string,
+  workspaceRoot?: string,
+): { text: string; pendingArraySecretValue: boolean } {
   // Redact arbitrary scheme://user:pass@host URIs (e.g. socks5://, ssh://) BEFORE
   // scrubSecretsAndPii so EMAIL_RE cannot eat `pass@host` and leave `user` visible.
   let text = cleanLine.replace(
@@ -597,7 +854,9 @@ function scrubDiagnosticLine(cleanLine: string, workspaceRoot?: string): string 
 
   // Redact CLI secret flags BEFORE scrubSecretsAndPii so KV_SECRET_FIELD_RE cannot stop early
   // at commas, semicolons, quotes, or backslash escapes inside `--flag=value` / `--flag value`.
-  text = redactCliSecretFlags(text);
+  const cliRedacted = redactCliSecretFlags(text);
+  text = cliRedacted.text;
+  const pendingArraySecretValue = cliRedacted.pendingArraySecretValue;
 
   text = scrubSecretsAndPii(text, {
     redactPii: true,
@@ -641,7 +900,7 @@ function scrubDiagnosticLine(cleanLine: string, workspaceRoot?: string): string 
     return `${prefix}[REDACTED:SECRET]`;
   });
 
-  return text;
+  return { text, pendingArraySecretValue };
 }
 
 function boundRedactedLine(line: string, maxLineChars: number): string {
@@ -691,12 +950,14 @@ export class TunnelDiagnosticLog {
     let streamSuppressed = false;
     let inPrivateKeyBlock = false;
     let pendingSecretContinuation = false;
+    let pendingArraySecretValue = false;
 
     const suppressOversizedStream = () => {
       pendingLine = "";
       streamSuppressed = true;
       inPrivateKeyBlock = false;
       pendingSecretContinuation = false;
+      pendingArraySecretValue = false;
       this.appendRedactedLine(TRUNCATED_OVERSIZED_STREAM);
     };
 
@@ -734,12 +995,13 @@ export class TunnelDiagnosticLog {
         const remainingBegin = PEM_BEGIN_RE.exec(afterSingleLineScrub);
         if (remainingBegin) {
           inPrivateKeyBlock = true;
+          pendingArraySecretValue = false;
           if (pendingSecretContinuation) {
             this.appendRedactedLine("[REDACTED:PRIVATE_KEY]");
           } else {
             const beforeBegin = afterSingleLineScrub.slice(0, remainingBegin.index);
             const scrubbedPrefix = beforeBegin
-              ? scrubDiagnosticLine(beforeBegin, this.workspaceRoot)
+              ? scrubDiagnosticLine(beforeBegin, this.workspaceRoot).text
               : "";
             this.appendRedactedLine(`${scrubbedPrefix}[REDACTED:PRIVATE_KEY]`);
           }
@@ -749,6 +1011,7 @@ export class TunnelDiagnosticLog {
       }
 
       if (pendingSecretContinuation) {
+        pendingArraySecretValue = false;
         if (isBlank) {
           return;
         }
@@ -756,11 +1019,28 @@ export class TunnelDiagnosticLog {
         return;
       }
 
+      if (pendingArraySecretValue) {
+        const arrayStep = redactLeadingArrayElement(workingLine);
+        pendingArraySecretValue = arrayStep.keepPending;
+        if (arrayStep.keepPending) {
+          const scrubbedComment = scrubDiagnosticLine(workingLine, this.workspaceRoot).text.trimEnd();
+          if (scrubbedComment.length > 0) {
+            this.appendRedactedLine(scrubbedComment);
+          }
+          return;
+        }
+        workingLine = arrayStep.line;
+      }
+
       if (TRAILING_SECRET_KEY_RE.test(workingLine) || SENSITIVE_HEADER_LINE_RE.test(workingLine)) {
         pendingSecretContinuation = true;
       }
 
-      const scrubbed = scrubDiagnosticLine(workingLine, this.workspaceRoot).trimEnd();
+      const scrubbedResult = scrubDiagnosticLine(workingLine, this.workspaceRoot);
+      if (scrubbedResult.pendingArraySecretValue) {
+        pendingArraySecretValue = true;
+      }
+      const scrubbed = scrubbedResult.text.trimEnd();
       if (scrubbed.length === 0) {
         return;
       }

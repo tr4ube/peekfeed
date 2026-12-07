@@ -100,7 +100,7 @@ export function getLocalCloudflaredPath(workspaceDir = process.cwd()): string {
   return resolve(workspaceDir, ".peekfeed", "bin", `cloudflared${ext}`);
 }
 
-function isAbsolutePathEntry(
+export function isAbsolutePathEntry(
   dir: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
@@ -108,9 +108,14 @@ function isAbsolutePathEntry(
     return false;
   }
   if (platform === "win32") {
-    // Require a drive-qualified path (e.g. C:\...) or UNC path (\\server\share);
-    // reject relative entries (., .\bin, C:bin) and drive-relative roots (\bin).
-    return /^[A-Za-z]:[\\/]/.test(dir) || /^\\\\[^\\]+[\\/][^\\]+/.test(dir);
+    // Require a drive-qualified path (e.g. C:\..., C:/...) or UNC path (\\server\share
+    // or //server/share); reject relative entries (., ./bin, ..\bin, C:bin) and
+    // drive-relative roots (\bin, /bin).
+    return (
+      /^[A-Za-z]:[\\/]/.test(dir) ||
+      /^\\\\[^/\\]+[\\/][^/\\]+/.test(dir) ||
+      /^\/\/[^/\\]+\/[^/\\]+/.test(dir)
+    );
   }
   return isAbsolute(dir);
 }
