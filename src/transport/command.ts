@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { normalizeBaseUrl } from "../core/url.ts";
-import { TunnelDiagnosticLog } from "./diagnostics.ts";
+import { TunnelDiagnosticLog, type TunnelLiteralSecretMasker } from "./diagnostics.ts";
 import type {
   StreamTransportAdapter,
   TransportHandle,
@@ -170,6 +170,10 @@ export interface CommandTunnelOptions {
   expectedLocalPort?: number;
   /** Optional teardown overrides for deterministic unit tests. */
   terminateOptions?: TerminateOptions;
+  /** Optional workspace root used for local path redaction in tunnel diagnostic logs. */
+  workspaceRoot?: string;
+  /** Optional literal-secret masker (e.g. workspace `.env` values) applied to tunnel diagnostics. */
+  literalSecretMasker?: TunnelLiteralSecretMasker;
   /**
    * Optional Windows Job Object spawner override for deterministic cross-platform tests.
    * On Windows (`isWindows && !spawnImpl`), `CommandTunnelAdapter` uses the built-in
@@ -1870,7 +1874,10 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       try {
-        diagnostics = new TunnelDiagnosticLog();
+        diagnostics = new TunnelDiagnosticLog({
+          workspaceRoot: this.options.workspaceRoot,
+          literalSecretMasker: this.options.literalSecretMasker,
+        });
         timer = setTimeout(() => {
           finishError(
             new Error(

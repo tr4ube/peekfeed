@@ -4,17 +4,22 @@ import {
   closeSync,
   constants,
   fchmodSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
-  rmSync,
+  rmdirSync,
   statSync,
+  unlinkSync,
   writeSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve, sep as pathSep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { TunnelDiagnosticLog } from "./diagnostics.ts";
+import { TunnelDiagnosticLog, type TunnelLiteralSecretMasker } from "./diagnostics.ts";
 import type {
   StreamTransportAdapter,
   TransportHandle,
@@ -98,6 +103,15 @@ export interface CloudflareTunnelOptions {
   binaryPath?: string;
   /** Working directory used to locate `.peekfeed/bin/cloudflared`. Defaults to `process.cwd()`. */
   workspaceDir?: string;
+  /**
+   * Untrusted target workspace directory being shared. Excluded from automatic `PATH` discovery
+   * and used as the `workspaceRoot` for tunnel diagnostic path redaction.
+   */
+  targetWorkspaceDir?: string;
+  /** Additional untrusted directories to exclude from automatic `PATH` discovery. */
+  excludeDirs?: readonly string[];
+  /** Optional literal-secret masker (e.g. workspace `.env` values) applied to tunnel diagnostics. */
+  literalSecretMasker?: TunnelLiteralSecretMasker;
   /** Startup timeout in ms waiting for trycloudflare URL. Defaults to 20000ms. */
   startupTimeoutMs?: number;
   /** Optional protocol override (`http2` or `quic`). */
@@ -111,6 +125,506 @@ export interface CloudflareTunnelOptions {
   expectedLocalPort?: number;
   /** Optional teardown timing overrides for deterministic unit tests. */
   terminateOptions?: { termGraceMs?: number; killGraceMs?: number };
+}
+
+export interface ResolveCloudflaredBinaryOptions {
+  binaryPath?: string;
+  workspaceDir?: string;
+  targetWorkspaceDir?: string;
+  excludeDirs?: readonly string[];
+}
+
+export interface EnsureCloudflaredBinaryOptions {
+  workspaceDir?: string;
+  targetWorkspaceDir?: string;
+  excludeDirs?: readonly string[];
+  onLog?: (msg: string) => void;
+  signal?: AbortSignal;
+  /** Optional test hook invoked after directory validation/fetch and right before staging. */
+  onBeforeStage?: () => void;
+  /** Optional test hook invoked after staging the downloaded binary and right before final rename. */
+  onBeforeRename?: () => void;
+}
+
+const MAX_SYMLINK_EXPANSIONS = 40;
+
+interface PinnedEntryIdentity {
+  path: string;
+  dev: number;
+  ino: number;
+}
+
+function normalizePathForContainment(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const resolved = resolve(filePath);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isPathWithinRoot(
+  candidate: string,
+  root: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const normCandidate = normalizePathForContainment(candidate, platform);
+  const normRoot = normalizePathForContainment(root, platform);
+  if (normCandidate === normRoot) {
+    return true;
+  }
+  const rootWithSep = normRoot.endsWith(pathSep) ? normRoot : `${normRoot}${pathSep}`;
+  return normCandidate.startsWith(rootWithSep);
+}
+
+function isWithinAnyRoot(
+  candidate: string,
+  roots: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  for (const root of roots) {
+    if (isPathWithinRoot(candidate, root, platform)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function safeRealpath(filePath: string): string | undefined {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveWithExistingAncestorRealpath(filePath: string): string | undefined {
+  const abs = resolve(filePath);
+  const direct = safeRealpath(abs);
+  if (direct) {
+    return direct;
+  }
+  const tail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return undefined;
+    }
+    const baseLen = parent.endsWith(pathSep) ? parent.length : parent.length + 1;
+    tail.unshift(cursor.slice(baseLen));
+    cursor = parent;
+    const real = safeRealpath(cursor);
+    if (real) {
+      return resolve(real, ...tail);
+    }
+  }
+}
+
+function stripWin32ExtendedPrefix(linkTarget: string): string {
+  if (process.platform !== "win32") {
+    return linkTarget;
+  }
+  if (/^\\\\\?\\UNC\\/i.test(linkTarget)) {
+    return `\\\\${linkTarget.slice(8)}`;
+  }
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(linkTarget)) {
+    return linkTarget.slice(4);
+  }
+  return linkTarget;
+}
+
+function splitAbsolutePathSegments(absPath: string): { root: string; segments: string[] } {
+  const parsed = parse(absPath);
+  const rest = absPath.slice(parsed.root.length);
+  const segments = rest
+    .split(process.platform === "win32" ? /[\\/]+/ : /\/+/)
+    .filter((seg) => seg.length > 0);
+  return { root: parsed.root, segments };
+}
+
+function collectExcludedPathRoots(options: {
+  workspaceDir?: string;
+  targetWorkspaceDir?: string;
+  excludeDirs?: readonly string[];
+}): string[] {
+  const rawDirs: string[] = [];
+  try {
+    rawDirs.push(process.cwd());
+  } catch {
+    // Ignore if cwd is unavailable.
+  }
+  if (options.workspaceDir && options.workspaceDir.trim().length > 0) {
+    rawDirs.push(options.workspaceDir);
+  }
+  if (options.targetWorkspaceDir && options.targetWorkspaceDir.trim().length > 0) {
+    rawDirs.push(options.targetWorkspaceDir);
+  }
+  if (options.excludeDirs) {
+    for (const dir of options.excludeDirs) {
+      if (dir && dir.trim().length > 0) {
+        rawDirs.push(dir);
+      }
+    }
+  }
+
+  const roots = new Set<string>();
+  for (const rawDir of rawDirs) {
+    const resolved = resolve(rawDir);
+    roots.add(resolved);
+    const real = resolveWithExistingAncestorRealpath(resolved);
+    if (real) {
+      roots.add(real);
+    }
+  }
+  return Array.from(roots);
+}
+
+/**
+ * Returns `true` if `candidatePath` (its raw path, any traversed symlink segment along the path,
+ * or its final resolved `realpath`) falls inside any excluded workspace root, or if symlink
+ * traversal cannot be verified safely (fail closed).
+ */
+function pathTouchesAnyExcludedRoot(
+  candidatePath: string,
+  excludedRoots: readonly string[],
+): boolean {
+  if (excludedRoots.length === 0) {
+    return false;
+  }
+  const resolvedCandidate = resolve(candidatePath);
+  if (isWithinAnyRoot(resolvedCandidate, excludedRoots)) {
+    return true;
+  }
+
+  const initial = splitAbsolutePathSegments(resolvedCandidate);
+  let current = initial.root;
+  const remaining = [...initial.segments];
+  let symlinkExpansions = 0;
+
+  while (remaining.length > 0) {
+    const seg = remaining.shift()!;
+    if (seg === "" || seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      current = dirname(current);
+      if (isWithinAnyRoot(current, excludedRoots)) {
+        return true;
+      }
+      continue;
+    }
+    const next = join(current, seg);
+    if (isWithinAnyRoot(next, excludedRoots)) {
+      return true;
+    }
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(next);
+    } catch {
+      return true;
+    }
+    if (stat.isSymbolicLink()) {
+      symlinkExpansions += 1;
+      if (symlinkExpansions > MAX_SYMLINK_EXPANSIONS) {
+        return true;
+      }
+      let rawLinkTarget: string;
+      try {
+        rawLinkTarget = readlinkSync(next);
+      } catch {
+        return true;
+      }
+      const linkTarget = stripWin32ExtendedPrefix(rawLinkTarget);
+      const isAbsLink = isAbsolutePathEntry(linkTarget);
+      const resolvedTarget = isAbsLink ? resolve(linkTarget) : resolve(current, linkTarget);
+      if (isWithinAnyRoot(resolvedTarget, excludedRoots)) {
+        return true;
+      }
+      if (isAbsLink) {
+        const targetParts = splitAbsolutePathSegments(linkTarget);
+        current = targetParts.root;
+        remaining.unshift(...targetParts.segments);
+      } else {
+        const relParts = linkTarget
+          .split(process.platform === "win32" ? /[\\/]+/ : /\/+/)
+          .filter((part) => part.length > 0);
+        remaining.unshift(...relParts);
+      }
+    } else {
+      current = next;
+    }
+  }
+
+  if (isWithinAnyRoot(current, excludedRoots)) {
+    return true;
+  }
+  const real = safeRealpath(resolvedCandidate);
+  if (!real || isWithinAnyRoot(real, excludedRoots)) {
+    return true;
+  }
+  return false;
+}
+
+function isSafeLocalCloudflaredDirChain(installRoot: string): boolean {
+  const peekfeedDir = join(installRoot, ".peekfeed");
+  const binDir = join(peekfeedDir, "bin");
+  for (const dir of [installRoot, peekfeedDir, binDir]) {
+    try {
+      const stat = lstatSync(dir);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function verifyInstallDirectoryNoFollow(
+  dirPath: string,
+  options: {
+    requirePrivateMode?: boolean;
+    requireOwnedByCurrentUser?: boolean;
+    allowStickyWorldWritable?: boolean;
+  } = {},
+): PinnedEntryIdentity {
+  if (process.platform === "win32") {
+    const stat = lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Refusing to install cloudflared through non-directory or symlink: ${dirPath}`);
+    }
+    return { path: dirPath, dev: stat.dev, ino: stat.ino };
+  }
+
+  let fd: number | undefined;
+  let fdStat: ReturnType<typeof fstatSync>;
+  try {
+    try {
+      fd = openSync(
+        dirPath,
+        constants.O_RDONLY |
+          (constants.O_DIRECTORY ?? 0) |
+          (constants.O_NOFOLLOW ?? 0) |
+          (constants.O_NONBLOCK ?? 0),
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP" || code === "ENOTDIR" || code === "EMLINK") {
+        throw new Error(
+          `Refusing to install cloudflared through non-directory or symlink: ${dirPath}`,
+        );
+      }
+      throw err;
+    }
+    fdStat = fstatSync(fd);
+    if (!fdStat.isDirectory()) {
+      throw new Error(`Refusing to install cloudflared through non-directory or symlink: ${dirPath}`);
+    }
+    if (
+      options.requireOwnedByCurrentUser &&
+      typeof process.getuid === "function" &&
+      fdStat.uid !== process.getuid()
+    ) {
+      throw new Error(
+        `Refusing to install cloudflared in directory not owned by current user: ${dirPath}`,
+      );
+    }
+    if (options.requirePrivateMode) {
+      if ((fdStat.mode & 0o077) !== 0) {
+        throw new Error(`Refusing to stage cloudflared in non-private directory: ${dirPath}`);
+      }
+    } else {
+      const isWorldWritable = (fdStat.mode & 0o002) !== 0;
+      const hasStickyBit = (fdStat.mode & 0o1000) !== 0;
+      if (isWorldWritable && !(options.allowStickyWorldWritable && hasStickyBit)) {
+        throw new Error(`Refusing to install cloudflared in world-writable directory: ${dirPath}`);
+      }
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+
+  const pathStat = lstatSync(dirPath);
+  if (
+    pathStat.isSymbolicLink() ||
+    !pathStat.isDirectory() ||
+    pathStat.dev !== fdStat.dev ||
+    pathStat.ino !== fdStat.ino
+  ) {
+    throw new Error(`Refusing to install cloudflared: directory identity changed at ${dirPath}`);
+  }
+  return { path: dirPath, dev: fdStat.dev, ino: fdStat.ino };
+}
+
+function hasMatchingPinnedIdentity(
+  entryPath: string,
+  expected: { dev: number; ino: number },
+  kind: "directory" | "file",
+): boolean {
+  try {
+    const stat = lstatSync(entryPath);
+    if (stat.isSymbolicLink()) {
+      return false;
+    }
+    if (kind === "directory" && !stat.isDirectory()) {
+      return false;
+    }
+    if (kind === "file" && !stat.isFile()) {
+      return false;
+    }
+    return stat.dev === expected.dev && stat.ino === expected.ino;
+  } catch {
+    return false;
+  }
+}
+
+function assertPinnedIdentityUnchanged(
+  expected: PinnedEntryIdentity,
+  kind: "directory" | "file",
+): void {
+  if (!hasMatchingPinnedIdentity(expected.path, expected, kind)) {
+    throw new Error(
+      `Refusing to publish cloudflared: ${kind} identity changed or became symlink at ${expected.path}`,
+    );
+  }
+}
+
+function assertPinnedChainUnchanged(chain: readonly PinnedEntryIdentity[]): void {
+  for (const entry of chain) {
+    assertPinnedIdentityUnchanged(entry, "directory");
+  }
+}
+
+function ensureInstallDirectorySegment(
+  dirPath: string,
+  verifyOptions: {
+    requireOwnedByCurrentUser?: boolean;
+    allowStickyWorldWritable?: boolean;
+  },
+): PinnedEntryIdentity {
+  try {
+    return verifyInstallDirectoryNoFollow(dirPath, verifyOptions);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+    try {
+      mkdirSync(dirPath, { mode: 0o700 });
+    } catch (mkdirErr) {
+      if ((mkdirErr as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw mkdirErr;
+      }
+    }
+    return verifyInstallDirectoryNoFollow(dirPath, verifyOptions);
+  }
+}
+
+function ensureInstallDirectoryChain(installRoot: string): PinnedEntryIdentity[] {
+  const missingSegments: string[] = [];
+  let cursor = installRoot;
+  while (true) {
+    try {
+      lstatSync(cursor);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        throw err;
+      }
+      missingSegments.unshift(cursor);
+      cursor = parent;
+    }
+  }
+
+  const pinnedChain: PinnedEntryIdentity[] = [];
+  if (missingSegments.length === 0) {
+    pinnedChain.push(
+      verifyInstallDirectoryNoFollow(installRoot, {
+        allowStickyWorldWritable: false,
+      }),
+    );
+  } else {
+    pinnedChain.push(
+      verifyInstallDirectoryNoFollow(cursor, {
+        allowStickyWorldWritable: true,
+      }),
+    );
+    for (const segPath of missingSegments) {
+      assertPinnedChainUnchanged(pinnedChain);
+      pinnedChain.push(
+        ensureInstallDirectorySegment(segPath, {
+          requireOwnedByCurrentUser: true,
+        }),
+      );
+    }
+  }
+
+  assertPinnedChainUnchanged(pinnedChain);
+  const peekfeedDir = join(installRoot, ".peekfeed");
+  pinnedChain.push(
+    ensureInstallDirectorySegment(peekfeedDir, {
+      requireOwnedByCurrentUser: true,
+    }),
+  );
+
+  assertPinnedChainUnchanged(pinnedChain);
+  const binDir = join(peekfeedDir, "bin");
+  pinnedChain.push(
+    ensureInstallDirectorySegment(binDir, {
+      requireOwnedByCurrentUser: true,
+    }),
+  );
+
+  return pinnedChain;
+}
+
+function hasMatchingPinnedChain(chain: readonly PinnedEntryIdentity[]): boolean {
+  return chain.every((entry) => hasMatchingPinnedIdentity(entry.path, entry, "directory"));
+}
+
+function safeCleanupVerifiedStageDir(
+  chain: readonly PinnedEntryIdentity[],
+  stageDir: PinnedEntryIdentity | undefined,
+  tmpFile: PinnedEntryIdentity | undefined,
+): void {
+  if (!stageDir || !hasMatchingPinnedChain(chain)) {
+    return;
+  }
+  if (!hasMatchingPinnedIdentity(stageDir.path, stageDir, "directory")) {
+    return;
+  }
+  if (tmpFile && hasMatchingPinnedIdentity(tmpFile.path, tmpFile, "file")) {
+    if (
+      hasMatchingPinnedChain(chain) &&
+      hasMatchingPinnedIdentity(stageDir.path, stageDir, "directory")
+    ) {
+      try {
+        unlinkSync(tmpFile.path);
+      } catch {
+        // ignore ENOENT or cleanup races
+      }
+    }
+  }
+  if (
+    hasMatchingPinnedChain(chain) &&
+    hasMatchingPinnedIdentity(stageDir.path, stageDir, "directory")
+  ) {
+    try {
+      rmdirSync(stageDir.path);
+    } catch {
+      // ignore ENOENT / ENOTEMPTY / cleanup races
+    }
+  }
 }
 
 export function getLocalCloudflaredPath(workspaceDir = process.cwd()): string {
@@ -138,10 +652,9 @@ export function isAbsolutePathEntry(
   return isAbsolute(dir);
 }
 
-export function resolveCloudflaredBinary(options: {
-  binaryPath?: string;
-  workspaceDir?: string;
-} = {}): string | undefined {
+export function resolveCloudflaredBinary(
+  options: ResolveCloudflaredBinaryOptions = {},
+): string | undefined {
   if (options.binaryPath !== undefined) {
     if (options.binaryPath.trim().length === 0) {
       return undefined;
@@ -150,11 +663,13 @@ export function resolveCloudflaredBinary(options: {
     return isExecutableFile(resolved) ? resolved : undefined;
   }
 
-  const localBin = getLocalCloudflaredPath(options.workspaceDir);
-  if (isExecutableFile(localBin)) {
+  const installRoot = resolve(options.workspaceDir ?? process.cwd());
+  const localBin = getLocalCloudflaredPath(installRoot);
+  if (isSafeLocalCloudflaredDirChain(installRoot) && isExecutableFile(localBin)) {
     return localBin;
   }
 
+  const excludedRoots = collectExcludedPathRoots(options);
   const pathEnv = process.env.PATH ?? "";
   const sep = process.platform === "win32" ? ";" : ":";
   const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
@@ -163,9 +678,10 @@ export function resolveCloudflaredBinary(options: {
     // cannot select a cwd/workspace-supplied binary.
     if (!isAbsolutePathEntry(dir)) continue;
     const candidate = resolve(dir, binName);
-    if (isExecutableFile(candidate)) {
-      return candidate;
-    }
+    if (isWithinAnyRoot(candidate, excludedRoots)) continue;
+    if (!isExecutableFile(candidate)) continue;
+    if (pathTouchesAnyExcludedRoot(candidate, excludedRoots)) continue;
+    return candidate;
   }
   return undefined;
 }
@@ -196,15 +712,17 @@ export function getCloudflaredDownloadUrl(
  * Downloads the official cloudflared binary into `<workspaceDir>/.peekfeed/bin/cloudflared`
  * (gitignored, repo-local) without touching global system directories.
  */
-export async function ensureCloudflaredBinary(options: {
-  workspaceDir?: string;
-  onLog?: (msg: string) => void;
-  signal?: AbortSignal;
-} = {}): Promise<string> {
+export async function ensureCloudflaredBinary(
+  options: EnsureCloudflaredBinaryOptions = {},
+): Promise<string> {
   if (options.signal?.aborted) {
     throw createAbortError(options.signal.reason);
   }
-  const existing = resolveCloudflaredBinary({ workspaceDir: options.workspaceDir });
+  const existing = resolveCloudflaredBinary({
+    workspaceDir: options.workspaceDir,
+    targetWorkspaceDir: options.targetWorkspaceDir,
+    excludeDirs: options.excludeDirs,
+  });
   if (existing) {
     return existing;
   }
@@ -216,9 +734,11 @@ export async function ensureCloudflaredBinary(options: {
     );
   }
 
-  const dest = getLocalCloudflaredPath(options.workspaceDir);
+  const installRoot = resolve(options.workspaceDir ?? process.cwd());
+  const dest = getLocalCloudflaredPath(installRoot);
   const destDir = dirname(dest);
-  mkdirSync(destDir, { recursive: true });
+  // Validate/create each segment without following symlinks and pin (dev, ino) before downloading.
+  const pinnedChain = ensureInstallDirectoryChain(installRoot);
 
   options.onLog?.(`[peekfeed] Downloading cloudflared to ${dest}...`);
   const res = await fetch(url, { redirect: "follow", signal: options.signal });
@@ -227,18 +747,35 @@ export async function ensureCloudflaredBinary(options: {
   }
 
   const bytes = new Uint8Array(await res.arrayBuffer());
+  options.onBeforeStage?.();
+  // Re-verify the pinned install directory chain after async download before creating stageDir.
+  assertPinnedChainUnchanged(pinnedChain);
+
   // Stage inside a private 0o700 directory under destDir and chmod via fd before closing
   // to avoid pathname/symlink replacement races before atomic renameSync.
   const stageDir = mkdtempSync(join(destDir, ".cloudflared-stage-"));
-  const tmpDest = join(stageDir, "cloudflared");
-  const flags =
-    constants.O_WRONLY |
-    constants.O_CREAT |
-    constants.O_EXCL |
-    (constants.O_NOFOLLOW ?? 0);
+  let pinnedStageDir: PinnedEntryIdentity | undefined;
+  let pinnedTmpFile: PinnedEntryIdentity | undefined;
+  let renamed = false;
   let fd: number | undefined;
   try {
+    assertPinnedChainUnchanged(pinnedChain);
+    pinnedStageDir = verifyInstallDirectoryNoFollow(stageDir, {
+      requirePrivateMode: true,
+      requireOwnedByCurrentUser: true,
+    });
+    const tmpDest = join(stageDir, "cloudflared");
+    const flags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      (constants.O_NOFOLLOW ?? 0);
     fd = openSync(tmpDest, flags, 0o700);
+    const tmpStat = fstatSync(fd);
+    if (!tmpStat.isFile()) {
+      throw new Error(`Refusing to stage cloudflared into non-file: ${tmpDest}`);
+    }
+    pinnedTmpFile = { path: tmpDest, dev: tmpStat.dev, ino: tmpStat.ino };
     let offset = 0;
     while (offset < bytes.byteLength) {
       const written = writeSync(fd, bytes, offset, bytes.byteLength - offset);
@@ -250,7 +787,24 @@ export async function ensureCloudflaredBinary(options: {
     fchmodSync(fd, 0o755);
     closeSync(fd);
     fd = undefined;
+
+    options.onBeforeRename?.();
+    assertPinnedChainUnchanged(pinnedChain);
+    assertPinnedIdentityUnchanged(pinnedStageDir, "directory");
+    assertPinnedIdentityUnchanged(pinnedTmpFile, "file");
+    try {
+      const existingDest = lstatSync(dest);
+      if (existingDest.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlink destination: ${dest}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+
     renameSync(tmpDest, dest);
+    renamed = true;
   } finally {
     if (fd !== undefined) {
       try {
@@ -259,11 +813,11 @@ export async function ensureCloudflaredBinary(options: {
         // ignore close error
       }
     }
-    try {
-      rmSync(stageDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup error
-    }
+    safeCleanupVerifiedStageDir(
+      pinnedChain,
+      pinnedStageDir,
+      renamed ? undefined : pinnedTmpFile,
+    );
   }
   options.onLog?.(`[peekfeed] cloudflared ready at ${dest}`);
   return dest;
@@ -592,6 +1146,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     const bin = resolveCloudflaredBinary({
       binaryPath: this.options.binaryPath,
       workspaceDir: this.options.workspaceDir,
+      targetWorkspaceDir: this.options.targetWorkspaceDir,
+      excludeDirs: this.options.excludeDirs,
     });
 
     if (!bin) {
@@ -746,7 +1302,10 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       }
 
       try {
-        diagnostics = new TunnelDiagnosticLog({ workspaceRoot: this.options.workspaceDir });
+        diagnostics = new TunnelDiagnosticLog({
+          workspaceRoot: this.options.targetWorkspaceDir ?? this.options.workspaceDir,
+          literalSecretMasker: this.options.literalSecretMasker,
+        });
 
         const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
           if (!stream) return;

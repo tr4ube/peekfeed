@@ -34,7 +34,7 @@ import {
   servePublisherMcpOverStdio,
 } from "./mcp/publisher-server.ts";
 import { RemoteHttpStreamClient, serveMcpOverStdio } from "./mcp/server.ts";
-import { loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
+import { EnvLiteralMasker, loadEnvLiteralsFromDirectory } from "./security/env-masker.ts";
 import {
   defaultLauncherControlFilePath,
   readLauncherControlFile,
@@ -873,6 +873,7 @@ export async function runShare(
   const pollMsFlag = getStringFlag(flags, "poll-ms");
   const pollMs = pollMsFlag !== undefined ? Number(pollMsFlag) : undefined;
   const tunnelMode = getStringFlag(flags, "tunnel") ?? "none";
+  const tunnelBin = getStringFlag(flags, "tunnel-bin");
   const tunnelCmd = getStringFlag(flags, "tunnel-cmd");
   const installTunnel = flags["install-tunnel"] === true;
   const explicitSource = getStringFlag(flags, "source");
@@ -1128,12 +1129,20 @@ export async function runShare(
     }
   };
 
+  const tunnelLiteralMasker = new EnvLiteralMasker([...envLiterals, hostToken]);
+  const untrustedTunnelDirs =
+    boundWorkspaceDir && boundWorkspaceDir !== workspaceDir
+      ? [workspaceDir, boundWorkspaceDir]
+      : [workspaceDir];
+
   let publishedHostMetaPath = resolveHostMetadataPath(workspaceDir);
   try {
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({
         commandTemplate: tunnelCmd,
         expectedLocalPort: guestStarted.port,
+        workspaceRoot: redactionWorkspace,
+        literalSecretMasker: tunnelLiteralMasker,
       });
       await transportTracker.start((signal, onSpawnedCleanup) =>
         adapter.start({
@@ -1145,20 +1154,35 @@ export async function runShare(
         }),
       );
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
-      // Never auto-execute cloudflared from an untrusted target --workspace directory.
-      let binaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
-      if (!binaryPath && installTunnel) {
-        binaryPath = await ensureCloudflaredBinary({
+      // Never auto-execute cloudflared from an untrusted target --workspace directory;
+      // honor explicit --tunnel-bin overrides as intended.
+      let binaryPath: string | undefined;
+      if (tunnelBin !== undefined) {
+        binaryPath = tunnelBin;
+      } else {
+        binaryPath = resolveCloudflaredBinary({
           workspaceDir: TRUSTED_PEEKFEED_ROOT,
-          onLog: (m) => console.error(sanitizeTerminalText(m)),
-          signal: transportTracker.signal,
+          targetWorkspaceDir: redactionWorkspace,
+          excludeDirs: untrustedTunnelDirs,
         });
+        if (!binaryPath && installTunnel) {
+          binaryPath = await ensureCloudflaredBinary({
+            workspaceDir: TRUSTED_PEEKFEED_ROOT,
+            targetWorkspaceDir: redactionWorkspace,
+            excludeDirs: untrustedTunnelDirs,
+            onLog: (m) => console.error(sanitizeTerminalText(m)),
+            signal: transportTracker.signal,
+          });
+        }
       }
       throwIfStartupAborted();
       const adapter = new CloudflareTunnelAdapter({
         binaryPath,
         workspaceDir: TRUSTED_PEEKFEED_ROOT,
+        targetWorkspaceDir: redactionWorkspace,
+        excludeDirs: untrustedTunnelDirs,
         expectedLocalPort: guestStarted.port,
+        literalSecretMasker: tunnelLiteralMasker,
       });
       await transportTracker.start((signal, onSpawnedCleanup) =>
         adapter.start({
@@ -1597,8 +1621,21 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
   const controlFileFlag = getStringFlag(flags, "control-file");
   const controlFilePath = controlFileFlag ? resolve(controlFileFlag) : defaultLauncherControlFilePath(workspaceDir);
   const jsonOutput = flags.json === true;
-  // Never auto-execute cloudflared from an untrusted --workspace directory.
-  const tunnelBinaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
+  const tunnelBin = getStringFlag(flags, "tunnel-bin");
+  // Never auto-execute cloudflared from an untrusted --workspace directory; honor explicit --tunnel-bin.
+  const tunnelBinaryPath =
+    tunnelBin !== undefined
+      ? tunnelBin
+      : resolveCloudflaredBinary({
+          workspaceDir: TRUSTED_PEEKFEED_ROOT,
+          targetWorkspaceDir: workspaceDir,
+          excludeDirs: [workspaceDir],
+        });
+  const tunnelAvailable = Boolean(
+    tunnelBin !== undefined
+      ? resolveCloudflaredBinary({ binaryPath: tunnelBin })
+      : tunnelBinaryPath,
+  );
 
   // Re-entry path (Host UX v3 §4): if a live launcher daemon already owns this workspace,
   // mint a fresh 60s #bootstrap=<tok> URL into the existing Live Pill without stopping the share.
@@ -1630,7 +1667,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
               activeShareId: data.activeShareId,
               expiresAt: data.expiresAt,
               workspaceDir: basename(workspaceDir),
-              tunnelAvailable: Boolean(tunnelBinaryPath),
+              tunnelAvailable,
             }),
           );
         } else {
@@ -1675,7 +1712,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
         localUrl: started.localUrl,
         port: started.port,
         workspaceDir: basename(workspaceDir),
-        tunnelAvailable: Boolean(tunnelBinaryPath),
+        tunnelAvailable,
       }),
     );
   } else {
@@ -1685,7 +1722,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     console.log(`\npeekfeed — Host Shutter (127.0.0.1 only)`);
     console.log(`  Open in browser: ${sanitizeTerminalText(started.launcherUrl)}`);
     console.log(`  Workspace:       ${sanitizeTerminalText(basename(workspaceDir))}`);
-    console.log(`  Online tunnel:   ${tunnelBinaryPath ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
+    console.log(`  Online tunnel:   ${tunnelAvailable ? "Cloudflare ready" : "Not installed (run \`bun run src/cli.ts tunnel install\`)"}`);
     console.log(`  Press Ctrl+C to stop.\n`);
   }
 
@@ -1713,8 +1750,11 @@ async function main(): Promise<void> {
   } else if (command === "mcp") {
     await runMcp(positionals[0], flags);
   } else if (command === "tunnel" && positionals[0] === "install") {
+    const workspaceFlag = getStringFlag(flags, "workspace");
+    const targetWorkspaceDir = workspaceFlag ? resolve(workspaceFlag) : undefined;
     const bin = await ensureCloudflaredBinary({
       workspaceDir: TRUSTED_PEEKFEED_ROOT,
+      targetWorkspaceDir,
       onLog: (m) => console.log(sanitizeTerminalText(m)),
     });
     console.log(`Installed: ${sanitizeTerminalText(bin)}`);

@@ -52,11 +52,34 @@ const TRAILING_SECRET_KEY_RE = new RegExp(
 const SENSITIVE_HEADER_LINE_RE =
   /\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie|X-(?:Api|Auth|Access|Session|Refresh|Secret|Csrf|Xsrf|Amz-Security|Amz-Credential|Amz-Signature|Goog-Api|Functions|Client|Private|Internal)[A-Za-z0-9-]*|Api-Key|Private-Token|Ocp-Apim-Subscription-Key|Proxy-Authenticate|WWW-Authenticate)["']?[ \t]*:/i;
 
+export type TunnelLiteralSecretMasker =
+  | ((input: string) => string)
+  | { mask(input: string): { text: string } | string };
+
 export interface TunnelDiagnosticLogOptions {
   maxTotalChars?: number;
   maxLineChars?: number;
   maxPendingLineChars?: number;
   workspaceRoot?: string;
+  /**
+   * Optional workspace literal-secret masker (e.g. `EnvLiteralMasker` loaded from `.env` files)
+   * so unlabeled, low-entropy secrets printed by tunnel subprocesses are redacted before retention.
+   */
+  literalSecretMasker?: TunnelLiteralSecretMasker;
+}
+
+function applyLiteralSecretMasker(
+  text: string,
+  masker: TunnelLiteralSecretMasker | undefined,
+): string {
+  if (!text || !masker) {
+    return text;
+  }
+  if (typeof masker === "function") {
+    return masker(text);
+  }
+  const result = masker.mask(text);
+  return typeof result === "string" ? result : result.text;
 }
 
 export interface TunnelStreamDiagnosticCollector {
@@ -1710,6 +1733,7 @@ function redactLineSecretFields(
 function scrubDiagnosticLine(
   cleanLine: string,
   workspaceRoot?: string,
+  literalSecretMasker?: TunnelLiteralSecretMasker,
 ): {
   text: string;
   pendingArraySecretValue: boolean;
@@ -1741,6 +1765,10 @@ function scrubDiagnosticLine(
   const fieldRedacted = redactLineSecretFields(text);
   text = fieldRedacted.text;
   const secretContinuation = fieldRedacted.secretContinuation;
+
+  // Mask known workspace literal secrets BEFORE pattern/entropy/path scrubbing so low-entropy
+  // unlabeled values (including ones containing emails/IPs/path fragments) are masked intact.
+  text = applyLiteralSecretMasker(text, literalSecretMasker);
 
   text = scrubSecretsAndPii(text, {
     redactPii: true,
@@ -1813,6 +1841,7 @@ export class TunnelDiagnosticLog {
   private readonly maxLineChars: number;
   private readonly maxPendingLineChars: number;
   private readonly workspaceRoot?: string;
+  private readonly literalSecretMasker?: TunnelLiteralSecretMasker;
   private readonly redactedLines: string[] = [];
   private totalChars = 0;
 
@@ -1827,6 +1856,7 @@ export class TunnelDiagnosticLog {
       options.maxPendingLineChars ?? DEFAULT_MAX_PENDING_LINE_CHARS,
     );
     this.workspaceRoot = options.workspaceRoot;
+    this.literalSecretMasker = options.literalSecretMasker;
   }
 
   createStreamCollector(): TunnelStreamDiagnosticCollector {
@@ -1892,7 +1922,7 @@ export class TunnelDiagnosticLog {
           } else {
             const beforeBegin = afterSingleLineScrub.slice(0, remainingBegin.index);
             const scrubbedPrefix = beforeBegin
-              ? scrubDiagnosticLine(beforeBegin, this.workspaceRoot).text
+              ? scrubDiagnosticLine(beforeBegin, this.workspaceRoot, this.literalSecretMasker).text
               : "";
             this.appendRedactedLine(`${scrubbedPrefix}[REDACTED:PRIVATE_KEY]`);
           }
@@ -1916,7 +1946,11 @@ export class TunnelDiagnosticLog {
         pendingArraySecretValue = arrayStep.keepPending;
         inArrayBlockComment = arrayStep.inBlockComment;
         if (arrayStep.keepPending) {
-          const scrubbedComment = scrubDiagnosticLine(workingLine, this.workspaceRoot).text.trimEnd();
+          const scrubbedComment = scrubDiagnosticLine(
+            workingLine,
+            this.workspaceRoot,
+            this.literalSecretMasker,
+          ).text.trimEnd();
           if (scrubbedComment.length > 0) {
             this.appendRedactedLine(scrubbedComment);
           }
@@ -1925,7 +1959,11 @@ export class TunnelDiagnosticLog {
         workingLine = arrayStep.line;
       }
 
-      const scrubbedResult = scrubDiagnosticLine(workingLine, this.workspaceRoot);
+      const scrubbedResult = scrubDiagnosticLine(
+        workingLine,
+        this.workspaceRoot,
+        this.literalSecretMasker,
+      );
       if (scrubbedResult.secretContinuation !== null) {
         pendingSecretContinuation = scrubbedResult.secretContinuation;
       } else if (

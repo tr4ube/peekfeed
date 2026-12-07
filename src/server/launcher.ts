@@ -30,7 +30,7 @@ import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
 import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
 import { SharedStreamSession } from "../core/stream.ts";
 import { appendUrlPath } from "../core/url.ts";
-import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
+import { EnvLiteralMasker, loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
 import type { TransportHandle } from "../transport/types.ts";
@@ -921,12 +921,20 @@ export class PeekfeedLauncherServer {
     return pending;
   }
 
-  private tunnelBinary(): string | undefined {
+  private tunnelBinary(extraExcludeDirs?: readonly string[]): string | undefined {
     // Never auto-execute a cloudflared binary supplied by an untrusted target workspace;
-    // only check an explicit override, peekfeed's own installation root, or PATH.
+    // only check an explicit override, peekfeed's own installation root, or PATH outside the workspace.
+    const excludeDirs = [this.workspaceDir, this.canonicalWorkspaceDir];
+    if (extraExcludeDirs) {
+      for (const dir of extraExcludeDirs) {
+        if (dir) excludeDirs.push(dir);
+      }
+    }
     return resolveCloudflaredBinary({
       binaryPath: this.options.tunnelBinaryPath,
       workspaceDir: TRUSTED_PEEKFEED_ROOT,
+      targetWorkspaceDir: this.canonicalWorkspaceDir,
+      excludeDirs,
     });
   }
 
@@ -1496,7 +1504,12 @@ export class PeekfeedLauncherServer {
     }
 
     const useCustomTunnelFactory = typeof this.options.tunnelFactory === "function";
-    const binaryPath = online && !useCustomTunnelFactory ? this.tunnelBinary() : undefined;
+    const binaryPath =
+      online && !useCustomTunnelFactory
+        ? this.tunnelBinary(
+            verifiedInfo?.canonicalWorkspaceRoot ? [verifiedInfo.canonicalWorkspaceRoot] : undefined,
+          )
+        : undefined;
     if (online && !useCustomTunnelFactory && !binaryPath) {
       closeOpenFd();
       throw new HttpError(400, "Cloudflare tunnel is unavailable");
@@ -1721,7 +1734,10 @@ export class PeekfeedLauncherServer {
             const tunnel = new CloudflareTunnelAdapter({
               binaryPath,
               workspaceDir: TRUSTED_PEEKFEED_ROOT,
+              targetWorkspaceDir: redactionWorkspace,
+              excludeDirs: [this.workspaceDir, this.canonicalWorkspaceDir, redactionWorkspace],
               expectedLocalPort: port,
+              literalSecretMasker: new EnvLiteralMasker(Array.from(envLiteralSet)),
             });
             prepared.transport = await tunnel.start({
               localPort: port,

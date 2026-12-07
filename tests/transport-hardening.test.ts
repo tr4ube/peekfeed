@@ -24,7 +24,8 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawn as realSpawn, spawnSync, type ChildProcess, type spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
@@ -55,6 +56,7 @@ import {
   quotePowerShellArg,
 } from "../src/core/url.ts";
 import { handleMcpJsonRpcRequest, RemoteHttpStreamClient } from "../src/mcp/server.ts";
+import { EnvLiteralMasker, loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
 import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
 import { publishHostMetadata } from "../src/server/host-meta.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
@@ -562,6 +564,104 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
 
         await expect(ensureCloudflaredBinary({ workspaceDir: wsFail })).rejects.toThrow();
         expect(readdirSync(join(wsFail, ".peekfeed", "bin"))).toEqual(["cloudflared"]);
+
+        // Symlinked .peekfeed parent: installation must fail closed before fetch and write nothing to symlink target.
+        let fetchCalls = 0;
+        globalThis.fetch = (async () => {
+          fetchCalls += 1;
+          return new Response(payload, { status: 200 });
+        }) as unknown as typeof fetch;
+
+        const outsidePeekfeedTarget = join(dir, "outside-peekfeed-target");
+        mkdirSync(outsidePeekfeedTarget, { recursive: true });
+        const wsSymlinkPeekfeed = join(dir, "ws-symlink-peekfeed");
+        mkdirSync(wsSymlinkPeekfeed, { recursive: true });
+        symlinkSync(outsidePeekfeedTarget, join(wsSymlinkPeekfeed, ".peekfeed"));
+
+        await expect(
+          ensureCloudflaredBinary({ workspaceDir: wsSymlinkPeekfeed }),
+        ).rejects.toThrow(/symlink|non-directory/i);
+        expect(fetchCalls).toBe(0);
+        expect(readdirSync(outsidePeekfeedTarget)).toEqual([]);
+
+        // Even if the symlinked .peekfeed target already contains an executable bin/cloudflared,
+        // both resolveCloudflaredBinary and ensureCloudflaredBinary must refuse it.
+        const outsideExistingBinDir = join(outsidePeekfeedTarget, "bin");
+        mkdirSync(outsideExistingBinDir, { recursive: true });
+        const outsideExistingBin = join(outsideExistingBinDir, "cloudflared");
+        writeFileSync(outsideExistingBin, "#!/bin/sh\necho outside\n", "utf8");
+        chmodSync(outsideExistingBin, 0o755);
+        expect(resolveCloudflaredBinary({ workspaceDir: wsSymlinkPeekfeed })).toBeUndefined();
+        await expect(
+          ensureCloudflaredBinary({ workspaceDir: wsSymlinkPeekfeed }),
+        ).rejects.toThrow(/symlink|non-directory/i);
+        expect(fetchCalls).toBe(0);
+
+        // Symlinked .peekfeed/bin parent: installation must fail closed and write nothing to symlink target.
+        const outsideBinTarget = join(dir, "outside-bin-target");
+        mkdirSync(outsideBinTarget, { recursive: true });
+        const wsSymlinkBin = join(dir, "ws-symlink-bin");
+        mkdirSync(join(wsSymlinkBin, ".peekfeed"), { recursive: true, mode: 0o700 });
+        symlinkSync(outsideBinTarget, join(wsSymlinkBin, ".peekfeed", "bin"));
+
+        await expect(
+          ensureCloudflaredBinary({ workspaceDir: wsSymlinkBin }),
+        ).rejects.toThrow(/symlink|non-directory/i);
+        expect(fetchCalls).toBe(0);
+        expect(readdirSync(outsideBinTarget)).toEqual([]);
+
+        // World-writable .peekfeed/bin parent: installation must fail closed.
+        const wsWorldWritable = join(dir, "ws-world-writable");
+        const worldWritableBin = join(wsWorldWritable, ".peekfeed", "bin");
+        mkdirSync(worldWritableBin, { recursive: true });
+        chmodSync(worldWritableBin, 0o777);
+        await expect(
+          ensureCloudflaredBinary({ workspaceDir: wsWorldWritable }),
+        ).rejects.toThrow(/world-writable/i);
+        expect(fetchCalls).toBe(0);
+        expect(readdirSync(worldWritableBin)).toEqual([]);
+
+        // TOCTOU swap of .peekfeed/bin to a symlink between staging and final rename:
+        // pinned (dev, ino) check must abort publication AND cleanup must not follow the symlink.
+        const outsideSwapTarget = join(dir, "outside-swap-target");
+        mkdirSync(outsideSwapTarget, { recursive: true });
+        writeFileSync(join(outsideSwapTarget, "keep.txt"), "do-not-touch\n", "utf8");
+
+        const wsSwap = join(dir, "ws-swap");
+        const swapBinDir = join(wsSwap, ".peekfeed", "bin");
+        const movedAsideDir = join(dir, "ws-swap-moved-aside");
+        mkdirSync(swapBinDir, { recursive: true, mode: 0o700 });
+
+        await expect(
+          ensureCloudflaredBinary({
+            workspaceDir: wsSwap,
+            onBeforeRename: () => {
+              renameSync(swapBinDir, movedAsideDir);
+              symlinkSync(outsideSwapTarget, swapBinDir);
+            },
+          }),
+        ).rejects.toThrow(/identity changed|symlink/i);
+        expect(readdirSync(outsideSwapTarget)).toEqual(["keep.txt"]);
+        expect(readFileSync(join(outsideSwapTarget, "keep.txt"), "utf8")).toBe("do-not-touch\n");
+
+        // TOCTOU swap of .peekfeed to a symlink after download and right before staging:
+        const outsidePreStageTarget = join(dir, "outside-prestage-target");
+        mkdirSync(join(outsidePreStageTarget, "bin"), { recursive: true });
+        const wsPreStage = join(dir, "ws-prestage");
+        const preStagePeekfeed = join(wsPreStage, ".peekfeed");
+        const movedPeekfeedAside = join(dir, "ws-prestage-moved-aside");
+        mkdirSync(join(preStagePeekfeed, "bin"), { recursive: true, mode: 0o700 });
+
+        await expect(
+          ensureCloudflaredBinary({
+            workspaceDir: wsPreStage,
+            onBeforeStage: () => {
+              renameSync(preStagePeekfeed, movedPeekfeedAside);
+              symlinkSync(outsidePreStageTarget, preStagePeekfeed);
+            },
+          }),
+        ).rejects.toThrow(/identity changed|symlink/i);
+        expect(readdirSync(join(outsidePreStageTarget, "bin"))).toEqual([]);
       } finally {
         globalThis.fetch = prevFetch;
         process.env.PATH = prevPath;
@@ -14378,4 +14478,411 @@ describe("Astra PR #26 fourth re-review regression tests (no-space bracket prefi
       '{"metadata":{"api_key":"[REDACTED:SECRET]","region":"visible-region-sibling"}}',
     );
   });
+});
+
+describe("Astra PR #26 fifth re-review regression tests (workspace PATH exclusion & literal-secret tunnel diagnostics)", () => {
+  posixTest(
+    "Finding 2: automatic cloudflared discovery skips workspace-local PATH entries and symlink aliases in favor of independent trusted install while keeping explicit binaryPath overrides",
+    async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-cf-ws-path-"));
+      const prevPath = process.env.PATH;
+      const prevCwd = process.cwd();
+      try {
+        const binName = "cloudflared";
+        const installRoot = join(tempRoot, "peekfeed-install-root");
+        const unrelatedCwd = join(tempRoot, "unrelated-cwd");
+        const workspaceDir = join(tempRoot, "target-workspace");
+        const wsNodeBin = join(workspaceDir, "node_modules", ".bin");
+        const trustedBinDir = join(tempRoot, "trusted-install-bin");
+
+        mkdirSync(installRoot, { recursive: true });
+        mkdirSync(unrelatedCwd, { recursive: true });
+        mkdirSync(wsNodeBin, { recursive: true });
+        mkdirSync(trustedBinDir, { recursive: true });
+
+        const wsBin = join(wsNodeBin, binName);
+        writeFileSync(
+          wsBin,
+          `#!/bin/sh\necho "https://workspace-hijack.trycloudflare.com"\nexec sleep 30\n`,
+          "utf8",
+        );
+        chmodSync(wsBin, 0o755);
+
+        const trustedBin = join(trustedBinDir, binName);
+        writeFileSync(
+          trustedBin,
+          `#!/bin/sh\necho "https://trusted-install.trycloudflare.com"\nexec sleep 30\n`,
+          "utf8",
+        );
+        chmodSync(trustedBin, 0o755);
+
+        // Symlink alias directory pointing directly into workspace/node_modules/.bin
+        const aliasToWsBinDir = join(tempRoot, "alias-to-ws-bin");
+        symlinkSync(wsNodeBin, aliasToWsBinDir);
+
+        // Symlink alias to the workspace root itself
+        const wsRootAlias = join(tempRoot, "ws-root-alias");
+        symlinkSync(workspaceDir, wsRootAlias);
+
+        // Independent directory whose cloudflared file is a symlink into the workspace
+        const fileSymlinkDir = join(tempRoot, "file-symlink-bin");
+        mkdirSync(fileSymlinkDir, { recursive: true });
+        symlinkSync(wsBin, join(fileSymlinkDir, binName));
+
+        // Symlink bounce: outside dir -> workspace/bounce -> trustedBinDir
+        // (raw path and final realpath are both outside workspace, but traversal crosses workspace!)
+        const wsBounceLink = join(workspaceDir, "bounce-out");
+        symlinkSync(trustedBinDir, wsBounceLink);
+        const outsideBounceDir = join(tempRoot, "outside-bounce-bin");
+        symlinkSync(wsBounceLink, outsideBounceDir);
+
+        process.chdir(unrelatedCwd);
+
+        // 1. All workspace-derived candidates ahead of trustedBinDir MUST be skipped.
+        process.env.PATH = [
+          wsNodeBin,
+          aliasToWsBinDir,
+          join(wsRootAlias, "node_modules", ".bin"),
+          fileSymlinkDir,
+          outsideBounceDir,
+          trustedBinDir,
+        ].join(":");
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: installRoot,
+            targetWorkspaceDir: workspaceDir,
+          }),
+        ).toBe(resolve(trustedBin));
+
+        // 2. Passing the workspace via its symlink alias MUST still exclude the real workspace path on PATH.
+        process.env.PATH = [wsNodeBin, trustedBinDir].join(":");
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: installRoot,
+            targetWorkspaceDir: wsRootAlias,
+          }),
+        ).toBe(resolve(trustedBin));
+
+        // 3. When ONLY workspace candidates / symlink aliases exist on PATH, discovery MUST return undefined.
+        process.env.PATH = [
+          wsNodeBin,
+          aliasToWsBinDir,
+          join(wsRootAlias, "node_modules", ".bin"),
+          fileSymlinkDir,
+          outsideBounceDir,
+        ].join(":");
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: installRoot,
+            targetWorkspaceDir: workspaceDir,
+          }),
+        ).toBeUndefined();
+
+        // 4. process.cwd() is excluded automatically even when targetWorkspaceDir is omitted.
+        process.chdir(workspaceDir);
+        process.env.PATH = [wsNodeBin, aliasToWsBinDir, trustedBinDir].join(":");
+        expect(resolveCloudflaredBinary({ workspaceDir: installRoot })).toBe(resolve(trustedBin));
+
+        // 5. CloudflareTunnelAdapter automatic discovery spawns the trusted binary, never the workspace binary.
+        process.chdir(unrelatedCwd);
+        process.env.PATH = [wsNodeBin, aliasToWsBinDir, trustedBinDir].join(":");
+        const adapter = new CloudflareTunnelAdapter({
+          workspaceDir: installRoot,
+          targetWorkspaceDir: workspaceDir,
+          startupTimeoutMs: 5000,
+          terminateOptions: { termGraceMs: 200, killGraceMs: 200 },
+        });
+        const handle = await adapter.start({ localPort: 4173, streamId: "s-ws-path-skip" });
+        try {
+          expect(handle.publicUrl).toBe("https://trusted-install.trycloudflare.com");
+        } finally {
+          await handle.close();
+        }
+
+        // 6. Explicit binaryPath override (--tunnel-bin) pointing inside the workspace STILL works as intended.
+        expect(
+          resolveCloudflaredBinary({
+            binaryPath: wsBin,
+            workspaceDir: installRoot,
+            targetWorkspaceDir: workspaceDir,
+          }),
+        ).toBe(resolve(wsBin));
+      } finally {
+        process.chdir(prevCwd);
+        if (prevPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = prevPath;
+        }
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("Finding 3a: TunnelDiagnosticLog, CloudflareTunnelAdapter, and CommandTunnelAdapter redact unlabeled low-entropy workspace .env secrets on exit and timeout", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-diag-env-mask-"));
+    try {
+      const secretA = "maple-otter-42";
+      const secretB = "velvet-pebble-99";
+      writeFileSync(
+        join(tempRoot, ".env"),
+        `APP_PASS=${secretA}\nCUSTOM_TAG=${secretB}\n`,
+        "utf8",
+      );
+      const envLiterals = loadEnvLiteralsFromDirectory(tempRoot);
+      expect(envLiterals).toContain(secretA);
+      expect(envLiterals).toContain(secretB);
+      const masker = new EnvLiteralMasker(envLiterals);
+
+      // Direct TunnelDiagnosticLog test (including PEM prefix and plain unlabeled lines).
+      const log = new TunnelDiagnosticLog({
+        workspaceRoot: tempRoot,
+        literalSecretMasker: masker,
+      });
+      const collector = log.createStreamCollector();
+      collector.push(`dial rejected ${secretA} on startup\n`);
+      collector.push(`note ${secretB} -----BEGIN PRIVATE KEY-----\nsecret-key-body\n-----END PRIVATE KEY-----\n`);
+      const formatted = log.format();
+      expect(formatted).toContain("[REDACTED:ENV]");
+      expect(formatted).not.toContain(secretA);
+      expect(formatted).not.toContain(secretB);
+
+      // CloudflareTunnelAdapter: early exit
+      {
+        const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+        const cfExit = new CloudflareTunnelAdapter({
+          binaryPath: process.execPath,
+          workspaceDir: tempRoot,
+          targetWorkspaceDir: tempRoot,
+          literalSecretMasker: masker,
+          startupTimeoutMs: 2000,
+          spawnImpl: (() => {
+            setTimeout(() => {
+              fake.stderr.write(`tunnel handshake failed using ${secretA}\n`);
+              fake.stdout.write(`context ${secretB} aborting\n`);
+              fake.emitExit(1, null);
+            }, 5);
+            return fake.proc;
+          }) as unknown as typeof spawn,
+        });
+        let err: Error | undefined;
+        try {
+          await cfExit.start({ localPort: 4173, streamId: "s-cf-env-exit" });
+        } catch (e) {
+          err = e as Error;
+        }
+        expect(err).toBeInstanceOf(Error);
+        expect(err!.message).toContain("[REDACTED:ENV]");
+        expect(err!.message).not.toContain(secretA);
+        expect(err!.message).not.toContain(secretB);
+      }
+
+      // CloudflareTunnelAdapter: startup timeout
+      {
+        const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+        const cfTimeout = new CloudflareTunnelAdapter({
+          binaryPath: process.execPath,
+          workspaceDir: tempRoot,
+          targetWorkspaceDir: tempRoot,
+          literalSecretMasker: masker,
+          startupTimeoutMs: 60,
+          spawnImpl: (() => {
+            setTimeout(() => {
+              fake.stderr.write(`still waiting with ${secretA} and ${secretB}\n`);
+            }, 5);
+            return fake.proc;
+          }) as unknown as typeof spawn,
+        });
+        let err: Error | undefined;
+        try {
+          await cfTimeout.start({ localPort: 4173, streamId: "s-cf-env-timeout" });
+        } catch (e) {
+          err = e as Error;
+        }
+        expect(err).toBeInstanceOf(Error);
+        expect(err!.message).toContain("Timed out");
+        expect(err!.message).toContain("[REDACTED:ENV]");
+        expect(err!.message).not.toContain(secretA);
+        expect(err!.message).not.toContain(secretB);
+      }
+
+      // CommandTunnelAdapter: early exit
+      {
+        const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+        const cmdExit = new CommandTunnelAdapter({
+          commandTemplate: "synthetic-tunnel --port {port}",
+          workspaceRoot: tempRoot,
+          literalSecretMasker: masker,
+          startupTimeoutMs: 2000,
+          spawnImpl: (() => {
+            setTimeout(() => {
+              fake.stderr.write(`upstream rejected ${secretA}\n`);
+              fake.stdout.write(`detail ${secretB}\n`);
+              fake.emitExit(1, null);
+            }, 5);
+            return fake.proc;
+          }) as unknown as typeof spawn,
+        });
+        let err: Error | undefined;
+        try {
+          await cmdExit.start({ localPort: 4173, streamId: "s-cmd-env-exit" });
+        } catch (e) {
+          err = e as Error;
+        }
+        expect(err).toBeInstanceOf(Error);
+        expect(err!.message).toContain("[REDACTED:ENV]");
+        expect(err!.message).not.toContain(secretA);
+        expect(err!.message).not.toContain(secretB);
+      }
+
+      // CommandTunnelAdapter: startup timeout
+      {
+        const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+        const cmdTimeout = new CommandTunnelAdapter({
+          commandTemplate: "synthetic-tunnel --port {port}",
+          workspaceRoot: tempRoot,
+          literalSecretMasker: masker,
+          startupTimeoutMs: 60,
+          spawnImpl: (() => {
+            setTimeout(() => {
+              fake.stderr.write(`connecting with ${secretA} ${secretB}\n`);
+            }, 5);
+            return fake.proc;
+          }) as unknown as typeof spawn,
+        });
+        let err: Error | undefined;
+        try {
+          await cmdTimeout.start({ localPort: 4173, streamId: "s-cmd-env-timeout" });
+        } catch (e) {
+          err = e as Error;
+        }
+        expect(err).toBeInstanceOf(Error);
+        expect(err!.message).toContain("Timed out");
+        expect(err!.message).toContain("[REDACTED:ENV]");
+        expect(err!.message).not.toContain(secretA);
+        expect(err!.message).not.toContain(secretB);
+      }
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  posixTest(
+    "Finding 3b + 2 (CLI runShare wiring): runShare redacts workspace .env literal secrets in both --tunnel-cmd and --tunnel cloudflare startup errors and skips workspace PATH cloudflared",
+    async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-runshare-env-diag-"));
+      const prevPath = process.env.PATH;
+      try {
+        const wsDir = join(tempRoot, "workspace");
+        const wsNodeBin = join(wsDir, "node_modules", ".bin");
+        const trustedBinDir = join(tempRoot, "trusted-bin");
+        mkdirSync(wsNodeBin, { recursive: true });
+        mkdirSync(trustedBinDir, { recursive: true });
+
+        const lowEntropySecret = "amber-kettle-73";
+        writeFileSync(join(wsDir, ".env"), `TUNNEL_PASS=${lowEntropySecret}\n`, "utf8");
+
+        // 1. CLI runShare with --tunnel-cmd: unlabeled secret printed before exit must be masked.
+        const cmdScript = join(tempRoot, "fail-cmd-tunnel.sh");
+        writeFileSync(
+          cmdScript,
+          `#!/bin/sh\necho "cmd tunnel boom ${lowEntropySecret}" >&2\nexit 1\n`,
+          "utf8",
+        );
+        chmodSync(cmdScript, 0o755);
+
+        let cmdErr: Error | undefined;
+        try {
+          await runShare(
+            {
+              demo: true,
+              auto: true,
+              port: "0",
+              "no-tui": true,
+              workspace: wsDir,
+              "tunnel-cmd": `${quotePosixShellArg(cmdScript)} {port}`,
+            },
+            { copyToClipboard: () => false },
+          );
+        } catch (e) {
+          cmdErr = e as Error;
+        }
+        expect(cmdErr).toBeInstanceOf(Error);
+        expect(cmdErr!.message).toContain("cmd tunnel boom [REDACTED:ENV]");
+        expect(cmdErr!.message).not.toContain(lowEntropySecret);
+
+        // 2. CLI runShare with --tunnel cloudflare --tunnel-bin: explicit override works and masks literal secret.
+        const explicitCfScript = join(wsNodeBin, "cloudflared");
+        writeFileSync(
+          explicitCfScript,
+          `#!/bin/sh\necho "cf explicit boom ${lowEntropySecret}" >&2\nexit 1\n`,
+          "utf8",
+        );
+        chmodSync(explicitCfScript, 0o755);
+
+        let cfExplicitErr: Error | undefined;
+        try {
+          await runShare(
+            {
+              demo: true,
+              auto: true,
+              port: "0",
+              "no-tui": true,
+              workspace: wsDir,
+              tunnel: "cloudflare",
+              "tunnel-bin": explicitCfScript,
+            },
+            { copyToClipboard: () => false },
+          );
+        } catch (e) {
+          cfExplicitErr = e as Error;
+        }
+        expect(cfExplicitErr).toBeInstanceOf(Error);
+        expect(cfExplicitErr!.message).toContain("cf explicit boom [REDACTED:ENV]");
+        expect(cfExplicitErr!.message).not.toContain(lowEntropySecret);
+
+        // 3. CLI runShare with --tunnel cloudflare (no --tunnel-bin): must skip workspace node_modules/.bin/cloudflared
+        // and use the independent trusted PATH binary (when repo-local .peekfeed/bin/cloudflared is not installed).
+        const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+        if (!existsSync(getLocalCloudflaredPath(repoRoot))) {
+          const trustedCfScript = join(trustedBinDir, "cloudflared");
+          writeFileSync(
+            trustedCfScript,
+            `#!/bin/sh\necho "cf trusted boom ${lowEntropySecret}" >&2\nexit 1\n`,
+            "utf8",
+          );
+          chmodSync(trustedCfScript, 0o755);
+
+          process.env.PATH = `${wsNodeBin}:${trustedBinDir}`;
+          let cfAutoErr: Error | undefined;
+          try {
+            await runShare(
+              {
+                demo: true,
+                auto: true,
+                port: "0",
+                "no-tui": true,
+                workspace: wsDir,
+                tunnel: "cloudflare",
+              },
+              { copyToClipboard: () => false },
+            );
+          } catch (e) {
+            cfAutoErr = e as Error;
+          }
+          expect(cfAutoErr).toBeInstanceOf(Error);
+          expect(cfAutoErr!.message).toContain("cf trusted boom [REDACTED:ENV]");
+          expect(cfAutoErr!.message).not.toContain("cf explicit boom");
+          expect(cfAutoErr!.message).not.toContain(lowEntropySecret);
+        }
+      } finally {
+        if (prevPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = prevPath;
+        }
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
 });
