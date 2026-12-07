@@ -5715,4 +5715,368 @@ describe("Web UI Hardening regressions", () => {
       expect(gapBar.getAttribute("data-gap-count")).toBe("100");
     }
   });
+
+  test("Astra R8-5: merged same-ID updates at seq 1001 and 1003 do not erase missing seq 1002 on pre-snapshot gap, and compacted >512 disjoint activity runs never count retained backlog-start events", async () => {
+    // Case 5A: Pre-snapshot gap path — buffered updates to the same event ID at seq 1001 and 1003 merge into
+    // { firstSeq: 1001, latestSeq: 1003 } before preSnapshotCovered runs, while seq 1002 (different ID)
+    // overflows and is evicted before initialFirstReturnedSeq=1004.
+    {
+      let holdInitialBacklog = false;
+      let initialBacklogHeld = false;
+      let releaseInitialBacklog!: () => void;
+      const initialBacklogHold = new Promise<void>((r) => {
+        releaseInitialBacklog = r;
+      });
+      let currentRev = 1;
+
+      const makeEv = (seq: number, idOverride?: string) => ({
+        id: idOverride ?? `ev_r8_5a_${seq}`,
+        seq,
+        kind: "activity",
+        ts: 95_000 + seq,
+        payload: { toolName: "bash", summary: `Pre-gap activity ${seq}` },
+        redactions: { count: 0, categories: [] },
+      });
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            if (currentRev === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: afterSeq < 1 ? [makeEv(1)] : [],
+                  nextCursor: 1,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            if (holdInitialBacklog && !initialBacklogHeld && afterSeq === 0) {
+              initialBacklogHeld = true;
+              await initialBacklogHold;
+            }
+            const start = Math.max(afterSeq + 1, 1004);
+            const serverMax = 1503;
+            const events = [];
+            let lastCursor = afterSeq;
+            for (let s = start; s <= serverMax && events.length < limit; s += 1) {
+              events.push(makeEv(s));
+              lastCursor = s;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor: lastCursor,
+                hasMore: lastCursor < serverMax,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r8_5a", "tok_r8_5a");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdInitialBacklog = true;
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(initialBacklogHeld).toBe(true);
+
+      // Fill the 1,000-event browser buffer with 3..1000 (998 events) + 1001 ("ev_shared_pre") + 1003 ("ev_shared_pre")
+      for (let seq = 3; seq <= 1000; seq += 1) {
+        emitSse("stream_event", makeEv(seq));
+      }
+      emitSse("stream_event", makeEv(1001, "ev_shared_pre"));
+      emitSse("stream_event", makeEv(1003, "ev_shared_pre"));
+      // 1,001st SSE event overflows: seq 1002 ("ev_missing_pre_1002") is evicted before initialFirstReturnedSeq=1004
+      emitSse("stream_event", makeEv(1002, "ev_missing_pre_1002"));
+
+      releaseInitialBacklog();
+      for (let i = 0; i < 60 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1002,
+        missingCount: 1,
+        reason: "resync_overflow_gap",
+      });
+      expect(h.getEl("g-gap-notice").classList.contains("hidden")).toBe(false);
+      expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("1");
+    }
+
+    // Helper for compacted >512 disjoint activity runs under activity_only (intervening chat hidden)
+    const runCompactedActivityOnlyCase = async (opts: {
+      activitySeqs: number[];
+      minRetainedSeq: number;
+    }) => {
+      let holdFirstBacklogPage = false;
+      let backlogHeld = false;
+      let releaseFirstBacklogPage!: () => void;
+      const backlogPageHold = new Promise<void>((r) => {
+        releaseFirstBacklogPage = r;
+      });
+      let currentRev = 1;
+      const activitySet = new Set<number>(opts.activitySeqs);
+      const serverMaxSeq = opts.activitySeqs[opts.activitySeqs.length - 1]!;
+
+      const makeEv = (seq: number, kindOverride?: "activity" | "chat") => {
+        const kind = kindOverride ?? (activitySet.has(seq) ? "activity" : "chat");
+        if (kind === "chat") {
+          return {
+            id: `ev_cmp_${seq}`,
+            seq,
+            kind: "chat",
+            ts: 100_000 + seq,
+            payload: { role: "assistant", text: `Hidden chat ${seq}` },
+            redactions: { count: 0, categories: [] },
+          };
+        }
+        return {
+          id: `ev_cmp_${seq}`,
+          seq,
+          kind: "activity",
+          ts: 100_000 + seq,
+          payload: { toolName: "bash", summary: `Activity ${seq}` },
+          redactions: { count: 0, categories: [] },
+        };
+      };
+
+      const allowedViews = ["activity_only"];
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_only", includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: allowedViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            if (currentRev === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: afterSeq < 1 ? [makeEv(1, "activity")] : [],
+                  nextCursor: 1,
+                  disclosureLevel: "activity_only",
+                  disclosure: { level: "activity_only", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: allowedViews,
+                }),
+              };
+            }
+            if (holdFirstBacklogPage && !backlogHeld && afterSeq === 0) {
+              backlogHeld = true;
+              await backlogPageHold;
+            }
+            const start = Math.max(afterSeq + 1, opts.minRetainedSeq);
+            const events = [];
+            let lastCursor = afterSeq;
+            for (let s = start; s <= serverMaxSeq && events.length < limit; s += 1) {
+              if (!activitySet.has(s)) {
+                lastCursor = s;
+                continue;
+              }
+              events.push(makeEv(s, "activity"));
+              lastCursor = s;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor: lastCursor,
+                hasMore: lastCursor < serverMaxSeq,
+                disclosureLevel: "activity_only",
+                disclosure: { level: "activity_only", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: allowedViews,
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r8_compact", "tok_r8_compact");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdFirstBacklogPage = true;
+      emitSse("disclosure", {
+        level: "activity_only",
+        allowedGuestViews: allowedViews,
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      for (let seq = 2; seq <= 1001; seq += 1) {
+        emitSse("stream_event", makeEv(seq, "activity"));
+      }
+      for (const seq of opts.activitySeqs) {
+        emitSse("stream_event", makeEv(seq, "activity"));
+      }
+
+      releaseFirstBacklogPage();
+      for (let i = 0; i < 80 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      return h;
+    };
+
+    // Case 5B: Exact Astra scenario — 513 disjoint activity runs at 1002, 1012, 1022, ..., 6122 (intervening
+    // chat hidden under activity_only), forcing compaction of [1002, 1012] (count=2). Backlog starts at 1012 ->
+    // ONLY 1002 is missing; retained 1012 MUST NOT be counted as missing!
+    {
+      const activitySeqs: number[] = [];
+      for (let i = 0; i < 513; i += 1) {
+        activitySeqs.push(1002 + i * 10);
+      }
+      const h = await runCompactedActivityOnlyCase({
+        activitySeqs,
+        minRetainedSeq: 1012,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1002,
+        missingCount: 1,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-from")).toBe("1002");
+      expect(gapBar.getAttribute("data-gap-to")).toBe("1002");
+      expect(gapBar.getAttribute("data-gap-count")).toBe("1");
+    }
+
+    // Case 5C: Asymmetric gap with >650 disjoint runs (1002 missing, 1003..1011 hidden chat, 1012+ retained)
+    {
+      const activitySeqs: number[] = [1002, 1012];
+      for (let i = 1; i <= 650; i += 1) {
+        activitySeqs.push(1012 + i * 2);
+      }
+      const h = await runCompactedActivityOnlyCase({
+        activitySeqs,
+        minRetainedSeq: 1012,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1002,
+        missingCount: 1,
+        reason: "resync_overflow_gap",
+      });
+      expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("1");
+    }
+
+    // Case 5D: Tail boundary after 513 disjoint activity runs (512 missing 1002..2024, hidden chat 2025..2033,
+    // retained 513th activity at 2034) -> EXACTLY 512 missing, NOT 513!
+    {
+      const activitySeqs: number[] = [];
+      for (let i = 0; i < 512; i += 1) {
+        activitySeqs.push(1002 + i * 2);
+      }
+      activitySeqs.push(2034);
+      const h = await runCompactedActivityOnlyCase({
+        activitySeqs,
+        minRetainedSeq: 2034,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 2024,
+        missingCount: 512,
+        reason: "resync_overflow_gap",
+      });
+      expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("512");
+    }
+
+    // Case 5E: Multi-round compaction (>1,050 uniform gap-10 runs, forcing compacted ranges with count >= 4)
+    {
+      const activitySeqs: number[] = [];
+      for (let i = 0; i < 1050; i += 1) {
+        activitySeqs.push(1002 + i * 10);
+      }
+      const h1 = await runCompactedActivityOnlyCase({
+        activitySeqs,
+        minRetainedSeq: 1012,
+      });
+      expect(h1.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1002,
+        missingCount: 1,
+        reason: "resync_overflow_gap",
+      });
+      expect(h1.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("1");
+
+      const h2 = await runCompactedActivityOnlyCase({
+        activitySeqs,
+        minRetainedSeq: 1032,
+      });
+      expect(h2.api.getState().feedGapNotice?.missingCount).toBe(3);
+      expect(h2.api.getState().feedGapNotice?.fromSeq).toBe(1002);
+      expect(h2.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("3");
+    }
+  });
 });
