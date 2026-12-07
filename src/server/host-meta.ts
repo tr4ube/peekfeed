@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
@@ -9,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   readSync,
@@ -92,20 +94,34 @@ export interface PublishHostMetadataOptions {
   getLockProcessIdentity?: () => LockProcessIdentity;
   /** @internal Test hook to override platform checks (e.g. testing Linux pidNamespace fail-closed behavior). */
   platformOverride?: NodeJS.Platform;
-  /** @internal Test hook to override `/etc/passwd` and `/etc/group` lookup for UPG verification. */
+  /** @internal Test hook to override `/etc/passwd`, `/etc/group`, and `/etc/nsswitch.conf` lookup for UPG verification. */
   readPosixUserGroupDb?: () => PosixUserGroupDb | null;
   /** @internal Test hook to override POSIX uid/gid identity for directory safety checks. */
   posixIdentityOverride?: { uid?: number; gid?: number };
+  /** @internal Test hook to override extended POSIX ACL checks for group-writable directories. */
+  checkDirectoryExtendedAcl?: (dirPath: string) => ExtendedAclStatus;
 }
+
+export type ExtendedAclStatus = "none" | "present" | "unknown";
 
 export interface PosixUserGroupDb {
   passwd: string;
   group: string;
+  nsswitchConf?: string | null;
+  /**
+   * When `/etc/nsswitch.conf` uses `files` + `systemd`, indicates that `/run/systemd/userdb`
+   * contains no non-`io.systemd.DynamicUser` sockets and all systemd userdb drop-in directories
+   * are absent or empty. Omitted or `false` fails closed whenever `systemd` is configured.
+   */
+  systemdUserdbDynamicOnly?: boolean;
 }
 
 type DirectoryValidationOptions = Pick<
   PublishHostMetadataOptions,
-  "readPosixUserGroupDb" | "posixIdentityOverride"
+  | "readPosixUserGroupDb"
+  | "posixIdentityOverride"
+  | "checkDirectoryExtendedAcl"
+  | "platformOverride"
 >;
 
 type LockIdentityOptions = Pick<
@@ -224,13 +240,24 @@ function readLinuxPidNamespace(): string | undefined {
   }
 }
 
+/** @internal Exported for unit testing strict non-zero UUID parsing (boot IDs, macOS platform UUIDs). */
+export function parseNonZeroUuid(rawText: string): string | undefined {
+  const raw = rawText.trim();
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw) ||
+    /^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(raw)
+  ) {
+    return undefined;
+  }
+  return raw.toLowerCase();
+}
+
 function readLinuxBootId(): string | undefined {
   if (process.platform !== "linux") {
     return undefined;
   }
   try {
-    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    return bootId.length > 0 ? bootId : undefined;
+    return parseNonZeroUuid(readFileSync("/proc/sys/kernel/random/boot_id", "utf8"));
   } catch {
     return undefined;
   }
@@ -242,15 +269,29 @@ function hashMachineId(rawMachineId: string): string {
     .digest("hex");
 }
 
+/** @internal Exported for unit testing strict 32-hex Linux machine-id validation and hashing. */
+export function parseAndHashLinuxMachineId(rawText: string): string | undefined {
+  const raw = rawText.trim();
+  if (!/^[0-9a-f]{32}$/i.test(raw) || /^0{32}$/.test(raw)) {
+    return undefined;
+  }
+  return hashMachineId(raw.toLowerCase());
+}
+
 function readLinuxMachineIdHash(): string | undefined {
   if (process.platform !== "linux") {
     return undefined;
   }
   for (const candidatePath of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
     try {
-      const raw = readFileSync(candidatePath, "utf8").trim();
-      if (raw.length > 0 && !/^0+$/.test(raw)) {
-        return hashMachineId(raw);
+      const content = readFileSync(candidatePath, "utf8");
+      if (candidatePath === "/etc/machine-id" && content.trim().toLowerCase() === "uninitialized") {
+        // systemd explicitly marks an uninitialized machine-id; fail closed instead of falling back.
+        return undefined;
+      }
+      const hashed = parseAndHashLinuxMachineId(content);
+      if (hashed !== undefined) {
+        return hashed;
       }
     } catch {
       // Try next candidate path or fail closed with undefined.
@@ -259,27 +300,88 @@ function readLinuxMachineIdHash(): string | undefined {
   return undefined;
 }
 
+/** @internal Exported for unit testing macOS `ioreg` IOPlatformUUID parsing and hashing. */
+export function parseAndHashDarwinPlatformUuid(ioregOutput: string): string | undefined {
+  const match = /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(ioregOutput);
+  if (!match?.[1]) {
+    return undefined;
+  }
+  const uuid = parseNonZeroUuid(match[1]);
+  return uuid !== undefined ? hashMachineId(uuid) : undefined;
+}
+
+let cachedDarwinIdentity: { bootId?: string; machineId?: string } | undefined;
+
+function readDarwinHostIdentity(): { bootId?: string; machineId?: string } {
+  if (process.platform !== "darwin") {
+    return {};
+  }
+  if (cachedDarwinIdentity !== undefined) {
+    return cachedDarwinIdentity;
+  }
+  let bootId: string | undefined;
+  try {
+    const res = spawnSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
+      encoding: "utf8",
+      timeout: 1500,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (!res.error && res.status === 0 && typeof res.stdout === "string") {
+      bootId = parseNonZeroUuid(res.stdout);
+    }
+  } catch {
+    // Fail closed with undefined bootId.
+  }
+
+  let machineId: string | undefined;
+  try {
+    const res = spawnSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
+      encoding: "utf8",
+      timeout: 1500,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (!res.error && res.status === 0 && typeof res.stdout === "string") {
+      machineId = parseAndHashDarwinPlatformUuid(res.stdout);
+    }
+  } catch {
+    // Fail closed with undefined machineId.
+  }
+
+  cachedDarwinIdentity = { bootId, machineId };
+  return cachedDarwinIdentity;
+}
+
 /** @internal Exported for synthetic lock-identity fixtures in tests. */
 export function getCurrentLockProcessIdentity(): LockProcessIdentity {
   const identity: LockProcessIdentity = {
     pid: process.pid,
     hostname: osHostname(),
   };
-  const machineId = readLinuxMachineIdHash();
-  if (machineId !== undefined) {
-    identity.machineId = machineId;
-  }
-  const pidNamespace = readLinuxPidNamespace();
-  if (pidNamespace !== undefined) {
-    identity.pidNamespace = pidNamespace;
-  }
-  const bootId = readLinuxBootId();
-  if (bootId !== undefined) {
-    identity.bootId = bootId;
-  }
-  const processStartTicks = readLinuxProcessStartTicks("self");
-  if (processStartTicks !== undefined) {
-    identity.processStartTicks = processStartTicks;
+  if (process.platform === "linux") {
+    const machineId = readLinuxMachineIdHash();
+    if (machineId !== undefined) {
+      identity.machineId = machineId;
+    }
+    const pidNamespace = readLinuxPidNamespace();
+    if (pidNamespace !== undefined) {
+      identity.pidNamespace = pidNamespace;
+    }
+    const bootId = readLinuxBootId();
+    if (bootId !== undefined) {
+      identity.bootId = bootId;
+    }
+    const processStartTicks = readLinuxProcessStartTicks("self");
+    if (processStartTicks !== undefined) {
+      identity.processStartTicks = processStartTicks;
+    }
+  } else if (process.platform === "darwin") {
+    const darwin = readDarwinHostIdentity();
+    if (darwin.machineId !== undefined) {
+      identity.machineId = darwin.machineId;
+    }
+    if (darwin.bootId !== undefined) {
+      identity.bootId = darwin.bootId;
+    }
   }
   return identity;
 }
@@ -419,21 +521,32 @@ function isLockOwnerProvenDead(
     return false;
   }
 
-  // If both record a Linux boot ID and they differ, that proves a reboot ONLY when both
-  // sides also share a non-empty persistent machineId (so two distinct machines with the
-  // same hostname sharing a mounted workspace never treat each other's live lock as stale).
+  const hasMatchingMachineId =
+    typeof lock.machineId === "string" &&
+    lock.machineId.length > 0 &&
+    lock.machineId === current.machineId;
+
+  // If both record a boot ID and they differ, that proves a reboot ONLY when both sides also
+  // share a non-empty persistent machineId (so two distinct machines with the same hostname
+  // sharing a mounted workspace never treat each other's live lock as stale).
   // If only one has a boot ID, fail closed.
   if (lock.bootId !== undefined && current.bootId !== undefined) {
     if (lock.bootId !== current.bootId) {
-      return (
-        typeof lock.machineId === "string" &&
-        lock.machineId.length > 0 &&
-        typeof current.machineId === "string" &&
-        current.machineId.length > 0 &&
-        lock.machineId === current.machineId
-      );
+      return hasMatchingMachineId;
     }
   } else if (lock.bootId !== undefined || current.bootId !== undefined) {
+    return false;
+  }
+
+  const hasMatchingBootId =
+    typeof lock.bootId === "string" &&
+    lock.bootId.length > 0 &&
+    lock.bootId === current.bootId;
+
+  // Never permit local PID reclamation on a hostname-only match (e.g., two Macs or two hosts
+  // with the same hostname sharing a workspace when machineId and bootId are both absent).
+  // Require at least one strong non-hostname host or boot identifier match first.
+  if (!hasMatchingMachineId && !hasMatchingBootId) {
     return false;
   }
 
@@ -454,7 +567,7 @@ function isLockOwnerProvenDead(
     return false;
   }
 
-  // Host, machineId, bootId, and PID namespace match: check PID liveness and PID reuse.
+  // Host, strong host/boot identity, and PID namespace match: check PID liveness and PID reuse.
   const pidState = probePidLiveness(lock.pid);
   if (pidState === "dead") {
     return true;
@@ -538,14 +651,172 @@ function parseStrictNonNegativeInt(raw: string | undefined): number | undefined 
   return Number.isSafeInteger(value) ? value : undefined;
 }
 
-function readSystemPosixUserGroupDb(): PosixUserGroupDb | null {
-  if (process.platform === "win32") {
+export type PosixNsswitchMode = "files_only" | "files_and_systemd" | "unsupported";
+
+const SYSTEMD_DYNAMIC_UID_MIN = 61_184;
+const SYSTEMD_DYNAMIC_UID_MAX = 65_519;
+const SYSTEMD_NOBODY_ID = 65_534;
+const SYSTEMD_USERDB_SOCKET_DIR = "/run/systemd/userdb";
+const SYSTEMD_USERDB_DROPIN_DIRS = [
+  "/etc/userdb",
+  "/run/userdb",
+  "/run/host/userdb",
+  "/usr/local/lib/userdb",
+  "/usr/lib/userdb",
+  "/lib/userdb",
+] as const;
+
+/**
+ * Classifies `/etc/nsswitch.conf` for `passwd`, `group`, and (when present) `initgroups`:
+ * - `"files_only"`: strictly local `files` only.
+ * - `"files_and_systemd"`: strictly local `files` plus `systemd` (requires additionally proving
+ *   systemd userdb has no non-DynamicUser sockets or drop-ins and `targetGid` is outside reserved
+ *   and dynamic UID/GID ranges).
+ * - `"unsupported"`: any external or unverified backend (`sss`, `ldap`, `nis`, `compat`, `winbind`,
+ *   `db`, `extrausers`, `altfiles`, `passwd_compat`/`group_compat`, missing/duplicate/malformed
+ *   entries) -> fails closed.
+ *
+ * @internal Exported for unit testing NSS completeness checks.
+ */
+export function classifyPosixNsswitch(nsswitchConf: string): PosixNsswitchMode {
+  const logicalLines: string[] = [];
+  let pending = "";
+  for (const rawLine of nsswitchConf.split(/\r?\n/)) {
+    const hashIdx = rawLine.indexOf("#");
+    const withoutComment = (hashIdx === -1 ? rawLine : rawLine.slice(0, hashIdx)).trim();
+    if (withoutComment.length === 0) {
+      if (pending.length > 0) {
+        return "unsupported";
+      }
+      continue;
+    }
+    if (withoutComment.endsWith("\\")) {
+      pending += `${withoutComment.slice(0, -1).trim()} `;
+      continue;
+    }
+    logicalLines.push(`${pending}${withoutComment}`.trim());
+    pending = "";
+  }
+  if (pending.length > 0) {
+    return "unsupported";
+  }
+
+  let passwdCount = 0;
+  let groupCount = 0;
+  let initgroupsCount = 0;
+  let usesSystemd = false;
+
+  for (const line of logicalLines) {
+    const colonIdx = line.indexOf(":");
+    if (colonIdx === -1) {
+      return "unsupported";
+    }
+    const database = line.slice(0, colonIdx).trim().toLowerCase();
+    const spec = line.slice(colonIdx + 1).trim();
+    if (database === "passwd" || database === "group" || database === "initgroups") {
+      const tokens = spec.length > 0 ? spec.split(/\s+/) : [];
+      const isFilesOnly = tokens.length === 1 && tokens[0] === "files";
+      const isFilesSystemd =
+        (tokens.length === 2 && tokens[0] === "files" && tokens[1] === "systemd") ||
+        (database === "group" &&
+          tokens.length === 3 &&
+          tokens[0] === "files" &&
+          tokens[1] === "[SUCCESS=merge]" &&
+          tokens[2] === "systemd");
+      if (!isFilesOnly && !isFilesSystemd) {
+        return "unsupported";
+      }
+      if (isFilesSystemd) {
+        usesSystemd = true;
+      }
+      if (database === "passwd") {
+        passwdCount += 1;
+      } else if (database === "group") {
+        groupCount += 1;
+      } else {
+        initgroupsCount += 1;
+      }
+    } else if (database === "passwd_compat" || database === "group_compat") {
+      return "unsupported";
+    }
+  }
+
+  if (passwdCount !== 1 || groupCount !== 1 || initgroupsCount > 1) {
+    return "unsupported";
+  }
+  return usesSystemd ? "files_and_systemd" : "files_only";
+}
+
+/** @internal Exported for unit testing strict `files`-only `/etc/nsswitch.conf` detection. */
+export function isStrictlyLocalPosixNsswitch(nsswitchConf: string): boolean {
+  return classifyPosixNsswitch(nsswitchConf) === "files_only";
+}
+
+function isSystemdUserdbDynamicOnly(): boolean {
+  // Verify /run/systemd/userdb either does not exist or is a root-owned non-writable directory
+  // containing at most PID 1's io.systemd.DynamicUser socket (no io.systemd.Home,
+  // io.systemd.Multiplexer, io.systemd.Machine, or third-party Varlink userdb sockets).
+  try {
+    const st = lstatSync(SYSTEMD_USERDB_SOCKET_DIR);
+    if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== 0 || (st.mode & 0o022) !== 0) {
+      return false;
+    }
+    const entries = readdirSync(SYSTEMD_USERDB_SOCKET_DIR);
+    if (entries.some((entry) => entry !== "io.systemd.DynamicUser")) {
+      return false;
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      return false;
+    }
+  }
+
+  // Verify no static systemd userdb JSON drop-in records exist in any drop-in search path.
+  for (const dropinDir of SYSTEMD_USERDB_DROPIN_DIRS) {
+    try {
+      const st = lstatSync(dropinDir);
+      if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== 0 || (st.mode & 0o022) !== 0) {
+        return false;
+      }
+      if (readdirSync(dropinDir).length > 0) {
+        return false;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function isTargetGidDisjointFromSystemdDynamicAndReserved(targetGid: number): boolean {
+  return (
+    targetGid !== 0 &&
+    targetGid !== SYSTEMD_NOBODY_ID &&
+    (targetGid < SYSTEMD_DYNAMIC_UID_MIN || targetGid > SYSTEMD_DYNAMIC_UID_MAX)
+  );
+}
+
+function readSystemPosixUserGroupDb(
+  platform: NodeJS.Platform = process.platform,
+): PosixUserGroupDb | null {
+  // Windows has no POSIX passwd/group DB; macOS uses Open Directory rather than /etc/passwd & nsswitch.
+  if (platform === "win32" || platform === "darwin") {
     return null;
   }
   try {
+    const passwd = readFileSync("/etc/passwd", "utf8");
+    const group = readFileSync("/etc/group", "utf8");
+    const nsswitchConf = readFileSync("/etc/nsswitch.conf", "utf8");
+    const nssMode = classifyPosixNsswitch(nsswitchConf);
     return {
-      passwd: readFileSync("/etc/passwd", "utf8"),
-      group: readFileSync("/etc/group", "utf8"),
+      passwd,
+      group,
+      nsswitchConf,
+      systemdUserdbDynamicOnly:
+        nssMode === "files_and_systemd" ? isSystemdUserdbDynamicOnly() : undefined,
     };
   } catch {
     return null;
@@ -553,11 +824,14 @@ function readSystemPosixUserGroupDb(): PosixUserGroupDb | null {
 }
 
 /**
- * Verifies from local `/etc/passwd` and `/etc/group` contents that `targetGid` is a
- * single-member User Private Group containing ONLY `currentUid` (no other UID has
- * `targetGid` as primary group, and no other username is listed as a supplementary
- * member of `targetGid`). Fails closed on missing, unreadable, malformed, or NIS/compat
- * (`+`/`-`) entries.
+ * Verifies from local `/etc/nsswitch.conf`, `/etc/passwd`, and `/etc/group` contents that
+ * `targetGid` is a single-member User Private Group containing ONLY `currentUid` (strictly
+ * local-only `files` NSS configuration, or `files systemd` when systemd userdb has only
+ * `io.systemd.DynamicUser` with no drop-ins and `targetGid` is outside reserved/dynamic ranges;
+ * no other UID has `targetGid` as primary group, and no other username is listed as a
+ * supplementary member of `targetGid`). Fails closed on missing, unreadable, malformed, external
+ * NSS (`sss`/`ldap`/`compat`/`nis`/etc.), non-DynamicUser systemd userdb, or NIS/compat (`+`/`-`)
+ * entries.
  *
  * @internal Exported for unit testing POSIX User Private Group verification.
  */
@@ -568,10 +842,23 @@ export function isSingleMemberUserPrivateGroupFromDb(
 ): boolean {
   if (
     !db ||
+    typeof db.nsswitchConf !== "string" ||
     !Number.isInteger(currentUid) ||
     currentUid < 0 ||
     !Number.isInteger(targetGid) ||
     targetGid < 0
+  ) {
+    return false;
+  }
+
+  const nssMode = classifyPosixNsswitch(db.nsswitchConf);
+  if (nssMode === "unsupported") {
+    return false;
+  }
+  if (
+    nssMode === "files_and_systemd" &&
+    (db.systemdUserdbDynamicOnly !== true ||
+      !isTargetGidDisjointFromSystemdDynamicAndReserved(targetGid))
   ) {
     return false;
   }
@@ -651,6 +938,128 @@ export function isSingleMemberUserPrivateGroupFromDb(
   return foundGroupEntry;
 }
 
+/**
+ * Parses `getfacl --absolute-names --omit-header --numeric --physical` stdout to determine
+ * whether a directory has an extended POSIX ACL (named user/group, mask, or default ACL).
+ * Returns `"none"` ONLY when the output consists strictly of the three minimal POSIX base
+ * entries (`user::`, `group::`, `other::`); returns `"present"` on any extended/default ACL
+ * entry; returns `"unknown"` on empty, header-prefixed, or malformed output.
+ *
+ * @internal Exported for unit testing extended POSIX ACL detection.
+ */
+export function parseGetfaclExtendedAclStatus(output: string): ExtendedAclStatus {
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return "unknown";
+  }
+
+  let userBaseCount = 0;
+  let groupBaseCount = 0;
+  let otherBaseCount = 0;
+  let sawExtended = false;
+
+  for (const line of lines) {
+    if (line.startsWith("#")) {
+      return "unknown";
+    }
+    const baseMatch = /^(user|group|other)::([r-][w-][x-])$/.exec(line);
+    if (baseMatch) {
+      const kind = baseMatch[1];
+      if (kind === "user") {
+        userBaseCount += 1;
+      } else if (kind === "group") {
+        groupBaseCount += 1;
+      } else {
+        otherBaseCount += 1;
+      }
+      continue;
+    }
+
+    const effectiveStripped = line.replace(/\s+#effective:[r-][w-][x-]$/, "");
+    const hadEffectiveComment = effectiveStripped !== line;
+    if (hadEffectiveComment && /^(user|group|other)::[r-][w-][x-]$/.test(effectiveStripped)) {
+      sawExtended = true;
+      continue;
+    }
+    if (
+      /^mask::[r-][w-][x-]$/.test(effectiveStripped) ||
+      /^(?:user|group):[^:\s]+:[r-][w-][x-]$/.test(effectiveStripped) ||
+      /^default:(?:(?:user|group|other|mask)::|(?:user|group):[^:\s]+:)[r-][w-][x-]$/.test(
+        effectiveStripped,
+      )
+    ) {
+      sawExtended = true;
+      continue;
+    }
+    return "unknown";
+  }
+
+  if (sawExtended) {
+    return "present";
+  }
+  return userBaseCount === 1 && groupBaseCount === 1 && otherBaseCount === 1 && lines.length === 3
+    ? "none"
+    : "unknown";
+}
+
+function detectSystemDirectoryExtendedAcl(
+  dirPath: string,
+  expectedStat: Stats,
+  platform: NodeJS.Platform = process.platform,
+): ExtendedAclStatus {
+  if (platform !== "linux") {
+    return "unknown";
+  }
+  for (const getfaclBin of ["/usr/bin/getfacl", "/bin/getfacl"]) {
+    let result;
+    try {
+      result = spawnSync(
+        getfaclBin,
+        ["--absolute-names", "--omit-header", "--numeric", "--physical", "--", dirPath],
+        {
+          encoding: "utf8",
+          timeout: 2000,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+    } catch {
+      return "unknown";
+    }
+    const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+    if (errCode === "ENOENT") {
+      continue;
+    }
+    if (
+      result.error ||
+      result.status !== 0 ||
+      typeof result.stdout !== "string" ||
+      (typeof result.stderr === "string" && result.stderr.trim().length > 0)
+    ) {
+      return "unknown";
+    }
+    let postStat: Stats;
+    try {
+      postStat = lstatSync(dirPath);
+    } catch {
+      return "unknown";
+    }
+    if (
+      postStat.isSymbolicLink() ||
+      !postStat.isDirectory() ||
+      postStat.dev !== expectedStat.dev ||
+      postStat.ino !== expectedStat.ino ||
+      (postStat.mode & 0o7777) !== (expectedStat.mode & 0o7777)
+    ) {
+      return "unknown";
+    }
+    return parseGetfaclExtendedAclStatus(result.stdout);
+  }
+  return "unknown";
+}
+
 function createSingleMemberUpgChecker(
   options?: DirectoryValidationOptions,
 ): (uid: number, gid: number) => boolean {
@@ -666,7 +1075,7 @@ function createSingleMemberUpgChecker(
       try {
         cachedDb = options?.readPosixUserGroupDb
           ? options.readPosixUserGroupDb()
-          : readSystemPosixUserGroupDb();
+          : readSystemPosixUserGroupDb(options?.platformOverride);
       } catch {
         cachedDb = null;
       }
@@ -674,6 +1083,21 @@ function createSingleMemberUpgChecker(
     const result = isSingleMemberUserPrivateGroupFromDb(uid, gid, cachedDb);
     memo.set(key, result);
     return result;
+  };
+}
+
+function createDirectoryExtendedAclChecker(
+  options?: DirectoryValidationOptions,
+): (dirPath: string, expectedStat: Stats) => ExtendedAclStatus {
+  return (dirPath, expectedStat) => {
+    if (options?.checkDirectoryExtendedAcl) {
+      try {
+        return options.checkDirectoryExtendedAcl(dirPath);
+      } catch {
+        return "unknown";
+      }
+    }
+    return detectSystemDirectoryExtendedAcl(dirPath, expectedStat, options?.platformOverride);
   };
 }
 
@@ -700,6 +1124,7 @@ function assertSafeDirectoryStat(
   ctx: {
     isTargetDir: boolean;
     isSingleMemberUpg: (uid: number, gid: number) => boolean;
+    checkExtendedAcl: (dirPath: string, expectedStat: Stats) => ExtendedAclStatus;
   },
 ): void {
   if (st.isSymbolicLink() || !st.isDirectory()) {
@@ -742,6 +1167,14 @@ function assertSafeDirectoryStat(
     if (!isSafeUserPrivateGroup) {
       throw new Error(`Refusing to use group-writable host metadata path: ${dirPath}`);
     }
+    const aclStatus = ctx.checkExtendedAcl(dirPath, st);
+    if (aclStatus !== "none") {
+      throw new Error(
+        aclStatus === "present"
+          ? `Refusing to use group-writable host metadata path with extended POSIX ACL: ${dirPath}`
+          : `Refusing to use group-writable host metadata path without verified absence of extended POSIX ACL: ${dirPath}`,
+      );
+    }
   }
 }
 
@@ -752,6 +1185,7 @@ function ensureValidatedHostDirectory(
   const currentUid = getCurrentUid(validationOptions);
   const currentGid = getCurrentGid(validationOptions);
   const isSingleMemberUpg = createSingleMemberUpgChecker(validationOptions);
+  const checkExtendedAcl = createDirectoryExtendedAclChecker(validationOptions);
   let currentTarget = resolve(targetDirectory);
 
   for (let hop = 0; hop <= MAX_ANCESTOR_SYMLINK_HOPS; hop += 1) {
@@ -819,6 +1253,7 @@ function ensureValidatedHostDirectory(
       assertSafeDirectoryStat(entryPath, st, currentUid, currentGid, {
         isTargetDir,
         isSingleMemberUpg,
+        checkExtendedAcl,
       });
       parentStat = st;
 
@@ -846,6 +1281,7 @@ function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
   const currentUid = getCurrentUid(validatedDir.validationOptions);
   const currentGid = getCurrentGid(validatedDir.validationOptions);
   const isSingleMemberUpg = createSingleMemberUpgChecker(validatedDir.validationOptions);
+  const checkExtendedAcl = createDirectoryExtendedAclChecker(validatedDir.validationOptions);
 
   for (const ancestor of validatedDir.ancestors) {
     let st: Stats;
@@ -859,6 +1295,7 @@ function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
     assertSafeDirectoryStat(ancestor.path, st, currentUid, currentGid, {
       isTargetDir: false,
       isSingleMemberUpg,
+      checkExtendedAcl,
     });
     if (st.dev !== ancestor.dev || st.ino !== ancestor.ino) {
       throw new Error(
@@ -878,6 +1315,7 @@ function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
   assertSafeDirectoryStat(validatedDir.path, dirStat, currentUid, currentGid, {
     isTargetDir: true,
     isSingleMemberUpg,
+    checkExtendedAcl,
   });
   if (dirStat.dev !== validatedDir.dev || dirStat.ino !== validatedDir.ino) {
     throw new Error(
@@ -1878,12 +2316,19 @@ function removePublishedHostMetadataLocked(
 function extractDirectoryValidationOptions(
   options?: PublishHostMetadataOptions,
 ): DirectoryValidationOptions | undefined {
-  if (!options?.readPosixUserGroupDb && !options?.posixIdentityOverride) {
+  if (
+    !options?.readPosixUserGroupDb &&
+    !options?.posixIdentityOverride &&
+    !options?.checkDirectoryExtendedAcl &&
+    !options?.platformOverride
+  ) {
     return undefined;
   }
   return {
     readPosixUserGroupDb: options.readPosixUserGroupDb,
     posixIdentityOverride: options.posixIdentityOverride,
+    checkDirectoryExtendedAcl: options.checkDirectoryExtendedAcl,
+    platformOverride: options.platformOverride,
   };
 }
 

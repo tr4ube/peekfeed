@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -24,9 +25,15 @@ import { parsePortFlag } from "../src/cli.ts";
 import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
 import { MAX_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
 import {
+  classifyPosixNsswitch,
   getCurrentLockProcessIdentity,
   HOST_META_LOCK_FILE,
   isSingleMemberUserPrivateGroupFromDb,
+  isStrictlyLocalPosixNsswitch,
+  parseAndHashDarwinPlatformUuid,
+  parseAndHashLinuxMachineId,
+  parseGetfaclExtendedAclStatus,
+  parseNonZeroUuid,
   parseProcStatStartTicks,
   publishHostMetadata,
   publishHostMetadataAsync,
@@ -1369,9 +1376,12 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
                 throw new Error("Staging lockfile missing populated payload");
               }
               process.stdout.write("STAGED\\n");
-              const deadline = Date.now() + 3000;
+              const deadline = Date.now() + 5000;
               while (!existsSync(${JSON.stringify(proceedFlagPath)}) && Date.now() < deadline) {
                 Atomics.wait(sleepBuf, 0, 0, 5);
+              }
+              if (!existsSync(${JSON.stringify(proceedFlagPath)})) {
+                throw new Error("Timed out waiting for proceedFlagPath from parent");
               }
             } else if (hookCalls === 2) {
               // Deterministic proof that Creator resumed, hit EEXIST on its first linkSync,
@@ -1555,7 +1565,9 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // Case 3b: Multi-process fallback interleaving — Creator pauses with an empty fallback lock
       // past staleLockMs while a contender process inspects it; contender never unlinks the empty
       // lock or enters concurrently, and only acquires after Creator finishes writing, publishing,
-      // and releasing host.lock.
+      // and releasing host.lock. Both release waits fail the child if the parent signal is missed,
+      // and the parent waits for explicit contender retry acknowledgements before checking exclusion
+      // and releasing Creator.
       const proceedFlag = resolve(dir, "fallback-proceed.flag");
       const releaseCriticalFlag = resolve(dir, "fallback-release-critical.flag");
       const metaFallbackCreator = sampleMeta("dummy-token-mp-fallback-creator", 45108);
@@ -1564,23 +1576,26 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         import { existsSync } from "node:fs";
         import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
         const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+        const waitForSignal = (flagPath, label, timeoutMs) => {
+          const deadline = Date.now() + timeoutMs;
+          while (!existsSync(flagPath) && Date.now() < deadline) {
+            Atomics.wait(sleepBuf, 0, 0, 5);
+          }
+          if (!existsSync(flagPath)) {
+            throw new Error(\`Timed out waiting for parent signal (\${label})\`);
+          }
+        };
         publishHostMetadata(${JSON.stringify(metaFallbackCreator)}, ${JSON.stringify(dir)}, {
           staleLockMs: 25,
-          lockTimeoutMs: 3000,
+          lockTimeoutMs: 5000,
           simulateLinkErrorCode: "ENOSYS",
           onAfterLockFileCreate: () => {
             process.stdout.write("EMPTY_LOCK_CREATED\\n");
-            const deadline = Date.now() + 3000;
-            while (!existsSync(${JSON.stringify(proceedFlag)}) && Date.now() < deadline) {
-              Atomics.wait(sleepBuf, 0, 0, 5);
-            }
+            waitForSignal(${JSON.stringify(proceedFlag)}, "proceedFlag", 5000);
           },
           onBeforeMetadataPublish: () => {
             process.stdout.write("IN_CRITICAL_SECTION\\n");
-            const deadline = Date.now() + 3000;
-            while (!existsSync(${JSON.stringify(releaseCriticalFlag)}) && Date.now() < deadline) {
-              Atomics.wait(sleepBuf, 0, 0, 5);
-            }
+            waitForSignal(${JSON.stringify(releaseCriticalFlag)}, "releaseCriticalFlag", 5000);
           },
         });
         process.stdout.write("CREATOR_DONE\\n");
@@ -1598,10 +1613,37 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       );
 
       const contenderScript = `
+        import { readFileSync } from "node:fs";
         import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+        let emptyLockAttempts = 0;
+        let populatedLockAttempts = 0;
         publishHostMetadata(${JSON.stringify(metaFallbackContender)}, ${JSON.stringify(dir)}, {
           staleLockMs: 25,
-          lockTimeoutMs: 3000,
+          lockTimeoutMs: 5000,
+          onBeforeLockPublish: ({ lockPath }) => {
+            let currentLockText = null;
+            try {
+              currentLockText = readFileSync(lockPath, "utf8");
+            } catch {
+              currentLockText = null;
+            }
+            if (currentLockText === "") {
+              emptyLockAttempts += 1;
+              if (emptyLockAttempts === 2) {
+                // Attempt 2 proves attempt 1 hit EEXIST, inspected the aged empty lock,
+                // refused to unlink it, backed off, and retried.
+                process.stdout.write("CONTENDER_RETRIED_ON_EMPTY\\n");
+              }
+            } else if (currentLockText !== null && currentLockText.trim().length > 0) {
+              populatedLockAttempts += 1;
+              if (populatedLockAttempts === 2) {
+                // Attempt 2 on the populated lock proves contender also inspected Creator's
+                // live lock while Creator held its critical section, refused to steal it,
+                // backed off, and retried.
+                process.stdout.write("CONTENDER_RETRIED_ON_POPULATED\\n");
+              }
+            }
+          },
         });
         process.stdout.write("CONTENDER_DONE\\n");
         process.exit(0);
@@ -1623,11 +1665,13 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         });
         contenderMonitor = createStdoutLineMonitor(mpContenderProc.stdout, mpContenderProc.stderr);
 
-        // Give contender time to inspect the aged empty lock; it must NOT unlink it or publish.
-        await Bun.sleep(60);
+        // Wait for explicit proof that contender attempted acquisition against the aged empty lock,
+        // respected it without unlinking, backed off, and retried.
+        await contenderMonitor.waitForLine("CONTENDER_RETRIED_ON_EMPTY");
         const stillSameEmptyStat = lstatSync(lockPath);
         expect(stillSameEmptyStat.dev).toBe(createdEmptyStat.dev);
         expect(stillSameEmptyStat.ino).toBe(createdEmptyStat.ino);
+        expect(readFileSync(lockPath, "utf8")).toBe("");
         expect(existsSync(hostMetaPath)).toBe(false);
         expect(contenderMonitor.getBuffer()).not.toContain("CONTENDER_DONE\n");
 
@@ -1635,8 +1679,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         // deterministically until the parent writes releaseCriticalFlag after asserting.
         writeFileSync(proceedFlag, "go\n");
         await creatorMonitor.waitForLine("IN_CRITICAL_SECTION");
-        await Bun.sleep(40);
-        // While Creator holds the now-populated lock, contender still must not have entered.
+
+        // Wait for explicit proof that contender also attempted acquisition and retried while
+        // Creator held the populated lock inside its critical section.
+        await contenderMonitor.waitForLine("CONTENDER_RETRIED_ON_POPULATED");
         expect(existsSync(hostMetaPath)).toBe(false);
         expect(contenderMonitor.getBuffer()).not.toContain("CONTENDER_DONE\n");
 
@@ -1669,6 +1715,41 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           await mpContenderProc.exited;
         }
       }
+
+      // Case 3b-guard: A missed release signal MUST fail the child rather than letting it proceed.
+      const neverWrittenReleaseFlag = resolve(dir, "never-written-release.flag");
+      const missedSignalCreatorScript = `
+        import { existsSync } from "node:fs";
+        import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+        const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+        publishHostMetadata(${JSON.stringify(metaFallbackCreator)}, ${JSON.stringify(dir)}, {
+          lockTimeoutMs: 1000,
+          onBeforeMetadataPublish: () => {
+            const deadline = Date.now() + 40;
+            while (!existsSync(${JSON.stringify(neverWrittenReleaseFlag)}) && Date.now() < deadline) {
+              Atomics.wait(sleepBuf, 0, 0, 5);
+            }
+            if (!existsSync(${JSON.stringify(neverWrittenReleaseFlag)})) {
+              throw new Error("Timed out waiting for parent signal (releaseCriticalFlag)");
+            }
+          },
+        });
+        process.stdout.write("CREATOR_DONE\\n");
+        process.exit(0);
+      `;
+      const missedSignalProc = Bun.spawn([process.execPath, "-e", missedSignalCreatorScript], {
+        cwd: dir,
+        env: {},
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const missedSignalStdout = await new Response(missedSignalProc.stdout).text();
+      const missedSignalStderr = await new Response(missedSignalProc.stderr).text();
+      expect(await missedSignalProc.exited).not.toBe(0);
+      expect(missedSignalStdout).toBe("");
+      expect(missedSignalStderr).toContain("Timed out waiting for parent signal");
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(readdirSync(peekfeedDir)).toEqual([]);
 
       // Case 3c: Standalone aged empty, malformed, and incomplete/ownerless lockfiles all fail closed.
       for (const badPayload of [
@@ -1758,6 +1839,47 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     expect(parseProcStatStartTicks(syntheticStat)).toBe("987654321");
     expect(parseProcStatStartTicks("4242 no-parens S 1 2 3")).toBeUndefined();
     expect(parseProcStatStartTicks("4242 (short) S 1 2")).toBeUndefined();
+
+    // Unit-check strict 32-hex Linux machine-id validation (rejecting systemd "uninitialized",
+    // all-zeros, wrong length, hyphens, and non-hex; normalizing hex case before hashing).
+    expect(parseAndHashLinuxMachineId("uninitialized\n")).toBeUndefined();
+    expect(parseAndHashLinuxMachineId("UNINITIALIZED")).toBeUndefined();
+    expect(parseAndHashLinuxMachineId("")).toBeUndefined();
+    expect(parseAndHashLinuxMachineId("   \n")).toBeUndefined();
+    expect(parseAndHashLinuxMachineId("0".repeat(32))).toBeUndefined();
+    expect(parseAndHashLinuxMachineId("a".repeat(31))).toBeUndefined();
+    expect(parseAndHashLinuxMachineId("a".repeat(33))).toBeUndefined();
+    expect(parseAndHashLinuxMachineId("g".repeat(32))).toBeUndefined();
+    expect(parseAndHashLinuxMachineId("11111111-1111-1111-1111-111111111111")).toBeUndefined();
+    const hashedLower = parseAndHashLinuxMachineId("0123456789abcdef0123456789abcdef\n");
+    const hashedUpper = parseAndHashLinuxMachineId("0123456789ABCDEF0123456789ABCDEF");
+    expect(hashedLower).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashedUpper).toBe(hashedLower);
+
+    // Unit-check strict non-zero UUID parsing (boot IDs & macOS kern.bootsessionuuid) and
+    // macOS ioreg IOPlatformUUID parsing.
+    expect(parseNonZeroUuid("00000000-0000-0000-0000-000000000000")).toBeUndefined();
+    expect(parseNonZeroUuid("uninitialized")).toBeUndefined();
+    expect(parseNonZeroUuid("not-a-uuid")).toBeUndefined();
+    expect(parseNonZeroUuid("A1B2C3D4-E5F6-4789-ABCD-0123456789EF\n")).toBe(
+      "a1b2c3d4-e5f6-4789-abcd-0123456789ef",
+    );
+    const syntheticIoreg = `
+      +-o Root  <class IORegistryEntry, id 0x100000100, retain 25>
+        {
+          "IOPlatformSerialNumber" = "SYNTHETIC001"
+          "IOPlatformUUID" = "A1B2C3D4-E5F6-4789-ABCD-0123456789EF"
+        }
+    `;
+    const syntheticIoregLower = `"IOPlatformUUID" = "a1b2c3d4-e5f6-4789-abcd-0123456789ef"`;
+    const darwinMachineHash = parseAndHashDarwinPlatformUuid(syntheticIoreg);
+    expect(darwinMachineHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(parseAndHashDarwinPlatformUuid(syntheticIoregLower)).toBe(darwinMachineHash);
+    expect(
+      parseAndHashDarwinPlatformUuid(`"IOPlatformUUID" = "00000000-0000-0000-0000-000000000000"`),
+    ).toBeUndefined();
+    expect(parseAndHashDarwinPlatformUuid(`"IOPlatformUUID" = "uninitialized"`)).toBeUndefined();
+    expect(parseAndHashDarwinPlatformUuid(`"OtherKey" = "value"`)).toBeUndefined();
 
     const dir = makeTempDir("host-meta-lock-identity");
     const peekfeedDir = resolve(dir, ".peekfeed");
@@ -2008,23 +2130,393 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(readFileSync(lockPath, "utf8")).toBe(liveSameOwnerPayload);
       expect(existsSync(hostMetaPath)).toBe(false);
       unlinkSync(lockPath);
+
+      // 7. Two same-hostname Linux machines with "uninitialized" /etc/machine-id both parse to
+      // machineId=undefined, so differing boot IDs MUST fail closed instead of reclaiming live locks.
+      const uninitMachineId = parseAndHashLinuxMachineId("uninitialized\n");
+      expect(uninitMachineId).toBeUndefined();
+      const uninitHostA: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: "synthetic-uninit-host",
+        machineId: uninitMachineId,
+        bootId: syntheticBoot2,
+        pidNamespace: "pid:[4026531836]",
+      };
+      const uninitHostBLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "uninit-host-b-live",
+        hostname: "synthetic-uninit-host",
+        machineId: uninitMachineId,
+        bootId: syntheticBoot1,
+        pidNamespace: "pid:[4026531836]",
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, uninitHostBLock, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-uninit-fail-closed", 45213), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "linux",
+          getLockProcessIdentity: () => uninitHostA,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(uninitHostBLock);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 8. Hostname-only matching (no machineId AND no bootId) MUST NEVER permit local PID
+      // reclamation on macOS (or any other platform, including Linux with constant init pidNamespace).
+      const macHostnameOnlyCurrent: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: "synthetic-mac.local",
+        machineId: undefined,
+        bootId: undefined,
+        pidNamespace: undefined,
+      };
+      const macHostnameOnlyLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "other-mac-same-hostname-only",
+        hostname: "synthetic-mac.local",
+        machineId: undefined,
+        bootId: undefined,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, macHostnameOnlyLock, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-mac-hostname-only", 45214), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "darwin",
+          getLockProcessIdentity: () => macHostnameOnlyCurrent,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(macHostnameOnlyLock);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // Linux with missing machineId AND missing bootId (even when default init pidNamespace matches)
+      // must also fail closed rather than probing PID on hostname + default init ns alone.
+      const linuxNoHostOrBootCurrent: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: "synthetic-linux-box",
+        machineId: undefined,
+        bootId: undefined,
+        pidNamespace: "pid:[4026531836]",
+      };
+      const linuxNoHostOrBootLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "other-linux-init-ns-only",
+        hostname: "synthetic-linux-box",
+        machineId: undefined,
+        bootId: undefined,
+        pidNamespace: "pid:[4026531836]",
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, linuxNoHostOrBootLock, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-linux-no-host-boot", 45215), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "linux",
+          getLockProcessIdentity: () => linuxNoHostOrBootCurrent,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(linuxNoHostOrBootLock);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 9. macOS with real strong host/boot identity:
+      // 9a. Two Macs with same hostname and different bootId/machineId fail closed.
+      const macACurrent: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: "synthetic-mac.local",
+        machineId: syntheticMachineA,
+        bootId: syntheticBoot2,
+        pidNamespace: undefined,
+      };
+      const macBDiffLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "mac-b-live",
+        hostname: "synthetic-mac.local",
+        machineId: syntheticMachineB,
+        bootId: syntheticBoot1,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, macBDiffLock, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-mac-b-blocked", 45216), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "darwin",
+          getLockProcessIdentity: () => macACurrent,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(macBDiffLock);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 9b. Same Mac (matching hostname + machineId + bootId) reclaims a dead PID cleanly.
+      const macASameBootDeadLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "mac-a-dead-pid",
+        hostname: "synthetic-mac.local",
+        machineId: syntheticMachineA,
+        bootId: syntheticBoot2,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, macASameBootDeadLock, { mode: 0o600 });
+      const cleanupMacSameBoot = publishHostMetadata(
+        sampleMeta("dummy-token-mac-same-boot", 45217),
+        dir,
+        {
+          lockTimeoutMs: 200,
+          platformOverride: "darwin",
+          getLockProcessIdentity: () => macACurrent,
+        },
+      );
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-mac-same-boot",
+      );
+      expect(existsSync(lockPath)).toBe(false);
+      cleanupMacSameBoot();
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      // 9c. Same Mac after reboot (matching hostname + matching machineId + differing bootId)
+      // reclaims even when the recorded PID happens to be live after reboot.
+      const macARebootedLock = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "mac-a-pre-reboot",
+        hostname: "synthetic-mac.local",
+        machineId: syntheticMachineA,
+        bootId: syntheticBoot1,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, macARebootedLock, { mode: 0o600 });
+      const cleanupMacRebooted = publishHostMetadata(
+        sampleMeta("dummy-token-mac-rebooted", 45218),
+        dir,
+        {
+          lockTimeoutMs: 200,
+          platformOverride: "darwin",
+          getLockProcessIdentity: () => macACurrent,
+        },
+      );
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-mac-rebooted",
+      );
+      expect(existsSync(lockPath)).toBe(false);
+      cleanupMacRebooted();
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      // 9d. Same Mac with matching bootId only (IOPlatformUUID unavailable) reclaims dead local PID,
+      // while a different Mac with a different bootId and no machineId fails closed.
+      const macBootOnlyCurrent: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: "synthetic-mac.local",
+        machineId: undefined,
+        bootId: syntheticBoot1,
+        pidNamespace: undefined,
+      };
+      const macBootOnlyDiffLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "mac-boot-only-other",
+        hostname: "synthetic-mac.local",
+        machineId: undefined,
+        bootId: syntheticBoot2,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, macBootOnlyDiffLock, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-mac-boot-only-diff", 45219), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "darwin",
+          getLockProcessIdentity: () => macBootOnlyCurrent,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(macBootOnlyDiffLock);
+      unlinkSync(lockPath);
+
+      const macBootOnlySameLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "mac-boot-only-same-dead",
+        hostname: "synthetic-mac.local",
+        machineId: undefined,
+        bootId: syntheticBoot1,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, macBootOnlySameLock, { mode: 0o600 });
+      const cleanupMacBootOnly = publishHostMetadata(
+        sampleMeta("dummy-token-mac-boot-only-same", 45220),
+        dir,
+        {
+          lockTimeoutMs: 200,
+          platformOverride: "darwin",
+          getLockProcessIdentity: () => macBootOnlyCurrent,
+        },
+      );
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-mac-boot-only-same",
+      );
+      cleanupMacBootOnly();
+      expect(existsSync(hostMetaPath)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   test("enforces POSIX ancestor ownership, permission, UPG verification, and non-symlink checks unconditionally", () => {
+    const localOnlyNsswitch = "passwd: files\ngroup: files\nshadow: files\n";
+
+    // Unit tests for /etc/nsswitch.conf classification (files-only, files+systemd, unsupported).
+    expect(isStrictlyLocalPosixNsswitch(localOnlyNsswitch)).toBe(true);
+    expect(classifyPosixNsswitch(localOnlyNsswitch)).toBe("files_only");
+    expect(
+      isStrictlyLocalPosixNsswitch(
+        "# Local only\npasswd: files # inline comment\ngroup: files\ninitgroups: files\n",
+      ),
+    ).toBe(true);
+    expect(classifyPosixNsswitch("passwd: files systemd\ngroup: files systemd\n")).toBe(
+      "files_and_systemd",
+    );
+    expect(
+      classifyPosixNsswitch("passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n"),
+    ).toBe("files_and_systemd");
+    expect(isStrictlyLocalPosixNsswitch("passwd: files systemd\ngroup: files systemd\n")).toBe(
+      false,
+    );
+    expect(classifyPosixNsswitch("passwd: files sss\ngroup: files\n")).toBe("unsupported");
+    expect(classifyPosixNsswitch("passwd: sss files systemd\ngroup: sss files systemd\n")).toBe(
+      "unsupported",
+    );
+    expect(classifyPosixNsswitch("passwd: files\ngroup: files ldap\n")).toBe("unsupported");
+    expect(classifyPosixNsswitch("passwd: compat\ngroup: compat\n")).toBe("unsupported");
+    expect(
+      classifyPosixNsswitch("passwd: files\ngroup: files\ninitgroups: files sss\n"),
+    ).toBe("unsupported");
+    expect(
+      classifyPosixNsswitch("passwd: files\ngroup: files\npasswd_compat: nis\n"),
+    ).toBe("unsupported");
+    expect(
+      classifyPosixNsswitch("passwd: files [SUCCESS=return]\ngroup: files\n"),
+    ).toBe("unsupported");
+    expect(classifyPosixNsswitch("passwd: files\n")).toBe("unsupported");
+    expect(classifyPosixNsswitch("passwd: files\npasswd: files\ngroup: files\n")).toBe(
+      "unsupported",
+    );
+    expect(classifyPosixNsswitch("passwd: files \\\n  sss\ngroup: files\n")).toBe("unsupported");
+
+    // Unit tests for getfacl extended POSIX ACL parser.
+    expect(parseGetfaclExtendedAclStatus("user::rwx\ngroup::rwx\nother::r-x\n")).toBe("none");
+    expect(
+      parseGetfaclExtendedAclStatus("user::rwx\nuser:1001:rwx\ngroup::rwx\nmask::rwx\nother::r-x\n"),
+    ).toBe("present");
+    expect(
+      parseGetfaclExtendedAclStatus(
+        "user::rwx\nuser:1001:rwx\t\t#effective:r-x\ngroup::rwx\t\t#effective:r-x\nmask::r-x\nother::r-x\n",
+      ),
+    ).toBe("present");
+    expect(
+      parseGetfaclExtendedAclStatus("user::rwx\ngroup::rwx\ngroup:2000:rwx\nmask::rwx\nother::r-x\n"),
+    ).toBe("present");
+    expect(
+      parseGetfaclExtendedAclStatus("user::rwx\ngroup::rwx\nmask::rwx\nother::r-x\n"),
+    ).toBe("present");
+    expect(
+      parseGetfaclExtendedAclStatus(
+        "user::rwx\ngroup::rwx\nother::r-x\ndefault:user::rwx\ndefault:group::rwx\ndefault:other::r-x\n",
+      ),
+    ).toBe("present");
+    expect(parseGetfaclExtendedAclStatus("")).toBe("unknown");
+    expect(parseGetfaclExtendedAclStatus("# file: /tmp/foo\nuser::rwx\ngroup::rwx\nother::r-x\n")).toBe(
+      "unknown",
+    );
+    expect(parseGetfaclExtendedAclStatus("unexpected garbage output\n")).toBe("unknown");
+
     // Unit tests for POSIX single-member User Private Group verification.
     expect(
       isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
         passwd: "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/bash\n",
         group: "root:x:0:\nalice:x:1000:\n",
+        nsswitchConf: localOnlyNsswitch,
       }),
     ).toBe(true);
     expect(
       isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
         passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
         group: "alice:x:1000:alice\n",
+        nsswitchConf: localOnlyNsswitch,
+      }),
+    ).toBe(true);
+    // Reject missing/non-local nsswitch.conf (SSSD / LDAP / omitted) fail-closed.
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "alice:x:1000:\n",
+      }),
+    ).toBe(false);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "alice:x:1000:\n",
+        nsswitchConf: "passwd: files sss\ngroup: files sss\n",
+      }),
+    ).toBe(false);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "alice:x:1000:\n",
+        nsswitchConf: "passwd: files ldap\ngroup: files ldap\n",
+      }),
+    ).toBe(false);
+    // `files systemd` fails closed unless systemdUserdbDynamicOnly is explicitly proven true
+    // AND targetGid is outside reserved (0, 65534) and systemd DynamicUser (61184..65519) ranges.
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "alice:x:1000:\n",
+        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
+      }),
+    ).toBe(false);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "alice:x:1000:\n",
+        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
+        systemdUserdbDynamicOnly: false,
+      }),
+    ).toBe(false);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(61200, 61200, {
+        passwd: "dynuser:x:61200:61200::/nonexistent:/usr/sbin/nologin\n",
+        group: "dynuser:x:61200:\n",
+        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
+        systemdUserdbDynamicOnly: true,
+      }),
+    ).toBe(false);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(65534, 65534, {
+        passwd: "nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n",
+        group: "nogroup:x:65534:\n",
+        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
+        systemdUserdbDynamicOnly: true,
+      }),
+    ).toBe(false);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "alice:x:1000:\n",
+        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
+        systemdUserdbDynamicOnly: true,
       }),
     ).toBe(true);
     // Reject supplementary member in /etc/group.
@@ -2032,6 +2524,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
         passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
         group: "alice:x:1000:alice,bob\nbob:x:1001:\n",
+        nsswitchConf: localOnlyNsswitch,
       }),
     ).toBe(false);
     // Reject split /etc/group line adding another member to the same gid.
@@ -2039,6 +2532,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
         passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
         group: "alice:x:1000:\nalice-extra:x:1000:bob\n",
+        nsswitchConf: localOnlyNsswitch,
       }),
     ).toBe(false);
     // Reject another UID sharing targetGid as primary group in /etc/passwd.
@@ -2046,6 +2540,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
         passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1000::/home/bob:/bin/bash\n",
         group: "alice:x:1000:\n",
+        nsswitchConf: localOnlyNsswitch,
       }),
     ).toBe(false);
     // Reject NIS/compat + lines, missing group entry, missing user entry, and unreadable DB fail-closed.
@@ -2053,18 +2548,21 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
         passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n+::::::\n",
         group: "alice:x:1000:\n",
+        nsswitchConf: localOnlyNsswitch,
       }),
     ).toBe(false);
     expect(
       isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
         passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
         group: "alice:x:1000:\n+:::\n",
+        nsswitchConf: localOnlyNsswitch,
       }),
     ).toBe(false);
     expect(
       isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
         passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
         group: "other:x:1001:\n",
+        nsswitchConf: localOnlyNsswitch,
       }),
     ).toBe(false);
     expect(isSingleMemberUserPrivateGroupFromDb(1000, 1000, null)).toBe(false);
@@ -2081,14 +2579,27 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     const singleMemberUpgDb: PosixUserGroupDb = {
       passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\n`,
       group: `root:x:0:\nsynthuser:x:${gid}:\n`,
+      nsswitchConf: localOnlyNsswitch,
+    };
+    const sssdUpgDb: PosixUserGroupDb = {
+      passwd: singleMemberUpgDb.passwd,
+      group: singleMemberUpgDb.group,
+      nsswitchConf: "passwd: files sss\ngroup: files sss\n",
+    };
+    const ldapUpgDb: PosixUserGroupDb = {
+      passwd: singleMemberUpgDb.passwd,
+      group: singleMemberUpgDb.group,
+      nsswitchConf: "passwd: files ldap\ngroup: files\n",
     };
     const multiMemberGroupDb: PosixUserGroupDb = {
       passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\npeer:x:${uid + 1}:${gid + 1}::/tmp/peer:/bin/sh\n`,
       group: `root:x:0:\nsynthuser:x:${gid}:synthuser,peer\n`,
+      nsswitchConf: localOnlyNsswitch,
     };
     const sharedPrimaryGidDb: PosixUserGroupDb = {
       passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\npeer:x:${uid + 1}:${gid}::/tmp/peer:/bin/sh\n`,
       group: `root:x:0:\nsynthuser:x:${gid}:\n`,
+      nsswitchConf: localOnlyNsswitch,
     };
 
     // Explicitly construct both a workspace directly under tmpdir() and a private 0700 parent
@@ -2121,11 +2632,12 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
       }
 
-      // 3. Verified single-member User Private Group 0775 workspace & 0775 .peekfeed succeed cleanly
-      // (standard Linux umask 0002 workflow where only currentUid belongs to currentGid).
+      // 3. Verified single-member User Private Group (strictly local NSS + no extended ACL)
+      // 0775 workspace & 0775 .peekfeed succeed cleanly.
       chmodSync(directWs, 0o775);
       const cleanupUpgWs = publishHostMetadata(sampleMeta("dummy-token-upg-775-ws", 46004), directWs, {
         readPosixUserGroupDb: () => singleMemberUpgDb,
+        checkDirectoryExtendedAcl: () => "none",
       });
       const directPeekfeed = resolve(directWs, ".peekfeed");
       expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
@@ -2138,21 +2650,134 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       const cleanupUpgPeekfeed = publishHostMetadata(
         sampleMeta("dummy-token-upg-775-peekfeed", 46005),
         directWs,
-        { readPosixUserGroupDb: () => singleMemberUpgDb },
+        {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+          checkDirectoryExtendedAcl: () => "none",
+        },
       );
       expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
         "dummy-token-upg-775-peekfeed",
       );
       cleanupUpgPeekfeed();
       expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+
+      // 3b. Extended POSIX ACL on 0775 workspace OR 0775 .peekfeed (or unknown ACL status) MUST
+      // fail closed even when the owning group is a verified single-member UPG!
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-ext-acl-present-ws", 46022), directWs, {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+          checkDirectoryExtendedAcl: () => "present",
+        }),
+      ).toThrow(/extended POSIX ACL/);
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-ext-acl-unknown-ws", 46023), directWs, {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+          checkDirectoryExtendedAcl: () => "unknown",
+        }),
+      ).toThrow(/extended POSIX ACL/);
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+
+      // Extended ACL present ONLY on .peekfeed (not workspace) also rejects fail-closed.
+      chmodSync(directWs, 0o755);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-ext-acl-present-peekfeed", 46024), directWs, {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+          checkDirectoryExtendedAcl: (p) => (p === directPeekfeed ? "present" : "none"),
+        }),
+      ).toThrow(/extended POSIX ACL/);
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+
+      // Non-Linux platform (e.g. macOS) without injected ACL check fails closed on 0775 even
+      // with a synthetic UPG DB, because absence of extended ACLs cannot be established.
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-darwin-acl-unknown", 46025), directWs, {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+          platformOverride: "darwin",
+        }),
+      ).toThrow(/extended POSIX ACL/);
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+
+      // Real Linux setfacl/getfacl end-to-end check when both tools are installed on this host.
+      if (
+        process.platform === "linux" &&
+        existsSync("/usr/bin/getfacl") &&
+        existsSync("/usr/bin/setfacl")
+      ) {
+        const realAclWs = resolve(privateParent, "real-acl-ws");
+        mkdirSync(realAclWs, { mode: 0o700 });
+        chmodSync(realAclWs, 0o775);
+        // Clean 0775 directory with no extended ACL passes real getfacl check.
+        const cleanupCleanRealAcl = publishHostMetadata(
+          sampleMeta("dummy-token-real-acl-clean", 46026),
+          realAclWs,
+          { readPosixUserGroupDb: () => singleMemberUpgDb },
+        );
+        cleanupCleanRealAcl();
+
+        // Granting a named user write via POSIX ACL sets mask bits on 0775 -> MUST reject!
+        const setAclRes = spawnSync("/usr/bin/setfacl", ["-m", "u:65534:rwx", realAclWs], {
+          encoding: "utf8",
+        });
+        if (setAclRes.status === 0) {
+          expect(() =>
+            publishHostMetadata(sampleMeta("dummy-token-real-acl-named-user", 46027), realAclWs, {
+              readPosixUserGroupDb: () => singleMemberUpgDb,
+            }),
+          ).toThrow(/extended POSIX ACL/);
+
+          // Removing extended ACL restores clean acceptance; adding a default ACL rejects again.
+          expect(spawnSync("/usr/bin/setfacl", ["-b", realAclWs]).status).toBe(0);
+          const setDefaultAclRes = spawnSync(
+            "/usr/bin/setfacl",
+            ["-d", "-m", "u::rwx,g::rwx,o::r-x", realAclWs],
+            { encoding: "utf8" },
+          );
+          if (setDefaultAclRes.status === 0) {
+            expect(() =>
+              publishHostMetadata(sampleMeta("dummy-token-real-acl-default", 46028), realAclWs, {
+                readPosixUserGroupDb: () => singleMemberUpgDb,
+              }),
+            ).toThrow(/extended POSIX ACL/);
+            expect(spawnSync("/usr/bin/setfacl", ["-b", realAclWs]).status).toBe(0);
+          }
+        }
+      }
+
       rmSync(directPeekfeed, { recursive: true, force: true });
 
-      // 4. Multi-member group-writable (supplementary OR shared primary gid), foreign-group-writable,
-      // and unreadable group DB all reject 0775 fail-closed.
+      // 4. SSSD/LDAP non-local NSS, multi-member group-writable (supplementary OR shared primary gid),
+      // foreign-group-writable, and unreadable group DB all reject 0775 fail-closed.
       chmodSync(directWs, 0o775);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-sssd-nss", 46029), directWs, {
+          readPosixUserGroupDb: () => sssdUpgDb,
+          checkDirectoryExtendedAcl: () => "none",
+        }),
+      ).toThrow(/group-writable/);
+      expect(existsSync(directPeekfeed)).toBe(false);
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-ldap-nss", 46030), directWs, {
+          readPosixUserGroupDb: () => ldapUpgDb,
+          checkDirectoryExtendedAcl: () => "none",
+        }),
+      ).toThrow(/group-writable/);
+      expect(existsSync(directPeekfeed)).toBe(false);
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-darwin-no-local-db", 46031), directWs, {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAcl: () => "none",
+        }),
+      ).toThrow(/group-writable/);
+      expect(existsSync(directPeekfeed)).toBe(false);
+
       expect(() =>
         publishHostMetadata(sampleMeta("dummy-token-multimember-ws", 46006), directWs, {
           readPosixUserGroupDb: () => multiMemberGroupDb,
+          checkDirectoryExtendedAcl: () => "none",
         }),
       ).toThrow(/group-writable/);
       expect(existsSync(directPeekfeed)).toBe(false);
@@ -2160,6 +2785,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(() =>
         publishHostMetadata(sampleMeta("dummy-token-shared-primary-gid", 46007), directWs, {
           readPosixUserGroupDb: () => sharedPrimaryGidDb,
+          checkDirectoryExtendedAcl: () => "none",
         }),
       ).toThrow(/group-writable/);
       expect(existsSync(directPeekfeed)).toBe(false);
@@ -2168,6 +2794,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         publishHostMetadata(sampleMeta("dummy-token-foreign-gid", 46008), directWs, {
           readPosixUserGroupDb: () => singleMemberUpgDb,
           posixIdentityOverride: { gid: gid + 1 },
+          checkDirectoryExtendedAcl: () => "none",
         }),
       ).toThrow(/group-writable/);
       expect(existsSync(directPeekfeed)).toBe(false);
@@ -2175,6 +2802,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(() =>
         publishHostMetadata(sampleMeta("dummy-token-unreadable-groupdb", 46009), directWs, {
           readPosixUserGroupDb: () => null,
+          checkDirectoryExtendedAcl: () => "none",
         }),
       ).toThrow(/group-writable/);
       expect(existsSync(directPeekfeed)).toBe(false);
