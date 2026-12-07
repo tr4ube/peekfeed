@@ -4,6 +4,7 @@ import {
   constants,
   fchmodSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -25,6 +26,7 @@ const DEFAULT_STALE_LOCK_MS = 2_000;
 const MAX_LOCK_BACKOFF_MS = 50;
 const MAX_IMMEDIATE_STALE_RECOVERIES = 8;
 const MAX_RECLAIM_DEPTH = 4;
+const HARD_LINK_UNSUPPORTED_CODES = new Set(["EXDEV", "EPERM", "ENOSYS", "EOPNOTSUPP", "ENOTSUP"]);
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export interface HostMetadata {
@@ -41,7 +43,33 @@ export interface PublishHostMetadataOptions {
   staleLockMs?: number;
   /** @internal Test hook invoked after detecting a stale lockfile and before per-inode reclamation. */
   onBeforeStaleReclaim?: (staleLock: { dev: number; ino: number }) => void;
+  /** @internal Test hook invoked after populating a private staging lockfile and before atomic hard-link publication. */
+  onBeforeLockPublish?: (stagedLock: {
+    lockPath: string;
+    stagingPath: string;
+    dev: number;
+    ino: number;
+  }) => void;
+  /** @internal Test hook invoked after creating a lockfile in the direct-create fallback path and before writing its payload. */
+  onAfterLockFileCreate?: (createdLock: {
+    lockPath: string;
+    dev: number;
+    ino: number;
+  }) => void;
+  /** @internal Test hook invoked after publishing a lockfile and before final live-link verification. */
+  onBeforeLockVerify?: (publishedLock: {
+    lockPath: string;
+    dev: number;
+    ino: number;
+  }) => void;
+  /** @internal Test hook to simulate filesystems without hard-link support (EXDEV/EPERM/ENOSYS). */
+  simulateLinkErrorCode?: "EXDEV" | "EPERM" | "ENOSYS";
 }
+
+type LockCreationHooks = Pick<
+  PublishHostMetadataOptions,
+  "onBeforeLockPublish" | "onAfterLockFileCreate" | "onBeforeLockVerify" | "simulateLinkErrorCode"
+>;
 
 interface LockFilePayload {
   pid?: unknown;
@@ -244,7 +272,102 @@ function inspectLockFile(
   }
 }
 
-function tryCreateOwnedLockFile(directory: string, lockPath: string): OwnedLockHandle | null {
+function unlinkRegularFileIfMatching(
+  directory: string,
+  filePath: string,
+  expectedStat?: { dev: number; ino: number },
+): void {
+  try {
+    const dirStat = lstatSync(directory);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return;
+    }
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return;
+    }
+    if (expectedStat && (st.dev !== expectedStat.dev || st.ino !== expectedStat.ino)) {
+      return;
+    }
+    unlinkSync(filePath);
+  } catch {
+    // Ignore cleanup errors (e.g. ENOENT if already removed).
+  }
+}
+
+function verifyOwnedLockPathMatchesInode(
+  directory: string,
+  lockPath: string,
+  expectedDev: number,
+  expectedIno: number,
+): boolean {
+  assertRealDirectory(directory);
+  let pathStat;
+  try {
+    pathStat = lstatSync(lockPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  return pathStat.dev === expectedDev && pathStat.ino === expectedIno;
+}
+
+function verifyOwnedLockFileLive(
+  directory: string,
+  lockPath: string,
+  expectedDev: number,
+  expectedIno: number,
+  expectedToken: string,
+): boolean {
+  if (!verifyOwnedLockPathMatchesInode(directory, lockPath, expectedDev, expectedIno)) {
+    return false;
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      lockPath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== expectedDev || fdStat.ino !== expectedIno) {
+      return false;
+    }
+    const payload = readLockPayloadSync(fd);
+    if (!payload || payload.pid !== process.pid || !tokensMatch(payload.token, expectedToken)) {
+      return false;
+    }
+    // Re-check lstat while fd is still open so the inode cannot have been recycled.
+    return verifyOwnedLockPathMatchesInode(directory, lockPath, expectedDev, expectedIno);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "EISDIR") {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    if (code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function tryCreateOwnedLockFileDirect(
+  directory: string,
+  lockPath: string,
+  hooks?: LockCreationHooks,
+): OwnedLockHandle | null {
   assertRealDirectory(directory);
   const lockToken = randomBytes(16).toString("hex");
   let fd: number | undefined;
@@ -268,10 +391,15 @@ function tryCreateOwnedLockFile(directory: string, lockPath: string): OwnedLockH
   let lockDev: number | undefined;
   let lockIno: number | undefined;
   let written = false;
+  let verifiedWhileOpen = false;
   try {
     const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
     lockDev = st.dev;
     lockIno = st.ino;
+    hooks?.onAfterLockFileCreate?.({ lockPath, dev: lockDev, ino: lockIno });
     const payload = Buffer.from(
       `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`,
       "utf8",
@@ -279,6 +407,8 @@ function tryCreateOwnedLockFile(directory: string, lockPath: string): OwnedLockH
     writeAllSync(fd, payload, "host metadata lockfile");
     fchmodSync(fd, 0o600);
     written = true;
+    // Verify while fd is still open so an unlinked inode cannot be recycled before we notice.
+    verifiedWhileOpen = verifyOwnedLockPathMatchesInode(directory, lockPath, lockDev, lockIno);
   } finally {
     try {
       closeSync(fd);
@@ -286,25 +416,18 @@ function tryCreateOwnedLockFile(directory: string, lockPath: string): OwnedLockH
       // Ignore close errors.
     }
     if (!written && lockDev !== undefined && lockIno !== undefined) {
-      try {
-        const pathStat = lstatSync(lockPath);
-        if (
-          !pathStat.isSymbolicLink() &&
-          pathStat.isFile() &&
-          pathStat.dev === lockDev &&
-          pathStat.ino === lockIno
-        ) {
-          unlinkSync(lockPath);
-        }
-      } catch {
-        // Ignore cleanup errors on partial lockfile creation failure.
-      }
+      unlinkRegularFileIfMatching(directory, lockPath, { dev: lockDev, ino: lockIno });
     }
   }
 
-  if (lockDev === undefined || lockIno === undefined) {
-    throw new Error(`Failed to stat created host metadata lockfile: ${lockPath}`);
+  if (!verifiedWhileOpen || lockDev === undefined || lockIno === undefined) {
+    return null;
   }
+  hooks?.onBeforeLockVerify?.({ lockPath, dev: lockDev, ino: lockIno });
+  if (!verifyOwnedLockFileLive(directory, lockPath, lockDev, lockIno, lockToken)) {
+    return null;
+  }
+
   const ownedDev = lockDev;
   const ownedIno = lockIno;
   return {
@@ -317,19 +440,148 @@ function tryCreateOwnedLockFile(directory: string, lockPath: string): OwnedLockH
   };
 }
 
+function tryCreateOwnedLockFile(
+  directory: string,
+  lockPath: string,
+  hooks?: LockCreationHooks,
+): OwnedLockHandle | null {
+  assertRealDirectory(directory);
+  const lockToken = randomBytes(16).toString("hex");
+  const stagingPath = `${lockPath}.tmp.${process.pid}.${lockToken}`;
+  let fd: number | undefined;
+  let stagingCreated = false;
+  let stagingCleaned = false;
+  let lockDev: number | undefined;
+  let lockIno: number | undefined;
+  let fallbackToDirectCreate = false;
+
+  try {
+    try {
+      fd = openSync(
+        stagingPath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+        0o600,
+      );
+      stagingCreated = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        return null;
+      }
+      if (code === "ELOOP") {
+        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+      }
+      throw err;
+    }
+
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+      }
+      lockDev = st.dev;
+      lockIno = st.ino;
+      const payload = Buffer.from(
+        `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`,
+        "utf8",
+      );
+      writeAllSync(fd, payload, "host metadata lockfile");
+      fchmodSync(fd, 0o600);
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+      fd = undefined;
+    }
+
+    if (lockDev === undefined || lockIno === undefined) {
+      throw new Error(`Failed to stat staged host metadata lockfile: ${lockPath}`);
+    }
+    const stagedDev = lockDev;
+    const stagedIno = lockIno;
+
+    hooks?.onBeforeLockPublish?.({ lockPath, stagingPath, dev: stagedDev, ino: stagedIno });
+
+    if (!verifyOwnedLockPathMatchesInode(directory, stagingPath, stagedDev, stagedIno)) {
+      return null;
+    }
+    try {
+      if (hooks?.simulateLinkErrorCode) {
+        const simulated = new Error(
+          `Simulated hard-link failure (${hooks.simulateLinkErrorCode})`,
+        ) as NodeJS.ErrnoException;
+        simulated.code = hooks.simulateLinkErrorCode;
+        throw simulated;
+      }
+      linkSync(stagingPath, lockPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        return null;
+      }
+      if (code === "ELOOP") {
+        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+      }
+      if (code === "ENOENT") {
+        assertRealDirectory(directory);
+        return null;
+      }
+      if (code !== undefined && HARD_LINK_UNSUPPORTED_CODES.has(code)) {
+        fallbackToDirectCreate = true;
+      } else {
+        throw err;
+      }
+    }
+
+    if (!fallbackToDirectCreate) {
+      unlinkRegularFileIfMatching(directory, stagingPath, { dev: stagedDev, ino: stagedIno });
+      stagingCleaned = true;
+
+      hooks?.onBeforeLockVerify?.({ lockPath, dev: stagedDev, ino: stagedIno });
+      if (!verifyOwnedLockFileLive(directory, lockPath, stagedDev, stagedIno, lockToken)) {
+        return null;
+      }
+
+      return {
+        dev: stagedDev,
+        ino: stagedIno,
+        token: lockToken,
+        release: () => {
+          releaseOwnedLockFile(directory, lockPath, stagedDev, stagedIno, lockToken);
+        },
+      };
+    }
+  } finally {
+    if (stagingCreated && !stagingCleaned) {
+      unlinkRegularFileIfMatching(
+        directory,
+        stagingPath,
+        lockDev !== undefined && lockIno !== undefined
+          ? { dev: lockDev, ino: lockIno }
+          : undefined,
+      );
+    }
+  }
+
+  return tryCreateOwnedLockFileDirect(directory, lockPath, hooks);
+}
+
 function tryReclaimStaleLockFile(
   directory: string,
   baseLockPath: string,
   targetLockPath: string,
   stale: InspectedLockFile,
   staleLockMs: number,
+  hooks?: Pick<LockCreationHooks, "simulateLinkErrorCode">,
   depth = 0,
 ): boolean {
   const reclaimLockPath = `${baseLockPath}.reclaim.${stale.dev}.${stale.ino}`;
   if (reclaimLockPath === targetLockPath) {
     return false;
   }
-  const reclaimHandle = tryCreateOwnedLockFile(directory, reclaimLockPath);
+  const reclaimHandle = tryCreateOwnedLockFile(directory, reclaimLockPath, hooks);
   if (!reclaimHandle) {
     // Another reclaimer already holds the per-inode reclaim lock for (stale.dev, stale.ino).
     // Never unlink targetLockPath; only recover the reclaim lock itself if it is stale.
@@ -341,6 +593,7 @@ function tryReclaimStaleLockFile(
         reclaimLockPath,
         existingReclaim,
         staleLockMs,
+        hooks,
         depth + 1,
       );
     }
@@ -394,8 +647,12 @@ function acquireHostMetadataLock(
   let backoffMs = 5;
   let staleRecoveries = 0;
 
+  const reclaimHooks = options?.simulateLinkErrorCode
+    ? { simulateLinkErrorCode: options.simulateLinkErrorCode }
+    : undefined;
+
   while (true) {
-    const ownedLock = tryCreateOwnedLockFile(directory, lockPath);
+    const ownedLock = tryCreateOwnedLockFile(directory, lockPath, options);
     if (ownedLock) {
       return ownedLock.release;
     }
@@ -410,6 +667,7 @@ function acquireHostMetadataLock(
         lockPath,
         existing,
         staleLockMs,
+        reclaimHooks,
       );
     }
 

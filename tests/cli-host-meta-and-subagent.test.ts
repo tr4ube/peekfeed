@@ -929,6 +929,353 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       rmSync(targetDir, { recursive: true, force: true });
     }
   });
+
+  test("publishes populated lockfiles atomically via linkSync so no empty lockfile is ever visible and paused creators retry on EEXIST", async () => {
+    const dir = makeTempDir("host-meta-atomic-lock");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const syncSleep = (ms: number) => {
+      Atomics.wait(sleepBuf, 0, 0, ms);
+    };
+
+    try {
+      // Case 1: Creator pauses past staleLockMs after staging and before linkSync.
+      // No empty lockfile is ever visible at host.lock, and the staging file already holds the full JSON payload.
+      let publishHookCalls = 0;
+      let observedStagingPath = "";
+      const cleanupPaused = publishHostMetadata(sampleMeta("dummy-token-atomic-pause", 45001), dir, {
+        staleLockMs: 25,
+        lockTimeoutMs: 500,
+        onBeforeLockPublish: ({ lockPath: hookLockPath, stagingPath }) => {
+          publishHookCalls += 1;
+          if (publishHookCalls === 1) {
+            observedStagingPath = stagingPath;
+            expect(hookLockPath).toBe(lockPath);
+            expect(existsSync(lockPath)).toBe(false);
+            expect(existsSync(stagingPath)).toBe(true);
+            expect(statSync(stagingPath).mode & 0o777).toBe(0o600);
+            const stagedPayload = JSON.parse(readFileSync(stagingPath, "utf8")) as {
+              pid?: number;
+              token?: string;
+              createdAt?: number;
+            };
+            expect(stagedPayload.pid).toBe(process.pid);
+            expect(typeof stagedPayload.token).toBe("string");
+            expect(typeof stagedPayload.createdAt).toBe("number");
+
+            // Pause longer than staleLockMs: lockPath must still not exist for any contender to reclaim.
+            syncSleep(45);
+            expect(existsSync(lockPath)).toBe(false);
+          }
+        },
+      });
+      expect(publishHookCalls).toBe(1);
+      expect(existsSync(observedStagingPath)).toBe(false);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-atomic-pause",
+      );
+      expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+      cleanupPaused();
+      expect(readdirSync(peekfeedDir)).toEqual([]);
+
+      // Case 2: While Creator pauses past staleLockMs before publishing, a contender acquires a live host.lock
+      // and holds it past Creator's timeout. Creator gets EEXIST, cleans up staging, and never enters critical section.
+      let contendedStagingPath = "";
+      let contenderLockStat: { dev: number; ino: number } | undefined;
+      const contenderLockPayload = `${JSON.stringify({ pid: process.pid, token: "live-contender-lock", createdAt: Date.now() })}\n`;
+      let contendedHookCalls = 0;
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-eexist-timeout", 45003), dir, {
+          staleLockMs: 25,
+          lockTimeoutMs: 120,
+          onBeforeLockPublish: ({ stagingPath }) => {
+            contendedHookCalls += 1;
+            if (contendedHookCalls === 1) {
+              contendedStagingPath = stagingPath;
+              expect(existsSync(lockPath)).toBe(false);
+              syncSleep(40);
+              writeFileSync(lockPath, contenderLockPayload, { mode: 0o600 });
+              const st = lstatSync(lockPath);
+              contenderLockStat = { dev: st.dev, ino: st.ino };
+            }
+          },
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+
+      expect(contendedHookCalls).toBeGreaterThanOrEqual(1);
+      expect(existsSync(contendedStagingPath)).toBe(false);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(contenderLockStat).toBeDefined();
+      const preservedContenderStat = lstatSync(lockPath);
+      expect(preservedContenderStat.dev).toBe(contenderLockStat!.dev);
+      expect(preservedContenderStat.ino).toBe(contenderLockStat!.ino);
+      expect(readFileSync(lockPath, "utf8")).toBe(contenderLockPayload);
+      expect(readdirSync(peekfeedDir)).toEqual(["host.lock"]);
+      unlinkSync(lockPath);
+
+      // Case 3: Multi-process interleaving — Creator pauses before linkSync; Contender acquires live host.lock,
+      // writes its metadata, and signals Creator to resume; Creator gets EEXIST, waits without entering
+      // concurrently, and publishes cleanly only after Contender releases host.lock.
+      const proceedFlagPath = resolve(dir, "proceed.flag");
+      const metaContender = sampleMeta("dummy-token-contender-winner", 45005);
+      const metaCreator = sampleMeta("dummy-token-creator-after-wait", 45007);
+      const creatorScript = `
+        import { existsSync, readFileSync } from "node:fs";
+        import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+        const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+        let hooked = false;
+        publishHostMetadata(${JSON.stringify(metaCreator)}, ${JSON.stringify(dir)}, {
+          staleLockMs: 25,
+          lockTimeoutMs: 3000,
+          onBeforeLockPublish: ({ lockPath, stagingPath }) => {
+            if (hooked) return;
+            hooked = true;
+            if (existsSync(lockPath)) {
+              throw new Error("Unexpected lockPath visible before publish");
+            }
+            const parsed = JSON.parse(readFileSync(stagingPath, "utf8"));
+            if (parsed.pid !== process.pid || typeof parsed.token !== "string") {
+              throw new Error("Staging lockfile missing populated payload");
+            }
+            process.stdout.write("STAGED\\n");
+            const deadline = Date.now() + 3000;
+            while (!existsSync(${JSON.stringify(proceedFlagPath)}) && Date.now() < deadline) {
+              Atomics.wait(sleepBuf, 0, 0, 5);
+            }
+          },
+        });
+        process.stdout.write("PUBLISHED\\n");
+        process.exit(0);
+      `;
+      const creatorProc = Bun.spawn([process.execPath, "-e", creatorScript], {
+        cwd: dir,
+        env: {},
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const decoder = new TextDecoder();
+      const stdoutReader = creatorProc.stdout.getReader();
+      let stdoutBuf = "";
+      const waitForChildLine = async (expected: string) => {
+        while (!stdoutBuf.includes(`${expected}\n`)) {
+          const { value, done } = await stdoutReader.read();
+          if (done) {
+            const stderrText = await new Response(creatorProc.stderr).text();
+            throw new Error(`Child exited before ${expected}. stdout=${stdoutBuf} stderr=${stderrText}`);
+          }
+          stdoutBuf += decoder.decode(value, { stream: true });
+        }
+      };
+
+      try {
+        await waitForChildLine("STAGED");
+        // Wait past staleLockMs while Creator is paused before linkSync: no empty lockfile exists.
+        await Bun.sleep(45);
+        expect(existsSync(lockPath)).toBe(false);
+
+        // Contender acquires live host.lock and writes its metadata while holding it.
+        const activeContenderLock = `${JSON.stringify({ pid: process.pid, token: "active-contender-mp", createdAt: Date.now() })}\n`;
+        writeFileSync(lockPath, activeContenderLock, { mode: 0o600 });
+        const activeContenderStat = lstatSync(lockPath);
+        writeFileSync(hostMetaPath, `${JSON.stringify(metaContender)}\n`, { mode: 0o600 });
+
+        // Unblock Creator so its linkSync hits EEXIST and retries while Contender still holds host.lock.
+        writeFileSync(proceedFlagPath, "go\n");
+        await Bun.sleep(80);
+
+        // Creator must NOT enter the critical section concurrently with Contender or touch Contender's lock.
+        expect(stdoutBuf).not.toContain("PUBLISHED\n");
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          metaContender.hostToken,
+        );
+        const stillContenderStat = lstatSync(lockPath);
+        expect(stillContenderStat.dev).toBe(activeContenderStat.dev);
+        expect(stillContenderStat.ino).toBe(activeContenderStat.ino);
+        expect(readFileSync(lockPath, "utf8")).toBe(activeContenderLock);
+
+        // Contender releases host.lock; Creator now retries, acquires lock, and publishes cleanly.
+        unlinkSync(lockPath);
+        await waitForChildLine("PUBLISHED");
+        const creatorStderr = await new Response(creatorProc.stderr).text();
+        expect(await creatorProc.exited).toBe(0);
+        expect(creatorStderr).toBe("");
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          metaCreator.hostToken,
+        );
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+      } finally {
+        stdoutReader.releaseLock();
+        creatorProc.kill();
+        await creatorProc.exited;
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("handles hard-link fallback and post-write/post-publish live-link verification so unlinked-inode creators never become concurrent owners", () => {
+    const dir = makeTempDir("host-meta-fallback-verify");
+    const targetDir = makeTempDir("host-meta-fallback-target");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const syncSleep = (ms: number) => {
+      Atomics.wait(sleepBuf, 0, 0, ms);
+    };
+
+    try {
+      // Case 1: Simulated filesystems without hard links (EXDEV / EPERM / ENOSYS) fall back cleanly
+      // and leave no staging or lock artifacts behind.
+      for (const code of ["EXDEV", "EPERM", "ENOSYS"] as const) {
+        const cleanup = publishHostMetadata(sampleMeta(`dummy-token-fallback-${code}`, 45101), dir, {
+          simulateLinkErrorCode: code,
+        });
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          `dummy-token-fallback-${code}`,
+        );
+        expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+        cleanup();
+        expect(readdirSync(peekfeedDir)).toEqual([]);
+      }
+
+      // Case 2: Fallback direct-create unlinked-inode race — creator pauses after O_CREAT|O_EXCL before writing
+      // past staleLockMs; contender reclaims the empty lockfile and holds a new live lock. Creator writes to its
+      // unlinked fd, detects the inode mismatch post-write, and NEVER returns an owning handle.
+      const winnerLockPayload = `${JSON.stringify({ pid: process.pid, token: "fallback-race-winner", createdAt: Date.now() })}\n`;
+      let winnerStat: { dev: number; ino: number } | undefined;
+      let createHookCalls = 0;
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-fallback-loser", 45103), dir, {
+          staleLockMs: 25,
+          lockTimeoutMs: 120,
+          simulateLinkErrorCode: "ENOSYS",
+          onAfterLockFileCreate: ({ lockPath: createdPath, dev, ino }) => {
+            createHookCalls += 1;
+            if (createHookCalls === 1) {
+              expect(createdPath).toBe(lockPath);
+              expect(readFileSync(lockPath, "utf8")).toBe("");
+              syncSleep(40);
+              // Simulate contender reclaiming the empty stale lockfile and acquiring a fresh live lock.
+              const beforeUnlink = lstatSync(lockPath);
+              expect(beforeUnlink.dev).toBe(dev);
+              expect(beforeUnlink.ino).toBe(ino);
+              unlinkSync(lockPath);
+              writeFileSync(lockPath, winnerLockPayload, { mode: 0o600 });
+              const st = lstatSync(lockPath);
+              winnerStat = { dev: st.dev, ino: st.ino };
+            }
+          },
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+
+      expect(createHookCalls).toBe(1);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(winnerStat).toBeDefined();
+      const postRaceWinnerStat = lstatSync(lockPath);
+      expect(postRaceWinnerStat.dev).toBe(winnerStat!.dev);
+      expect(postRaceWinnerStat.ino).toBe(winnerStat!.ino);
+      expect(readFileSync(lockPath, "utf8")).toBe(winnerLockPayload);
+      expect(readdirSync(peekfeedDir)).toEqual(["host.lock"]);
+      unlinkSync(lockPath);
+
+      // Case 3: Real contender reclaims the empty fallback lockfile and finishes (leaving ENOENT at lockPath)
+      // while creator was paused before writing. Creator rejects its unlinked fd and retries cleanly.
+      let realReclaimHookCalls = 0;
+      const cleanupAfterRetry = publishHostMetadata(
+        sampleMeta("dummy-token-fallback-retry-after-reclaim", 45105),
+        dir,
+        {
+          staleLockMs: 25,
+          lockTimeoutMs: 500,
+          simulateLinkErrorCode: "EXDEV",
+          onAfterLockFileCreate: () => {
+            realReclaimHookCalls += 1;
+            if (realReclaimHookCalls === 1) {
+              syncSleep(40);
+              // A real contender sees the aged empty fallback lockfile, reclaims it, publishes, and releases.
+              publishHostMetadata(sampleMeta("dummy-token-real-contender", 45107), dir, {
+                staleLockMs: 25,
+                lockTimeoutMs: 500,
+              });
+              expect(existsSync(lockPath)).toBe(false);
+              expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+                "dummy-token-real-contender",
+              );
+            }
+          },
+        },
+      );
+      expect(realReclaimHookCalls).toBe(2);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-fallback-retry-after-reclaim",
+      );
+      expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+      cleanupAfterRetry();
+      expect(readdirSync(peekfeedDir)).toEqual([]);
+
+      // Case 4: Belt-and-suspenders post-publish verification on primary linkSync path —
+      // if lockPath is unlinked/replaced after linkSync (and after stagingPath is unlinked),
+      // creator never returns an owning handle and fails closed on symlink swaps.
+      const replacementLockPayload = `${JSON.stringify({ pid: process.pid, token: "post-link-replacement", createdAt: Date.now() })}\n`;
+      let replacementStat: { dev: number; ino: number } | undefined;
+      let verifyHookCalls = 0;
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-post-link-replaced", 45109), dir, {
+          lockTimeoutMs: 120,
+          onBeforeLockVerify: ({ lockPath: publishedPath }) => {
+            verifyHookCalls += 1;
+            if (verifyHookCalls === 1) {
+              expect(publishedPath).toBe(lockPath);
+              // Staging lockfile must already be unlinked before post-publish verification runs.
+              expect(readdirSync(peekfeedDir).filter((name) => name.startsWith("host.lock"))).toEqual([
+                "host.lock",
+              ]);
+              unlinkSync(lockPath);
+              writeFileSync(lockPath, replacementLockPayload, { mode: 0o600 });
+              const st = lstatSync(lockPath);
+              replacementStat = { dev: st.dev, ino: st.ino };
+            }
+          },
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+
+      expect(verifyHookCalls).toBe(1);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(replacementStat).toBeDefined();
+      const postVerifyStat = lstatSync(lockPath);
+      expect(postVerifyStat.dev).toBe(replacementStat!.dev);
+      expect(postVerifyStat.ino).toBe(replacementStat!.ino);
+      expect(readFileSync(lockPath, "utf8")).toBe(replacementLockPayload);
+      unlinkSync(lockPath);
+
+      // Symlink swapped in right before post-publish verification must fail closed without touching target.
+      const victimLock = resolve(targetDir, "post-verify-victim.lock");
+      writeFileSync(victimLock, "keep-victim\n", { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-post-link-symlink", 45111), dir, {
+          lockTimeoutMs: 120,
+          onBeforeLockVerify: () => {
+            unlinkSync(lockPath);
+            symlinkSync(victimLock, lockPath);
+          },
+        }),
+      ).toThrow(/non-regular host metadata lockfile/);
+      expect(lstatSync(lockPath).isSymbolicLink()).toBe(true);
+      expect(readFileSync(victimLock, "utf8")).toBe("keep-victim\n");
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("SubagentTracker.getTree() cycle safety", () => {
