@@ -521,6 +521,18 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     ? appScript
     : appScript.replace(/\bboot\(\);\s*$/, "");
 
+  const normalizedFetchImpl = (url: string, init?: RequestInit) => {
+    try {
+      const parsed = new URL(url, "https://guest.example.test");
+      if (parsed.origin === "https://guest.example.test") {
+        return opts.fetchImpl(`${parsed.pathname}${parsed.search}`, init);
+      }
+    } catch {
+      // Fall through to raw URL.
+    }
+    return opts.fetchImpl(url, init);
+  };
+
   const api = new Function(
     "window",
     "document",
@@ -586,7 +598,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     fakeWin,
     fakeDoc,
     { clipboard: { writeText: async () => {} } },
-    opts.fetchImpl,
+    normalizedFetchImpl,
     FakeEventSource,
     (fn: () => void, ms: number) => {
       const id = nextTimerId++;
@@ -9515,7 +9527,9 @@ describe("Web UI Hardening regressions", () => {
     ).toBe(true);
     h.api.renderFeed();
     expect(h.createdImages.length).toBe(1);
-    expect(h.createdImages[0]!.src).toBe(`/api/stream/attachments/att_safe-123?token=${encodeURIComponent(guestToken)}`);
+    expect(h.createdImages[0]!.src).toBe(
+      `https://guest.example.test/api/stream/attachments/att_safe-123?token=${encodeURIComponent(guestToken)}`,
+    );
     expect(h.createdImages[0]!.alt).toBe("Architecture diagram");
 
     // Defense-in-depth: even if stored attachment url is mutated post-ingestion to off-origin,
