@@ -564,10 +564,17 @@ function metadataForAntigravity(
       project = allPathsInWorkspace ? workspace : undefined;
     }
     // When earlier bytes before the 1 MiB tail were skipped, tail-only paths cannot establish
-    // workspace exclusivity across the full transcript — mark indeterminate unless the tail
-    // already proves the transcript is out-of-workspace / non-matching.
-    const indeterminate = hasPrecedingByte && matchesAntigravityWorkspace(workspace, project, allPathsInWorkspace);
-    return { root: project, allPathsInWorkspace, indeterminate };
+    // workspace exclusivity across the full transcript. Never certify a resolved workspace root
+    // from a truncated tail, and mark indeterminate when the tail matches the current workspace
+    // so discovery truncation blocks auto-selection/bind without letting a proven foreign-tail
+    // transcript falsely poison discovery truncation.
+    const matchesTailWorkspace = matchesAntigravityWorkspace(workspace, project, allPathsInWorkspace);
+    const indeterminate = hasPrecedingByte && matchesTailWorkspace;
+    return {
+      root: hasPrecedingByte ? undefined : project,
+      allPathsInWorkspace: hasPrecedingByte ? false : allPathsInWorkspace,
+      indeterminate,
+    };
   } catch (error) {
     if (error instanceof IndeterminateDiscoveryIoError) {
       throw error;
@@ -1203,6 +1210,7 @@ export async function discoverSessionsWithMeta(
           );
           if (indeterminate) {
             metadataWindowTruncated = true;
+            return describeSession(candidate.descriptor, "antigravity", source, false, undefined);
           }
           const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
           return describeSession(candidate.descriptor, "antigravity", source, matchesWorkspace, project);

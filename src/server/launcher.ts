@@ -819,6 +819,10 @@ export class PeekfeedLauncherServer {
       scrubSecretsAndPii(value.replaceAll(session.sourceLocation, "[REDACTED:PATH]"), {
         workspaceRoot: this.workspaceDir,
       }).text;
+    const resolvable =
+      session.resolvable !== false &&
+      Boolean(session.resolvedWorkspaceDir) &&
+      (session.agent !== "antigravity" || session.matchesWorkspace);
     return {
       id: session.id,
       pin,
@@ -828,7 +832,7 @@ export class PeekfeedLauncherServer {
       title: scrub(session.title),
       updatedAt: session.updatedAt,
       matchesWorkspace: session.matchesWorkspace,
-      resolvable: session.resolvable ?? Boolean(session.resolvedWorkspaceDir),
+      resolvable,
       branch: session.branch === undefined ? undefined : scrub(session.branch),
       workspaceHint: session.workspaceHint === undefined ? undefined : scrub(session.workspaceHint),
     };
@@ -947,7 +951,11 @@ export class PeekfeedLauncherServer {
     canonicalWorkspaceRoot: string;
   } {
     const { session } = candidate;
-    if (session.resolvable === false || !session.resolvedWorkspaceDir) {
+    if (
+      session.resolvable === false ||
+      !session.resolvedWorkspaceDir ||
+      (session.agent === "antigravity" && !session.matchesWorkspace)
+    ) {
       throw new HttpError(
         422,
         "Cannot verify workspace boundary for this session; launch peekfeed from its workspace or resolve a verified session",

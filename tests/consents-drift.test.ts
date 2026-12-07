@@ -218,10 +218,11 @@ describe("Antigravity discovery", () => {
       sourceLocation: source, resolvable: true, matchesWorkspace: true, resolvedWorkspaceDir: workspaceDir,
       dev: fileStat.dev, ino: fileStat.ino, wsDev: workspaceStat.dev, wsIno: workspaceStat.ino,
     });
-    for (const conflictName of ["conflict.jsonl", "conflict-across-lines.jsonl"]) {
-      const session = sessions.find((s) => s.sourceLocation === join(brain, conflictName));
+    for (const unverifiedName of ["oversized-mixed-prefix.jsonl", "conflict.jsonl", "conflict-across-lines.jsonl"]) {
+      const session = sessions.find((s) => s.sourceLocation === join(brain, unverifiedName));
       expect(session).toMatchObject({ resolvable: false, matchesWorkspace: false });
       expect(session?.resolvedWorkspaceDir).toBeUndefined();
+      expect(session?.workspaceHint).toBeUndefined();
     }
     expect(await resolveExplicitSourcePath(source, options)).toEqual(agreedSession!);
     await expect(resolveExplicitSourcePath(oversizedMixed, options)).rejects.toThrow(/verify.*workspace/i);

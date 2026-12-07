@@ -4975,7 +4975,8 @@ describe("consents.ts hardening", () => {
     });
 
     // Mid-line fragment is discarded so the tail contains only workspaceRecord, and because earlier
-    // bytes before the 1 MiB tail were skipped, discovery marks truncated: true (blocking auto-selection).
+    // bytes before the 1 MiB tail were skipped, discovery marks truncated: true (blocking auto-selection)
+    // AND refuses to certify the individual indeterminate session as a verified workspace match.
     consentStore.grant("antigravity", midLineBrainDir);
     const midLineResult = await discoverSessionsWithMeta({
       workspaceDir,
@@ -4988,10 +4989,11 @@ describe("consents.ts hardening", () => {
     expect(pickBestWorkspaceSession(midLineResult.sessions, { truncated: midLineResult.truncated })).toBeUndefined();
     const midLineSession = midLineResult.sessions.find((s) => s.sourceLocation === midLineFile);
     expect(midLineSession).toMatchObject({
-      resolvable: true,
-      matchesWorkspace: true,
-      resolvedWorkspaceDir: workspaceDir,
+      resolvable: false,
+      matchesWorkspace: false,
     });
+    expect(midLineSession?.resolvedWorkspaceDir).toBeUndefined();
+    expect(midLineSession?.workspaceHint).toBeUndefined();
     // Because earlier bytes before the 1 MiB tail were skipped (indeterminate), manual path
     // resolution must refuse to certify workspace exclusivity or issue a pin.
     await expect(
@@ -7200,6 +7202,13 @@ describe("consents.ts hardening", () => {
       homeDir: root,
     });
     expect(meta.truncated).toBe(true);
+    const mixedSession = meta.sessions.find((s) => s.sourceLocation === mixedTranscriptPath);
+    expect(mixedSession).toMatchObject({
+      resolvable: false,
+      matchesWorkspace: false,
+    });
+    expect(mixedSession?.resolvedWorkspaceDir).toBeUndefined();
+    expect(mixedSession?.workspaceHint).toBeUndefined();
     expect(pickBestWorkspaceSession(meta.sessions, { truncated: meta.truncated })).toBeUndefined();
     expect(analyzeDiscoveredSessions(meta.sessions, undefined, { truncated: meta.truncated })).toMatchObject({
       truncated: true,
@@ -7308,12 +7317,116 @@ describe("consents.ts hardening", () => {
       expect(verifiedBody.session?.matchesWorkspace).toBe(true);
       expect(typeof verifiedBody.session?.pin).toBe("string");
       expect(verifiedBody.session?.pin?.length).toBeGreaterThan(0);
+
+      // Session picker discovery (/api/launcher/sessions) must ALSO refuse to mark the indeterminate
+      // transcript as a verified workspace match and reject manual preview/start using its discovery pin,
+      // while keeping the fully verified session in the same snapshot selectable and shareable.
+      const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Sec-Fetch-Site": "same-origin",
+        },
+      });
+      expect(sessionsRes.status).toBe(200);
+      const snapshot = (await sessionsRes.json()) as {
+        snapshotId: string;
+        truncated: boolean;
+        focus: string | null;
+        sessions: Array<{
+          id: string;
+          pin: string;
+          title: string;
+          matchesWorkspace: boolean;
+          resolvable: boolean;
+          workspaceHint?: string;
+        }>;
+      };
+      expect(snapshot.truncated).toBe(true);
+      expect(snapshot.focus).toBeNull();
+
+      const mixedClient = snapshot.sessions.find((s) => s.title.includes("conv-mixed-over-1mib"));
+      expect(mixedClient).toBeDefined();
+      expect(mixedClient).toMatchObject({
+        matchesWorkspace: false,
+        resolvable: false,
+      });
+      expect(mixedClient?.workspaceHint).toBeUndefined();
+
+      const mixedPreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ pin: mixedClient!.pin, disclosure: "activity_plus_chat" }),
+      });
+      expect(mixedPreviewRes.status).toBe(422);
+      expect(await mixedPreviewRes.json()).toMatchObject({ code: "unresolvable_workspace" });
+
+      const mixedStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: mixedClient!.pin },
+          online: false,
+          shareAll: false,
+        }),
+      });
+      expect(mixedStartRes.status).toBe(422);
+      expect(await mixedStartRes.json()).toMatchObject({ code: "unresolvable_workspace" });
+
+      const verifiedClient = snapshot.sessions.find((s) => s.title.includes("conv-small-verified"));
+      expect(verifiedClient).toBeDefined();
+      expect(verifiedClient).toMatchObject({
+        matchesWorkspace: true,
+        resolvable: true,
+      });
+
+      const verifiedPreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ pin: verifiedClient!.pin, disclosure: "activity_plus_chat" }),
+      });
+      expect(verifiedPreviewRes.status).toBe(200);
+      const verifiedPreview = (await verifiedPreviewRes.json()) as { previewId?: string };
+      expect(typeof verifiedPreview.previewId).toBe("string");
+
+      const verifiedStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: verifiedClient!.pin },
+          online: false,
+          shareAll: false,
+        }),
+      });
+      expect(verifiedStartRes.status).toBe(200);
     } finally {
       await launcher.close();
     }
 
     // Control: a >1 MiB Antigravity transcript whose tail ALREADY proves it is out-of-workspace (foreignDir only)
-    // does NOT falsely poison discovery truncation for workspaceDir.
+    // does NOT falsely poison discovery truncation for workspaceDir, while still refusing to certify a resolved
+    // workspace root from a truncated tail.
     const foreignTailPath = join(foreignOnlyBrainDir, "conv-foreign-tail", ".system_generated", "logs", "transcript.jsonl");
     mkdirSync(dirname(foreignTailPath), { recursive: true });
     writeFileSync(
@@ -7335,7 +7448,9 @@ describe("consents.ts hardening", () => {
     expect(foreignMeta.sessions[0]).toMatchObject({
       sourceLocation: foreignTailPath,
       matchesWorkspace: false,
-      resolvedWorkspaceDir: foreignDir,
+      resolvable: false,
     });
+    expect(foreignMeta.sessions[0]?.resolvedWorkspaceDir).toBeUndefined();
+    expect(foreignMeta.sessions[0]?.workspaceHint).toBeUndefined();
   });
 });
