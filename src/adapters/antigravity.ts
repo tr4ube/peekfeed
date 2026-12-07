@@ -14,11 +14,16 @@ export interface AntigravityAdapterOptions {
   brainDir?: string;
   pollIntervalMs?: number;
   /**
-   * Test seam: invoked after pre-watch identity checks pass and right before `tailer.start()`
-   * runs its initial pinned open/drain, so tests can deterministically simulate a file swap in
-   * that window.
+   * Test seam: invoked after pre-watch identity checks pass and right before `new JsonlFileTailer`
+   * runs its initial pinned open, so tests can deterministically simulate a file swap in that window.
    */
   beforeTailerStart?: () => void;
+  /**
+   * Test seam: invoked after `new JsonlFileTailer` opens and samples its starting offset, right before
+   * `tailer.start()` performs its synchronous initial drain, so tests can deterministically append
+   * records in that startup window.
+   */
+  beforeTailerDrain?: () => void;
 }
 
 // Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
@@ -307,12 +312,14 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   private readonly brainDir?: string;
   private readonly pollIntervalMs: number;
   private readonly beforeTailerStart?: () => void;
+  private readonly beforeTailerDrain?: () => void;
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, AntigravityHistoryHandoff>();
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
     this.pollIntervalMs = options.pollIntervalMs ?? 200;
     this.beforeTailerStart = options.beforeTailerStart;
+    this.beforeTailerDrain = options.beforeTailerDrain;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -482,6 +489,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       startOffset,
     });
 
+    try {
+      this.beforeTailerDrain?.();
+    } catch (err) {
+      tailer.stop();
+      throw err;
+    }
+
     let starting = true;
     let startupError: Error | undefined;
     const initialEvents: RawAgentEvent[] = handoff?.pendingEvents ? [...handoff.pendingEvents] : [];
@@ -534,19 +548,24 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
     const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);
 
+    const saveRetryCheckpoint = (fromIndex: number) => {
+      if (session.startOffset !== undefined) {
+        return;
+      }
+      this.historyHandoffs.set(session, {
+        path,
+        dev: pinnedDev,
+        ino: pinnedIno,
+        offset: drainedOffset,
+        parser,
+        pendingEvents: initialEvents.slice(fromIndex),
+      });
+    };
+
     for (let i = 0; i < initialEvents.length; i += 1) {
       if (stopped) {
         stop();
-        if (i > 0 && (handoff || callerRepinnedAway)) {
-          this.historyHandoffs.set(session, {
-            path,
-            dev: stat.dev,
-            ino: stat.ino,
-            offset: drainedOffset,
-            parser,
-            pendingEvents: initialEvents.slice(i),
-          });
-        }
+        saveRetryCheckpoint(i);
         throw startupError ?? new SourceLostError("Antigravity transcript stopped during startup delivery");
       }
       try {
@@ -554,16 +573,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       } catch (error) {
         stopped = true;
         stop();
-        if (i > 0 && (handoff || callerRepinnedAway)) {
-          this.historyHandoffs.set(session, {
-            path,
-            dev: stat.dev,
-            ino: stat.ino,
-            offset: drainedOffset,
-            parser,
-            pendingEvents: initialEvents.slice(i),
-          });
-        }
+        saveRetryCheckpoint(i);
         throw error instanceof Error ? error : new Error(String(error));
       }
     }

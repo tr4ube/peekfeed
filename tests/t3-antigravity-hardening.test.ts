@@ -589,8 +589,8 @@ describe("T3 thread adapter hardening", () => {
       { threadId: "synthetic-compat" },
     );
     expect(reduced.nextCursor.afterPosition).toBe(9);
-    expect(reduced.nextCursor.baseline.has("item-A")).toBe(true);
-    expect(reduced.nextCursor.baseline.has("item-B")).toBe(true);
+    expect(reduced.nextCursor.baseline.has("t:16:synthetic-compat:item-A")).toBe(true);
+    expect(reduced.nextCursor.baseline.has("t:16:synthetic-compat:item-B")).toBe(true);
   });
 
   test("Bug 2b: readDelta carries unresolved mutable item positions when a partial poll omits the running item", async () => {
@@ -1993,7 +1993,7 @@ describe("T3 thread adapter hardening", () => {
     const matchedHistory = await matchingSelectAdapter.readHistory(matchSession!);
     expect(matchedHistory).toHaveLength(1);
     expect(matchedHistory[0]).toMatchObject({
-      id: "shared-item-id",
+      id: "5:sub-A:shared-item-id",
       kind: "message",
       text: "Prefix A + matching A suffix",
       context: { threadId: "sub-A" },
@@ -2683,7 +2683,7 @@ describe("T3 thread adapter hardening", () => {
     const history = await adapter.readHistory(session!);
     expect(history).toHaveLength(1);
     expect(history[0]).toMatchObject({
-      id: "msg-threadid-change",
+      id: "12:source-alpha:msg-threadid-change",
       text: baseText + alphaChunks.slice(0, MAX_TEXT_CONTINUATION_PAGES).join(""),
     });
 
@@ -2703,7 +2703,7 @@ describe("T3 thread adapter hardening", () => {
       expect(betaRequestedOffsets).toEqual([baseText.length]);
       expect(live).toHaveLength(1);
       expect(live[0]).toMatchObject({
-        id: "msg-threadid-change",
+        id: "11:source-beta:msg-threadid-change",
         text: "BASE|[B-FULL]",
       });
     } finally {
@@ -3092,7 +3092,8 @@ describe("T3 thread adapter hardening", () => {
       threadId: "thread-B",
     });
 
-    // reduceT3ThreadPage check: outer thread-A does NOT overwrite item.threadId === "thread-B".
+    // reduceT3ThreadPage check: outer thread-A does NOT overwrite item.threadId === "thread-B",
+    // and foreign thread-B items are disambiguated by effective source thread ID.
     const reduced = reduceT3ThreadPage(
       { threadId: "thread-A", items: mixedItems, hasMore: false, nextPosition: 6 },
       undefined,
@@ -3100,11 +3101,11 @@ describe("T3 thread adapter hardening", () => {
     );
     expect(reduced.updates.map((u) => u.event.id)).toEqual([
       "msg-outer-A",
-      "msg-only-threadid-B",
+      "8:thread-B:msg-only-threadid-B",
       "msg-matching-A",
-      "msg-trunc-B",
+      "8:thread-B:msg-trunc-B",
     ]);
-    const reducedB = reduced.updates.find((u) => u.event.id === "msg-only-threadid-B")!.event;
+    const reducedB = reduced.updates.find((u) => u.event.id === "8:thread-B:msg-only-threadid-B")!.event;
     expect(reducedB.context?.threadId).toBe("thread-B");
     expect(evaluateScope(reducedB, scopePinnedToA)).toEqual({
       allowed: false,
@@ -3119,11 +3120,11 @@ describe("T3 thread adapter hardening", () => {
     );
     expect(ingested.updates.map((e) => e.id)).toEqual([
       "msg-outer-A",
-      "msg-only-threadid-B",
+      "8:thread-B:msg-only-threadid-B",
       "msg-matching-A",
-      "msg-trunc-B",
+      "8:thread-B:msg-trunc-B",
     ]);
-    expect(ingested.updates.find((e) => e.id === "msg-only-threadid-B")?.context?.threadId).toBe(
+    expect(ingested.updates.find((e) => e.id === "8:thread-B:msg-only-threadid-B")?.context?.threadId).toBe(
       "thread-B",
     );
     expect(() =>
@@ -3178,12 +3179,12 @@ describe("T3 thread adapter hardening", () => {
     const history = await adapter.readHistory(session!);
     expect(history.map((e) => e.id)).toEqual([
       "msg-outer-A",
-      "msg-only-threadid-B",
+      "8:thread-B:msg-only-threadid-B",
       "msg-matching-A",
-      "msg-trunc-B",
+      "8:thread-B:msg-trunc-B",
     ]);
-    expect(history.find((e) => e.id === "msg-only-threadid-B")?.context?.threadId).toBe("thread-B");
-    expect(history.find((e) => e.id === "msg-trunc-B")).toMatchObject({
+    expect(history.find((e) => e.id === "8:thread-B:msg-only-threadid-B")?.context?.threadId).toBe("thread-B");
+    expect(history.find((e) => e.id === "8:thread-B:msg-trunc-B")).toMatchObject({
       text: "Truncated B suffix",
       context: { threadId: "thread-B" },
     });
@@ -3204,7 +3205,7 @@ describe("T3 thread adapter hardening", () => {
       }
     }
     expect(acceptedIds).toEqual(["msg-outer-A", "msg-matching-A"]);
-    expect(droppedByThreadMismatch).toEqual(["msg-only-threadid-B", "msg-trunc-B"]);
+    expect(droppedByThreadMismatch).toEqual(["8:thread-B:msg-only-threadid-B", "8:thread-B:msg-trunc-B"]);
     const publishedTexts = stream
       .getHostPreviewEvents()
       .map((ev) => (ev.kind === "chat" ? ev.payload.text : ""));
@@ -3398,6 +3399,991 @@ describe("T3 thread adapter hardening", () => {
     expect(exactOk.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(false);
     expect(Buffer.byteLength(exactMore.text, "utf8")).toBeLessThanOrEqual(MAX_HYDRATION_TOTAL_BYTES);
     expect(exactMore.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(true);
+  });
+
+  test("Astra R2-1: foreign base item rejects unidentified continuation inheriting outer page thread", async () => {
+    // 1. Base item has explicit sourceThreadId: "thread-B" on outer "thread-A", while continuation
+    //    omits sourceThreadId/threadId (thus effectively belonging to "thread-A") -> MUST NOT append!
+    const unidentifiedContAdapter = new T3ThreadAdapter({
+      threadId: "thread-A",
+      fetcher: async (req) => {
+        if (req.itemId === "shared-id") {
+          return {
+            threadId: "thread-A",
+            items: [
+              threadItem(1, {
+                itemId: "shared-id",
+                type: "assistant_message",
+                status: "completed",
+                text: " THREAD-A UNIDENTIFIED SUFFIX",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "thread-A",
+          items: [
+            threadItem(1, {
+              itemId: "shared-id",
+              type: "assistant_message",
+              status: "completed",
+              sourceThreadId: "thread-B",
+              text: "Thread B prefix",
+              textTruncated: true,
+              nextTextOffset: 15,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 1,
+        };
+      },
+    });
+    const [unidentifiedSession] = await unidentifiedContAdapter.discoverSessions();
+    await expect(unidentifiedContAdapter.readHistory(unidentifiedSession!)).rejects.toThrow(
+      /sourceThreadId does not match/i,
+    );
+
+    // 2. Same check when base item identifies itself via item.threadId === "thread-B".
+    const itemThreadIdAdapter = new T3ThreadAdapter({
+      threadId: "thread-A",
+      fetcher: async (req) => {
+        if (req.itemId === "shared-id") {
+          return {
+            threadId: "thread-A",
+            items: [
+              threadItem(1, {
+                itemId: "shared-id",
+                type: "assistant_message",
+                status: "completed",
+                text: " OUTER THREAD A CHUNK",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "thread-A",
+          items: [
+            threadItem(1, {
+              itemId: "shared-id",
+              type: "assistant_message",
+              status: "completed",
+              threadId: "thread-B",
+              text: "Thread B prefix",
+              textTruncated: true,
+              nextTextOffset: 15,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 1,
+        };
+      },
+    });
+    const [itemThreadSession] = await itemThreadIdAdapter.discoverSessions();
+    await expect(itemThreadIdAdapter.readHistory(itemThreadSession!)).rejects.toThrow(
+      /sourceThreadId does not match/i,
+    );
+
+    // 3. When continuation contains BOTH an unidentified outer-thread-A chunk AND an explicit
+    //    thread-B chunk for the same itemId, selects ONLY the thread-B chunk.
+    const mixedContAdapter = new T3ThreadAdapter({
+      threadId: "thread-A",
+      fetcher: async (req) => {
+        if (req.itemId === "shared-id") {
+          return {
+            threadId: "thread-A",
+            items: [
+              threadItem(1, {
+                itemId: "shared-id",
+                type: "assistant_message",
+                status: "completed",
+                text: " WRONG OUTER A CHUNK",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+              threadItem(2, {
+                itemId: "shared-id",
+                type: "assistant_message",
+                status: "completed",
+                sourceThreadId: "thread-B",
+                text: " + exact B suffix",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "thread-A",
+          items: [
+            threadItem(1, {
+              itemId: "shared-id",
+              type: "assistant_message",
+              status: "completed",
+              sourceThreadId: "thread-B",
+              text: "Thread B prefix",
+              textTruncated: true,
+              nextTextOffset: 15,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 1,
+        };
+      },
+    });
+    const [mixedSession] = await mixedContAdapter.discoverSessions();
+    const mixedHistory = await mixedContAdapter.readHistory(mixedSession!);
+    expect(mixedHistory).toHaveLength(1);
+    expect(mixedHistory[0]).toMatchObject({
+      id: "8:thread-B:shared-id",
+      text: "Thread B prefix + exact B suffix",
+      context: { threadId: "thread-B" },
+    });
+  });
+
+  test("Astra R2-2: same-ID items from different source threads do not overwrite each other or unpin running items", async () => {
+    const runningA = threadItem(1, {
+      itemId: "shared-1",
+      type: "assistant_message",
+      status: "running",
+      sourceThreadId: "thread-A",
+      text: "Thread A still running...",
+    });
+    const completedB = threadItem(2, {
+      itemId: "shared-1",
+      type: "assistant_message",
+      status: "completed",
+      sourceThreadId: "thread-B",
+      text: "Thread B already done",
+    });
+    const completedA = {
+      ...runningA,
+      status: "completed",
+      text: "Thread A finished cleanly",
+    };
+
+    // 1. reduceT3ThreadPage: keeps both A and B, disambiguates B's event ID, and pins cursor at 0 until A completes.
+    const r1 = reduceT3ThreadPage(
+      { threadId: "thread-A", items: [runningA, completedB], hasMore: false, nextPosition: 2 },
+      undefined,
+      { threadId: "thread-A" },
+    );
+    expect(r1.updates.map((u) => ({ id: u.event.id, threadId: u.event.context?.threadId }))).toEqual([
+      { id: "shared-1", threadId: "thread-A" },
+      { id: "8:thread-B:shared-1", threadId: "thread-B" },
+    ]);
+    expect(r1.nextCursor.afterPosition).toBe(0);
+
+    const r2 = reduceT3ThreadPage(
+      { threadId: "thread-A", items: [completedA, completedB], hasMore: false, nextPosition: 2 },
+      r1.nextCursor,
+      { threadId: "thread-A" },
+    );
+    expect(r2.updates.map((u) => ({ id: u.event.id, text: u.event.kind === "message" ? u.event.text : "" }))).toEqual([
+      { id: "shared-1", text: "Thread A finished cleanly" },
+    ]);
+    expect(r2.skipped).toBe(1);
+    expect(r2.nextCursor.afterPosition).toBe(2);
+
+    // 2. T3IngestState (pinned AND unpinned): B completing does NOT add A to completedIds or unpin A.
+    const pinnedIngest = new T3IngestState();
+    const p1 = pinnedIngest.ingestPage(
+      { thread: { threadId: "thread-A" }, items: [runningA, completedB], hasMore: false, nextPosition: 2 },
+      { threadId: "thread-A" },
+    );
+    expect(p1.updates.map((e) => e.id)).toEqual(["shared-1", "8:thread-B:shared-1"]);
+    expect(p1.nextAfterPosition).toBe(0);
+
+    // Repeat poll with A still running must NOT be suppressed as a stale retry because B completed!
+    const p2 = pinnedIngest.ingestPage(
+      {
+        thread: { threadId: "thread-A" },
+        items: [{ ...runningA, text: "Thread A still running step 2" }, completedB],
+        hasMore: false,
+        nextPosition: 2,
+      },
+      { threadId: "thread-A" },
+    );
+    expect(p2.updates).toHaveLength(1);
+    expect(p2.updates[0]).toMatchObject({ id: "shared-1", text: "Thread A still running step 2" });
+    expect(p2.nextAfterPosition).toBe(0);
+
+    const p3 = pinnedIngest.ingestPage(
+      { thread: { threadId: "thread-A" }, items: [completedA, completedB], hasMore: false, nextPosition: 2 },
+      { threadId: "thread-A" },
+    );
+    expect(p3.updates).toHaveLength(1);
+    expect(p3.updates[0]).toMatchObject({ id: "shared-1", text: "Thread A finished cleanly" });
+    expect(p3.nextAfterPosition).toBe(2);
+
+    const unpinnedIngest = new T3IngestState();
+    const u1 = unpinnedIngest.ingestPage({
+      thread: { threadId: "thread-A" },
+      items: [runningA, completedB],
+      hasMore: false,
+      nextPosition: 2,
+    });
+    expect(u1.updates.map((e) => e.id)).toEqual(["8:thread-A:shared-1", "8:thread-B:shared-1"]);
+    expect(u1.nextAfterPosition).toBe(0);
+
+    // 3. T3ThreadAdapter readHistory + watch: returns both A and B, keeps cursor pinned at 0 until A completes,
+    //    and isolates hydration caches for same-itemId truncated messages from different source threads.
+    let pollCount = 0;
+    const seenAfterPositions: number[] = [];
+    const adapter = new T3ThreadAdapter({
+      threadId: "thread-A",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "trunc-shared") {
+          return {
+            threadId: "thread-A",
+            items: [
+              threadItem(3, {
+                itemId: "trunc-shared",
+                type: "assistant_message",
+                status: "completed",
+                sourceThreadId: "thread-A",
+                text: " A-tail",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+              threadItem(4, {
+                itemId: "trunc-shared",
+                type: "assistant_message",
+                status: "completed",
+                sourceThreadId: "thread-B",
+                text: " B-tail",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        pollCount += 1;
+        const after = req.afterPosition ?? -1;
+        seenAfterPositions.push(after);
+        const allItems: T3ThreadItem[] = [
+          pollCount <= 2 ? runningA : completedA,
+          completedB,
+          threadItem(3, {
+            itemId: "trunc-shared",
+            type: "assistant_message",
+            status: "completed",
+            sourceThreadId: "thread-A",
+            text: "A-head",
+            textTruncated: true,
+            nextTextOffset: 6,
+          }),
+          threadItem(4, {
+            itemId: "trunc-shared",
+            type: "assistant_message",
+            status: "completed",
+            sourceThreadId: "thread-B",
+            text: "B-head",
+            textTruncated: true,
+            nextTextOffset: 6,
+          }),
+        ];
+        const delta = allItems.filter((it) => it.position > after);
+        return {
+          threadId: "thread-A",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toMatchObject([
+      { id: "shared-1", text: "Thread A still running...", context: { threadId: "thread-A" } },
+      { id: "8:thread-B:shared-1", text: "Thread B already done", context: { threadId: "thread-B" } },
+      { id: "trunc-shared", text: "A-head A-tail", context: { threadId: "thread-A" } },
+      { id: "8:thread-B:trunc-shared", text: "B-head B-tail", context: { threadId: "thread-B" } },
+    ]);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pollCount >= 4 && live.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      // Poll 1 (-1) -> pinned at 0 for runningA -> Poll 2 (0, still running) -> Poll 3 (0, completes) -> Poll 4 (4)
+      expect(seenAfterPositions.slice(0, 4)).toEqual([-1, 0, 0, 4]);
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({
+        id: "shared-1",
+        text: "Thread A finished cleanly",
+        context: { threadId: "thread-A" },
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra R2-3: rejected identity conflict does not enter completedIds or suppress a later valid item with the same ID", async () => {
+    const conflictingTerminal = threadItem(1, {
+      itemId: "reused-id",
+      type: "assistant_message",
+      status: "completed",
+      sourceThreadId: "thread-A",
+      threadId: "thread-B",
+      text: "Conflicting terminal payload",
+    });
+    const conflictingRunning = threadItem(2, {
+      itemId: "conflict-run-id",
+      type: "assistant_message",
+      status: "running",
+      sourceThreadId: "thread-A",
+      threadId: "thread-B",
+      text: "Conflicting running payload",
+    });
+    const validRunning = threadItem(3, {
+      itemId: "reused-id",
+      type: "assistant_message",
+      status: "running",
+      sourceThreadId: "thread-A",
+      text: "Valid running item",
+    });
+    const validCompleted = {
+      ...validRunning,
+      status: "completed",
+      text: "Valid completed item",
+    };
+
+    // 1. T3IngestState: conflicting terminal & running items advance highWaterMark without mutating
+    //    completedIds or runningPositions, so the later valid running item with the same ID emits cleanly.
+    const ingest = new T3IngestState();
+    const res1 = ingest.ingestPage(
+      {
+        thread: { threadId: "thread-A" },
+        items: [conflictingTerminal, conflictingRunning],
+        hasMore: false,
+        nextPosition: 2,
+      },
+      { threadId: "thread-A" },
+    );
+    expect(res1.updates).toEqual([]);
+    expect(res1.nextAfterPosition).toBe(2);
+
+    const res2 = ingest.ingestPage(
+      {
+        thread: { threadId: "thread-A" },
+        items: [validRunning],
+        hasMore: false,
+        nextPosition: 3,
+      },
+      { threadId: "thread-A" },
+    );
+    expect(res2.updates).toHaveLength(1);
+    expect(res2.updates[0]).toMatchObject({
+      id: "reused-id",
+      text: "Valid running item",
+      context: { threadId: "thread-A" },
+    });
+    expect(res2.nextAfterPosition).toBe(2);
+
+    const res3 = ingest.ingestPage(
+      {
+        thread: { threadId: "thread-A" },
+        items: [validCompleted],
+        hasMore: false,
+        nextPosition: 3,
+      },
+      { threadId: "thread-A" },
+    );
+    expect(res3.updates).toHaveLength(1);
+    expect(res3.updates[0]).toMatchObject({
+      id: "reused-id",
+      text: "Valid completed item",
+    });
+    expect(res3.nextAfterPosition).toBe(3);
+
+    // 2. reduceT3ThreadPage: conflicting running item does not pin cursor, and conflicting terminal item
+    //    cannot overwrite a valid running item on the same page.
+    const r1 = reduceT3ThreadPage(
+      {
+        threadId: "thread-A",
+        items: [conflictingRunning, validRunning, conflictingTerminal],
+        hasMore: false,
+        nextPosition: 3,
+      },
+      undefined,
+      { threadId: "thread-A" },
+    );
+    expect(r1.updates.map((u) => u.event.id)).toEqual(["reused-id"]);
+    expect(r1.nextCursor.afterPosition).toBe(2);
+
+    // 3. T3ThreadAdapter: conflicting items neither pin cursor nor corrupt valid items.
+    let polls = 0;
+    const seenAfters: number[] = [];
+    const adapter = new T3ThreadAdapter({
+      threadId: "thread-A",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        polls += 1;
+        const after = req.afterPosition ?? -1;
+        seenAfters.push(after);
+        const all =
+          polls === 1
+            ? [conflictingTerminal, conflictingRunning]
+            : polls === 2
+              ? [conflictingTerminal, conflictingRunning, validRunning]
+              : [conflictingTerminal, conflictingRunning, validCompleted];
+        const delta = all.filter((it) => it.position > after);
+        return {
+          threadId: "thread-A",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toEqual([]);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => polls >= 4 && live.length >= 2);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(seenAfters.slice(0, 4)).toEqual([-1, 2, 2, 3]);
+      expect(live).toMatchObject([
+        { id: "reused-id", text: "Valid running item" },
+        { id: "reused-id", text: "Valid completed item" },
+      ]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra R2-4: status-only running->completed + hydration transition of a pre-share item emits nothing", async () => {
+    const oldTs = "2024-01-01T00:00:00.000Z";
+    const sinceTs = Date.parse("2024-01-01T00:05:00.000Z");
+    const newTs = "2024-01-01T00:10:00.000Z";
+    const baseText = "PRE-SHARE-PREFIX|";
+    const totalPages = MAX_TEXT_CONTINUATION_PAGES + 1; // 33 pages to also verify multi-poll suppression
+    const chunks = Array.from({ length: totalPages }, (_, i) => `[old-${i + 1}]`);
+    const offsets: number[] = [baseText.length];
+    for (const chunk of chunks) offsets.push(offsets.at(-1)! + chunk.length);
+
+    // 1. With sinceTs set: Poll 1 sees old running truncated item, Poll 2 still running,
+    //    Poll 3 transitions status running->completed with SAME timestamp/prefix/offset and hydrates
+    //    across Polls 3 & 4 -> callback must receive NOTHING for it (only a later post-sinceTs message).
+    let pollsWithSince = 0;
+    const withSinceAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-status-only-since",
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: async (req) => {
+        if (req.itemId === "old-running-trunc") {
+          const offset = req.textOffset ?? -1;
+          const idx = offsets.indexOf(offset);
+          const isLast = idx === totalPages - 1;
+          return {
+            threadId: "synthetic-status-only-since",
+            items: [
+              threadItem(1, {
+                itemId: "old-running-trunc",
+                type: "assistant_message",
+                status: "completed",
+                updatedAt: oldTs,
+                text: chunks[idx]!,
+                textTruncated: !isLast,
+                nextTextOffset: isLast ? null : offsets[idx + 1]!,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        pollsWithSince += 1;
+        const after = req.afterPosition ?? -1;
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "old-running-trunc",
+            type: "assistant_message",
+            status: pollsWithSince <= 2 ? "running" : "completed",
+            updatedAt: oldTs,
+            text: baseText,
+            textTruncated: true,
+            nextTextOffset: offsets[0]!,
+          }),
+        ];
+        if (pollsWithSince >= 5) {
+          all.push(
+            threadItem(2, {
+              itemId: "live-after-share",
+              type: "assistant_message",
+              status: "completed",
+              updatedAt: newTs,
+              text: "Genuine post-share message",
+            }),
+          );
+        }
+        const delta = all.filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-status-only-since",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [sinceSession] = await withSinceAdapter.discoverSessions();
+    const sinceEvents: RawAgentEvent[] = [];
+    const sinceErrors: Error[] = [];
+    const stopSince = await withSinceAdapter.watch(
+      sinceSession!,
+      (ev) => sinceEvents.push(ev),
+      (err) => sinceErrors.push(err),
+    );
+    try {
+      await until(() => pollsWithSince >= 6 && sinceEvents.length >= 1, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(sinceErrors).toEqual([]);
+      expect(sinceEvents).toHaveLength(1);
+      expect(sinceEvents[0]).toMatchObject({
+        id: "live-after-share",
+        text: "Genuine post-share message",
+      });
+    } finally {
+      stopSince();
+    }
+
+    // 2. Fresh watch WITHOUT sinceTs: Poll 1 sees running truncated item, Poll 2 completes with
+    //    same timestamp/prefix/offset and hydrates in 1 chunk -> callback receives NOTHING.
+    let pollsNoSince = 0;
+    const noSinceAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-status-only-nosince",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "old-running-1chunk") {
+          return {
+            threadId: "synthetic-status-only-nosince",
+            items: [
+              threadItem(1, {
+                itemId: "old-running-1chunk",
+                type: "assistant_message",
+                status: "completed",
+                updatedAt: oldTs,
+                text: "SECRET-PRE-SHARE-TAIL",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        pollsNoSince += 1;
+        const after = req.afterPosition ?? -1;
+        const item = threadItem(1, {
+          itemId: "old-running-1chunk",
+          type: "assistant_message",
+          status: pollsNoSince === 1 ? "running" : "completed",
+          updatedAt: oldTs,
+          text: baseText,
+          textTruncated: true,
+          nextTextOffset: baseText.length,
+        });
+        const delta = item.position > after ? [item] : [];
+        return {
+          threadId: "synthetic-status-only-nosince",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [noSinceSession] = await noSinceAdapter.discoverSessions();
+    const noSinceEvents: RawAgentEvent[] = [];
+    const noSinceErrors: Error[] = [];
+    const stopNoSince = await noSinceAdapter.watch(
+      noSinceSession!,
+      (ev) => noSinceEvents.push(ev),
+      (err) => noSinceErrors.push(err),
+    );
+    try {
+      await until(() => pollsNoSince >= 3);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(noSinceErrors).toEqual([]);
+      expect(noSinceEvents).toEqual([]);
+    } finally {
+      stopNoSince();
+    }
+
+    // 3. When a pre-share running item genuinely advances updatedAt on completion, it IS emitted.
+    let pollsUpdated = 0;
+    const updatedAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-status-updated-ts",
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: async (req) => {
+        if (req.itemId === "active-running-trunc") {
+          return {
+            threadId: "synthetic-status-updated-ts",
+            items: [
+              threadItem(1, {
+                itemId: "active-running-trunc",
+                type: "assistant_message",
+                status: "completed",
+                updatedAt: newTs,
+                text: "LIVE-TAIL",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        pollsUpdated += 1;
+        const after = req.afterPosition ?? -1;
+        const item = threadItem(1, {
+          itemId: "active-running-trunc",
+          type: "assistant_message",
+          status: pollsUpdated === 1 ? "running" : "completed",
+          updatedAt: pollsUpdated === 1 ? oldTs : newTs,
+          text: baseText,
+          textTruncated: true,
+          nextTextOffset: baseText.length,
+        });
+        const delta = item.position > after ? [item] : [];
+        return {
+          threadId: "synthetic-status-updated-ts",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [updatedSession] = await updatedAdapter.discoverSessions();
+    const updatedEvents: RawAgentEvent[] = [];
+    const stopUpdated = await updatedAdapter.watch(updatedSession!, (ev) => updatedEvents.push(ev));
+    try {
+      await until(() => pollsUpdated >= 3 && updatedEvents.length >= 1);
+      expect(updatedEvents).toHaveLength(1);
+      expect(updatedEvents[0]).toMatchObject({
+        id: "active-running-trunc",
+        text: `${baseText}LIVE-TAIL`,
+      });
+    } finally {
+      stopUpdated();
+    }
+  });
+
+  test("Astra R2-5: exact 2 MiB message with a final 4-byte emoji split across chunk boundaries is NOT truncated", async () => {
+    const rocket = "🚀"; // U+1F680 -> UTF-16 "\uD83D\uDE80" -> 4 UTF-8 bytes
+    const highSurrogate = rocket[0]!; // 3 UTF-8 bytes alone (U+FFFD)
+    const lowSurrogate = rocket[1]!; // 3 UTF-8 bytes alone (U+FFFD)
+
+    // Total message = (2 MiB - 4) ASCII bytes + "🚀" (4 bytes) = exact 2 MiB (2,097,152 bytes).
+    // Split across base + chunk 1 + chunk 2 so chunk 1 ends with highSurrogate and chunk 2 starts with lowSurrogate.
+    const prefixAscii = "a".repeat(MAX_HYDRATION_TOTAL_BYTES - 4);
+    const basePart = prefixAscii.slice(0, 1024);
+    const midPart = prefixAscii.slice(1024) + highSurrogate;
+    const finalPart = lowSurrogate;
+
+    // Confirm naive independent UTF-8 byte sum would wrongly exceed 2 MiB by 2 bytes!
+    expect(
+      Buffer.byteLength(basePart, "utf8") +
+        Buffer.byteLength(midPart, "utf8") +
+        Buffer.byteLength(finalPart, "utf8"),
+    ).toBe(MAX_HYDRATION_TOTAL_BYTES + 2);
+    expect(Buffer.byteLength(basePart + midPart + finalPart, "utf8")).toBe(MAX_HYDRATION_TOTAL_BYTES);
+
+    const exactSplitAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-split-surrogate-2mib",
+      fetcher: async (req) => {
+        if (req.itemId === "msg-exact-split-emoji") {
+          if (req.textOffset === basePart.length) {
+            return {
+              threadId: "synthetic-split-surrogate-2mib",
+              items: [
+                threadItem(1, {
+                  itemId: "msg-exact-split-emoji",
+                  type: "assistant_message",
+                  status: "completed",
+                  text: midPart,
+                  textTruncated: true,
+                  nextTextOffset: basePart.length + midPart.length,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+          if (req.textOffset === basePart.length + midPart.length) {
+            return {
+              threadId: "synthetic-split-surrogate-2mib",
+              items: [
+                threadItem(1, {
+                  itemId: "msg-exact-split-emoji",
+                  type: "assistant_message",
+                  status: "completed",
+                  text: finalPart,
+                  textTruncated: false,
+                  nextTextOffset: null,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+          throw new Error(`Unexpected offset ${req.textOffset}`);
+        }
+        return {
+          threadId: "synthetic-split-surrogate-2mib",
+          items: [
+            threadItem(1, {
+              itemId: "msg-exact-split-emoji",
+              type: "assistant_message",
+              status: "completed",
+              text: basePart,
+              textTruncated: true,
+              nextTextOffset: basePart.length,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 1,
+        };
+      },
+    });
+    const [exactSplitSession] = await exactSplitAdapter.discoverSessions();
+    const history = await exactSplitAdapter.readHistory(exactSplitSession!);
+    expect(history).toHaveLength(1);
+    const ev = history[0]!;
+    expect(ev.kind).toBe("message");
+    if (ev.kind !== "message") throw new Error("expected message event");
+    expect(ev.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(false);
+    expect(ev.text.endsWith(rocket)).toBe(true);
+    expect(ev.text.includes("\uFFFD")).toBe(false);
+    expect(Buffer.byteLength(ev.text, "utf8")).toBe(MAX_HYDRATION_TOTAL_BYTES);
+    expect(Buffer.from(ev.text, "utf8").toString("utf8")).toBe(ev.text);
+
+    // Also verify when an over-budget message splits a surrogate pair right at the cap boundary,
+    // capHydratedText produces valid UTF-8 with no dangling surrogate or U+FFFD.
+    const markerBytes = Buffer.byteLength(HYDRATION_TRUNCATION_MARKER, "utf8");
+    const maxContentBytes = MAX_HYDRATION_TOTAL_BYTES - markerBytes;
+    const overPrefix = "b".repeat(maxContentBytes - 4) + highSurrogate;
+    const overTail = lowSurrogate + "X".repeat(256);
+    const overSplitAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-over-split-surrogate",
+      fetcher: async (req) => {
+        if (req.itemId === "msg-over-split-emoji") {
+          return {
+            threadId: "synthetic-over-split-surrogate",
+            items: [
+              threadItem(1, {
+                itemId: "msg-over-split-emoji",
+                type: "assistant_message",
+                status: "completed",
+                text: overTail,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "synthetic-over-split-surrogate",
+          items: [
+            threadItem(1, {
+              itemId: "msg-over-split-emoji",
+              type: "assistant_message",
+              status: "completed",
+              text: overPrefix,
+              textTruncated: true,
+              nextTextOffset: overPrefix.length,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 1,
+        };
+      },
+    });
+    const [overSplitSession] = await overSplitAdapter.discoverSessions();
+    const overHistory = await overSplitAdapter.readHistory(overSplitSession!);
+    expect(overHistory).toHaveLength(1);
+    const overEv = overHistory[0]!;
+    if (overEv.kind !== "message") throw new Error("expected message event");
+    expect(overEv.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(true);
+    expect(overEv.text.slice(0, -HYDRATION_TRUNCATION_MARKER.length).endsWith(rocket)).toBe(true);
+    expect(overEv.text.includes("\uFFFD")).toBe(false);
+    expect(Buffer.byteLength(overEv.text, "utf8")).toBe(MAX_HYDRATION_TOTAL_BYTES);
+  });
+
+  test("Astra R2-6: sparse even positions (>5,000 running) do not pin replay cursor on nonexistent odd positions", async () => {
+    const totalRunning = MAX_TRACKED_ITEMS_PER_THREAD + 2; // 5,002 running items at even positions 2, 4, ..., 10004
+    const maxPos = totalRunning * 2; // 10004
+    const overflowPos1 = (MAX_TRACKED_ITEMS_PER_THREAD + 1) * 2; // 10002
+    const overflowPos2 = maxPos; // 10004
+    const runningItems: T3ThreadItem[] = Array.from({ length: totalRunning }, (_, idx) => {
+      const pos = (idx + 1) * 2;
+      return threadItem(pos, {
+        itemId: `sparse-even-${pos}`,
+        type: "assistant_message",
+        status: "running",
+        text: `Sparse running ${pos}`,
+      });
+    });
+    const completedAll = runningItems.map((item) => ({
+      ...item,
+      status: "completed",
+      text: `Sparse done ${item.position}`,
+    }));
+
+    // 1. reduceT3ThreadPage: all 5,002 even items completing in one poll advances cleanly to 10004
+    //    (never stuck on nonexistent odd position 10003!).
+    const r1 = reduceT3ThreadPage(
+      { threadId: "synthetic-sparse-reduce", items: runningItems, hasMore: false, nextPosition: maxPos },
+      undefined,
+      { threadId: "synthetic-sparse-reduce" },
+    );
+    expect(r1.nextCursor.unresolvedFloor).toBe(overflowPos1);
+    expect(r1.nextCursor.unresolvedCeiling).toBe(overflowPos2);
+    expect(r1.nextCursor.afterPosition).toBe(1);
+
+    const r2 = reduceT3ThreadPage(
+      { threadId: "synthetic-sparse-reduce", items: completedAll, hasMore: false, nextPosition: maxPos },
+      r1.nextCursor,
+      { threadId: "synthetic-sparse-reduce" },
+    );
+    expect(r2.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(r2.nextCursor.unresolvedCeiling).toBeUndefined();
+    expect(r2.nextCursor.afterPosition).toBe(maxPos);
+
+    // Partial completion omitting 10004 pins at 10003 (before 10004), then completing 10004 advances to 10004.
+    const rPartial = reduceT3ThreadPage(
+      {
+        threadId: "synthetic-sparse-reduce",
+        items: completedAll.slice(0, -1),
+        hasMore: false,
+        nextPosition: maxPos,
+      },
+      r1.nextCursor,
+      { threadId: "synthetic-sparse-reduce" },
+    );
+    expect(rPartial.nextCursor.unresolvedFloor).toBe(overflowPos2);
+    expect(rPartial.nextCursor.unresolvedCeiling).toBeUndefined();
+    expect(rPartial.nextCursor.afterPosition).toBe(overflowPos2 - 1);
+
+    const rFinal = reduceT3ThreadPage(
+      {
+        threadId: "synthetic-sparse-reduce",
+        items: [completedAll.at(-1)!],
+        hasMore: false,
+        nextPosition: maxPos,
+      },
+      rPartial.nextCursor,
+      { threadId: "synthetic-sparse-reduce" },
+    );
+    expect(rFinal.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(rFinal.nextCursor.afterPosition).toBe(maxPos);
+
+    // 2. T3IngestState: advances cleanly to 10004 once all 5,002 sparse even items complete.
+    const ingest = new T3IngestState();
+    const i1 = ingest.ingestPage(
+      { thread: { threadId: "synthetic-sparse-ingest" }, items: runningItems, hasMore: false, nextPosition: maxPos },
+      { threadId: "synthetic-sparse-ingest" },
+    );
+    expect(i1.nextAfterPosition).toBe(1);
+    const i2 = ingest.ingestPage(
+      { thread: { threadId: "synthetic-sparse-ingest" }, items: completedAll, hasMore: false, nextPosition: maxPos },
+      { threadId: "synthetic-sparse-ingest" },
+    );
+    expect(i2.nextAfterPosition).toBe(maxPos);
+
+    // 3. T3ThreadAdapter: watch advances afterPosition directly to 10004 after all sparse even items complete.
+    let polls = 0;
+    const seenAfters: number[] = [];
+    const postItem = threadItem(maxPos + 2, {
+      itemId: "sparse-post-recovery",
+      type: "assistant_message",
+      status: "completed",
+      text: "After sparse recovery",
+    });
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-sparse-adapter",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        polls += 1;
+        const after = req.afterPosition ?? -1;
+        seenAfters.push(after);
+        if (polls === 1) {
+          return {
+            threadId: "synthetic-sparse-adapter",
+            items: runningItems,
+            hasMore: false,
+            nextPosition: maxPos,
+          };
+        }
+        if (polls === 2) {
+          const delta = completedAll.filter((it) => it.position > after);
+          return {
+            threadId: "synthetic-sparse-adapter",
+            items: delta,
+            hasMore: false,
+            nextPosition: maxPos,
+          };
+        }
+        const delta = [postItem].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-sparse-adapter",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(totalRunning);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => polls >= 3 && live.some((e) => e.id === "sparse-post-recovery"), 2000);
+      expect(errors).toEqual([]);
+      expect(seenAfters.slice(0, 3)).toEqual([-1, 1, maxPos]);
+      expect(live.find((e) => e.id === "sparse-post-recovery")).toMatchObject({
+        id: "sparse-post-recovery",
+        text: "After sparse recovery",
+      });
+    } finally {
+      stop();
+    }
   });
 });
 
@@ -4122,5 +5108,191 @@ describe("Antigravity transcript adapter hardening", () => {
     } finally {
       stop();
     }
+  });
+
+  test("Astra R2-7: fresh watch() saves descriptor-bound retry checkpoint on both first-event and partial-delivery failures", async () => {
+    // Part 1: Fresh watch (NO prior readHistory) where 2 records arrive between tailer EOF sample
+    //         and first drain, and onEvent throws on the FIRST startup event (index 0).
+    const fixture1 = createFixture();
+    const file1 = join(fixture1, "fresh-first-fail.jsonl");
+    writeFileSync(
+      file1,
+      JSON.stringify({ type: "USER_INPUT", content: "Pre-existing before fresh watch" }) + "\n",
+    );
+
+    let injected1 = false;
+    const adapter1 = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      beforeTailerDrain: () => {
+        if (!injected1) {
+          injected1 = true;
+          appendFileSync(
+            file1,
+            JSON.stringify({ type: "USER_INPUT", content: "Fresh burst 1" }) +
+              "\n" +
+              JSON.stringify({ type: "USER_INPUT", content: "Fresh burst 2" }) +
+              "\n",
+          );
+        }
+      },
+    });
+    const desc1 = AntigravityTranscriptAdapter.descriptorForFile(file1);
+
+    const failed1: RawAgentEvent[] = [];
+    await expect(
+      adapter1.watch(desc1, (ev) => {
+        if (failed1.length === 0) {
+          throw new Error("synthetic fresh first-event failure");
+        }
+        failed1.push(ev);
+      }),
+    ).rejects.toThrow("synthetic fresh first-event failure");
+    expect(injected1).toBe(true);
+    expect(failed1).toEqual([]);
+
+    // Append a 3rd record while stopped before retry.
+    appendFileSync(
+      file1,
+      JSON.stringify({ type: "USER_INPUT", content: "Fresh burst 3 while stopped" }) + "\n",
+    );
+
+    // Retry fresh watch() MUST resume from the saved descriptor-bound checkpoint (NOT new EOF!)
+    // and deliver Fresh burst 1, 2, 3 plus subsequent live record 4 with continuous sequence IDs.
+    const resumed1: RawAgentEvent[] = [];
+    const stop1 = await adapter1.watch(desc1, (ev) => resumed1.push(ev));
+    try {
+      await until(() => resumed1.length >= 3);
+      const prefix1 = resumed1[0]!.id.replace(/-1-user$/, "");
+      expect(resumed1.slice(0, 3)).toMatchObject([
+        { id: `${prefix1}-1-user`, kind: "message", text: "Fresh burst 1" },
+        { id: `${prefix1}-2-user`, kind: "message", text: "Fresh burst 2" },
+        { id: `${prefix1}-3-user`, kind: "message", text: "Fresh burst 3 while stopped" },
+      ]);
+
+      appendFileSync(
+        file1,
+        JSON.stringify({ type: "USER_INPUT", content: "Fresh live 4 after retry" }) + "\n",
+      );
+      await until(() => resumed1.length >= 4);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(resumed1).toMatchObject([
+        { id: `${prefix1}-1-user`, kind: "message", text: "Fresh burst 1" },
+        { id: `${prefix1}-2-user`, kind: "message", text: "Fresh burst 2" },
+        { id: `${prefix1}-3-user`, kind: "message", text: "Fresh burst 3 while stopped" },
+        { id: `${prefix1}-4-user`, kind: "message", text: "Fresh live 4 after retry" },
+      ]);
+    } finally {
+      stop1();
+    }
+
+    // Part 2: Fresh watch (NO prior readHistory) where onEvent delivers the 1st event and throws
+    //         on the 2nd event (partial delivery, index 1). Retry must NOT duplicate event 1 and
+    //         must deliver event 2, any interim appends, and subsequent live appends.
+    const fixture2 = createFixture();
+    const file2 = join(fixture2, "fresh-partial-fail.jsonl");
+    writeFileSync(
+      file2,
+      JSON.stringify({ type: "USER_INPUT", content: "Pre-existing before partial fresh watch" }) + "\n",
+    );
+
+    let injected2 = false;
+    const adapter2 = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      beforeTailerDrain: () => {
+        if (!injected2) {
+          injected2 = true;
+          appendFileSync(
+            file2,
+            JSON.stringify({ type: "USER_INPUT", content: "Partial burst 1" }) +
+              "\n" +
+              JSON.stringify({ type: "USER_INPUT", content: "Partial burst 2" }) +
+              "\n",
+          );
+        }
+      },
+    });
+    const desc2 = AntigravityTranscriptAdapter.descriptorForFile(file2);
+
+    const partial2: RawAgentEvent[] = [];
+    await expect(
+      adapter2.watch(desc2, (ev) => {
+        if (partial2.length === 1) {
+          throw new Error("synthetic fresh second-event failure");
+        }
+        partial2.push(ev);
+      }),
+    ).rejects.toThrow("synthetic fresh second-event failure");
+    expect(partial2).toHaveLength(1);
+    expect(partial2[0]).toMatchObject({ kind: "message", text: "Partial burst 1" });
+    const prefix2 = partial2[0]!.id.replace(/-1-user$/, "");
+
+    // Append a 3rd record while stopped.
+    appendFileSync(
+      file2,
+      JSON.stringify({ type: "USER_INPUT", content: "Partial burst 3 while stopped" }) + "\n",
+    );
+
+    const resumed2: RawAgentEvent[] = [];
+    const stop2 = await adapter2.watch(desc2, (ev) => resumed2.push(ev));
+    try {
+      await until(() => resumed2.length >= 2);
+      expect(resumed2.slice(0, 2)).toMatchObject([
+        { id: `${prefix2}-2-user`, kind: "message", text: "Partial burst 2" },
+        { id: `${prefix2}-3-user`, kind: "message", text: "Partial burst 3 while stopped" },
+      ]);
+
+      appendFileSync(
+        file2,
+        JSON.stringify({ type: "USER_INPUT", content: "Partial live 4 after retry" }) + "\n",
+      );
+      await until(() => resumed2.length >= 3);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(resumed2).toMatchObject([
+        { id: `${prefix2}-2-user`, kind: "message", text: "Partial burst 2" },
+        { id: `${prefix2}-3-user`, kind: "message", text: "Partial burst 3 while stopped" },
+        { id: `${prefix2}-4-user`, kind: "message", text: "Partial live 4 after retry" },
+      ]);
+    } finally {
+      stop2();
+    }
+
+    // Part 3: Fresh retry checkpoint enforces (dev, ino) pin on retry (rejects swapped file with SourceLostError).
+    const fixture3 = createFixture();
+    const file3 = join(fixture3, "fresh-swap-pin.jsonl");
+    const replacement3 = join(fixture3, "fresh-swap-replacement.jsonl");
+    writeFileSync(
+      file3,
+      JSON.stringify({ type: "USER_INPUT", content: "Initial line" }) + "\n",
+    );
+
+    let injected3 = false;
+    const adapter3 = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      beforeTailerDrain: () => {
+        if (!injected3) {
+          injected3 = true;
+          appendFileSync(
+            file3,
+            JSON.stringify({ type: "USER_INPUT", content: "Pending startup record" }) + "\n",
+          );
+        }
+      },
+    });
+    const desc3 = AntigravityTranscriptAdapter.descriptorForFile(file3);
+    await expect(
+      adapter3.watch(desc3, () => {
+        throw new Error("fail before swap");
+      }),
+    ).rejects.toThrow("fail before swap");
+
+    writeFileSync(
+      replacement3,
+      JSON.stringify({ type: "USER_INPUT", content: "Swapped inode record" }) + "\n",
+    );
+    renameSync(replacement3, file3);
+
+    const swappedEvents: RawAgentEvent[] = [];
+    await expect(adapter3.watch(desc3, (ev) => swappedEvents.push(ev))).rejects.toThrow(SourceLostError);
+    expect(swappedEvents).toEqual([]);
   });
 });

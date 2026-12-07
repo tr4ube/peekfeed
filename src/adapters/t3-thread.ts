@@ -371,6 +371,48 @@ function getItemSourceThreadId(item: T3ThreadItem): { valid: boolean; value?: st
   return { valid: true, value: sourceId ?? threadId };
 }
 
+function getEffectiveSourceThreadId(
+  item: T3ThreadItem,
+  enclosingThreadId: string | undefined,
+): { valid: boolean; value?: string } {
+  const itemSource = getItemSourceThreadId(item);
+  if (!itemSource.valid) return { valid: false };
+  return { valid: true, value: itemSource.value ?? nonEmptyString(enclosingThreadId) };
+}
+
+function isForeignSourceThread(
+  effectiveThreadId: string | undefined,
+  pageThreadId: string | undefined,
+): effectiveThreadId is string {
+  return effectiveThreadId !== undefined && effectiveThreadId !== pageThreadId;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function hasSplitSurrogateBoundary(prefix: string, nextChunk: string): boolean {
+  return (
+    prefix.length > 0 &&
+    nextChunk.length > 0 &&
+    isHighSurrogate(prefix.charCodeAt(prefix.length - 1)) &&
+    isLowSurrogate(nextChunk.charCodeAt(0))
+  );
+}
+
+function joinedUtf8ByteLength(
+  prefixText: string,
+  prefixBytes: number,
+  nextChunk: string,
+): number {
+  const chunkBytes = Buffer.byteLength(nextChunk, "utf8");
+  return prefixBytes + chunkBytes - (hasSplitSurrogateBoundary(prefixText, nextChunk) ? 2 : 0);
+}
+
 function truncateUtf8ToBytes(text: string, maxBytes: number): string {
   if (maxBytes <= 0 || text.length === 0) return "";
   // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so the prefix within maxBytes
@@ -378,7 +420,7 @@ function truncateUtf8ToBytes(text: string, maxBytes: number): string {
   let sliceEnd = Math.min(text.length, maxBytes);
   if (sliceEnd < text.length) {
     const lastCode = text.charCodeAt(sliceEnd - 1);
-    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    if (isHighSurrogate(lastCode)) {
       sliceEnd -= 1;
     }
   }
@@ -395,6 +437,16 @@ function truncateUtf8ToBytes(text: string, maxBytes: number): string {
 function capHydratedText(prefixText: string, prefixBytes: number, nextChunk?: string): string {
   const markerBytes = Buffer.byteLength(HYDRATION_TRUNCATION_MARKER, "utf8");
   const maxContentBytes = Math.max(0, MAX_HYDRATION_TOTAL_BYTES - markerBytes);
+  if (nextChunk && hasSplitSurrogateBoundary(prefixText, nextChunk)) {
+    // Joining a split surrogate pair across the boundary changes UTF-8 byte length from 3+3 to 4 (+1 net byte).
+    if (prefixBytes + 1 <= maxContentBytes) {
+      const pairPrefix = prefixText + nextChunk[0]!;
+      const pairBytes = prefixBytes + 1;
+      const chunkPrefix = truncateUtf8ToBytes(nextChunk.slice(1), maxContentBytes - pairBytes);
+      return `${pairPrefix}${chunkPrefix}${HYDRATION_TRUNCATION_MARKER}`;
+    }
+    return `${truncateUtf8ToBytes(prefixText.slice(0, -1), maxContentBytes)}${HYDRATION_TRUNCATION_MARKER}`;
+  }
   if (prefixBytes >= maxContentBytes) {
     return `${truncateUtf8ToBytes(prefixText, maxContentBytes)}${HYDRATION_TRUNCATION_MARKER}`;
   }
@@ -653,6 +705,7 @@ export interface T3DeltaCursor {
   suppressedPreShareFingerprints?: Map<string, string>;
   unresolvedFloor?: number;
   unresolvedCeiling?: number;
+  unresolvedPositions?: Set<number>;
 }
 
 interface T3DeltaOptions {
@@ -661,6 +714,12 @@ interface T3DeltaOptions {
 }
 
 type T3Update = { event: RawAgentEvent; revision: string };
+type T3DeltaEntry = {
+  key: string;
+  effectiveThreadId?: string;
+  event: RawAgentEvent;
+  revision: string;
+};
 
 const CHILD_THREAD_ERROR =
   "Refusing to read a delegated child thread because t3_thread_read marks child results as delivered. Share the parent thread instead.";
@@ -725,8 +784,11 @@ function isMutableItem(
   item: T3ThreadItem,
   options?: { requireNextTextOffset?: boolean },
 ): boolean {
+  if (!getItemSourceThreadId(item).valid) {
+    return false;
+  }
   if (isRunningItem(item)) return true;
-  if (!isHydratableItemType(item.type) || !getItemSourceThreadId(item).valid || item.textTruncated !== true) {
+  if (!isHydratableItemType(item.type) || item.textTruncated !== true) {
     return false;
   }
   if (options?.requireNextTextOffset) {
@@ -738,54 +800,59 @@ function isMutableItem(
 function selectMatchingContinuationChunk(
   original: T3ThreadItem,
   candidates: readonly T3ThreadItem[],
-  enclosingThreadId: string,
+  originalEnclosingThreadId: string | undefined,
+  continuationEnclosingThreadId: string | undefined,
 ): T3ThreadItem | undefined {
   const sameId = candidates.filter((it) => it.itemId === original.itemId);
   if (sameId.length === 0) return undefined;
 
-  const origSource = getItemSourceThreadId(original);
-  if (!origSource.valid) {
+  const origEffective = getEffectiveSourceThreadId(original, originalEnclosingThreadId);
+  if (!origEffective.valid) {
     throw new Error(CONTINUATION_SOURCE_MISMATCH_ERROR);
   }
-  const expectedEnclosing = nonEmptyString(enclosingThreadId);
 
-  let unspecifiedFallback: T3ThreadItem | undefined;
   let sawConflict = false;
-
   for (const candidate of sameId) {
-    const chunkSource = getItemSourceThreadId(candidate);
-    if (!chunkSource.valid) {
+    const chunkEffective = getEffectiveSourceThreadId(candidate, continuationEnclosingThreadId);
+    if (!chunkEffective.valid) {
       sawConflict = true;
       continue;
     }
-    if (origSource.value !== undefined) {
-      if (chunkSource.value === origSource.value) {
-        return candidate;
-      }
-      if (chunkSource.value === undefined) {
-        unspecifiedFallback ??= candidate;
-      } else {
-        sawConflict = true;
-      }
-    } else {
-      if (chunkSource.value === undefined) {
-        unspecifiedFallback ??= candidate;
-      } else if (expectedEnclosing && chunkSource.value === expectedEnclosing) {
-        return candidate;
-      } else {
-        sawConflict = true;
-      }
+    if (chunkEffective.value === origEffective.value) {
+      return candidate;
     }
+    sawConflict = true;
   }
 
   if (sawConflict) {
     throw new Error(CONTINUATION_SOURCE_MISMATCH_ERROR);
   }
-  return unspecifiedFallback;
+  return undefined;
 }
 
 function qualifyThreadId(threadId: string, id: string): string {
   return `${threadId.length}:${threadId}:${id}`;
+}
+
+function itemTrackingKey(effectiveThreadId: string | undefined, itemId: string): string {
+  return effectiveThreadId !== undefined
+    ? `t:${qualifyThreadId(effectiveThreadId, itemId)}`
+    : `u:${itemId}`;
+}
+
+function qualifyEventForThread(event: RawAgentEvent, threadId: string): RawAgentEvent {
+  if (event.kind === "subagent_event") {
+    return {
+      ...event,
+      id: qualifyThreadId(threadId, event.id),
+      childId: qualifyThreadId(threadId, event.childId),
+      parentEventId: qualifyThreadId(threadId, event.parentEventId),
+      ...(event.parentChildId !== undefined
+        ? { parentChildId: qualifyThreadId(threadId, event.parentChildId) }
+        : {}),
+    };
+  }
+  return { ...event, id: qualifyThreadId(threadId, event.id) };
 }
 
 function computeHydrationBaseFingerprint(item: T3ThreadItem): string {
@@ -810,6 +877,27 @@ function computeHydrationBaseFingerprint(item: T3ThreadItem): string {
     .digest("hex");
 }
 
+function computePreShareBaseFingerprint(item: T3ThreadItem): string {
+  const itemThreadId =
+    typeof item.threadId === "string"
+      ? item.threadId
+      : item.threadId == null
+        ? null
+        : `non-string:${typeof item.threadId}`;
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        item.type,
+        item.position,
+        item.sourceThreadId ?? null,
+        itemThreadId,
+        item.updatedAt ?? null,
+        item.text ?? "",
+      ]),
+    )
+    .digest("hex");
+}
+
 function collectPageDelta(
   page: T3ThreadReadResult,
   baseline: ReadonlyMap<string, string> | undefined,
@@ -818,10 +906,11 @@ function collectPageDelta(
   fallbackTs: number,
   skipItemIndices?: ReadonlySet<number>,
 ) {
-  const updates: T3Update[] = [];
+  const entries: T3DeltaEntry[] = [];
   const pageRevisions = new Map<string, string>();
   const truncatedItemIds: string[] = [];
   const runningItemIds: string[] = [];
+  const pageThreadId = nonEmptyString(threadId);
   let skipped = 0;
   let highWaterMark = Math.max(afterPosition, page.nextPosition ?? -1);
   let firstMutablePosition = Infinity;
@@ -833,6 +922,10 @@ function collectPageDelta(
       skipped += 1;
       continue;
     }
+    const effectiveSource = getEffectiveSourceThreadId(item, pageThreadId);
+    if (!effectiveSource.valid) {
+      continue;
+    }
     if (item.textTruncated === true) truncatedItemIds.push(item.itemId);
     if (isRunningItem(item)) {
       runningItemIds.push(item.itemId);
@@ -841,27 +934,31 @@ function collectPageDelta(
       firstMutablePosition = Math.min(firstMutablePosition, item.position);
     }
 
-    const event = parseItem(item, fallbackTs);
+    let event = parseItem(item, fallbackTs);
     if (!event) continue;
 
-    const fallbackThreadId = nonEmptyString(threadId);
-    if (fallbackThreadId) {
+    if (effectiveSource.value) {
       event.context = event.context
-        ? { ...event.context, threadId: event.context.threadId ?? fallbackThreadId }
-        : { threadId: fallbackThreadId };
+        ? { ...event.context, threadId: event.context.threadId ?? effectiveSource.value }
+        : { threadId: effectiveSource.value };
+    }
+    if (isForeignSourceThread(effectiveSource.value, pageThreadId)) {
+      event = qualifyEventForThread(event, effectiveSource.value);
     }
     // Ignore timestamps so a status-only transition with identical content is a duplicate.
     const { ts: _ts, ...content } = event;
     const revision = createHash("sha256").update(JSON.stringify(content)).digest("hex");
-    if ((pageRevisions.get(event.id) ?? baseline?.get(event.id)) === revision) {
+    const key = itemTrackingKey(effectiveSource.value, item.itemId);
+    if ((pageRevisions.get(key) ?? baseline?.get(key)) === revision) {
       skipped += 1;
     } else {
-      updates.push({ event, revision });
-      pageRevisions.set(event.id, revision);
+      entries.push({ key, effectiveThreadId: effectiveSource.value, event, revision });
+      pageRevisions.set(key, revision);
     }
   }
 
-  return { updates, skipped, highWaterMark, firstMutablePosition, truncatedItemIds, runningItemIds };
+  const updates: T3Update[] = entries.map(({ event, revision }) => ({ event, revision }));
+  return { entries, updates, skipped, highWaterMark, firstMutablePosition, truncatedItemIds, runningItemIds };
 }
 
 export const MAX_TRACKED_ITEMS_PER_THREAD = 5000;
@@ -881,60 +978,51 @@ function trimMapToMax<K, V>(map: Map<K, V>, max: number): void {
 interface UnresolvedOverflowState {
   unresolvedFloor?: number;
   unresolvedCeiling?: number;
+  unresolvedPositions?: Set<number>;
 }
 
 interface OverflowPollTracker {
-  remainingFloor: number;
-  remainingCeiling: number;
-  pendingPositions: Set<number>;
-  newOverflowFloor: number;
-  newOverflowCeiling: number;
+  remainingPositions: Set<number>;
+  newOverflowPositions: Set<number>;
 }
 
 function createOverflowPollTracker(
   mutablePositions: Map<string, number>,
   prev: UnresolvedOverflowState | undefined,
 ): OverflowPollTracker {
-  let prevFloor = prev?.unresolvedFloor ?? Infinity;
-  let prevCeiling = prev?.unresolvedCeiling ?? (Number.isFinite(prevFloor) ? prevFloor : -Infinity);
+  const remainingPositions = new Set<number>(prev?.unresolvedPositions);
+  if (prev?.unresolvedPositions === undefined) {
+    if (prev?.unresolvedFloor !== undefined && Number.isFinite(prev.unresolvedFloor)) {
+      remainingPositions.add(prev.unresolvedFloor);
+    }
+    if (prev?.unresolvedCeiling !== undefined && Number.isFinite(prev.unresolvedCeiling)) {
+      remainingPositions.add(prev.unresolvedCeiling);
+    }
+  }
   while (mutablePositions.size > MAX_TRACKED_ITEMS_PER_THREAD) {
     const oldest = mutablePositions.entries().next().value;
     if (oldest === undefined) break;
     const [key, pos] = oldest;
     mutablePositions.delete(key);
-    prevFloor = Math.min(prevFloor, pos);
-    prevCeiling = Math.max(prevCeiling, pos);
+    remainingPositions.add(pos);
+    if (remainingPositions.size > MAX_OVERFLOW_OBSERVED_POSITIONS) {
+      throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
+    }
   }
   return {
-    remainingFloor: prevFloor,
-    remainingCeiling: prevCeiling,
-    pendingPositions: new Set<number>(),
-    newOverflowFloor: Infinity,
-    newOverflowCeiling: -Infinity,
+    remainingPositions,
+    newOverflowPositions: new Set<number>(),
   };
 }
 
 function observeOverflowPosition(tracker: OverflowPollTracker, pos: number): void {
-  if (tracker.remainingFloor > tracker.remainingCeiling) return;
-  if (pos < tracker.remainingFloor || pos > tracker.remainingCeiling) return;
-  if (pos === tracker.remainingFloor) {
-    tracker.remainingFloor += 1;
-    while (
-      tracker.remainingFloor <= tracker.remainingCeiling &&
-      tracker.pendingPositions.delete(tracker.remainingFloor)
-    ) {
-      tracker.remainingFloor += 1;
-    }
-  } else if (pos === tracker.remainingCeiling) {
-    tracker.remainingCeiling -= 1;
-    while (
-      tracker.remainingFloor <= tracker.remainingCeiling &&
-      tracker.pendingPositions.delete(tracker.remainingCeiling)
-    ) {
-      tracker.remainingCeiling -= 1;
-    }
-  } else if (tracker.pendingPositions.size < MAX_OVERFLOW_OBSERVED_POSITIONS) {
-    tracker.pendingPositions.add(pos);
+  tracker.remainingPositions.delete(pos);
+}
+
+function recordOverflowPosition(tracker: OverflowPollTracker, pos: number): void {
+  tracker.newOverflowPositions.add(pos);
+  if (tracker.newOverflowPositions.size > MAX_OVERFLOW_OBSERVED_POSITIONS) {
+    throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
   }
 }
 
@@ -942,38 +1030,42 @@ function applyPageMutableItems(
   mutablePositions: Map<string, number>,
   items: readonly T3ThreadItem[],
   tracker: OverflowPollTracker,
-  completedIdsOut?: string[],
+  pageThreadId: string | undefined,
+  completedKeysOut?: string[],
   rawItemsForObservation?: readonly T3ThreadItem[],
   options?: { requireNextTextOffset?: boolean },
 ): void {
   for (const item of rawItemsForObservation ?? items) {
+    if (!getItemSourceThreadId(item).valid) continue;
     observeOverflowPosition(tracker, item.position);
   }
 
-  // Last occurrence per itemId wins; process terminal deletions first so freed slots
-  // can absorb previously overflowed mutable items in the same page.
-  const latestByItem = new Map<string, { position: number; mutable: boolean }>();
+  // Last occurrence per (effectiveThreadId, itemId) wins; process terminal deletions first so
+  // freed slots can absorb previously overflowed mutable items in the same page.
+  const latestByKey = new Map<string, { position: number; mutable: boolean }>();
   for (const item of items) {
-    latestByItem.set(item.itemId, { position: item.position, mutable: isMutableItem(item, options) });
+    const eff = getEffectiveSourceThreadId(item, pageThreadId);
+    if (!eff.valid) continue;
+    const key = itemTrackingKey(eff.value, item.itemId);
+    latestByKey.set(key, { position: item.position, mutable: isMutableItem(item, options) });
   }
 
-  for (const [itemId, entry] of latestByItem) {
+  for (const [key, entry] of latestByKey) {
     if (!entry.mutable) {
-      mutablePositions.delete(itemId);
-      if (completedIdsOut) {
-        completedIdsOut.push(itemId);
+      mutablePositions.delete(key);
+      if (completedKeysOut) {
+        completedKeysOut.push(key);
       }
     }
   }
 
-  for (const [itemId, entry] of latestByItem) {
+  for (const [key, entry] of latestByKey) {
     if (!entry.mutable) continue;
-    if (mutablePositions.has(itemId) || mutablePositions.size < MAX_TRACKED_ITEMS_PER_THREAD) {
-      mutablePositions.delete(itemId);
-      mutablePositions.set(itemId, entry.position);
+    if (mutablePositions.has(key) || mutablePositions.size < MAX_TRACKED_ITEMS_PER_THREAD) {
+      mutablePositions.delete(key);
+      mutablePositions.set(key, entry.position);
     } else {
-      tracker.newOverflowFloor = Math.min(tracker.newOverflowFloor, entry.position);
-      tracker.newOverflowCeiling = Math.max(tracker.newOverflowCeiling, entry.position);
+      recordOverflowPosition(tracker, entry.position);
     }
   }
 }
@@ -987,29 +1079,32 @@ function finalizeOverflowPoll(
     if (oldest === undefined) break;
     const [key, pos] = oldest;
     mutablePositions.delete(key);
-    tracker.newOverflowFloor = Math.min(tracker.newOverflowFloor, pos);
-    tracker.newOverflowCeiling = Math.max(tracker.newOverflowCeiling, pos);
+    recordOverflowPosition(tracker, pos);
   }
 
-  let nextFloor: number;
-  let nextCeiling: number;
+  const merged = new Set<number>(tracker.remainingPositions);
+  for (const pos of tracker.newOverflowPositions) {
+    merged.add(pos);
+    if (merged.size > MAX_OVERFLOW_OBSERVED_POSITIONS) {
+      throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
+    }
+  }
 
-  if (tracker.remainingFloor <= tracker.remainingCeiling) {
-    // At least one integer position in [remainingFloor, remainingCeiling] was not observed.
-    nextFloor = Math.min(tracker.remainingFloor, tracker.newOverflowFloor);
-    nextCeiling = Math.max(tracker.remainingCeiling, tracker.newOverflowCeiling);
-  } else {
-    // The previously overflowed range was contiguously covered: every position in it has
-    // either completed, been admitted into mutablePositions, or re-overflowed.
-    nextFloor = tracker.newOverflowFloor;
-    nextCeiling = tracker.newOverflowCeiling;
+  if (merged.size === 0) {
+    return {};
+  }
+
+  let nextFloor = Infinity;
+  let nextCeiling = -Infinity;
+  for (const pos of merged) {
+    if (pos < nextFloor) nextFloor = pos;
+    if (pos > nextCeiling) nextCeiling = pos;
   }
 
   return {
-    ...(Number.isFinite(nextFloor) ? { unresolvedFloor: nextFloor } : {}),
-    ...(Number.isFinite(nextCeiling) && nextCeiling !== nextFloor
-      ? { unresolvedCeiling: nextCeiling }
-      : {}),
+    unresolvedFloor: nextFloor,
+    ...(nextCeiling !== nextFloor ? { unresolvedCeiling: nextCeiling } : {}),
+    unresolvedPositions: merged,
   };
 }
 
@@ -1017,12 +1112,15 @@ function computeTrackerFirstMutable(
   mutablePositions: ReadonlyMap<string, number>,
   tracker: OverflowPollTracker,
 ): number {
-  let first =
-    tracker.remainingFloor <= tracker.remainingCeiling
-      ? Math.min(tracker.remainingFloor, tracker.newOverflowFloor)
-      : tracker.newOverflowFloor;
+  let first = Infinity;
+  for (const pos of tracker.remainingPositions) {
+    if (pos < first) first = pos;
+  }
+  for (const pos of tracker.newOverflowPositions) {
+    if (pos < first) first = pos;
+  }
   for (const pos of mutablePositions.values()) {
-    first = Math.min(first, pos);
+    if (pos < first) first = pos;
   }
   return first;
 }
@@ -1112,31 +1210,34 @@ export function reduceT3ThreadPage(
   options?: T3DeltaOptions,
 ) {
   assertShareableThread(page, options);
-  const threadId = options?.threadId ?? page.thread?.threadId ?? page.threadId;
-  const { highWaterMark, firstMutablePosition: _pageFirstMutable, ...delta } = collectPageDelta(
-    page, cursor?.baseline, cursor?.afterPosition ?? -1, threadId, 0,
+  const pageThreadId = nonEmptyString(options?.threadId ?? page.thread?.threadId ?? page.threadId);
+  const { entries, highWaterMark, firstMutablePosition: _pageFirstMutable, ...delta } = collectPageDelta(
+    page, cursor?.baseline, cursor?.afterPosition ?? -1, pageThreadId, 0,
   );
   const baseline = new Map(cursor?.baseline);
   const positions = new Map(cursor?.positions);
   const mutablePositions = new Map(cursor?.mutablePositions);
   const pagePositions = new Map<string, number>();
   for (const item of page.items) {
-    pagePositions.set(item.itemId, item.position);
-    if (baseline.has(item.itemId)) {
-      positions.delete(item.itemId);
-      positions.set(item.itemId, item.position);
+    const eff = getEffectiveSourceThreadId(item, pageThreadId);
+    if (!eff.valid) continue;
+    const key = itemTrackingKey(eff.value, item.itemId);
+    pagePositions.set(key, item.position);
+    if (baseline.has(key)) {
+      positions.delete(key);
+      positions.set(key, item.position);
     }
   }
   const overflowTracker = createOverflowPollTracker(mutablePositions, cursor);
-  applyPageMutableItems(mutablePositions, page.items, overflowTracker);
+  applyPageMutableItems(mutablePositions, page.items, overflowTracker, pageThreadId);
   const overflow = finalizeOverflowPoll(mutablePositions, overflowTracker);
-  for (const { event, revision } of delta.updates) {
-    baseline.delete(event.id);
-    baseline.set(event.id, revision);
-    const pos = pagePositions.get(event.id);
+  for (const { key, revision } of entries) {
+    baseline.delete(key);
+    baseline.set(key, revision);
+    const pos = pagePositions.get(key);
     if (pos !== undefined) {
-      positions.delete(event.id);
-      positions.set(event.id, pos);
+      positions.delete(key);
+      positions.set(key, pos);
     }
   }
   let firstMutablePosition = overflow.unresolvedFloor ?? Infinity;
@@ -1210,17 +1311,26 @@ export class T3IngestState {
       prunedThroughPosition: -1,
     };
 
-    // Ignore stale mutable (running/pending) retries of items already seen completed,
-    // and ignore already-settled items behind prunedThroughPosition whose revisions
-    // were evicted to keep the settled deduplication window bounded.
+    // Validate item thread identity BEFORE mutating per-item state, ignore stale mutable
+    // retries of items already seen completed, and ignore already-settled items behind
+    // prunedThroughPosition whose revisions were evicted to keep the settled window bounded.
     let staleSkipped = 0;
+    let rawHighWaterMark = Math.max(state.highWaterMark, page.nextPosition ?? -1);
+    const validItems: T3ThreadItem[] = [];
     const filteredItems: T3ThreadItem[] = [];
     for (const item of page.items) {
-      if (isMutableItem(item) && state.completedIds.has(item.itemId)) {
+      rawHighWaterMark = Math.max(rawHighWaterMark, item.position);
+      const eff = getEffectiveSourceThreadId(item, threadId);
+      if (!eff.valid) {
+        continue;
+      }
+      validItems.push(item);
+      const key = itemTrackingKey(eff.value, item.itemId);
+      if (isMutableItem(item) && state.completedIds.has(key)) {
         staleSkipped += 1;
         continue;
       }
-      if (!state.baseline.has(item.itemId) && item.position <= state.prunedThroughPosition) {
+      if (!state.baseline.has(key) && item.position <= state.prunedThroughPosition) {
         staleSkipped += 1;
         continue;
       }
@@ -1228,28 +1338,32 @@ export class T3IngestState {
     }
 
     const filteredPage: T3ThreadReadResult =
-      staleSkipped > 0 ? { ...page, items: filteredItems } : page;
+      filteredItems.length !== page.items.length ? { ...page, items: filteredItems } : page;
     const delta = collectPageDelta(filteredPage, state.baseline, state.highWaterMark, threadId, Date.now());
-    const nextHighWaterMark = Math.max(state.highWaterMark, delta.highWaterMark);
+    const nextHighWaterMark = Math.max(rawHighWaterMark, delta.highWaterMark);
 
     const pagePositions = new Map<string, number>();
     const stagedPositionUpdates = new Map<string, number>();
     for (const item of filteredItems) {
-      pagePositions.set(item.itemId, item.position);
-      if (state.baseline.has(item.itemId)) {
-        stagedPositionUpdates.set(item.itemId, item.position);
+      const eff = getEffectiveSourceThreadId(item, threadId);
+      if (!eff.valid) continue;
+      const key = itemTrackingKey(eff.value, item.itemId);
+      pagePositions.set(key, item.position);
+      if (state.baseline.has(key)) {
+        stagedPositionUpdates.set(key, item.position);
       }
     }
 
     const nextRunningPositions = new Map(state.runningPositions);
-    const newlyCompletedIds: string[] = [];
+    const newlyCompletedKeys: string[] = [];
     const overflowTracker = createOverflowPollTracker(nextRunningPositions, state);
     applyPageMutableItems(
       nextRunningPositions,
       filteredItems,
       overflowTracker,
-      newlyCompletedIds,
-      page.items,
+      threadId,
+      newlyCompletedKeys,
+      validItems,
     );
     const overflow = finalizeOverflowPoll(nextRunningPositions, overflowTracker);
 
@@ -1261,28 +1375,19 @@ export class T3IngestState {
     const stagedBaselineUpdates = new Map<string, string>();
     const updates: RawAgentEvent[] = [];
     const namespaceIds = !options?.threadId;
-    for (const { event, revision } of delta.updates) {
-      stagedBaselineUpdates.set(event.id, revision);
-      const pos = pagePositions.get(event.id);
+    for (const { key, effectiveThreadId, event, revision } of delta.entries) {
+      stagedBaselineUpdates.set(key, revision);
+      const pos = pagePositions.get(key);
       if (pos !== undefined) {
-        stagedPositionUpdates.set(event.id, pos);
+        stagedPositionUpdates.set(key, pos);
       }
       // Namespace event and subagent IDs in unpinned multi-thread push mode with an injective
       // length-prefixed encoding so distinct (threadId, id) pairs can never collide.
-      if (!namespaceIds) {
+      // Foreign-source items were already qualified with their own effectiveThreadId in collectPageDelta.
+      if (!namespaceIds || isForeignSourceThread(effectiveThreadId, threadId)) {
         updates.push(event);
-      } else if (event.kind === "subagent_event") {
-        updates.push({
-          ...event,
-          id: qualifyThreadId(threadId, event.id),
-          childId: qualifyThreadId(threadId, event.childId),
-          parentEventId: qualifyThreadId(threadId, event.parentEventId),
-          ...(event.parentChildId !== undefined
-            ? { parentChildId: qualifyThreadId(threadId, event.parentChildId) }
-            : {}),
-        });
       } else {
-        updates.push({ ...event, id: qualifyThreadId(threadId, event.id) });
+        updates.push(qualifyEventForThread(event, threadId));
       }
     }
 
@@ -1321,9 +1426,10 @@ export class T3IngestState {
     state.runningPositions = nextRunningPositions;
     state.unresolvedFloor = overflow.unresolvedFloor;
     state.unresolvedCeiling = overflow.unresolvedCeiling;
-    for (const id of newlyCompletedIds) {
-      state.completedIds.delete(id);
-      state.completedIds.add(id);
+    state.unresolvedPositions = overflow.unresolvedPositions;
+    for (const key of newlyCompletedKeys) {
+      state.completedIds.delete(key);
+      state.completedIds.add(key);
     }
     trimSetToMax(state.completedIds, MAX_TRACKED_ITEMS_PER_THREAD);
     for (const [id, pos] of stagedPositionUpdates) {
@@ -1426,6 +1532,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
 
   private async hydrateTruncatedText(
     item: T3ThreadItem,
+    trackingKey: string,
+    pageThreadId: string | undefined,
     hydrations: Map<string, T3HydrationProgress>,
     hydratedFingerprints: Map<string, string>,
     cappedHydrationFingerprints: Map<string, string>,
@@ -1433,14 +1541,14 @@ export class T3ThreadAdapter implements PublisherAdapter {
     signal?: AbortSignal,
   ): Promise<T3ThreadItem> {
     if (!isHydratableTruncatedItem(item)) {
-      hydrations.delete(item.itemId);
+      hydrations.delete(trackingKey);
       return item;
     }
 
     const baseText = item.text ?? "";
     const baseOffset = item.nextTextOffset!;
 
-    const existing = hydrations.get(item.itemId);
+    const existing = hydrations.get(trackingKey);
     let fullText: string;
     let offset: number;
     let byteLength: number;
@@ -1454,7 +1562,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
       offset = existing.nextTextOffset;
       byteLength = existing.byteLength;
     } else {
-      hydrations.delete(item.itemId);
+      hydrations.delete(trackingKey);
       fullText = baseText;
       offset = baseOffset;
       byteLength = Buffer.byteLength(baseText, "utf8");
@@ -1462,14 +1570,14 @@ export class T3ThreadAdapter implements PublisherAdapter {
 
     const finishCapped = (nextChunk?: string): T3ThreadItem => {
       const cappedText = capHydratedText(fullText, byteLength, nextChunk);
-      hydrations.delete(item.itemId);
-      hydratedFingerprints.delete(item.itemId);
-      cappedHydrationFingerprints.delete(item.itemId);
-      cappedHydrationFingerprints.set(item.itemId, baseFingerprint);
+      hydrations.delete(trackingKey);
+      hydratedFingerprints.delete(trackingKey);
+      cappedHydrationFingerprints.delete(trackingKey);
+      cappedHydrationFingerprints.set(trackingKey, baseFingerprint);
       return { ...item, text: cappedText, textTruncated: true, nextTextOffset: null };
     };
 
-    if (byteLength >= MAX_HYDRATION_TOTAL_BYTES) {
+    if (byteLength > MAX_HYDRATION_TOTAL_BYTES) {
       return finishCapped();
     }
 
@@ -1488,9 +1596,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
         signal,
       ));
       assertShareableThread(cont, this.options);
-      const chunkItem = selectMatchingContinuationChunk(item, cont.items, this.options.threadId);
+      const contThreadId = nonEmptyString(cont.thread?.threadId ?? cont.threadId ?? this.options.threadId);
+      const chunkItem = selectMatchingContinuationChunk(item, cont.items, pageThreadId, contThreadId);
       if (!chunkItem || typeof chunkItem.text !== "string") {
-        this.saveHydrationProgress(hydrations, item.itemId, baseFingerprint, baseOffset, fullText, offset, byteLength);
+        this.saveHydrationProgress(hydrations, trackingKey, baseFingerprint, baseOffset, fullText, offset, byteLength);
         return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
       }
 
@@ -1502,33 +1611,33 @@ export class T3ThreadAdapter implements PublisherAdapter {
           !Number.isSafeInteger(chunkItem.nextTextOffset) ||
           chunkItem.nextTextOffset <= offset
         ) {
-          this.saveHydrationProgress(hydrations, item.itemId, baseFingerprint, baseOffset, fullText, offset, byteLength);
+          this.saveHydrationProgress(hydrations, trackingKey, baseFingerprint, baseOffset, fullText, offset, byteLength);
           return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
         }
       }
 
-      const chunkBytes = Buffer.byteLength(chunkItem.text, "utf8");
+      const nextByteLength = joinedUtf8ByteLength(fullText, byteLength, chunkItem.text);
       if (
-        byteLength + chunkBytes > MAX_HYDRATION_TOTAL_BYTES ||
-        (byteLength + chunkBytes === MAX_HYDRATION_TOTAL_BYTES && chunkItem.textTruncated)
+        nextByteLength > MAX_HYDRATION_TOTAL_BYTES ||
+        (nextByteLength === MAX_HYDRATION_TOTAL_BYTES && chunkItem.textTruncated)
       ) {
         return finishCapped(chunkItem.text);
       }
 
       fullText += chunkItem.text;
-      byteLength += chunkBytes;
+      byteLength = nextByteLength;
 
       if (!chunkItem.textTruncated) {
-        hydrations.delete(item.itemId);
-        cappedHydrationFingerprints.delete(item.itemId);
-        hydratedFingerprints.delete(item.itemId);
-        hydratedFingerprints.set(item.itemId, baseFingerprint);
+        hydrations.delete(trackingKey);
+        cappedHydrationFingerprints.delete(trackingKey);
+        hydratedFingerprints.delete(trackingKey);
+        hydratedFingerprints.set(trackingKey, baseFingerprint);
         return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
       }
       offset = chunkItem.nextTextOffset!;
     }
 
-    this.saveHydrationProgress(hydrations, item.itemId, baseFingerprint, baseOffset, fullText, offset, byteLength);
+    this.saveHydrationProgress(hydrations, trackingKey, baseFingerprint, baseOffset, fullText, offset, byteLength);
     return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
   }
 
@@ -1554,7 +1663,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
       if (signal?.aborted) throw new Error("T3 thread read aborted");
       const page = unwrapT3ThreadRead(await this.fetcher({ threadId, environmentId, afterPosition }, signal));
       assertShareableThread(page, this.options);
+      const pageThreadId = nonEmptyString(page.thread?.threadId ?? page.threadId ?? threadId);
 
+      highWaterMark = Math.max(highWaterMark, page.nextPosition ?? -1);
+      const validRawItems: T3ThreadItem[] = [];
       const items: T3ThreadItem[] = [];
       const skipDeltaIndices = new Set<number>();
       const suppressedOnThisPage = new Set<string>();
@@ -1562,46 +1674,78 @@ export class T3ThreadAdapter implements PublisherAdapter {
       const pageNow = Date.now();
       for (let idx = 0; idx < page.items.length; idx += 1) {
         const item = page.items[idx]!;
-        pagePositions.set(item.itemId, item.position);
+        highWaterMark = Math.max(highWaterMark, item.position);
+        const eff = getEffectiveSourceThreadId(item, pageThreadId);
+        if (!eff.valid) {
+          continue;
+        }
+        validRawItems.push(item);
+        const key = itemTrackingKey(eff.value, item.itemId);
+        const outIdx = items.length;
+        pagePositions.set(key, item.position);
         if (
-          baseline.has(item.itemId) ||
-          mutablePositions.has(item.itemId) ||
-          hydrations.has(item.itemId) ||
-          hydratedFingerprints.has(item.itemId) ||
-          cappedHydrationFingerprints.has(item.itemId) ||
-          suppressedPreShareFingerprints.has(item.itemId)
+          baseline.has(key) ||
+          mutablePositions.has(key) ||
+          hydrations.has(key) ||
+          hydratedFingerprints.has(key) ||
+          cappedHydrationFingerprints.has(key) ||
+          suppressedPreShareFingerprints.has(key)
         ) {
-          positions.delete(item.itemId);
-          positions.set(item.itemId, item.position);
+          positions.delete(key);
+          positions.set(key, item.position);
         }
         if (isRunningItem(item)) {
-          hydrations.delete(item.itemId);
-          hydratedFingerprints.delete(item.itemId);
-          cappedHydrationFingerprints.delete(item.itemId);
-          suppressedPreShareFingerprints.delete(item.itemId);
-          suppressedOnThisPage.delete(item.itemId);
+          hydrations.delete(key);
+          hydratedFingerprints.delete(key);
+          cappedHydrationFingerprints.delete(key);
+          if (isHydratableItemType(item.type)) {
+            const preShareFingerprint = computePreShareBaseFingerprint(item);
+            let isSuppressedPreShare = suppressedPreShareFingerprints.get(key) === preShareFingerprint;
+            if (!isSuppressedPreShare) {
+              suppressedPreShareFingerprints.delete(key);
+              if (options?.suppressPreShare) {
+                const parsedTs = Date.parse(item.updatedAt ?? "");
+                const itemTs = Number.isFinite(parsedTs) ? parsedTs : pageNow;
+                if (options.sinceTs === undefined || itemTs < options.sinceTs) {
+                  isSuppressedPreShare = true;
+                  suppressedPreShareFingerprints.set(key, preShareFingerprint);
+                }
+              }
+            }
+            if (isSuppressedPreShare) {
+              suppressedOnThisPage.add(key);
+              positions.delete(key);
+              positions.set(key, item.position);
+            } else {
+              suppressedOnThisPage.delete(key);
+            }
+          } else {
+            suppressedPreShareFingerprints.delete(key);
+            suppressedOnThisPage.delete(key);
+          }
           items.push(item);
         } else if (isHydratableTruncatedItem(item)) {
           const baseFingerprint = computeHydrationBaseFingerprint(item);
-          const alreadyHydrated = hydratedFingerprints.get(item.itemId) === baseFingerprint;
+          const preShareFingerprint = computePreShareBaseFingerprint(item);
+          const alreadyHydrated = hydratedFingerprints.get(key) === baseFingerprint;
           const alreadyCapped =
-            !alreadyHydrated && cappedHydrationFingerprints.get(item.itemId) === baseFingerprint;
+            !alreadyHydrated && cappedHydrationFingerprints.get(key) === baseFingerprint;
           if (alreadyHydrated || alreadyCapped) {
             // Already settled (fully hydrated or capped at MAX_HYDRATION_TOTAL_BYTES) for this
             // exact base item: avoid restarting hydration or emitting a shorter baseText when an
             // earlier running item pins the cursor.
-            hydrations.delete(item.itemId);
-            suppressedPreShareFingerprints.delete(item.itemId);
-            positions.delete(item.itemId);
-            positions.set(item.itemId, item.position);
-            skipDeltaIndices.add(idx);
+            hydrations.delete(key);
+            suppressedPreShareFingerprints.delete(key);
+            positions.delete(key);
+            positions.set(key, item.position);
+            skipDeltaIndices.add(outIdx);
             items.push({ ...item, textTruncated: alreadyCapped, nextTextOffset: null });
           } else {
-            hydratedFingerprints.delete(item.itemId);
-            cappedHydrationFingerprints.delete(item.itemId);
-            let isSuppressedPreShare = suppressedPreShareFingerprints.get(item.itemId) === baseFingerprint;
+            hydratedFingerprints.delete(key);
+            cappedHydrationFingerprints.delete(key);
+            let isSuppressedPreShare = suppressedPreShareFingerprints.get(key) === preShareFingerprint;
             if (!isSuppressedPreShare) {
-              suppressedPreShareFingerprints.delete(item.itemId);
+              suppressedPreShareFingerprints.delete(key);
               if (options?.suppressPreShare) {
                 const parsedTs = Date.parse(item.updatedAt ?? "");
                 const itemTs = Number.isFinite(parsedTs) ? parsedTs : pageNow;
@@ -1612,6 +1756,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
             }
             const hydrated = await this.hydrateTruncatedText(
               item,
+              key,
+              pageThreadId,
               hydrations,
               hydratedFingerprints,
               cappedHydrationFingerprints,
@@ -1619,38 +1765,38 @@ export class T3ThreadAdapter implements PublisherAdapter {
               signal,
             );
             if (isSuppressedPreShare) {
-              suppressedOnThisPage.add(item.itemId);
+              suppressedOnThisPage.add(key);
               if (
-                hydratedFingerprints.get(item.itemId) === baseFingerprint ||
-                cappedHydrationFingerprints.get(item.itemId) === baseFingerprint
+                hydratedFingerprints.get(key) === baseFingerprint ||
+                cappedHydrationFingerprints.get(key) === baseFingerprint
               ) {
                 // Hydration settled; fingerprint + baseline now suppress future polls.
-                suppressedPreShareFingerprints.delete(item.itemId);
+                suppressedPreShareFingerprints.delete(key);
               } else {
                 // Hydration spans another poll; remember suppression so finishing later never emits pre-share history.
-                suppressedPreShareFingerprints.delete(item.itemId);
-                suppressedPreShareFingerprints.set(item.itemId, baseFingerprint);
+                suppressedPreShareFingerprints.delete(key);
+                suppressedPreShareFingerprints.set(key, preShareFingerprint);
               }
             } else {
-              suppressedOnThisPage.delete(item.itemId);
+              suppressedOnThisPage.delete(key);
             }
             if (
-              hydrations.has(item.itemId) ||
-              hydratedFingerprints.has(item.itemId) ||
-              cappedHydrationFingerprints.has(item.itemId) ||
-              suppressedPreShareFingerprints.has(item.itemId)
+              hydrations.has(key) ||
+              hydratedFingerprints.has(key) ||
+              cappedHydrationFingerprints.has(key) ||
+              suppressedPreShareFingerprints.has(key)
             ) {
-              positions.delete(item.itemId);
-              positions.set(item.itemId, item.position);
+              positions.delete(key);
+              positions.set(key, item.position);
             }
             items.push(hydrated);
           }
         } else {
-          hydrations.delete(item.itemId);
-          hydratedFingerprints.delete(item.itemId);
-          cappedHydrationFingerprints.delete(item.itemId);
-          suppressedPreShareFingerprints.delete(item.itemId);
-          suppressedOnThisPage.delete(item.itemId);
+          hydrations.delete(key);
+          hydratedFingerprints.delete(key);
+          cappedHydrationFingerprints.delete(key);
+          suppressedPreShareFingerprints.delete(key);
+          suppressedOnThisPage.delete(key);
           items.push(item);
         }
       }
@@ -1658,8 +1804,9 @@ export class T3ThreadAdapter implements PublisherAdapter {
         mutablePositions,
         items,
         overflowTracker,
+        pageThreadId,
         undefined,
-        page.items,
+        validRawItems,
         { requireNextTextOffset: true },
       );
       for (const [id, pos] of mutablePositions) {
@@ -1670,21 +1817,21 @@ export class T3ThreadAdapter implements PublisherAdapter {
         { ...page, items },
         baseline,
         afterPosition,
-        threadId,
+        pageThreadId,
         pageNow,
         skipDeltaIndices.size > 0 ? skipDeltaIndices : undefined,
       );
       highWaterMark = Math.max(highWaterMark, delta.highWaterMark);
-      for (const update of delta.updates) {
-        if (!suppressedOnThisPage.has(update.event.id)) {
-          updates.set(update.event.id, update);
+      for (const { key, event, revision } of delta.entries) {
+        if (!suppressedOnThisPage.has(key)) {
+          updates.set(key, { event, revision });
         }
-        baseline.delete(update.event.id);
-        baseline.set(update.event.id, update.revision);
-        const pos = pagePositions.get(update.event.id);
+        baseline.delete(key);
+        baseline.set(key, revision);
+        const pos = pagePositions.get(key);
         if (pos !== undefined) {
-          positions.delete(update.event.id);
-          positions.set(update.event.id, pos);
+          positions.delete(key);
+          positions.set(key, pos);
         }
       }
 
@@ -1800,7 +1947,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           const events = emittedEntries.map(([, { event }]) => event);
           const revisionKeys =
             emittedEntries.length > 0
-              ? Object.fromEntries(emittedEntries.map(([id, { revision }]) => [id, revision]))
+              ? Object.fromEntries(emittedEntries.map(([, { event, revision }]) => [event.id, revision]))
               : undefined;
 
           if (!settledInitial) {
