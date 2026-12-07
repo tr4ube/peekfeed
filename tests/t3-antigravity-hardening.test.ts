@@ -20637,4 +20637,216 @@ describe("Antigravity transcript adapter hardening", () => {
       }
     }
   });
+
+  test("Astra PR25 Review Follow-up 4 (High): multiline redaction preserves first-line boundary without pulling hidden line 2+ text into subagent summary", () => {
+    const multilineSecret = "amber valley\ncreek token";
+    const spoofSecret = "[REDACTED:ENV] synthFrag\nsynthTail";
+    const thread = { threadId: "synthetic-multiline-boundary" };
+
+    // 1. Bare multiline secret followed by hidden line-2 text.
+    const bareItem = threadItem(1, {
+      itemId: "sub-ml-bare",
+      type: "subagent",
+      subagentId: "node:ml-bare",
+      runId: "run:ml",
+      title: "Bare Multiline Worker",
+      status: "completed",
+      text: "amber valley\ncreek token private follow-up",
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:20:00.000Z",
+    });
+
+    // 2. Prefixed multiline secret followed by hidden line-2 text.
+    const prefixedItem = threadItem(2, {
+      itemId: "sub-ml-prefix",
+      type: "subagent",
+      subagentId: "node:ml-prefix",
+      runId: "run:ml",
+      title: "Prefixed Multiline Worker",
+      status: "completed",
+      text: "Step: amber valley\ncreek token private follow-up",
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:20:01.000Z",
+    });
+
+    // 3. Earlier single-line secret + multiline crossing secret on line 1.
+    const multiTokenItem = threadItem(3, {
+      itemId: "sub-ml-multi-token",
+      type: "subagent",
+      subagentId: "node:ml-multi-token",
+      runId: "run:ml",
+      title: "Multi-token Worker",
+      status: "completed",
+      text: "Run sk-proj-1234567890abcdef1234 then amber valley\ncreek token private follow-up",
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:20:02.000Z",
+    });
+
+    // 4. Multiline PEM private key crossing line 1 -> line 3 followed by hidden line-3 text.
+    const pemItem = threadItem(4, {
+      itemId: "sub-ml-pem",
+      type: "subagent",
+      subagentId: "node:ml-pem",
+      runId: "run:ml",
+      title: "PEM Worker",
+      status: "completed",
+      text: "Key: -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY----- private follow-up",
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:20:03.000Z",
+    });
+
+    // 5. Multiline JSON secret field crossing line 1 -> line 2 followed by hidden line-2 text.
+    const jsonSecretItem = threadItem(5, {
+      itemId: "sub-ml-json",
+      type: "subagent",
+      subagentId: "node:ml-json",
+      runId: "run:ml",
+      title: "JSON Secret Worker",
+      status: "completed",
+      text: "{\"password\": \"part1\npart2\"} private follow-up",
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:20:04.000Z",
+    });
+
+    // 6. Adversarial placeholder-prefix spoofing: must fail closed (never leak synthFrag or private follow-up).
+    const spoofItem = threadItem(6, {
+      itemId: "sub-ml-spoof",
+      type: "subagent",
+      subagentId: "node:ml-spoof",
+      runId: "run:ml",
+      title: "Spoof Guard Worker",
+      status: "completed",
+      text: "[REDACTED:ENV] synthFrag\nsynthTail synthFrag private follow-up",
+      textTruncated: false,
+      nextTextOffset: null,
+      updatedAt: "2026-12-08T01:20:05.000Z",
+    });
+
+    const ingest = new T3IngestState();
+    const session = new SharedStreamSession({
+      title: "Subagent multiline boundary hardening",
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeSubagentLogs: false },
+      envLiterals: [multilineSecret, spoofSecret],
+    });
+
+    const page = ingest.ingestPage(
+      {
+        thread,
+        items: [bareItem, prefixedItem, multiTokenItem, pemItem, jsonSecretItem, spoofItem],
+        hasMore: false,
+        nextPosition: 6,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page.updates).toHaveLength(6);
+    for (const ev of page.updates) {
+      session.ingest(ev);
+    }
+
+    const projected = session.getHostPreviewEvents();
+    const subagentStatus = session.getHostPreviewStatus().subagents;
+    const serialized = JSON.stringify({ events: projected, subagents: subagentStatus });
+
+    expect(serialized).not.toContain("amber valley");
+    expect(serialized).not.toContain("creek token");
+    expect(serialized).not.toContain("private follow-up");
+    expect(serialized).not.toContain("MIIEowIBAAKCAQEA");
+    expect(serialized).not.toContain("part1");
+    expect(serialized).not.toContain("part2");
+    expect(serialized).not.toContain("synthFrag");
+    expect(serialized).not.toContain("synthTail");
+
+    const byId = new Map(projected.map((ev) => [ev.id, ev]));
+
+    const bareEv = byId.get("sub-ml-bare");
+    expect(bareEv?.kind).toBe("subagent_summary");
+    if (bareEv?.kind === "subagent_summary") {
+      expect(bareEv.payload.logsHidden).toBe(true);
+      expect(bareEv.payload.transcript).toBeUndefined();
+      expect(bareEv.payload.summary).toBe("[REDACTED:ENV]");
+      expect(bareEv.redactions.categories).toContain("env_literal");
+    }
+
+    const prefixedEv = byId.get("sub-ml-prefix");
+    expect(prefixedEv?.kind).toBe("subagent_summary");
+    if (prefixedEv?.kind === "subagent_summary") {
+      expect(prefixedEv.payload.logsHidden).toBe(true);
+      expect(prefixedEv.payload.transcript).toBeUndefined();
+      expect(prefixedEv.payload.summary).toBe("Step: [REDACTED:ENV]");
+      expect(prefixedEv.redactions.categories).toContain("env_literal");
+    }
+
+    const multiTokenEv = byId.get("sub-ml-multi-token");
+    expect(multiTokenEv?.kind).toBe("subagent_summary");
+    if (multiTokenEv?.kind === "subagent_summary") {
+      expect(multiTokenEv.payload.summary).toBe("Run [REDACTED:API_KEY] then [REDACTED:ENV]");
+      expect(multiTokenEv.redactions.categories).toContain("api_key");
+      expect(multiTokenEv.redactions.categories).toContain("env_literal");
+    }
+
+    const pemEv = byId.get("sub-ml-pem");
+    expect(pemEv?.kind).toBe("subagent_summary");
+    if (pemEv?.kind === "subagent_summary") {
+      expect(pemEv.payload.summary).toBe("Key: [REDACTED:PRIVATE_KEY]");
+      expect(pemEv.redactions.categories).toContain("private_key");
+    }
+
+    const jsonEv = byId.get("sub-ml-json");
+    expect(jsonEv?.kind).toBe("subagent_summary");
+    if (jsonEv?.kind === "subagent_summary") {
+      expect(jsonEv.payload.summary).toBe("{\"password\": \"[REDACTED:SECRET]");
+      expect(jsonEv.redactions.categories).toContain("secret_field");
+    }
+
+    const spoofEv = byId.get("sub-ml-spoof");
+    expect(spoofEv?.kind).toBe("subagent_summary");
+    if (spoofEv?.kind === "subagent_summary") {
+      expect(spoofEv.payload.summary).toBeUndefined();
+    }
+
+    // Direct RedactionPipeline.project check as well (bare + prefixed).
+    const pipeline = new RedactionPipeline({ envLiterals: [multilineSecret] });
+    for (const [rawSummary, rawTranscript, expectedSummary] of [
+      ["amber valley", "amber valley\ncreek token private follow-up", "[REDACTED:ENV]"],
+      ["Step: amber valley", "Step: amber valley\ncreek token private follow-up", "Step: [REDACTED:ENV]"],
+    ] as const) {
+      const res = pipeline.project(
+        {
+          id: "direct-ml-1",
+          ts: "2026-12-08T01:20:10.000Z",
+          kind: "subagent_event",
+          parentEventId: "parent-1",
+          childId: "child-1",
+          title: "Direct Worker",
+          status: "done",
+          summary: rawSummary,
+          rawTranscript,
+        },
+        1,
+        {
+          level: "activity_plus_chat",
+          includeSubagentLogs: false,
+          includeRawStdout: false,
+          includeRawFileContent: false,
+          redactPii: true,
+          attachmentPolicy: "metadata_only",
+        },
+      );
+      expect(res.status).toBe("emitted");
+      if (res.status === "emitted" && res.event.kind === "subagent_summary") {
+        expect(res.event.payload.summary).toBe(expectedSummary);
+        expect(res.event.payload.transcript).toBeUndefined();
+        expect(JSON.stringify(res.event)).not.toContain("amber valley");
+        expect(JSON.stringify(res.event)).not.toContain("creek token");
+        expect(JSON.stringify(res.event)).not.toContain("private follow-up");
+      }
+    }
+  });
 });

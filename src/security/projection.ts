@@ -60,9 +60,35 @@ const MAX_ATTACHMENTS_PER_EVENT = 16;
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const MAX_SUBAGENT_SUMMARY_CHARS = 220;
 const REDACTION_TOKEN_RE = /\[REDACTED(?::[A-Z0-9_]+)?\]/g;
+const REDACTION_TOKEN_CATEGORY: Readonly<Record<string, RedactionCategory>> = {
+  "[REDACTED:ENV]": "env_literal",
+  "[REDACTED:PRIVATE_KEY]": "private_key",
+  "[REDACTED:CREDENTIALS]": "connection_string",
+  "[REDACTED:BEARER]": "bearer_token",
+  "[REDACTED:JWT]": "jwt",
+  "[REDACTED:API_KEY]": "api_key",
+  "[REDACTED:SECRET]": "secret_field",
+  "[REDACTED:PATH]": "local_path",
+  "[REDACTED:EMAIL]": "pii_email",
+  "[REDACTED:PHONE]": "pii_phone",
+  "[REDACTED:HIGH_ENTROPY]": "high_entropy",
+};
 const FALLBACK_MIME_TYPE = "application/octet-stream";
 const RFC6838_MIME_RE =
   /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}$/;
+
+interface FirstLineSpan {
+  text: string;
+  lineStart: number;
+  lineEnd: number;
+  eolEnd: number;
+}
+
+interface RedactionTokenSpan {
+  start: number;
+  end: number;
+  token: string;
+}
 
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
@@ -72,8 +98,83 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
+function findFirstNonEmptyLineSpan(text: string): FirstLineSpan | undefined {
+  let pos = 0;
+  while (pos <= text.length) {
+    let lineEnd = pos;
+    while (lineEnd < text.length) {
+      const ch = text[lineEnd];
+      if (ch === "\n" || (ch === "\r" && text[lineEnd + 1] === "\n")) {
+        break;
+      }
+      lineEnd += 1;
+    }
+    const eolEnd =
+      lineEnd >= text.length
+        ? text.length
+        : text[lineEnd] === "\r"
+          ? lineEnd + 2
+          : lineEnd + 1;
+    const trimmed = text.slice(pos, lineEnd).trim();
+    if (trimmed.length > 0) {
+      return { text: trimmed, lineStart: pos, lineEnd, eolEnd };
+    }
+    if (lineEnd >= text.length) {
+      break;
+    }
+    pos = eolEnd;
+  }
+  return undefined;
+}
+
 function firstNonEmptyLine(text: string): string | undefined {
-  return text.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
+  return findFirstNonEmptyLineSpan(text)?.text;
+}
+
+function hasRedactionToken(text: string): boolean {
+  REDACTION_TOKEN_RE.lastIndex = 0;
+  return REDACTION_TOKEN_RE.test(text);
+}
+
+function commonPrefixLength(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) {
+    i += 1;
+  }
+  return i;
+}
+
+function findRedactionTokenCovering(text: string, index: number): RedactionTokenSpan | undefined {
+  REDACTION_TOKEN_RE.lastIndex = 0;
+  for (
+    let match = REDACTION_TOKEN_RE.exec(text);
+    match !== null;
+    match = REDACTION_TOKEN_RE.exec(text)
+  ) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start <= index && index < end) {
+      return { start, end, token: match[0] };
+    }
+    if (start > index) {
+      break;
+    }
+  }
+  return undefined;
+}
+
+function findLastRedactionToken(text: string): RedactionTokenSpan | undefined {
+  REDACTION_TOKEN_RE.lastIndex = 0;
+  let last: RedactionTokenSpan | undefined;
+  for (
+    let match = REDACTION_TOKEN_RE.exec(text);
+    match !== null;
+    match = REDACTION_TOKEN_RE.exec(text)
+  ) {
+    last = { start: match.index, end: match.index + match[0].length, token: match[0] };
+  }
+  return last;
 }
 
 function truncateSubagentSummary(text: string, maxChars = MAX_SUBAGENT_SUMMARY_CHARS): string {
@@ -224,6 +325,199 @@ export class RedactionPipeline {
       }
     }
     return normalized;
+  }
+
+  private redactSubagentTranscriptFirstLine(
+    rawTranscript: string,
+    firstSpan: FirstLineSpan,
+    disclosure: DisclosureConfig,
+    precomputedTranscript: string | undefined,
+    acc: RedactionAccumulator,
+  ): string | undefined {
+    // Single-line transcript: no hidden line 2+ exists, so normal full-text redaction is exact.
+    if (firstSpan.lineEnd >= rawTranscript.length) {
+      const transcriptAcc = new RedactionAccumulator();
+      const fullRedacted =
+        precomputedTranscript ?? this.redactText(rawTranscript, disclosure, transcriptAcc);
+      const redactedFirstLine = firstNonEmptyLine(fullRedacted);
+      if (redactedFirstLine === undefined) {
+        return undefined;
+      }
+      if (precomputedTranscript === undefined && redactedFirstLine !== firstSpan.text) {
+        const lineAcc = new RedactionAccumulator();
+        this.redactText(firstSpan.text, disclosure, lineAcc);
+        if (lineAcc.count > 0) {
+          acc.merge(lineAcc.count, Array.from(lineAcc.categories));
+        } else {
+          acc.merge(transcriptAcc.count, Array.from(transcriptAcc.categories));
+        }
+      }
+      return truncateSubagentSummary(redactedFirstLine);
+    }
+
+    const rawHead = rawTranscript.slice(0, firstSpan.lineEnd);
+    const rawEol = rawTranscript.slice(firstSpan.lineEnd, firstSpan.eolEnd);
+    const rawTail = rawTranscript.slice(firstSpan.eolEnd);
+
+    const headAcc = new RedactionAccumulator();
+    const redactedHead = this.redactText(rawHead, disclosure, headAcc);
+    const lineOnlySummary = firstNonEmptyLine(redactedHead);
+    if (lineOnlySummary === undefined) {
+      return undefined;
+    }
+
+    const transcriptAcc = new RedactionAccumulator();
+    const fullRedacted =
+      precomputedTranscript ?? this.redactText(rawTranscript, disclosure, transcriptAcc);
+
+    let envMaskCheck: { crossed: boolean; full: { text: string; count: number } } | undefined;
+    const getEnvMaskCheck = (): { crossed: boolean; full: { text: string; count: number } } => {
+      if (envMaskCheck === undefined) {
+        const envFull = this.envMasker.mask(rawTranscript);
+        const envHead = this.envMasker.mask(rawHead);
+        const envTail = this.envMasker.mask(rawTail);
+        const crossed =
+          envFull.text !== `${envHead.text}${rawEol}${envTail.text}` ||
+          envFull.count !== envHead.count + envTail.count;
+        envMaskCheck = { crossed, full: envFull };
+      }
+      return envMaskCheck;
+    };
+
+    // Fast path: the original first-line newline survived intact immediately after redactedHead.
+    // When redactedHead has no [REDACTED:...] token, this proves no redaction crossed lineEnd;
+    // when it does, also confirm envMasker did not cross lineEnd (prevents placeholder spoofing).
+    if (
+      fullRedacted.startsWith(`${redactedHead}${rawEol}`) &&
+      (!hasRedactionToken(redactedHead) || !getEnvMaskCheck().crossed)
+    ) {
+      if (precomputedTranscript === undefined && headAcc.count > 0) {
+        acc.merge(headAcc.count, Array.from(headAcc.categories));
+      }
+      return truncateSubagentSummary(lineOnlySummary);
+    }
+
+    const fullFirstLine = firstNonEmptyLine(fullRedacted);
+    if (fullFirstLine === undefined) {
+      return undefined;
+    }
+
+    const { crossed: envCrossed, full: envFull } = getEnvMaskCheck();
+    const envIsCleanCut = (offset: number): boolean => {
+      const left = this.envMasker.mask(rawTranscript.slice(0, offset));
+      const right = this.envMasker.mask(rawTranscript.slice(offset));
+      return left.text + right.text === envFull.text && left.count + right.count === envFull.count;
+    };
+
+    const verifyEnvPrefixBoundary = (prefix: string): boolean => {
+      if (!envCrossed || !hasRedactionToken(prefix)) {
+        return true;
+      }
+      const lastTok = findLastRedactionToken(prefix);
+      if (lastTok === undefined) {
+        return true;
+      }
+      const literalTail = prefix.slice(lastTok.end);
+      if (literalTail.length === 0) {
+        return false;
+      }
+      let searchFrom = firstSpan.lineStart;
+      let checked = 0;
+      while (searchFrom <= rawHead.length - literalTail.length && checked < 16) {
+        const idx = rawHead.indexOf(literalTail, searchFrom);
+        if (idx === -1) {
+          break;
+        }
+        checked += 1;
+        const splitOffset = idx + literalTail.length;
+        if (envIsCleanCut(splitOffset)) {
+          const leftRedacted = this.redactText(rawTranscript.slice(0, splitOffset), disclosure);
+          if (leftRedacted.trimStart() === prefix) {
+            return true;
+          }
+        }
+        searchFrom = idx + 1;
+      }
+      return false;
+    };
+
+    const lcp = commonPrefixLength(lineOnlySummary, fullFirstLine);
+    let safeSummary: string | undefined;
+    let crossingToken: string | undefined;
+    let prefixHadRedactions = false;
+
+    if (lcp < lineOnlySummary.length) {
+      // A multiline redaction started on line 1 and swallowed lineEnd into line 2+: keep only
+      // the verified line-1 prefix and the crossing [REDACTED:...] token, clipping strictly at
+      // lineEnd so zero characters from line 2+ ever appear in summary.
+      const tok = findRedactionTokenCovering(fullFirstLine, lcp);
+      if (tok !== undefined) {
+        const prefix = fullFirstLine.slice(0, tok.start);
+        if (verifyEnvPrefixBoundary(prefix)) {
+          safeSummary = fullFirstLine.slice(0, tok.end).trim();
+          crossingToken = tok.token;
+          prefixHadRedactions = hasRedactionToken(prefix);
+        }
+      }
+    } else {
+      // fullFirstLine begins with all of lineOnlySummary.
+      const trailingOnFull = fullFirstLine.slice(lineOnlySummary.length);
+      const trimEnd =
+        firstSpan.lineStart +
+        rawTranscript.slice(firstSpan.lineStart, firstSpan.lineEnd).trimEnd().length;
+      const envStartedAtOrAfterLine1 =
+        !envCrossed ||
+        envIsCleanCut(firstSpan.lineEnd) ||
+        (trimEnd < firstSpan.lineEnd && envIsCleanCut(trimEnd));
+
+      if (envStartedAtOrAfterLine1 && /^\s*\[REDACTED(?::[A-Z0-9_]+)?\]/.test(trailingOnFull)) {
+        // Crossing redaction started at lineEnd (or trailing whitespace after line 1);
+        // lineOnlySummary is untouched and contains zero characters from line 2+.
+        safeSummary = lineOnlySummary;
+      } else {
+        const lastTok = findLastRedactionToken(lineOnlySummary);
+        if (lastTok !== undefined && lastTok.end === lineOnlySummary.length) {
+          const prefixBeforeLastTok = lineOnlySummary.slice(0, lastTok.start);
+          if (verifyEnvPrefixBoundary(prefixBeforeLastTok)) {
+            safeSummary = lineOnlySummary;
+            crossingToken = lastTok.token;
+            prefixHadRedactions = true;
+          }
+        }
+      }
+    }
+
+    if (safeSummary === undefined) {
+      // Fail closed if the original line-1 boundary cannot be preserved cleanly.
+      return undefined;
+    }
+
+    if (precomputedTranscript === undefined && safeSummary !== firstSpan.text) {
+      if (lcp < lineOnlySummary.length && crossingToken !== undefined) {
+        if (prefixHadRedactions && headAcc.count > 0) {
+          acc.merge(headAcc.count, Array.from(headAcc.categories));
+        }
+        const crossingCategory = REDACTION_TOKEN_CATEGORY[crossingToken];
+        if (crossingCategory !== undefined) {
+          acc.add(crossingCategory, 1);
+        } else {
+          acc.merge(transcriptAcc.count, Array.from(transcriptAcc.categories));
+        }
+      } else if (headAcc.count > 0) {
+        acc.merge(headAcc.count, Array.from(headAcc.categories));
+      } else if (crossingToken !== undefined) {
+        const crossingCategory = REDACTION_TOKEN_CATEGORY[crossingToken];
+        if (crossingCategory !== undefined) {
+          acc.add(crossingCategory, 1);
+        } else {
+          acc.merge(transcriptAcc.count, Array.from(transcriptAcc.categories));
+        }
+      } else {
+        acc.merge(transcriptAcc.count, Array.from(transcriptAcc.categories));
+      }
+    }
+
+    return truncateSubagentSummary(safeSummary);
   }
 
   project(
@@ -460,28 +754,22 @@ export class RedactionPipeline {
 
         let summary: string | undefined;
         if (rawEvent.summary !== undefined) {
-          const rawFirstLine =
-            rawEvent.rawTranscript !== undefined ? firstNonEmptyLine(rawEvent.rawTranscript) : undefined;
-          if (rawFirstLine !== undefined && rawEvent.summary === rawFirstLine) {
-            // Summary matches the first line of rawTranscript: redact the complete transcript first
-            // so secrets spanning either line 1's display cutoff or line 1->2 are masked before
-            // extracting the first line and applying the display length limit.
-            const transcriptAcc = new RedactionAccumulator();
-            const fullRedactedTranscript =
-              transcript ?? this.redactText(rawEvent.rawTranscript!, disclosure, transcriptAcc);
-            const redactedFirstLine = firstNonEmptyLine(fullRedactedTranscript);
-            if (redactedFirstLine !== undefined) {
-              if (transcript === undefined && redactedFirstLine !== rawFirstLine) {
-                const lineAcc = new RedactionAccumulator();
-                this.redactText(rawFirstLine, disclosure, lineAcc);
-                if (lineAcc.count > 0) {
-                  acc.merge(lineAcc.count, Array.from(lineAcc.categories));
-                } else {
-                  acc.merge(transcriptAcc.count, Array.from(transcriptAcc.categories));
-                }
-              }
-              summary = truncateSubagentSummary(redactedFirstLine);
-            }
+          const rawFirstLineSpan =
+            rawEvent.rawTranscript !== undefined
+              ? findFirstNonEmptyLineSpan(rawEvent.rawTranscript)
+              : undefined;
+          if (rawFirstLineSpan !== undefined && rawEvent.summary === rawFirstLineSpan.text) {
+            // Summary matches the first line of rawTranscript: redact in the full transcript
+            // context so secrets spanning either line 1's display cutoff or line 1->2 are masked,
+            // while strictly preserving the original first-line boundary so zero characters from
+            // hidden line 2+ can ever be pulled into the public summary.
+            summary = this.redactSubagentTranscriptFirstLine(
+              rawEvent.rawTranscript!,
+              rawFirstLineSpan,
+              disclosure,
+              transcript,
+              acc,
+            );
           } else {
             const redactedSummary = clean(rawEvent.summary);
             summary = redactedSummary === undefined ? undefined : truncateSubagentSummary(redactedSummary);
