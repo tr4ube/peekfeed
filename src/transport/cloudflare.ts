@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -39,6 +39,14 @@ const MAX_SYMLINK_HOPS = 40;
 const DEFAULT_TERM_GRACE_MS = 1000;
 const DEFAULT_KILL_WAIT_MS = 1000;
 const TERMINATE_POLL_MS = 25;
+const DARWIN_LS_TIMEOUT_MS = 5_000;
+const DARWIN_BINARY_BENIGN_READ_ONLY_PERMS = new Set([
+  "read",
+  "execute",
+  "readattr",
+  "readextattr",
+  "readsecurity",
+]);
 
 const WINDOWS_SID_RE = /^S-\d+-\d+(?:-\d+)+$/i;
 const WINDOWS_SYSTEM_SID = "s-1-5-18";
@@ -70,8 +78,10 @@ const WIN_SAFE_NON_TRUSTED_RIGHTS =
   0;
 const WIN_PROP_INHERIT_ONLY = 2;
 
+export type DarwinCloudflaredAclStatus = "none" | "present" | "unknown";
+
 export interface WindowsCloudflaredValidationHooks {
-  /** @internal Test hook to emulate another OS platform (e.g. `"win32"` on Linux CI). */
+  /** @internal Test hook to emulate another OS platform (e.g. `"win32"` or `"darwin"` on Linux CI). */
   platformOverride?: NodeJS.Platform;
   /** @internal Test hook to override `execFileSync` used by Windows ACL helpers (`whoami.exe`, `powershell.exe`, `icacls.exe`). */
   windowsExecFileSync?: typeof execFileSync;
@@ -81,6 +91,13 @@ export interface WindowsCloudflaredValidationHooks {
   resolveWindowsUserSid?: () => string;
   /** @internal Test hook to override Windows private ACL enforcement on newly created directories. */
   enforceWindowsPrivateAcl?: (targetPath: string, options: { isDirectory: boolean }) => void;
+  /** @internal Test hook to override `/bin/ls -ldeq -- <path>` execution on Darwin (for deterministic tests on Linux CI). */
+  darwinLsExecFileSync?: typeof execFileSync;
+  /** @internal Test hook to override Darwin extended ACL inspection directly. */
+  inspectDarwinExtendedAcl?: (
+    targetPath: string,
+    options: { isDirectory: boolean },
+  ) => DarwinCloudflaredAclStatus;
 }
 
 export interface CloudflareTunnelOptions extends WindowsCloudflaredValidationHooks {
@@ -116,7 +133,8 @@ export function getLocalCloudflaredPath(
 }
 
 interface RejectedWorkspaceBinMatcher {
-  matches(candidatePath: string): boolean;
+  matchesVisitedNode(nodePath: string, nodeLstat: Stats | undefined): boolean;
+  matchesResolvedTarget(resolvedPath: string, finalStat: Stats): boolean;
 }
 
 function normalizePathKey(filePath: string, platform: NodeJS.Platform = process.platform): string {
@@ -275,6 +293,157 @@ function stepUpWalkDirectory(curDir: string, root: string, sep: "/" | "\\"): str
   return curDir.slice(0, idx) || root;
 }
 
+function buildRawAbsolutePathCandidate(
+  dir: string,
+  binName: string,
+  platform: NodeJS.Platform,
+  cwd: string = process.cwd(),
+): string | undefined {
+  if (!dir) {
+    return undefined;
+  }
+  if (platform === "win32") {
+    if (/^[a-zA-Z]:[\\/]/.test(dir) || /^\\\\[^\\/]+\\[^\\/]/.test(dir)) {
+      return dir.endsWith("\\") || dir.endsWith("/") ? `${dir}${binName}` : `${dir}\\${binName}`;
+    }
+    if (dir.startsWith("\\") || dir.startsWith("/")) {
+      const driveMatch = cwd.match(/^([a-zA-Z]:)/);
+      if (driveMatch) {
+        const joined = `${driveMatch[1]}${dir}`;
+        return joined.endsWith("\\") || joined.endsWith("/")
+          ? `${joined}${binName}`
+          : `${joined}\\${binName}`;
+      }
+      // Synthetic `platformOverride: "win32"` on a POSIX host uses POSIX absolute paths.
+      if (dir.startsWith("/") && !dir.startsWith("//")) {
+        return dir.endsWith("/") ? `${dir}${binName}` : `${dir}/${binName}`;
+      }
+      return undefined;
+    }
+    if (/^[a-zA-Z]:/.test(dir)) {
+      // Drive-relative paths like `C:foo` are ambiguous.
+      return undefined;
+    }
+    const baseSep = cwd.startsWith("/") ? "/" : "\\";
+    const base = cwd.endsWith("\\") || cwd.endsWith("/") ? cwd : `${cwd}${baseSep}`;
+    const joined = `${base}${dir}`;
+    return joined.endsWith("\\") || joined.endsWith("/")
+      ? `${joined}${binName}`
+      : `${joined}${baseSep}${binName}`;
+  }
+
+  if (dir.startsWith("/")) {
+    return dir.endsWith("/") ? `${dir}${binName}` : `${dir}/${binName}`;
+  }
+  const base = cwd.endsWith("/") ? cwd : `${cwd}/`;
+  const joined = `${base}${dir}`;
+  return joined.endsWith("/") ? `${joined}${binName}` : `${joined}/${binName}`;
+}
+
+interface WalkPathResult {
+  status: "ok" | "missing" | "rejected" | "ambiguous";
+  resolvedPath?: string;
+}
+
+/**
+ * Walks an absolute path candidate component-by-component in real OS traversal order WITHOUT
+ * lexically collapsing `..` before following intermediate symlinks. Returns the resolved real
+ * regular-file path on success so both validation and execution target the exact same binary.
+ */
+function walkAbsolutePathCandidate(
+  rawAbsolutePath: string,
+  platform: NodeJS.Platform,
+  matcher?: RejectedWorkspaceBinMatcher,
+): WalkPathResult {
+  const parsedStart = parseAbsolutePathForWalk(rawAbsolutePath, platform);
+  if (parsedStart.ambiguous) {
+    return { status: "ambiguous" };
+  }
+
+  let curDir = parsedStart.root;
+  let curRoot = parsedStart.root;
+  let curSep = parsedStart.sep;
+  const queue = [...parsedStart.components];
+  let symlinkHops = 0;
+
+  if (matcher?.matchesVisitedNode(curDir, tryLstat(curDir))) {
+    return { status: "rejected" };
+  }
+
+  while (queue.length > 0) {
+    const comp = queue.shift()!;
+    if (!comp || comp === ".") {
+      continue;
+    }
+    if (comp === "..") {
+      const curLstat = tryLstat(curDir);
+      if (!curLstat || !curLstat.isDirectory()) {
+        return { status: "missing" };
+      }
+      curDir = stepUpWalkDirectory(curDir, curRoot, curSep);
+      if (matcher?.matchesVisitedNode(curDir, tryLstat(curDir))) {
+        return { status: "rejected" };
+      }
+      continue;
+    }
+
+    const nextPath = appendWalkComponent(curDir, comp, curSep);
+    const nextLstat = tryLstat(nextPath);
+    if (matcher?.matchesVisitedNode(nextPath, nextLstat)) {
+      return { status: "rejected" };
+    }
+    if (!nextLstat) {
+      return { status: "missing" };
+    }
+
+    if (nextLstat.isSymbolicLink()) {
+      symlinkHops += 1;
+      if (symlinkHops > MAX_SYMLINK_HOPS) {
+        return { status: "ambiguous" };
+      }
+      const linkTarget = tryReadlink(nextPath);
+      if (linkTarget === undefined) {
+        return { status: "ambiguous" };
+      }
+      const expanded = expandLinkTargetForWalk(curDir, curRoot, curSep, linkTarget, platform);
+      if (expanded.ambiguous) {
+        return { status: "ambiguous" };
+      }
+      curDir = expanded.nextCur;
+      curRoot = expanded.nextRoot;
+      curSep = expanded.nextSep;
+      if (expanded.components.length > 0) {
+        queue.unshift(...expanded.components);
+      }
+      if (matcher?.matchesVisitedNode(curDir, tryLstat(curDir))) {
+        return { status: "rejected" };
+      }
+      continue;
+    }
+
+    if (queue.length > 0 && !nextLstat.isDirectory()) {
+      return { status: "missing" };
+    }
+
+    curDir = nextPath;
+  }
+
+  const finalStat = tryLstat(curDir);
+  if (!finalStat || !finalStat.isFile()) {
+    return { status: "missing" };
+  }
+
+  const resolvedPath = tryRealpath(curDir);
+  if (!resolvedPath) {
+    return { status: "missing" };
+  }
+  if (matcher?.matchesResolvedTarget(resolvedPath, finalStat)) {
+    return { status: "rejected" };
+  }
+
+  return { status: "ok", resolvedPath };
+}
+
 /**
  * Builds a matcher identifying any `PATH` candidate that refers to (or traverses/resolves into)
  * a workspace `.peekfeed/bin/cloudflared` location that failed safety validation, while
@@ -365,95 +534,25 @@ function buildRejectedWorkspaceBinMatcher(
   };
 
   return {
-    matches(candidatePath: string): boolean {
-      const resolvedCandidate = resolve(candidatePath);
-      const parsedStart = parseAbsolutePathForWalk(resolvedCandidate, platform);
-      if (parsedStart.ambiguous) {
+    matchesVisitedNode: matchesRejectedNode,
+    matchesResolvedTarget(resolvedPath: string, finalStat: Stats): boolean {
+      const finalRealKey = normalizePathKey(resolvedPath, platform);
+      if (
+        rejectedPaths.has(finalRealKey) ||
+        (rejectedLocalBinRealKey !== undefined && finalRealKey === rejectedLocalBinRealKey)
+      ) {
         return true;
       }
-
-      let curDir = parsedStart.root;
-      let curRoot = parsedStart.root;
-      let curSep = parsedStart.sep;
-      const queue = [...parsedStart.components];
-      let symlinkHops = 0;
-
-      if (matchesRejectedNode(curDir, tryLstat(curDir))) {
+      const finalRealDirKey = normalizePathKey(dirname(resolvedPath), platform);
+      if (
+        rejectedBinDirPaths.has(finalRealDirKey) ||
+        (rejectedBinDirRealKey !== undefined && finalRealDirKey === rejectedBinDirRealKey)
+      ) {
         return true;
-      }
-
-      while (queue.length > 0) {
-        const comp = queue.shift()!;
-        if (!comp || comp === ".") {
-          continue;
-        }
-        if (comp === "..") {
-          curDir = stepUpWalkDirectory(curDir, curRoot, curSep);
-          if (matchesRejectedNode(curDir, tryLstat(curDir))) {
-            return true;
-          }
-          continue;
-        }
-
-        const nextPath = appendWalkComponent(curDir, comp, curSep);
-        const nextLstat = tryLstat(nextPath);
-        if (matchesRejectedNode(nextPath, nextLstat)) {
-          return true;
-        }
-        if (!nextLstat) {
-          // Conservatively reject if a PATH candidate cannot be stat'd mid-walk.
-          return true;
-        }
-
-        if (nextLstat.isSymbolicLink()) {
-          symlinkHops += 1;
-          if (symlinkHops > MAX_SYMLINK_HOPS) {
-            return true;
-          }
-          const linkTarget = tryReadlink(nextPath);
-          if (linkTarget === undefined) {
-            return true;
-          }
-          const expanded = expandLinkTargetForWalk(curDir, curRoot, curSep, linkTarget, platform);
-          if (expanded.ambiguous) {
-            return true;
-          }
-          curDir = expanded.nextCur;
-          curRoot = expanded.nextRoot;
-          curSep = expanded.nextSep;
-          if (expanded.components.length > 0) {
-            queue.unshift(...expanded.components);
-          }
-          if (matchesRejectedNode(curDir, tryLstat(curDir))) {
-            return true;
-          }
-          continue;
-        }
-
-        curDir = nextPath;
-      }
-
-      // Final canonical checks on the resolved non-symlink target (e.g. bind mounts / hardlinks).
-      const finalReal = tryRealpath(curDir);
-      if (finalReal) {
-        const finalRealKey = normalizePathKey(finalReal, platform);
-        if (
-          rejectedPaths.has(finalRealKey) ||
-          (rejectedLocalBinRealKey !== undefined && finalRealKey === rejectedLocalBinRealKey)
-        ) {
-          return true;
-        }
-        const finalRealDirKey = normalizePathKey(dirname(finalReal), platform);
-        if (
-          rejectedBinDirPaths.has(finalRealDirKey) ||
-          (rejectedBinDirRealKey !== undefined && finalRealDirKey === rejectedBinDirRealKey)
-        ) {
-          return true;
-        }
       }
       if (rejectedLocalBinFile && !rejectedLocalBinFile.isSymlink) {
-        const finalStat = tryStat(curDir);
-        if (finalStat && sameFileId(finalStat, rejectedLocalBinFile.stat)) {
+        const statToCheck = tryStat(resolvedPath) ?? finalStat;
+        if (sameFileId(statToCheck, rejectedLocalBinFile.stat)) {
           return true;
         }
       }
@@ -471,14 +570,12 @@ function resolveCloudflaredBinaryOnPath(
   const binName = platform === "win32" ? "cloudflared.exe" : "cloudflared";
   for (const dir of pathEnv.split(sep)) {
     if (!dir) continue;
-    const candidate = resolve(dir, binName);
-    if (!existsSync(candidate)) {
-      continue;
+    const rawCandidate = buildRawAbsolutePathCandidate(dir, binName, platform);
+    if (!rawCandidate) continue;
+    const walked = walkAbsolutePathCandidate(rawCandidate, platform, rejectedWorkspaceBin);
+    if (walked.status === "ok" && walked.resolvedPath) {
+      return walked.resolvedPath;
     }
-    if (rejectedWorkspaceBin?.matches(candidate)) {
-      continue;
-    }
-    return candidate;
   }
   return undefined;
 }
@@ -543,6 +640,135 @@ interface WindowsValidationContext {
   getUserSid: () => string;
   inspectSd: (targetPath: string) => WindowsSecurityDescriptor;
   enforcePrivateDirAcl: (targetPath: string) => void;
+  inspectDarwinAcl: (
+    targetPath: string,
+    options: { isDirectory: boolean; mode?: number },
+  ) => DarwinCloudflaredAclStatus;
+}
+
+/**
+ * Parses macOS `/bin/ls -ldeq -- <path>` stdout to detect extended ACL grants on validated
+ * `.peekfeed` / `.peekfeed/bin` install directories or the workspace `cloudflared` binary.
+ *
+ * - For private `0700` install directories (`isDirectory: true`), ANY `allow` ACE is rejected
+ *   (`"present"`) because an ACL can grant traversal (`search`), listing (`list`), or write
+ *   access despite POSIX `0700`.
+ * - For workspace executables (`isDirectory: false`), ANY `allow` ACE granting permissions outside
+ *   the benign read/execute-only allowlist (or ANY `allow` ACE when the binary itself has private
+ *   `0700` mode bits) is rejected (`"present"`).
+ * - Pure `deny` ACEs (e.g. `group:everyone deny delete`) do not grant access and return `"none"`.
+ * - Empty, malformed, wrong-type, or truncated (`+` with 0 ACE lines) output returns `"unknown"`
+ *   (fail closed).
+ *
+ * @internal Exported for unit testing macOS extended ACL detection.
+ */
+export function parseDarwinCloudflaredLsAclStatus(
+  output: string,
+  options: { isDirectory: boolean; mode?: number },
+): DarwinCloudflaredAclStatus {
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  if (lines.length === 0) {
+    return "unknown";
+  }
+
+  const expectedTypeChar = options.isDirectory ? "d" : "-";
+  const headerRe = new RegExp(
+    `^${expectedTypeChar}[r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-]([+@])?\\s+\\d+\\s+`,
+  );
+  const headerMatch = headerRe.exec(lines[0]!);
+  if (!headerMatch) {
+    return "unknown";
+  }
+  const extFlag = headerMatch[1];
+  const aceLines = lines.slice(1);
+
+  if (aceLines.length === 0) {
+    // `+` promises ACL entries; zero ACE lines indicates truncated or unexpected output.
+    return extFlag === "+" ? "unknown" : "none";
+  }
+  if (extFlag !== "+" && extFlag !== "@") {
+    // Unexpected extra lines when neither ACL (`+`) nor xattr (`@`, which masks `+` in BSD ls) is set.
+    return "unknown";
+  }
+
+  let hasUnsafeGrant = false;
+  for (const aceLine of aceLines) {
+    const match = /^\s*\d+:\s+(.+?)\s+(?:inherited\s+)?(allow|deny)\s+([a-z0-9_,]+)\s*$/.exec(
+      aceLine,
+    );
+    if (!match) {
+      return "unknown";
+    }
+    const action = match[2]!;
+    const perms = match[3]!.split(",");
+    if (perms.length === 0 || perms.some((perm) => perm.length === 0)) {
+      return "unknown";
+    }
+    if (action === "deny") {
+      // Never assume a `deny` ACE neutralizes an `allow` ACE; inspect all ACE lines.
+      continue;
+    }
+    if (options.isDirectory) {
+      hasUnsafeGrant = true;
+      continue;
+    }
+    const isPrivateFileMode = options.mode !== undefined && (options.mode & 0o077) === 0;
+    if (isPrivateFileMode) {
+      hasUnsafeGrant = true;
+      continue;
+    }
+    for (const perm of perms) {
+      if (!DARWIN_BINARY_BENIGN_READ_ONLY_PERMS.has(perm)) {
+        hasUnsafeGrant = true;
+        break;
+      }
+    }
+  }
+
+  return hasUnsafeGrant ? "present" : "none";
+}
+
+function inspectDarwinCloudflaredPathAclViaLs(
+  targetPath: string,
+  options: { isDirectory: boolean; mode?: number },
+  darwinLsExecFileSync?: typeof execFileSync,
+): DarwinCloudflaredAclStatus {
+  if (darwinLsExecFileSync) {
+    try {
+      const raw = darwinLsExecFileSync("/bin/ls", ["-ldeq", "--", targetPath], {
+        encoding: "utf8",
+        timeout: DARWIN_LS_TIMEOUT_MS,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : "";
+      return parseDarwinCloudflaredLsAclStatus(text, options);
+    } catch {
+      return "unknown";
+    }
+  }
+
+  let result;
+  try {
+    result = spawnSync("/bin/ls", ["-ldeq", "--", targetPath], {
+      encoding: "utf8",
+      timeout: DARWIN_LS_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch {
+    return "unknown";
+  }
+  if (
+    result.error ||
+    result.status !== 0 ||
+    typeof result.stdout !== "string" ||
+    (typeof result.stderr === "string" && result.stderr.trim().length > 0)
+  ) {
+    return "unknown";
+  }
+  return parseDarwinCloudflaredLsAclStatus(result.stdout, options);
 }
 
 function createWindowsValidationContext(
@@ -561,12 +787,66 @@ function createWindowsValidationContext(
     }
     enforceWindowsPrivateAcl(targetPath, { isDirectory: true }, execFile, getUserSid());
   };
+  const inspectDarwinAcl = (
+    targetPath: string,
+    options: { isDirectory: boolean; mode?: number },
+  ): DarwinCloudflaredAclStatus => {
+    if (hooks?.inspectDarwinExtendedAcl) {
+      try {
+        const status = hooks.inspectDarwinExtendedAcl(targetPath, {
+          isDirectory: options.isDirectory,
+        });
+        return status === "none" || status === "present" || status === "unknown"
+          ? status
+          : "unknown";
+      } catch {
+        return "unknown";
+      }
+    }
+    return inspectDarwinCloudflaredPathAclViaLs(targetPath, options, hooks?.darwinLsExecFileSync);
+  };
   return {
     platform,
     getUserSid,
     inspectSd,
     enforcePrivateDirAcl,
+    inspectDarwinAcl,
   };
+}
+
+function verifyDarwinCloudflaredPathAcl(
+  targetPath: string,
+  st: Stats,
+  options: { isDirectory: boolean },
+  ctx: WindowsValidationContext,
+): void {
+  const kindLabel = options.isDirectory ? "directory" : "workspace cloudflared binary";
+  const status = ctx.inspectDarwinAcl(targetPath, {
+    isDirectory: options.isDirectory,
+    mode: st.mode & 0o7777,
+  });
+  if (status !== "none") {
+    throw new Error(
+      status === "present"
+        ? `Refusing to use ${kindLabel} with unsafe macOS extended ACL: ${targetPath}`
+        : `Refusing to use ${kindLabel} without verified absence of unsafe macOS extended ACL: ${targetPath}`,
+    );
+  }
+  const postStat = lstatSync(targetPath);
+  const expectedTypeOk = options.isDirectory
+    ? !postStat.isSymbolicLink() && postStat.isDirectory()
+    : !postStat.isSymbolicLink() && postStat.isFile();
+  if (
+    !expectedTypeOk ||
+    postStat.dev !== st.dev ||
+    postStat.ino !== st.ino ||
+    postStat.uid !== st.uid ||
+    (postStat.mode & 0o7777) !== (st.mode & 0o7777)
+  ) {
+    throw new Error(
+      `Refusing to use ${kindLabel} whose identity or mode changed during macOS extended ACL verification: ${targetPath}`,
+    );
+  }
 }
 
 function verifyWindowsCloudflaredPathAcl(
@@ -724,6 +1004,14 @@ function assertSafePrivateInstallDirectory(
     }
     throw new Error(
       `Refusing to install cloudflared into directory without strict 0700 permissions (got 0${mode.toString(8)}): ${dirPath}`,
+    );
+  }
+  if (platform === "darwin") {
+    verifyDarwinCloudflaredPathAcl(
+      dirPath,
+      st,
+      { isDirectory: true },
+      winCtx ?? createWindowsValidationContext(),
     );
   }
 }
@@ -887,6 +1175,14 @@ function assertSafeExistingWorkspaceBinary(
   if ((mode & 0o7000) !== 0) {
     throw new Error(
       `Refusing to use workspace cloudflared binary with special mode bits (mode 0${mode.toString(8)}): ${binPath}`,
+    );
+  }
+  if (platform === "darwin") {
+    verifyDarwinCloudflaredPathAcl(
+      binPath,
+      st,
+      { isDirectory: false },
+      winCtx ?? createWindowsValidationContext(),
     );
   }
 }
@@ -1371,10 +1667,36 @@ export async function ensureCloudflaredBinary(
           `Refusing to publish temporary cloudflared binary: validated install directory changed before rename: ${tmpDest}`,
         );
       }
-    } else if ((tmpPathStat.mode & 0o7777) !== 0o755) {
-      throw new Error(
-        `Refusing to publish temporary cloudflared binary whose permissions changed: ${tmpDest}`,
-      );
+    } else {
+      if ((tmpPathStat.mode & 0o7777) !== 0o755) {
+        throw new Error(
+          `Refusing to publish temporary cloudflared binary whose permissions changed: ${tmpDest}`,
+        );
+      }
+      if (platform === "darwin") {
+        verifyDarwinCloudflaredPathAcl(
+          tmpDest,
+          tmpPathStat,
+          { isDirectory: false },
+          validatedDirs.winCtx,
+        );
+        const finalPeekfeedStat = lstatSync(validatedDirs.peekfeedDir);
+        const finalBinStat = lstatSync(validatedDirs.binDir);
+        if (
+          finalPeekfeedStat.isSymbolicLink() ||
+          !finalPeekfeedStat.isDirectory() ||
+          finalPeekfeedStat.dev !== validatedDirs.peekfeedDev ||
+          finalPeekfeedStat.ino !== validatedDirs.peekfeedIno ||
+          finalBinStat.isSymbolicLink() ||
+          !finalBinStat.isDirectory() ||
+          finalBinStat.dev !== validatedDirs.binDev ||
+          finalBinStat.ino !== validatedDirs.binIno
+        ) {
+          throw new Error(
+            `Refusing to publish temporary cloudflared binary: validated install directory changed before rename: ${tmpDest}`,
+          );
+        }
+      }
     }
 
     renameSync(tmpDest, dest);
@@ -1503,11 +1825,23 @@ async function terminateChild(
     return exited;
   };
 
-  const sendSignal = (signal: NodeJS.Signals): { signalError?: unknown } => {
+  const sendSignal = (
+    signal: NodeJS.Signals,
+  ): { signalError?: unknown; ownershipLost?: boolean } => {
     const exited = hasChildExited();
     let groupSignalled = false;
     let signalError: unknown;
     if (options.detached && canSignalPid && !groupConfirmedGone) {
+      if (exited) {
+        // Once the detached leader has exited, this numeric PGID is no longer pinned by a
+        // live child we own (a surviving descendant could exit and the OS could recycle the
+        // PGID). Perform only a non-destructive probe; never send SIGTERM/SIGKILL to `-pid`.
+        if (isProcessGroupGone(pid, killProcess)) {
+          markGroupGone();
+          return {};
+        }
+        return { ownershipLost: true };
+      }
       try {
         killProcess(-pid, signal);
         groupSignalled = true;
@@ -1579,11 +1913,22 @@ async function terminateChild(
     }
 
     const termResult = sendSignal("SIGTERM");
+    if (termResult.ownershipLost) {
+      throw new TunnelTerminationError(
+        `Cannot safely terminate cloudflared process group (pgid=${pid}): leader already exited and process group ownership can no longer be verified`,
+      );
+    }
     if (!termResult.signalError && (await waitUntilTerminated(termGraceMs))) {
       return;
     }
 
     const killResult = sendSignal("SIGKILL");
+    if (killResult.ownershipLost) {
+      throw new TunnelTerminationError(
+        `Cannot safely terminate cloudflared process group (pgid=${pid}): leader already exited and process group ownership can no longer be verified`,
+        termResult.signalError ? { cause: termResult.signalError } : undefined,
+      );
+    }
     const signalError = killResult.signalError ?? termResult.signalError;
     if (signalError) {
       throw new TunnelTerminationError(
@@ -1644,6 +1989,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         inspectWindowsSecurityDescriptor: this.options.inspectWindowsSecurityDescriptor,
         resolveWindowsUserSid: this.options.resolveWindowsUserSid,
         enforceWindowsPrivateAcl: this.options.enforceWindowsPrivateAcl,
+        darwinLsExecFileSync: this.options.darwinLsExecFileSync,
+        inspectDarwinExtendedAcl: this.options.inspectDarwinExtendedAcl,
       });
 
     if (!bin) {

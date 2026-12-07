@@ -46,6 +46,7 @@ import {
   CloudflareTunnelAdapter,
   ensureCloudflaredBinary,
   ensureCloudflaredBinDirectory,
+  parseDarwinCloudflaredLsAclStatus,
   resolveCloudflaredBinary,
   TunnelTerminationError,
 } from "../src/transport/cloudflare.ts";
@@ -7994,8 +7995,9 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     expect(killLog).toEqual([]);
     expect(childKillCalls).toBe(0);
 
-    // 2. Contrast: if a descendant keeps the PGID alive at child exit, close() DOES terminate
-    //    the surviving group, and once confirmed gone it retires the PGID against later reuse.
+    // 2. If a descendant keeps the PGID alive at child exit, ownership of the numeric PGID
+    //    can no longer be verified once the leader has exited: close() MUST NOT send
+    //    SIGTERM/SIGKILL to a potentially recycled PGID and must fail closed until ESRCH.
     const descPid = 515152;
     let descGroupAlive = true;
     const descKillLog: Array<{ target: number; signal: string | number | undefined }> = [];
@@ -8015,9 +8017,6 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       if (target === -descPid) {
         if (!descGroupAlive) {
           throw makeErrno("ESRCH", "No such process group");
-        }
-        if (signal === "SIGTERM") {
-          descGroupAlive = false;
         }
         return true;
       }
@@ -8041,10 +8040,16 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     const descHandle = await descAdapter.start({ localPort: 4173, streamId: "pgid-reuse-2" });
     descExitCode = 0;
     descChild.emit("exit", 0, null);
-    await descHandle.close();
-    expect(descKillLog.some((c) => c.target === -descPid && c.signal === "SIGTERM")).toBe(true);
+    await expect(descHandle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(
+      descKillLog.some(
+        (c) => c.target === -descPid && (c.signal === "SIGTERM" || c.signal === "SIGKILL"),
+      ),
+    ).toBe(false);
 
-    // Subsequent PGID reuse + repeated close() must never signal the retired PGID again.
+    // Once the non-destructive probe confirms ESRCH, close() resolves cleanly and retires the PGID.
+    descGroupAlive = false;
+    await descHandle.close();
     descGroupAlive = true;
     const logLenAfterClose = descKillLog.length;
     await descHandle.close();
@@ -8140,7 +8145,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       symlinkSync("directory-link/../cloudflared", safeDotDotBin);
 
       process.env.PATH = safePathDir;
-      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBe(safeDotDotBin);
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBe(goodBin);
     } finally {
       if (savedPath === undefined) {
         delete process.env.PATH;
@@ -8873,6 +8878,723 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     } finally {
       failCloseNext = false;
       await launcher.close().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 1: launcher.close() cancels and disposes in-flight prepareAndCommitStart() tunnel before settling and retains retryable handle on teardown failure", async () => {
+    // Subcase A: in-flight prepare paused during public URL verification -> launcher.close()
+    // aborts verification and waits for candidate transport.close() to complete before resolving.
+    const dirA = makeTempDir("launcher-inflight-close-clean");
+    const wsA = resolve(dirA, "workspace");
+    mkdirSync(wsA, { recursive: true });
+
+    let verifyEnteredResolveA!: () => void;
+    const verifyEnteredA = new Promise<void>((resolvePromise) => {
+      verifyEnteredResolveA = resolvePromise;
+    });
+    let verifySignalAbortedA = false;
+    let transportCloseStartedA = false;
+    let transportCloseFinishedA = false;
+
+    const launcherA = new PeekfeedLauncherServer({
+      workspaceDir: wsA,
+      disableControlFile: true,
+      consentConfigDir: resolve(dirA, "consent-config"),
+      renderHtml: () => "<html></html>",
+      verifyRetryDelayMs: 5_000,
+      tunnelFactory: async ({ streamId }) => ({
+        mode: "local_tunnel",
+        publicUrl: `https://inflight-clean-${streamId}.trycloudflare.com`,
+        close: async () => {
+          transportCloseStartedA = true;
+          await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
+          transportCloseFinishedA = true;
+        },
+      }),
+      publicInfoFetcher: (_url, init) => {
+        verifyEnteredResolveA();
+        return new Promise<Response>((_resolveRes, rejectRes) => {
+          if (init?.signal?.aborted) {
+            verifySignalAbortedA = true;
+            rejectRes(new Error("aborted"));
+            return;
+          }
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              verifySignalAbortedA = true;
+              rejectRes(new Error("aborted"));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    try {
+      const started = await launcherA.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootRes.status).toBe(200);
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      const startReq = fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "33333333-3333-4333-8333-333333333333",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      }).catch(() => undefined);
+
+      await verifyEnteredA;
+      expect(transportCloseStartedA).toBe(false);
+      expect(transportCloseFinishedA).toBe(false);
+
+      await launcherA.close();
+      expect(verifySignalAbortedA).toBe(true);
+      expect(transportCloseStartedA).toBe(true);
+      expect(transportCloseFinishedA).toBe(true);
+      expect(launcherA.getPendingTransportTeardownCount()).toBe(0);
+      await startReq;
+    } finally {
+      await launcherA.close().catch(() => undefined);
+      rmSync(dirA, { recursive: true, force: true });
+    }
+
+    // Subcase B: candidate transport.close() rejects during launcher.close() -> close() rejects
+    // with TunnelTerminationError, retains the retryable handle, and a subsequent close() retries it.
+    const dirB = makeTempDir("launcher-inflight-close-fail");
+    const wsB = resolve(dirB, "workspace");
+    mkdirSync(wsB, { recursive: true });
+
+    let verifyEnteredResolveB!: () => void;
+    const verifyEnteredB = new Promise<void>((resolvePromise) => {
+      verifyEnteredResolveB = resolvePromise;
+    });
+    let closeAttemptsB = 0;
+    let failCloseB = true;
+
+    const launcherB = new PeekfeedLauncherServer({
+      workspaceDir: wsB,
+      disableControlFile: true,
+      consentConfigDir: resolve(dirB, "consent-config"),
+      renderHtml: () => "<html></html>",
+      verifyRetryDelayMs: 5_000,
+      tunnelFactory: async ({ streamId }) => ({
+        mode: "local_tunnel",
+        publicUrl: `https://inflight-fail-${streamId}.trycloudflare.com`,
+        close: async () => {
+          closeAttemptsB += 1;
+          if (failCloseB) {
+            const eperm = new Error("kill EPERM") as NodeJS.ErrnoException;
+            eperm.code = "EPERM";
+            throw new TunnelTerminationError("Failed to terminate candidate tunnel", {
+              cause: eperm,
+            });
+          }
+        },
+      }),
+      // Intentionally ignore `init.signal` to also prove launcher aborts verification cleanly
+      // even if a custom fetcher does not honor AbortSignal.
+      publicInfoFetcher: () => {
+        verifyEnteredResolveB();
+        return new Promise<Response>(() => {
+          // never settles on its own
+        });
+      },
+    });
+
+    try {
+      const started = await launcherB.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootRes.status).toBe(200);
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      const startReq = fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "44444444-4444-4444-8444-444444444444",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      }).catch(() => undefined);
+
+      await verifyEnteredB;
+
+      let closeErr: unknown;
+      try {
+        await launcherB.close();
+      } catch (err) {
+        closeErr = err;
+      }
+      expect(closeErr).toBeInstanceOf(TunnelTerminationError);
+      expect(((closeErr as Error).cause as NodeJS.ErrnoException)?.code).toBe("EPERM");
+      expect(closeAttemptsB).toBe(1);
+      expect(launcherB.getPendingTransportTeardownCount()).toBe(1);
+
+      // Retry via launcher.close() once transport teardown can succeed -> clears retained handle.
+      failCloseB = false;
+      await expect(launcherB.close()).resolves.toBeUndefined();
+      expect(closeAttemptsB).toBe(2);
+      expect(launcherB.getPendingTransportTeardownCount()).toBe(0);
+      await startReq;
+    } finally {
+      failCloseB = false;
+      await launcherB.close().catch(() => undefined);
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 2: CloudflareTunnelAdapter never sends SIGTERM/SIGKILL to a potentially recycled PGID after leader exits with surviving descendant", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // Case 1: Leader exits while descendant keeps PGID alive -> descendant exits and OS recycles
+    // PGID before close() -> close() performs only non-destructive probes, sends ZERO SIGTERM/SIGKILL,
+    // and fails closed with TunnelTerminationError.
+    const pid1 = 525251;
+    let groupPresent1 = true;
+    const killLog1: Array<{ target: number; signal: string | number | undefined }> = [];
+    let childKillCalls1 = 0;
+
+    const child1 = new EventEmitter() as ChildProcess;
+    const stdout1 = new PassThrough();
+    const stderr1 = new PassThrough();
+    let exitCode1: number | null = null;
+    Object.defineProperty(child1, "pid", { value: pid1 });
+    Object.defineProperty(child1, "stdout", { value: stdout1 });
+    Object.defineProperty(child1, "stderr", { value: stderr1 });
+    Object.defineProperty(child1, "exitCode", { get: () => exitCode1 });
+    Object.defineProperty(child1, "signalCode", { get: () => null });
+    child1.kill = (() => {
+      childKillCalls1 += 1;
+      return true;
+    }) as ChildProcess["kill"];
+
+    const adapter1 = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        killLog1.push({ target, signal });
+        if (target === -pid1 && groupPresent1) {
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process group");
+      }) as typeof process.kill,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stderr1.write("INF https://recycled-pgid-desc-1.trycloudflare.com\n");
+        }, 10);
+        return child1;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle1 = await adapter1.start({ localPort: 4173, streamId: "recycled-pgid-1" });
+    // Leader exits while descendant is still alive (probe reports group alive).
+    exitCode1 = 0;
+    child1.emit("exit", 0, null);
+    expect(killLog1).toEqual([{ target: -pid1, signal: 0 }]);
+
+    // Later, descendant exited and OS recycled PGID for an unrelated group -> probe still reports present.
+    killLog1.length = 0;
+    await expect(handle1.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(killLog1.every((entry) => entry.signal === 0)).toBe(true);
+    expect(
+      killLog1.some(
+        (entry) => entry.target === -pid1 && (entry.signal === "SIGTERM" || entry.signal === "SIGKILL"),
+      ),
+    ).toBe(false);
+    expect(childKillCalls1).toBe(0);
+
+    // Case 2: Leader exits while descendant is alive, then group disappears (ESRCH) before close()
+    // -> close() confirms ESRCH non-destructively, resolves cleanly, and retires PGID.
+    const pid2 = 525252;
+    let groupPresent2 = true;
+    const killLog2: Array<{ target: number; signal: string | number | undefined }> = [];
+    const child2 = new EventEmitter() as ChildProcess;
+    const stdout2 = new PassThrough();
+    const stderr2 = new PassThrough();
+    let exitCode2: number | null = null;
+    Object.defineProperty(child2, "pid", { value: pid2 });
+    Object.defineProperty(child2, "stdout", { value: stdout2 });
+    Object.defineProperty(child2, "stderr", { value: stderr2 });
+    Object.defineProperty(child2, "exitCode", { get: () => exitCode2 });
+    Object.defineProperty(child2, "signalCode", { get: () => null });
+    child2.kill = (() => true) as ChildProcess["kill"];
+
+    const adapter2 = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        killLog2.push({ target, signal });
+        if (target === -pid2 && groupPresent2) {
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process group");
+      }) as typeof process.kill,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stderr2.write("INF https://recycled-pgid-desc-2.trycloudflare.com\n");
+        }, 10);
+        return child2;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle2 = await adapter2.start({ localPort: 4173, streamId: "recycled-pgid-2" });
+    exitCode2 = 0;
+    child2.emit("exit", 0, null);
+    groupPresent2 = false;
+    killLog2.length = 0;
+    await expect(handle2.close()).resolves.toBeUndefined();
+    expect(killLog2).toEqual([{ target: -pid2, signal: 0 }]);
+
+    // Even if OS later recycles the PGID, a repeated close() never probes or signals it.
+    groupPresent2 = true;
+    killLog2.length = 0;
+    await expect(handle2.close()).resolves.toBeUndefined();
+    expect(killLog2).toEqual([]);
+
+    // Case 3: Leader is alive at close() (SIGTERM sent to -pid), exits during termGraceMs while
+    // descendant keeps PGID alive -> escalation MUST NOT send SIGKILL to -pid after leader exit!
+    const pid3 = 525253;
+    const killLog3: Array<{ target: number; signal: string | number | undefined }> = [];
+    const child3 = new EventEmitter() as ChildProcess;
+    const stdout3 = new PassThrough();
+    const stderr3 = new PassThrough();
+    let exitCode3: number | null = null;
+    Object.defineProperty(child3, "pid", { value: pid3 });
+    Object.defineProperty(child3, "stdout", { value: stdout3 });
+    Object.defineProperty(child3, "stderr", { value: stderr3 });
+    Object.defineProperty(child3, "exitCode", { get: () => exitCode3 });
+    Object.defineProperty(child3, "signalCode", { get: () => null });
+    child3.kill = (() => true) as ChildProcess["kill"];
+
+    const adapter3 = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        killLog3.push({ target, signal });
+        if (target === -pid3 && signal === "SIGTERM") {
+          // Leader exits upon SIGTERM, while descendant (or later recycled group) keeps -pid3 alive.
+          exitCode3 = 0;
+          queueMicrotask(() => child3.emit("exit", 0, null));
+        }
+        if (target === -pid3) {
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process");
+      }) as typeof process.kill,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stderr3.write("INF https://recycled-pgid-desc-3.trycloudflare.com\n");
+        }, 10);
+        return child3;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle3 = await adapter3.start({ localPort: 4173, streamId: "recycled-pgid-3" });
+    await expect(handle3.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(killLog3.some((entry) => entry.target === -pid3 && entry.signal === "SIGTERM")).toBe(
+      true,
+    );
+    expect(killLog3.some((entry) => entry.target === -pid3 && entry.signal === "SIGKILL")).toBe(
+      false,
+    );
+  });
+
+  test("Astra re-review Finding 3: PATH entries containing symlink/.. select the OS-resolved executable (/b/cloudflared) instead of lexically collapsing to /a/cloudflared", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const dir = makeTempDir("cloudflared-path-dotdot-entry");
+    const savedPath = process.env.PATH;
+    const savedCwd = process.cwd();
+    const binName = "cloudflared";
+    try {
+      const emptyWs = resolve(dir, "empty-ws");
+      mkdirSync(emptyWs, { recursive: true });
+
+      const dirA = resolve(dir, "a");
+      const dirB = resolve(dir, "b");
+      const dirBSub = resolve(dirB, "subdir");
+      mkdirSync(dirA, { recursive: true, mode: 0o755 });
+      mkdirSync(dirBSub, { recursive: true, mode: 0o755 });
+
+      const binA = resolve(dirA, binName);
+      const binB = resolve(dirB, binName);
+      writeFileSync(binA, "#!/bin/sh\necho wrong-a\n", { mode: 0o755 });
+      writeFileSync(binB, "#!/bin/sh\necho right-b\n", { mode: 0o755 });
+      chmodSync(binA, 0o755);
+      chmodSync(binB, 0o755);
+
+      // `/a/link -> /b/subdir`, so OS lookup for `/a/link/../cloudflared` executes `/b/cloudflared`.
+      symlinkSync(dirBSub, resolve(dirA, "link"));
+
+      // 1. Absolute PATH entry `/a/link/..` must select `/b/cloudflared`, NOT `/a/cloudflared`.
+      process.env.PATH = `${dirA}/link/..`;
+      const resolvedAbs = resolveCloudflaredBinary({ workspaceDir: emptyWs });
+      expect(resolvedAbs).toBe(binB);
+      expect(resolvedAbs).not.toBe(binA);
+      expect(readFileSync(resolvedAbs!, "utf8")).toContain("right-b");
+
+      // ensureCloudflaredBinary must also resolve `/b/cloudflared` without downloading.
+      const ensuredAbs = await ensureCloudflaredBinary({
+        workspaceDir: emptyWs,
+        fetchImpl: (async () => {
+          throw new Error("should not download when PATH binary exists");
+        }) as unknown as typeof fetch,
+      });
+      expect(ensuredAbs).toBe(binB);
+
+      // 2. Relative PATH entry `a/link/..` from parent dir must ALSO select `/b/cloudflared`.
+      process.chdir(dir);
+      process.env.PATH = "a/link/..";
+      const resolvedRel = resolveCloudflaredBinary({ workspaceDir: emptyWs });
+      expect(resolvedRel).toBe(binB);
+      expect(resolvedRel).not.toBe(binA);
+      process.chdir(savedCwd);
+
+      // 3. When `/a/link -> <ws>/.peekfeed/bin/subdir` (rejected world-writable workspace binary),
+      //    `PATH=/a/link/..` must reject it (NOT return decoy `/a/cloudflared` or unsafe ws binary).
+      const unsafeWs = resolve(dir, "unsafe-ws");
+      const unsafePeekfeed = resolve(unsafeWs, ".peekfeed");
+      const unsafeBinDir = resolve(unsafePeekfeed, "bin");
+      const unsafeBinSub = resolve(unsafeBinDir, "subdir");
+      mkdirSync(unsafeBinSub, { recursive: true, mode: 0o700 });
+      chmodSync(unsafePeekfeed, 0o700);
+      chmodSync(unsafeBinDir, 0o700);
+      const unsafeBin = resolve(unsafeBinDir, binName);
+      writeFileSync(unsafeBin, "#!/bin/sh\necho unsafe-ws\n", { mode: 0o777 });
+      chmodSync(unsafeBin, 0o777);
+
+      const decoyDir = resolve(dir, "decoy");
+      mkdirSync(decoyDir, { recursive: true, mode: 0o755 });
+      writeFileSync(resolve(decoyDir, binName), "#!/bin/sh\necho decoy\n", { mode: 0o755 });
+      symlinkSync(unsafeBinSub, resolve(decoyDir, "link"));
+
+      process.env.PATH = `${decoyDir}/link/..`;
+      expect(resolveCloudflaredBinary({ workspaceDir: unsafeWs })).toBeUndefined();
+      process.env.PATH = `${decoyDir}/link/..:${dirA}/link/..`;
+      expect(resolveCloudflaredBinary({ workspaceDir: unsafeWs })).toBe(binB);
+    } finally {
+      process.chdir(savedCwd);
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 4: macOS (Darwin) extended ACLs are inspected on install directories and workspace executables and fail closed", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const dir = makeTempDir("cloudflared-darwin-acl");
+    const savedPath = process.env.PATH;
+    try {
+      process.env.PATH = "";
+
+      // Direct parser unit checks covering clean, xattr-only, deny-only, unsafe allow, and malformed output.
+      expect(
+        parseDarwinCloudflaredLsAclStatus(
+          "drwx------  2 alice  staff  64 Dec  7 12:00 /ws/.peekfeed\n",
+          { isDirectory: true, mode: 0o700 },
+        ),
+      ).toBe("none");
+      expect(
+        parseDarwinCloudflaredLsAclStatus(
+          "drwx------@ 2 alice  staff  64 Dec  7 12:00 /ws/.peekfeed\n 0: group:everyone deny delete\n",
+          { isDirectory: true, mode: 0o700 },
+        ),
+      ).toBe("none");
+      expect(
+        parseDarwinCloudflaredLsAclStatus(
+          "drwx------+ 2 alice  staff  64 Dec  7 12:00 /ws/.peekfeed\n 0: user:bob allow search\n",
+          { isDirectory: true, mode: 0o700 },
+        ),
+      ).toBe("present");
+      expect(
+        parseDarwinCloudflaredLsAclStatus(
+          "-rwxr-xr-x  1 alice  staff  100 Dec  7 12:00 /ws/.peekfeed/bin/cloudflared\n",
+          { isDirectory: false, mode: 0o755 },
+        ),
+      ).toBe("none");
+      expect(
+        parseDarwinCloudflaredLsAclStatus(
+          "-rwxr-xr-x+ 1 alice  staff  100 Dec  7 12:00 /ws/.peekfeed/bin/cloudflared\n 0: user:bob allow write\n",
+          { isDirectory: false, mode: 0o755 },
+        ),
+      ).toBe("present");
+      expect(
+        parseDarwinCloudflaredLsAclStatus(
+          "-rwxr-xr-x+ 1 alice  staff  100 Dec  7 12:00 /ws/.peekfeed/bin/cloudflared\n",
+          { isDirectory: false, mode: 0o755 },
+        ),
+      ).toBe("unknown");
+      expect(
+        parseDarwinCloudflaredLsAclStatus("", { isDirectory: true, mode: 0o700 }),
+      ).toBe("unknown");
+
+      const makeCleanDarwinWorkspace = (name: string) => {
+        const ws = resolve(dir, name);
+        const pf = resolve(ws, ".peekfeed");
+        const binDir = resolve(pf, "bin");
+        mkdirSync(binDir, { recursive: true, mode: 0o700 });
+        chmodSync(pf, 0o700);
+        chmodSync(binDir, 0o700);
+        const binPath = resolve(binDir, "cloudflared");
+        writeFileSync(binPath, "#!/bin/sh\necho darwin-ok\n", { mode: 0o755 });
+        chmodSync(binPath, 0o755);
+        return { ws, pf, binDir, binPath };
+      };
+
+      const makeMockDarwinLs =
+        (outputs: Map<string, string | Error>) =>
+        ((file: string, args?: readonly string[]) => {
+          expect(file).toBe("/bin/ls");
+          expect(args?.[0]).toBe("-ldeq");
+          expect(args?.[1]).toBe("--");
+          const targetPath = args?.[2] ?? "";
+          const entry = outputs.get(targetPath);
+          if (entry instanceof Error) {
+            throw entry;
+          }
+          if (entry !== undefined) {
+            return entry;
+          }
+          const st = lstatSync(targetPath);
+          return st.isDirectory()
+            ? `drwx------  2 alice  staff  64 Dec  7 12:00 ${targetPath}\n`
+            : `-rwxr-xr-x  1 alice  staff  100 Dec  7 12:00 ${targetPath}\n`;
+        }) as unknown as typeof execFileSync;
+
+      // (a) Clean Darwin directory & binary with no extended ACLs -> accepted.
+      const clean = makeCleanDarwinWorkspace("darwin-clean");
+      const cleanLs = makeMockDarwinLs(new Map());
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: clean.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: cleanLs,
+        }),
+      ).toBe(clean.binPath);
+      expect(
+        ensureCloudflaredBinDirectory(clean.ws, {
+          platformOverride: "darwin",
+          darwinLsExecFileSync: cleanLs,
+        }),
+      ).toBe(clean.binDir);
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: clean.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: cleanLs,
+        }),
+      ).resolves.toBe(clean.binPath);
+
+      // (b) Mode-0700 install dir (`.peekfeed` or `.peekfeed/bin`) with an extended ACL granting
+      //     another user traversal (`search`) or write -> rejected.
+      const dirAcl = makeCleanDarwinWorkspace("darwin-dir-acl");
+      const badDirLs = makeMockDarwinLs(
+        new Map([
+          [
+            dirAcl.binDir,
+            `drwx------+ 2 alice  staff  64 Dec  7 12:00 ${dirAcl.binDir}\n 0: user:other allow search,add_file\n`,
+          ],
+        ]),
+      );
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: dirAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badDirLs,
+        }),
+      ).toBeUndefined();
+      expect(() =>
+        ensureCloudflaredBinDirectory(dirAcl.ws, {
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badDirLs,
+        }),
+      ).toThrow(/unsafe macOS extended ACL/);
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: dirAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badDirLs,
+        }),
+      ).rejects.toThrow(/unsafe macOS extended ACL/);
+
+      // Traversal-only (`search`) on `.peekfeed` (mode 0700) is also rejected.
+      const badPeekfeedLs = makeMockDarwinLs(
+        new Map([
+          [
+            dirAcl.pf,
+            `drwx------+ 2 alice  staff  64 Dec  7 12:00 ${dirAcl.pf}\n 0: user:other allow search\n`,
+          ],
+        ]),
+      );
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: dirAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badPeekfeedLs,
+        }),
+      ).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: dirAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badPeekfeedLs,
+        }),
+      ).rejects.toThrow(/unsafe macOS extended ACL/);
+
+      // (c) Mode-0755 binary with an extended ACL granting write to another user -> rejected.
+      const binAcl = makeCleanDarwinWorkspace("darwin-bin-acl");
+      const badBinLs = makeMockDarwinLs(
+        new Map([
+          [
+            binAcl.binPath,
+            `-rwxr-xr-x+ 1 alice  staff  100 Dec  7 12:00 ${binAcl.binPath}\n 0: user:other allow write,append\n`,
+          ],
+        ]),
+      );
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: binAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badBinLs,
+        }),
+      ).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: binAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: badBinLs,
+        }),
+      ).rejects.toThrow(/unsafe macOS extended ACL/);
+
+      // Staged executable during download on Darwin also inspects Darwin ACL before renameSync.
+      const stageWs = resolve(dir, "darwin-stage-acl");
+      mkdirSync(stageWs, { recursive: true });
+      const stageTmpName = ".cloudflared.tmp.darwin-acl-test";
+      const stageTmpPath = resolve(stageWs, ".peekfeed", "bin", stageTmpName);
+      const badStageLs = makeMockDarwinLs(
+        new Map([
+          [
+            stageTmpPath,
+            `-rwxr-xr-x+ 1 alice  staff  100 Dec  7 12:00 ${stageTmpPath}\n 0: user:other allow write\n`,
+          ],
+        ]),
+      );
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: stageWs,
+          platformOverride: "darwin",
+          downloadUrlOverride: "https://example.invalid/cloudflared-synthetic-darwin",
+          tempFileName: stageTmpName,
+          darwinLsExecFileSync: badStageLs,
+          fetchImpl: (async () =>
+            new Response(new Uint8Array(Buffer.from("#!/bin/sh\necho staged\n")), {
+              status: 200,
+            })) as unknown as typeof fetch,
+        }),
+      ).rejects.toThrow(/unsafe macOS extended ACL/);
+      expect(existsSync(resolve(stageWs, ".peekfeed", "bin", "cloudflared"))).toBe(false);
+      expect(existsSync(stageTmpPath)).toBe(false);
+
+      // (d) ACL inspection command error / unverifiable output -> fails closed.
+      const errAcl = makeCleanDarwinWorkspace("darwin-err-acl");
+      const failingLs = makeMockDarwinLs(
+        new Map([[errAcl.binPath, new Error("ls timed out")]]),
+      );
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: errAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: failingLs,
+        }),
+      ).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: errAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: failingLs,
+        }),
+      ).rejects.toThrow(/without verified absence of unsafe macOS extended ACL/);
+
+      const truncatedLs = makeMockDarwinLs(
+        new Map([
+          [errAcl.pf, `drwx------+ 2 alice  staff  64 Dec  7 12:00 ${errAcl.pf}\n`],
+        ]),
+      );
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: errAcl.ws,
+          platformOverride: "darwin",
+          darwinLsExecFileSync: truncatedLs,
+        }),
+      ).rejects.toThrow(/without verified absence of unsafe macOS extended ACL/);
+
+      // CloudflareTunnelAdapter.start() also refuses the workspace binary when Darwin ACL check fails.
+      const adapter = new CloudflareTunnelAdapter({
+        workspaceDir: binAcl.ws,
+        platformOverride: "darwin",
+        darwinLsExecFileSync: badBinLs,
+      });
+      await expect(
+        adapter.start({ localPort: 4173, streamId: "darwin-acl-refuse" }),
+      ).rejects.toThrow(/cloudflared not found/);
+    } finally {
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -76,6 +76,7 @@ export interface LauncherTunnelFactoryOptions {
   localPort: number;
   streamId: string;
   expectedLocalPort: number;
+  signal?: AbortSignal;
 }
 
 export interface LauncherServerOptions {
@@ -543,6 +544,13 @@ interface PendingTransportTeardown {
   shareId: string;
   handle: TransportHandle;
   notifyOnSuccess: boolean;
+  lastError: TunnelTerminationError;
+}
+
+interface ActiveStartPreparation {
+  abortController: AbortController;
+  settled: Promise<void>;
+  getTeardownError: () => TunnelTerminationError | undefined;
 }
 
 function toTunnelTerminationError(reason: unknown): TunnelTerminationError {
@@ -609,6 +617,7 @@ export class PeekfeedLauncherServer {
   private removeControlFile?: () => void;
   private controlFilePath?: string;
   private pendingTransportClosures = new Set<PendingTransportTeardown>();
+  private activeStartPreparations = new Set<ActiveStartPreparation>();
 
   // Bootstrap & sliding session bearer state (never embedded in HTML or cookies)
   private activeBootstrapHash?: Buffer;
@@ -790,6 +799,7 @@ export class PeekfeedLauncherServer {
     this.lifecycleTimer = undefined;
     this.removeControlFile?.();
     this.removeControlFile = undefined;
+    const previouslyPending = Array.from(this.pendingTransportClosures);
     const closingServer = new Promise<void>((done) => {
       if (!this.server) {
         done();
@@ -799,10 +809,44 @@ export class PeekfeedLauncherServer {
       this.server.closeAllConnections();
       this.server = undefined;
     });
-    const [, stopResult] = await Promise.allSettled([
-      closingServer,
-      this.runExclusive(() => this.stopActiveShare()),
-    ]);
+
+    const drainAndStop = async (): Promise<void> => {
+      // Cancel and await all in-flight start preparations OUTSIDE runExclusive() so a
+      // candidate waiting to commit inside runExclusive() can never deadlock shutdown,
+      // and so any detached tunnel started during prepareAndCommitStart() is fully
+      // cancelled and disposed (or tracked as a retryable pending teardown) before close() settles.
+      let inFlightTeardownError: TunnelTerminationError | undefined;
+      while (this.activeStartPreparations.size > 0) {
+        const batch = Array.from(this.activeStartPreparations);
+        for (const prep of batch) {
+          prep.abortController.abort();
+        }
+        await Promise.allSettled(batch.map((prep) => prep.settled));
+        for (const prep of batch) {
+          inFlightTeardownError ??= prep.getTeardownError();
+        }
+      }
+
+      let stopError: unknown;
+      try {
+        await this.runExclusive(() => this.stopActiveShare(previouslyPending));
+      } catch (err) {
+        stopError = err;
+      }
+
+      if (stopError !== undefined) {
+        throw stopError;
+      }
+      if (inFlightTeardownError !== undefined) {
+        throw inFlightTeardownError;
+      }
+      const remainingPending = this.pendingTransportClosures.values().next().value;
+      if (remainingPending) {
+        throw remainingPending.lastError;
+      }
+    };
+
+    const [, stopResult] = await Promise.allSettled([closingServer, drainAndStop()]);
     if (stopResult.status === "rejected") {
       throw stopResult.reason;
     }
@@ -1090,12 +1134,16 @@ export class PeekfeedLauncherServer {
       terminateReason: opts.terminateReason,
     });
     if (result.failedTransport) {
+      const transportError =
+        result.transportError ??
+        toTunnelTerminationError(new Error("Failed to close share tunnel transport"));
       this.pendingTransportClosures.add({
         shareId: share.shareId,
         handle: result.failedTransport,
         notifyOnSuccess: opts.notifyOnStop !== false,
+        lastError: transportError,
       });
-      return result.transportError;
+      return transportError;
     }
     if (opts.notifyOnStop !== false) {
       this.notifyShareStoppedSafe();
@@ -1118,14 +1166,19 @@ export class PeekfeedLauncherServer {
           this.notifyShareStoppedSafe();
         }
       } catch (err) {
-        firstError ??= toTunnelTerminationError(err);
+        const teardownErr = toTunnelTerminationError(err);
+        entry.lastError = teardownErr;
+        firstError ??= teardownErr;
       }
     }
     return firstError;
   }
 
-  private async stopActiveShare(): Promise<void> {
-    const previouslyPending = Array.from(this.pendingTransportClosures);
+  private async stopActiveShare(
+    previouslyPending: readonly PendingTransportTeardown[] = Array.from(
+      this.pendingTransportClosures,
+    ),
+  ): Promise<void> {
     const share = this.active;
     let teardownError: TunnelTerminationError | undefined;
     if (share) {
@@ -1149,26 +1202,87 @@ export class PeekfeedLauncherServer {
     }
   }
 
-  private async verifyPublicInfo(publicUrl: string, expectedStreamId: string): Promise<boolean> {
+  private raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) {
+      return promise;
+    }
+    if (signal.aborted) {
+      return Promise.reject(new HttpError(503, "Launcher is closing"));
+    }
+    return new Promise<T>((resolveRace, rejectRace) => {
+      const onAbort = () => {
+        rejectRace(new HttpError(503, "Launcher is closing"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolveRace(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          rejectRace(err);
+        },
+      );
+    });
+  }
+
+  private async verifyPublicInfo(
+    publicUrl: string,
+    expectedStreamId: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const fetcher = this.options.publicInfoFetcher ?? fetch;
     const targetUrl = `${publicUrl.replace(/\/+$/, "")}/api/info`;
     for (let attempt = 0; attempt < VERIFY_PUBLIC_ATTEMPTS; attempt += 1) {
+      if (signal?.aborted || this.isClosing) {
+        return false;
+      }
+      const timeoutSignal = AbortSignal.timeout(4000);
+      const attemptSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
       try {
-        const res = await fetcher(targetUrl, {
-          method: "GET",
-          signal: AbortSignal.timeout(4000),
-        });
+        const fetchPromise = Promise.resolve().then(() =>
+          fetcher(targetUrl, {
+            method: "GET",
+            signal: attemptSignal,
+          }),
+        );
+        // Prevent unhandled rejections if abort wins the race while a custom fetcher ignores `signal`.
+        void fetchPromise.catch(() => undefined);
+
+        const res = await this.raceWithAbort(fetchPromise, signal);
+        if (signal?.aborted || this.isClosing) {
+          return false;
+        }
         if (res.ok) {
-          const data = (await res.json()) as { streamId?: unknown };
+          const jsonPromise = res.json() as Promise<{ streamId?: unknown }>;
+          void jsonPromise.catch(() => undefined);
+          const data = await this.raceWithAbort(jsonPromise, signal);
           if (data && data.streamId === expectedStreamId) {
             return true;
           }
         }
       } catch {
+        if (signal?.aborted || this.isClosing) {
+          return false;
+        }
         // Retry until attempts exhausted.
       }
       if (attempt < VERIFY_PUBLIC_ATTEMPTS - 1 && this.verifyRetryDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, this.verifyRetryDelayMs));
+        if (signal?.aborted || this.isClosing) {
+          return false;
+        }
+        await new Promise<void>((resolveDelay) => {
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolveDelay();
+          };
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolveDelay();
+          }, this.verifyRetryDelayMs);
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
       }
     }
     return false;
@@ -1183,7 +1297,11 @@ export class PeekfeedLauncherServer {
   private async prepareAndCommitStart(
     request: StartRequest,
     inFlightMeta: { cancelledByRevoke: boolean; sourceLocation?: string; agent?: string },
+    signal?: AbortSignal,
   ): Promise<ActiveShareSummary> {
+    if (this.isClosing || signal?.aborted) {
+      throw new HttpError(503, "Launcher is closing");
+    }
     const { target, level, admissionMode, ttlMs, online, shareAll, previewId } = request;
 
     let pinnedCandidate: PinnedCandidate | undefined;
@@ -1435,12 +1553,16 @@ export class PeekfeedLauncherServer {
       }
 
       const { port } = await sidecar.start();
+      if (this.isClosing || signal?.aborted) {
+        throw new HttpError(503, "Launcher is closing");
+      }
       if (online) {
         if (useCustomTunnelFactory) {
           prepared.transport = await this.options.tunnelFactory!({
             localPort: port,
             streamId: session.id,
             expectedLocalPort: port,
+            signal,
           });
         } else {
           const tunnel = new CloudflareTunnelAdapter({
@@ -1452,10 +1574,21 @@ export class PeekfeedLauncherServer {
             localPort: port,
             streamId: session.id,
             expectedLocalPort: port,
+            signal,
           });
         }
 
-        const verified = await this.verifyPublicInfo(prepared.transport.publicUrl, session.id);
+        if (this.isClosing || signal?.aborted) {
+          throw new HttpError(503, "Launcher is closing");
+        }
+        const verified = await this.verifyPublicInfo(
+          prepared.transport.publicUrl,
+          session.id,
+          signal,
+        );
+        if (this.isClosing || signal?.aborted) {
+          throw new HttpError(503, "Launcher is closing");
+        }
         if (!verified) {
           throw new HttpError(502, "tunnel_unverified", "tunnel_unverified");
         }
@@ -2291,12 +2424,35 @@ export class PeekfeedLauncherServer {
           return;
         }
 
+        if (this.isClosing) {
+          throw new HttpError(503, "Launcher is closing");
+        }
+
         const inFlightMeta: {
           cancelledByRevoke: boolean;
           sourceLocation?: string;
           agent?: string;
         } = { cancelledByRevoke: false };
-        const promise = this.prepareAndCommitStart(request, inFlightMeta);
+        const abortController = new AbortController();
+        let inFlightTeardownError: TunnelTerminationError | undefined;
+        const promise = this.prepareAndCommitStart(request, inFlightMeta, abortController.signal);
+        const settled = promise.then(
+          () => undefined,
+          (err) => {
+            if (err instanceof TunnelTerminationError) {
+              inFlightTeardownError = err;
+            }
+          },
+        );
+        const prepEntry: ActiveStartPreparation = {
+          abortController,
+          settled,
+          getTeardownError: () => inFlightTeardownError,
+        };
+        this.activeStartPreparations.add(prepEntry);
+        void settled.finally(() => {
+          this.activeStartPreparations.delete(prepEntry);
+        });
         this.inFlightStart = {
           clientRequestId: request.clientRequestId,
           fingerprint: request.fingerprint,
