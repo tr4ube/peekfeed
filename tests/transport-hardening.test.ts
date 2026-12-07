@@ -16561,4 +16561,122 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
     directOverlapLog.createStreamCollector().push(`lead headprefix${longBody}\nbravotail end\n`);
     expect(directOverlapLog.format()).toBe("lead [REDACTED:ENV] end");
   });
+
+  test("PR26 Astra Re-review Finding 6: merged literal spans never unmask structural passwords, URL credentials/queries, CLI flags, or headers", () => {
+    // 1. Reproduction 1: merged literal span consuming `password` key prefix MUST NOT expose `dummy_value`.
+    const pwdMasker = new EnvLiteralMasker(["alpha\nbravo", "bravo password"]);
+    const pwdSingleLog = new TunnelDiagnosticLog({ literalSecretMasker: pwdMasker });
+    pwdSingleLog.createStreamCollector().push("alpha\nbravo password=dummy_value\n");
+    const pwdSingleOut = pwdSingleLog.format();
+    expect(pwdSingleOut).not.toContain("alpha");
+    expect(pwdSingleOut).not.toContain("bravo");
+    expect(pwdSingleOut).not.toContain("password");
+    expect(pwdSingleOut).not.toContain("dummy_value");
+    expect(pwdSingleOut).toContain("[REDACTED:ENV]");
+    expect(pwdSingleOut).toContain("[REDACTED:SECRET]");
+
+    // 1b. Chunked delivery for Reproduction 1.
+    const pwdChunkedLog = new TunnelDiagnosticLog({ literalSecretMasker: pwdMasker });
+    const pwdChunked = pwdChunkedLog.createStreamCollector();
+    for (const chunk of ["al", "pha\n", "bra", "vo pass", "word=dummy_value\n"]) {
+      pwdChunked.push(chunk);
+    }
+    pwdChunked.flush();
+    const pwdChunkedOut = pwdChunkedLog.format();
+    expect(pwdChunkedOut).not.toContain("alpha");
+    expect(pwdChunkedOut).not.toContain("bravo");
+    expect(pwdChunkedOut).not.toContain("password");
+    expect(pwdChunkedOut).not.toContain("dummy_value");
+
+    // 2. Reproduction 2: merged literal span consuming `https` scheme prefix MUST NOT expose
+    // URI userinfo credentials or URL query values.
+    const urlMasker = new EnvLiteralMasker(["alpha\nbravo", "bravo https"]);
+    const urlSingleLog = new TunnelDiagnosticLog({ literalSecretMasker: urlMasker });
+    urlSingleLog
+      .createStreamCollector()
+      .push("alpha\nbravo https://alice:dummy_pass@example.invalid/p?token=dummy_query_secret\n");
+    const urlSingleOut = urlSingleLog.format();
+    expect(urlSingleOut).not.toContain("alpha");
+    expect(urlSingleOut).not.toContain("bravo");
+    expect(urlSingleOut).not.toContain("https");
+    expect(urlSingleOut).not.toContain("alice");
+    expect(urlSingleOut).not.toContain("dummy_pass");
+    expect(urlSingleOut).not.toContain("dummy_query_secret");
+    expect(urlSingleOut).toContain("[REDACTED:ENV]");
+    expect(urlSingleOut).toContain("[REDACTED:CREDENTIALS]");
+    expect(urlSingleOut).toContain("[REDACTED:QUERY]");
+
+    // 2b. Chunked delivery for Reproduction 2.
+    const urlChunkedLog = new TunnelDiagnosticLog({ literalSecretMasker: urlMasker });
+    const urlChunked = urlChunkedLog.createStreamCollector();
+    for (const chunk of [
+      "alpha\n",
+      "bravo htt",
+      "ps://alice:dummy_pass@example.invalid/p?",
+      "token=dummy_query_secret\n",
+    ]) {
+      urlChunked.push(chunk);
+    }
+    urlChunked.flush();
+    const urlChunkedOut = urlChunkedLog.format();
+    expect(urlChunkedOut).not.toContain("alice");
+    expect(urlChunkedOut).not.toContain("dummy_pass");
+    expect(urlChunkedOut).not.toContain("dummy_query_secret");
+
+    // 3. Overlapping literal consuming CLI flag, Authorization/Cookie/Bearer header prefixes.
+    const cliAndHeaderMasker = new EnvLiteralMasker([
+      "alpha\nbravo",
+      "bravo --token",
+      "bravo Authorization",
+      "bravo Cookie",
+      "bravo Bearer",
+    ]);
+    const cliHeaderLog = new TunnelDiagnosticLog({ literalSecretMasker: cliAndHeaderMasker });
+    const cliHeader = cliHeaderLog.createStreamCollector();
+    cliHeader.push("alpha\nbravo --token dummy_cli_secret\n");
+    cliHeader.push('alpha\nbravo Authorization: Digest username="u", response="dummy_digest_secret"\n');
+    cliHeader.push("alpha\nbravo Cookie: session=dummy_cookie_secret\n");
+    cliHeader.push("alpha\nbravo Bearer dummy_bearer_secret_1234\n");
+    cliHeader.flush();
+    const cliHeaderOut = cliHeaderLog.format();
+    expect(cliHeaderOut).not.toContain("dummy_cli_secret");
+    expect(cliHeaderOut).not.toContain("dummy_digest_secret");
+    expect(cliHeaderOut).not.toContain("dummy_cookie_secret");
+    expect(cliHeaderOut).not.toContain("dummy_bearer_secret_1234");
+
+    // 4. Crossing activeMatch split boundary: URI delimiter eaten on line 0 AND password key eaten on line 2.
+    const crossingMasker = new EnvLiteralMasker([
+      "@example.invalid\nbravo",
+      "bravo\ncharlie",
+      "charlie password",
+    ]);
+    const crossingLog = new TunnelDiagnosticLog({ literalSecretMasker: crossingMasker });
+    const crossing = crossingLog.createStreamCollector();
+    crossing.push("https://alice:dummy_pass@example.invalid\n");
+    crossing.push("bravo\n");
+    crossing.push("charlie password=dummy_crossing_val\n");
+    crossing.flush();
+    const crossingOut = crossingLog.format();
+    expect(crossingOut).not.toContain("alice");
+    expect(crossingOut).not.toContain("dummy_pass");
+    expect(crossingOut).not.toContain("dummy_crossing_val");
+    expect(crossingOut).not.toContain("bravo");
+    expect(crossingOut).not.toContain("charlie");
+
+    // 5. Cross-line literal overlapping YAML secret continuation header and a disjoint URL literal on the same line.
+    const contAndUrlMasker = new EnvLiteralMasker([
+      "secret_key:\n  alpha",
+      "alpha\nbravo",
+      "https://u:p@secret.invalid/p?k=v",
+    ]);
+    const contAndUrlLog = new TunnelDiagnosticLog({ literalSecretMasker: contAndUrlMasker });
+    const contAndUrl = contAndUrlLog.createStreamCollector();
+    contAndUrl.push("secret_key:\n  alpha  dummy_cont_tail\nother: ok\n");
+    contAndUrl.push("alpha\nbravo https://u:p@secret.invalid/p?k=v\n");
+    contAndUrl.flush();
+    const contAndUrlOut = contAndUrlLog.format();
+    expect(contAndUrlOut).not.toContain("dummy_cont_tail");
+    expect(contAndUrlOut).not.toContain("secret.invalid");
+    expect(contAndUrlOut).toContain("other: ok");
+  });
 });

@@ -18,6 +18,7 @@ const AUTH_SCHEME_PREFIX_RE =
   /^(Basic|Bearer|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM|HOBA|Mutual|SCRAM-SHA-256|SCRAM-SHA-1|VAPID|DPoP)[ \t]+/i;
 const ALREADY_REDACTED_AUTH_VALUE_RE =
   /^(?:Bearer[ \t]+\[REDACTED:BEARER\]|(?:(?:Basic|Bearer|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM|HOBA|Mutual|SCRAM-SHA-256|SCRAM-SHA-1|VAPID|DPoP)[ \t]+)?\[REDACTED:AUTH\])$/i;
+const BEARER_TOKEN_LINE_RE = /\b(Bearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})/gi;
 const BASIC_TOKEN_RE = /\b(Basic[ \t]+)([A-Za-z0-9+/]{8,}={0,2})(?=$|[\s,;'"`<>()\[\]{}])/gi;
 const COOKIE_HEADER_RE = /\b((?:Set-)?Cookie["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
 const SECRET_HEADER_RE =
@@ -405,6 +406,7 @@ function mergeSpans(spans: TextSpan[]): TextSpan[] {
 function projectSpansThroughEdits(
   spans: readonly TextSpan[],
   edits: readonly TextEdit[],
+  preserveLeadingZeroSpan = false,
 ): TextSpan[] {
   if (spans.length === 0 || edits.length === 0) {
     return spans.map((s) => ({ start: s.start, end: s.end }));
@@ -432,22 +434,32 @@ function projectSpansThroughEdits(
   }
 
   const projected: TextSpan[] = [];
-  for (const span of spans) {
+  for (let idx = 0; idx < spans.length; idx += 1) {
+    const span = spans[idx]!;
     const { start: s, end: e } = span;
-    if (s >= e) continue;
+    const keepLeadingZero = preserveLeadingZeroSpan && idx === 0 && s === 0;
+    if (s >= e) {
+      if (keepLeadingZero) {
+        projected.push({ start: 0, end: 0 });
+      }
+      continue;
+    }
 
     // If the entire literal span was already completely replaced by a single redaction edit,
-    // no characters of the literal remain in the transformed text.
-    let fullyCovered = false;
-    for (const ed of mappedEdits) {
-      if (ed.inStart > s) break;
-      if (ed.inStart <= s && e <= ed.inEnd) {
-        fullyCovered = true;
-        break;
+    // no characters of the literal remain in the transformed text (except an active crossing
+    // continuation anchored at 0, which must remain anchored at 0 so it merges cleanly).
+    if (!keepLeadingZero) {
+      let fullyCovered = false;
+      for (const ed of mappedEdits) {
+        if (ed.inStart > s) break;
+        if (ed.inStart <= s && e <= ed.inEnd) {
+          fullyCovered = true;
+          break;
+        }
       }
-    }
-    if (fullyCovered) {
-      continue;
+      if (fullyCovered) {
+        continue;
+      }
     }
 
     // Map start position `s`.
@@ -484,6 +496,8 @@ function projectSpansThroughEdits(
 
     if (outStart < outEnd) {
       projected.push({ start: outStart, end: outEnd });
+    } else if (keepLeadingZero) {
+      projected.push({ start: 0, end: 0 });
     }
   }
 
@@ -897,6 +911,7 @@ function redactLeadingArrayElement(
   inBlockComment: boolean,
 ): {
   line: string;
+  edit: TextEdit | null;
   keepPending: boolean;
   inBlockComment: boolean;
   unclosedQuote: '"' | "'" | null;
@@ -904,14 +919,20 @@ function redactLeadingArrayElement(
   const len = line.length;
   const trivia = skipArrayTrivia(line, 0, inBlockComment);
   if (trivia.kind === "eol") {
-    return { line, keepPending: true, inBlockComment: trivia.inBlockComment, unclosedQuote: null };
+    return {
+      line,
+      edit: null,
+      keepPending: true,
+      inBlockComment: trivia.inBlockComment,
+      unclosedQuote: null,
+    };
   }
 
   const pos = trivia.pos;
   const ch = line[pos]!;
 
   if (ch === "]" || ch === ")" || ch === "}") {
-    return { line, keepPending: false, inBlockComment: false, unclosedQuote: null };
+    return { line, edit: null, keepPending: false, inBlockComment: false, unclosedQuote: null };
   }
 
   if (ch === '"' || ch === "'") {
@@ -919,11 +940,12 @@ function redactLeadingArrayElement(
     const unclosedQuote = !scanned.closed && scanned.end === len ? ch : null;
     const rawInner = line.slice(pos + 1, scanned.contentEnd);
     if (rawInner.length === 0 || isAlreadyRedactedToken(rawInner)) {
-      return { line, keepPending: false, inBlockComment: false, unclosedQuote };
+      return { line, edit: null, keepPending: false, inBlockComment: false, unclosedQuote };
     }
     const replacement = `${ch}[REDACTED:SECRET]${scanned.closed ? ch : ""}`;
     return {
       line: line.slice(0, pos) + replacement + line.slice(scanned.end),
+      edit: { start: pos, end: scanned.end, replacement },
       keepPending: false,
       inBlockComment: false,
       unclosedQuote,
@@ -935,19 +957,20 @@ function redactLeadingArrayElement(
     const scanned = scanEscapedQuotedStringElement(line, pos, quoteChar, null);
     const rawInner = line.slice(pos + 2, scanned.contentEnd);
     if (rawInner.length === 0 || isAlreadyRedactedToken(rawInner)) {
-      return { line, keepPending: false, inBlockComment: false, unclosedQuote: null };
+      return { line, edit: null, keepPending: false, inBlockComment: false, unclosedQuote: null };
     }
     const escapedQuote = `\\${quoteChar}`;
     const replacement = `${escapedQuote}[REDACTED:SECRET]${scanned.closed ? escapedQuote : ""}`;
     return {
       line: line.slice(0, pos) + replacement + line.slice(scanned.end),
+      edit: { start: pos, end: scanned.end, replacement },
       keepPending: false,
       inBlockComment: false,
       unclosedQuote: null,
     };
   }
 
-  return { line, keepPending: false, inBlockComment: false, unclosedQuote: null };
+  return { line, edit: null, keepPending: false, inBlockComment: false, unclosedQuote: null };
 }
 
 /**
@@ -2619,6 +2642,466 @@ function scrubPostLiteralStages(text: string, workspaceRoot?: string): string {
   return out;
 }
 
+function applyRegexEdits(
+  text: string,
+  regex: RegExp,
+  buildEdit: (match: RegExpExecArray) => TextEdit | null,
+): { text: string; edits: TextEdit[] } {
+  regex.lastIndex = 0;
+  let edits: TextEdit[] | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    if (match[0].length === 0) {
+      regex.lastIndex += 1;
+      continue;
+    }
+    const edit = buildEdit(match);
+    if (edit) {
+      if (!edits) edits = [];
+      edits.push(edit);
+    }
+  }
+  if (!edits || edits.length === 0) {
+    return { text, edits: [] };
+  }
+  let out = "";
+  let pos = 0;
+  for (const edit of edits) {
+    out += text.slice(pos, edit.start) + edit.replacement;
+    pos = edit.end;
+  }
+  return { text: out + text.slice(pos), edits };
+}
+
+function applyLineStructuralPreRedaction(
+  cleanLine: string,
+  spans: readonly TextSpan[],
+  lineOffset = 0,
+  preserveLeadingZeroSpan = false,
+): {
+  text: string;
+  spans: TextSpan[];
+  pendingArraySecretValue: boolean;
+  inArrayBlockComment: boolean;
+  secretContinuation: SecretContinuationIndent | null;
+  unclosedQuote: QuoteDelimiter | null;
+} {
+  let literalSpans = spans as TextSpan[];
+  const project = (edits: readonly TextEdit[]) => {
+    if (literalSpans.length === 0 || edits.length === 0) {
+      return;
+    }
+    const shifted =
+      lineOffset === 0
+        ? edits
+        : edits.map((ed) => ({
+            start: ed.start + lineOffset,
+            end: ed.end + lineOffset,
+            replacement: ed.replacement,
+          }));
+    literalSpans = projectSpansThroughEdits(literalSpans, shifted, preserveLeadingZeroSpan);
+  };
+
+  // Redact arbitrary scheme://userinfo@host URIs (with or without `:password`, including
+  // commas and all RFC 3986 sub-delims) BEFORE literal replacement and scrubSecretsAndPii so
+  // user-only credentials never leak and EMAIL_RE cannot eat `pass@host` leaving `user`.
+  const uriRedacted = redactUriCredentials(cleanLine);
+  let text = uriRedacted.text;
+  project(uriRedacted.edits);
+
+  const urlRedacted = redactUrlQueryAndFragment(text);
+  text = urlRedacted.text;
+  project(urlRedacted.edits);
+
+  // Redact CLI secret flags BEFORE literal replacement and scrubSecretsAndPii so
+  // KV_SECRET_FIELD_RE cannot stop early at commas, semicolons, quotes, or backslash escapes.
+  const cliRedacted = redactCliSecretFlags(text);
+  text = cliRedacted.text;
+  project(cliRedacted.edits);
+
+  // Redact full line-oriented YAML / key-value, prefixed, and structured JSON secret scalars
+  // BEFORE literal replacement so literal spans overlapping key names never expose values.
+  const fieldRedacted = redactLineSecretFields(text);
+  text = fieldRedacted.text;
+  project(fieldRedacted.edits);
+
+  // Redact single-line PEM blocks and HTTP auth/cookie/secret headers BEFORE literal replacement
+  // so literal spans overlapping header names or auth schemes never expose header values.
+  const pemRedacted = applyRegexEdits(text, PEM_SINGLE_LINE_RE, (m) => ({
+    start: m.index,
+    end: m.index + m[0].length,
+    replacement: "[REDACTED:PRIVATE_KEY]",
+  }));
+  text = pemRedacted.text;
+  project(pemRedacted.edits);
+
+  const authRedacted = applyRegexEdits(text, AUTH_HEADER_RE, (m) => {
+    const prefix = m[1]!;
+    const value = m[2]!;
+    const trimmed = value.trim();
+    if (ALREADY_REDACTED_AUTH_VALUE_RE.test(trimmed)) {
+      return null;
+    }
+    const schemeMatch = AUTH_SCHEME_PREFIX_RE.exec(trimmed);
+    if (schemeMatch) {
+      const leadingWs = value.length - value.trimStart().length;
+      const rest = trimmed.slice(schemeMatch[0].length);
+      const isSingleBearer =
+        schemeMatch[1]!.toLowerCase() === "bearer" && /^[A-Za-z0-9._~+/=-]{8,}$/.test(rest);
+      return {
+        start: m.index + prefix.length + leadingWs + schemeMatch[0].length,
+        end: m.index + m[0].length,
+        replacement: isSingleBearer ? "[REDACTED:BEARER]" : "[REDACTED:AUTH]",
+      };
+    }
+    return {
+      start: m.index + prefix.length,
+      end: m.index + m[0].length,
+      replacement: "[REDACTED:AUTH]",
+    };
+  });
+  text = authRedacted.text;
+  project(authRedacted.edits);
+
+  const bearerRedacted = applyRegexEdits(text, BEARER_TOKEN_LINE_RE, (m) => {
+    const prefix = m[1]!;
+    const value = m[2]!;
+    if (isAlreadyRedactedToken(value)) {
+      return null;
+    }
+    return {
+      start: m.index + prefix.length,
+      end: m.index + m[0].length,
+      replacement: "[REDACTED:BEARER]",
+    };
+  });
+  text = bearerRedacted.text;
+  project(bearerRedacted.edits);
+
+  const basicRedacted = applyRegexEdits(text, BASIC_TOKEN_RE, (m) => {
+    const prefix = m[1]!;
+    const value = m[2]!;
+    if (isAlreadyRedactedToken(value) || /^[a-z]+$/.test(value)) {
+      return null;
+    }
+    return {
+      start: m.index + prefix.length,
+      end: m.index + m[0].length,
+      replacement: "[REDACTED:AUTH]",
+    };
+  });
+  text = basicRedacted.text;
+  project(basicRedacted.edits);
+
+  const cookieRedacted = applyRegexEdits(text, COOKIE_HEADER_RE, (m) => {
+    const prefix = m[1]!;
+    const value = m[2]!;
+    if (isAlreadyRedactedToken(value)) {
+      return null;
+    }
+    return {
+      start: m.index + prefix.length,
+      end: m.index + m[0].length,
+      replacement: "[REDACTED:COOKIE]",
+    };
+  });
+  text = cookieRedacted.text;
+  project(cookieRedacted.edits);
+
+  const secretHeaderRedacted = applyRegexEdits(text, SECRET_HEADER_RE, (m) => {
+    const prefix = m[1]!;
+    const value = m[2]!;
+    if (isAlreadyRedactedToken(value)) {
+      return null;
+    }
+    return {
+      start: m.index + prefix.length,
+      end: m.index + m[0].length,
+      replacement: "[REDACTED:SECRET]",
+    };
+  });
+  text = secretHeaderRedacted.text;
+  project(secretHeaderRedacted.edits);
+
+  return {
+    text,
+    spans: literalSpans,
+    pendingArraySecretValue: cliRedacted.pendingArraySecretValue,
+    inArrayBlockComment: cliRedacted.inArrayBlockComment,
+    secretContinuation: fieldRedacted.secretContinuation,
+    unclosedQuote: fieldRedacted.unclosedQuote ?? cliRedacted.unclosedQuote,
+  };
+}
+
+function preScrubGroupLines(
+  groupLines: readonly string[],
+  initialSpans: readonly TextSpan[],
+  initialState: StructuralState,
+  preserveLeadingZeroSpan: boolean,
+): { textWithNl: string; spans: TextSpan[] } {
+  const state: StructuralState = { ...initialState };
+  let spans: TextSpan[] = initialSpans.map((s) => ({ start: s.start, end: s.end }));
+  const transformedLines = new Array<string>(groupLines.length);
+  let lineOffset = 0;
+
+  const projectLineEdits = (edits: readonly TextEdit[]) => {
+    if (spans.length === 0 || edits.length === 0) {
+      return;
+    }
+    const shifted =
+      lineOffset === 0
+        ? edits
+        : edits.map((ed) => ({
+            start: ed.start + lineOffset,
+            end: ed.end + lineOffset,
+            replacement: ed.replacement,
+          }));
+    spans = projectSpansThroughEdits(spans, shifted, preserveLeadingZeroSpan);
+  };
+
+  for (let i = 0; i < groupLines.length; i += 1) {
+    const cleanLine = groupLines[i]!;
+    const isBlank = cleanLine.trim().length === 0;
+    const lineIndent = isBlank ? 0 : measureLeadingIndent(cleanLine);
+
+    if (
+      state.pendingSecretContinuation !== null &&
+      !isBlank &&
+      !isSecretContinuationLine(cleanLine, lineIndent, state.pendingSecretContinuation)
+    ) {
+      state.pendingSecretContinuation = null;
+    }
+
+    if (state.inPrivateKeyBlock) {
+      const endMatch = PEM_END_RE.exec(cleanLine);
+      if (endMatch) {
+        const afterEnd = cleanLine
+          .slice(endMatch.index + endMatch[0].length)
+          .replace(PEM_SINGLE_LINE_RE, "[REDACTED:PRIVATE_KEY]");
+        if (!PEM_BEGIN_RE.test(afterEnd)) {
+          state.inPrivateKeyBlock = false;
+          if (state.pendingUnclosedQuote !== null) {
+            const quoteScan = scanUnclosedQuoteContinuation(afterEnd, state.pendingUnclosedQuote);
+            if (quoteScan.closed) {
+              state.pendingUnclosedQuote = null;
+            }
+          }
+        }
+      }
+      if (cleanLine.length > 0) {
+        projectLineEdits([
+          { start: 0, end: cleanLine.length, replacement: "[REDACTED:PRIVATE_KEY]" },
+        ]);
+        transformedLines[i] = "[REDACTED:PRIVATE_KEY]";
+      } else {
+        transformedLines[i] = cleanLine;
+      }
+      lineOffset += transformedLines[i]!.length + 1;
+      continue;
+    }
+
+    if (state.pendingUnclosedQuote !== null) {
+      state.pendingArraySecretValue = false;
+      state.inArrayBlockComment = false;
+      if (isBlank) {
+        transformedLines[i] = cleanLine;
+        lineOffset += cleanLine.length + 1;
+        continue;
+      }
+      if (PEM_BEGIN_RE.test(cleanLine)) {
+        const afterSingleLineScrub = cleanLine.replace(
+          PEM_SINGLE_LINE_RE,
+          "[REDACTED:PRIVATE_KEY]",
+        );
+        const remainingBegin = PEM_BEGIN_RE.exec(afterSingleLineScrub);
+        if (remainingBegin) {
+          const beforeBegin = afterSingleLineScrub.slice(0, remainingBegin.index);
+          if (scanUnclosedQuoteContinuation(beforeBegin, state.pendingUnclosedQuote).closed) {
+            state.pendingUnclosedQuote = null;
+          }
+          state.inPrivateKeyBlock = true;
+          projectLineEdits([
+            { start: 0, end: cleanLine.length, replacement: "[REDACTED:PRIVATE_KEY]" },
+          ]);
+          transformedLines[i] = "[REDACTED:PRIVATE_KEY]";
+          lineOffset += transformedLines[i]!.length + 1;
+          continue;
+        }
+      }
+      const quoteScan = scanUnclosedQuoteContinuation(cleanLine, state.pendingUnclosedQuote);
+      if (!quoteScan.closed) {
+        projectLineEdits([{ start: 0, end: cleanLine.length, replacement: "[REDACTED:SECRET]" }]);
+        transformedLines[i] = "[REDACTED:SECRET]";
+        lineOffset += transformedLines[i]!.length + 1;
+        continue;
+      }
+      state.pendingUnclosedQuote = null;
+      const afterQuote = cleanLine.slice(quoteScan.end);
+      const siblingMatch = /^([ \t]*[,;])([ \t]*["']?[A-Za-z0-9_.-]+["']?[ \t]*[:=].*)$/.exec(
+        afterQuote,
+      );
+      if (siblingMatch) {
+        const prefixReplacement = "[REDACTED:SECRET]";
+        projectLineEdits([{ start: 0, end: quoteScan.end, replacement: prefixReplacement }]);
+        const siblingOffset = lineOffset + prefixReplacement.length + siblingMatch[1]!.length;
+        const siblingResult = applyLineStructuralPreRedaction(
+          siblingMatch[2]!,
+          spans,
+          siblingOffset,
+          preserveLeadingZeroSpan,
+        );
+        spans = siblingResult.spans;
+        if (siblingResult.unclosedQuote !== null) {
+          state.pendingUnclosedQuote = siblingResult.unclosedQuote;
+        } else if (siblingResult.secretContinuation !== null) {
+          state.pendingSecretContinuation = siblingResult.secretContinuation;
+        }
+        if (siblingResult.pendingArraySecretValue) {
+          state.pendingArraySecretValue = true;
+          state.inArrayBlockComment = siblingResult.inArrayBlockComment;
+        }
+        transformedLines[i] = `${prefixReplacement}${siblingMatch[1]!}${siblingResult.text}`;
+        lineOffset += transformedLines[i]!.length + 1;
+        continue;
+      }
+      if (afterQuote.trim().length > 0 && !/^[ \t]*[,}\];]*[ \t]*$/.test(afterQuote)) {
+        const tailResult = applyLineStructuralPreRedaction(afterQuote, []);
+        if (tailResult.unclosedQuote !== null) {
+          state.pendingUnclosedQuote = tailResult.unclosedQuote;
+        }
+      }
+      projectLineEdits([{ start: 0, end: cleanLine.length, replacement: "[REDACTED:SECRET]" }]);
+      transformedLines[i] = "[REDACTED:SECRET]";
+      lineOffset += transformedLines[i]!.length + 1;
+      continue;
+    }
+
+    let workingLine = cleanLine;
+    if (PEM_BEGIN_RE.test(workingLine)) {
+      const singleLinePem = applyRegexEdits(workingLine, PEM_SINGLE_LINE_RE, (m) => ({
+        start: m.index,
+        end: m.index + m[0].length,
+        replacement: "[REDACTED:PRIVATE_KEY]",
+      }));
+      const remainingBegin = PEM_BEGIN_RE.exec(singleLinePem.text);
+      if (remainingBegin) {
+        state.inPrivateKeyBlock = true;
+        state.pendingArraySecretValue = false;
+        state.inArrayBlockComment = false;
+        if (state.pendingSecretContinuation !== null) {
+          projectLineEdits([
+            { start: 0, end: cleanLine.length, replacement: "[REDACTED:PRIVATE_KEY]" },
+          ]);
+          transformedLines[i] = "[REDACTED:PRIVATE_KEY]";
+        } else {
+          projectLineEdits(singleLinePem.edits);
+          const beforeBegin = singleLinePem.text.slice(0, remainingBegin.index);
+          const prefixResult = beforeBegin
+            ? applyLineStructuralPreRedaction(
+                beforeBegin,
+                spans,
+                lineOffset,
+                preserveLeadingZeroSpan,
+              )
+            : null;
+          if (prefixResult) {
+            spans = prefixResult.spans;
+            if (prefixResult.unclosedQuote !== null) {
+              state.pendingUnclosedQuote = prefixResult.unclosedQuote;
+            }
+          }
+          const newPrefix = prefixResult ? prefixResult.text : "";
+          const tailLen = singleLinePem.text.length - remainingBegin.index;
+          projectLineEdits([
+            {
+              start: newPrefix.length,
+              end: newPrefix.length + tailLen,
+              replacement: "[REDACTED:PRIVATE_KEY]",
+            },
+          ]);
+          transformedLines[i] = `${newPrefix}[REDACTED:PRIVATE_KEY]`;
+        }
+        lineOffset += transformedLines[i]!.length + 1;
+        continue;
+      }
+      projectLineEdits(singleLinePem.edits);
+      workingLine = singleLinePem.text;
+    }
+
+    if (state.pendingSecretContinuation !== null) {
+      state.pendingArraySecretValue = false;
+      state.inArrayBlockComment = false;
+      if (!isBlank) {
+        projectLineEdits([{ start: 0, end: workingLine.length, replacement: "[REDACTED:SECRET]" }]);
+        transformedLines[i] = "[REDACTED:SECRET]";
+      } else {
+        transformedLines[i] = workingLine;
+      }
+      lineOffset += transformedLines[i]!.length + 1;
+      continue;
+    }
+
+    let leadingArrayUnclosedQuote: QuoteDelimiter | null = null;
+    if (state.pendingArraySecretValue) {
+      const arrayStep = redactLeadingArrayElement(workingLine, state.inArrayBlockComment);
+      state.pendingArraySecretValue = arrayStep.keepPending;
+      state.inArrayBlockComment = arrayStep.inBlockComment;
+      if (arrayStep.keepPending) {
+        const commentResult = applyLineStructuralPreRedaction(
+          workingLine,
+          spans,
+          lineOffset,
+          preserveLeadingZeroSpan,
+        );
+        spans = commentResult.spans;
+        transformedLines[i] = commentResult.text;
+        lineOffset += transformedLines[i]!.length + 1;
+        continue;
+      }
+      if (arrayStep.edit) {
+        projectLineEdits([arrayStep.edit]);
+      }
+      leadingArrayUnclosedQuote = arrayStep.unclosedQuote;
+      workingLine = arrayStep.line;
+    }
+
+    const lineResult = applyLineStructuralPreRedaction(
+      workingLine,
+      spans,
+      lineOffset,
+      preserveLeadingZeroSpan,
+    );
+    spans = lineResult.spans;
+    const effectiveUnclosedQuote = lineResult.unclosedQuote ?? leadingArrayUnclosedQuote;
+    if (effectiveUnclosedQuote !== null) {
+      state.pendingUnclosedQuote = effectiveUnclosedQuote;
+    } else if (lineResult.secretContinuation !== null) {
+      state.pendingSecretContinuation = lineResult.secretContinuation;
+    } else if (
+      TRAILING_SECRET_KEY_RE.test(workingLine) ||
+      SENSITIVE_HEADER_LINE_RE.test(workingLine)
+    ) {
+      state.pendingSecretContinuation = {
+        itemIndent: lineIndent,
+        keyIndent: lineIndent,
+        mode: "block",
+      };
+    }
+    if (lineResult.pendingArraySecretValue) {
+      state.pendingArraySecretValue = true;
+      state.inArrayBlockComment = lineResult.inArrayBlockComment;
+    }
+
+    transformedLines[i] = lineResult.text;
+    lineOffset += transformedLines[i]!.length + 1;
+  }
+
+  return {
+    textWithNl: `${transformedLines.join("\n")}\n`,
+    spans: mergeSpans(spans),
+  };
+}
+
 function scrubDiagnosticLine(
   cleanLine: string,
   workspaceRoot?: string,
@@ -2647,68 +3130,35 @@ function scrubDiagnosticLine(
   if (isOpaque && literalSecretMasker) {
     const preMasked = applyLiteralSecretMasker(cleanLine, literalSecretMasker);
     if (preMasked !== cleanLine) {
-      const origUri = redactUriCredentials(cleanLine);
-      const origUrl = redactUrlQueryAndFragment(origUri.text);
-      const origCli = redactCliSecretFlags(origUrl.text);
-      const origField = redactLineSecretFields(origCli.text);
-
-      const maskedUri = redactUriCredentials(preMasked);
-      const maskedUrl = redactUrlQueryAndFragment(maskedUri.text);
-      const maskedCli = redactCliSecretFlags(maskedUrl.text);
-      const maskedField = redactLineSecretFields(maskedCli.text);
+      const origPre = applyLineStructuralPreRedaction(cleanLine, []);
+      const maskedPre = applyLineStructuralPreRedaction(preMasked, []);
       const text = scrubPostLiteralStages(
-        applyLiteralSecretMasker(maskedField.text, literalSecretMasker),
+        applyLiteralSecretMasker(maskedPre.text, literalSecretMasker),
         workspaceRoot,
       );
       return {
         text,
-        pendingArraySecretValue: origCli.pendingArraySecretValue,
-        inArrayBlockComment: origCli.inArrayBlockComment,
-        secretContinuation: origField.secretContinuation,
-        unclosedQuote: origField.unclosedQuote ?? origCli.unclosedQuote,
+        pendingArraySecretValue: origPre.pendingArraySecretValue,
+        inArrayBlockComment: origPre.inArrayBlockComment,
+        secretContinuation: origPre.secretContinuation,
+        unclosedQuote: origPre.unclosedQuote,
       };
     }
   }
 
-  // Identify exact literal spans on the ORIGINAL line BEFORE URI/URL/CLI/field rewrites so
+  // Identify exact literal spans on the ORIGINAL line BEFORE URI/URL/CLI/field/header rewrites so
   // transformations (such as `?query` -> `?[REDACTED:QUERY]`) never defeat exact masking,
-  // while structural continuation detection still operates on the untouched original syntax.
-  let literalSpans = spanMatcher ? spanMatcher.findSpans(cleanLine, { mergeAdjacent: true }) : [];
-
-  // Redact arbitrary scheme://userinfo@host URIs (with or without `:password`, including
-  // commas and all RFC 3986 sub-delims) BEFORE scrubSecretsAndPii so user-only credentials
-  // never leak and EMAIL_RE cannot eat `pass@host` leaving `user`.
-  const uriRedacted = redactUriCredentials(cleanLine);
-  let text = uriRedacted.text;
-  if (literalSpans.length > 0 && uriRedacted.edits.length > 0) {
-    literalSpans = projectSpansThroughEdits(literalSpans, uriRedacted.edits);
-  }
-
-  const urlRedacted = redactUrlQueryAndFragment(text);
-  text = urlRedacted.text;
-  if (literalSpans.length > 0 && urlRedacted.edits.length > 0) {
-    literalSpans = projectSpansThroughEdits(literalSpans, urlRedacted.edits);
-  }
-
-  // Redact CLI secret flags BEFORE scrubSecretsAndPii so KV_SECRET_FIELD_RE cannot stop early
-  // at commas, semicolons, quotes, or backslash escapes inside `--flag=value` / `--flag value`.
-  const cliRedacted = redactCliSecretFlags(text);
-  text = cliRedacted.text;
-  if (literalSpans.length > 0 && cliRedacted.edits.length > 0) {
-    literalSpans = projectSpansThroughEdits(literalSpans, cliRedacted.edits);
-  }
-  const pendingArraySecretValue = cliRedacted.pendingArraySecretValue;
-  const inArrayBlockComment = cliRedacted.inArrayBlockComment;
-
-  // Redact full line-oriented YAML / key-value, prefixed, and structured JSON secret scalars
-  // BEFORE scrubSecretsAndPii so multi-word scalars never leak trailing words.
-  const fieldRedacted = redactLineSecretFields(text);
-  text = fieldRedacted.text;
-  if (literalSpans.length > 0 && fieldRedacted.edits.length > 0) {
-    literalSpans = projectSpansThroughEdits(literalSpans, fieldRedacted.edits);
-  }
-  const secretContinuation = fieldRedacted.secretContinuation;
-  const unclosedQuote = fieldRedacted.unclosedQuote ?? cliRedacted.unclosedQuote;
+  // while structural redaction and continuation detection still operate on untouched original syntax.
+  const initialLiteralSpans = spanMatcher
+    ? spanMatcher.findSpans(cleanLine, { mergeAdjacent: true })
+    : [];
+  const preRedacted = applyLineStructuralPreRedaction(cleanLine, initialLiteralSpans);
+  let text = preRedacted.text;
+  const literalSpans = preRedacted.spans;
+  const pendingArraySecretValue = preRedacted.pendingArraySecretValue;
+  const inArrayBlockComment = preRedacted.inArrayBlockComment;
+  const secretContinuation = preRedacted.secretContinuation;
+  const unclosedQuote = preRedacted.unclosedQuote;
 
   // Mask known workspace literal spans BEFORE pattern/entropy/path scrubbing so low-entropy
   // unlabeled values (including ones containing URLs/emails/IPs/path fragments) are masked intact.
@@ -2754,6 +3204,38 @@ interface ActiveCrossingMatch {
   preState: StructuralState;
   /** Structural state after replaying all original lines already compacted out of `heldLines`. */
   replayedState: StructuralState;
+}
+
+function collectRelativeSpans(
+  rawMatches: readonly TextSpan[],
+  startIdx: number,
+  groupBase: number,
+  exclusiveEnd: number,
+  leadingCoveredChars: number | null,
+): { spans: TextSpan[]; nextIdx: number } {
+  const spans: TextSpan[] = [];
+  if (leadingCoveredChars !== null) {
+    spans.push({ start: 0, end: leadingCoveredChars });
+  }
+  let idx = startIdx;
+  while (idx < rawMatches.length && rawMatches[idx]!.end <= groupBase) {
+    idx += 1;
+  }
+  while (idx < rawMatches.length && rawMatches[idx]!.start < exclusiveEnd) {
+    const m = rawMatches[idx]!;
+    const relStart = m.start - groupBase;
+    const relEnd = m.end - groupBase;
+    const prev = spans.length > 0 ? spans[spans.length - 1]! : null;
+    if (prev !== null && relStart < prev.end) {
+      if (relEnd > prev.end) {
+        prev.end = relEnd;
+      }
+    } else {
+      spans.push({ start: relStart, end: relEnd });
+    }
+    idx += 1;
+  }
+  return { spans, nextIdx: idx };
 }
 
 function mergeAdjacentWithActiveMatch(
@@ -3139,9 +3621,10 @@ export class TunnelDiagnosticLog {
 
     const commitLinesSlice = (
       lines: readonly string[],
+      lineStarts: readonly number[],
       lineEnds: readonly number[],
-      sliceWithNl: string,
       spans: readonly TextSpan[],
+      rawMatches: readonly TextSpan[],
       leadingMatch: ActiveCrossingMatch | null,
       emitSink: (line: string) => void,
     ) => {
@@ -3154,30 +3637,6 @@ export class TunnelDiagnosticLog {
         }
         return;
       }
-
-      let replaced: string;
-      if (leadingMatch !== null) {
-        // `spans[0]` starts at 0 and represents the continuation of `leadingMatch`.
-        let out = `${leadingMatch.leadingText}[REDACTED:ENV]`;
-        let pos = spans[0]!.end;
-        for (let i = 1; i < spans.length; i += 1) {
-          const s = spans[i]!;
-          out += `${sliceWithNl.slice(pos, s.start)}[REDACTED:ENV]`;
-          pos = s.end;
-        }
-        replaced = out + sliceWithNl.slice(pos);
-      } else {
-        replaced = applySpansReplacement(sliceWithNl, spans, "[REDACTED:ENV]");
-      }
-
-      const finalNlIdx = sliceWithNl.length - 1;
-      const lastSpan = spans.length > 0 ? spans[spans.length - 1]! : null;
-      const finalNlConsumed =
-        lastSpan !== null && lastSpan.start <= finalNlIdx && finalNlIdx < lastSpan.end;
-      if (!finalNlConsumed && replaced.endsWith("\n")) {
-        replaced = replaced.slice(0, -1);
-      }
-      const replacedLines = replaced.split("\n");
 
       const consumedBreak = new Array<boolean>(Math.max(0, lines.length - 1)).fill(false);
       let sIdx = 0;
@@ -3203,29 +3662,95 @@ export class TunnelDiagnosticLog {
       }
       groups.push(currGroup);
 
+      let spanCursor = 0;
+      let rawCursor = 0;
+
       for (let g = 0; g < groups.length; g += 1) {
         const idxs = groups[g]!;
-        const newClean = replacedLines[g] ?? "";
-        if (g === 0 && leadingMatch !== null) {
+        const firstIdx = idxs[0]!;
+        const lastIdx = idxs[idxs.length - 1]!;
+        const groupBase = lineStarts[firstIdx]!;
+        const groupEnd = lineEnds[lastIdx]! + 1;
+        const isLeadingGroup = g === 0 && leadingMatch !== null;
+
+        while (spanCursor < spans.length && spans[spanCursor]!.end <= groupBase) {
+          spanCursor += 1;
+        }
+        const hasCrossSpan =
+          isLeadingGroup || (spanCursor < spans.length && spans[spanCursor]!.start < groupEnd);
+
+        if (!hasCrossSpan && idxs.length === 1) {
+          commitCompleteLine(lines[firstIdx]!, emitSink);
+          continue;
+        }
+
+        // Collect all literal spans (both cross-line and single-line) inside this group on
+        // the original unredacted window, shifted to group-relative coordinates, then project
+        // them through per-line structural redaction BEFORE applying `[REDACTED:ENV]` so a
+        // literal span overlapping a key/scheme/header prefix can never expose its secret value.
+        const collected = collectRelativeSpans(
+          rawMatches,
+          rawCursor,
+          groupBase,
+          groupEnd,
+          isLeadingGroup ? leadingMatch.coveredChars : null,
+        );
+        const groupSpans = collected.spans;
+        rawCursor = collected.nextIdx;
+
+        const groupLines = lines.slice(firstIdx, lastIdx + 1);
+        const saved = snapshotState();
+        const preScrubStartState = isLeadingGroup ? leadingMatch.replayedState : saved;
+        const preScrubbed = preScrubGroupLines(
+          groupLines,
+          groupSpans,
+          preScrubStartState,
+          isLeadingGroup,
+        );
+
+        let replaced: string;
+        if (isLeadingGroup) {
+          let out = `${leadingMatch.leadingText}[REDACTED:ENV]`;
+          let pos = preScrubbed.spans[0]!.end;
+          for (let i = 1; i < preScrubbed.spans.length; i += 1) {
+            const s = preScrubbed.spans[i]!;
+            out += `${preScrubbed.textWithNl.slice(pos, s.start)}[REDACTED:ENV]`;
+            pos = s.end;
+          }
+          replaced = out + preScrubbed.textWithNl.slice(pos);
+        } else {
+          replaced = applySpansReplacement(
+            preScrubbed.textWithNl,
+            preScrubbed.spans,
+            "[REDACTED:ENV]",
+          );
+        }
+
+        const finalNlIdx = preScrubbed.textWithNl.length - 1;
+        const lastSpan =
+          preScrubbed.spans.length > 0 ? preScrubbed.spans[preScrubbed.spans.length - 1]! : null;
+        const finalNlConsumed =
+          lastSpan !== null && lastSpan.start <= finalNlIdx && finalNlIdx < lastSpan.end;
+        if (!finalNlConsumed && replaced.endsWith("\n")) {
+          replaced = replaced.slice(0, -1);
+        }
+
+        if (isLeadingGroup) {
           // Emit the merged line with the structural state from before the crossing match began,
           // then advance from the compacted replay state across the remaining original lines.
           restoreState(leadingMatch.preState);
-          commitCompleteLine(newClean, emitSink);
+          commitCompleteLine(replaced, emitSink);
           restoreState(leadingMatch.replayedState);
           for (const idx of idxs) {
             commitCompleteLine(lines[idx]!, null);
           }
           continue;
         }
-        if (idxs.length === 1 && newClean === lines[idxs[0]!]!) {
-          commitCompleteLine(newClean, emitSink);
-          continue;
-        }
+
         // Snapshot structural state before emitting the multiline-masked line, then replay the
         // original lines without emission so cross-line structural continuations (quotes, YAML
         // blocks, PEM blocks, CLI arrays) stay faithful to the original output.
-        const saved = snapshotState();
-        commitCompleteLine(newClean, emitSink);
+        commitCompleteLine(replaced, emitSink);
         restoreState(saved);
         for (const idx of idxs) {
           commitCompleteLine(lines[idx]!, null);
@@ -3247,9 +3772,10 @@ export class TunnelDiagnosticLog {
     };
 
     const resolveFullyCoveredHeldWindow = (): {
-      rawWithNl: string;
+      lineStarts: number[];
       lineEnds: number[];
       spans: TextSpan[];
+      rawMatches: TextSpan[];
     } | null => {
       const matcher = this.multilineMatcher;
       if (!matcher || streamSuppressed || heldLines.length === 0) {
@@ -3273,9 +3799,9 @@ export class TunnelDiagnosticLog {
       if (lastCoverage.start > earliestHoldPos || lastCoverage.end < rawWithNl.length - 1) {
         return null;
       }
-      const { ends } = computeLineBounds(heldLines);
+      const { starts, ends } = computeLineBounds(heldLines);
       const spans = selectCrossLineSpans(rawMatches, ends, activeMatch);
-      return { rawWithNl, lineEnds: ends, spans };
+      return { lineStarts: starts, lineEnds: ends, spans, rawMatches };
     };
 
     const flushHeld = () => {
@@ -3290,9 +3816,10 @@ export class TunnelDiagnosticLog {
       activeMatch = null;
       commitLinesSlice(
         toFlush,
+        resolved.lineStarts,
         resolved.lineEnds,
-        resolved.rawWithNl,
         resolved.spans,
+        resolved.rawMatches,
         leadingMatch,
         defaultSink,
       );
@@ -3309,9 +3836,10 @@ export class TunnelDiagnosticLog {
         try {
           commitLinesSlice(
             heldLines,
+            resolved.lineStarts,
             resolved.lineEnds,
-            resolved.rawWithNl,
             resolved.spans,
+            resolved.rawMatches,
             activeMatch,
             (line) => preview.push(line),
           );
@@ -3359,11 +3887,11 @@ export class TunnelDiagnosticLog {
         heldLines = [];
         heldChars = 0;
         activeMatch = null;
-        const { ends } = computeLineBounds(toFlush);
+        const { starts, ends } = computeLineBounds(toFlush);
         const rawWithNl = `${toFlush.join("\n")}\n`;
         const rawMatches = matcher.spanMatcher.findSpans(rawWithNl);
         const spans = selectCrossLineSpans(rawMatches, ends, leadingMatch);
-        commitLinesSlice(toFlush, ends, rawWithNl, spans, leadingMatch, defaultSink);
+        commitLinesSlice(toFlush, starts, ends, spans, rawMatches, leadingMatch, defaultSink);
         return;
       }
 
@@ -3407,15 +3935,20 @@ export class TunnelDiagnosticLog {
       }
 
       if (crossingIdx === -1) {
+        let beforeSplitRawCount = 0;
+        while (beforeSplitRawCount < rawMatches.length && rawMatches[beforeSplitRawCount]!.start < splitPos) {
+          beforeSplitRawCount += 1;
+        }
         const toFlush = heldLines.slice(0, holdFromIdx);
         const leadingMatch = activeMatch;
         activeMatch = null;
         heldLines = heldLines.slice(holdFromIdx);
         commitLinesSlice(
           toFlush,
+          lineStarts.slice(0, holdFromIdx),
           lineEnds.slice(0, holdFromIdx),
-          rawWithNl.slice(0, splitPos),
           spans.slice(0, beforeSplitSpanCount),
+          rawMatches.slice(0, beforeSplitRawCount),
           leadingMatch,
           defaultSink,
         );
@@ -3447,14 +3980,22 @@ export class TunnelDiagnosticLog {
             }
             beforeGroupSpanCount = i + 1;
           }
+          let beforeGroupRawCount = 0;
+          while (
+            beforeGroupRawCount < rawMatches.length &&
+            rawMatches[beforeGroupRawCount]!.start < groupBase
+          ) {
+            beforeGroupRawCount += 1;
+          }
           const toFlush = heldLines.slice(0, groupStartIdx);
           const leadingMatch = activeMatch;
           activeMatch = null;
           commitLinesSlice(
             toFlush,
+            lineStarts.slice(0, groupStartIdx),
             lineEnds.slice(0, groupStartIdx),
-            rawWithNl.slice(0, groupBase),
             spans.slice(0, beforeGroupSpanCount),
+            rawMatches.slice(0, beforeGroupRawCount),
             leadingMatch,
             defaultSink,
           );
@@ -3468,23 +4009,51 @@ export class TunnelDiagnosticLog {
         if (inheritingActive && crossingIdx === 0) {
           newLeadingText = activeMatch!.leadingText;
         } else {
-          let out = "";
-          let pos = groupBase;
-          let sIdx = 0;
-          while (sIdx < crossingIdx && spans[sIdx]!.start < groupBase) {
-            sIdx += 1;
+          const prefixLines = heldLines.slice(groupStartIdx, holdFromIdx);
+          const prefixLenWithNl = splitPos - groupBase;
+          const prefixSpans = collectRelativeSpans(
+            rawMatches,
+            0,
+            groupBase,
+            crossingSpan.start,
+            inheritingActive ? activeMatch!.coveredChars : null,
+          ).spans;
+          const crossingRelStart = crossingSpan.start - groupBase;
+          const lastPrefixSpan =
+            prefixSpans.length > 0 ? prefixSpans[prefixSpans.length - 1]! : null;
+          if (lastPrefixSpan !== null && crossingRelStart < lastPrefixSpan.end) {
+            lastPrefixSpan.end = prefixLenWithNl;
+          } else {
+            prefixSpans.push({ start: crossingRelStart, end: prefixLenWithNl });
           }
-          if (inheritingActive && sIdx === 0 && sIdx < crossingIdx) {
-            out = `${activeMatch!.leadingText}[REDACTED:ENV]`;
-            pos = spans[0]!.end;
-            sIdx = 1;
+
+          const preScrubStartState = inheritingActive ? activeMatch!.replayedState : newPreState;
+          const preScrubbed = preScrubGroupLines(
+            prefixLines,
+            prefixSpans,
+            preScrubStartState,
+            inheritingActive,
+          );
+          const projected = preScrubbed.spans;
+          if (inheritingActive && projected.length === 1 && projected[0]!.start === 0) {
+            newLeadingText = activeMatch!.leadingText;
+          } else {
+            const lastIdx = projected.length - 1;
+            let out = "";
+            let pos = 0;
+            let sIdx = 0;
+            if (inheritingActive && lastIdx > 0) {
+              out = `${activeMatch!.leadingText}[REDACTED:ENV]`;
+              pos = projected[0]!.end;
+              sIdx = 1;
+            }
+            for (let i = sIdx; i < lastIdx; i += 1) {
+              const s = projected[i]!;
+              out += `${preScrubbed.textWithNl.slice(pos, s.start)}[REDACTED:ENV]`;
+              pos = s.end;
+            }
+            newLeadingText = out + preScrubbed.textWithNl.slice(pos, projected[lastIdx]!.start);
           }
-          for (let i = sIdx; i < crossingIdx; i += 1) {
-            const s = spans[i]!;
-            out += `${rawWithNl.slice(pos, s.start)}[REDACTED:ENV]`;
-            pos = s.end;
-          }
-          newLeadingText = out + rawWithNl.slice(pos, crossingSpan.start);
         }
 
         if (inheritingActive) {
