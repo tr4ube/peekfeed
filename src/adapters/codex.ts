@@ -789,6 +789,7 @@ interface CodexHistoryHandoff {
   offset: number;
   observedByteLength: number;
   observedFingerprint?: ObservedByteFingerprint;
+  checkpointInvalidated?: boolean;
   dev: bigint;
   ino: bigint;
   parser: CodexSessionParser;
@@ -983,6 +984,11 @@ export class CodexCliAdapter implements PublisherAdapter {
     if (pendingHandoff !== undefined && !handoffMatches) {
       this.historyHandoffs.delete(session);
     }
+    if (handoff?.checkpointInvalidated) {
+      throw new SourceLostError(
+        "Codex transcript content changed before retry checkpoint was captured",
+      );
+    }
 
     const historyPinMatchesEffectivePin =
       matchingHistoryPin !== undefined &&
@@ -1086,26 +1092,19 @@ export class CodexCliAdapter implements PublisherAdapter {
       tailer.observedByteLength,
     );
     const needsHistoryPinUpdate = historyPinMatchesEffectivePin && matchingHistoryPin !== undefined;
-    let cachedCheckpointFingerprint: ObservedByteFingerprint | undefined;
-    let hasCachedCheckpointFingerprint = false;
-    const getCheckpointObservedFingerprint = () => {
-      if (!hasCachedCheckpointFingerprint) {
-        hasCachedCheckpointFingerprint = true;
-        cachedCheckpointFingerprint = tailer.getTrailingFingerprint() ?? observedFingerprint;
-      }
-      return cachedCheckpointFingerprint;
-    };
     const checkpointDev = tailer.openedDevBigInt ?? effectivePinnedDev;
     const checkpointIno = tailer.openedInoBigInt ?? effectivePinnedIno;
     const saveRetryCheckpoint = (fromIndex: number) => {
       if (checkpointDev === undefined || checkpointIno === undefined) {
         return;
       }
+      const captured = tailer.captureCheckpointFingerprint();
       this.historyHandoffs.set(session, {
         sourceLocation: session.sourceLocation,
         offset: drainedOffset,
         observedByteLength: checkpointObservedByteLength,
-        observedFingerprint: getCheckpointObservedFingerprint(),
+        observedFingerprint: captured.fingerprint ?? observedFingerprint,
+        ...(captured.verified ? {} : { checkpointInvalidated: true }),
         dev: checkpointDev,
         ino: checkpointIno,
         parser,
@@ -1146,7 +1145,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       this.historyPins.set(session, {
         ...matchingHistoryPin,
         observedByteLength: checkpointObservedByteLength,
-        observedFingerprint: getCheckpointObservedFingerprint(),
+        observedFingerprint: tailer.getTrailingFingerprint() ?? observedFingerprint,
       });
     }
     return () => {

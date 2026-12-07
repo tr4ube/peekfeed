@@ -1144,10 +1144,22 @@ export interface T3PreShareSuppression {
   timestamp?: ParsedItemTimestamp;
 }
 
+export interface T3RetainedPreShareDigest {
+  timestamp?: ParsedItemTimestamp;
+  revision?: string;
+  itemType?: string;
+  isTextOnly?: boolean;
+  textHash?: string;
+  textLength?: number;
+  preShareSuppression?: T3PreShareSuppression;
+}
+
 export interface T3EvictedItemState {
   position: number;
   timestamp?: ParsedItemTimestamp;
   revision?: string;
+  itemType?: string;
+  isTextOnly?: boolean;
   textHash?: string;
   textLength?: number;
   preShare?: boolean;
@@ -1162,6 +1174,7 @@ export interface T3DeltaCursor {
   runningTimestamps?: Map<string, ParsedItemTimestamp>;
   completedItems?: Map<string, T3CompletedItemState>;
   evictedItems?: Map<string, T3EvictedItemState>;
+  retainedPreShareDigests?: Map<string, T3RetainedPreShareDigest>;
   hydrations?: Map<string, T3HydrationProgress>;
   hydratedFingerprints?: Map<string, string>;
   cappedHydrationFingerprints?: Map<string, string>;
@@ -1449,6 +1462,7 @@ function computeHydrationBaseFingerprint(
       JSON.stringify([
         item.type,
         effectiveThreadId ?? null,
+        item.position,
         normalizeMetadataValue(item.createdAt),
         normalizeMetadataValue(item.updatedAt),
         item.text ?? "",
@@ -1793,6 +1807,10 @@ export interface ParsedItemTimestamp {
 export interface T3CompletedItemState {
   position: number;
   timestamp?: ParsedItemTimestamp;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  itemType?: string;
+  isTextOnly?: boolean;
   textLength: number;
   textHash: string;
   textPrefixSample: string;
@@ -1887,10 +1905,15 @@ function createCompletedItemState(
   preShare?: boolean,
 ): T3CompletedItemState {
   const text = typeof item.text === "string" ? item.text : "";
+  const isTextOnly = isHydratableItemType(item.type);
   const retainFull = text.length <= MAX_COMPLETED_ITEM_TEXT_CHARS;
   return {
     position: item.position,
     timestamp: maxItemTimestamp(priorTimestamp, parseItemTimestamp(item)),
+    createdAt: normalizeMetadataValue(item.createdAt),
+    updatedAt: normalizeMetadataValue(item.updatedAt),
+    itemType: item.type,
+    isTextOnly,
     textLength: text.length,
     textHash: hashText(text),
     textPrefixSample: retainFull ? text : text.slice(0, COMPLETED_TEXT_PREFIX_SAMPLE_CHARS),
@@ -1943,7 +1966,12 @@ function recordAcceptedItemRevision(
   item: T3ThreadItem,
   runningTimestamps: Map<string, ParsedItemTimestamp>,
   completedItems: Map<string, T3CompletedItemState>,
-  options?: { requireNextTextOffset?: boolean; extraPriorTs?: ParsedItemTimestamp; preShare?: boolean },
+  options?: {
+    requireNextTextOffset?: boolean;
+    extraPriorTs?: ParsedItemTimestamp;
+    preShare?: boolean;
+    unchangedRevision?: boolean;
+  },
 ): void {
   const incomingTs = parseItemTimestamp(item);
   const existingCompleted = completedItems.get(key);
@@ -1962,8 +1990,11 @@ function recordAcceptedItemRevision(
     const nextCompleted = createCompletedItemState(item, highestKnownTs);
     const unchangedCompleted =
       existingCompleted !== undefined &&
-      existingCompleted.textLength === nextCompleted.textLength &&
-      existingCompleted.textHash === nextCompleted.textHash;
+      existingCompleted.itemType === nextCompleted.itemType &&
+      (nextCompleted.isTextOnly === true
+        ? existingCompleted.textLength === nextCompleted.textLength &&
+          existingCompleted.textHash === nextCompleted.textHash
+        : options?.unchangedRevision === true);
     const preShare =
       options?.preShare === true
         ? true
@@ -1983,24 +2014,47 @@ interface EvictedSettledCheckContext {
   qualifyAllIds?: boolean;
 }
 
-function matchesEvictedItemContent(
-  evicted: T3EvictedItemState,
+function matchesTrackedDigestContent(
+  digest: {
+    revision?: string;
+    itemType?: string;
+    isTextOnly?: boolean;
+    textHash?: string;
+    textLength?: number;
+    preShareSuppression?: T3PreShareSuppression;
+  },
   item: T3ThreadItem,
   effectiveThreadId: string | undefined,
   pageThreadId: string | undefined,
   qualifyAllIds = false,
 ): boolean {
+  if (digest.revision !== undefined) {
+    const computed = computeItemContentRevision(
+      item,
+      effectiveThreadId,
+      pageThreadId,
+      0,
+      qualifyAllIds,
+    );
+    if (computed !== undefined && computed.revision === digest.revision) {
+      return true;
+    }
+  }
   if (
-    evicted.textHash !== undefined &&
+    digest.isTextOnly === true &&
+    isHydratableItemType(item.type) &&
+    (digest.itemType === undefined || digest.itemType === item.type) &&
+    digest.textHash !== undefined &&
     typeof item.text === "string" &&
-    item.text.length === evicted.textLength &&
-    hashText(item.text) === evicted.textHash
+    item.text.length === digest.textLength &&
+    hashText(item.text) === digest.textHash
   ) {
     return true;
   }
-  if (evicted.preShareSuppression !== undefined) {
-    const sup = evicted.preShareSuppression;
+  if (digest.preShareSuppression !== undefined && isHydratableItemType(item.type)) {
+    const sup = digest.preShareSuppression;
     if (
+      (digest.itemType === undefined || digest.itemType === item.type) &&
       typeof item.text === "string" &&
       item.text.length === sup.prefixLength &&
       hashText(item.text) === sup.prefixHash
@@ -2011,19 +2065,17 @@ function matchesEvictedItemContent(
       return true;
     }
   }
-  if (evicted.revision !== undefined) {
-    const computed = computeItemContentRevision(
-      item,
-      effectiveThreadId,
-      pageThreadId,
-      0,
-      qualifyAllIds,
-    );
-    if (computed !== undefined && computed.revision === evicted.revision) {
-      return true;
-    }
-  }
   return false;
+}
+
+function matchesEvictedItemContent(
+  evicted: T3EvictedItemState,
+  item: T3ThreadItem,
+  effectiveThreadId: string | undefined,
+  pageThreadId: string | undefined,
+  qualifyAllIds = false,
+): boolean {
+  return matchesTrackedDigestContent(evicted, item, effectiveThreadId, pageThreadId, qualifyAllIds);
 }
 
 function isEvictedSettledReplay(
@@ -2093,11 +2145,26 @@ function classifyTruncatedSnapshotOfCompleted(
   if (incomingText.length > completed.textLength) {
     return "mismatch";
   }
+  const hasNewPositionOrRevisionMetadata =
+    item.position > completed.position ||
+    (completed.createdAt !== undefined &&
+      normalizeMetadataValue(item.createdAt) !== completed.createdAt) ||
+    (completed.updatedAt !== undefined &&
+      normalizeMetadataValue(item.updatedAt) !== completed.updatedAt);
+
   if (incomingText.length === completed.textLength) {
-    return hashText(incomingText) === completed.textHash ? "match" : "mismatch";
+    if (hashText(incomingText) !== completed.textHash) {
+      return "mismatch";
+    }
+    return hasNewPositionOrRevisionMetadata && item.textTruncated === true
+      ? "indeterminate"
+      : "match";
   }
   if (incomingText.length <= completed.textPrefixSample.length) {
-    return completed.textPrefixSample.startsWith(incomingText) ? "match" : "mismatch";
+    if (!completed.textPrefixSample.startsWith(incomingText)) {
+      return "mismatch";
+    }
+    return hasNewPositionOrRevisionMetadata ? "indeterminate" : "match";
   }
   if (!incomingText.startsWith(completed.textPrefixSample)) {
     return "mismatch";
@@ -2118,7 +2185,7 @@ function classifyTruncatedSnapshotOfCompleted(
       }
     }
     if (fullChunks > 0 && fullChunks * COMPLETED_TEXT_CHUNK_CHARS === incomingText.length) {
-      return "match";
+      return hasNewPositionOrRevisionMetadata ? "indeterminate" : "match";
     }
   }
   // An unverified suffix beyond the retained prefix sample / verified chunk boundary cannot prove
@@ -2299,6 +2366,21 @@ const EMPTY_PRUNE_RESULT: PruneSettledResult = {
   prunedPreShare: false,
 };
 
+function countDistinctTrackedEvictedKeys(
+  evictedItems: ReadonlyMap<string, T3EvictedItemState> | undefined,
+  retainedPreShareDigests: ReadonlyMap<string, T3RetainedPreShareDigest> | undefined,
+): number {
+  let count = evictedItems?.size ?? 0;
+  if (retainedPreShareDigests) {
+    for (const id of retainedPreShareDigests.keys()) {
+      if (!evictedItems?.has(id)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
 function pruneSettledReplayEntries(
   baseline: Map<string, string>,
   positions: Map<string, number>,
@@ -2312,6 +2394,7 @@ function pruneSettledReplayEntries(
   tracker?: OverflowPollTracker,
   completedItems?: Map<string, T3CompletedItemState>,
   evictedItems?: Map<string, T3EvictedItemState>,
+  retainedPreShareDigests?: Map<string, T3RetainedPreShareDigest>,
 ): PruneSettledResult {
   const isPinned = (id: string): boolean =>
     mutablePositions.has(id) ||
@@ -2378,14 +2461,17 @@ function pruneSettledReplayEntries(
     throw new T3ReplayCapacityError(REPLAY_WINDOW_CAPACITY_ERROR);
   }
   prunable.sort((a, b) => a.pos - b.pos);
-  if (evictedItems) {
-    let newEvictedCount = 0;
+  if (evictedItems || retainedPreShareDigests) {
+    let projectedCount = countDistinctTrackedEvictedKeys(evictedItems, retainedPreShareDigests);
+    const added = new Set<string>();
     for (let i = 0; i < excess; i += 1) {
-      if (!evictedItems.has(prunable[i]!.id)) {
-        newEvictedCount += 1;
+      const id = prunable[i]!.id;
+      if (!evictedItems?.has(id) && !retainedPreShareDigests?.has(id) && !added.has(id)) {
+        added.add(id);
+        projectedCount += 1;
       }
     }
-    if (evictedItems.size + newEvictedCount > MAX_EVICTED_SETTLED_REVISIONS) {
+    if (projectedCount > MAX_EVICTED_SETTLED_REVISIONS) {
       throw new T3ReplayCapacityError(EVICTED_REPLAY_CAPACITY_ERROR);
     }
   }
@@ -2409,28 +2495,47 @@ function pruneSettledReplayEntries(
     if (isPreShare) {
       prunedPreShare = true;
     }
+    const priorEvicted = evictedItems?.get(id);
+    const mergedTs = maxItemTimestamp(priorEvicted?.timestamp, evictedTs);
+    const itemType = completedMeta?.itemType ?? priorEvicted?.itemType;
+    const isTextOnly =
+      completedMeta !== undefined ? completedMeta.isTextOnly === true : priorEvicted?.isTextOnly;
+    const mergedRevision =
+      baselineRevision !== undefined ? baselineRevision : priorEvicted?.revision;
+    const mergedTextDigest =
+      completedMeta !== undefined
+        ? completedMeta.isTextOnly === true
+          ? { textHash: completedMeta.textHash, textLength: completedMeta.textLength }
+          : {}
+        : priorEvicted?.isTextOnly === true && priorEvicted.textHash !== undefined
+          ? { textHash: priorEvicted.textHash, textLength: priorEvicted.textLength }
+          : {};
+    const mergedPreShareSuppression =
+      suppressedMeta !== undefined ? suppressedMeta : priorEvicted?.preShareSuppression;
     if (evictedItems) {
-      const priorEvicted = evictedItems.get(id);
-      const mergedTs = maxItemTimestamp(priorEvicted?.timestamp, evictedTs);
       evictedItems.set(id, {
         position: Math.max(priorEvicted?.position ?? -1, pos),
         ...(mergedTs ? { timestamp: mergedTs } : {}),
-        ...(baselineRevision !== undefined
-          ? { revision: baselineRevision }
-          : priorEvicted?.revision !== undefined
-            ? { revision: priorEvicted.revision }
-            : {}),
-        ...(completedMeta !== undefined
-          ? { textHash: completedMeta.textHash, textLength: completedMeta.textLength }
-          : priorEvicted?.textHash !== undefined
-            ? { textHash: priorEvicted.textHash, textLength: priorEvicted.textLength }
-            : {}),
+        ...(mergedRevision !== undefined ? { revision: mergedRevision } : {}),
+        ...(itemType !== undefined ? { itemType } : {}),
+        ...(isTextOnly !== undefined ? { isTextOnly } : {}),
+        ...mergedTextDigest,
         ...(isPreShare || priorEvicted?.preShare ? { preShare: true } : {}),
-        ...(suppressedMeta !== undefined
-          ? { preShareSuppression: suppressedMeta }
-          : priorEvicted?.preShareSuppression !== undefined
-            ? { preShareSuppression: priorEvicted.preShareSuppression }
-            : {}),
+        ...(mergedPreShareSuppression !== undefined
+          ? { preShareSuppression: mergedPreShareSuppression }
+          : {}),
+      });
+    }
+    if (retainedPreShareDigests && (isPreShare || priorEvicted?.preShare) && !retainedPreShareDigests.has(id)) {
+      retainedPreShareDigests.set(id, {
+        ...(mergedTs ? { timestamp: mergedTs } : {}),
+        ...(mergedRevision !== undefined ? { revision: mergedRevision } : {}),
+        ...(itemType !== undefined ? { itemType } : {}),
+        ...(isTextOnly !== undefined ? { isTextOnly } : {}),
+        ...mergedTextDigest,
+        ...(mergedPreShareSuppression !== undefined
+          ? { preShareSuppression: mergedPreShareSuppression }
+          : {}),
       });
     }
     baseline.delete(id);
@@ -2898,6 +3003,17 @@ export class T3IngestState {
       }
       const priorEvicted = state.evictedItems.get(id);
       const mergedTs = maxItemTimestamp(priorEvicted?.timestamp, evictedTs);
+      const itemType = completedMeta?.itemType ?? priorEvicted?.itemType;
+      const isTextOnly =
+        completedMeta !== undefined ? completedMeta.isTextOnly === true : priorEvicted?.isTextOnly;
+      const mergedTextDigest =
+        completedMeta !== undefined
+          ? completedMeta.isTextOnly === true
+            ? { textHash: completedMeta.textHash, textLength: completedMeta.textLength }
+            : {}
+          : priorEvicted?.isTextOnly === true && priorEvicted.textHash !== undefined
+            ? { textHash: priorEvicted.textHash, textLength: priorEvicted.textLength }
+            : {};
       state.evictedItems.set(id, {
         position: Math.max(priorEvicted?.position ?? -1, pos),
         ...(mergedTs ? { timestamp: mergedTs } : {}),
@@ -2906,11 +3022,9 @@ export class T3IngestState {
           : priorEvicted?.revision !== undefined
             ? { revision: priorEvicted.revision }
             : {}),
-        ...(completedMeta !== undefined
-          ? { textHash: completedMeta.textHash, textLength: completedMeta.textLength }
-          : priorEvicted?.textHash !== undefined
-            ? { textHash: priorEvicted.textHash, textLength: priorEvicted.textLength }
-            : {}),
+        ...(itemType !== undefined ? { itemType } : {}),
+        ...(isTextOnly !== undefined ? { isTextOnly } : {}),
+        ...mergedTextDigest,
       });
       state.baseline.delete(id);
       state.baselinePositions.delete(id);
@@ -3274,6 +3388,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const runningTimestamps = new Map(cursor?.runningTimestamps);
     const completedItems = new Map(cursor?.completedItems);
     const evictedItems = new Map(cursor?.evictedItems);
+    const retainedPreShareDigests = new Map(cursor?.retainedPreShareDigests);
     const hydrations = new Map(cursor?.hydrations);
     const hydratedFingerprints = new Map(cursor?.hydratedFingerprints);
     const cappedHydrationFingerprints = new Map(cursor?.cappedHydrationFingerprints);
@@ -3287,6 +3402,70 @@ export class T3ThreadAdapter implements PublisherAdapter {
     let preShareEvicted = cursor?.preShareEvicted === true;
     let afterPosition = cursor?.afterPosition ?? -1;
     let highWaterMark = afterPosition;
+    const retainPreShareDigest = (key: string, digest: T3RetainedPreShareDigest) => {
+      if (retainedPreShareDigests.has(key)) {
+        return;
+      }
+      if (
+        !evictedItems.has(key) &&
+        countDistinctTrackedEvictedKeys(evictedItems, retainedPreShareDigests) + 1 >
+          MAX_EVICTED_SETTLED_REVISIONS
+      ) {
+        throw new T3ReplayCapacityError(EVICTED_REPLAY_CAPACITY_ERROR);
+      }
+      retainedPreShareDigests.set(key, digest);
+    };
+    const retainFromEvictedIfPreShare = (key: string) => {
+      const evictedEntry = evictedItems.get(key);
+      if (evictedEntry?.preShare !== true) {
+        return;
+      }
+      retainPreShareDigest(key, {
+        ...(evictedEntry.timestamp ? { timestamp: evictedEntry.timestamp } : {}),
+        ...(evictedEntry.revision !== undefined ? { revision: evictedEntry.revision } : {}),
+        ...(evictedEntry.itemType !== undefined ? { itemType: evictedEntry.itemType } : {}),
+        ...(evictedEntry.isTextOnly !== undefined ? { isTextOnly: evictedEntry.isTextOnly } : {}),
+        ...(evictedEntry.isTextOnly === true && evictedEntry.textHash !== undefined
+          ? { textHash: evictedEntry.textHash, textLength: evictedEntry.textLength }
+          : {}),
+        ...(evictedEntry.preShareSuppression !== undefined
+          ? { preShareSuppression: evictedEntry.preShareSuppression }
+          : {}),
+      });
+    };
+    const retainFromActiveIfPreShare = (
+      key: string,
+      priorPreShareSuppression?: T3PreShareSuppression,
+    ) => {
+      const activeCompleted = completedItems.get(key);
+      if (activeCompleted?.preShare !== true) {
+        return;
+      }
+      const activeRevision = baseline.get(key);
+      retainPreShareDigest(key, {
+        ...(activeCompleted.timestamp ? { timestamp: activeCompleted.timestamp } : {}),
+        ...(activeRevision !== undefined ? { revision: activeRevision } : {}),
+        ...(activeCompleted.itemType !== undefined ? { itemType: activeCompleted.itemType } : {}),
+        ...(activeCompleted.isTextOnly !== undefined ? { isTextOnly: activeCompleted.isTextOnly } : {}),
+        ...(activeCompleted.isTextOnly === true
+          ? { textHash: activeCompleted.textHash, textLength: activeCompleted.textLength }
+          : {}),
+        ...(priorPreShareSuppression !== undefined
+          ? { preShareSuppression: priorPreShareSuppression }
+          : {}),
+      });
+    };
+    const clearDeferredPendingState = (key: string, position: number) => {
+      hydrations.delete(key);
+      hydratedFingerprints.delete(key);
+      cappedHydrationFingerprints.delete(key);
+      mutablePositions.delete(key);
+      runningTimestamps.delete(key);
+      if (!baseline.has(key)) {
+        positions.delete(key);
+      }
+      observeOverflowItem(overflowTracker, key, position);
+    };
     const recordPreShareObservation = (observedItem: T3ThreadItem) => {
       const observedTs = parseItemTimestamp(observedItem);
       if (observedTs) {
@@ -3323,6 +3502,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
       const items: T3ThreadItem[] = [];
       const skipDeltaIndices = new Set<number>();
       const suppressedOnThisPage = new Set<string>();
+      const suppressedCompletedPosOnPage = new Map<string, number>();
       const pagePositions = new Map<string, number>();
       const pageNow = Date.now();
       for (let idx = 0; idx < page.items.length; idx += 1) {
@@ -3341,6 +3521,17 @@ export class T3ThreadAdapter implements PublisherAdapter {
             { requireNextTextOffset: true },
           )
         ) {
+          continue;
+        }
+        const retainedPreShare = retainedPreShareDigests.get(key);
+        if (
+          retainedPreShare !== undefined &&
+          !isHydratableTruncatedItem(item) &&
+          !isRunningItem(item) &&
+          matchesTrackedDigestContent(retainedPreShare, item, eff.value, pageThreadId)
+        ) {
+          clearDeferredPendingState(key, item.position);
+          suppressedCompletedPosOnPage.set(key, item.position);
           continue;
         }
         if (
@@ -3380,10 +3571,11 @@ export class T3ThreadAdapter implements PublisherAdapter {
           hydrations.delete(key);
           hydratedFingerprints.delete(key);
           cappedHydrationFingerprints.delete(key);
+          const existingPreShare = suppressedPreShare.get(key);
+          let isSuppressedPreShare = false;
           if (isHydratableItemType(item.type)) {
-            const existingPreShare = suppressedPreShare.get(key);
             const preShareFingerprint = computePreShareBaseFingerprint(item, eff.value);
-            let isSuppressedPreShare = existingPreShare?.baseFingerprint === preShareFingerprint;
+            isSuppressedPreShare = existingPreShare?.baseFingerprint === preShareFingerprint;
             if (
               !isSuppressedPreShare &&
               item.textTruncated !== true &&
@@ -3414,17 +3606,30 @@ export class T3ThreadAdapter implements PublisherAdapter {
           } else {
             suppressedPreShare.delete(key);
             if (options?.suppressPreShare && isPreShareInitialItem(item, options.sinceTs)) {
+              isSuppressedPreShare = true;
               recordPreShareObservation(item);
               suppressedOnThisPage.add(key);
             } else {
               suppressedOnThisPage.delete(key);
             }
           }
+          const evictedEntry = evictedItems.get(key);
+          if (!isSuppressedPreShare) {
+            retainFromActiveIfPreShare(key, existingPreShare);
+            retainFromEvictedIfPreShare(key);
+          }
+          const deferUnverifiedPreShareRunning =
+            !isSuppressedPreShare &&
+            (evictedEntry?.preShare === true || retainedPreShareDigests.has(key));
           validRawItems.push(item);
-          evictedItems.delete(key);
-          recordAcceptedItemRevision(key, item, runningTimestamps, completedItems, {
-            requireNextTextOffset: true,
-          });
+          if (deferUnverifiedPreShareRunning) {
+            skipDeltaIndices.add(outIdx);
+          } else {
+            evictedItems.delete(key);
+            recordAcceptedItemRevision(key, item, runningTimestamps, completedItems, {
+              requireNextTextOffset: true,
+            });
+          }
           items.push(item);
         } else if (isHydratableTruncatedItem(item)) {
           const baseFingerprint = computeHydrationBaseFingerprint(item, eff.value);
@@ -3496,6 +3701,18 @@ export class T3ThreadAdapter implements PublisherAdapter {
             ) {
               continue;
             }
+            const hydratedMutable = isMutableItem(hydrated.item, { requireNextTextOffset: true });
+            const retainedAfterHydration = retainedPreShareDigests.get(key);
+            if (
+              retainedAfterHydration !== undefined &&
+              !hydrated.skipDelta &&
+              !hydratedMutable &&
+              matchesTrackedDigestContent(retainedAfterHydration, hydrated.item, eff.value, pageThreadId)
+            ) {
+              clearDeferredPendingState(key, item.position);
+              suppressedCompletedPosOnPage.set(key, item.position);
+              continue;
+            }
             const evictedEntry = evictedItems.get(key);
             if (
               evictedEntry !== undefined &&
@@ -3508,16 +3725,9 @@ export class T3ThreadAdapter implements PublisherAdapter {
                 pageThreadId,
               })
             ) {
-              hydrations.delete(key);
-              hydratedFingerprints.delete(key);
-              cappedHydrationFingerprints.delete(key);
-              mutablePositions.delete(key);
-              runningTimestamps.delete(key);
-              positions.delete(key);
-              observeOverflowItem(overflowTracker, key, item.position);
+              clearDeferredPendingState(key, item.position);
               continue;
             }
-            const hydratedMutable = isMutableItem(hydrated.item, { requireNextTextOffset: true });
             const hydratedIncomingTs = parseItemTimestamp(hydrated.item);
             const hydratedTsNewer =
               existingCompleted?.timestamp !== undefined &&
@@ -3541,7 +3751,11 @@ export class T3ThreadAdapter implements PublisherAdapter {
             }
             const deferUnverifiedPartial =
               indeterminateVsCompleted === "indeterminate" ||
-              (!hydrated.skipDelta && evictedEntry?.preShare === true && hydratedMutable);
+              (!hydrated.skipDelta &&
+                hydratedMutable &&
+                (evictedEntry?.preShare === true ||
+                  retainedAfterHydration !== undefined ||
+                  existingCompleted?.preShare === true));
             if (effectiveBaseItem !== item) {
               const rereadPreShareFingerprint = computePreShareBaseFingerprint(
                 effectiveBaseItem,
@@ -3609,6 +3823,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
             pagePositions.set(key, effectiveBaseItem.position);
             validRawItems.push(item);
             if (!deferUnverifiedPartial) {
+              if (!isSuppressedPreShare && !hydrated.skipDelta) {
+                retainFromActiveIfPreShare(key, existingPreShare);
+                retainFromEvictedIfPreShare(key);
+              }
               evictedItems.delete(key);
               if (!hydrated.skipDelta || hydratedMutable) {
                 recordAcceptedItemRevision(key, hydrated.item, runningTimestamps, completedItems, {
@@ -3659,11 +3877,37 @@ export class T3ThreadAdapter implements PublisherAdapter {
               suppressedOnThisPage.delete(key);
             }
           }
+          let unchangedActivePreShare = false;
+          const activeCompleted = completedItems.get(key);
+          if (!completedPreShare && activeCompleted?.preShare === true) {
+            if (isHydratableItemType(item.type)) {
+              const txt = typeof item.text === "string" ? item.text : "";
+              unchangedActivePreShare =
+                activeCompleted.itemType === item.type &&
+                txt.length === activeCompleted.textLength &&
+                hashText(txt) === activeCompleted.textHash;
+            } else {
+              const activeRev = baseline.get(key);
+              const computedRev =
+                activeRev !== undefined
+                  ? computeItemContentRevision(item, eff.value, pageThreadId, 0)?.revision
+                  : undefined;
+              unchangedActivePreShare =
+                activeCompleted.itemType === item.type &&
+                activeRev !== undefined &&
+                computedRev === activeRev;
+            }
+          }
+          if (!completedPreShare && !unchangedActivePreShare) {
+            retainFromActiveIfPreShare(key, existingPreShare);
+            retainFromEvictedIfPreShare(key);
+          }
           validRawItems.push(item);
           evictedItems.delete(key);
           recordAcceptedItemRevision(key, item, runningTimestamps, completedItems, {
             requireNextTextOffset: true,
             preShare: completedPreShare,
+            unchangedRevision: unchangedActivePreShare,
           });
           items.push(item);
         }
@@ -3679,6 +3923,16 @@ export class T3ThreadAdapter implements PublisherAdapter {
         runningTimestamps,
         completedItems,
       );
+      for (const [k, settledPos] of suppressedCompletedPosOnPage) {
+        const pinnedPos = mutablePositions.get(k);
+        if (pinnedPos !== undefined && pinnedPos <= settledPos) {
+          mutablePositions.delete(k);
+          runningTimestamps.delete(k);
+          if (!baseline.has(k)) {
+            positions.delete(k);
+          }
+        }
+      }
       for (const [id, pos] of mutablePositions) {
         positions.delete(id);
         positions.set(id, pos);
@@ -3733,6 +3987,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             undefined,
             completedItems,
             evictedItems,
+            retainedPreShareDigests,
           ),
         );
         // Never evict entries still inside the active replay window; fail closed instead of
@@ -3753,6 +4008,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             ...(runningTimestamps.size > 0 ? { runningTimestamps } : {}),
             ...(completedItems.size > 0 ? { completedItems } : {}),
             ...(evictedItems.size > 0 ? { evictedItems } : {}),
+            ...(retainedPreShareDigests.size > 0 ? { retainedPreShareDigests } : {}),
             ...(hydrations.size > 0 ? { hydrations } : {}),
             ...(hydratedFingerprints.size > 0 ? { hydratedFingerprints } : {}),
             ...(cappedHydrationFingerprints.size > 0 ? { cappedHydrationFingerprints } : {}),
@@ -3798,6 +4054,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             overflowTracker,
             completedItems,
             evictedItems,
+            retainedPreShareDigests,
           ),
         );
         if (

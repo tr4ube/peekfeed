@@ -15379,4 +15379,1020 @@ describe("Antigravity transcript adapter hardening", () => {
     expect(replayAfterReject.updates).toEqual([]);
     expect(replayAfterReject.skipped).toBe(1);
   });
+
+  test("Astra Re-Review Finding 1 (P1): live edit on evicted or active pre-share ID preserves suppression of original pre-share digest and counts toward capacity", async () => {
+    const overCapCount = MAX_REPLAY_WINDOW_REVISIONS + 1;
+    const baseMs = Date.parse("2026-12-07T15:00:00.000Z");
+    const tsAt = (offsetSec: number) => new Date(baseMs + offsetSec * 1000).toISOString();
+    const originalPreShareText = "SYNTHETIC-PRE-SHARE-ORIGINAL-SECRET-BODY";
+    const genuineLiveEditText = "Synthetic genuine live edit body";
+
+    // 1a. 10,001 pre-share items -> pre-0 evicted -> genuine live edit for pre-0 -> replay of
+    //     original pre-share text (inline and truncated) at higher position + still-later updatedAt
+    //     must be suppressed.
+    const preShareItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, idx) =>
+      threadItem(idx, {
+        itemId: `pre-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text: idx === 0 ? originalPreShareText : `Synthetic pre-share item #${idx}`,
+        updatedAt: tsAt(idx),
+      }),
+    );
+
+    const thread = { threadId: "synthetic-rereview-f1-live-edit-replay" };
+    let poll = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: thread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "pre-0") {
+          return {
+            thread,
+            items: [
+              threadItem(overCapCount + 2, {
+                itemId: "pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: originalPreShareText.slice(20),
+                textTruncated: false,
+                nextTextOffset: null,
+                updatedAt: tsAt(overCapCount + 300),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 2,
+          };
+        }
+        poll += 1;
+        if (poll === 1) {
+          return {
+            thread,
+            items: preShareItems,
+            hasMore: false,
+            nextPosition: overCapCount - 1,
+          };
+        }
+        if (poll === 2) {
+          // Genuine live edit for evicted pre-0
+          return {
+            thread,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: genuineLiveEditText,
+                updatedAt: tsAt(overCapCount + 100),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount,
+          };
+        }
+        if (poll === 3) {
+          // Replay of original pre-share text inline at higher position + still-later updatedAt
+          return {
+            thread,
+            items: [
+              threadItem(overCapCount + 1, {
+                itemId: "pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: originalPreShareText,
+                updatedAt: tsAt(overCapCount + 200),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 1,
+          };
+        }
+        if (poll === 4) {
+          // Replay of original pre-share text truncated at even higher position + later updatedAt
+          return {
+            thread,
+            items: [
+              threadItem(overCapCount + 2, {
+                itemId: "pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: originalPreShareText.slice(0, 20),
+                textTruncated: true,
+                nextTextOffset: 20,
+                updatedAt: tsAt(overCapCount + 300),
+              }),
+              threadItem(overCapCount + 3, {
+                itemId: "live-after-replay",
+                type: "assistant_message",
+                status: "completed",
+                text: "Subsequent genuine live message",
+                updatedAt: tsAt(overCapCount + 301),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 3,
+          };
+        }
+        return { thread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => poll >= 5 && live.length >= 2, 3000);
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS * 3));
+      expect(errors).toEqual([]);
+      expect(live).toHaveLength(2);
+      expect(live).toMatchObject([
+        { id: "pre-0", kind: "message", text: genuineLiveEditText },
+        { id: "live-after-replay", kind: "message", text: "Subsequent genuine live message" },
+      ]);
+      expect(live.some((ev) => ev.kind === "message" && ev.text.includes("ORIGINAL-SECRET"))).toBe(false);
+    } finally {
+      stop();
+    }
+
+    // 1b. Active (non-evicted) pre-share item edited live -> replay of original pre-share text
+    //     at higher position + later updatedAt must also be suppressed.
+    const activeThread = { threadId: "synthetic-rereview-f1-active-edit-replay" };
+    let activePoll = 0;
+    const activeAdapter = new T3ThreadAdapter({
+      threadId: activeThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        activePoll += 1;
+        if (activePoll === 1) {
+          return {
+            thread: activeThread,
+            items: [
+              threadItem(0, {
+                itemId: "active-pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: originalPreShareText,
+                updatedAt: tsAt(0),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 0,
+          };
+        }
+        if (activePoll === 2) {
+          return {
+            thread: activeThread,
+            items: [
+              threadItem(1, {
+                itemId: "active-pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: genuineLiveEditText,
+                updatedAt: tsAt(10),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          };
+        }
+        if (activePoll === 3) {
+          return {
+            thread: activeThread,
+            items: [
+              threadItem(2, {
+                itemId: "active-pre-0",
+                type: "assistant_message",
+                status: "completed",
+                text: originalPreShareText,
+                updatedAt: tsAt(20),
+              }),
+              threadItem(3, {
+                itemId: "active-live-1",
+                type: "assistant_message",
+                status: "completed",
+                text: "Active live follow-up",
+                updatedAt: tsAt(21),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 3,
+          };
+        }
+        return { thread: activeThread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [activeSession] = await activeAdapter.discoverSessions();
+    const activeLive: RawAgentEvent[] = [];
+    const activeStop = await activeAdapter.watch(activeSession!, (ev) => activeLive.push(ev));
+    try {
+      await until(() => activePoll >= 4 && activeLive.length >= 2, 2000);
+      expect(activeLive).toMatchObject([
+        { id: "active-pre-0", kind: "message", text: genuineLiveEditText },
+        { id: "active-live-1", kind: "message", text: "Active live follow-up" },
+      ]);
+    } finally {
+      activeStop();
+    }
+
+    // 1c. Capacity accounting: retained pre-share digest counts toward MAX_EVICTED_SETTLED_REVISIONS
+    //     even after live edit removes the ID from evictedItems, throwing T3ReplayCapacityError
+    //     before discarding suppression state.
+    const maxTrackedTotal = MAX_REPLAY_WINDOW_REVISIONS + MAX_EVICTED_SETTLED_REVISIONS;
+    const atCapPreShare: T3ThreadItem[] = Array.from({ length: maxTrackedTotal }, (_, idx) =>
+      threadItem(idx, {
+        itemId: `cap-pre-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Cap pre-share ${idx}`,
+        updatedAt: tsAt(idx),
+      }),
+    );
+    const capThread = { threadId: "synthetic-rereview-f1-retained-cap" };
+    let capPolls = 0;
+    const capAdapter = new T3ThreadAdapter({
+      threadId: capThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        capPolls += 1;
+        if (capPolls === 1) {
+          return {
+            thread: capThread,
+            items: atCapPreShare,
+            hasMore: false,
+            nextPosition: maxTrackedTotal - 1,
+          };
+        }
+        // Live edit for evicted cap-pre-0 re-enters the active 10,000-item window and evicts
+        // cap-pre-20000; because cap-pre-0's retained pre-share digest still occupies a slot in
+        // the 20,000-entry suppression budget, total tracked identities would reach 20,001 -> stop!
+        return {
+          thread: capThread,
+          items: [
+            threadItem(maxTrackedTotal, {
+              itemId: "cap-pre-0",
+              type: "assistant_message",
+              status: "completed",
+              text: "Live edit forcing 20,001st tracked suppression identity",
+              updatedAt: tsAt(maxTrackedTotal + 10),
+            }),
+          ],
+          hasMore: false,
+          nextPosition: maxTrackedTotal,
+        };
+      },
+    });
+    const [capSession] = await capAdapter.discoverSessions();
+    const capEvents: RawAgentEvent[] = [];
+    const capErrors: Error[] = [];
+    const capStop = await capAdapter.watch(
+      capSession!,
+      (ev) => capEvents.push(ev),
+      (err) => capErrors.push(err),
+    );
+    try {
+      await until(() => capErrors.length >= 1, 3000);
+      expect(capErrors).toHaveLength(1);
+      expect(capErrors[0]).toBeInstanceOf(T3ReplayCapacityError);
+      expect(capEvents).toEqual([]);
+    } finally {
+      capStop();
+    }
+  });
+
+  test("Astra Re-Review Finding 2 (P1): running partial replay of an evicted pre-share ID defers publication and retains pre-share suppression until verified", async () => {
+    const overCapCount = MAX_REPLAY_WINDOW_REVISIONS + 1;
+    const baseMs = Date.parse("2026-12-07T16:00:00.000Z");
+    const tsAt = (offsetSec: number) => new Date(baseMs + offsetSec * 1000).toISOString();
+    const preShareFull = "SYNTHETIC-PRE-SHARE-SECRET-COMPLETE-MESSAGE";
+    const preSharePrefix = "SYNTHETIC-PRE-SHARE-SECRET";
+
+    const preShareItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, idx) =>
+      threadItem(idx, {
+        itemId: `evict-run-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text: idx === 0 ? preShareFull : `Synthetic pre-share #${idx}`,
+        updatedAt: tsAt(idx),
+      }),
+    );
+
+    // 2a. Evicted completed pre-share item returns as status: "running" with a proper prefix at
+    //     higher position + later updatedAt, then settles to its original pre-share text ->
+    //     ZERO events emitted for the running prefix OR settled original, and cursor advances cleanly.
+    const thread1 = { threadId: "synthetic-rereview-f2-running-prefix-replay" };
+    let poll1 = 0;
+    const afterPositions1: number[] = [];
+    const adapter1 = new T3ThreadAdapter({
+      threadId: thread1.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        afterPositions1.push(req.afterPosition ?? -1);
+        poll1 += 1;
+        if (poll1 === 1) {
+          return {
+            thread: thread1,
+            items: preShareItems,
+            hasMore: false,
+            nextPosition: overCapCount - 1,
+          };
+        }
+        if (poll1 === 2) {
+          return {
+            thread: thread1,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "evict-run-0",
+                type: "assistant_message",
+                status: "running",
+                text: preSharePrefix,
+                updatedAt: tsAt(overCapCount + 50),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount,
+          };
+        }
+        if (poll1 === 3) {
+          return {
+            thread: thread1,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "evict-run-0",
+                type: "assistant_message",
+                status: "completed",
+                text: preShareFull,
+                updatedAt: tsAt(overCapCount + 60),
+              }),
+              threadItem(overCapCount + 1, {
+                itemId: "live-after-running-replay",
+                type: "assistant_message",
+                status: "completed",
+                text: "Genuine post-share live message",
+                updatedAt: tsAt(overCapCount + 61),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 1,
+          };
+        }
+        return { thread: thread1, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session1] = await adapter1.discoverSessions();
+    const live1: RawAgentEvent[] = [];
+    const errors1: Error[] = [];
+    const stop1 = await adapter1.watch(
+      session1!,
+      (ev) => live1.push(ev),
+      (err) => errors1.push(err),
+    );
+    try {
+      await until(() => poll1 >= 4 && live1.length >= 1, 3000);
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS * 3));
+      expect(errors1).toEqual([]);
+      expect(live1).toHaveLength(1);
+      expect(live1[0]).toMatchObject({
+        id: "live-after-running-replay",
+        kind: "message",
+        text: "Genuine post-share live message",
+      });
+      expect(live1.some((ev) => ev.kind === "message" && ev.text.includes("PRE-SHARE-SECRET"))).toBe(false);
+      // Poll 2 pinned cursor at overCapCount - 1 while running; Poll 3 settled and advanced to overCapCount + 1.
+      expect(afterPositions1[2]).toBe(overCapCount - 1);
+      expect(afterPositions1[3]).toBe(overCapCount + 1);
+    } finally {
+      stop1();
+    }
+
+    // 2b. Evicted pre-share ID returns as running prefix on Poll 2 (deferred, 0 events), then
+    //     settles to a genuinely NEW live edit on Poll 3 (emitted once settled!), and a later
+    //     replay of the original pre-share text on Poll 4 is STILL suppressed.
+    const thread2 = { threadId: "synthetic-rereview-f2-running-then-genuine" };
+    let poll2 = 0;
+    const adapter2 = new T3ThreadAdapter({
+      threadId: thread2.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        poll2 += 1;
+        if (poll2 === 1) {
+          return {
+            thread: thread2,
+            items: preShareItems,
+            hasMore: false,
+            nextPosition: overCapCount - 1,
+          };
+        }
+        if (poll2 === 2) {
+          return {
+            thread: thread2,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "evict-run-0",
+                type: "assistant_message",
+                status: "running",
+                text: preSharePrefix,
+                updatedAt: tsAt(overCapCount + 50),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount,
+          };
+        }
+        if (poll2 === 3) {
+          return {
+            thread: thread2,
+            items: [
+              threadItem(overCapCount, {
+                itemId: "evict-run-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "Genuine settled live replacement",
+                updatedAt: tsAt(overCapCount + 60),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount,
+          };
+        }
+        if (poll2 === 4) {
+          return {
+            thread: thread2,
+            items: [
+              threadItem(overCapCount + 1, {
+                itemId: "evict-run-0",
+                type: "assistant_message",
+                status: "completed",
+                text: preShareFull,
+                updatedAt: tsAt(overCapCount + 120),
+              }),
+              threadItem(overCapCount + 2, {
+                itemId: "live-after-genuine",
+                type: "assistant_message",
+                status: "completed",
+                text: "After genuine settlement",
+                updatedAt: tsAt(overCapCount + 121),
+              }),
+            ],
+            hasMore: false,
+            nextPosition: overCapCount + 2,
+          };
+        }
+        return { thread: thread2, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session2] = await adapter2.discoverSessions();
+    const live2: RawAgentEvent[] = [];
+    const stop2 = await adapter2.watch(session2!, (ev) => live2.push(ev));
+    try {
+      await until(() => poll2 >= 5 && live2.length >= 2, 3000);
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS * 3));
+      expect(live2).toHaveLength(2);
+      expect(live2).toMatchObject([
+        { id: "evict-run-0", kind: "message", text: "Genuine settled live replacement" },
+        { id: "live-after-genuine", kind: "message", text: "After genuine settlement" },
+      ]);
+    } finally {
+      stop2();
+    }
+  });
+
+  test("Astra Re-Review Finding 3 (P1): in-place same-length rewrite between fresh nonzero-offset drain and retry checkpoint capture rejects resumption across all 4 file adapters", async () => {
+    const fixture = createFixture();
+    const pad1k = "H".repeat(1024);
+
+    type AdapterCase = {
+      name: string;
+      makeHistoryLine: (idx: number) => string;
+      startupLineA: string;
+      startupLineB: string;
+      expectedTextA: string;
+      createAdapter: (filePath: string, fsOps: PinnedFsOps) => PublisherAdapter;
+      createDescriptor: (filePath: string) => SessionDescriptor;
+    };
+
+    const cases: AdapterCase[] = [
+      {
+        name: "generic",
+        makeHistoryLine: (idx) =>
+          JSON.stringify({
+            id: `gen-hist-${idx}`,
+            ts: 1_700_000_000_000 + idx,
+            kind: "message",
+            role: "assistant",
+            text: `${idx}:${pad1k}`,
+          }),
+        startupLineA: JSON.stringify({
+          id: "gen-start-001",
+          ts: 1_700_000_999_001,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC-STARTUP-ORIG-AAAA",
+        }),
+        startupLineB: JSON.stringify({
+          id: "gen-start-001",
+          ts: 1_700_000_999_001,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC-STARTUP-SWAP-BBBB",
+        }),
+        expectedTextA: "SYNTHETIC-STARTUP-ORIG-AAAA",
+        createAdapter: (filePath, fsOps) =>
+          new GenericJsonlAdapter({ filePath, pollIntervalMs: POLL_MS, fsOps }),
+        createDescriptor: (filePath) => GenericJsonlAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "claude",
+        makeHistoryLine: (idx) =>
+          JSON.stringify({
+            type: "assistant",
+            uuid: `claude-hist-${idx}`,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            message: { role: "assistant", content: [{ type: "text", text: `${idx}:${pad1k}` }] },
+          }),
+        startupLineA: JSON.stringify({
+          type: "assistant",
+          uuid: "claude-start-001",
+          timestamp: "2026-01-01T00:05:00.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: "SYNTHETIC-STARTUP-ORIG-AAAA" }] },
+        }),
+        startupLineB: JSON.stringify({
+          type: "assistant",
+          uuid: "claude-start-001",
+          timestamp: "2026-01-01T00:05:00.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: "SYNTHETIC-STARTUP-SWAP-BBBB" }] },
+        }),
+        expectedTextA: "SYNTHETIC-STARTUP-ORIG-AAAA",
+        createAdapter: (_filePath, fsOps) =>
+          new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDescriptor: (filePath) => ClaudeCodeAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "codex",
+        makeHistoryLine: (idx) =>
+          JSON.stringify({
+            timestamp: "2026-01-01T00:00:00.000Z",
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: `${idx}:${pad1k}` }],
+            },
+          }),
+        startupLineA: JSON.stringify({
+          timestamp: "2026-01-01T00:05:00.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "SYNTHETIC-STARTUP-ORIG-AAAA" }],
+          },
+        }),
+        startupLineB: JSON.stringify({
+          timestamp: "2026-01-01T00:05:00.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "SYNTHETIC-STARTUP-SWAP-BBBB" }],
+          },
+        }),
+        expectedTextA: "SYNTHETIC-STARTUP-ORIG-AAAA",
+        createAdapter: (_filePath, fsOps) =>
+          new CodexCliAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDescriptor: (filePath) => CodexCliAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "antigravity",
+        makeHistoryLine: (idx) =>
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            step_index: idx + 1,
+            created_at: "2026-01-01T00:00:00.000Z",
+            content: `${idx}:${pad1k}`,
+          }),
+        startupLineA: JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 9998,
+          created_at: "2026-01-01T00:05:00.000Z",
+          content: "SYNTHETIC-STARTUP-ORIG-AAAA",
+        }),
+        startupLineB: JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 9998,
+          created_at: "2026-01-01T00:05:00.000Z",
+          content: "SYNTHETIC-STARTUP-SWAP-BBBB",
+        }),
+        expectedTextA: "SYNTHETIC-STARTUP-ORIG-AAAA",
+        createAdapter: (_filePath, fsOps) =>
+          new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDescriptor: (filePath) => AntigravityTranscriptAdapter.descriptorForFile(filePath),
+      },
+    ];
+
+    for (const c of cases) {
+      expect(Buffer.byteLength(c.startupLineA, "utf8")).toBe(Buffer.byteLength(c.startupLineB, "utf8"));
+      const existingLines = Array.from({ length: 64 }, (_, i) => c.makeHistoryLine(i));
+      const existingText = `${existingLines.join("\n")}\n`;
+      const startOffset = Buffer.byteLength(existingText, "utf8");
+      expect(startOffset).toBeGreaterThan(64 * 1024);
+
+      const filePath = join(fixture, `rereview-f3-${c.name}-rewrite-race.jsonl`);
+      writeFileSync(filePath, existingText, "utf8");
+      const beforeStat = statSync(filePath);
+
+      let injected = false;
+      const adapter = c.createAdapter(filePath, {
+        fstatSync: (fd, options) => {
+          const st = fstatSync(fd, options);
+          if (!injected) {
+            injected = true;
+            // Append startupLineA right after openPinnedFd() records EOF, before initial drain().
+            appendFileSync(filePath, `${c.startupLineA}\n`, "utf8");
+          }
+          return st;
+        },
+      });
+      const desc = c.createDescriptor(filePath);
+
+      // Inside onEvent (between drain() completing and saveRetryCheckpoint() running), rewrite the
+      // consumed startup range [startOffset, startOffset + len) in place to same-length startupLineB,
+      // then throw so the adapter attempts to capture a retry checkpoint.
+      await expect(
+        adapter.watch(desc, (ev) => {
+          expect(ev).toMatchObject({ kind: "message", text: c.expectedTextA });
+          const fd = openSync(filePath, "r+");
+          try {
+            const replacement = Buffer.from(`${c.startupLineB}\n`, "utf8");
+            writeSync(fd, replacement, 0, replacement.length, startOffset);
+          } finally {
+            closeSync(fd);
+          }
+          throw new Error("synthetic consumer throw after in-place rewrite");
+        }),
+      ).rejects.toThrow(/synthetic consumer throw after in-place rewrite/);
+
+      const afterStat = statSync(filePath);
+      expect(afterStat.ino).toBe(beforeStat.ino);
+      expect(afterStat.dev).toBe(beforeStat.dev);
+      expect(afterStat.size).toBe(startOffset + Buffer.byteLength(`${c.startupLineA}\n`, "utf8"));
+
+      // Retrying watch() MUST fail closed with SourceLostError and emit ZERO events instead of
+      // resuming with startupLineA's queued events paired to startupLineB's replacement bytes!
+      const retried: RawAgentEvent[] = [];
+      await expect(adapter.watch(desc, (ev) => retried.push(ev))).rejects.toThrow(SourceLostError);
+      expect(retried).toEqual([]);
+    }
+
+    // Direct JsonlFileTailer unit check: captureCheckpointFingerprint() detects in-place rewrite
+    // of the newly drained range without rereading historical bytes before the start offset on drain.
+    const directFile = join(fixture, "rereview-f3-direct-tailer.jsonl");
+    const histBlock = `${"X".repeat(8192)}\n`;
+    const histLen = Buffer.byteLength(histBlock, "utf8");
+    writeFileSync(directFile, histBlock, "utf8");
+    const lineA = `${JSON.stringify({ msg: "ORIG-1111" })}\n`;
+    const lineB = `${JSON.stringify({ msg: "SWAP-2222" })}\n`;
+    expect(Buffer.byteLength(lineA, "utf8")).toBe(Buffer.byteLength(lineB, "utf8"));
+
+    let drainReads = 0;
+    let drainBytesRead = 0;
+    const tailer = new JsonlFileTailer(directFile, {
+      startFrom: "end",
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        readSync: ((fd, buffer, offset, length, position) => {
+          drainReads += 1;
+          const n = readSync(fd, buffer, offset, length, position);
+          if (n > 0) drainBytesRead += n;
+          return n;
+        }) as typeof readSync,
+      },
+    });
+    appendFileSync(directFile, lineA, "utf8");
+    const seenLines: string[] = [];
+    const stopDirect = tailer.start((line) => seenLines.push(line));
+    try {
+      expect(seenLines).toHaveLength(1);
+      expect(drainReads).toBe(1);
+      expect(drainBytesRead).toBe(Buffer.byteLength(lineA, "utf8"));
+
+      const fd = openSync(directFile, "r+");
+      try {
+        writeSync(fd, Buffer.from(lineB, "utf8"), 0, Buffer.byteLength(lineB, "utf8"), histLen);
+      } finally {
+        closeSync(fd);
+      }
+      const captured = tailer.captureCheckpointFingerprint();
+      expect(captured.verified).toBe(false);
+      expect(captured.fingerprint).toEqual({
+        offset: histLen,
+        length: Buffer.byteLength(lineA, "utf8"),
+        sha256: computeByteFingerprint(Buffer.from(lineA, "utf8"), 0)!.sha256,
+      });
+    } finally {
+      stopDirect();
+    }
+  });
+
+  test("Astra Re-Review Finding 4 (P2): truncated replay at a higher position or new revision metadata hydrates continuation before suppressing and does not reuse stale hydration cache", async () => {
+    const t1 = "2026-12-07T17:00:00.000Z";
+    const prefix400 = "A".repeat(400);
+    const origTail400 = "B".repeat(400);
+    const editedTail400 = "C".repeat(400);
+    const editedTail400Two = "D".repeat(400);
+    const orig800 = `${prefix400}${origTail400}`;
+    const edited800 = `${prefix400}${editedTail400}`;
+    const edited800Two = `${prefix400}${editedTail400Two}`;
+
+    // 4a. 800-char completion at pos 0 -> Poll 2 returns same ID & same timestamp at HIGHER pos 1
+    //     with original first 400 chars + changed continuation -> MUST hydrate & emit edited800!
+    //     Poll 3 returns same ID & same timestamp at HIGHER pos 2 with unchanged continuation ->
+    //     hydrates to verify full content, emits 0 updates!
+    //     Poll 4 returns same ID & same timestamp at HIGHER pos 3 with changed continuation ->
+    //     hydration cache distinguishes position, hydrates fresh & emits edited800Two!
+    const thread = { threadId: "synthetic-rereview-f4-higher-pos-continuation-edit" };
+    let poll = 0;
+    let contFetches = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: thread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "msg-cont-edit") {
+          contFetches += 1;
+          const tail =
+            poll === 2
+              ? editedTail400
+              : poll === 3
+                ? editedTail400
+                : editedTail400Two;
+          const pos = poll === 2 ? 1 : poll === 3 ? 2 : 3;
+          return {
+            thread,
+            items: [
+              threadItem(pos, {
+                itemId: "msg-cont-edit",
+                type: "assistant_message",
+                status: "completed",
+                text: tail,
+                textTruncated: false,
+                nextTextOffset: null,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: pos,
+          };
+        }
+        poll += 1;
+        if (poll === 1) {
+          return {
+            thread,
+            items: [
+              threadItem(0, {
+                itemId: "msg-cont-edit",
+                type: "assistant_message",
+                status: "completed",
+                text: orig800,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 0,
+          };
+        }
+        if (poll === 2) {
+          return {
+            thread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-cont-edit",
+                type: "assistant_message",
+                status: "completed",
+                text: prefix400,
+                textTruncated: true,
+                nextTextOffset: 400,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          };
+        }
+        if (poll === 3) {
+          // Higher position (pos 2) with unchanged continuation (editedTail400) -> 0 updates
+          return {
+            thread,
+            items: [
+              threadItem(2, {
+                itemId: "msg-cont-edit",
+                type: "assistant_message",
+                status: "completed",
+                text: prefix400,
+                textTruncated: true,
+                nextTextOffset: 400,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 2,
+          };
+        }
+        if (poll === 4) {
+          // Higher position (pos 3) with changed continuation (editedTail400Two) -> must not hit
+          // stale hydration cache from pos 1 or pos 2; must hydrate & emit!
+          return {
+            thread,
+            items: [
+              threadItem(3, {
+                itemId: "msg-cont-edit",
+                type: "assistant_message",
+                status: "completed",
+                text: prefix400,
+                textTruncated: true,
+                nextTextOffset: 400,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 3,
+          };
+        }
+        return { thread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toMatchObject([{ id: "msg-cont-edit", kind: "message", text: orig800 }]);
+
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(session!, (ev) => live.push(ev));
+    try {
+      await until(() => poll >= 5 && live.length >= 2, 2000);
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS * 3));
+      expect(contFetches).toBe(3);
+      expect(live).toHaveLength(2);
+      expect(live).toMatchObject([
+        { id: "msg-cont-edit", kind: "message", text: edited800 },
+        { id: "msg-cont-edit", kind: "message", text: edited800Two },
+      ]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra Re-Review Finding 5 (P2): evicted structured dynamic_tool item accepts genuine summary updates while suppressing identical replays", async () => {
+    const overCapCount = MAX_REPLAY_WINDOW_REVISIONS + 1;
+    const baseMs = Date.parse("2026-12-07T18:00:00.000Z");
+    const tsAt = (offsetSec: number) => new Date(baseMs + offsetSec * 1000).toISOString();
+
+    const makeSettledItems = (): T3ThreadItem[] =>
+      Array.from({ length: overCapCount }, (_, idx) =>
+        idx === 0
+          ? threadItem(0, {
+              itemId: "tool-evicted-0",
+              type: "dynamic_tool",
+              status: "completed",
+              toolName: "synthetic_lookup",
+              summary: "Initial structured tool summary",
+              text: "",
+              updatedAt: tsAt(0),
+            })
+          : threadItem(idx, {
+              itemId: `settled-msg-${idx}`,
+              type: "assistant_message",
+              status: "completed",
+              text: `Settled message #${idx}`,
+              updatedAt: tsAt(idx),
+            }),
+      );
+
+    const unchangedReplayItem = threadItem(overCapCount, {
+      itemId: "tool-evicted-0",
+      type: "dynamic_tool",
+      status: "completed",
+      toolName: "synthetic_lookup",
+      summary: "Initial structured tool summary",
+      text: "",
+      updatedAt: tsAt(overCapCount + 50),
+    });
+    const updatedSummaryItem = threadItem(overCapCount + 1, {
+      itemId: "tool-evicted-0",
+      type: "dynamic_tool",
+      status: "completed",
+      toolName: "synthetic_lookup",
+      summary: "Updated structured tool summary",
+      text: "",
+      updatedAt: tsAt(overCapCount + 100),
+    });
+
+    // 5a. T3ThreadAdapter (readHistory -> watch): identical summary replay is suppressed, while
+    //     genuine summary update with empty text is emitted!
+    const pollThread = { threadId: "synthetic-rereview-f5-tool-adapter" };
+    let poll = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: pollThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        poll += 1;
+        if (poll === 1) {
+          return {
+            thread: pollThread,
+            items: makeSettledItems(),
+            hasMore: false,
+            nextPosition: overCapCount - 1,
+          };
+        }
+        if (poll === 2) {
+          return {
+            thread: pollThread,
+            items: [unchangedReplayItem, updatedSummaryItem],
+            hasMore: false,
+            nextPosition: overCapCount + 1,
+          };
+        }
+        return { thread: pollThread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(overCapCount);
+    expect(history[0]).toMatchObject({
+      id: "tool-evicted-0",
+      kind: "tool_call",
+      toolName: "synthetic_lookup",
+      summary: "Initial structured tool summary",
+    });
+
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(session!, (ev) => live.push(ev));
+    try {
+      await until(() => poll >= 3 && live.length >= 1, 3000);
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS * 3));
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({
+        id: "tool-evicted-0",
+        kind: "tool_call",
+        toolName: "synthetic_lookup",
+        summary: "Updated structured tool summary",
+      });
+    } finally {
+      stop();
+    }
+
+    // 5b. reduceT3ThreadPage: identical replay suppressed, summary update emitted.
+    const red1 = reduceT3ThreadPage(
+      { items: makeSettledItems(), hasMore: false, nextPosition: overCapCount - 1 },
+      undefined,
+      { threadId: "synthetic-rereview-f5-reducer" },
+    );
+    const red2 = reduceT3ThreadPage(
+      { items: [unchangedReplayItem], hasMore: false, nextPosition: overCapCount },
+      red1.nextCursor,
+      { threadId: "synthetic-rereview-f5-reducer" },
+    );
+    expect(red2.updates).toEqual([]);
+    expect(red2.skipped).toBe(1);
+
+    const red3 = reduceT3ThreadPage(
+      { items: [updatedSummaryItem], hasMore: false, nextPosition: overCapCount + 1 },
+      red2.nextCursor,
+      { threadId: "synthetic-rereview-f5-reducer" },
+    );
+    expect(red3.updates).toHaveLength(1);
+    expect(red3.updates[0]?.event).toMatchObject({
+      id: "tool-evicted-0",
+      kind: "tool_call",
+      summary: "Updated structured tool summary",
+    });
+
+    // 5c. T3IngestState: identical replay suppressed, summary update emitted.
+    const ingest = new T3IngestState();
+    const ingestThread = { threadId: "synthetic-rereview-f5-ingest" };
+    const ing1 = ingest.ingestPage(
+      { thread: ingestThread, items: makeSettledItems(), hasMore: false, nextPosition: overCapCount - 1 },
+      { threadId: ingestThread.threadId },
+    );
+    expect(ing1.updates).toHaveLength(overCapCount);
+
+    const ing2 = ingest.ingestPage(
+      { thread: ingestThread, items: [unchangedReplayItem], hasMore: false, nextPosition: overCapCount },
+      { threadId: ingestThread.threadId },
+    );
+    expect(ing2.updates).toEqual([]);
+    expect(ing2.skipped).toBe(1);
+
+    const ing3 = ingest.ingestPage(
+      { thread: ingestThread, items: [updatedSummaryItem], hasMore: false, nextPosition: overCapCount + 1 },
+      { threadId: ingestThread.threadId },
+    );
+    expect(ing3.updates).toHaveLength(1);
+    expect(ing3.updates[0]).toMatchObject({
+      id: "tool-evicted-0",
+      kind: "tool_call",
+      summary: "Updated structured tool summary",
+    });
+  });
 });

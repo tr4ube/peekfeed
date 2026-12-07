@@ -218,9 +218,9 @@ export function computeHistoryObservedFingerprint(
   return computeByteFingerprint(raw, 0, raw.length);
 }
 
-function feedFdRangeToHash(
+function feedFdRangeToHashes(
   fd: number,
-  hash: Hash,
+  hashes: readonly Hash[],
   offset: number,
   length: number,
   fsReadSync: typeof readSync = readSync,
@@ -241,11 +241,24 @@ function feedFdRangeToHash(
     if (n <= 0) {
       return false;
     }
-    hash.update(buf.subarray(0, n));
+    const slice = buf.subarray(0, n);
+    for (const hash of hashes) {
+      hash.update(slice);
+    }
     pos += n;
     remaining -= n;
   }
   return true;
+}
+
+function feedFdRangeToHash(
+  fd: number,
+  hash: Hash,
+  offset: number,
+  length: number,
+  fsReadSync: typeof readSync = readSync,
+): boolean {
+  return feedFdRangeToHashes(fd, [hash], offset, length, fsReadSync);
 }
 
 function hashFdRange(
@@ -302,8 +315,9 @@ export class JsonlFileTailer {
   private offset = 0;
   private observedSize: number;
   private pendingFingerprintCheck: boolean;
-  private prefixHash?: Hash;
-  private prefixHashedBytes = 0;
+  private rangeHashOffset = 0;
+  private rangeHash?: Hash;
+  private rangeHashedBytes = 0;
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private fd?: number;
@@ -387,40 +401,90 @@ export class JsonlFileTailer {
   }
 
   /**
-   * Returns a cryptographic fingerprint for the full observed prefix `[0, offset)`
-   * (including any buffered incomplete trailing bytes).
-   * Call before `stop()` when capturing a retry checkpoint.
+   * Returns a cryptographic fingerprint for the tracked observed/consumed byte range
+   * `[rangeHashOffset, rangeHashOffset + rangeHashedBytes)` computed incrementally from
+   * verified/drained in-memory bytes (never rereading unauthenticated bytes from disk).
    */
   getTrailingFingerprint(): ObservedByteFingerprint | undefined {
-    if (this.prefixHash !== undefined && this.prefixHashedBytes > 0) {
+    if (this.rangeHash !== undefined && this.rangeHashedBytes > 0) {
       return {
-        offset: 0,
-        length: this.prefixHashedBytes,
-        sha256: this.prefixHash.copy().digest("hex"),
+        offset: this.rangeHashOffset,
+        length: this.rangeHashedBytes,
+        sha256: this.rangeHash.copy().digest("hex"),
       };
     }
-    if (this.fd !== undefined && this.offset > 0) {
-      const committedLen = Math.max(0, this.offset - this.pendingBytes);
-      const fsRead = this.fsOps?.readSync ?? readSync;
-      try {
-        const hash = createHash("sha256");
-        if (committedLen === 0 || feedFdRangeToHash(this.fd, hash, 0, committedLen, fsRead)) {
-          for (const chunk of this.pendingChunks) {
-            hash.update(chunk);
-          }
-          this.prefixHash = hash;
-          this.prefixHashedBytes = this.offset;
-          return {
-            offset: 0,
-            length: this.offset,
-            sha256: hash.copy().digest("hex"),
-          };
-        }
-      } catch {
-        // Fall through to any previously verified fingerprint.
-      }
-    }
     return this.observedFingerprint;
+  }
+
+  /**
+   * Captures a retry-checkpoint fingerprint from the in-memory incremental drain hash
+   * (without rereading unconsumed history before the start offset) and verifies that the
+   * authenticated byte range on the pinned fd still matches on disk.
+   *
+   * Call before `stop()` when capturing a retry checkpoint. If `verified` is `false`,
+   * the file was modified in place between drain and checkpoint capture and callers must
+   * reject checkpoint resumption.
+   */
+  captureCheckpointFingerprint(): {
+    fingerprint: ObservedByteFingerprint | undefined;
+    verified: boolean;
+  } {
+    const fingerprint = this.getTrailingFingerprint();
+    if (fingerprint === undefined) {
+      return { fingerprint: undefined, verified: true };
+    }
+    if (this.fd === undefined) {
+      return { fingerprint, verified: false };
+    }
+    const fsFstat = this.fsOps?.fstatSync ?? fstatSync;
+    const fsRead = this.fsOps?.readSync ?? readSync;
+    try {
+      const fdStat = fsFstat(this.fd, { bigint: true });
+      const rangeEnd = fingerprint.offset + fingerprint.length;
+      if (
+        !fdStat.isFile() ||
+        statNlinkBigInt(fdStat) === 0n ||
+        statDevBigInt(fdStat) !== this.pinnedDev ||
+        statInoBigInt(fdStat) !== this.pinnedIno ||
+        statSizeNumber(fdStat) < rangeEnd
+      ) {
+        return { fingerprint, verified: false };
+      }
+      if (fingerprint.offset === 0) {
+        const diskHash = hashFdRange(this.fd, 0, fingerprint.length, fsRead);
+        return {
+          fingerprint,
+          verified: diskHash === fingerprint.sha256,
+        };
+      }
+      const fullHash = createHash("sha256");
+      const consumedDiskHash = createHash("sha256");
+      if (
+        !feedFdRangeToHash(this.fd, fullHash, 0, fingerprint.offset, fsRead) ||
+        !feedFdRangeToHashes(
+          this.fd,
+          [fullHash, consumedDiskHash],
+          fingerprint.offset,
+          fingerprint.length,
+          fsRead,
+        )
+      ) {
+        return { fingerprint, verified: false };
+      }
+      if (consumedDiskHash.digest("hex") !== fingerprint.sha256) {
+        return { fingerprint, verified: false };
+      }
+      return {
+        fingerprint: {
+          offset: 0,
+          length: rangeEnd,
+          sha256: fullHash.digest("hex"),
+        },
+        verified: true,
+      };
+    } catch {
+      return { fingerprint, verified: false };
+    }
   }
 
   private verifyObservedFingerprintOnFd(fd: number, fdSize: number, upToOffset?: number): void {
@@ -431,33 +495,29 @@ export class JsonlFileTailer {
     if (fp.offset < 0 || fp.length <= 0) {
       throw new SourceLostError("Source file observed fingerprint is invalid");
     }
-    if (fdSize < fp.offset + fp.length) {
+    const fpEnd = fp.offset + fp.length;
+    if (fdSize < fpEnd) {
       throw new SourceLostError("Source file shrunk before live tailing started");
     }
     const fsRead = this.fsOps?.readSync ?? readSync;
-    if (fp.offset === 0) {
-      const hash = createHash("sha256");
-      if (!feedFdRangeToHash(fd, hash, 0, fp.length, fsRead)) {
-        throw new SourceLostError("Source file content changed before live tailing started");
-      }
-      if (hash.copy().digest("hex") !== fp.sha256) {
-        throw new SourceLostError("Source file content changed before live tailing started");
-      }
-      if (upToOffset !== undefined && upToOffset > fp.length) {
-        if (!feedFdRangeToHash(fd, hash, fp.length, upToOffset - fp.length, fsRead)) {
-          throw new SourceLostError("Source file shrunk before live tailing started");
-        }
-        this.prefixHash = hash;
-        this.prefixHashedBytes = upToOffset;
-      } else {
-        this.prefixHash = hash;
-        this.prefixHashedBytes = fp.length;
-      }
-      return;
-    }
-    const actualHash = hashFdRange(fd, fp.offset, fp.length, fsRead);
-    if (actualHash !== fp.sha256) {
+    const hash = createHash("sha256");
+    if (!feedFdRangeToHash(fd, hash, fp.offset, fp.length, fsRead)) {
       throw new SourceLostError("Source file content changed before live tailing started");
+    }
+    if (hash.copy().digest("hex") !== fp.sha256) {
+      throw new SourceLostError("Source file content changed before live tailing started");
+    }
+    if (upToOffset !== undefined && upToOffset > fpEnd) {
+      if (!feedFdRangeToHash(fd, hash, fpEnd, upToOffset - fpEnd, fsRead)) {
+        throw new SourceLostError("Source file shrunk before live tailing started");
+      }
+      this.rangeHashOffset = fp.offset;
+      this.rangeHash = hash;
+      this.rangeHashedBytes = upToOffset - fp.offset;
+    } else {
+      this.rangeHashOffset = fp.offset;
+      this.rangeHash = hash;
+      this.rangeHashedBytes = fp.length;
     }
   }
 
@@ -507,9 +567,10 @@ export class JsonlFileTailer {
         throw new SourceLostError("Source file shrunk before live tailing started");
       }
       this.verifyObservedFingerprintOnFd(fd, fdSize, nextOffset);
-      if (this.observedFingerprint === undefined && nextOffset === 0) {
-        this.prefixHash = createHash("sha256");
-        this.prefixHashedBytes = 0;
+      if (this.observedFingerprint === undefined) {
+        this.rangeHashOffset = nextOffset;
+        this.rangeHash = createHash("sha256");
+        this.rangeHashedBytes = 0;
       }
       this.pinnedDev = fdDev;
       this.pinnedIno = fdIno;
@@ -601,8 +662,9 @@ export class JsonlFileTailer {
           this.observedSize = fdSize;
           this.pendingChunks = [];
           this.pendingBytes = 0;
-          this.prefixHash = createHash("sha256");
-          this.prefixHashedBytes = 0;
+          this.rangeHashOffset = 0;
+          this.rangeHash = createHash("sha256");
+          this.rangeHashedBytes = 0;
         } else if (fdSize > this.observedSize) {
           this.observedSize = fdSize;
         }
@@ -675,10 +737,9 @@ export class JsonlFileTailer {
               failLost("Source file content changed before live tailing started");
               return;
             }
-            if (this.offset === 0) {
-              this.prefixHash = createHash("sha256");
-              this.prefixHashedBytes = 0;
-            }
+            this.rangeHashOffset = this.offset;
+            this.rangeHash = createHash("sha256");
+            this.rangeHashedBytes = 0;
           } else {
             const overlapBytes = fpEnd - this.offset;
             if (overlapBytes > bytesRead) {
@@ -695,19 +756,21 @@ export class JsonlFileTailer {
               failLost("Source file content changed before live tailing started");
               return;
             }
-            if (fpStart === 0) {
-              if (bytesRead > overlapBytes) {
-                hash.update(buffer.subarray(overlapBytes, bytesRead));
-              }
-              this.prefixHash = hash;
-              this.prefixHashedBytes = this.offset + bytesRead;
+            if (bytesRead > overlapBytes) {
+              hash.update(buffer.subarray(overlapBytes, bytesRead));
             }
+            this.rangeHashOffset = fpStart;
+            this.rangeHash = hash;
+            this.rangeHashedBytes = this.offset + bytesRead - fpStart;
           }
           this.pendingFingerprintCheck = false;
         }
-        if (this.prefixHash !== undefined && this.prefixHashedBytes === this.offset) {
-          this.prefixHash.update(buffer.subarray(0, bytesRead));
-          this.prefixHashedBytes += bytesRead;
+        if (
+          this.rangeHash !== undefined &&
+          this.rangeHashOffset + this.rangeHashedBytes === this.offset
+        ) {
+          this.rangeHash.update(buffer.subarray(0, bytesRead));
+          this.rangeHashedBytes += bytesRead;
         }
         this.offset += bytesRead;
         if (this.offset > this.observedSize) {

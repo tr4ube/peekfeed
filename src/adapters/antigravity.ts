@@ -330,6 +330,7 @@ interface AntigravityHistoryHandoff {
   offset: number;
   observedByteLength: number;
   observedFingerprint?: ObservedByteFingerprint;
+  checkpointInvalidated?: boolean;
   parser: AntigravitySessionParser;
   pendingEvents?: RawAgentEvent[];
   requestedStartOffset?: number;
@@ -676,6 +677,11 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           throw new SourceLostError("Antigravity transcript shrunk after history read");
         }
         if (candidate && candidate.requestedStartOffset === session.startOffset) {
+          if (candidate.checkpointInvalidated) {
+            throw new SourceLostError(
+              "Antigravity transcript content changed before retry checkpoint was captured",
+            );
+          }
           handoff = candidate;
           startOffset = candidate.offset;
           observedFingerprint =
@@ -837,26 +843,19 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       tailer.observedByteLength,
     );
     const needsHistoryPinUpdate = cachedPin !== undefined;
-    let cachedCheckpointFingerprint: ObservedByteFingerprint | undefined;
-    let hasCachedCheckpointFingerprint = false;
-    const getCheckpointObservedFingerprint = () => {
-      if (!hasCachedCheckpointFingerprint) {
-        hasCachedCheckpointFingerprint = true;
-        cachedCheckpointFingerprint = tailer.getTrailingFingerprint() ?? observedFingerprint;
-      }
-      return cachedCheckpointFingerprint;
-    };
     const checkpointDev = tailer.openedDevBigInt ?? pinnedDev;
     const checkpointIno = tailer.openedInoBigInt ?? pinnedIno;
 
     const saveRetryCheckpoint = (fromIndex: number) => {
+      const captured = tailer.captureCheckpointFingerprint();
       this.historyHandoffs.set(session, {
         path,
         dev: checkpointDev,
         ino: checkpointIno,
         offset: drainedOffset,
         observedByteLength: checkpointObservedByteLength,
-        observedFingerprint: getCheckpointObservedFingerprint(),
+        observedFingerprint: captured.fingerprint ?? observedFingerprint,
+        ...(captured.verified ? {} : { checkpointInvalidated: true }),
         parser,
         pendingEvents: initialEvents.slice(fromIndex),
         requestedStartOffset: session.startOffset,
@@ -895,7 +894,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         dev: checkpointDev,
         ino: checkpointIno,
         observedByteLength: checkpointObservedByteLength,
-        observedFingerprint: getCheckpointObservedFingerprint(),
+        observedFingerprint: tailer.getTrailingFingerprint() ?? observedFingerprint,
       });
     }
 
