@@ -46,6 +46,7 @@ import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
 import { evaluateScope, sliceEventsForScope } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
 import { PeekfeedPublisherMcpServer } from "../src/mcp/publisher-server.ts";
 import {
   PeekfeedLauncherServer,
@@ -10725,6 +10726,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
         123,
         false,
         "",
+        "   ",
+        "\t\n",
       ];
 
       // Malformed context.sourcePath (including [".env"]) must fail closed even with no repo filter.
@@ -10821,39 +10824,188 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
         expect(session.ingest(badToolCmd!)).toEqual({ status: "dropped", reason: "blocked_path" });
       }
 
-      // Malformed attachment sourcePath must fail closed by dropping the attachment.
-      const attEv = parseGenericEventLine(
-        JSON.stringify({
-          id: "malformed-att-source",
-          ts: 7000,
-          kind: "message",
-          role: "assistant",
-          text: "Message with blocked malformed attachment",
-          attachments: [
-            {
-              id: "att-bad-1",
-              name: "innocent.txt",
-              mimeType: "text/plain",
-              kind: "file",
-              sourcePath: [".env"],
-            },
-            {
-              id: "att-bad-2",
-              name: "innocent2.txt",
-              mimeType: "text/plain",
-              kind: "file",
-              sourcePath: "",
-            },
-          ],
-        }),
-        110,
+      // Malformed attachment sourcePath and blank/whitespace attachment names must fail closed under auto_share.
+      const autoShareSession = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        admissionMode: "auto",
+        disclosure: { attachmentPolicy: "auto_share" },
+      });
+      const autoShareGuest = autoShareSession.knock({ guestName: "Synthetic AutoShare Guest" });
+      expect(autoShareGuest.state).toBe("approved");
+      const autoShareDelivered: ProjectedStreamEvent[] = [];
+      const unsubscribeAutoShare = autoShareSession.subscribeGuest(autoShareGuest.guestId, (ev) =>
+        autoShareDelivered.push(ev),
       );
-      expect(attEv).not.toBeNull();
-      const attResult = session.ingest(attEv!);
-      expect(attResult.status).toBe("emitted");
-      if (attResult.status === "emitted" && attResult.event.kind === "chat") {
-        expect(attResult.event.payload.attachments).toBeUndefined();
-        expect(attResult.event.redactions.categories).toContain("blocked_path");
+      try {
+        const syntheticPayloadB64 = Buffer.from("SYNTHETIC_BLANK_NAME_ATTACHMENT_BYTES", "utf8").toString("base64");
+        const attEv = parseGenericEventLine(
+          JSON.stringify({
+            id: "malformed-att-source",
+            ts: 7000,
+            kind: "message",
+            role: "assistant",
+            text: "Message with blocked malformed attachment",
+            attachments: [
+              {
+                id: "att-bad-1",
+                name: "innocent.txt",
+                mimeType: "text/plain",
+                kind: "file",
+                sourcePath: [".env"],
+                dataBase64: syntheticPayloadB64,
+              },
+              {
+                id: "att-bad-2",
+                name: "innocent2.txt",
+                mimeType: "text/plain",
+                kind: "file",
+                sourcePath: "",
+                dataBase64: syntheticPayloadB64,
+              },
+              {
+                id: "att-bad-3",
+                name: "innocent3.txt",
+                mimeType: "text/plain",
+                kind: "file",
+                sourcePath: "   ",
+                dataBase64: syntheticPayloadB64,
+              },
+              {
+                id: "att-bad-4",
+                name: "",
+                mimeType: "text/plain",
+                kind: "file",
+                dataBase64: syntheticPayloadB64,
+              },
+              {
+                id: "att-bad-5",
+                name: "   ",
+                mimeType: "text/plain",
+                kind: "file",
+                dataBase64: syntheticPayloadB64,
+              },
+            ],
+          }),
+          110,
+        );
+        expect(attEv).not.toBeNull();
+        const attResult = session.ingest(attEv!);
+        expect(attResult.status).toBe("emitted");
+        if (attResult.status === "emitted" && attResult.event.kind === "chat") {
+          expect(attResult.event.payload.attachments).toBeUndefined();
+          expect(attResult.event.redactions.categories).toContain("blocked_path");
+        }
+
+        const autoShareResult = autoShareSession.ingest(attEv!);
+        expect(autoShareResult.status).toBe("emitted");
+        if (autoShareResult.status === "emitted" && autoShareResult.event.kind === "chat") {
+          expect(autoShareResult.event.payload.attachments).toBeUndefined();
+          expect(autoShareResult.event.redactions.categories).toContain("blocked_path");
+        }
+        expect(JSON.stringify({ autoShareDelivered, history: autoShareSession.getRecentEventsForGuest(autoShareGuest.guestId) }))
+          .not.toContain("/api/stream/attachments/");
+
+        // Direct RedactionPipeline check confirms onAttachment is never called for blank names or blank sourcePaths,
+        // while a valid attachment under auto_share still passes.
+        const pipeline = new RedactionPipeline();
+        let acceptedAttachments = 0;
+        const projRejected = pipeline.project(
+          attEv!,
+          1,
+          {
+            level: "activity_plus_chat",
+            includeRawStdout: false,
+            includeRawFileContent: false,
+            includeSubagentLogs: false,
+            redactPii: false,
+            attachmentPolicy: "auto_share",
+          },
+          {
+            onAttachment: () => {
+              acceptedAttachments += 1;
+            },
+          },
+        );
+        expect(projRejected.status).toBe("emitted");
+        expect(acceptedAttachments).toBe(0);
+        if (projRejected.status === "emitted" && projRejected.event.kind === "chat") {
+          expect(projRejected.event.payload.attachments).toBeUndefined();
+          expect(projRejected.event.redactions.categories).toContain("blocked_path");
+        }
+
+        const validAttEv = parseGenericEventLine(
+          JSON.stringify({
+            id: "valid-att-auto-share",
+            ts: 7001,
+            kind: "message",
+            role: "assistant",
+            text: "Message with valid attachment",
+            attachments: [
+              {
+                id: "att-ok-1",
+                name: "diagram.txt",
+                mimeType: "text/plain",
+                kind: "file",
+                dataBase64: syntheticPayloadB64,
+              },
+            ],
+          }),
+          111,
+        );
+        expect(validAttEv).not.toBeNull();
+        const projAccepted = pipeline.project(
+          validAttEv!,
+          2,
+          {
+            level: "activity_plus_chat",
+            includeRawStdout: false,
+            includeRawFileContent: false,
+            includeSubagentLogs: false,
+            redactPii: false,
+            attachmentPolicy: "auto_share",
+          },
+          {
+            onAttachment: () => {
+              acceptedAttachments += 1;
+            },
+          },
+        );
+        expect(projAccepted.status).toBe("emitted");
+        expect(acceptedAttachments).toBe(1);
+        if (projAccepted.status === "emitted" && projAccepted.event.kind === "chat") {
+          expect(projAccepted.event.payload.attachments).toHaveLength(1);
+          expect(projAccepted.event.payload.attachments![0]!.shared).toBe(true);
+        }
+      } finally {
+        unsubscribeAutoShare();
+        autoShareSession.stop();
+      }
+
+      // Blank/whitespace context.extraPaths and subagent_event.touchedFiles must also fail closed.
+      for (const [i, blankVal] of ["", "   ", "\t\n"].entries()) {
+        expect(
+          blocklist.checkEvent({
+            id: `blank-extra-${i}`,
+            ts: 7100 + i,
+            kind: "message",
+            role: "assistant",
+            text: `LEAK_EXTRA_${i}`,
+            context: { extraPaths: [blankVal] },
+          }),
+        ).toEqual({ blocked: true, reason: "blocked_path" });
+        expect(
+          blocklist.checkEvent({
+            id: `blank-touched-${i}`,
+            ts: 7200 + i,
+            kind: "subagent_event",
+            parentEventId: "parent-1",
+            childId: "child-1",
+            title: "Worker",
+            status: "running",
+            touchedFiles: [blankVal],
+          }),
+        ).toEqual({ blocked: true, reason: "blocked_path" });
       }
 
       const guestHistory = session.getRecentEventsForGuest(guest.guestId);
@@ -10866,6 +11018,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       expect(serialized).not.toContain("LEAK_TOOL_CMD_");
       expect(serialized).not.toContain("innocent.txt");
       expect(serialized).not.toContain("innocent2.txt");
+      expect(serialized).not.toContain("innocent3.txt");
     } finally {
       unsubscribe();
       session.stop();
@@ -10986,5 +11139,420 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     const shrinkOpenDesc = CodexCliAdapter.descriptorForFile(codexShrinkOpenPath);
     await expect(shrinkOpenAdapter.readHistory(shrinkOpenDesc)).rejects.toThrow(SourceLostError);
+  });
+
+  test("CodexSessionParser suppresses mirrored exec_command_begin and its completion after call eviction forgets a blocked path", () => {
+    const parser = new CodexSessionParser({
+      maxPendingCalls: 1,
+      maxTrackedCallIds: 1,
+    });
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { includeRawStdout: true },
+    });
+    const guest = session.knock({ guestName: "Synthetic Codex Viewer" });
+    expect(guest.state).toBe("approved");
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      const feedLine = (record: unknown): RawAgentEvent[] => {
+        const events = parser.parseLine(JSON.stringify(record));
+        for (const ev of events) {
+          session.ingest(ev);
+        }
+        return events;
+      };
+
+      feedLine({
+        timestamp: 1000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+
+      // 1. Original function_call names a blocked `.env` file.
+      const blockedStart = feedLine({
+        timestamp: 1001,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-blocked-1",
+          name: "read_file",
+          arguments: JSON.stringify({ file_path: ".env" }),
+        },
+      });
+      expect(blockedStart).toHaveLength(1);
+      expect(parser.getStats().hasEvictedCalls).toBe(false);
+
+      // 2. A second call overflows capacity-1 `pendingCalls` and `startedCalls`, evicting `call-blocked-1`.
+      const evictingStart = feedLine({
+        timestamp: 1002,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-evictor-2",
+          name: "read_file",
+          arguments: JSON.stringify({ file_path: "src/safe.ts" }),
+        },
+      });
+      expect(evictingStart).toHaveLength(1);
+      expect(parser.getStats().hasEvictedCalls).toBe(true);
+
+      // 3. A mirrored `exec_command_begin` for `call-blocked-1` omits `.env` — must fail closed (suppressed).
+      const mirroredBegin = feedLine({
+        timestamp: 1003,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "call-blocked-1",
+          command: ["sh", "-c", "true"],
+          cwd: workspaceDir,
+        },
+      });
+      expect(mirroredBegin).toHaveLength(0);
+
+      // 4. Both `exec_command_end` and `function_call_output` with raw stdout must be suppressed.
+      const blockedEnd = feedLine({
+        timestamp: 1004,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "call-blocked-1",
+          stdout: "SYNTHETIC_BLOCKED_ENV_STDOUT_SECRET_1",
+        },
+      });
+      expect(blockedEnd).toHaveLength(0);
+
+      const blockedOutput = feedLine({
+        timestamp: 1005,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-blocked-1",
+          output: "SYNTHETIC_BLOCKED_ENV_STDOUT_SECRET_2",
+        },
+      });
+      expect(blockedOutput).toHaveLength(0);
+
+      // 5. Positive control: a genuinely new non-mirrored `function_call` after overflow still works cleanly,
+      //    and its tracked mirror + completion work while it remains in `pendingCalls`.
+      const freshStart = feedLine({
+        timestamp: 1006,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-fresh-3",
+          name: "shell",
+          arguments: JSON.stringify({ command: "echo fresh-ok" }),
+        },
+      });
+      expect(freshStart).toHaveLength(1);
+      const freshMirror = feedLine({
+        timestamp: 1007,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "call-fresh-3",
+          command: ["echo", "fresh-ok"],
+          cwd: workspaceDir,
+        },
+      });
+      expect(freshMirror).toHaveLength(0);
+      const freshDone = feedLine({
+        timestamp: 1008,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-fresh-3",
+          output: "SYNTHETIC_FRESH_VISIBLE_STDOUT",
+        },
+      });
+      expect(freshDone).toHaveLength(1);
+
+      const serialized = JSON.stringify({
+        delivered,
+        history: session.getRecentEventsForGuest(guest.guestId),
+      });
+      expect(serialized).not.toContain("SYNTHETIC_BLOCKED_ENV_STDOUT_SECRET_1");
+      expect(serialized).not.toContain("SYNTHETIC_BLOCKED_ENV_STDOUT_SECRET_2");
+      expect(serialized).toContain("SYNTHETIC_FRESH_VISIBLE_STDOUT");
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
+  });
+
+  test("ClaudeSessionParser and CodexSessionParser invalidate colliding pending tool entries when a subagent is evicted", () => {
+    // Part A: Claude capacity-1 subagent eviction must not route evicted Task's tool_result to a same-ID Read.
+    const claudeParser = new ClaudeSessionParser({ maxPendingSubagents: 1 });
+    const claudeSession = new SharedStreamSession({
+      publisher: { kind: "claude" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { includeRawFileContent: true, includeRawStdout: true },
+    });
+    const claudeGuest = claudeSession.knock({ guestName: "Synthetic Claude Viewer" });
+    expect(claudeGuest.state).toBe("approved");
+    const claudeDelivered: ProjectedStreamEvent[] = [];
+    const unsubscribeClaude = claudeSession.subscribeGuest(claudeGuest.guestId, (ev) =>
+      claudeDelivered.push(ev),
+    );
+
+    try {
+      const feedClaude = (record: unknown): RawAgentEvent[] => {
+        const events = claudeParser.parseLine(JSON.stringify(record));
+        for (const ev of events) {
+          claudeSession.ingest(ev);
+        }
+        return events;
+      };
+
+      // Start Read and Task #1 under the exact same ID, then start Task #2 to evict Task #1.
+      feedClaude({
+        type: "assistant",
+        uuid: "cl-evict-start-1",
+        cwd: workspaceDir,
+        timestamp: 2000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "colliding-claude-id",
+              name: "Read",
+              input: { file_path: "src/safe.ts" },
+            },
+            {
+              type: "tool_use",
+              id: "colliding-claude-id",
+              name: "Task",
+              input: { description: "First colliding subagent" },
+            },
+          ],
+        },
+      });
+      feedClaude({
+        type: "assistant",
+        uuid: "cl-evict-start-2",
+        cwd: workspaceDir,
+        timestamp: 2001,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "claude-sub-2",
+              name: "Task",
+              input: { description: "Second subagent evicts first" },
+            },
+          ],
+        },
+      });
+
+      // Evicted Task #1's tool_result arrives -> must emit nothing and NEVER route to Read's rawFileContent.
+      const evictedClaudeRes = feedClaude({
+        type: "user",
+        uuid: "cl-evict-res-1",
+        cwd: workspaceDir,
+        timestamp: 2002,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "colliding-claude-id",
+              content: "SYNTHETIC_EVICTED_CLAUDE_SUBAGENT_SECRET",
+            },
+          ],
+        },
+      });
+      expect(evictedClaudeRes).toHaveLength(0);
+
+      // Surviving Task #2 still completes cleanly.
+      const survivingClaudeRes = feedClaude({
+        type: "user",
+        uuid: "cl-evict-res-2",
+        cwd: workspaceDir,
+        timestamp: 2003,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "claude-sub-2",
+              content: "Second Claude task completed cleanly",
+            },
+          ],
+        },
+      });
+      expect(survivingClaudeRes).toHaveLength(1);
+      expect(survivingClaudeRes[0]!.kind).toBe("subagent_event");
+
+      const claudeSerialized = JSON.stringify({
+        delivered: claudeDelivered,
+        history: claudeSession.getRecentEventsForGuest(claudeGuest.guestId),
+      });
+      expect(claudeSerialized).not.toContain("SYNTHETIC_EVICTED_CLAUDE_SUBAGENT_SECRET");
+      expect(claudeSerialized).toContain("Second Claude task completed cleanly");
+    } finally {
+      unsubscribeClaude();
+      claudeSession.stop();
+    }
+
+    // Symmetric Claude check: maxPendingTools: 1 evicting a tool invalidates any colliding pending subagent.
+    const claudeToolEvictParser = new ClaudeSessionParser({ maxPendingTools: 1 });
+    claudeToolEvictParser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "cl-sym-1",
+        cwd: workspaceDir,
+        timestamp: 2100,
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "sym-id", name: "Task", input: { description: "Colliding task" } },
+            { type: "tool_use", id: "sym-id", name: "Read", input: { file_path: "src/a.ts" } },
+            { type: "tool_use", id: "sym-other", name: "Read", input: { file_path: "src/b.ts" } },
+          ],
+        },
+      }),
+    );
+    expect(
+      claudeToolEvictParser.parseLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "cl-sym-res",
+          cwd: workspaceDir,
+          timestamp: 2101,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "sym-id", content: "SYNTHETIC_SYM_SECRET" }],
+          },
+        }),
+      ),
+    ).toHaveLength(0);
+
+    // Part B: Codex capacity-1 subagent eviction must invalidate a colliding pendingCalls entry
+    // and suppress function_call_output (and late mirrored exec_command_begin/end).
+    const codexParser = new CodexSessionParser({ maxPendingSubagents: 1 });
+    const codexSession = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { includeRawStdout: true, includeRawFileContent: true },
+    });
+    const codexGuest = codexSession.knock({ guestName: "Synthetic Codex Collide Viewer" });
+    expect(codexGuest.state).toBe("approved");
+    const codexDelivered: ProjectedStreamEvent[] = [];
+    const unsubscribeCodex = codexSession.subscribeGuest(codexGuest.guestId, (ev) =>
+      codexDelivered.push(ev),
+    );
+
+    try {
+      const feedCodex = (record: unknown): RawAgentEvent[] => {
+        const events = codexParser.parseLine(JSON.stringify(record));
+        for (const ev of events) {
+          codexSession.ingest(ev);
+        }
+        return events;
+      };
+
+      feedCodex({
+        timestamp: 3000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+      feedCodex({
+        timestamp: 3001,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "colliding-codex-id",
+          name: "read_file",
+          arguments: JSON.stringify({ file_path: "src/safe.ts" }),
+        },
+      });
+      feedCodex({
+        timestamp: 3002,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "colliding-codex-id",
+          name: "spawn_agent",
+          arguments: JSON.stringify({ role: "First colliding Codex worker" }),
+        },
+      });
+      // Second spawn_agent evicts `colliding-codex-id` from pendingSubagents AND deletes it from pendingCalls.
+      feedCodex({
+        timestamp: 3003,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "codex-sub-2",
+          name: "spawn_agent",
+          arguments: JSON.stringify({ role: "Second Codex worker" }),
+        },
+      });
+
+      // First subagent's function_call_output must be suppressed (NOT routed to surviving read_file).
+      const evictedCodexOut = feedCodex({
+        timestamp: 3004,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "colliding-codex-id",
+          output: "SYNTHETIC_EVICTED_CODEX_SUBAGENT_SECRET",
+        },
+      });
+      expect(evictedCodexOut).toHaveLength(0);
+
+      // Late mirrored exec_command_begin + exec_command_end must not reopen the invalidated call either.
+      feedCodex({
+        timestamp: 3005,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "colliding-codex-id",
+          command: ["echo", "mirror"],
+          cwd: workspaceDir,
+        },
+      });
+      const lateCodexEnd = feedCodex({
+        timestamp: 3006,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "colliding-codex-id",
+          stdout: "SYNTHETIC_EVICTED_CODEX_LATE_SECRET",
+        },
+      });
+      expect(lateCodexEnd).toHaveLength(0);
+
+      // Surviving subagent still completes cleanly.
+      const survivingCodexOut = feedCodex({
+        timestamp: 3007,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "codex-sub-2",
+          output: "Second Codex worker finished cleanly",
+        },
+      });
+      expect(survivingCodexOut).toHaveLength(1);
+      expect(survivingCodexOut[0]!.kind).toBe("subagent_event");
+
+      const codexSerialized = JSON.stringify({
+        delivered: codexDelivered,
+        history: codexSession.getRecentEventsForGuest(codexGuest.guestId),
+      });
+      expect(codexSerialized).not.toContain("SYNTHETIC_EVICTED_CODEX_SUBAGENT_SECRET");
+      expect(codexSerialized).not.toContain("SYNTHETIC_EVICTED_CODEX_LATE_SECRET");
+      expect(codexSerialized).toContain("Second Codex worker finished cleanly");
+    } finally {
+      unsubscribeCodex();
+      codexSession.stop();
+    }
   });
 });

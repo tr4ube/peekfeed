@@ -214,13 +214,13 @@ export class PathSourceBlocklist {
     }
     const rawRepoPath: unknown = event.context?.repoPath;
     if (rawRepoPath !== undefined) {
-      if (typeof rawRepoPath !== "string" || rawRepoPath.length === 0 || this.isBlockedPath(rawRepoPath)) {
+      if (typeof rawRepoPath !== "string" || rawRepoPath.trim().length === 0 || this.isBlockedPath(rawRepoPath)) {
         return { blocked: true, reason: "blocked_path" };
       }
     }
     const rawSourcePath: unknown = event.context?.sourcePath;
     if (rawSourcePath !== undefined) {
-      if (typeof rawSourcePath !== "string" || rawSourcePath.length === 0 || this.isBlockedPath(rawSourcePath)) {
+      if (typeof rawSourcePath !== "string" || rawSourcePath.trim().length === 0 || this.isBlockedPath(rawSourcePath)) {
         return { blocked: true, reason: "blocked_path" };
       }
     }
@@ -231,7 +231,7 @@ export class PathSourceBlocklist {
       }
       for (let i = 0; i < rawExtraPaths.length; i += 1) {
         const path: unknown = rawExtraPaths[i];
-        if (typeof path !== "string" || path.length === 0 || this.isBlockedPath(path)) {
+        if (typeof path !== "string" || path.trim().length === 0 || this.isBlockedPath(path)) {
           return { blocked: true, reason: "blocked_path" };
         }
       }
@@ -246,7 +246,7 @@ export class PathSourceBlocklist {
 
     if (event.kind === "file_change") {
       const rawFilePath: unknown = event.filePath;
-      if (typeof rawFilePath !== "string" || rawFilePath.length === 0 || this.isBlockedPath(rawFilePath)) {
+      if (typeof rawFilePath !== "string" || rawFilePath.trim().length === 0 || this.isBlockedPath(rawFilePath)) {
         return { blocked: true, reason: "blocked_path" };
       }
       return { blocked: false };
@@ -255,7 +255,7 @@ export class PathSourceBlocklist {
     if (event.kind === "tool_call") {
       const rawFilePath: unknown = event.filePath;
       if (rawFilePath !== undefined) {
-        if (typeof rawFilePath !== "string" || rawFilePath.length === 0 || this.isBlockedPath(rawFilePath)) {
+        if (typeof rawFilePath !== "string" || rawFilePath.trim().length === 0 || this.isBlockedPath(rawFilePath)) {
           return { blocked: true, reason: "blocked_path" };
         }
       }
@@ -276,7 +276,7 @@ export class PathSourceBlocklist {
         }
         for (let i = 0; i < rawTouchedFiles.length; i += 1) {
           const entry: unknown = rawTouchedFiles[i];
-          if (typeof entry !== "string" || entry.length === 0) {
+          if (typeof entry !== "string" || entry.trim().length === 0) {
             return { blocked: true, reason: "blocked_path" };
           }
         }

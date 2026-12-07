@@ -216,6 +216,7 @@ export interface CodexSessionParserStats {
   pendingCallsSize: number;
   pendingSubagentsSize: number;
   startedCallsSize: number;
+  hasEvictedCalls: boolean;
 }
 
 function normalizeCodexCap(value: number | undefined, fallback: number): number {
@@ -358,6 +359,13 @@ export class CodexSessionParser {
   /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
   private readonly startedCalls = new Map<string, CallTrack>();
   /**
+   * Sticky bounded indicator that at least one tool call was evicted (or zero-cap dropped) from
+   * `pendingCalls` or `startedCalls`. Once true, a mirrored `exec_command_begin` for an untracked
+   * call_id cannot be distinguished from a mirror whose original `function_call` (and its blocked
+   * path/arguments) was evicted, so it fails closed.
+   */
+  private hasEvictedCalls = false;
+  /**
    * The current run of identical emitted messages still awaiting their mirror from the other
    * record source. Scoped to the current turn: cleared by any turn/tool boundary or other message.
    */
@@ -384,6 +392,7 @@ export class CodexSessionParser {
       pendingCallsSize: this.pendingCalls.size,
       pendingSubagentsSize: this.pendingSubagents.size,
       startedCallsSize: this.startedCalls.size,
+      hasEvictedCalls: this.hasEvictedCalls,
     };
   }
 
@@ -392,12 +401,16 @@ export class CodexSessionParser {
       this.pendingCalls.delete(callId);
     }
     if (this.maxPendingCalls <= 0) {
+      this.hasEvictedCalls = true;
+      this.pendingSubagents.delete(callId);
       return;
     }
     while (this.pendingCalls.size >= this.maxPendingCalls) {
       const oldest = this.pendingCalls.keys().next().value;
       if (oldest === undefined) break;
       this.pendingCalls.delete(oldest);
+      this.hasEvictedCalls = true;
+      this.pendingSubagents.delete(oldest);
     }
     this.pendingCalls.set(callId, call);
   }
@@ -410,12 +423,22 @@ export class CodexSessionParser {
       this.pendingSubagents.delete(callId);
     }
     if (this.maxPendingSubagents <= 0) {
+      if (this.pendingCalls.delete(callId)) {
+        this.hasEvictedCalls = true;
+      }
       return;
     }
     while (this.pendingSubagents.size >= this.maxPendingSubagents) {
       const oldest = this.pendingSubagents.keys().next().value;
       if (oldest === undefined) break;
       this.pendingSubagents.delete(oldest);
+      // Evicting a subagent must also invalidate any colliding pending tool call with the same ID
+      // so the evicted subagent's completion cannot fall through to `finishToolCall` and leak its
+      // output under the tool's metadata. Keep `startedCalls` intact so a late mirrored start
+      // cannot reopen the invalidated call.
+      if (this.pendingCalls.delete(oldest)) {
+        this.hasEvictedCalls = true;
+      }
     }
     this.pendingSubagents.set(callId, entry);
   }
@@ -430,6 +453,7 @@ export class CodexSessionParser {
   private markCallStarted(callId: string, track: CallTrack): void {
     this.startedCalls.delete(callId);
     if (this.maxTrackedCallIds <= 0) {
+      this.hasEvictedCalls = true;
       return;
     }
     while (this.startedCalls.size >= this.maxTrackedCallIds) {
@@ -444,6 +468,7 @@ export class CodexSessionParser {
       }
       if (victim === undefined) break;
       this.startedCalls.delete(victim);
+      this.hasEvictedCalls = true;
     }
     this.startedCalls.set(callId, track);
   }
@@ -495,6 +520,7 @@ export class CodexSessionParser {
     command: string | undefined,
     filePath: string | undefined,
     call: { context: EventContext; explicitDir: boolean },
+    isMirroredStart = false,
   ): RawAgentEvent[] {
     const { context, explicitDir } = call;
     const dir = context.repoPath;
@@ -504,6 +530,12 @@ export class CodexSessionParser {
     const absFile = filePath !== undefined ? (resolveCallDir(filePath, dir) ?? filePath) : undefined;
     const pending = this.pendingCalls.get(callId);
     const prior = pending?.track ?? this.startedCalls.get(callId);
+    if (!prior && isMirroredStart && this.hasEvictedCalls) {
+      // After call eviction, an untracked mirrored `exec_command_begin` may belong to a previously
+      // evicted `function_call` whose blocked path/arguments were dropped. Fail closed so neither
+      // the mirror nor its completion (`exec_command_end` / `function_call_output`) is published.
+      return [];
+    }
     const track: CallTrack = prior ?? {
       primaryDir: dir,
       primaryFile: absFile,
@@ -667,6 +699,7 @@ export class CodexSessionParser {
         return this.startToolCall(
           id, ts, callId, "exec_command", command, undefined,
           this.callContext(payload.workdir, payload.cwd),
+          true,
         );
       }
       if (msgType === "exec_command_end" && typeof payload.call_id === "string") {

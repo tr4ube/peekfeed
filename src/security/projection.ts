@@ -340,10 +340,11 @@ export class RedactionPipeline {
               !att ||
               typeof att !== "object" ||
               typeof rawAttName !== "string" ||
+              rawAttName.trim().length === 0 ||
               this.blocklist.isBlockedPath(rawAttName) ||
               (rawAttSourcePath !== undefined &&
                 (typeof rawAttSourcePath !== "string" ||
-                  rawAttSourcePath.length === 0 ||
+                  rawAttSourcePath.trim().length === 0 ||
                   this.blocklist.isBlockedPath(rawAttSourcePath)))
             ) {
               acc.add("blocked_path");
@@ -401,7 +402,7 @@ export class RedactionPipeline {
         const safeTouchedFiles: string[] = [];
         if (Array.isArray(rawEvent.touchedFiles)) {
           for (const filePath of rawEvent.touchedFiles) {
-            if (typeof filePath !== "string" || this.blocklist.isBlockedPath(filePath)) {
+            if (typeof filePath !== "string" || filePath.trim().length === 0 || this.blocklist.isBlockedPath(filePath)) {
               acc.add("blocked_path");
             } else {
               safeTouchedFiles.push(cleanPath(filePath));

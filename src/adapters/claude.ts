@@ -482,17 +482,25 @@ function normalizePendingCap(value: number | undefined, fallback: number): numbe
   return Math.max(0, Math.floor(value));
 }
 
-function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
+function setBoundedMapEntry<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  maxSize: number,
+  onEvict?: (evictedKey: string) => void,
+): void {
   if (map.has(key)) {
     map.delete(key);
   }
   if (maxSize <= 0) {
+    onEvict?.(key);
     return;
   }
   while (map.size >= maxSize) {
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
     map.delete(oldest);
+    onEvict?.(oldest);
   }
   map.set(key, value);
 }
@@ -795,6 +803,12 @@ export class ClaudeSessionParser {
                     ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
                   },
                   this.maxPendingSubagents,
+                  (evictedId) => {
+                    // Evicting (or zero-cap dropping) a subagent must also invalidate any colliding
+                    // pending tool with the same ID so the subagent's tool_result cannot fall
+                    // through to that tool and publish its output as rawFileContent / tool stdout.
+                    this.pendingTools.delete(evictedId);
+                  },
                 );
               }
               events.push({
@@ -845,6 +859,12 @@ export class ClaudeSessionParser {
                     ...(hasInvalidPath ? { hasInvalidPath: true } : {}),
                   },
                   this.maxPendingTools,
+                  (evictedId) => {
+                    // Symmetric fail-closed guard: evicting (or zero-cap dropping) a pending tool
+                    // also invalidates any colliding pending subagent with the same ID so the
+                    // evicted tool's result cannot misroute into that subagent's transcript.
+                    this.pendingSubagents.delete(evictedId);
+                  },
                 );
               }
               events.push({
