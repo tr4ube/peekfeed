@@ -418,6 +418,28 @@ export class JsonlFileTailer {
     return this.observedSize;
   }
 
+  /**
+   * Monotonically incorporates a file size independently verified on the same pinned inode
+   * (for example, during adapter startup or live per-line path validation).
+   * When `failOnShrink` is enabled, throws `SourceLostError` if `size` is smaller than
+   * the highest offset or size already observed by this tailer.
+   */
+  observeVerifiedSize(size: number): void {
+    if (!Number.isFinite(size) || size < 0) {
+      throw new SourceLostError("Source file size is invalid");
+    }
+    const minObserved = Math.max(this.offset, this.observedSize);
+    if (size < minObserved) {
+      if (this.failOnShrink) {
+        throw new SourceLostError("Source file shrunk or rotated during live tailing");
+      }
+      return;
+    }
+    if (size > this.observedSize) {
+      this.observedSize = size;
+    }
+  }
+
   get openedDev(): number | bigint | undefined {
     return this.pinnedDev !== undefined ? toFsIdentityValue(this.pinnedDev) : undefined;
   }

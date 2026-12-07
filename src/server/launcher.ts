@@ -33,7 +33,11 @@ import {
   type FsIdentityValue,
 } from "../adapters/fs-identity.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
-import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  SourceLostError,
+  type ObservedByteFingerprint,
+} from "../adapters/jsonl-tailer.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
 import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
@@ -107,6 +111,8 @@ export interface LauncherServerOptions {
   bootstrapTtlMs?: number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
+  /** Optional test hook invoked immediately before creating the live transcript tailer. */
+  beforeLiveTailerStart?: () => void;
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -1034,15 +1040,15 @@ export class PeekfeedLauncherServer {
     >,
     expectedDev: FsIdentityValue,
     expectedIno: FsIdentityValue,
-  ): boolean {
+  ): number | null {
     if (!this.isAntigravitySourceAuthorized(session)) {
-      return false;
+      return null;
     }
     try {
       const expectedDevBig = parseOptionalFsIdentity(expectedDev, "Source device pin");
       const expectedInoBig = parseOptionalFsIdentity(expectedIno, "Source inode pin");
       if (expectedDevBig === undefined || expectedInoBig === undefined) {
-        return false;
+        return null;
       }
       const st = lstatSync(session.sourceLocation, { bigint: true });
       if (
@@ -1051,7 +1057,7 @@ export class PeekfeedLauncherServer {
         statDevBigInt(st) !== expectedDevBig ||
         statInoBigInt(st) !== expectedInoBig
       ) {
-        return false;
+        return null;
       }
       const realPath = realpathSync.native(session.sourceLocation);
       if (
@@ -1059,11 +1065,14 @@ export class PeekfeedLauncherServer {
         !session.authorizedRoot ||
         !isWithin(session.authorizedRoot, realPath)
       ) {
-        return false;
+        return null;
       }
-      return this.isAntigravitySourceAuthorized(session);
+      if (!this.isAntigravitySourceAuthorized(session)) {
+        return null;
+      }
+      return statSizeNumber(st);
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -1148,16 +1157,21 @@ export class PeekfeedLauncherServer {
       if (expectedWsIno !== undefined && statInoBigInt(wsStat) !== expectedWsIno) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (
-        session.agent === "antigravity" &&
-        !this.verifyAntigravitySourceOnDisk(session, stDev, stIno)
-      ) {
-        throw new HttpError(409, "stale_selection", "consent_revoked");
+      let verifiedSize = statSizeNumber(st);
+      if (session.agent === "antigravity") {
+        const diskSize = this.verifyAntigravitySourceOnDisk(session, stDev, stIno);
+        if (diskSize === null) {
+          throw new HttpError(409, "stale_selection", "consent_revoked");
+        }
+        if (diskSize < verifiedSize) {
+          throw new HttpError(409, "stale_selection", "source_shrunk");
+        }
+        verifiedSize = Math.max(verifiedSize, diskSize);
       }
 
       return {
         fd,
-        size: statSizeNumber(st),
+        size: verifiedSize,
         dev: toFsIdentityValue(stDev),
         ino: toFsIdentityValue(stIno),
         canonicalWorkspaceRoot: wsReal,
@@ -1372,9 +1386,12 @@ export class PeekfeedLauncherServer {
       pauseReason: null,
     };
 
+    let activeTailer: JsonlFileTailer | undefined;
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
+        let observedByteLength = verifiedInfo.size;
+        let observedFingerprint: ObservedByteFingerprint | undefined;
         try {
           if (shareAll && boundPreview) {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
@@ -1386,13 +1403,44 @@ export class PeekfeedLauncherServer {
             if (bytesRead !== boundPreview.maxByteOffset || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
+            const postReadStat = fstatSync(openFd, { bigint: true });
+            const expectedDev = parseOptionalFsIdentity(verifiedInfo.dev, "Source device pin");
+            const expectedIno = parseOptionalFsIdentity(verifiedInfo.ino, "Source inode pin");
             if (
-              discovered.agent === "antigravity" &&
-              !this.verifyAntigravitySourceOnDisk(discovered, verifiedInfo.dev, verifiedInfo.ino)
+              !postReadStat.isFile() ||
+              statNlinkBigInt(postReadStat) === 0n ||
+              (expectedDev !== undefined && statDevBigInt(postReadStat) !== expectedDev) ||
+              (expectedIno !== undefined && statInoBigInt(postReadStat) !== expectedIno)
             ) {
-              throw new HttpError(409, "stale_selection", "consent_revoked");
+              throw new HttpError(409, "stale_selection", "source_changed");
+            }
+            const postReadSize = statSizeNumber(postReadStat);
+            if (postReadSize < observedByteLength) {
+              throw new HttpError(409, "stale_selection", "source_shrunk");
+            }
+            observedByteLength = Math.max(observedByteLength, postReadSize, bytesRead);
+            if (discovered.agent === "antigravity") {
+              const diskSize = this.verifyAntigravitySourceOnDisk(
+                discovered,
+                verifiedInfo.dev,
+                verifiedInfo.ino,
+              );
+              if (diskSize === null) {
+                throw new HttpError(409, "stale_selection", "consent_revoked");
+              }
+              if (diskSize < observedByteLength) {
+                throw new HttpError(409, "stale_selection", "source_shrunk");
+              }
+              observedByteLength = Math.max(observedByteLength, diskSize);
             }
             initialOffset = bytesRead;
+            if (bytesRead > 0) {
+              observedFingerprint = {
+                offset: 0,
+                length: bytesRead,
+                sha256,
+              };
+            }
             const parseLine = createRecordParser(discovered.agent);
             let ingested = 0;
             for (const rawLine of raw.split(/\r?\n/)) {
@@ -1422,31 +1470,84 @@ export class PeekfeedLauncherServer {
         }
 
         if (!prepared.paused) {
-          if (
-            discovered.agent === "antigravity" &&
-            !this.verifyAntigravitySourceOnDisk(discovered, verifiedInfo.dev, verifiedInfo.ino)
-          ) {
-            throw new HttpError(409, "stale_selection", "consent_revoked");
+          if (discovered.agent === "antigravity") {
+            const diskSize = this.verifyAntigravitySourceOnDisk(
+              discovered,
+              verifiedInfo.dev,
+              verifiedInfo.ino,
+            );
+            if (diskSize === null) {
+              throw new HttpError(409, "stale_selection", "consent_revoked");
+            }
+            if (diskSize < observedByteLength) {
+              throw new HttpError(409, "stale_selection", "source_shrunk");
+            }
+            observedByteLength = Math.max(observedByteLength, diskSize);
           }
+          this.options.beforeLiveTailerStart?.();
+          const mapStartupSourceLost = (err: SourceLostError): HttpError => {
+            const msg = err.message.toLowerCase();
+            if (msg.includes("content changed")) {
+              return new HttpError(409, "preview_mismatch", "preview_mismatch");
+            }
+            if (msg.includes("shrunk")) {
+              return new HttpError(409, "stale_selection", "source_shrunk");
+            }
+            return new HttpError(409, "stale_selection", "source_lost");
+          };
           const liveParser = createRecordParser(discovered.agent);
-          const tailer = new JsonlFileTailer(discovered.sourceLocation, {
-            startFrom: "end",
-            pollIntervalMs: 100,
-            pinnedDev: verifiedInfo.dev,
-            pinnedIno: verifiedInfo.ino,
-            startOffset: initialOffset,
-          });
+          let tailer: JsonlFileTailer;
+          try {
+            tailer = new JsonlFileTailer(discovered.sourceLocation, {
+              startFrom: "end",
+              pollIntervalMs: 100,
+              pinnedDev: verifiedInfo.dev,
+              pinnedIno: verifiedInfo.ino,
+              startOffset: initialOffset,
+              observedByteLength,
+              observedFingerprint,
+            });
+          } catch (err) {
+            if (err instanceof SourceLostError) {
+              throw mapStartupSourceLost(err);
+            }
+            throw err;
+          }
+          let startingTailer = true;
+          let startupTailerError: Error | undefined;
           const stopTailer = tailer.start(
             (line) => {
               if (prepared.paused) return;
-              if (
-                discovered.agent === "antigravity" &&
-                !this.verifyAntigravitySourceOnDisk(discovered, verifiedInfo.dev, verifiedInfo.ino)
-              ) {
-                prepared.paused = true;
-                prepared.pauseReason = "source_lost";
-                tailer.stop();
-                return;
+              if (discovered.agent === "antigravity") {
+                const diskSize = this.verifyAntigravitySourceOnDisk(
+                  discovered,
+                  verifiedInfo.dev,
+                  verifiedInfo.ino,
+                );
+                if (diskSize === null) {
+                  if (startingTailer) {
+                    startupTailerError = new SourceLostError("Antigravity transcript lost during startup");
+                    tailer.stop();
+                    return;
+                  }
+                  prepared.paused = true;
+                  prepared.pauseReason = "source_lost";
+                  tailer.stop();
+                  return;
+                }
+                try {
+                  tailer.observeVerifiedSize(diskSize);
+                } catch (err) {
+                  if (startingTailer) {
+                    startupTailerError = err instanceof Error ? err : new Error(String(err));
+                    tailer.stop();
+                    return;
+                  }
+                  prepared.paused = true;
+                  prepared.pauseReason = "source_lost";
+                  tailer.stop();
+                  return;
+                }
               }
               const recordEvents = liveParser(line);
               if (recordEvents.length === 0) return;
@@ -1464,12 +1565,26 @@ export class PeekfeedLauncherServer {
               }
             },
             (err) => {
+              if (startingTailer) {
+                startupTailerError = err;
+                tailer.stop();
+                return;
+              }
               if (prepared.paused) return;
               prepared.paused = true;
               prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
               tailer.stop();
             },
           );
+          startingTailer = false;
+          if (startupTailerError) {
+            stopTailer();
+            if (startupTailerError instanceof SourceLostError) {
+              throw mapStartupSourceLost(startupTailerError);
+            }
+            throw startupTailerError;
+          }
+          activeTailer = tailer;
           prepared.stopAdapter = stopTailer;
         }
       } else if (target.kind === "workspace_live") {
@@ -1530,13 +1645,23 @@ export class PeekfeedLauncherServer {
           throw new HttpError(503, "Launcher is closing");
         }
         // H4: Revalidate Antigravity consent and root pin inside runExclusive before touching active share A.
-        if (
-          inFlightMeta.cancelledByRevoke ||
-          (discovered?.agent === "antigravity" &&
-            (!verifiedInfo ||
-              !this.verifyAntigravitySourceOnDisk(discovered, verifiedInfo.dev, verifiedInfo.ino)))
-        ) {
+        if (inFlightMeta.cancelledByRevoke) {
           throw new HttpError(409, "consent_revoked", "consent_revoked");
+        }
+        if (discovered?.agent === "antigravity") {
+          const diskSize = verifiedInfo
+            ? this.verifyAntigravitySourceOnDisk(discovered, verifiedInfo.dev, verifiedInfo.ino)
+            : null;
+          if (diskSize === null) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
+          if (activeTailer && !prepared.paused) {
+            try {
+              activeTailer.observeVerifiedSize(diskSize);
+            } catch {
+              throw new HttpError(409, "stale_selection", "source_shrunk");
+            }
+          }
         }
 
         // H7: Complete fallible metadata publication BEFORE stopping active share A.
@@ -1616,7 +1741,7 @@ export class PeekfeedLauncherServer {
       ({ raw, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
       if (
         candidate.session.agent === "antigravity" &&
-        !this.verifyAntigravitySourceOnDisk(candidate.session, opened.dev, opened.ino)
+        this.verifyAntigravitySourceOnDisk(candidate.session, opened.dev, opened.ino) === null
       ) {
         throw new HttpError(409, "stale_selection", "consent_revoked");
       }

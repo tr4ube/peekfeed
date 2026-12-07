@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
   writeSync,
@@ -50,7 +51,10 @@ afterEach(async () => {
   }
 });
 
-async function setup(sessPath: string) {
+async function setup(
+  sessPath: string,
+  options: { beforeLiveTailerStart?: () => void } = {},
+) {
   void sessPath;
   launcher = new PeekfeedLauncherServer({
     workspaceDir,
@@ -66,6 +70,7 @@ async function setup(sessPath: string) {
     renderHtml: renderLauncherPickerHtml,
     tunnelBinaryPath: join(root, "absent-cloudflared"),
     verifyRetryDelayMs: 10,
+    beforeLiveTailerStart: options.beforeLiveTailerStart,
   });
   const started = await launcher.start();
   const bs = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
@@ -176,5 +181,89 @@ describe("preview SHA-256 content binding", () => {
     const texts = events.map((e) => e.payload.text ?? "");
     expect(texts).toContain("First previewed message");
     expect(texts).toContain("Second previewed message");
+  });
+
+  test("same-inode truncation staying >= preview offset between digest verification and live tailer startup is rejected and publishes nothing", async () => {
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj", "digest-handoff-trunc.jsonl"),
+      claudeRecord(workspaceDir, "msg-1", "First previewed message"),
+      claudeRecord(workspaceDir, "msg-2", "Second previewed message"),
+    );
+    let injectedTruncate = false;
+    let previewMaxByteOffset = 0;
+    const { started, getHeaders, preview, start } = await setup(sessPath, {
+      beforeLiveTailerStart: () => {
+        injectedTruncate = true;
+        // Truncate strictly below verifiedInfo.size while staying >= preview.maxByteOffset
+        // and preserving the exact same inode and intact [0, preview.maxByteOffset) prefix.
+        truncateSync(sessPath, previewMaxByteOffset + 16);
+      },
+    });
+    previewMaxByteOffset = preview.maxByteOffset;
+
+    const beforeAppend = statSync(sessPath, { bigint: true });
+    appendFileSync(
+      sessPath,
+      JSON.stringify(claudeRecord(workspaceDir, "msg-3", "Appended beyond preview before start")) +
+        "\n",
+    );
+    const afterAppend = statSync(sessPath, { bigint: true });
+    expect(afterAppend.ino).toBe(beforeAppend.ino);
+    expect(Number(afterAppend.size)).toBeGreaterThan(previewMaxByteOffset + 16);
+
+    const res = await start();
+    expect(injectedTruncate).toBe(true);
+    expect(res.status).toBe(409);
+    expect(JSON.stringify(await res.json())).toContain("source_shrunk");
+
+    const afterTruncate = statSync(sessPath, { bigint: true });
+    expect(afterTruncate.ino).toBe(beforeAppend.ino);
+    expect(Number(afterTruncate.size)).toBe(previewMaxByteOffset + 16);
+
+    const active = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { active: boolean };
+    expect(active.active).toBe(false);
+  });
+
+  test("same-inode rewrite of previewed prefix between digest verification and live tailer startup is rejected and publishes nothing", async () => {
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj", "digest-handoff-rewrite.jsonl"),
+      claudeRecord(workspaceDir, "msg-1", "AAAA previewed message"),
+      claudeRecord(workspaceDir, "msg-2", "BBBB previewed message"),
+    );
+    const before = statSync(sessPath, { bigint: true });
+    const original = readFileSync(sessPath, "utf8");
+    const rewritten = original.replace("AAAA previewed message", "ZZZZ rewritten_message");
+    expect(rewritten).not.toBe(original);
+    expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(original));
+
+    let injectedRewrite = false;
+    const { started, getHeaders, preview, start } = await setup(sessPath, {
+      beforeLiveTailerStart: () => {
+        injectedRewrite = true;
+        const fd = openSync(sessPath, "r+"); // in-place rewrite: preserves inode and size
+        try {
+          writeSync(fd, rewritten, 0, "utf8");
+        } finally {
+          closeSync(fd);
+        }
+      },
+    });
+    expect(preview.maxByteOffset).toBe(Buffer.byteLength(original));
+
+    const res = await start();
+    expect(injectedRewrite).toBe(true);
+    expect(res.status).toBe(409);
+    expect(JSON.stringify(await res.json())).toContain("preview_mismatch");
+
+    const after = statSync(sessPath, { bigint: true });
+    expect(after.ino).toBe(before.ino);
+    expect(after.size).toBe(before.size);
+
+    const active = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { active: boolean };
+    expect(active.active).toBe(false);
   });
 });

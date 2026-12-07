@@ -343,16 +343,20 @@ function checkedSource(
   fsOps?: AntigravityFsOps,
 ): { path: string; stat: BigIntStats } {
   const fsLstat = fsOps?.lstatSync ?? lstatSync;
-  const stat = fsLstat(filePath, { bigint: true });
-  if (!stat.isFile()) throw new Error("Antigravity transcript must be a regular file");
+  const first = fsLstat(filePath, { bigint: true });
+  if (!first.isFile()) throw new Error("Antigravity transcript must be a regular file");
   const path = resolveRealpath(filePath, fsOps);
   if (root !== undefined && !isWithin(root, path)) {
     throw new Error("Antigravity transcript is outside brainDir");
   }
-  if (!sameFile(fsLstat(path, { bigint: true }), stat)) {
+  const second = fsLstat(path, { bigint: true });
+  if (!sameFile(second, first)) {
     throw new Error("Antigravity transcript changed during path validation");
   }
-  return { path, stat };
+  if (statSizeNumber(second) < statSizeNumber(first)) {
+    throw new SourceLostError("Antigravity transcript shrunk during path validation");
+  }
+  return { path, stat: second };
 }
 
 function describeFile(
@@ -846,6 +850,16 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           if (current.path !== path || !sameFile(current.stat, stat)) {
             throw new SourceLostError("Antigravity transcript changed during live tailing");
           }
+          const currentSize = statSizeNumber(current.stat);
+          if (currentSize < (observedByteLength ?? 0)) {
+            throw new SourceLostError("Antigravity transcript shrunk during live tailing");
+          }
+          tailer.observeVerifiedSize(currentSize);
+          observedByteLength = Math.max(
+            observedByteLength ?? 0,
+            tailer.observedByteLength,
+            currentSize,
+          );
         } catch (error) {
           fail(error instanceof Error ? error : new Error(String(error)));
           return;
@@ -889,6 +903,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       if (currentSize < Math.max(observedByteLength ?? 0, tailer.observedByteLength)) {
         throw new SourceLostError("Antigravity transcript shrunk during startup");
       }
+      tailer.observeVerifiedSize(currentSize);
       observedByteLength = Math.max(observedByteLength ?? 0, tailer.observedByteLength, currentSize);
     } catch (err) {
       stopped = true;
@@ -907,12 +922,16 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
     const saveRetryCheckpoint = (fromIndex: number) => {
       const captured = tailer.captureCheckpointFingerprint();
+      const observedLengthAtCheckpoint = Math.max(
+        checkpointObservedByteLength,
+        tailer.observedByteLength,
+      );
       this.historyHandoffs.set(session, {
         path,
         dev: checkpointDev,
         ino: checkpointIno,
         offset: drainedOffset,
-        observedByteLength: checkpointObservedByteLength,
+        observedByteLength: observedLengthAtCheckpoint,
         observedFingerprint: captured.fingerprint ?? observedFingerprint,
         ...(captured.verified ? {} : { checkpointInvalidated: true }),
         parser,
@@ -952,7 +971,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         path,
         dev: checkpointDev,
         ino: checkpointIno,
-        observedByteLength: checkpointObservedByteLength,
+        observedByteLength: Math.max(checkpointObservedByteLength, tailer.observedByteLength),
         observedFingerprint: tailer.getTrailingFingerprint() ?? observedFingerprint,
       });
     }

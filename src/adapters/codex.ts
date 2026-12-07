@@ -1120,10 +1120,14 @@ export class CodexCliAdapter implements PublisherAdapter {
         return;
       }
       const captured = tailer.captureCheckpointFingerprint();
+      const observedLengthAtCheckpoint = Math.max(
+        checkpointObservedByteLength,
+        tailer.observedByteLength,
+      );
       this.historyHandoffs.set(session, {
         sourceLocation: session.sourceLocation,
         offset: drainedOffset,
-        observedByteLength: checkpointObservedByteLength,
+        observedByteLength: observedLengthAtCheckpoint,
         observedFingerprint: captured.fingerprint ?? observedFingerprint,
         ...(captured.verified ? {} : { checkpointInvalidated: true }),
         dev: checkpointDev,
@@ -1165,7 +1169,7 @@ export class CodexCliAdapter implements PublisherAdapter {
     if (needsHistoryPinUpdate) {
       this.historyPins.set(session, {
         ...matchingHistoryPin,
-        observedByteLength: checkpointObservedByteLength,
+        observedByteLength: Math.max(checkpointObservedByteLength, tailer.observedByteLength),
         observedFingerprint: tailer.getTrailingFingerprint() ?? observedFingerprint,
       });
     }

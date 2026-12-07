@@ -17524,4 +17524,372 @@ describe("Antigravity transcript adapter hardening", () => {
       await stopPull();
     }
   });
+
+  test("Astra PR25 Re-Review Finding 1: Antigravity checkedSource() rejects shrink between its two lstat samples and preserves growth from the second sample in handoff", async () => {
+    const fixture = createFixture();
+    const brainDir = join(fixture, "brain-checked-source");
+    mkdirSync(brainDir, { recursive: true });
+
+    const line1 = `${JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      created_at: "2026-01-01T00:00:01.000Z",
+      content: "SYNTHETIC-CHECKED-SOURCE-ONE",
+    })}\n`;
+    const line2 = `${JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 2,
+      created_at: "2026-01-01T00:00:02.000Z",
+      content: "SYNTHETIC-CHECKED-SOURCE-TWO",
+    })}\n`;
+
+    // 1a. Shrink between the two lstatSync samples inside checkedSource() MUST reject with SourceLostError.
+    const shrinkPath = join(brainDir, "shrink-between-lstats.jsonl");
+    writeFileSync(shrinkPath, line1 + line2, "utf8");
+    const shrinkInitialSize = statSync(shrinkPath).size;
+    let transcriptLstatCount = 0;
+    const shrinkAdapter = new AntigravityTranscriptAdapter({
+      brainDir,
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        lstatSync: (p, opts) => {
+          const st = lstatSync(p, opts);
+          if (p === shrinkPath) {
+            transcriptLstatCount += 1;
+            if (transcriptLstatCount === 1) {
+              // Mutate in-place (same inode) after first lstat sample so the second lstat sees a smaller size.
+              truncateSync(shrinkPath, Buffer.byteLength(line1));
+            }
+          }
+          return st;
+        },
+      },
+    });
+    const shrinkDesc = AntigravityTranscriptAdapter.descriptorForFile(shrinkPath);
+    expect(Buffer.byteLength(line1)).toBeLessThan(shrinkInitialSize);
+    await expect(shrinkAdapter.readHistory(shrinkDesc)).rejects.toThrow(SourceLostError);
+    expect(transcriptLstatCount).toBe(2);
+
+    // 1b. Growth observed in the second lstatSync sample of post-read checkedSource() MUST be
+    // preserved in the handoff so truncating back to the first sample size rejects watch().
+    const growPath = join(brainDir, "grow-second-lstat.jsonl");
+    writeFileSync(growPath, line1, "utf8");
+    const sizeBeforeGrow = statSync(growPath).size;
+    let growLstatCalls = 0;
+    let injectedGrowth = false;
+    const growAdapter = new AntigravityTranscriptAdapter({
+      brainDir,
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        lstatSync: (p, opts) => {
+          const st = lstatSync(p, opts);
+          if (p === growPath) {
+            growLstatCalls += 1;
+            // Calls 1 & 2 are the initial checkedSource() before open;
+            // Call 3 is the FIRST lstat of post-read checkedSource(), Call 4 is its SECOND lstat.
+            if (growLstatCalls === 3 && !injectedGrowth) {
+              injectedGrowth = true;
+              appendFileSync(growPath, line2, "utf8");
+            }
+          }
+          return st;
+        },
+      },
+    });
+    const growDesc = AntigravityTranscriptAdapter.descriptorForFile(growPath);
+    const historyEvents = await growAdapter.readHistory(growDesc);
+    expect(injectedGrowth).toBe(true);
+    expect(growLstatCalls).toBe(4);
+    expect(historyEvents).toMatchObject([{ kind: "message", text: "SYNTHETIC-CHECKED-SOURCE-ONE" }]);
+
+    // Truncate in-place back to the first sample's size (which equals the handoff offset):
+    // watch() MUST reject with SourceLostError because the larger second-sample size was preserved.
+    truncateSync(growPath, sizeBeforeGrow);
+    await expect(growAdapter.watch(growDesc, () => {})).rejects.toThrow(SourceLostError);
+  });
+
+  test("Astra PR25 Re-Review Finding 2: Growth seen during captureCheckpointFingerprint() is persisted in retry checkpoint and rejects truncation back to drained offset across all 4 file adapters", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    const brainDir = join(fixture, "brain");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const cases = [
+      {
+        name: "generic",
+        dir: fixture,
+        line1: JSON.stringify({
+          id: "g-1",
+          ts: 1_700_000_000_000,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC-GENERIC-1",
+        }),
+        line2: JSON.stringify({
+          id: "g-2",
+          ts: 1_700_000_001_000,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC-GENERIC-2",
+        }),
+        line3: JSON.stringify({
+          id: "g-3",
+          ts: 1_700_000_002_000,
+          kind: "message",
+          role: "assistant",
+          text: "SYNTHETIC-GENERIC-3-GROWTH",
+        }),
+        createAdapter: () => new GenericJsonlAdapter({ pollIntervalMs: POLL_MS }),
+        createDesc: (filePath: string) => GenericJsonlAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "claude",
+        dir: fixture,
+        line1: JSON.stringify({
+          type: "assistant",
+          uuid: "cl-1",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: "SYNTHETIC-CLAUDE-1" }] },
+        }),
+        line2: JSON.stringify({
+          type: "assistant",
+          uuid: "cl-2",
+          timestamp: "2026-01-01T00:00:01.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: "SYNTHETIC-CLAUDE-2" }] },
+        }),
+        line3: JSON.stringify({
+          type: "assistant",
+          uuid: "cl-3",
+          timestamp: "2026-01-01T00:00:02.000Z",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "SYNTHETIC-CLAUDE-3-GROWTH" }],
+          },
+        }),
+        createAdapter: () => new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS }),
+        createDesc: (filePath: string) => ClaudeCodeAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "codex",
+        dir: fixture,
+        line1: JSON.stringify({
+          type: "session_meta",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          payload: { id: "cx-sess-growth", cwd: workspaceDir },
+        }),
+        line2: JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-01-01T00:00:01.000Z",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "SYNTHETIC-CODEX-2" }],
+          },
+        }),
+        line3: JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-01-01T00:00:02.000Z",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "SYNTHETIC-CODEX-3-GROWTH" }],
+          },
+        }),
+        createAdapter: () => new CodexCliAdapter({ pollIntervalMs: POLL_MS }),
+        createDesc: (filePath: string) => CodexCliAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "antigravity",
+        dir: brainDir,
+        line1: JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          created_at: "2026-01-01T00:00:00.000Z",
+          content: "SYNTHETIC-AGY-1",
+        }),
+        line2: JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          created_at: "2026-01-01T00:00:01.000Z",
+          content: "SYNTHETIC-AGY-2",
+        }),
+        line3: JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 3,
+          created_at: "2026-01-01T00:00:02.000Z",
+          content: "SYNTHETIC-AGY-3-GROWTH",
+        }),
+        createAdapter: () => new AntigravityTranscriptAdapter({ brainDir, pollIntervalMs: POLL_MS }),
+        createDesc: (filePath: string) => AntigravityTranscriptAdapter.descriptorForFile(filePath),
+      },
+    ];
+
+    for (const c of cases) {
+      const filePath = join(c.dir, `checkpoint-growth-${c.name}.jsonl`);
+      writeFileSync(filePath, `${c.line1}\n`, "utf8");
+      const adapter = c.createAdapter();
+      const desc = c.createDesc(filePath);
+      await adapter.readHistory(desc);
+
+      // Append line2 so initial drain delivers an event and sets drainedOffset = sizeAfterLine2.
+      appendFileSync(filePath, `${c.line2}\n`, "utf8");
+      const drainedSize = statSync(filePath).size;
+      const origIno = statSync(filePath, { bigint: true }).ino;
+
+      // During initial event delivery (AFTER initial drain and BEFORE captureCheckpointFingerprint),
+      // append line3 so captureCheckpointFingerprint()'s fstat observes growth, then fail delivery
+      // to force saving a retry checkpoint.
+      let grewBeforeCheckpoint = false;
+      await expect(
+        adapter.watch(desc, () => {
+          if (!grewBeforeCheckpoint) {
+            grewBeforeCheckpoint = true;
+            appendFileSync(filePath, `${c.line3}\n`, "utf8");
+          }
+          throw new Error(`synthetic ${c.name} transient delivery failure`);
+        }),
+      ).rejects.toThrow(`synthetic ${c.name} transient delivery failure`);
+      expect(grewBeforeCheckpoint).toBe(true);
+      expect(statSync(filePath).size).toBeGreaterThan(drainedSize);
+
+      // Truncate in-place back to the drained offset (same inode, intact [0, drainedSize) digest).
+      truncateSync(filePath, drainedSize);
+      expect(statSync(filePath, { bigint: true }).ino).toBe(origIno);
+      expect(statSync(filePath).size).toBe(drainedSize);
+
+      // Retry MUST fail closed with SourceLostError because growth observed during
+      // captureCheckpointFingerprint() was persisted into the retry checkpoint.
+      const retryEvents: RawAgentEvent[] = [];
+      await expect(adapter.watch(desc, (ev) => retryEvents.push(ev))).rejects.toThrow(
+        SourceLostError,
+      );
+      expect(retryEvents).toEqual([]);
+    }
+  });
+
+  test("Astra PR25 Re-Review Finding 4: Antigravity final startup check and live per-line validation propagate growth into active tailer monotonic size", async () => {
+    const fixture = createFixture();
+    const brainDir = join(fixture, "brain-tailer-monotonic");
+    mkdirSync(brainDir, { recursive: true });
+
+    const mkRecord = (idx: number, content: string) =>
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: idx,
+        created_at: new Date(1_700_000_000_000 + idx * 1000).toISOString(),
+        content,
+      })}\n`;
+
+    // 4a. Growth observed in Antigravity's final startup checkedSource() MUST raise the running
+    // tailer's monotonic observed size so a subsequent shrink back to the drained offset raises SourceLostError.
+    const startupPath = join(brainDir, "final-startup-growth.jsonl");
+    writeFileSync(startupPath, mkRecord(1, "SYNTHETIC-STARTUP-HIST-1"), "utf8");
+    const sizeAfterHist = statSync(startupPath).size;
+    let startupFstatCount = 0;
+    let injectedFinalStartupGrowth = false;
+    const startupAdapter = new AntigravityTranscriptAdapter({
+      brainDir,
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        lstatSync: (p, opts) => {
+          // openPinnedFd calls fstatSync (#1, and #2 for postVerifyStat when fingerprint exists),
+          // drain() calls fstatSync (#3, and #4 for postVerifyStat when fdSize === offset).
+          // After drain() finishes, the final startup checkedSource() calls lstatSync on startupPath.
+          if (p === startupPath && startupFstatCount >= 4 && !injectedFinalStartupGrowth) {
+            injectedFinalStartupGrowth = true;
+            appendFileSync(startupPath, mkRecord(2, "SYNTHETIC-STARTUP-GROWTH-2"), "utf8");
+          }
+          return lstatSync(p, opts);
+        },
+        fstatSync: (fd, opts) => {
+          startupFstatCount += 1;
+          return fstatSync(fd, opts);
+        },
+      },
+    });
+    const startupDesc = AntigravityTranscriptAdapter.descriptorForFile(startupPath);
+    await startupAdapter.readHistory(startupDesc);
+    startupFstatCount = 0;
+    injectedFinalStartupGrowth = false;
+
+    const startupErrors: Error[] = [];
+    const stopStartup = await startupAdapter.watch(
+      startupDesc,
+      () => {},
+      (err) => startupErrors.push(err),
+    );
+    try {
+      expect(injectedFinalStartupGrowth).toBe(true);
+      expect(statSync(startupPath).size).toBeGreaterThan(sizeAfterHist);
+      // Shrink back to sizeAfterHist (=== tailer.offset before the growth) before the next poll.
+      truncateSync(startupPath, sizeAfterHist);
+      await until(() => startupErrors.length >= 1, 1500);
+      expect(startupErrors[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopStartup();
+    }
+
+    // 4b. Growth observed during live per-line checkedSource() validation MUST also raise the active
+    // tailer's monotonic size so a shrink back to the live drained offset raises SourceLostError.
+    const livePath = join(brainDir, "live-per-line-growth.jsonl");
+    const liveRec1 = mkRecord(1, "SYNTHETIC-LIVE-HIST-1");
+    const liveRec2 = mkRecord(2, "SYNTHETIC-LIVE-2");
+    writeFileSync(livePath, liveRec1, "utf8");
+    const liveDrainedSize = Buffer.byteLength(liveRec1) + Buffer.byteLength(liveRec2);
+    let armedPerLineGrowth = false;
+    let seenLiveDrainLstat = false;
+    let injectedPerLineGrowth = false;
+    const liveAdapter = new AntigravityTranscriptAdapter({
+      brainDir,
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        lstatSync: (p, opts) => {
+          if (p === livePath && armedPerLineGrowth && !injectedPerLineGrowth) {
+            // Skip the tailer's own drain() lstatSync (size === liveDrainedSize), then trigger on the
+            // per-line checkedSource() lstatSync inside onLine right after drain() finishes reading.
+            const cur = lstatSync(p, opts);
+            if (Number(cur.size) === liveDrainedSize) {
+              if (seenLiveDrainLstat) {
+                injectedPerLineGrowth = true;
+                appendFileSync(livePath, mkRecord(3, "SYNTHETIC-LIVE-GROWTH-3"), "utf8");
+                return lstatSync(p, opts);
+              }
+              seenLiveDrainLstat = true;
+            }
+            return cur;
+          }
+          return lstatSync(p, opts);
+        },
+      },
+    });
+    const liveDesc = AntigravityTranscriptAdapter.descriptorForFile(livePath);
+    await liveAdapter.readHistory(liveDesc);
+
+    const liveEvents: RawAgentEvent[] = [];
+    const liveErrors: Error[] = [];
+    const stopLive = await liveAdapter.watch(
+      liveDesc,
+      (ev) => {
+        liveEvents.push(ev);
+        if (ev.text === "SYNTHETIC-LIVE-2") {
+          // Per-line validation already observed growth from record 3 and updated tailer.observedSize.
+          // Truncate back to liveDrainedSize (=== tailer.offset) before the next poll.
+          expect(injectedPerLineGrowth).toBe(true);
+          truncateSync(livePath, liveDrainedSize);
+        }
+      },
+      (err) => liveErrors.push(err),
+    );
+    try {
+      armedPerLineGrowth = true;
+      appendFileSync(livePath, liveRec2, "utf8");
+
+      await until(() => liveErrors.length >= 1, 1500);
+      expect(liveEvents.some((ev) => ev.text === "SYNTHETIC-LIVE-2")).toBe(true);
+      expect(liveErrors[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopLive();
+    }
+  });
 });
