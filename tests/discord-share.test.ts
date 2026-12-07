@@ -55,7 +55,7 @@ describe("formatDiscordShareMessage", () => {
     expect(msg).not.toContain("\n> ");
     expect(msg).not.toContain("/context.md");
     expect(msg).toContain("https://manual.example.test");
-    expect(msg).toContain("`bun run src/cli.ts mcp https://manual.example.test`");
+    expect(msg).toContain("`bun run src/cli.ts mcp 'https://manual.example.test'`");
   });
   test("stopped and expired states withhold goal and link in formatDiscordShareMessage", () => {
     for (const state of ["stopped", "expired"] as const) {

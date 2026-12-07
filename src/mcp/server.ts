@@ -50,22 +50,95 @@ export class LocalGuestStreamClient implements ReadOnlyStreamClient {
   }
 
   getRecentEvents(options?: { afterSeq?: number; limit?: number }): ProjectedStreamEvent[] {
-    return this.session.getRecentEventsForGuest(this.guestId, options);
+    const afterSeq =
+      typeof options?.afterSeq === "number" && Number.isFinite(options.afterSeq)
+        ? Math.max(0, Math.floor(options.afterSeq))
+        : undefined;
+    const limit =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.min(MAX_RECENT_EVENTS_LIMIT, Math.max(1, Math.floor(options.limit)))
+        : MAX_RECENT_EVENTS_LIMIT;
+    return this.session
+      .getRecentEventsForGuest(this.guestId, { afterSeq, limit })
+      .slice(0, limit);
   }
 
   getDiffSummary(): DiffFileSummary[] {
-    return this.session.getDiffSummaryForGuest(this.guestId);
+    return this.session.getDiffSummaryForGuest(this.guestId).slice(0, MAX_DIFF_FILES);
   }
 
   searchEvents(query: string): ProjectedStreamEvent[] {
-    return this.session.searchEventsForGuest(this.guestId, query);
+    return this.session.searchEventsForGuest(this.guestId, query).slice(0, MAX_SEARCH_EVENTS);
   }
 }
 
 const DEFAULT_REMOTE_TIMEOUT_MS = 15_000;
 const MAX_REMOTE_TIMEOUT_MS = 2_147_483_647;
 const MAX_SUBAGENT_TREE_NODES = 50_000;
+export const MAX_REMOTE_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const MAX_REMOTE_ERROR_BYTES = 64 * 1024;
+const MAX_RECENT_EVENTS_LIMIT = 200;
+const MAX_SEARCH_EVENTS = 200;
+const MAX_DIFF_FILES = 500;
+const MAX_ACTIVE_FILES = 500;
 const INVALID_REMOTE_RESPONSE_MSG = "Invalid JSON response from peekfeed host";
+
+export class ResponseTooLargeError extends Error {
+  readonly maxBytes: number;
+
+  constructor(maxBytes: number) {
+    super(`Response body exceeded ${maxBytes} byte limit`);
+    this.name = "ResponseTooLargeError";
+    this.maxBytes = maxBytes;
+  }
+}
+
+export async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const trimmed = contentLengthHeader.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > maxBytes) {
+      await res.body?.cancel("Response Content-Length exceeded byte limit").catch(() => {});
+      throw new ResponseTooLargeError(maxBytes);
+    }
+  }
+
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new ResponseTooLargeError(maxBytes);
+    }
+    return buf.toString("utf8");
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel("Response body exceeded byte limit").catch(() => {});
+        throw new ResponseTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader already released or errored.
+    }
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
+}
 
 const PUBLISHER_KINDS: ReadonlySet<PublisherKind> = new Set([
   "claude",
@@ -313,7 +386,7 @@ function parseStreamStatusSnapshot(raw: unknown): StreamStatusSnapshot {
     remainingMs: expectFiniteNumber(raw.remainingMs),
     viewerCount: expectFiniteNumber(raw.viewerCount),
     pendingKnockCount: expectFiniteNumber(raw.pendingKnockCount),
-    activeFiles: expectStringArray(raw.activeFiles),
+    activeFiles: expectStringArray(raw.activeFiles).slice(0, MAX_ACTIVE_FILES),
     subagents: parseSubagentTrackList(raw.subagents),
     latestSeq: expectFiniteNumber(raw.latestSeq),
   };
@@ -471,7 +544,7 @@ export interface RemoteHttpStreamClientOptions {
   timeoutMs?: number;
 }
 
-function normalizeRemoteBaseUrl(raw: string): string {
+function normalizeRemoteBaseUrl(raw: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -484,11 +557,13 @@ function normalizeRemoteBaseUrl(raw: string): string {
   if (parsed.username || parsed.password) {
     throw new Error("peekfeed remote baseUrl must not contain credentials");
   }
-  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  parsed.hash = "";
+  parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+  return parsed;
 }
 
 export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
-  private readonly baseUrl: string;
+  private readonly baseUrl: URL;
   private readonly guestToken: string;
   private readonly timeoutMs: number;
 
@@ -510,10 +585,41 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     return this.guestToken ? text.split(this.guestToken).join("[REDACTED]") : text;
   }
 
-  private async fetchJson<T>(path: string): Promise<T> {
+  private buildEndpointUrl(
+    endpointPath: string,
+    query?: Record<string, string | undefined>,
+  ): string {
+    const url = new URL(this.baseUrl.toString());
+    const [rawPath, rawEndpointQuery] = endpointPath.split("?", 2);
+    const basePath = url.pathname.replace(/\/+$/, "");
+    const cleanEndpointPath = rawPath!.startsWith("/") ? rawPath! : `/${rawPath!}`;
+    url.pathname = `${basePath}${cleanEndpointPath}`;
+    url.hash = "";
+    if (rawEndpointQuery) {
+      const endpointParams = new URLSearchParams(rawEndpointQuery);
+      for (const [key, value] of endpointParams.entries()) {
+        url.searchParams.set(key, value);
+      }
+    }
+    if (query) {
+      for (const [key, value] of Object.entries(query)) {
+        if (value === undefined) {
+          url.searchParams.delete(key);
+        } else {
+          url.searchParams.set(key, value);
+        }
+      }
+    }
+    return url.toString();
+  }
+
+  private async fetchJson<T>(
+    path: string,
+    query?: Record<string, string | undefined>,
+  ): Promise<T> {
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}${path}`, {
+      res = await fetch(this.buildEndpointUrl(path, query), {
         headers: {
           Authorization: `Bearer ${this.guestToken}`,
           Accept: "application/json",
@@ -533,17 +639,30 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
       try {
-        const body = (await res.json()) as { error?: unknown };
+        const rawErrorText = await readBoundedResponseText(res, MAX_REMOTE_ERROR_BYTES);
+        const body = JSON.parse(rawErrorText) as { error?: unknown };
         if (typeof body?.error === "string" && body.error) {
           detail = body.error;
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+          throw new Error(`peekfeed remote error (${res.status}): response body exceeded size limit`);
+        }
         // ignore body parse failure
       }
       throw new Error(`peekfeed remote error (${res.status}): ${this.scrubToken(detail)}`);
     }
+    let text: string;
     try {
-      return (await res.json()) as T;
+      text = await readBoundedResponseText(res, MAX_REMOTE_RESPONSE_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Response from peekfeed host exceeded size limit (${res.status})`);
+      }
+      throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+    }
+    try {
+      return JSON.parse(text) as T;
     } catch {
       throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
     }
@@ -558,21 +677,23 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     afterSeq?: number;
     limit?: number;
   }): Promise<ProjectedStreamEvent[]> {
-    const params = new URLSearchParams();
-    if (options?.afterSeq !== undefined && Number.isFinite(options.afterSeq)) {
-      params.set("afterSeq", String(Math.max(0, Math.floor(options.afterSeq))));
-    }
-    if (options?.limit !== undefined && Number.isFinite(options.limit)) {
-      params.set("limit", String(Math.max(0, Math.floor(options.limit))));
-    }
-    const qs = params.toString();
-    const res = await this.fetchJson<unknown>(
-      `/api/stream/events${qs ? `?${qs}` : ""}`,
-    );
+    const afterSeq =
+      typeof options?.afterSeq === "number" && Number.isFinite(options.afterSeq)
+        ? Math.max(0, Math.floor(options.afterSeq))
+        : undefined;
+    const limit =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.min(MAX_RECENT_EVENTS_LIMIT, Math.max(1, Math.floor(options.limit)))
+        : undefined;
+    const res = await this.fetchJson<unknown>("/api/stream/events", {
+      afterSeq: afterSeq !== undefined ? String(afterSeq) : undefined,
+      limit: limit !== undefined ? String(limit) : undefined,
+    });
     if (!isPlainObject(res) || !Array.isArray(res.events)) {
       invalidRemoteResponse();
     }
-    return res.events.map(parseProjectedStreamEvent);
+    const maxEvents = limit ?? MAX_RECENT_EVENTS_LIMIT;
+    return res.events.slice(0, maxEvents).map(parseProjectedStreamEvent);
   }
 
   async getDiffSummary(): Promise<DiffFileSummary[]> {
@@ -580,18 +701,15 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     if (!isPlainObject(res) || !Array.isArray(res.files)) {
       invalidRemoteResponse();
     }
-    return res.files.map(parseDiffFileSummary);
+    return res.files.slice(0, MAX_DIFF_FILES).map(parseDiffFileSummary);
   }
 
   async searchEvents(query: string): Promise<ProjectedStreamEvent[]> {
-    const params = new URLSearchParams({ q: query });
-    const res = await this.fetchJson<unknown>(
-      `/api/stream/search?${params.toString()}`,
-    );
+    const res = await this.fetchJson<unknown>("/api/stream/search", { q: query });
     if (!isPlainObject(res) || !Array.isArray(res.events)) {
       invalidRemoteResponse();
     }
-    return res.events.map(parseProjectedStreamEvent);
+    return res.events.slice(0, MAX_SEARCH_EVENTS).map(parseProjectedStreamEvent);
   }
 }
 
@@ -706,7 +824,7 @@ export async function handleMcpJsonRpcRequest(
       error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id" },
     };
   }
-  const isNotification = request.id === undefined;
+  const isNotification = !("id" in request) || request.id === undefined;
   const id = request.id ?? null;
 
   if (request.jsonrpc !== "2.0" || typeof request.method !== "string") {
@@ -717,12 +835,15 @@ export async function handleMcpJsonRpcRequest(
     };
   }
 
+  const reply = (response: JsonRpcResponse): JsonRpcResponse | null =>
+    isNotification ? null : response;
+
   if (request.method === "notifications/initialized" || request.method === "notifications/cancelled") {
     return null;
   }
 
   if (request.method === "initialize") {
-    return {
+    return reply({
       jsonrpc: "2.0",
       id,
       result: {
@@ -735,40 +856,40 @@ export async function handleMcpJsonRpcRequest(
           version: "0.0.1",
         },
       },
-    };
+    });
   }
 
   if (request.method === "ping") {
-    return { jsonrpc: "2.0", id, result: {} };
+    return reply({ jsonrpc: "2.0", id, result: {} });
   }
 
   if (request.method === "tools/list") {
-    return {
+    return reply({
       jsonrpc: "2.0",
       id,
       result: {
         tools: READONLY_MCP_TOOLS,
       },
-    };
+    });
   }
 
   if (request.method === "tools/call") {
     const rawParams: unknown = request.params;
     if (rawParams !== undefined && !isPlainObject(rawParams)) {
-      return {
+      return reply({
         jsonrpc: "2.0",
         id,
         error: { code: -32602, message: "Invalid params" },
-      };
+      });
     }
     const params = rawParams ?? {};
     const rawArgs: unknown = params.arguments;
     if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
-      return {
+      return reply({
         jsonrpc: "2.0",
         id,
         error: { code: -32602, message: "Invalid params" },
-      };
+      });
     }
     const toolName = typeof params.name === "string" ? params.name : "";
     const args = rawArgs ?? {};
@@ -787,11 +908,13 @@ export async function handleMcpJsonRpcRequest(
               : undefined;
           const limit =
             typeof args.limit === "number" && Number.isFinite(args.limit)
-              ? Math.min(200, Math.max(1, Math.floor(args.limit)))
+              ? Math.min(MAX_RECENT_EVENTS_LIMIT, Math.max(1, Math.floor(args.limit)))
               : 50;
-          const events = await client.getRecentEvents(
-            afterSeq !== undefined ? { afterSeq, limit } : { limit },
-          );
+          const events = (
+            await client.getRecentEvents(
+              afterSeq !== undefined ? { afterSeq, limit } : { limit },
+            )
+          ).slice(0, limit);
           const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : undefined;
           const nextCursor =
             typeof lastSeq === "number" && Number.isFinite(lastSeq) ? lastSeq : (afterSeq ?? 0);
@@ -799,39 +922,39 @@ export async function handleMcpJsonRpcRequest(
           break;
         }
         case "peek_diff_summary": {
-          const files = await client.getDiffSummary();
+          const files = (await client.getDiffSummary()).slice(0, MAX_DIFF_FILES);
           data = { files };
           break;
         }
         case "peek_search": {
           const query = typeof args.query === "string" ? args.query : "";
           if (!query.trim()) {
-            return {
+            return reply({
               jsonrpc: "2.0",
               id,
               result: {
                 isError: true,
                 content: [{ type: "text", text: "query must be a non-empty string" }],
               },
-            };
+            });
           }
-          const events = await client.searchEvents(query);
+          const events = (await client.searchEvents(query)).slice(0, MAX_SEARCH_EVENTS);
           data = { query, count: events.length, events };
           break;
         }
         default: {
-          return {
+          return reply({
             jsonrpc: "2.0",
             id,
             error: {
               code: -32601,
               message: `Unknown tool: ${toolName}`,
             },
-          };
+          });
         }
       }
 
-      return {
+      return reply({
         jsonrpc: "2.0",
         id,
         result: {
@@ -839,7 +962,7 @@ export async function handleMcpJsonRpcRequest(
           structuredContent: data,
           isError: false,
         },
-      };
+      });
     } catch (err) {
       const message =
         err instanceof AccessDeniedError
@@ -848,26 +971,22 @@ export async function handleMcpJsonRpcRequest(
             ? err.message
             : String(err);
 
-      return {
+      return reply({
         jsonrpc: "2.0",
         id,
         result: {
           isError: true,
           content: [{ type: "text", text: message }],
         },
-      };
+      });
     }
   }
 
-  if (isNotification) {
-    return null;
-  }
-
-  return {
+  return reply({
     jsonrpc: "2.0",
     id,
     error: { code: -32601, message: `Method not found: ${request.method}` },
-  };
+  });
 }
 
 /**
@@ -886,8 +1005,8 @@ export function serveMcpOverStdio(
     if (!trimmed) {
       return;
     }
+    let req: JsonRpcRequest | undefined;
     try {
-      let req: JsonRpcRequest;
       try {
         req = JSON.parse(trimmed) as JsonRpcRequest;
       } catch {
@@ -905,6 +1024,15 @@ export function serveMcpOverStdio(
         output.write(`${JSON.stringify(resp)}\n`);
       }
     } catch {
+      const isValidNotification =
+        req !== undefined &&
+        isPlainObject(req) &&
+        req.jsonrpc === "2.0" &&
+        typeof req.method === "string" &&
+        (!("id" in req) || req.id === undefined);
+      if (isValidNotification) {
+        return;
+      }
       // Never let a malformed or unexpected request become an unhandled rejection.
       try {
         const errResp: JsonRpcResponse = {

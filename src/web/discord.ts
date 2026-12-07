@@ -21,7 +21,6 @@ const MAX_DISCORD_GOAL_CHARS = 100;
 const MAX_OG_TITLE_CHARS = 80;
 const MAX_OG_DESCRIPTION_CHARS = 160;
 
-const DISCORD_URL_UNSAFE_RE = /[\x00-\x1f\x7f-\x9f`]+/g;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
 // Strip non-whitespace C0/C1 control chars, format chars (\p{Cf}), and all Unicode
 // Default_Ignorable_Code_Point chars (including variation selectors U+FE00-U+FE0F /
@@ -31,13 +30,68 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
 // secret matching, then collapse to spaces.)
 const INLINE_STRIPPED_CHARS_RE =
   /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const URL_STRIPPED_CHARS_RE = /[\x00-\x1f\x7f-\x9f\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const DISCORD_URL_ENCODE_MAP: Record<string, string> = {
+  "@": "%40",
+  "<": "%3C",
+  ">": "%3E",
+  "`": "%60",
+  "[": "%5B",
+  "]": "%5D",
+  "(": "%28",
+  ")": "%29",
+};
+const DISCORD_URL_ENCODE_RE = /[@<>`[\]()\s]/g;
 
-function normalizeBaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "");
+function parseSafeHttpUrl(raw: string): URL {
+  const cleaned = raw.replace(URL_STRIPPED_CHARS_RE, "").trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error("Discord share URL must be a valid http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Discord share URL must use http or https");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Discord share URL must not contain credentials");
+  }
+  return parsed;
 }
 
-function sanitizeDiscordUrl(url: string): string {
-  return url.replace(DISCORD_URL_UNSAFE_RE, "").trim();
+function encodeDiscordUrlSegment(segment: string): string {
+  return segment.replace(
+    DISCORD_URL_ENCODE_RE,
+    (ch) => DISCORD_URL_ENCODE_MAP[ch] ?? "%20",
+  );
+}
+
+function formatValidatedDiscordUrl(
+  raw: string,
+  options?: { stripTrailingSlash?: boolean },
+): string {
+  const parsed = parseSafeHttpUrl(raw);
+  const rawPath = options?.stripTrailingSlash
+    ? parsed.pathname.replace(/\/+$/, "")
+    : parsed.pathname;
+  const pathname = encodeDiscordUrlSegment(rawPath);
+  const search = encodeDiscordUrlSegment(parsed.search);
+  const hash = encodeDiscordUrlSegment(parsed.hash);
+  const pathPart = pathname || (search || hash ? "/" : "");
+  return `${parsed.origin}${pathPart}${search}${hash}`;
+}
+
+function deriveDefaultContextUrl(shareUrl: string): string {
+  const parsed = parseSafeHttpUrl(shareUrl);
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  const pathname = encodeDiscordUrlSegment(`${basePath}/context.md`);
+  const search = encodeDiscordUrlSegment(parsed.search);
+  return `${parsed.origin}${pathname}${search}`;
+}
+
+function shellQuotePosix(arg: string): string {
+  return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
 function neutralizeDiscordMentions(text: string): string {
@@ -96,7 +150,7 @@ function sanitizeInlineText(
  * context is not leaked before host knock approval.
  */
 export function formatDiscordShareMessage(options: DiscordShareMessageOptions): string {
-  const cleanShareUrl = normalizeBaseUrl(sanitizeDiscordUrl(options.shareUrl));
+  const cleanShareUrl = formatValidatedDiscordUrl(options.shareUrl, { stripTrailingSlash: true });
   const state = options.state ?? "active";
 
   if (state !== "active") {
@@ -107,12 +161,13 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
     return [
       "**peekfeed** — ライブ共有（Read-Only・手動ノック）",
       `閲覧 / ノック: ${cleanShareUrl}`,
-      `MCP接続: \`bun run src/cli.ts mcp ${cleanShareUrl}\``,
+      `MCP接続: \`bun run src/cli.ts mcp ${shellQuotePosix(cleanShareUrl)}\``,
     ].join("\n");
   }
 
-  const sanitizedContextUrl = options.contextUrl ? sanitizeDiscordUrl(options.contextUrl) : "";
-  const contextUrl = sanitizedContextUrl || `${cleanShareUrl}/context.md`;
+  const contextUrl = options.contextUrl
+    ? formatValidatedDiscordUrl(options.contextUrl)
+    : deriveDefaultContextUrl(options.shareUrl);
   const safeGoal = sanitizeInlineText(
     options.goal,
     MAX_DISCORD_GOAL_CHARS,
@@ -136,7 +191,7 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
  * (`title`, `goal`) are strictly withheld and replaced with generic safe copy.
  */
 export function renderOpenGraphMetaTags(options: OpenGraphMetaOptions): string {
-  const cleanShareUrl = normalizeBaseUrl(options.shareUrl);
+  const cleanShareUrl = formatValidatedDiscordUrl(options.shareUrl, { stripTrailingSlash: true });
 
   let ogTitle: string;
   let ogDescription: string;

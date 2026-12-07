@@ -9,7 +9,13 @@ import type {
   SubagentStatus,
 } from "../core/model.ts";
 import { DEFAULT_HOST_FILE } from "../server/host-meta.ts";
-import type { JsonRpcRequest, JsonRpcResponse } from "./server.ts";
+import {
+  MAX_REMOTE_RESPONSE_BYTES,
+  readBoundedResponseText,
+  ResponseTooLargeError,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+} from "./server.ts";
 
 /**
  * Host-side publisher MCP server. Lets any MCP-capable host agent narrate goals, milestones
@@ -25,7 +31,9 @@ const MAX_SPEAKER_CHARS = 100;
 const MAX_TITLE_CHARS = 200;
 const MAX_CHILD_ID_CHARS = 128;
 const MAX_HOST_META_BYTES = 64 * 1024;
+const MAX_PUBLISHER_RESPONSE_BYTES = MAX_REMOTE_RESPONSE_BYTES;
 const REQUEST_TIMEOUT_MS = 5000;
+const TOP_LEVEL_OS_SYMLINKS = new Set(["/tmp", "/var", "/etc"]);
 
 export interface PublisherMcpOptions {
   /** Explicit loopback sidecar URL (takes precedence over env and host.json). */
@@ -80,10 +88,31 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function hasDisallowedSymlinkAlongPath(filePath: string): boolean {
+  const parentDir = dirname(filePath);
+  const parentStat = lstatSync(parentDir);
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    return true;
+  }
+  let current = dirname(parentDir);
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) {
+      break;
+    }
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink() && !TOP_LEVEL_OS_SYMLINKS.has(current)) {
+      return true;
+    }
+    current = parent;
+  }
+  return false;
+}
+
 /**
  * Resolves the local host connection from options, then env, then host.json.
  * Returns `undefined` when no share metadata exists; throws `PublisherConfigError`
- * when metadata exists but the URL is not a safe loopback URL.
+ * when metadata exists with unsafe permissions/ownership or a non-loopback URL.
  */
 export function resolveLocalHostConnection(
   options: PublisherMcpOptions = {},
@@ -106,11 +135,15 @@ export function resolveLocalHostConnection(
   const filePath = options.hostFilePath
     ? resolve(options.hostFilePath)
     : resolve(defaultWorkspaceDir, DEFAULT_HOST_FILE);
+  const parentDir = dirname(filePath);
   let parsed: unknown;
   let fd: number | undefined;
   try {
-    const dirStat = lstatSync(dirname(filePath));
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    if (hasDisallowedSymlinkAlongPath(filePath)) {
+      return undefined;
+    }
+    const dirStatBeforeOpen = lstatSync(parentDir);
+    if (dirStatBeforeOpen.isSymbolicLink() || !dirStatBeforeOpen.isDirectory()) {
       return undefined;
     }
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
@@ -118,8 +151,44 @@ export function resolveLocalHostConnection(
     if (!stat.isFile()) {
       return undefined;
     }
-    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    const dirStat = lstatSync(parentDir);
+    if (
+      dirStat.isSymbolicLink() ||
+      !dirStat.isDirectory() ||
+      dirStat.ino !== dirStatBeforeOpen.ino ||
+      dirStat.dev !== dirStatBeforeOpen.dev
+    ) {
       return undefined;
+    }
+    const pathStat = lstatSync(filePath);
+    if (pathStat.isSymbolicLink() || pathStat.ino !== stat.ino || pathStat.dev !== stat.dev) {
+      return undefined;
+    }
+    if (typeof process.getuid === "function") {
+      const currentUid = process.getuid();
+      if (stat.uid !== currentUid) {
+        throw new PublisherConfigError(
+          "Refusing to read peekfeed host metadata not owned by current user",
+        );
+      }
+      if ((stat.mode & 0o022) !== 0) {
+        throw new PublisherConfigError(
+          "Refusing to read peekfeed host metadata with group- or world-writable permissions",
+        );
+      }
+      const isStickyRootDir = dirStat.uid === 0 && (dirStat.mode & 0o1000) !== 0;
+      if (!isStickyRootDir) {
+        if (dirStat.uid !== currentUid) {
+          throw new PublisherConfigError(
+            "Refusing to read peekfeed host metadata from a directory not owned by current user",
+          );
+        }
+        if ((dirStat.mode & 0o022) !== 0) {
+          throw new PublisherConfigError(
+            "Refusing to read peekfeed host metadata from a group- or world-writable directory",
+          );
+        }
+      }
     }
     if (stat.size > MAX_HOST_META_BYTES) {
       return undefined;
@@ -137,7 +206,10 @@ export function resolveLocalHostConnection(
       return undefined;
     }
     parsed = JSON.parse(buf.subarray(0, totalRead).toString("utf8"));
-  } catch {
+  } catch (err) {
+    if (err instanceof PublisherConfigError) {
+      throw err;
+    }
     return undefined;
   } finally {
     if (fd !== undefined) {
@@ -277,17 +349,20 @@ export class PeekfeedPublisherMcpServer {
     if (!isValidJsonRpcId((request as { id?: unknown }).id)) {
       return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id" } };
     }
-    const isNotification = request.id === undefined;
+    const isNotification = !("id" in request) || request.id === undefined;
     const id = request.id ?? null;
 
     if (request.jsonrpc !== "2.0" || typeof request.method !== "string") {
       return { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" } };
     }
+    const reply = (response: JsonRpcResponse): JsonRpcResponse | null =>
+      isNotification ? null : response;
+
     if (request.method === "notifications/initialized" || request.method === "notifications/cancelled") {
       return null;
     }
     if (request.method === "initialize") {
-      return {
+      return reply({
         jsonrpc: "2.0",
         id,
         result: {
@@ -295,35 +370,32 @@ export class PeekfeedPublisherMcpServer {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "peekfeed-publisher-mcp", version: "0.0.1" },
         },
-      };
+      });
     }
     if (request.method === "ping") {
-      return { jsonrpc: "2.0", id, result: {} };
+      return reply({ jsonrpc: "2.0", id, result: {} });
     }
     if (request.method === "tools/list") {
-      return { jsonrpc: "2.0", id, result: { tools: PUBLISHER_MCP_TOOLS } };
+      return reply({ jsonrpc: "2.0", id, result: { tools: PUBLISHER_MCP_TOOLS } });
     }
     if (request.method === "tools/call") {
       const rawParams: unknown = request.params;
       if (rawParams !== undefined && !isPlainObject(rawParams)) {
-        return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } };
+        return reply({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
       }
       const params = rawParams ?? {};
       const rawArgs: unknown = params.arguments;
       if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
-        return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } };
+        return reply({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
       }
       const toolName = typeof params.name === "string" ? params.name : "";
       const args = rawArgs ?? {};
       if (!PUBLISHER_MCP_TOOLS.some((tool) => tool.name === toolName)) {
-        return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } };
+        return reply({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } });
       }
-      return { jsonrpc: "2.0", id, result: await this.callTool(toolName, args) };
+      return reply({ jsonrpc: "2.0", id, result: await this.callTool(toolName, args) });
     }
-    if (isNotification) {
-      return null;
-    }
-    return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${request.method}` } };
+    return reply({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${request.method}` } });
   }
 
   private async callTool(name: string, args: Record<string, unknown>) {
@@ -379,10 +451,20 @@ export class PeekfeedPublisherMcpServer {
       throw new ConnectionError();
     }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`peekfeed host rejected the request (HTTP ${res.status})`);
     }
+    let text: string;
     try {
-      return await res.json();
+      text = await readBoundedResponseText(res, MAX_PUBLISHER_RESPONSE_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        throw new Error(`Response from peekfeed host exceeded size limit (${res.status})`);
+      }
+      throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+    }
+    try {
+      return JSON.parse(text);
     } catch {
       throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
     }
@@ -509,8 +591,8 @@ export function servePublisherMcpOverStdio(
     if (!trimmed) {
       return;
     }
+    let req: JsonRpcRequest | undefined;
     try {
-      let req: JsonRpcRequest;
       try {
         req = JSON.parse(trimmed) as JsonRpcRequest;
       } catch {
@@ -524,6 +606,15 @@ export function servePublisherMcpOverStdio(
         output.write(`${JSON.stringify(resp)}\n`);
       }
     } catch {
+      const isValidNotification =
+        req !== undefined &&
+        isPlainObject(req) &&
+        req.jsonrpc === "2.0" &&
+        typeof req.method === "string" &&
+        (!("id" in req) || req.id === undefined);
+      if (isValidNotification) {
+        return;
+      }
       // Never let a malformed or unexpected request become an unhandled rejection.
       try {
         output.write(
