@@ -376,9 +376,11 @@ function isTrustedLocalCloudflaredBinary(installRoot: string, localBin: string):
       }),
       verifyInstallDirectoryNoFollow(peekfeedDir, {
         requireOwnedByCurrentUser: true,
+        rejectGroupWritable: true,
       }),
       verifyInstallDirectoryNoFollow(binDir, {
         requireOwnedByCurrentUser: true,
+        rejectGroupWritable: true,
       }),
     ];
   } catch {
@@ -436,8 +438,8 @@ function isTrustedLocalCloudflaredBinary(installRoot: string, localBin: string):
     if (currentUid !== undefined && binStat.uid !== currentUid) {
       return false;
     }
-    // Reject world-writable executables (matches installer permission policy).
-    if ((binStat.mode & 0o002) !== 0) {
+    // Reject group- or world-writable executables (matches installer permission policy).
+    if ((binStat.mode & 0o022) !== 0) {
       return false;
     }
 
@@ -453,7 +455,7 @@ function isTrustedLocalCloudflaredBinary(installRoot: string, localBin: string):
       pathStat.dev !== binStat.dev ||
       pathStat.ino !== binStat.ino ||
       (currentUid !== undefined && pathStat.uid !== currentUid) ||
-      (pathStat.mode & 0o002) !== 0
+      (pathStat.mode & 0o022) !== 0
     ) {
       return false;
     }
@@ -469,6 +471,7 @@ function verifyInstallDirectoryNoFollow(
     requirePrivateMode?: boolean;
     requireOwnedByCurrentUser?: boolean;
     allowStickyWorldWritable?: boolean;
+    rejectGroupWritable?: boolean;
   } = {},
 ): PinnedEntryIdentity {
   if (process.platform === "win32") {
@@ -517,10 +520,16 @@ function verifyInstallDirectoryNoFollow(
         throw new Error(`Refusing to stage cloudflared in non-private directory: ${dirPath}`);
       }
     } else {
+      const rejectGroupWritable =
+        options.rejectGroupWritable ?? Boolean(options.requireOwnedByCurrentUser);
       const isWorldWritable = (fdStat.mode & 0o002) !== 0;
+      const isGroupWritable = (fdStat.mode & 0o020) !== 0;
       const hasStickyBit = (fdStat.mode & 0o1000) !== 0;
       if (isWorldWritable && !(options.allowStickyWorldWritable && hasStickyBit)) {
         throw new Error(`Refusing to install cloudflared in world-writable directory: ${dirPath}`);
+      }
+      if (rejectGroupWritable && (isGroupWritable || isWorldWritable)) {
+        throw new Error(`Refusing to install cloudflared in group-writable directory: ${dirPath}`);
       }
     }
   } finally {
@@ -589,6 +598,7 @@ function ensureInstallDirectorySegment(
   verifyOptions: {
     requireOwnedByCurrentUser?: boolean;
     allowStickyWorldWritable?: boolean;
+    rejectGroupWritable?: boolean;
   },
 ): PinnedEntryIdentity {
   try {
@@ -646,6 +656,7 @@ function ensureInstallDirectoryChain(installRoot: string): PinnedEntryIdentity[]
       pinnedChain.push(
         ensureInstallDirectorySegment(segPath, {
           requireOwnedByCurrentUser: true,
+          rejectGroupWritable: true,
         }),
       );
     }
@@ -656,6 +667,7 @@ function ensureInstallDirectoryChain(installRoot: string): PinnedEntryIdentity[]
   pinnedChain.push(
     ensureInstallDirectorySegment(peekfeedDir, {
       requireOwnedByCurrentUser: true,
+      rejectGroupWritable: true,
     }),
   );
 
@@ -664,6 +676,7 @@ function ensureInstallDirectoryChain(installRoot: string): PinnedEntryIdentity[]
   pinnedChain.push(
     ensureInstallDirectorySegment(binDir, {
       requireOwnedByCurrentUser: true,
+      rejectGroupWritable: true,
     }),
   );
 

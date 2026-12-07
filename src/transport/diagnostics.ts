@@ -1,3 +1,4 @@
+import { EnvLiteralMasker } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { sanitizeTerminalText } from "../tui/host-tui.ts";
 
@@ -35,7 +36,6 @@ const SENSITIVE_CLI_FLAG_SUFFIXES = new Set([
   "credential",
   "credentials",
 ]);
-const URL_QUERY_OR_HASH_RE = /([a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'`<>?#]+)([?#][^\s"'`<>]*)/gi;
 const SECRET_FIELD_KEY_CORE =
   "(?:[A-Za-z0-9]+[_.-]+)*(?:passwords?|passwd|pwd|passphrases?|secret[_-]?keys?|secretkeys?|secrets?|tokens?|api[_-]?keys?|apikeys?|access[_-]?tokens?|refresh[_-]?tokens?|client[_-]?secrets?|private[_-]?keys?|auth[_-]?tokens?|authtokens?|credentials?)";
 const SECRET_FIELD_KEY_EXACT_RE = new RegExp(`^${SECRET_FIELD_KEY_CORE}$`, "i");
@@ -78,7 +78,7 @@ interface TextEdit {
 }
 
 interface MultilineLiteralMatcher {
-  multilineLiterals: readonly string[];
+  spanMatcher: EnvLiteralMasker;
   holdPrefixes: readonly string[];
   maxLiteralChars: number;
 }
@@ -185,7 +185,7 @@ function buildMultilineLiteralMatcher(
     }
   }
   return {
-    multilineLiterals,
+    spanMatcher: EnvLiteralMasker.fromExactLiterals(multilineLiterals),
     holdPrefixes: Array.from(holdPrefixSet),
     maxLiteralChars,
   };
@@ -209,28 +209,6 @@ function mergeSpans(spans: TextSpan[]): TextSpan[] {
     }
   }
   return merged;
-}
-
-function findLiteralSpans(text: string, literals: readonly string[]): TextSpan[] {
-  if (!text || literals.length === 0) {
-    return [];
-  }
-  const spans: TextSpan[] = [];
-  for (const literal of literals) {
-    if (!literal || literal.length > text.length) {
-      continue;
-    }
-    let from = 0;
-    while (from <= text.length - literal.length) {
-      const idx = text.indexOf(literal, from);
-      if (idx === -1) {
-        break;
-      }
-      spans.push({ start: idx, end: idx + literal.length });
-      from = idx + 1;
-    }
-  }
-  return mergeSpans(spans);
 }
 
 function projectSpansThroughEdits(
@@ -1395,26 +1373,106 @@ function redactUriCredentials(text: string): { text: string; edits: TextEdit[] }
   return { text: out + text.slice(chunkStart), edits };
 }
 
+function isUrlDiagnosticStopChar(ch: string, code: number, stopOnSingleQuote: boolean): boolean {
+  if (code <= 0x20 || code === 0x7f) {
+    return true;
+  }
+  if (code >= 0x80) {
+    return /\s/.test(ch);
+  }
+  if (code === 39) {
+    return stopOnSingleQuote;
+  }
+  return (
+    code === 34 || // "
+    code === 96 || // `
+    code === 60 || // <
+    code === 62 // >
+  );
+}
+
+/**
+ * Linear-time quote-aware URL scanner that redacts `?query` and `#fragment` suffixes.
+ * Single quotes (`'`) are valid RFC 3986 sub-delimiters in paths, queries, and fragments and
+ * terminate the URL only when the URL itself was opened by `'`.
+ */
 function redactUrlQueryAndFragment(text: string): { text: string; edits: TextEdit[] } {
+  const len = text.length;
+  let searchFrom = 0;
+  let chunkStart = 0;
+  let out = "";
   const edits: TextEdit[] = [];
-  const replaced = text.replace(
-    URL_QUERY_OR_HASH_RE,
-    (full, base: string, suffix: string, offset: number) => {
-      const isFragment = suffix.startsWith("#");
-      const marker = isFragment ? "#[REDACTED:FRAGMENT]" : "?[REDACTED:QUERY]";
-      if (suffix === marker) {
-        return full;
+
+  while (searchFrom < len) {
+    const schemeSep = text.indexOf("://", searchFrom);
+    if (schemeSep === -1) {
+      break;
+    }
+
+    let schemeStart = schemeSep;
+    while (schemeStart > 0 && isUriSchemeCharCode(text.charCodeAt(schemeStart - 1))) {
+      schemeStart -= 1;
+    }
+    const schemeLen = schemeSep - schemeStart;
+    const validScheme =
+      schemeLen >= 2 &&
+      schemeLen <= 16 &&
+      isUriSchemeStartCharCode(text.charCodeAt(schemeStart));
+
+    const afterScheme = schemeSep + 3;
+    if (!validScheme || afterScheme >= len) {
+      searchFrom = afterScheme;
+      continue;
+    }
+
+    const stopOnSingleQuote = schemeStart > 0 && text[schemeStart - 1] === "'";
+
+    let i = afterScheme;
+    while (i < len) {
+      const ch = text[i]!;
+      const code = text.charCodeAt(i);
+      if (ch === "?" || ch === "#" || isUrlDiagnosticStopChar(ch, code, stopOnSingleQuote)) {
+        break;
       }
+      i += 1;
+    }
+
+    if (i === afterScheme || i >= len || (text[i] !== "?" && text[i] !== "#")) {
+      searchFrom = Math.max(afterScheme, i);
+      continue;
+    }
+
+    const suffixStart = i;
+    const isFragment = text[suffixStart] === "#";
+    let end = suffixStart + 1;
+    while (end < len) {
+      const ch = text[end]!;
+      const code = text.charCodeAt(end);
+      if (isUrlDiagnosticStopChar(ch, code, stopOnSingleQuote)) {
+        break;
+      }
+      end += 1;
+    }
+
+    const suffix = text.slice(suffixStart, end);
+    const marker = isFragment ? "#[REDACTED:FRAGMENT]" : "?[REDACTED:QUERY]";
+    if (suffix !== marker) {
       const replacement = isFragment ? "[REDACTED:FRAGMENT]" : "[REDACTED:QUERY]";
+      out += text.slice(chunkStart, suffixStart) + marker;
       edits.push({
-        start: offset + base.length + 1,
-        end: offset + full.length,
+        start: suffixStart + 1,
+        end,
         replacement,
       });
-      return `${base}${marker}`;
-    },
-  );
-  return { text: replaced, edits };
+      chunkStart = end;
+    }
+    searchFrom = end;
+  }
+
+  if (chunkStart === 0) {
+    return { text, edits };
+  }
+  return { text: out + text.slice(chunkStart), edits };
 }
 
 interface SecretContinuationIndent {
@@ -2373,7 +2431,8 @@ function scrubDiagnosticLine(
   cleanLine: string,
   workspaceRoot?: string,
   literalSecretMasker?: TunnelLiteralSecretMasker,
-  cachedLiterals?: readonly string[] | null,
+  literalSpanMatcher?: EnvLiteralMasker | null,
+  hasOpaqueLiteralMasker?: boolean,
 ): {
   text: string;
   pendingArraySecretValue: boolean;
@@ -2381,13 +2440,19 @@ function scrubDiagnosticLine(
   secretContinuation: SecretContinuationIndent | null;
   unclosedQuote: QuoteDelimiter | null;
 } {
-  const literals =
-    cachedLiterals !== undefined ? cachedLiterals : extractMaskerLiterals(literalSecretMasker);
+  let spanMatcher = literalSpanMatcher;
+  let isOpaque = hasOpaqueLiteralMasker;
+  if (spanMatcher === undefined && isOpaque === undefined) {
+    const extracted = extractMaskerLiterals(literalSecretMasker);
+    isOpaque = extracted === null && literalSecretMasker !== undefined;
+    spanMatcher =
+      extracted && extracted.length > 0 ? EnvLiteralMasker.fromExactLiterals(extracted) : null;
+  }
 
   // When a custom opaque literal masker (without `getLiterals()`) matches the original line,
   // derive structural continuation state from the original line while scrubbing the
   // pre-masked text so URL/structural rewrites cannot defeat exact literal matching.
-  if (literals === null && literalSecretMasker) {
+  if (isOpaque && literalSecretMasker) {
     const preMasked = applyLiteralSecretMasker(cleanLine, literalSecretMasker);
     if (preMasked !== cleanLine) {
       const origUri = redactUriCredentials(cleanLine);
@@ -2416,7 +2481,7 @@ function scrubDiagnosticLine(
   // Identify exact literal spans on the ORIGINAL line BEFORE URI/URL/CLI/field rewrites so
   // transformations (such as `?query` -> `?[REDACTED:QUERY]`) never defeat exact masking,
   // while structural continuation detection still operates on the untouched original syntax.
-  let literalSpans = literals && literals.length > 0 ? findLiteralSpans(cleanLine, literals) : [];
+  let literalSpans = spanMatcher ? spanMatcher.findSpans(cleanLine, { mergeAdjacent: true }) : [];
 
   // Redact arbitrary scheme://userinfo@host URIs (with or without `:password`, including
   // commas and all RFC 3986 sub-delims) BEFORE scrubSecretsAndPii so user-only credentials
@@ -2498,7 +2563,8 @@ export class TunnelDiagnosticLog {
   private readonly maxPendingLineChars: number;
   private readonly workspaceRoot?: string;
   private readonly literalSecretMasker?: TunnelLiteralSecretMasker;
-  private readonly cachedLiterals: readonly string[] | null;
+  private readonly literalSpanMatcher: EnvLiteralMasker | null;
+  private readonly hasOpaqueLiteralMasker: boolean;
   private readonly multilineMatcher: MultilineLiteralMatcher | null;
   private readonly redactedLines: string[] = [];
   private totalChars = 0;
@@ -2515,8 +2581,14 @@ export class TunnelDiagnosticLog {
     );
     this.workspaceRoot = options.workspaceRoot;
     this.literalSecretMasker = options.literalSecretMasker;
-    this.cachedLiterals = extractMaskerLiterals(options.literalSecretMasker);
-    this.multilineMatcher = buildMultilineLiteralMatcher(this.cachedLiterals);
+    const extractedLiterals = extractMaskerLiterals(options.literalSecretMasker);
+    this.hasOpaqueLiteralMasker =
+      extractedLiterals === null && options.literalSecretMasker !== undefined;
+    this.literalSpanMatcher =
+      extractedLiterals && extractedLiterals.length > 0
+        ? EnvLiteralMasker.fromExactLiterals(extractedLiterals)
+        : null;
+    this.multilineMatcher = buildMultilineLiteralMatcher(extractedLiterals);
   }
 
   createStreamCollector(): TunnelStreamDiagnosticCollector {
@@ -2622,7 +2694,8 @@ export class TunnelDiagnosticLog {
             siblingMatch[2]!,
             this.workspaceRoot,
             this.literalSecretMasker,
-            this.cachedLiterals,
+            this.literalSpanMatcher,
+            this.hasOpaqueLiteralMasker,
           );
           if (scrubbedSibling.unclosedQuote !== null) {
             pendingUnclosedQuote = scrubbedSibling.unclosedQuote;
@@ -2645,7 +2718,8 @@ export class TunnelDiagnosticLog {
             afterQuote,
             this.workspaceRoot,
             this.literalSecretMasker,
-            this.cachedLiterals,
+            this.literalSpanMatcher,
+            this.hasOpaqueLiteralMasker,
           );
           if (scrubbedTail.unclosedQuote !== null) {
             pendingUnclosedQuote = scrubbedTail.unclosedQuote;
@@ -2679,7 +2753,8 @@ export class TunnelDiagnosticLog {
                   beforeBegin,
                   this.workspaceRoot,
                   this.literalSecretMasker,
-                  this.cachedLiterals,
+                  this.literalSpanMatcher,
+                  this.hasOpaqueLiteralMasker,
                 )
               : null;
             if (scrubbedPrefixResult?.unclosedQuote) {
@@ -2718,7 +2793,8 @@ export class TunnelDiagnosticLog {
               workingLine,
               this.workspaceRoot,
               this.literalSecretMasker,
-              this.cachedLiterals,
+              this.literalSpanMatcher,
+              this.hasOpaqueLiteralMasker,
             ).text.trimEnd();
             if (scrubbedComment.length > 0) {
               this.appendRedactedLine(scrubbedComment);
@@ -2734,7 +2810,8 @@ export class TunnelDiagnosticLog {
         workingLine,
         this.workspaceRoot,
         this.literalSecretMasker,
-        this.cachedLiterals,
+        this.literalSpanMatcher,
+        this.hasOpaqueLiteralMasker,
       );
       const effectiveUnclosedQuote = scrubbedResult.unclosedQuote ?? leadingArrayUnclosedQuote;
       if (effectiveUnclosedQuote !== null) {
@@ -2813,7 +2890,7 @@ export class TunnelDiagnosticLog {
         cursor += 1; // "\n"
       }
       const withTrailingNl = `${heldLines.map((e) => e.clean).join("\n")}\n`;
-      const matches = findLiteralSpans(withTrailingNl, matcher.multilineLiterals);
+      const matches = matcher.spanMatcher.findSpans(withTrailingNl, { mergeAdjacent: true });
 
       if (matches.length > 0) {
         const finalNlIdx = withTrailingNl.length - 1;

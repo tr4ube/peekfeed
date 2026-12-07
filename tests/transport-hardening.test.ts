@@ -564,7 +564,7 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
         // Failure case: destination path is a directory so renameSync fails; temp file must be cleaned up.
         const wsFail = join(dir, "ws-fail");
         const blockingDir = getLocalCloudflaredPath(wsFail);
-        mkdirSync(blockingDir, { recursive: true });
+        mkdirSync(blockingDir, { recursive: true, mode: 0o700 });
 
         await expect(ensureCloudflaredBinary({ workspaceDir: wsFail })).rejects.toThrow();
         expect(readdirSync(join(wsFail, ".peekfeed", "bin"))).toEqual(["cloudflared"]);
@@ -617,13 +617,24 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
         // World-writable .peekfeed/bin parent: installation must fail closed.
         const wsWorldWritable = join(dir, "ws-world-writable");
         const worldWritableBin = join(wsWorldWritable, ".peekfeed", "bin");
-        mkdirSync(worldWritableBin, { recursive: true });
+        mkdirSync(worldWritableBin, { recursive: true, mode: 0o700 });
         chmodSync(worldWritableBin, 0o777);
         await expect(
           ensureCloudflaredBinary({ workspaceDir: wsWorldWritable }),
         ).rejects.toThrow(/world-writable/i);
         expect(fetchCalls).toBe(0);
         expect(readdirSync(worldWritableBin)).toEqual([]);
+
+        // Group-writable .peekfeed/bin parent (0o775): installation must also fail closed.
+        const wsGroupWritable = join(dir, "ws-gw-dir");
+        const groupWritableBin = join(wsGroupWritable, ".peekfeed", "bin");
+        mkdirSync(groupWritableBin, { recursive: true, mode: 0o700 });
+        chmodSync(groupWritableBin, 0o775);
+        await expect(
+          ensureCloudflaredBinary({ workspaceDir: wsGroupWritable }),
+        ).rejects.toThrow(/group-writable/i);
+        expect(fetchCalls).toBe(0);
+        expect(readdirSync(groupWritableBin)).toEqual([]);
 
         // TOCTOU swap of .peekfeed/bin to a symlink between staging and final rename:
         // pinned (dev, ino) check must abort publication AND cleanup must not follow the symlink.
@@ -15300,10 +15311,65 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
         chmodSync(wwParentPeekfeed, 0o777);
         expect(resolveCloudflaredBinary({ workspaceDir: wsWorldWritableParent })).toBeUndefined();
 
-        // 5. Trusted regular executable (0o755) in non-world-writable owned `.peekfeed/bin` MUST still be reused.
+        // 4b. Group-writable `.peekfeed/bin` (0o775): MUST be rejected by both resolve and ensure.
+        const wsGroupWritableBin = join(tempRoot, "ws-gw-bin");
+        const gwBinDir = join(wsGroupWritableBin, ".peekfeed", "bin");
+        mkdirSync(gwBinDir, { recursive: true, mode: 0o700 });
+        const gwCachedBin = join(gwBinDir, binName);
+        writeFileSync(gwCachedBin, "#!/bin/sh\necho gw-cached\n", "utf8");
+        chmodSync(gwCachedBin, 0o755);
+        chmodSync(gwBinDir, 0o775);
+
+        process.env.PATH = trustedPathDir;
+        expect(resolveCloudflaredBinary({ workspaceDir: wsGroupWritableBin })).toBe(
+          resolve(trustedPathBin),
+        );
+        process.env.PATH = "";
+        expect(resolveCloudflaredBinary({ workspaceDir: wsGroupWritableBin })).toBeUndefined();
+        if (process.platform === "linux") {
+          await expect(
+            ensureCloudflaredBinary({ workspaceDir: wsGroupWritableBin }),
+          ).rejects.toThrow(/group-writable/i);
+          expect(fetchCalls).toBe(0);
+        }
+
+        // 4c. Group-writable cached executable (0o775): MUST be rejected.
+        const wsGroupWritableFile = join(tempRoot, "ws-gw-file");
+        const gwFileBinDir = join(wsGroupWritableFile, ".peekfeed", "bin");
+        mkdirSync(gwFileBinDir, { recursive: true, mode: 0o700 });
+        const gwFileBin = join(gwFileBinDir, binName);
+        writeFileSync(gwFileBin, "#!/bin/sh\necho gw-file\n", "utf8");
+        chmodSync(gwFileBin, 0o775);
+        process.env.PATH = trustedPathDir;
+        expect(resolveCloudflaredBinary({ workspaceDir: wsGroupWritableFile })).toBe(
+          resolve(trustedPathBin),
+        );
+        process.env.PATH = "";
+        expect(resolveCloudflaredBinary({ workspaceDir: wsGroupWritableFile })).toBeUndefined();
+
+        // 4d. Group-writable `.peekfeed` parent (0o775): MUST be rejected.
+        const wsGroupWritableParent = join(tempRoot, "ws-gw-parent");
+        const gwParentPeekfeed = join(wsGroupWritableParent, ".peekfeed");
+        const gwParentBinDir = join(gwParentPeekfeed, "bin");
+        mkdirSync(gwParentBinDir, { recursive: true, mode: 0o700 });
+        const gwParentBin = join(gwParentBinDir, binName);
+        writeFileSync(gwParentBin, "#!/bin/sh\necho gw-parent\n", "utf8");
+        chmodSync(gwParentBin, 0o755);
+        chmodSync(gwParentPeekfeed, 0o775);
+        expect(resolveCloudflaredBinary({ workspaceDir: wsGroupWritableParent })).toBeUndefined();
+        if (process.platform === "linux") {
+          await expect(
+            ensureCloudflaredBinary({ workspaceDir: wsGroupWritableParent }),
+          ).rejects.toThrow(/group-writable/i);
+          expect(fetchCalls).toBe(0);
+        }
+
+        // 5. Trusted regular executable (0o755) in private owned `.peekfeed/bin` MUST still be reused
+        // (including when the enclosing workspace root itself has standard UPG 0o775 mode).
         const wsTrustedCache = join(tempRoot, "ws-trusted-cache");
         const trustedCacheBinDir = join(wsTrustedCache, ".peekfeed", "bin");
         mkdirSync(trustedCacheBinDir, { recursive: true, mode: 0o700 });
+        chmodSync(wsTrustedCache, 0o775);
         const trustedCacheBin = join(trustedCacheBinDir, binName);
         writeFileSync(trustedCacheBin, "#!/bin/sh\necho trusted-cache\n", "utf8");
         chmodSync(trustedCacheBin, 0o755);
@@ -16096,5 +16162,132 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
     expect(seenCommand).toBe("synthetic-tunnel --port 4173 room-01.alpha_2");
     expect(handle.publicUrl).toBe("https://demo.example/room");
     await handle.close();
+  });
+
+  test("PR26 Astra Re-review Finding 2: TunnelDiagnosticLog and CommandTunnelAdapter redact queries/fragments on URLs with legal interior apostrophes while closing single-quoted URLs", async () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push("unquoted-query-frag: https://demo.example/it's-live?room=amber#frag\n");
+    collector.push("unquoted-frag: https://demo.example/it's-live#secret-frag\n");
+    collector.push('double-quoted: "https://demo.example/it\'s-live?room=amber"\n');
+    collector.push('json-url: {"url":"https://demo.example/it\'s-live?room=amber#frag","ok":true}\n');
+    collector.push("backtick-quoted: `https://demo.example/it's-live?room=amber`\n");
+    collector.push("query-apostrophe: https://demo.example/live?note=it's-secret-tail\n");
+    collector.push("single-quoted: 'https://demo.example/path?secret=1', next='visible_after_sq'\n");
+    collector.push("single-quoted-frag: 'https://demo.example/path#frag-secret' status=ok\n");
+
+    const formatted = log.format();
+    for (const leaked of [
+      "room=amber",
+      "#frag",
+      "secret-frag",
+      "secret-tail",
+      "secret=1",
+      "frag-secret",
+    ]) {
+      expect(formatted).not.toContain(leaked);
+    }
+
+    expect(formatted).toContain("unquoted-query-frag: https://demo.example/it's-live?[REDACTED:QUERY]");
+    expect(formatted).toContain("unquoted-frag: https://demo.example/it's-live#[REDACTED:FRAGMENT]");
+    expect(formatted).toContain('double-quoted: "https://demo.example/it\'s-live?[REDACTED:QUERY]"');
+    expect(formatted).toContain(
+      'json-url: {"url":"https://demo.example/it\'s-live?[REDACTED:QUERY]","ok":true}',
+    );
+    expect(formatted).toContain(
+      "backtick-quoted: `https://demo.example/it's-live?[REDACTED:QUERY]`",
+    );
+    expect(formatted).toContain("query-apostrophe: https://demo.example/live?[REDACTED:QUERY]");
+    expect(formatted).toContain(
+      "single-quoted: 'https://demo.example/path?[REDACTED:QUERY]', next='visible_after_sq'",
+    );
+    expect(formatted).toContain(
+      "single-quoted-frag: 'https://demo.example/path#[REDACTED:FRAGMENT]' status=ok",
+    );
+
+    // End-to-end CommandTunnelAdapter startup failure output MUST also redact both forms.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      urlPattern: /https:\/\/published\.example\.test\/[a-z0-9-]+/i,
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write(
+            "Upstream error for https://demo.example/it's-live?room=amber#frag and 'https://demo.example/path?secret=1' next=visible_after_fail\n",
+          );
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let caught: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-apostrophe-diag-fail" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    expect(msg).not.toContain("room=amber");
+    expect(msg).not.toContain("#frag");
+    expect(msg).not.toContain("secret=1");
+    expect(msg).toContain("https://demo.example/it's-live?[REDACTED:QUERY]");
+    expect(msg).toContain("'https://demo.example/path?[REDACTED:QUERY]'");
+    expect(msg).toContain("next=visible_after_fail");
+  });
+
+  test("PR26 Astra Re-review Finding 3: TunnelDiagnosticLog literal span matching stays bounded on 16 KiB repeated-char input with 1,000 overlapping prefix literals", () => {
+    // 1. 1,000 overlapping prefix literals spanning both Aho-Corasick trie (<= 512) and direct (> 512).
+    const prefixLiterals: string[] = [];
+    for (let len = 4; len < 1004; len += 1) {
+      prefixLiterals.push("a".repeat(len));
+    }
+    const masker = new EnvLiteralMasker(prefixLiterals);
+
+    const repeated16k = "a".repeat(16_384);
+    const t0 = Date.now();
+    const spans = masker.findSpans(repeated16k, { mergeAdjacent: true });
+    expect(spans).toEqual([{ start: 0, end: 16_384 }]);
+
+    const fullLog = new TunnelDiagnosticLog({ literalSecretMasker: masker });
+    fullLog.createStreamCollector().push(`${repeated16k}\n`);
+    expect(fullLog.format()).toBe("[REDACTED:ENV]");
+
+    // Partially covered 16 KiB line so full-coverage early exit does not short-circuit.
+    const partialLog = new TunnelDiagnosticLog({ literalSecretMasker: masker });
+    partialLog.createStreamCollector().push(`prefix:${"a".repeat(16_370)}:suffix\n`);
+    const partialFormatted = partialLog.format();
+    expect(partialFormatted).toBe("prefix:[REDACTED:ENV]:suffix");
+    expect(partialFormatted).not.toContain("aaaa");
+
+    // 2. Pure direct-scanned overlapping literals (all > 512 chars) on a partially covered 16 KiB line.
+    const directOnlyLiterals: string[] = [];
+    for (let len = 520; len < 1020; len += 1) {
+      directOnlyLiterals.push("b".repeat(len));
+    }
+    const directMasker = new EnvLiteralMasker(directOnlyLiterals);
+    const directLog = new TunnelDiagnosticLog({ literalSecretMasker: directMasker });
+    directLog.createStreamCollector().push(`head:${"b".repeat(16_370)}:tail\n`);
+    const directFormatted = directLog.format();
+    expect(directFormatted).toBe("head:[REDACTED:ENV]:tail");
+    expect(directFormatted).not.toContain("bbbb");
+
+    // 3. Overlapping multiline prefix literals across held lines stay bounded and redact cleanly.
+    const multilineLiterals: string[] = [];
+    for (let len = 4; len < 260; len += 1) {
+      multilineLiterals.push(`ml-hdr\n${"c".repeat(len)}`);
+    }
+    const multiMasker = new EnvLiteralMasker(multilineLiterals);
+    const multiLog = new TunnelDiagnosticLog({ literalSecretMasker: multiMasker });
+    multiLog.createStreamCollector().push(`ml-hdr\n${"c".repeat(259)}\n`);
+    const multiFormatted = multiLog.format();
+    expect(multiFormatted).toBe("[REDACTED:ENV]");
+    expect(multiFormatted).not.toContain("ml-hdr");
+    expect(multiFormatted).not.toContain("cccc");
+
+    // All three overlapping pathological cases combined should complete well under 2 seconds.
+    expect(Date.now() - t0).toBeLessThan(2_000);
   });
 });
