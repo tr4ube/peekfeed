@@ -254,6 +254,85 @@ describe("T3 thread adapter hardening", () => {
     expect(reduced.nextCursor.baseline.has("item-B")).toBe(true);
   });
 
+  test("Bug 2b: readDelta carries unresolved mutable item positions when a partial poll omits the running item", async () => {
+    const itemA = threadItem(10, {
+      itemId: "item-A",
+      type: "assistant_message",
+      status: "running",
+      text: "Still working...",
+    });
+    const itemB = threadItem(11, {
+      itemId: "item-B",
+      type: "user_message",
+      status: "completed",
+      text: "Completed follow-up",
+    });
+
+    let pollCount = 0;
+    const seenAfterPositions: number[] = [];
+    const fetcher: T3ThreadFetcher = async (req) => {
+      pollCount += 1;
+      const after = req.afterPosition ?? -1;
+      seenAfterPositions.push(after);
+      if (pollCount === 1) {
+        // Initial history: A (running, pos 10) and B (completed, pos 11).
+        return {
+          items: [itemA, itemB].filter((i) => i.position > after),
+          hasMore: false,
+          nextPosition: 11,
+        };
+      }
+      if (pollCount === 2) {
+        // Reverse partial poll: omits running item A (pos 10), returns only completed item B (pos 11).
+        return {
+          items: [itemB].filter((i) => i.position > after),
+          hasMore: false,
+          nextPosition: 11,
+        };
+      }
+      // Poll 3+: A finishes at pos 10; B remains at pos 11 unchanged.
+      const items = [
+        { ...itemA, status: "completed", text: "Final completion of A" },
+        itemB,
+      ].filter((i) => i.position > after);
+      return {
+        items,
+        hasMore: false,
+        nextPosition: items.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-reverse-omission",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+
+    const history = await adapter.readHistory(session!);
+    expect(history.map((e) => e.id)).toEqual(["item-A", "item-B"]);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pollCount >= 4 && live.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      // Poll 2 omitted A, yet poll 3 still requested afterPosition=9 so A's completion was fetched,
+      // and poll 4 advanced to 11 once A reached terminal status.
+      expect(seenAfterPositions.slice(0, 4)).toEqual([-1, 9, 9, 11]);
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({ id: "item-A", text: "Final completion of A" });
+    } finally {
+      stop();
+    }
+  });
+
   test("Bug 3: T3IngestState namespaces subagent childId, parentEventId, and parentChildId in unpinned mode", () => {
     const ingest = new T3IngestState();
     const makeSubagentPage = (threadId: string, label: string) => ({
@@ -437,6 +516,123 @@ describe("T3 thread adapter hardening", () => {
       filePath: "src/app.ts",
       changeType: "create",
     });
+  });
+
+  test("Bug 4b: parseItem fails closed on overly long or highly ambiguous diff --git headers", () => {
+    // 1. Overly long diff --git header (exceeds max header length bound) with benign-looking paths.
+    const longSegment = "a".repeat(2500);
+    const overlyLongPatch = [
+      "src/app.ts",
+      `diff --git a/${longSegment}/file.ts b/${longSegment}/file.ts`,
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    // 2. Short but highly ambiguous diff --git header with many " b/" separators.
+    const highlyAmbiguousPatch = [
+      "src/app.ts",
+      `diff --git a/x${" b/x".repeat(25)}`,
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    // 3. Quoted header with excessive token count.
+    const manyTokensPatch = [
+      "src/app.ts",
+      `diff --git "a/ok.ts"${" tok".repeat(40)}`,
+      "@@ -1 +1 @@",
+      "+new",
+    ].join("\n");
+
+    for (const [idx, patch] of [overlyLongPatch, highlyAmbiguousPatch, manyTokensPatch].entries()) {
+      const events = parseT3ThreadItems([
+        threadItem(200 + idx, {
+          type: "file_change",
+          title: "Changed files",
+          text: patch,
+        }),
+      ]);
+      expect(events).toEqual([]);
+    }
+  });
+
+  test("Bug 4c: unified-diff hunk body lines resembling --- / +++ headers do not suppress benign edits, while subsequent blocked headers still drop", () => {
+    // (a) Benign document edit whose hunk body deletes "-- .env" (renders as "--- .env")
+    //     and adds "++ .env" (renders as "+++ .env") must NOT be suppressed.
+    const benignWithHeaderLikeContent = [
+      "docs/guide.md",
+      "diff --git a/docs/guide.md b/docs/guide.md",
+      "--- a/docs/guide.md",
+      "+++ b/docs/guide.md",
+      "@@ -1,3 +1,3 @@",
+      " # Configuration notes",
+      "--- .env",
+      "+++ .env",
+      " End of section",
+    ].join("\n");
+
+    const allowed = parseT3ThreadItems([
+      threadItem(301, {
+        type: "file_change",
+        title: "Docs update",
+        text: benignWithHeaderLikeContent,
+      }),
+    ]);
+    expect(allowed).toHaveLength(1);
+    expect(allowed[0]).toMatchObject({
+      kind: "file_change",
+      filePath: "docs/guide.md",
+      changeType: "modify",
+    });
+
+    // (b1) Genuine blocked --- / +++ file header AFTER a benign hunk (even one with header-like lines) IS blocked.
+    const blockedAfterHunkUnified = [
+      "docs/guide.md",
+      "diff --git a/docs/guide.md b/docs/guide.md",
+      "--- a/docs/guide.md",
+      "+++ b/docs/guide.md",
+      "@@ -1,2 +1,2 @@",
+      "--- .env",
+      "+++ .env",
+      " End",
+      "--- a/.env",
+      "+++ b/.env",
+      "@@ -1 +1 @@",
+      "-OLD=1",
+      "+NEW=2",
+    ].join("\n");
+
+    // (b2) Genuine blocked diff --git header after a hunk IS blocked (including after an early-terminated hunk).
+    const blockedAfterHunkDiffGit = [
+      "docs/guide.md",
+      "diff --git a/docs/guide.md b/docs/guide.md",
+      "--- a/docs/guide.md",
+      "+++ b/docs/guide.md",
+      "@@ -1,50 +1,50 @@",
+      "+++ .env",
+      "diff --git a/.env b/.env",
+      "--- a/.env",
+      "+++ b/.env",
+      "@@ -1 +1 @@",
+      "+SYNTHETIC_SECRET=dummy",
+    ].join("\n");
+
+    for (const [idx, patch] of [blockedAfterHunkUnified, blockedAfterHunkDiffGit].entries()) {
+      const events = parseT3ThreadItems([
+        threadItem(310 + idx, {
+          type: "file_change",
+          title: "Changed files",
+          text: patch,
+        }),
+      ]);
+      expect(events).toEqual([]);
+    }
   });
 });
 
@@ -626,7 +822,7 @@ describe("Antigravity transcript adapter hardening", () => {
     }
   });
 
-  test("Bug 6d: watch honors explicit startOffset and ignores stale handoff after file replacement", async () => {
+  test("Bug 6d: watch honors explicit startOffset, consumes cached handoff, and ignores stale handoff after file replacement", async () => {
     const fixture = createFixture();
     const filePath = join(fixture, "explicit-offset.jsonl");
     const line1 = JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Line one" }) + "\n";
@@ -636,17 +832,39 @@ describe("Antigravity transcript adapter hardening", () => {
     const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
     await adapter.readHistory(desc);
 
-    // Explicit startOffset=0 overrides handoff and replays from byte 0.
+    // Append a second record after readHistory() so a stale handoff would replay it if left cached.
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 2, content: "Line two before explicit watch" }) + "\n",
+    );
+
+    // Explicit startOffset=0 overrides handoff, replays from byte 0, AND consumes the cached handoff.
     const replayed: RawAgentEvent[] = [];
     const stopExplicit = await adapter.watch({ ...desc, startOffset: 0 }, (ev) => replayed.push(ev));
     try {
-      await until(() => replayed.length >= 1);
-      expect(replayed.map((e) => e.id)).toEqual(["agy-1-user"]);
+      await until(() => replayed.length >= 2);
+      expect(replayed.map((e) => e.id)).toEqual(["agy-1-user", "agy-2-user"]);
     } finally {
       stopExplicit();
     }
 
-    // Replacing the file with a new inode invalidates the previous handoff entry.
+    // A later ordinary watch on the SAME inode must start at EOF (not replay from the consumed handoff).
+    const ordinaryLive: RawAgentEvent[] = [];
+    const stopOrdinary = await adapter.watch(desc, (ev) => ordinaryLive.push(ev));
+    try {
+      appendFileSync(
+        filePath,
+        JSON.stringify({ type: "USER_INPUT", step_index: 3, content: "Fresh sentinel record" }) + "\n",
+      );
+      await until(() => ordinaryLive.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(ordinaryLive.map((e) => e.id)).toEqual(["agy-3-user"]);
+    } finally {
+      stopOrdinary();
+    }
+
+    // Repopulate handoff via readHistory, then replace the file with a new inode; stale handoff is ignored.
+    await adapter.readHistory(desc);
     const swappedPath = join(fixture, "swapped.jsonl");
     writeFileSync(
       swappedPath,

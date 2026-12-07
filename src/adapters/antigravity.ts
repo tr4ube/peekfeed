@@ -423,16 +423,18 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const { path, stat } = checkedSource(source, root);
     assertPinnedIdentity(stat, session);
 
-    let handoff: AntigravityHistoryHandoff | undefined;
-    if (session.startOffset === undefined) {
-      const candidate = this.historyHandoffs.get(path);
-      if (candidate) {
-        this.historyHandoffs.delete(path);
-        if (candidate.path === path && candidate.dev === stat.dev && candidate.ino === stat.ino) {
-          handoff = candidate;
-        }
-      }
+    const candidate = this.historyHandoffs.get(path);
+    if (candidate) {
+      this.historyHandoffs.delete(path);
     }
+    const handoff =
+      session.startOffset === undefined &&
+      candidate &&
+      candidate.path === path &&
+      candidate.dev === stat.dev &&
+      candidate.ino === stat.ino
+        ? candidate
+        : undefined;
 
     const parser = handoff?.parser ?? new AntigravitySessionParser();
     const tailer = new JsonlFileTailer(path, {

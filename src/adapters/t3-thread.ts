@@ -58,6 +58,10 @@ export type T3ThreadFetcher = (
 const SHARED_BLOCKLIST = new PathSourceBlocklist();
 const NON_TERMINAL_STATUSES = new Set(["running", "pending", "waiting", "starting", "queued"]);
 const MAX_TEXT_CONTINUATION_PAGES = 32;
+const MAX_DIFF_HEADER_LENGTH = 4096;
+const MAX_DIFF_GIT_SPLIT_CANDIDATES = 16;
+const MAX_DIFF_GIT_TOKENS = 32;
+const HUNK_HEADER_RE = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?:\s|$)/;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -131,67 +135,147 @@ function normalizeDiffHeaderPath(raw: string): string | undefined {
   return stripped && stripped !== "/dev/null" ? stripped : undefined;
 }
 
-function parseDiffGitPaths(rest: string): string[] {
-  const paths: string[] = [];
+function isBlockedDiffGitHeader(rest: string): boolean {
+  if (rest.length > MAX_DIFF_HEADER_LENGTH) {
+    return true;
+  }
   const trimmed = rest.trim();
-  if (!trimmed) return paths;
+  if (!trimmed) return false;
 
   if (trimmed.includes('"')) {
+    let tokenCount = 0;
     const tokenRe = /"(?:\\.|[^"\\])*"|\S+/g;
     for (const match of trimmed.matchAll(tokenRe)) {
-      const norm = normalizeDiffHeaderPath(match[0]);
-      if (norm) paths.push(norm);
+      tokenCount += 1;
+      if (tokenCount > MAX_DIFF_GIT_TOKENS) {
+        return true;
+      }
+      const token = match[0];
+      if (token.startsWith('"') && (token.length < 2 || !token.endsWith('"'))) {
+        return true;
+      }
+      const norm = normalizeDiffHeaderPath(token);
+      if (norm && SHARED_BLOCKLIST.isBlockedPath(norm)) {
+        return true;
+      }
     }
-    return paths;
+    return false;
   }
 
   if (trimmed.startsWith("a/")) {
-    let idx = trimmed.indexOf(" b/", 2);
-    if (idx !== -1) {
+    const firstIdx = trimmed.indexOf(" b/", 2);
+    if (firstIdx !== -1) {
+      const splitIndices: number[] = [];
+      let idx = firstIdx;
       while (idx !== -1) {
-        const left = normalizeDiffHeaderPath(trimmed.slice(0, idx));
-        const right = normalizeDiffHeaderPath(trimmed.slice(idx + 1));
-        if (left) paths.push(left);
-        if (right) paths.push(right);
+        splitIndices.push(idx);
+        if (splitIndices.length > MAX_DIFF_GIT_SPLIT_CANDIDATES) {
+          return true;
+        }
         idx = trimmed.indexOf(" b/", idx + 3);
       }
-      return paths;
+      for (const splitIdx of splitIndices) {
+        const left = normalizeDiffHeaderPath(trimmed.slice(0, splitIdx));
+        if (left && SHARED_BLOCKLIST.isBlockedPath(left)) return true;
+        const right = normalizeDiffHeaderPath(trimmed.slice(splitIdx + 1));
+        if (right && SHARED_BLOCKLIST.isBlockedPath(right)) return true;
+      }
+      return false;
     }
   }
 
-  for (const part of trimmed.split(/\s+/)) {
-    const norm = normalizeDiffHeaderPath(part);
-    if (norm) paths.push(norm);
+  let tokenCount = 0;
+  for (const match of trimmed.matchAll(/\S+/g)) {
+    tokenCount += 1;
+    if (tokenCount > MAX_DIFF_GIT_TOKENS) {
+      return true;
+    }
+    const norm = normalizeDiffHeaderPath(match[0]);
+    if (norm && SHARED_BLOCKLIST.isBlockedPath(norm)) {
+      return true;
+    }
   }
-  return paths;
+  return false;
 }
 
-function extractDiffHeaderPaths(text: string): string[] {
-  const paths: string[] = [];
+function hasBlockedDiffHeader(text: string): boolean {
+  let oldRemaining = 0;
+  let newRemaining = 0;
+
   for (const line of text.split(/\r?\n/)) {
+    if (oldRemaining > 0 || newRemaining > 0) {
+      const prefix = line[0];
+      if (prefix === " " || line.length === 0) {
+        if (oldRemaining > 0 && newRemaining > 0) {
+          oldRemaining -= 1;
+          newRemaining -= 1;
+          continue;
+        }
+      } else if (prefix === "-") {
+        if (oldRemaining > 0) {
+          oldRemaining -= 1;
+          continue;
+        }
+      } else if (prefix === "+") {
+        if (newRemaining > 0) {
+          newRemaining -= 1;
+          continue;
+        }
+      } else if (prefix === "\\") {
+        continue;
+      }
+      // Line cannot belong to the active hunk; exit hunk and inspect it as a header line.
+      oldRemaining = 0;
+      newRemaining = 0;
+    }
+
+    const hunkMatch = HUNK_HEADER_RE.exec(line);
+    if (hunkMatch) {
+      oldRemaining = hunkMatch[1] === undefined ? 1 : Number(hunkMatch[1]);
+      newRemaining = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
+      continue;
+    }
+
     if (line.startsWith("diff --git ")) {
-      paths.push(...parseDiffGitPaths(line.slice("diff --git ".length)));
+      if (isBlockedDiffGitHeader(line.slice("diff --git ".length))) {
+        return true;
+      }
       continue;
     }
     if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+      if (line.length > MAX_DIFF_HEADER_LENGTH) {
+        return true;
+      }
       const rawPath = line.slice(4).split("\t", 1)[0]?.trim() ?? "";
       const norm = normalizeDiffHeaderPath(rawPath);
-      if (norm) paths.push(norm);
+      if (norm && SHARED_BLOCKLIST.isBlockedPath(norm)) {
+        return true;
+      }
       continue;
     }
     if (line.startsWith("rename from ") || line.startsWith("rename to ")) {
+      if (line.length > MAX_DIFF_HEADER_LENGTH) {
+        return true;
+      }
       const rawPath = line.slice(line.indexOf(" ", 7) + 1).trim();
       const norm = normalizeDiffHeaderPath(rawPath);
-      if (norm) paths.push(norm);
+      if (norm && SHARED_BLOCKLIST.isBlockedPath(norm)) {
+        return true;
+      }
       continue;
     }
     if (line.startsWith("copy from ") || line.startsWith("copy to ")) {
+      if (line.length > MAX_DIFF_HEADER_LENGTH) {
+        return true;
+      }
       const rawPath = line.slice(line.indexOf(" ", 5) + 1).trim();
       const norm = normalizeDiffHeaderPath(rawPath);
-      if (norm) paths.push(norm);
+      if (norm && SHARED_BLOCKLIST.isBlockedPath(norm)) {
+        return true;
+      }
     }
   }
-  return paths;
+  return false;
 }
 
 function referencesBlockedArtifact(values: readonly unknown[]): boolean {
@@ -285,7 +369,7 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
       if (
         !filePath ||
         referencesBlockedArtifact([filePath, item.title]) ||
-        extractDiffHeaderPaths(text).some((headerPath) => SHARED_BLOCKLIST.isBlockedPath(headerPath))
+        hasBlockedDiffHeader(text)
       ) {
         return;
       }
@@ -425,6 +509,7 @@ export interface T3DeltaCursor {
   afterPosition: number;
   baseline: Map<string, string>;
   positions?: Map<string, number>;
+  mutablePositions?: Map<string, number>;
 }
 
 interface T3DeltaOptions {
@@ -731,9 +816,9 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const updates: ThreadDelta["updates"] = new Map();
     const baseline = new Map(cursor?.baseline);
     const positions = new Map(cursor?.positions);
+    const mutablePositions = new Map(cursor?.mutablePositions);
     let afterPosition = cursor?.afterPosition ?? -1;
     let highWaterMark = afterPosition;
-    let firstMutablePosition = Infinity;
 
     while (true) {
       if (signal?.aborted) throw new Error("T3 thread read aborted");
@@ -742,32 +827,49 @@ export class T3ThreadAdapter implements PublisherAdapter {
 
       const items: T3ThreadItem[] = [];
       for (const item of page.items) {
+        positions.delete(item.itemId);
         positions.set(item.itemId, item.position);
+        if (isMutableItem(item)) {
+          mutablePositions.delete(item.itemId);
+          mutablePositions.set(item.itemId, item.position);
+        } else {
+          mutablePositions.delete(item.itemId);
+        }
         items.push(isMutableItem(item) ? item : await this.hydrateTruncatedText(item, signal));
       }
       const delta = collectPageDelta({ ...page, items }, baseline, afterPosition, threadId, Date.now());
       highWaterMark = Math.max(highWaterMark, delta.highWaterMark);
-      firstMutablePosition = Math.min(firstMutablePosition, delta.firstMutablePosition);
       for (const update of delta.updates) {
         updates.set(update.event.id, update);
+        baseline.delete(update.event.id);
         baseline.set(update.event.id, update.revision);
       }
 
       if (!page.hasMore) {
+        trimMapToMax(mutablePositions, MAX_TRACKED_ITEMS_PER_THREAD);
+        let firstMutablePosition = Infinity;
+        for (const pos of mutablePositions.values()) {
+          firstMutablePosition = Math.min(firstMutablePosition, pos);
+        }
         const nextAfterPosition = Math.min(highWaterMark, firstMutablePosition - 1);
         // Keep revisions and positions for items that the next poll can see again.
         for (const id of baseline.keys()) {
-          if ((positions.get(id) ?? -1) <= nextAfterPosition) {
+          if ((positions.get(id) ?? -1) <= nextAfterPosition && !mutablePositions.has(id)) {
             baseline.delete(id);
             positions.delete(id);
           }
         }
         for (const id of positions.keys()) {
-          if ((positions.get(id) ?? -1) <= nextAfterPosition) {
+          if ((positions.get(id) ?? -1) <= nextAfterPosition && !mutablePositions.has(id)) {
             positions.delete(id);
           }
         }
-        return { cursor: { afterPosition: nextAfterPosition, baseline, positions }, updates };
+        trimMapToMax(baseline, MAX_TRACKED_ITEMS_PER_THREAD);
+        trimMapToMax(positions, MAX_TRACKED_ITEMS_PER_THREAD);
+        return {
+          cursor: { afterPosition: nextAfterPosition, baseline, positions, mutablePositions },
+          updates,
+        };
       }
       if (page.nextPosition === null || page.nextPosition <= afterPosition) {
         throw new Error("T3 thread pagination cursor did not advance");
