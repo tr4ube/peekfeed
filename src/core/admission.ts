@@ -65,7 +65,7 @@ function truncateString(value: string, maxLength: number): string {
   if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
     end -= 1;
   }
-  return detachString(value.slice(0, end));
+  return value.slice(0, end);
 }
 
 function normalizeBoundedString(value: unknown, maxLength: number): string | undefined {
@@ -76,15 +76,11 @@ function normalizeBoundedString(value: unknown, maxLength: number): string | und
   if (trimmed.length === 0) {
     return undefined;
   }
-  const truncated = truncateString(trimmed, maxLength);
-  const bounded = truncated.trimEnd();
+  const bounded = truncateString(trimmed, maxLength).trimEnd();
   if (bounded.length === 0) {
     return undefined;
   }
-  if (value.length > maxLength && trimmed.length <= maxLength) {
-    return detachString(bounded);
-  }
-  return bounded;
+  return detachString(bounded);
 }
 
 export class AdmissionController {
@@ -274,7 +270,11 @@ export class AdmissionController {
     this.guests.delete(oldestId);
     if (this.evictionListeners.size > 0) {
       for (const listener of Array.from(this.evictionListeners)) {
-        listener({ ...evicted });
+        try {
+          listener({ ...evicted });
+        } catch {
+          // Isolate listener errors so every eviction subscriber runs and admission completes cleanly.
+        }
       }
     }
     return true;

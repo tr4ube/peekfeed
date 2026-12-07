@@ -301,6 +301,200 @@ describe("AdmissionController hardening", () => {
         await sidecar.close();
       }
     });
+
+    test("isolates throwing eviction subscribers registered before sidecar.start() so knocks succeed and tokens are cleaned up", async () => {
+      const maxGuests = 3;
+      let now = 1_000;
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "sess-throwing-eviction-listener" },
+        admissionMode: "manual",
+        maxGuests,
+        clock: () => now++,
+      });
+
+      const throwingCalls: string[] = [];
+      const trailingCalls: string[] = [];
+      session.subscribeGuestEvicted((guest) => {
+        throwingCalls.push(guest.guestId);
+        throw new Error(`simulated subscriber failure for ${guest.guestId}`);
+      });
+
+      const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+      const { localUrl } = await sidecar.start();
+      const unsubscribeTrailing = session.subscribeGuestEvicted((guest) => {
+        trailingCalls.push(guest.guestId);
+      });
+
+      try {
+        const knock = async (guestName: string) => {
+          const res = await fetch(`${localUrl}/api/knock`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ guestName }),
+          });
+          expect(res.status).toBe(201);
+          return (await res.json()) as { guestId: string; guestToken: string; state: string };
+        };
+
+        const hostAction = async (guestId: string, action: "approve" | "deny", reason?: string) => {
+          const res = await fetch(`${localUrl}/api/host/guests/${encodeURIComponent(guestId)}/${action}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${sidecar.hostToken}`,
+            },
+            body: JSON.stringify(reason ? { reason } : {}),
+          });
+          expect(res.status).toBe(200);
+        };
+
+        const approved = await knock("ApprovedPartner");
+        await hostAction(approved.guestId, "approve");
+
+        const deniedFirst = await knock("DeniedFirst");
+        await hostAction(deniedFirst.guestId, "deny", "first");
+
+        const deniedSecond = await knock("DeniedSecond");
+        await hostAction(deniedSecond.guestId, "deny", "second");
+
+        // 4th knock triggers eviction of deniedFirst despite the throwing subscriber registered first
+        const replacement = await knock("Replacement");
+        expect(replacement.state).toBe("pending");
+
+        expect(throwingCalls).toEqual([deniedFirst.guestId]);
+        expect(trailingCalls).toEqual([deniedFirst.guestId]);
+
+        const maps = sidecar as unknown as {
+          tokenToGuestId: Map<string, string>;
+          guestIdToToken: Map<string, string>;
+        };
+        expect(maps.tokenToGuestId.has(deniedFirst.guestToken)).toBe(false);
+        expect(maps.guestIdToToken.has(deniedFirst.guestId)).toBe(false);
+        expect(maps.tokenToGuestId.size).toBe(maxGuests);
+        expect(maps.guestIdToToken.size).toBe(maxGuests);
+
+        const evictedKnockStatus = await fetch(
+          `${localUrl}/api/knock/${encodeURIComponent(deniedFirst.guestId)}/status`,
+          { headers: { Authorization: `Bearer ${deniedFirst.guestToken}` } },
+        );
+        expect(evictedKnockStatus.status).toBe(403);
+        const evictedKnockBody = (await evictedKnockStatus.json()) as { error: string };
+        expect(evictedKnockBody.error).toBe("Invalid guest token");
+
+        const evictedStreamStatus = await fetch(`${localUrl}/api/stream/status`, {
+          headers: { Authorization: `Bearer ${deniedFirst.guestToken}` },
+        });
+        expect(evictedStreamStatus.status).toBe(403);
+
+        const approvedStreamRes = await fetch(`${localUrl}/api/stream/status`, {
+          headers: { Authorization: `Bearer ${approved.guestToken}` },
+        });
+        expect(approvedStreamRes.status).toBe(200);
+      } finally {
+        unsubscribeTrailing();
+        await sidecar.close();
+      }
+    });
+
+    test("restarting a sidecar reconciles and purges tokens for guests evicted while closed", async () => {
+      const maxGuests = 3;
+      let now = 2_000;
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "sess-sidecar-restart-reconcile" },
+        admissionMode: "manual",
+        maxGuests,
+        clock: () => now++,
+      });
+      const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+      const firstStart = await sidecar.start();
+
+      try {
+        const knockAt = async (baseUrl: string, guestName: string) => {
+          const res = await fetch(`${baseUrl}/api/knock`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ guestName }),
+          });
+          expect(res.status).toBe(201);
+          return (await res.json()) as { guestId: string; guestToken: string; state: string };
+        };
+
+        const hostActionAt = async (
+          baseUrl: string,
+          guestId: string,
+          action: "approve" | "deny",
+          reason?: string,
+        ) => {
+          const res = await fetch(`${baseUrl}/api/host/guests/${encodeURIComponent(guestId)}/${action}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${sidecar.hostToken}`,
+            },
+            body: JSON.stringify(reason ? { reason } : {}),
+          });
+          expect(res.status).toBe(200);
+        };
+
+        // 1. Knock + approve guest A, knock + deny guest B while sidecar is running
+        const guestA = await knockAt(firstStart.localUrl, "GuestA");
+        await hostActionAt(firstStart.localUrl, guestA.guestId, "approve");
+
+        const guestB = await knockAt(firstStart.localUrl, "GuestB");
+        await hostActionAt(firstStart.localUrl, guestB.guestId, "deny", "denied_before_close");
+
+        // 2. Close sidecar (unsubscribes from eviction notifications)
+        await sidecar.close();
+
+        // 3. Drive turnover directly on session so guest B is evicted while guest A remains approved
+        for (let i = 0; i < maxGuests; i++) {
+          const transient = session.knock({ guestName: `DirectSession-${i}` });
+          session.denyGuest(transient.guestId, `direct_${i}`);
+        }
+        expect(session.listAllGuests().some((g) => g.guestId === guestA.guestId)).toBe(true);
+        expect(session.listAllGuests().some((g) => g.guestId === guestB.guestId)).toBe(false);
+
+        // 4. Restart sidecar -> stale token for evicted guest B must be reconciled and purged
+        const restarted = await sidecar.start();
+
+        const maps = sidecar as unknown as {
+          tokenToGuestId: Map<string, string>;
+          guestIdToToken: Map<string, string>;
+        };
+        expect(maps.tokenToGuestId.has(guestB.guestToken)).toBe(false);
+        expect(maps.guestIdToToken.has(guestB.guestId)).toBe(false);
+        expect(maps.tokenToGuestId.has(guestA.guestToken)).toBe(true);
+        expect(maps.guestIdToToken.has(guestA.guestId)).toBe(true);
+
+        const guestBKnockStatus = await fetch(
+          `${restarted.localUrl}/api/knock/${encodeURIComponent(guestB.guestId)}/status`,
+          { headers: { Authorization: `Bearer ${guestB.guestToken}` } },
+        );
+        expect(guestBKnockStatus.status).toBe(403);
+        const guestBKnockBody = (await guestBKnockStatus.json()) as { error: string };
+        expect(guestBKnockBody.error).toBe("Invalid guest token");
+
+        const guestBStreamStatus = await fetch(`${restarted.localUrl}/api/stream/status`, {
+          headers: { Authorization: `Bearer ${guestB.guestToken}` },
+        });
+        expect(guestBStreamStatus.status).toBe(403);
+
+        const guestAStreamStatus = await fetch(`${restarted.localUrl}/api/stream/status`, {
+          headers: { Authorization: `Bearer ${guestA.guestToken}` },
+        });
+        expect(guestAStreamStatus.status).toBe(200);
+
+        const guestAKnockStatus = await fetch(
+          `${restarted.localUrl}/api/knock/${encodeURIComponent(guestA.guestId)}/status`,
+          { headers: { Authorization: `Bearer ${guestA.guestToken}` } },
+        );
+        expect(guestAKnockStatus.status).toBe(200);
+        const guestAKnockBody = (await guestAKnockStatus.json()) as { state: string };
+        expect(guestAKnockBody.state).toBe("approved");
+      } finally {
+        await sidecar.close();
+      }
+    });
   });
 
   describe("input bounds and runtime type safety", () => {
@@ -437,6 +631,54 @@ describe("AdmissionController hardening", () => {
         denied.reason!,
       ]) {
         expect(jscDescribe(value)).not.toContain("(rope)");
+      }
+    });
+
+    test("detaches already-short slices extracted from huge parent strings", () => {
+      const controller = new AdmissionController(() => 4_600);
+      const makeShortSlice = (expected: string): string => {
+        const prefixLen = 512 * 1024;
+        const huge =
+          Buffer.alloc(prefixLen, 0x61).toString("latin1") +
+          expected +
+          Buffer.alloc(prefixLen, 0x62).toString("latin1");
+        const flat = `${huge}`.replace(/^./, "z");
+        return flat.slice(prefixLen, prefixLen + expected.length);
+      };
+
+      const expectedName = "short-slice-guest-name-from-huge-parent!";
+      const expectedAgent = "short-slice-agent-name-from-huge-parent!";
+      const expectedNote = "short-slice-note-from-huge-parent-body!!";
+      const expectedReason = "short-slice-reason-from-huge-parent-msg!";
+
+      const nameSlice = makeShortSlice(expectedName);
+      const agentSlice = makeShortSlice(expectedAgent);
+      const noteSlice = makeShortSlice(expectedNote);
+      const reasonSlice = makeShortSlice(expectedReason);
+
+      // Confirm inputs are already within bounds before normalization
+      expect(nameSlice.length).toBeLessThan(MAX_GUEST_NAME_LENGTH);
+      expect(agentSlice.length).toBeLessThan(MAX_AGENT_NAME_LENGTH);
+      expect(noteSlice.length).toBeLessThan(MAX_NOTE_LENGTH);
+      expect(reasonSlice.length).toBeLessThan(MAX_REASON_LENGTH);
+
+      const guest = controller.knock({
+        guestName: nameSlice,
+        agentName: agentSlice,
+        note: noteSlice,
+      });
+      const denied = controller.deny(guest.guestId, reasonSlice);
+
+      expect(guest.guestName).toBe(expectedName);
+      expect(guest.agentName).toBe(expectedAgent);
+      expect(guest.note).toBe(expectedNote);
+      expect(denied.reason).toBe(expectedReason);
+
+      for (const value of [guest.guestName, guest.agentName!, guest.note!, denied.reason!]) {
+        const description = jscDescribe(value);
+        expect(description).not.toContain("(rope)");
+        expect(description).not.toContain("(unresolved)");
+        expect(description).not.toContain("(substring)");
       }
     });
   });

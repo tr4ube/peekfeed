@@ -453,8 +453,28 @@ export class PeekfeedSidecarServer {
         this.tokenToGuestId.delete(token);
       }
     });
+    this.reconcileGuestTokens();
 
     return { port: this.boundPort, localUrl: this.localUrl, hostUiUrl: this.hostUiUrl };
+  }
+
+  private reconcileGuestTokens(): void {
+    if (this.guestIdToToken.size === 0 && this.tokenToGuestId.size === 0) {
+      return;
+    }
+    const activeGuestIds = new Set(this.session.listAllGuests().map((g) => g.guestId));
+    for (const [guestId, token] of Array.from(this.guestIdToToken.entries())) {
+      if (!activeGuestIds.has(guestId)) {
+        this.guestIdToToken.delete(guestId);
+        this.tokenToGuestId.delete(token);
+      }
+    }
+    for (const [token, guestId] of Array.from(this.tokenToGuestId.entries())) {
+      if (!activeGuestIds.has(guestId)) {
+        this.tokenToGuestId.delete(token);
+        this.guestIdToToken.delete(guestId);
+      }
+    }
   }
 
   async close(): Promise<void> {
