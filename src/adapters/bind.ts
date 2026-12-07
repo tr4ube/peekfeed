@@ -384,7 +384,8 @@ const FAILED_TOOL_STATUS_RE = /^(?:error|denied|rejected|aborted|cancelled|cance
 const COMPLETED_TOOL_STATUS_RE = /^(?:done|completed|succeeded|ok)$/i;
 const CODEX_NON_ZERO_EXIT_BANNER_RE =
   /^(?:Process exited with code|Command exited with code|Exit code:)\s*(?!0(?:\.|\s|$))-?\d+/im;
-const CODEX_DENIAL_TEXT_RE = /\b(?:rejected|denied|aborted|cancelled|canceled|permission denied|not approved)\b/i;
+const CODEX_DENIAL_TEXT_RE =
+  /\b(?:rejected|denied|aborted|cancelled|canceled|permission denied|not approved|(?:doesn't|does not) want to proceed)\b/i;
 
 function nonEmptyTrimmedString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -629,6 +630,171 @@ function extractAntigravityResponseObjects(record: JsonObject): AntigravityRespo
   return out;
 }
 
+const ANTIGRAVITY_OUTPUT_FIELDS = [
+  "output",
+  "stdout",
+  "rawStdout",
+  "aggregated_output",
+  "formatted_output",
+  "content",
+  "text",
+  "result",
+] as const;
+
+const ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS = [
+  ...ANTIGRAVITY_OUTPUT_FIELDS,
+  "response",
+  "payload",
+] as const;
+
+const ANTIGRAVITY_DIRECT_OUTPUT_FIELDS = new Set<string>([
+  "output",
+  "stdout",
+  "rawStdout",
+  "aggregated_output",
+  "formatted_output",
+]);
+
+function isAntigravityNestedOrTypedResponse(obj: JsonObject): boolean {
+  for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
+    if (asObject(obj[key]) !== undefined) return true;
+  }
+  const typeLower = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "";
+  return ANTIGRAVITY_RESPONSE_TYPES.has(typeLower);
+}
+
+function hasNonEmptyStderr(container: JsonObject): boolean {
+  const meta = asObject(container.metadata);
+  for (const target of meta ? [container, meta] : [container]) {
+    for (const s of [target.stderr, target.rawStderr]) {
+      if (typeof s === "string" ? s.trim().length > 0 : (extractTextContent(s)?.trim().length ?? 0) > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function valueHasFailureBanner(
+  value: unknown,
+  options: { skipObjects?: ReadonlySet<JsonObject>; skipAntigravityResponseItems?: boolean } = {},
+): boolean {
+  if (typeof value === "string") {
+    return value.trim().length > 0 && textHasCodexFailureBanner(value);
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") {
+        if (item.trim().length > 0 && textHasCodexFailureBanner(item)) return true;
+        continue;
+      }
+      const obj = asObject(item);
+      if (!obj) continue;
+      if (options.skipObjects?.has(obj)) continue;
+      if (options.skipAntigravityResponseItems && isAntigravityNestedOrTypedResponse(obj)) continue;
+      if (obj.type === "error" || hasExplicitErrorField(obj) || inspectExitCode(obj) === "nonzero") {
+        return true;
+      }
+      if (typeof obj.text === "string" && obj.text.trim().length > 0 && textHasCodexFailureBanner(obj.text)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+const MAX_NESTED_CONTAINER_DEPTH = 8;
+const NESTED_RESULT_OBJECT_FIELDS = ["output", "result", "response", "payload"] as const;
+const DIRECT_OUTPUT_OBJECT_FIELDS = [
+  "aggregated_output",
+  "formatted_output",
+  "stdout",
+  "rawStdout",
+  "content",
+  "text",
+] as const;
+
+interface CollectedContainers {
+  readonly containers: JsonObject[];
+  readonly depthExceeded: boolean;
+}
+
+function collectNestedContainers(
+  roots: readonly (JsonObject | undefined)[],
+  jsonFields: readonly string[] = NESTED_RESULT_OBJECT_FIELDS,
+  directObjectFields: readonly string[] = DIRECT_OUTPUT_OBJECT_FIELDS,
+  maxDepth: number = MAX_NESTED_CONTAINER_DEPTH,
+): CollectedContainers {
+  const containers: JsonObject[] = [];
+  const seen = new Set<JsonObject>();
+  const queue: Array<{ obj: JsonObject; depth: number }> = [];
+  let depthExceeded = false;
+
+  for (const root of roots) {
+    if (!root || seen.has(root)) continue;
+    seen.add(root);
+    queue.push({ obj: root, depth: 0 });
+  }
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const { obj, depth } = queue[i]!;
+    containers.push(obj);
+    for (const field of jsonFields) {
+      const nested = tryParseJsonObject(obj[field]);
+      if (!nested || seen.has(nested)) continue;
+      if (depth >= maxDepth) {
+        depthExceeded = true;
+        continue;
+      }
+      seen.add(nested);
+      queue.push({ obj: nested, depth: depth + 1 });
+    }
+    for (const field of directObjectFields) {
+      const nested = asObject(obj[field]);
+      if (!nested || seen.has(nested)) continue;
+      if (depth >= maxDepth) {
+        depthExceeded = true;
+        continue;
+      }
+      seen.add(nested);
+      queue.push({ obj: nested, depth: depth + 1 });
+    }
+  }
+
+  return { containers, depthExceeded };
+}
+
+function inspectNestedAntigravityObject(
+  obj: JsonObject,
+): "denied" | "nonfinal" | "ok" {
+  const { containers, depthExceeded } = collectNestedContainers([obj]);
+  if (depthExceeded) return "denied";
+  let hasNonFinal = false;
+  for (const container of containers) {
+    if (
+      hasExplicitErrorField(container) ||
+      inspectExitCode(container) === "nonzero" ||
+      hasNonEmptyStderr(container)
+    ) {
+      return "denied";
+    }
+    for (const field of ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(container, field) || container[field] === undefined) continue;
+      const raw = container[field];
+      if ((NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(field) && tryParseJsonObject(raw) !== undefined) {
+        continue;
+      }
+      if (asObject(raw) !== undefined) continue;
+      if (valueHasFailureBanner(raw)) return "denied";
+    }
+    if (hasNonCompletedStatus(container)) {
+      hasNonFinal = true;
+    }
+  }
+  return hasNonFinal ? "nonfinal" : "ok";
+}
+
 function evaluateAntigravityToolResponse(
   resp: JsonObject,
   nonce: string,
@@ -671,36 +837,124 @@ function evaluateAntigravityToolResponse(
   const outerExit = inspectExitCode(resp);
   const innerExit = inner ? inspectExitCode(inner) : "absent";
   const allContainers: JsonObject[] = [...ancestors, resp, ...(inner ? [inner] : [])];
+  const containerSet = new Set<JsonObject>(allContainers);
 
   for (const container of allContainers) {
-    if (hasExplicitErrorField(container) || inspectExitCode(container) === "nonzero") {
+    if (
+      hasExplicitErrorField(container) ||
+      inspectExitCode(container) === "nonzero" ||
+      hasNonEmptyStderr(container)
+    ) {
       return { callId, verdict: "denied" };
     }
-    for (const s of [container.stderr, container.rawStderr]) {
-      if (typeof s === "string" && s.trim().length > 0) {
+  }
+
+  // Inspect output/text fields on ancestor envelopes so an outer TOOL_RESPONSE (or other ancestor)
+  // carrying a denial/error in `output`/`stdout`/`content`/`text`/`result` is preserved even when
+  // its nested response contains a clean nonce for the same call.
+  let ancestorNonFinal = false;
+  let ancestorOutputConflict = false;
+  for (const ancestor of ancestors) {
+    const ancestorType = typeof ancestor.type === "string" ? ancestor.type.trim().toLowerCase() : "";
+    const isAncestorResponseEnvelope = ANTIGRAVITY_RESPONSE_TYPES.has(ancestorType);
+    for (const field of ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(ancestor, field) || ancestor[field] === undefined) continue;
+      const raw = ancestor[field];
+      const rawObj = asObject(raw);
+      if (rawObj && containerSet.has(rawObj)) continue;
+      const parsed = tryParseJsonObject(raw);
+      if (parsed) {
+        if (field === "content" && Array.isArray(parsed.parts)) continue;
+        const nestedVerdict = inspectNestedAntigravityObject(parsed);
+        if (nestedVerdict === "denied") {
+          return { callId, verdict: "denied" };
+        }
+        if (nestedVerdict === "nonfinal") {
+          ancestorNonFinal = true;
+        }
+        if (ANTIGRAVITY_DIRECT_OUTPUT_FIELDS.has(field) || isAncestorResponseEnvelope) {
+          ancestorOutputConflict = true;
+        }
+        continue;
+      }
+      if (
+        valueHasFailureBanner(raw, {
+          skipObjects: containerSet,
+          skipAntigravityResponseItems: true,
+        })
+      ) {
         return { callId, verdict: "denied" };
+      }
+      if (ANTIGRAVITY_DIRECT_OUTPUT_FIELDS.has(field) || isAncestorResponseEnvelope) {
+        if (Array.isArray(raw)) {
+          for (const item of raw) {
+            if (typeof item === "string") {
+              if (item.trim().length > 0 && !outputIsCleanAntigravityBindNonce(item, nonce)) {
+                ancestorOutputConflict = true;
+              }
+              continue;
+            }
+            const itemObj = asObject(item);
+            if (!itemObj) {
+              ancestorOutputConflict = true;
+              continue;
+            }
+            if (containerSet.has(itemObj) || isAntigravityNestedOrTypedResponse(itemObj)) continue;
+            if (
+              typeof itemObj.text !== "string" ||
+              (itemObj.text.trim().length > 0 && !outputIsCleanAntigravityBindNonce(itemObj.text, nonce))
+            ) {
+              ancestorOutputConflict = true;
+            }
+          }
+        } else {
+          const text = extractTextContent(raw);
+          if (text === undefined || (text.trim().length > 0 && !outputIsCleanAntigravityBindNonce(text, nonce))) {
+            ancestorOutputConflict = true;
+          }
+        }
       }
     }
   }
 
   const outputCandidates: unknown[] = [];
   for (const container of inner ? [inner, resp] : [resp]) {
-    for (const field of ["output", "stdout", "rawStdout", "content", "text", "result"]) {
+    for (const field of ANTIGRAVITY_OUTPUT_FIELDS) {
       if (Object.prototype.hasOwnProperty.call(container, field) && container[field] !== undefined) {
         if (container === resp && field === "result" && container[field] === inner) continue;
         outputCandidates.push(container[field]);
+      }
+    }
+    if (container === resp) {
+      for (const extraField of ["response", "payload"] as const) {
+        const extraVal = container[extraField];
+        if (extraVal !== undefined && extraVal !== inner) {
+          outputCandidates.push(extraVal);
+        }
       }
     }
   }
 
   let allOutputsClean = outputCandidates.length > 0;
   for (const raw of outputCandidates) {
+    const parsed = tryParseJsonObject(raw);
+    if (parsed) {
+      const nestedVerdict = inspectNestedAntigravityObject(parsed);
+      if (nestedVerdict === "denied") {
+        return { callId, verdict: "denied" };
+      }
+      allOutputsClean = false;
+      continue;
+    }
+    if (valueHasFailureBanner(raw)) {
+      return { callId, verdict: "denied" };
+    }
     const text = extractTextContent(raw);
     if (text === undefined) {
       allOutputsClean = false;
       continue;
     }
-    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) {
+    if (textHasCodexFailureBanner(text)) {
       return { callId, verdict: "denied" };
     }
     if (!outputIsCleanAntigravityBindNonce(text, nonce)) {
@@ -708,7 +962,11 @@ function evaluateAntigravityToolResponse(
     }
   }
 
-  if (allContainers.some((container) => hasNonCompletedStatus(container))) {
+  if (ancestorNonFinal || allContainers.some((container) => hasNonCompletedStatus(container))) {
+    return { callId, verdict: "none" };
+  }
+
+  if (ancestorOutputConflict) {
     return { callId, verdict: "none" };
   }
 
@@ -740,6 +998,13 @@ const CODEX_OUTPUT_FIELDS = [
   "output",
   "result",
 ] as const;
+const CODEX_FAILURE_TEXT_FIELDS = [
+  ...CODEX_OUTPUT_FIELDS,
+  "response",
+  "payload",
+  "content",
+  "text",
+] as const;
 
 function tryParseJsonObject(value: unknown): JsonObject | undefined {
   const direct = asObject(value);
@@ -761,23 +1026,12 @@ function textHasCodexFailureBanner(text: string): boolean {
   return CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text);
 }
 
-function collectCodexContainers(record: JsonObject | undefined, payload: JsonObject): JsonObject[] {
-  const containers: JsonObject[] = [];
-  const seen = new Set<JsonObject>();
-  const add = (obj: JsonObject | undefined) => {
-    if (!obj || seen.has(obj)) return;
-    seen.add(obj);
-    containers.push(obj);
-  };
-  add(record);
-  add(payload);
-  for (const base of [record, payload]) {
-    if (!base) continue;
-    for (const field of ["output", "result"] as const) {
-      add(tryParseJsonObject(base[field]));
-    }
-  }
-  return containers;
+function collectCodexContainers(record: JsonObject | undefined, payload: JsonObject): CollectedContainers {
+  return collectNestedContainers(
+    [record, payload],
+    NESTED_RESULT_OBJECT_FIELDS,
+    DIRECT_OUTPUT_OBJECT_FIELDS,
+  );
 }
 
 function codexContainersHaveFailure(containers: readonly JsonObject[]): boolean {
@@ -788,21 +1042,24 @@ function codexContainersHaveFailure(containers: readonly JsonObject[]): boolean 
     const meta = asObject(container.metadata);
     for (const target of meta ? [container, meta] : [container]) {
       for (const field of CODEX_STDERR_FIELDS) {
-        const text = extractTextContent(target[field]);
-        if (text !== undefined && text.trim().length > 0 && textHasCodexFailureBanner(text)) {
+        if (valueHasFailureBanner(target[field])) {
           return true;
         }
       }
     }
-    for (const field of CODEX_OUTPUT_FIELDS) {
+    for (const field of CODEX_FAILURE_TEXT_FIELDS) {
       const raw = container[field];
-      // When output/result is a JSON-encoded object, its parsed object is already in `containers`
-      // and inspected structurally (avoiding false positives on benign keys like `"denied":false`).
-      if ((field === "output" || field === "result") && tryParseJsonObject(raw) !== undefined) {
+      if (raw === undefined) continue;
+      // When output/result is an object or JSON-encoded object, collectCodexContainers has already
+      // recursively collected it into `containers` (or set `depthExceeded = true` to fail closed),
+      // so inspecting it structurally avoids false positives on benign keys like `"denied":false`.
+      if ((NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(field) && tryParseJsonObject(raw) !== undefined) {
         continue;
       }
-      const text = extractTextContent(raw);
-      if (text !== undefined && text.trim().length > 0 && textHasCodexFailureBanner(text)) {
+      if (asObject(raw) !== undefined) {
+        continue;
+      }
+      if (valueHasFailureBanner(raw)) {
         return true;
       }
     }
@@ -817,9 +1074,9 @@ function evaluateCodexCallOutput(
 ): "confirmed" | "denied" | "none" {
   const rawOutput = payload.output;
   const parsedObj = tryParseJsonObject(rawOutput);
-  const containers = collectCodexContainers(record, payload);
+  const { containers, depthExceeded } = collectCodexContainers(record, payload);
 
-  if (codexContainersHaveFailure(containers)) {
+  if (depthExceeded || codexContainersHaveFailure(containers)) {
     return "denied";
   }
 
@@ -850,8 +1107,8 @@ function evaluateCodexExecCommandEnd(
   nonce: string,
   record?: JsonObject,
 ): "confirmed" | "denied" | "none" {
-  const containers = collectCodexContainers(record, payload);
-  if (codexContainersHaveFailure(containers)) {
+  const { containers, depthExceeded } = collectCodexContainers(record, payload);
+  if (depthExceeded || codexContainersHaveFailure(containers)) {
     return "denied";
   }
   if (containers.some((container) => hasNonCompletedStatus(container))) {
@@ -865,11 +1122,7 @@ function evaluateCodexExecCommandEnd(
   for (const container of outputContainers) {
     for (const field of CODEX_OUTPUT_FIELDS) {
       const raw = container[field];
-      if (
-        container === payload &&
-        (field === "output" || field === "result") &&
-        tryParseJsonObject(raw) !== undefined
-      ) {
+      if ((NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(field) && tryParseJsonObject(raw) !== undefined) {
         continue;
       }
       const text = extractTextContent(raw);
@@ -1046,42 +1299,129 @@ export function transcriptLinesHaveBindExecution(
         const message = asObject(record.message);
         const content = message?.content;
         if (!Array.isArray(content)) continue;
-        const toolUseResultObj = asObject(record.toolUseResult) ?? asObject(record.tool_use_result);
-        const toolUseResultText =
-          typeof record.toolUseResult === "string"
-            ? record.toolUseResult
-            : typeof record.tool_use_result === "string"
-              ? record.tool_use_result
-              : undefined;
         for (const block of content) {
           const b = asObject(block);
           if (b?.type !== "tool_result") continue;
           const toolUseId = nonEmptyTrimmedString(b.tool_use_id);
           if (!toolUseId) continue;
-          const containers: JsonObject[] = toolUseResultObj ? [record, message!, b, toolUseResultObj] : [record, message!, b];
+
+          const rawToolUseResults = [
+            record.toolUseResult,
+            record.tool_use_result,
+            b.toolUseResult,
+            b.tool_use_result,
+          ].filter((value) => value !== undefined);
+          const toolUseResultObjects: JsonObject[] = [];
+          const toolUseResultNonObjects: unknown[] = [];
+          for (const value of rawToolUseResults) {
+            const parsed = tryParseJsonObject(value);
+            if (parsed) {
+              toolUseResultObjects.push(parsed);
+            } else {
+              toolUseResultNonObjects.push(value);
+            }
+          }
+          const nestedToolUseResults = collectNestedContainers(toolUseResultObjects);
+          if (nestedToolUseResults.depthExceeded) {
+            deniedIds.add(toolUseId);
+            continue;
+          }
+
+          const containers: JsonObject[] = [record, message!, b, ...nestedToolUseResults.containers];
           if (
             containers.some(
               (container) =>
                 hasExplicitErrorField(container) ||
                 inspectExitCode(container) === "nonzero" ||
                 container.interrupted === true ||
-                (typeof container.stderr === "string" && container.stderr.trim().length > 0) ||
-                (typeof container.rawStderr === "string" && container.rawStderr.trim().length > 0),
+                asObject(container.metadata)?.interrupted === true ||
+                hasNonEmptyStderr(container),
             ) ||
-            (toolUseResultText !== undefined && textHasCodexFailureBanner(toolUseResultText))
+            toolUseResultNonObjects.some((value) => valueHasFailureBanner(value))
           ) {
             deniedIds.add(toolUseId);
             continue;
           }
-          const text = extractTextContent(b.content);
-          if (text !== undefined && textHasCodexFailureBanner(text)) {
+
+          let toolUseResultDenied = false;
+          let toolUseResultOutputConflict = false;
+          for (const container of nestedToolUseResults.containers) {
+            for (const field of ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS) {
+              if (!Object.prototype.hasOwnProperty.call(container, field) || container[field] === undefined) continue;
+              const raw = container[field];
+              if (
+                (NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(field) &&
+                tryParseJsonObject(raw) !== undefined
+              ) {
+                continue;
+              }
+              if (asObject(raw) !== undefined) continue;
+              if (valueHasFailureBanner(raw)) {
+                toolUseResultDenied = true;
+                break;
+              }
+              const fieldText = extractTextContent(raw);
+              if (
+                fieldText !== undefined &&
+                fieldText.trim().length > 0 &&
+                !outputIsCleanBindNonce(fieldText, nonce)
+              ) {
+                toolUseResultOutputConflict = true;
+              }
+            }
+            if (toolUseResultDenied) break;
+          }
+          if (!toolUseResultDenied) {
+            for (const field of ["stdout", "rawStdout", "output", "aggregated_output", "formatted_output", "text", "result", "response", "payload"] as const) {
+              if (!Object.prototype.hasOwnProperty.call(b, field) || b[field] === undefined) continue;
+              const raw = b[field];
+              const parsed = tryParseJsonObject(raw);
+              if (parsed) {
+                const nestedBlock = collectNestedContainers([parsed]);
+                if (
+                  nestedBlock.depthExceeded ||
+                  nestedBlock.containers.some(
+                    (c) =>
+                      hasExplicitErrorField(c) ||
+                      inspectExitCode(c) === "nonzero" ||
+                      c.interrupted === true ||
+                      asObject(c.metadata)?.interrupted === true ||
+                      hasNonEmptyStderr(c) ||
+                      ANTIGRAVITY_ANCESTOR_OUTPUT_FIELDS.some((f) => {
+                        const v = c[f];
+                        if (v === undefined) return false;
+                        if ((NESTED_RESULT_OBJECT_FIELDS as readonly string[]).includes(f) && tryParseJsonObject(v) !== undefined) {
+                          return false;
+                        }
+                        if (asObject(v) !== undefined) return false;
+                        return valueHasFailureBanner(v);
+                      }),
+                  )
+                ) {
+                  toolUseResultDenied = true;
+                  break;
+                }
+                continue;
+              }
+              if (valueHasFailureBanner(raw)) {
+                toolUseResultDenied = true;
+                break;
+              }
+            }
+          }
+          if (toolUseResultDenied || valueHasFailureBanner(b.content)) {
             deniedIds.add(toolUseId);
             continue;
           }
+
+          const text = extractTextContent(b.content);
           // When status (or metadata.status) is explicitly present on the tool_result or its
           // enclosing record/message, require an affirmative completed status while preserving
           // ordinary status-less Claude tool_result blocks.
           if (containers.some((container) => hasNonCompletedStatus(container))) {
+            continue;
+          }
+          if (toolUseResultOutputConflict) {
             continue;
           }
           if (!requestedBindIds.has(toolUseId)) continue;

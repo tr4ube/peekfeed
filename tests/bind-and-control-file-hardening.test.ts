@@ -1000,7 +1000,122 @@ describe("bind.ts hardening", () => {
             content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
           },
         }),
+        // Object-valued toolUseResult / tool_use_result carrying denial/failure text in stdout or
+        // other output/text fields MUST deny even when paired tool_result.content has a clean nonce.
+        line({
+          type: "user",
+          toolUseResult: { stdout: "Command rejected by user", stderr: "", interrupted: false },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: {
+            stdout: `Permission denied\n${nonce}\n`,
+            stderr: "",
+            interrupted: false,
+          },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: {
+            stdout: "The user doesn't want to proceed with this tool use.",
+            stderr: "",
+            interrupted: false,
+          },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: {
+            stdout: `Process exited with code 1\n${nonce}\n`,
+            stderr: "",
+            interrupted: false,
+          },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          tool_use_result: { stdout: "Command rejected by user", stderr: "" },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: { rawStdout: "Permission denied" },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: { output: "Command aborted by user" },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: { content: "not approved" },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          tool_use_result: { content: [{ type: "text", text: "Command rejected by user" }] },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: { text: "Process exited with code 1" },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: { result: { output: "Permission denied" } },
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
+        line({
+          type: "user",
+          toolUseResult: JSON.stringify({ stdout: "Command rejected by user", stderr: "", interrupted: false }),
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+          },
+        }),
       ];
+      // Non-clean extra text in object-valued toolUseResult.stdout MUST NOT confirm even without a denial keyword.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            req,
+            line({
+              type: "user",
+              toolUseResult: { stdout: `Notice: skipped\n${nonce}\n`, stderr: "", interrupted: false },
+              message: {
+                content: [{ type: "tool_result", tool_use_id: "tu-1", content: `${nonce}\n` }],
+              },
+            }),
+          ],
+          "claude",
+          nonce,
+        ),
+      ).toBe(false);
       for (const failedResult of claudeFailureResults) {
         expect(transcriptLinesHaveBindExecution([req, failedResult], "claude", nonce)).toBe(false);
         expect(
@@ -1320,6 +1435,72 @@ describe("bind.ts hardening", () => {
           exit_code: 1,
           toolResponses: [{ id: "ag-1", name: "run_command", output: `${nonce}\n` }],
         }),
+        // Recognized outer TOOL_RESPONSE (or ancestor envelope) carrying denial/error text in
+        // `output` or other output/text fields MUST deny even when its nested response has the clean nonce.
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: "Command rejected by user",
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: `Command exited with code 1.\n\nCommand output:\n${nonce}\n`,
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: "The user doesn't want to proceed with this tool use.",
+          toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          stdout: "Permission denied",
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          text: "Command aborted by user",
+          toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          content: "not approved",
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: { exit_code: 1, output: `${nonce}\n` },
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: JSON.stringify({ error: "blocked by policy" }),
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "USER_INPUT",
+          content: [
+            { type: "text", text: "Command rejected by user" },
+            { functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } } },
+          ],
+        }),
+        line({
+          type: "USER_INPUT",
+          parts: [
+            {
+              output: "Permission denied",
+              functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+            },
+          ],
+        }),
       ];
       for (const deniedEnvelope of deniedEnclosingResponses) {
         expect(transcriptLinesHaveBindExecution([agRequest("ag-1"), deniedEnvelope], "antigravity", nonce)).toBe(false);
@@ -1363,6 +1544,13 @@ describe("bind.ts hardening", () => {
           type: "USER_INPUT",
           status: "queued",
           toolResponses: [{ id: "ag-1", name: "run_command", output: `${nonce}\n` }],
+        }),
+        // Outer TOOL_RESPONSE with non-clean extra text in `output` (without denial keyword) MUST NOT confirm.
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: `Extra context line\n${nonce}\n`,
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
         }),
       ]) {
         expect(transcriptLinesHaveBindExecution([agRequest("ag-1"), pendingEnvelope], "antigravity", nonce)).toBe(false);
@@ -1506,6 +1694,19 @@ describe("bind.ts hardening", () => {
           status: "completed",
           exit_code: 0,
           functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: `${nonce}\n`,
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "USER_INPUT",
+          content: [
+            { functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } } },
+            { functionResponse: { id: "ag-other", name: "read_file", response: { error: "ENOENT" } } },
+          ],
         }),
         line({
           parts: [
@@ -2273,6 +2474,101 @@ describe("bind.ts hardening", () => {
           error: "blocked by policy",
           payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 0, stdout: `${nonce}\n` },
         }),
+        // Nested failure metadata inside payload.result.output (object, JSON string, deeper nesting, or
+        // exceeding depth bound) MUST NOT be skipped even when sibling payload.stdout has a clean nonce.
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            result: {
+              output: { exit_code: 1, error: "permission denied" },
+            },
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            result: {
+              output: { metadata: { exit_code: 1 } },
+            },
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            result: {
+              output: { stderr: "permission denied" },
+            },
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            result: {
+              output: JSON.stringify({ exit_code: 1, output: `${nonce}\n` }),
+            },
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            result: {
+              output: {
+                result: {
+                  output: JSON.stringify({ denied: true }),
+                },
+              },
+            },
+          },
+        }),
+        line({
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-begin-1",
+            exit_code: 0,
+            stdout: `${nonce}\n`,
+            result: {
+              output: "Command rejected by user",
+            },
+          },
+        }),
+        // Excessive nesting depth in payload.result.output MUST fail closed.
+        (() => {
+          let nested: Record<string, unknown> = { exit_code: 0, output: `${nonce}\n` };
+          for (let depth = 0; depth < 12; depth += 1) {
+            nested = { output: nested };
+          }
+          return line({
+            type: "event_msg",
+            payload: {
+              type: "exec_command_end",
+              call_id: "call-begin-1",
+              exit_code: 0,
+              stdout: `${nonce}\n`,
+              result: nested,
+            },
+          });
+        })(),
       ]) {
         expect(transcriptLinesHaveBindExecution([execBegin, deniedExecEnd], "codex", nonce)).toBe(false);
         // A later denied exec_command_end MUST invalidate an earlier confirmed exec_command_end for the same call_id.
@@ -2280,6 +2576,63 @@ describe("bind.ts hardening", () => {
           transcriptLinesHaveBindExecution([execBegin, confirmedExecEnd, deniedExecEnd], "codex", nonce),
         ).toBe(false);
       }
+
+      // Non-final status inside payload.result.output MUST NOT confirm alongside sibling payload.stdout.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            execBegin,
+            line({
+              type: "event_msg",
+              payload: {
+                type: "exec_command_end",
+                call_id: "call-begin-1",
+                exit_code: 0,
+                stdout: `${nonce}\n`,
+                result: { output: { status: "running" } },
+              },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // Benign nested payload.result.output (with denied: false and exit_code: 0) alongside clean payload.stdout STILL binds.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            execBegin,
+            line({
+              type: "event_msg",
+              payload: {
+                type: "exec_command_end",
+                call_id: "call-begin-1",
+                exit_code: 0,
+                stdout: `${nonce}\n`,
+                result: { output: { denied: false, exit_code: 0, output: `${nonce}\n` } },
+              },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(true);
+
+      // function_call_output with nested failure inside payload.result.output MUST also deny and invalidate prior confirmation.
+      const nestedFnCallFailure = line({
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-1",
+          output: cleanInnerJson,
+          result: { output: { metadata: { exit_code: 1 } } },
+        },
+      });
+      expect(transcriptLinesHaveBindExecution([fnCall, nestedFnCallFailure], "codex", nonce)).toBe(false);
+      expect(transcriptLinesHaveBindExecution([fnCall, priorOkOutput, nestedFnCallFailure], "codex", nonce)).toBe(
+        false,
+      );
 
       // Later denied exec_command_end (even without nonce) MUST also invalidate an earlier confirmed function_call_output.
       expect(
