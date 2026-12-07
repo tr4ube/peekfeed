@@ -2094,6 +2094,66 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
     }
   });
 
+  test.each(["src/private-before.ts", ".env"])(
+    "post-cutoff completion displays its own file and retains %s for blocklist checks",
+    (beforePath) => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), "peekfeed-codex-file-cutoff-"));
+      try {
+        mkdirSync(join(workspaceRoot, "src"));
+        const sinceTs = 1_000;
+        const parser = new CodexSessionParser({ sinceTs });
+        feed(parser, { type: "session_meta", timestamp: 900, payload: { cwd: workspaceRoot } });
+        const start = {
+          type: "event_msg",
+          timestamp: 999,
+          payload: { type: "exec_command_begin", call_id: "file-cutoff", file_path: beforePath },
+        };
+        const end = {
+          type: "event_msg",
+          timestamp: 1_001,
+          payload: { type: "exec_command_end", call_id: "file-cutoff", file_path: "src/public-after.ts", stdout: "Synthetic result" },
+        };
+
+        feed(parser, start);
+        const [completion] = feed(parser, end);
+        const publicPath = join(workspaceRoot, "src", "public-after.ts");
+        expect(completion).toMatchObject({
+          kind: "tool_call",
+          filePath: publicPath,
+        });
+        expect(completion?.kind === "tool_call" && completion.summary).toContain("src/public-after.ts");
+        expect(completion?.context?.extraPaths).toContain(join(workspaceRoot, beforePath));
+
+        const session = new SharedStreamSession({
+          publisher: { kind: "codex" },
+          admissionMode: "auto",
+          scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+          workspaceRoot,
+        });
+        const guest = session.knock();
+        if (beforePath === ".env") {
+          expect(session.ingest(completion!)).toEqual({ status: "dropped", reason: "blocked_path" });
+          expect(session.getRecentEventsForGuest(guest.guestId)).toEqual([]);
+        } else {
+          expect(session.ingest(completion!)).toMatchObject({ status: "emitted" });
+          const visible = JSON.stringify(session.getRecentEventsForGuest(guest.guestId));
+          expect(visible).toContain("src/public-after.ts");
+          expect(visible).not.toContain(beforePath);
+        }
+
+        // An eligible start's file survives cloning and a late ineligible completion.
+        const live = new CodexSessionParser({ sinceTs });
+        feed(live, { ...start, timestamp: 1_000, payload: { ...start.payload, file_path: "src/public-after.ts" } });
+        feed(live, { ...end, timestamp: 999, payload: { ...end.payload, file_path: beforePath } });
+        expect(feed(live.clone(), { ...end, payload: { ...end.payload, file_path: undefined } })).toMatchObject([
+          { kind: "tool_call", filePath: "src/public-after.ts", summary: expect.stringContaining("src/public-after.ts") },
+        ]);
+      } finally {
+        rmSync(workspaceRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("withheld pre-cutoff commands are enforced against session extraDenyPatterns via context.extraCommands and never projected to guests", () => {
     const sinceTs = 1_000;
     const parser = new CodexSessionParser({ sinceTs });
@@ -4449,6 +4509,52 @@ describe("Codex review regressions", () => {
     const [completed] = feed(cleanStart, end({ command, cmd: wrapper }));
     expect(completed).toMatchObject({ kind: "tool_call", command, context: { extraCommands: [wrapper] } });
     expect(blocklist.checkEvent(completed!)).toEqual({ blocked: true, reason: "blocked_path" });
+  });
+
+  test("deferred subagent completions retain blocklist evidence through an eligible duplicate and clone", () => {
+    const workspaceRoot = "/fixture";
+    const blocklist = new PathSourceBlocklist({ workspaceRoot });
+    const pipeline = new RedactionPipeline({ workspaceRoot });
+    const disclosure = { ...DEFAULT_DISCLOSURE_CONFIG, includeSubagentLogs: true };
+    const completion = {
+      type: "response_item",
+      timestamp: 1_001,
+      payload: { type: "function_call_output", call_id: "deferred-subagent", output: "Synthetic result" },
+    };
+    const ineligibleEvidence = [
+      { cwd: "/fixture/subdir", file_path: ".env" },
+      { command: "cat .env" },
+      { touched_files: Array.from({ length: 65 }, (_, index) => `synthetic-${index}.txt`) },
+    ];
+
+    for (const evidence of ineligibleEvidence) {
+      const parser = new CodexSessionParser({ sinceTs: 1_000 });
+      feed(parser,
+        { type: "session_meta", timestamp: 900, payload: { cwd: workspaceRoot } },
+        {
+          type: "response_item",
+          timestamp: 1_000,
+          payload: { type: "function_call", call_id: "deferred-subagent", name: "spawn_agent", arguments: "{}" },
+        },
+      );
+      feed(parser, { ...completion, timestamp: 999, payload: { ...completion.payload, ...evidence } });
+
+      for (const pending of [parser, parser.clone()]) {
+        const [done] = feed(pending, completion);
+        expect(done).toMatchObject({ kind: "subagent_event", status: "done", ts: 1_001 });
+        if (evidence.file_path) {
+          expect(done?.context?.repoPath).toBe("/fixture/subdir");
+          expect(done?.context?.extraPaths).toContain("/fixture/subdir/.env");
+        }
+        if (evidence.command) expect(done?.context?.extraCommands).toContain(evidence.command);
+        if (evidence.touched_files) {
+          expect(done?.context?.observedPathsOverflowed).toBe(true);
+          expect(done).toMatchObject({ summary: undefined, rawTranscript: undefined });
+        }
+        expect(blocklist.checkEvent(done!)).toEqual({ blocked: true, reason: "blocked_path" });
+        expect(pipeline.project(done!, 1, disclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      }
+    }
   });
 
   test("late pre-cutoff subagent starts cannot supply or replace a live title", () => {

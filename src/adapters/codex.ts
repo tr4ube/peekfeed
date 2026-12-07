@@ -716,7 +716,6 @@ function createEmptyCallTrack(): CallTrack {
     observedCommands: [],
     commandFromEligible: false,
     nameFromEligible: false,
-    filePathFromEligible: false,
     overflowed: false,
     completed: false,
     compromised: false,
@@ -766,8 +765,8 @@ interface CallTrack {
   commandFromEligible: boolean;
   /** True once an eligible (non-pre-cutoff, valid-timestamp) record supplied or confirmed the call's tool name. */
   nameFromEligible: boolean;
-  /** True once an eligible (non-pre-cutoff, valid-timestamp) record supplied a file path. */
-  filePathFromEligible: boolean;
+  /** File path supplied by an eligible record (safe for public display). */
+  eligibleFilePath?: string;
   /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
   overflowed: boolean;
   /** True once `finishToolCall` completed this call cleanly (distinguishes ordinary rollover from incomplete eviction). */
@@ -1597,7 +1596,7 @@ export class CodexSessionParser {
       call.track.eligibleCommand = undefined;
       call.track.nameFromEligible = false;
       call.track.eligibleName = undefined;
-      call.track.filePathFromEligible = false;
+      call.track.eligibleFilePath = undefined;
     }
     for (const sub of this.pendingSubagents.values()) {
       sub.eligibleTitle = undefined;
@@ -2032,7 +2031,6 @@ export class CodexSessionParser {
       eligibleName: eligibleForMirror ? normalizedName : undefined,
       commandFromEligible: eligibleForMirror && command !== undefined,
       nameFromEligible: eligibleForMirror,
-      filePathFromEligible: eligibleForMirror && absFile !== undefined,
       overflowed: this.provenanceTruncated,
       completed: false,
       compromised: false,
@@ -2102,9 +2100,9 @@ export class CodexSessionParser {
       if (track.primaryFile === undefined) track.primaryFile = observedFile;
     }
     if (incomingOverflow) track.overflowed = true;
-    const hadEligibleFilePath = track.filePathFromEligible;
+    const hadEligibleFilePath = track.eligibleFilePath !== undefined;
     if (eligibleForMirror && absFile !== undefined) {
-      track.filePathFromEligible = true;
+      track.eligibleFilePath ??= absFile;
     }
 
     if (pending) {
@@ -2157,7 +2155,7 @@ export class CodexSessionParser {
         pending.summary = formatToolCallSummary(
           pending.name,
           pending.command,
-          primaryRawFile ?? pending.filePath,
+          absFile === pending.filePath ? (primaryRawFile ?? pending.filePath) : pending.filePath,
         );
       }
     }
@@ -2389,7 +2387,7 @@ export class CodexSessionParser {
       recordObserved(track, track.observedFiles, primary);
       if (provenance.files.includes(rawPath)) {
         track.primaryFile ??= primary;
-        if (eligibleForMirror) track.filePathFromEligible = true;
+        if (eligibleForMirror) track.eligibleFilePath ??= primary;
       }
       if (!isAbsolute(rawPath)) {
         for (const base of fileBases) {
@@ -2438,15 +2436,16 @@ export class CodexSessionParser {
         (rawCommand !== undefined || track.observedCommands.length > 0));
     const hidePreCutoffName =
       !call.preShare && eligibleForMirror && !track.historical && !track.nameFromEligible;
-    const hidePreCutoffFilePath =
-      Boolean(call.preShare) ||
-      (eligibleForMirror && !track.historical && !track.filePathFromEligible && rawFilePath !== undefined);
     const emittedName = call.preShare
       ? "prior_tool_call"
       : eligibleForMirror && !track.historical
         ? (track.eligibleName ?? "tool")
         : call.name;
-    const emittedFilePath = hidePreCutoffFilePath ? undefined : rawFilePath;
+    const emittedFilePath = call.preShare
+      ? undefined
+      : eligibleForMirror && !track.historical
+        ? track.eligibleFilePath
+        : rawFilePath;
     const emittedCommand = call.preShare || commandConflict
       ? undefined
       : eligibleForMirror && !track.historical
@@ -2456,15 +2455,14 @@ export class CodexSessionParser {
       ? "Prior tool call (completed)"
       : hidePreCutoffCommand ||
           hidePreCutoffName ||
-          hidePreCutoffFilePath ||
           emittedName !== call.name ||
           emittedCommand !== call.command ||
-          emittedFilePath !== rawFilePath
+          emittedFilePath !== call.filePath
         ? `${formatToolCallSummary(emittedName, emittedCommand, emittedFilePath)} (completed)`
         : `${call.summary} (completed)`;
     const extraPathSet = new Set<string>();
     for (const existing of context.extraPaths ?? []) {
-      if (existing !== repoPath && (hidePreCutoffFilePath || existing !== emittedFilePath)) {
+      if (existing !== repoPath && existing !== emittedFilePath) {
         extraPathSet.add(existing);
       }
     }
@@ -2472,9 +2470,9 @@ export class CodexSessionParser {
       if (observed !== repoPath) extraPathSet.add(observed);
     }
     for (const observed of track.observedFiles) {
-      if (hidePreCutoffFilePath || observed !== emittedFilePath) extraPathSet.add(observed);
+      if (observed !== emittedFilePath) extraPathSet.add(observed);
     }
-    if (hidePreCutoffFilePath && rawFilePath !== undefined) {
+    if (rawFilePath !== undefined && rawFilePath !== emittedFilePath) {
       extraPathSet.add(rawFilePath);
     }
     const extraPaths = [...extraPathSet];
@@ -2530,6 +2528,7 @@ export class CodexSessionParser {
     callId: string,
     sub: PendingSubagent,
     output: string,
+    deferCompletion: boolean,
     payload?: Record<string, unknown>,
   ): RawAgentEvent[] {
     const context = cloneContext(sub.context);
@@ -2654,24 +2653,20 @@ export class CodexSessionParser {
     const repoPath = firstExplicitDir ?? retainedStartDir;
     if (repoPath !== undefined) context.repoPath = repoPath;
 
-    const extraPathSet = new Set<string>();
-    for (const existing of context.extraPaths ?? []) {
-      if (existing !== repoPath) extraPathSet.add(existing);
-    }
-    for (const observed of observedDirs) {
-      if (observed !== repoPath) extraPathSet.add(observed);
-    }
-    for (const observed of observedFiles) {
-      extraPathSet.add(observed);
-    }
-    if (touchedFiles.length > 0 && repoPath !== undefined) {
-      extraPathSet.add(repoPath);
-    }
-    const extraPaths = [...extraPathSet];
-    if (extraPaths.length > 0) context.extraPaths = extraPaths;
-    else delete context.extraPaths;
+    appendExtraPaths(context, [...observedDirs, ...observedFiles]);
+    overflowed ||= Boolean(context.observedPathsOverflowed);
     if (observedCommands.length > 0) context.extraCommands = observedCommands;
     if (overflowed) context.observedPathsOverflowed = true;
+    if (deferCompletion) {
+      // A later eligible copy can omit the metadata supplied by this completion.
+      sub.context = cloneContext(context);
+      sub.explicitDir = firstExplicitDir !== undefined;
+      sub.observedDirs = observedDirs;
+      sub.overflowed = overflowed;
+    }
+    if (touchedFiles.length > 0 && repoPath !== undefined) {
+      context.extraPaths = [...(context.extraPaths ?? []), repoPath];
+    }
 
     return [
       {
@@ -3112,14 +3107,15 @@ export class CodexSessionParser {
             this.compromiseCall(callId, collidingToolTrack);
             return [];
           }
-          if (eligibleForMirror || suppressedByCutoff) {
+          const deferCompletion = !eligibleForMirror && !suppressedByCutoff;
+          if (!deferCompletion) {
             this.pendingSubagents.delete(callId);
             if (!this.startedSubagentIds.has(callId)) {
               this.recordEvictedCallId(callId);
             }
           }
           this.lastTouchedCallId = callId;
-          return finish(this.finishSubagentCall(id, ts, callId, sub, output, payload));
+          return finish(this.finishSubagentCall(id, ts, callId, sub, output, deferCompletion, payload));
         }
 
         return finish(
