@@ -330,13 +330,21 @@ export class RedactionPipeline {
 
         const text = this.redactText(rawEvent.text, disclosure, acc);
         let attachments: ProjectedAttachment[] | undefined;
-        if (rawEvent.attachments && rawEvent.attachments.length > 0) {
+        if (Array.isArray(rawEvent.attachments) && rawEvent.attachments.length > 0) {
           const safeAttachments: ProjectedAttachment[] = [];
           const accepted: { attachment: ProjectedAttachment; encoded: string }[] = [];
           for (const att of rawEvent.attachments.slice(0, MAX_ATTACHMENTS_PER_EVENT)) {
+            const rawAttName: unknown = att && typeof att === "object" ? att.name : undefined;
+            const rawAttSourcePath: unknown = att && typeof att === "object" ? att.sourcePath : undefined;
             if (
-              this.blocklist.isBlockedPath(att.name) ||
-              (att.sourcePath && this.blocklist.isBlockedPath(att.sourcePath))
+              !att ||
+              typeof att !== "object" ||
+              typeof rawAttName !== "string" ||
+              this.blocklist.isBlockedPath(rawAttName) ||
+              (rawAttSourcePath !== undefined &&
+                (typeof rawAttSourcePath !== "string" ||
+                  rawAttSourcePath.length === 0 ||
+                  this.blocklist.isBlockedPath(rawAttSourcePath)))
             ) {
               acc.add("blocked_path");
               continue;

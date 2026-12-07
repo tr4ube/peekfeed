@@ -212,11 +212,17 @@ export class PathSourceBlocklist {
     if (event.context?.observedPathsOverflowed) {
       return { blocked: true, reason: "blocked_path" };
     }
-    if (event.context?.repoPath && this.isBlockedPath(event.context.repoPath)) {
-      return { blocked: true, reason: "blocked_path" };
+    const rawRepoPath: unknown = event.context?.repoPath;
+    if (rawRepoPath !== undefined) {
+      if (typeof rawRepoPath !== "string" || rawRepoPath.length === 0 || this.isBlockedPath(rawRepoPath)) {
+        return { blocked: true, reason: "blocked_path" };
+      }
     }
-    if (event.context?.sourcePath && this.isBlockedPath(event.context.sourcePath)) {
-      return { blocked: true, reason: "blocked_path" };
+    const rawSourcePath: unknown = event.context?.sourcePath;
+    if (rawSourcePath !== undefined) {
+      if (typeof rawSourcePath !== "string" || rawSourcePath.length === 0 || this.isBlockedPath(rawSourcePath)) {
+        return { blocked: true, reason: "blocked_path" };
+      }
     }
     const rawExtraPaths: unknown = event.context?.extraPaths;
     if (rawExtraPaths !== undefined) {
@@ -239,18 +245,25 @@ export class PathSourceBlocklist {
     }
 
     if (event.kind === "file_change") {
-      if (this.isBlockedPath(event.filePath)) {
+      const rawFilePath: unknown = event.filePath;
+      if (typeof rawFilePath !== "string" || rawFilePath.length === 0 || this.isBlockedPath(rawFilePath)) {
         return { blocked: true, reason: "blocked_path" };
       }
       return { blocked: false };
     }
 
     if (event.kind === "tool_call") {
-      if (event.filePath && this.isBlockedPath(event.filePath)) {
-        return { blocked: true, reason: "blocked_path" };
+      const rawFilePath: unknown = event.filePath;
+      if (rawFilePath !== undefined) {
+        if (typeof rawFilePath !== "string" || rawFilePath.length === 0 || this.isBlockedPath(rawFilePath)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
       }
-      if (event.command && this.containsBlockedPathReference(event.command)) {
-        return { blocked: true, reason: "blocked_path" };
+      const rawCommand: unknown = event.command;
+      if (rawCommand !== undefined) {
+        if (typeof rawCommand !== "string" || this.containsBlockedPathReference(rawCommand)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
       }
       return { blocked: false };
     }

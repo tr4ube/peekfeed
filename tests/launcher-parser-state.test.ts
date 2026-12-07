@@ -31,6 +31,7 @@ import {
   DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
 } from "../src/adapters/claude.ts";
 import {
+  CodexCliAdapter,
   CodexSessionParser,
   DEFAULT_MAX_CODEX_PENDING_ENTRIES,
 } from "../src/adapters/codex.ts";
@@ -44,6 +45,7 @@ import {
 import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
 import { evaluateScope, sliceEventsForScope } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
+import { PathSourceBlocklist } from "../src/security/blocklist.ts";
 import { PeekfeedPublisherMcpServer } from "../src/mcp/publisher-server.ts";
 import {
   PeekfeedLauncherServer,
@@ -10674,5 +10676,315 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     } finally {
       await closeLauncher(codexLauncher);
     }
+  });
+
+  test("PathSourceBlocklist and SharedStreamSession fail closed on malformed sourcePath, repoPath, filePath, command, and attachment sourcePath without a repo filter", () => {
+    const blocklist = new PathSourceBlocklist();
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+    });
+    const guest = session.knock({ guestName: "Synthetic Guest" });
+    expect(guest.state).toBe("approved");
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      // Positive control: valid generic event with safe paths and explicit undefined optional paths passes.
+      const okEvent = parseGenericEventLine(
+        JSON.stringify({
+          id: "valid-generic-msg",
+          ts: 1000,
+          kind: "message",
+          role: "assistant",
+          text: "SAFE_VISIBLE_MESSAGE",
+          context: { repoPath: workspaceDir, sourcePath: join(workspaceDir, "src/app.ts") },
+        }),
+        1,
+      );
+      expect(okEvent).not.toBeNull();
+      expect(blocklist.checkEvent(okEvent!)).toEqual({ blocked: false });
+      expect(session.ingest(okEvent!).status).toBe("emitted");
+      expect(
+        blocklist.checkEvent({
+          id: "undef-fields-ok",
+          ts: 1001,
+          kind: "message",
+          role: "assistant",
+          text: "ok",
+          context: { repoPath: undefined, sourcePath: undefined },
+        }),
+      ).toEqual({ blocked: false });
+
+      const malformedValues: unknown[] = [
+        [".env"],
+        [workspaceDir],
+        { path: ".env" },
+        null,
+        123,
+        false,
+        "",
+      ];
+
+      // Malformed context.sourcePath (including [".env"]) must fail closed even with no repo filter.
+      for (let i = 0; i < malformedValues.length; i += 1) {
+        const sentinel = `LEAK_SOURCE_PATH_${i}`;
+        const ev = parseGenericEventLine(
+          JSON.stringify({
+            id: `malformed-source-path-${i}`,
+            ts: 2000 + i,
+            kind: "message",
+            role: "assistant",
+            text: sentinel,
+            context: { sourcePath: malformedValues[i] },
+          }),
+          10 + i,
+        );
+        expect(ev).not.toBeNull();
+        expect(blocklist.checkEvent(ev!)).toEqual({ blocked: true, reason: "blocked_path" });
+        expect(session.ingest(ev!)).toEqual({ status: "dropped", reason: "blocked_path" });
+      }
+
+      // Malformed context.repoPath must also fail closed even with no repo filter.
+      for (let i = 0; i < malformedValues.length; i += 1) {
+        const sentinel = `LEAK_REPO_PATH_${i}`;
+        const ev = parseGenericEventLine(
+          JSON.stringify({
+            id: `malformed-repo-path-${i}`,
+            ts: 3000 + i,
+            kind: "message",
+            role: "assistant",
+            text: sentinel,
+            context: { repoPath: malformedValues[i] },
+          }),
+          30 + i,
+        );
+        expect(ev).not.toBeNull();
+        expect(blocklist.checkEvent(ev!)).toEqual({ blocked: true, reason: "blocked_path" });
+        expect(session.ingest(ev!)).toEqual({ status: "dropped", reason: "blocked_path" });
+      }
+
+      // Malformed file_change.filePath, tool_call.filePath, and tool_call.command must fail closed.
+      for (let i = 0; i < malformedValues.length; i += 1) {
+        const badFileChange = parseGenericEventLine(
+          JSON.stringify({
+            id: `malformed-fc-${i}`,
+            ts: 4000 + i,
+            kind: "file_change",
+            filePath: malformedValues[i],
+            changeType: "modify",
+            diffSummary: `LEAK_FC_${i}`,
+          }),
+          50 + i,
+        );
+        expect(badFileChange).not.toBeNull();
+        expect(blocklist.checkEvent(badFileChange!)).toEqual({ blocked: true, reason: "blocked_path" });
+        expect(session.ingest(badFileChange!)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+        const badToolFilePath = parseGenericEventLine(
+          JSON.stringify({
+            id: `malformed-tool-fp-${i}`,
+            ts: 5000 + i,
+            kind: "tool_call",
+            toolName: "Read",
+            summary: `LEAK_TOOL_FP_${i}`,
+            filePath: malformedValues[i],
+          }),
+          70 + i,
+        );
+        expect(badToolFilePath).not.toBeNull();
+        expect(blocklist.checkEvent(badToolFilePath!)).toEqual({ blocked: true, reason: "blocked_path" });
+        expect(session.ingest(badToolFilePath!)).toEqual({ status: "dropped", reason: "blocked_path" });
+      }
+
+      for (const [i, badCmd] of [
+        ["cat", ".env"],
+        { cmd: "cat .env" },
+        null,
+        42,
+        false,
+      ].entries()) {
+        const badToolCmd = parseGenericEventLine(
+          JSON.stringify({
+            id: `malformed-tool-cmd-${i}`,
+            ts: 6000 + i,
+            kind: "tool_call",
+            toolName: "Bash",
+            summary: `LEAK_TOOL_CMD_${i}`,
+            command: badCmd,
+          }),
+          90 + i,
+        );
+        expect(badToolCmd).not.toBeNull();
+        expect(blocklist.checkEvent(badToolCmd!)).toEqual({ blocked: true, reason: "blocked_path" });
+        expect(session.ingest(badToolCmd!)).toEqual({ status: "dropped", reason: "blocked_path" });
+      }
+
+      // Malformed attachment sourcePath must fail closed by dropping the attachment.
+      const attEv = parseGenericEventLine(
+        JSON.stringify({
+          id: "malformed-att-source",
+          ts: 7000,
+          kind: "message",
+          role: "assistant",
+          text: "Message with blocked malformed attachment",
+          attachments: [
+            {
+              id: "att-bad-1",
+              name: "innocent.txt",
+              mimeType: "text/plain",
+              kind: "file",
+              sourcePath: [".env"],
+            },
+            {
+              id: "att-bad-2",
+              name: "innocent2.txt",
+              mimeType: "text/plain",
+              kind: "file",
+              sourcePath: "",
+            },
+          ],
+        }),
+        110,
+      );
+      expect(attEv).not.toBeNull();
+      const attResult = session.ingest(attEv!);
+      expect(attResult.status).toBe("emitted");
+      if (attResult.status === "emitted" && attResult.event.kind === "chat") {
+        expect(attResult.event.payload.attachments).toBeUndefined();
+        expect(attResult.event.redactions.categories).toContain("blocked_path");
+      }
+
+      const guestHistory = session.getRecentEventsForGuest(guest.guestId);
+      const serialized = JSON.stringify({ delivered, guestHistory });
+      expect(serialized).toContain("SAFE_VISIBLE_MESSAGE");
+      expect(serialized).not.toContain("LEAK_SOURCE_PATH_");
+      expect(serialized).not.toContain("LEAK_REPO_PATH_");
+      expect(serialized).not.toContain("LEAK_FC_");
+      expect(serialized).not.toContain("LEAK_TOOL_FP_");
+      expect(serialized).not.toContain("LEAK_TOOL_CMD_");
+      expect(serialized).not.toContain("innocent.txt");
+      expect(serialized).not.toContain("innocent2.txt");
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
+  });
+
+  test("CodexCliAdapter preserves minObservedSize across readHistory() -> watch() and rejects same-inode partial-record shrink, early EOF, and shrink-during-open", async () => {
+    const metaLine =
+      JSON.stringify({
+        timestamp: "2026-12-07T02:00:00.000Z",
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "feat/codex-shrink" } },
+      }) + "\n";
+    const callLine =
+      JSON.stringify({
+        timestamp: "2026-12-07T02:00:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-before-partial",
+          name: "shell",
+          arguments: JSON.stringify({ command: ["bun", "test"], workdir: join(workspaceDir, "pkg") }),
+        },
+      }) + "\n";
+    const unfinishedTrailingRecord =
+      '{"timestamp":"2026-12-07T02:00:02.000Z","type":"event_msg","payload":{"type":"agent_message","message":"unfinished trailing payload that is long enough to remain larger than consumedOffset after truncation';
+
+    // 1. Same-inode truncation of part of the unfinished record between readHistory() and watch()
+    //    where truncated size is STILL strictly larger than saved record-start offset (consumedOffset),
+    //    but smaller than the full observed snapshot size (minObservedSize).
+    const codexPartialPath = join(root, "codex-partial-shrink-in-place.jsonl");
+    writeFileSync(codexPartialPath, metaLine + callLine + unfinishedTrailingRecord, "utf8");
+    const consumedOffset = Buffer.byteLength(metaLine + callLine, "utf8");
+    const fullObservedSize = Buffer.byteLength(metaLine + callLine + unfinishedTrailingRecord, "utf8");
+    expect(fullObservedSize).toBeGreaterThan(consumedOffset + 80);
+
+    const beforeStat = lstatSync(codexPartialPath);
+    const adapter1 = new CodexCliAdapter({ pollIntervalMs: 25 });
+    const desc1 = CodexCliAdapter.descriptorForFile(codexPartialPath);
+    const hist1 = await adapter1.readHistory(desc1);
+    expect(hist1).toHaveLength(1);
+    expect(hist1[0]!.id).toBe("codex-2:call");
+
+    // Truncate in-place inside the unfinished record so consumedOffset < size < fullObservedSize on the same inode.
+    truncateSync(codexPartialPath, consumedOffset + 32);
+    const afterTruncStat = lstatSync(codexPartialPath);
+    expect(afterTruncStat.dev).toBe(beforeStat.dev);
+    expect(afterTruncStat.ino).toBe(beforeStat.ino);
+    expect(afterTruncStat.size).toBeGreaterThan(consumedOffset);
+    expect(afterTruncStat.size).toBeLessThan(fullObservedSize);
+
+    const emitted1: RawAgentEvent[] = [];
+    await expect(adapter1.watch(desc1, (ev) => emitted1.push(ev))).rejects.toThrow(SourceLostError);
+    expect(emitted1).toEqual([]);
+
+    // 2. Same-inode truncation to consumedOffset followed by a shorter complete completion line
+    //    (still consumedOffset < size < fullObservedSize) must NOT silently resume with stale parser state.
+    const codexRewritePath = join(root, "codex-partial-shrink-rewrite.jsonl");
+    writeFileSync(codexRewritePath, metaLine + callLine + unfinishedTrailingRecord, "utf8");
+    const beforeRewriteStat = lstatSync(codexRewritePath);
+    const adapter2 = new CodexCliAdapter({ pollIntervalMs: 25 });
+    const desc2 = CodexCliAdapter.descriptorForFile(codexRewritePath);
+    const hist2 = await adapter2.readHistory(desc2);
+    expect(hist2).toHaveLength(1);
+
+    const shorterCompletion =
+      JSON.stringify({
+        timestamp: "2026-12-07T02:00:03.000Z",
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "call-before-partial", output: "ok" },
+      }) + "\n";
+    truncateSync(codexRewritePath, consumedOffset);
+    appendFileSync(codexRewritePath, shorterCompletion, "utf8");
+    const afterRewriteStat = lstatSync(codexRewritePath);
+    expect(afterRewriteStat.dev).toBe(beforeRewriteStat.dev);
+    expect(afterRewriteStat.ino).toBe(beforeRewriteStat.ino);
+    expect(afterRewriteStat.size).toBeGreaterThan(consumedOffset);
+    expect(afterRewriteStat.size).toBeLessThan(fullObservedSize);
+
+    const emitted2: RawAgentEvent[] = [];
+    await expect(adapter2.watch(desc2, (ev) => emitted2.push(ev))).rejects.toThrow(SourceLostError);
+    expect(emitted2).toEqual([]);
+
+    // 3. Early EOF during readHistory() (file shrinks after fstat before read finishes) must fail closed.
+    const codexEarlyEofPath = join(root, "codex-early-eof.jsonl");
+    writeFileSync(codexEarlyEofPath, metaLine + callLine, "utf8");
+    let readCalls = 0;
+    const earlyEofAdapter = new CodexCliAdapter({
+      pollIntervalMs: 25,
+      historyReadChunk: (fd, buf, off, len, pos) => {
+        readCalls += 1;
+        if (readCalls === 1) {
+          // Return a short prefix, then truncate the file so the next read hits EOF early.
+          const partialLen = Math.min(16, len);
+          const n = readSync(fd, buf, off, partialLen, pos);
+          truncateSync(codexEarlyEofPath, partialLen);
+          return n;
+        }
+        return readSync(fd, buf, off, len, pos);
+      },
+    });
+    const earlyEofDesc = CodexCliAdapter.descriptorForFile(codexEarlyEofPath);
+    await expect(earlyEofAdapter.readHistory(earlyEofDesc)).rejects.toThrow(SourceLostError);
+
+    // 4. Shrink during open (between lstat and fstat) in readHistory() must fail closed.
+    const codexShrinkOpenPath = join(root, "codex-shrink-open.jsonl");
+    writeFileSync(codexShrinkOpenPath, metaLine + callLine, "utf8");
+    let shrankDuringOpen = false;
+    const shrinkOpenAdapter = new CodexCliAdapter({
+      pollIntervalMs: 25,
+      historyFstatSync: (fd) => {
+        if (!shrankDuringOpen) {
+          shrankDuringOpen = true;
+          truncateSync(codexShrinkOpenPath, 10);
+        }
+        return fstatSync(fd);
+      },
+    });
+    const shrinkOpenDesc = CodexCliAdapter.descriptorForFile(codexShrinkOpenPath);
+    await expect(shrinkOpenAdapter.readHistory(shrinkOpenDesc)).rejects.toThrow(SourceLostError);
   });
 });

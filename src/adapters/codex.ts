@@ -1,9 +1,14 @@
-import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, statSync, type Stats } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer, SourceLostError } from "./jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  SourceLostError,
+  streamCompleteJsonlLinesFromFd,
+  type StreamJsonlOptions,
+} from "./jsonl-tailer.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -12,6 +17,9 @@ export interface CodexAdapterOptions {
    */
   sessionsDir?: string;
   pollIntervalMs?: number;
+  historyReadChunk?: StreamJsonlOptions["readChunk"];
+  historyLstatSync?: (path: string) => Stats;
+  historyFstatSync?: (fd: number) => Stats;
 }
 
 interface CodexRolloutLine {
@@ -817,6 +825,7 @@ function collectRolloutFiles(rootDir: string, maxDepth = 4): string[] {
 interface CodexHistoryHandoff {
   sourceLocation: string;
   offset: number;
+  minObservedSize: number;
   dev: number;
   ino: number;
   parser: CodexSessionParser;
@@ -826,11 +835,17 @@ export class CodexCliAdapter implements PublisherAdapter {
   readonly kind = "codex" as const;
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
+  private readonly historyLstatFn: (path: string) => Stats;
+  private readonly historyFstatFn: (fd: number) => Stats;
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, CodexHistoryHandoff>();
 
   constructor(options: CodexAdapterOptions = {}) {
     this.sessionsDir = options.sessionsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.historyReadChunk = options.historyReadChunk;
+    this.historyLstatFn = options.historyLstatSync ?? ((path) => lstatSync(path));
+    this.historyFstatFn = options.historyFstatSync ?? ((fd) => fstatSync(fd));
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -876,17 +891,27 @@ export class CodexCliAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     this.historyHandoffs.delete(session);
+    const pathStat = this.historyLstatFn(session.sourceLocation);
+    if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+      throw new SourceLostError(`Codex session source is a symlink or non-file: ${session.sourceLocation}`);
+    }
     const fd = openSync(
       session.sourceLocation,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
     );
-    let st;
-    let bytesRead = 0;
-    const chunks: Buffer[] = [];
+    const parser = new CodexSessionParser();
+    const events: RawAgentEvent[] = [];
+    let dev: number;
+    let ino: number;
+    let consumedOffset = 0;
+    let minObservedSize = 0;
     try {
-      st = fstatSync(fd);
-      if (!st.isFile()) {
-        throw new SourceLostError("Codex session source is not a regular file");
+      const st = this.historyFstatFn(fd);
+      if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
+        throw new SourceLostError(`Codex session source identity changed during open: ${session.sourceLocation}`);
+      }
+      if (st.nlink === 0) {
+        throw new SourceLostError("Codex session source has been unlinked");
       }
       if (session.pinnedDev !== undefined && st.dev !== session.pinnedDev) {
         throw new SourceLostError("Codex session source device does not match pin");
@@ -894,68 +919,38 @@ export class CodexCliAdapter implements PublisherAdapter {
       if (session.pinnedIno !== undefined && st.ino !== session.pinnedIno) {
         throw new SourceLostError("Codex session source inode does not match pin");
       }
-      if (st.nlink === 0) {
-        throw new SourceLostError("Codex session source has been unlinked");
+      if (st.size < pathStat.size) {
+        throw new SourceLostError(`Codex session source shrunk during open: ${session.sourceLocation}`);
       }
-      const chunkSize = 65536;
-      while (bytesRead < st.size) {
-        const toRead = Math.min(chunkSize, st.size - bytesRead);
-        const buf = Buffer.allocUnsafe(toRead);
-        const n = readSync(fd, buf, 0, toRead, bytesRead);
-        if (n <= 0) {
-          break;
-        }
-        chunks.push(buf.subarray(0, n));
-        bytesRead += n;
-      }
-    } finally {
-      closeSync(fd);
-    }
-
-    const fullBuffer = chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, bytesRead);
-    const parser = new CodexSessionParser();
-    const events: RawAgentEvent[] = [];
-
-    let cursor = 0;
-    let nlIdx = fullBuffer.indexOf(0x0a, cursor);
-    while (nlIdx !== -1) {
-      let lineEnd = nlIdx;
-      if (lineEnd > cursor && fullBuffer[lineEnd - 1] === 0x0d) {
-        lineEnd -= 1;
-      }
-      const trimmed = fullBuffer.subarray(cursor, lineEnd).toString("utf8").trim();
-      if (trimmed) {
-        events.push(...parser.parseLine(trimmed));
-      }
-      cursor = nlIdx + 1;
-      nlIdx = fullBuffer.indexOf(0x0a, cursor);
-    }
-
-    let handoffOffset = bytesRead;
-    if (cursor < fullBuffer.length) {
-      const trimmed = fullBuffer.subarray(cursor).toString("utf8").trim();
-      if (trimmed) {
-        let isValidJson = false;
-        try {
-          JSON.parse(trimmed);
-          isValidJson = true;
-        } catch {
-          isValidJson = false;
-        }
-        if (isValidJson) {
+      dev = st.dev;
+      ino = st.ino;
+      const targetSize = st.size;
+      const result = streamCompleteJsonlLinesFromFd(
+        fd,
+        (trimmed) => {
           events.push(...parser.parseLine(trimmed));
-        } else {
-          // Leave offset at the start of an incomplete trailing line so watch() parses it once finished.
-          handoffOffset = cursor;
-        }
+        },
+        { maxBytes: targetSize, readChunk: this.historyReadChunk, parseCompleteFinalLine: true },
+      );
+      if (result.eofEarly) {
+        throw new SourceLostError(`Codex session source truncated during read: ${session.sourceLocation}`);
+      }
+      consumedOffset = result.consumedOffset;
+      minObservedSize = Math.max(targetSize, pathStat.size, result.bytesRead);
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
       }
     }
 
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
-      offset: handoffOffset,
-      dev: st.dev,
-      ino: st.ino,
+      offset: consumedOffset,
+      minObservedSize,
+      dev,
+      ino,
       parser,
     });
     return events;
@@ -966,17 +961,25 @@ export class CodexCliAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    const pendingHandoff = this.historyHandoffs.get(session);
-    this.historyHandoffs.delete(session);
-
-    const handoff =
-      session.startOffset === undefined &&
-      pendingHandoff !== undefined &&
-      pendingHandoff.sourceLocation === session.sourceLocation &&
-      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
-        ? pendingHandoff
-        : undefined;
+    let handoff: CodexHistoryHandoff | undefined;
+    if (session.startOffset !== undefined) {
+      this.historyHandoffs.delete(session);
+    } else {
+      const candidate = this.historyHandoffs.get(session);
+      if (candidate) {
+        if (candidate.sourceLocation !== session.sourceLocation) {
+          this.historyHandoffs.delete(session);
+        } else {
+          if (
+            (session.pinnedDev !== undefined && session.pinnedDev !== candidate.dev) ||
+            (session.pinnedIno !== undefined && session.pinnedIno !== candidate.ino)
+          ) {
+            throw new SourceLostError("Source file identity does not match history handoff");
+          }
+          handoff = candidate;
+        }
+      }
+    }
 
     const parser = handoff?.parser ?? new CodexSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
@@ -985,7 +988,13 @@ export class CodexCliAdapter implements PublisherAdapter {
       pinnedDev: session.pinnedDev ?? handoff?.dev,
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
+      minObservedSize: session.startOffset === undefined ? handoff?.minObservedSize : undefined,
     });
+    // Consume the handoff only after pinned open/validation succeeds, and strictly before
+    // tailer.start() synchronously drains records and invokes onEvent.
+    if (handoff) {
+      this.historyHandoffs.delete(session);
+    }
     let stopped = false;
     const stop = tailer.start(
       (line) => {
