@@ -3248,9 +3248,9 @@ describe("T3 thread adapter hardening", () => {
     ]);
   });
 
-  test("Astra 7: crossing MAX_HYDRATION_TOTAL_BYTES truncates cleanly at UTF-8 boundary with explicit indicator and settles deterministically on next poll", async () => {
+  test("Astra 7: crossing MAX_HYDRATION_TOTAL_BYTES fails closed by omitting raw over-cap body and settles deterministically on next poll", async () => {
     const baseText = "BASE|";
-    // 4-byte UTF-8 astral emoji repeated past MAX_HYDRATION_TOTAL_BYTES so the byte limit cuts mid-codepoint.
+    // 4-byte UTF-8 astral emoji repeated past MAX_HYDRATION_TOTAL_BYTES so the byte limit is crossed.
     const emojiCount = Math.ceil(MAX_HYDRATION_TOTAL_BYTES / 4) + 64;
     const hugeEmojiChunk = "🚀".repeat(emojiCount);
     expect(Buffer.byteLength(hugeEmojiChunk, "utf8")).toBeGreaterThan(MAX_HYDRATION_TOTAL_BYTES);
@@ -3321,15 +3321,13 @@ describe("T3 thread adapter hardening", () => {
     expect(cappedEvent.kind).toBe("message");
     if (cappedEvent.kind !== "message") throw new Error("expected message event");
 
-    // Must NOT discard the entire chunk and publish just "BASE|"!
-    expect(cappedEvent.text.startsWith(`${baseText}🚀`)).toBe(true);
-    // Must end with the explicit truncation indicator.
-    expect(cappedEvent.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(true);
-    // Must stay strictly within MAX_HYDRATION_TOTAL_BYTES and preserve ~2 MiB of valid UTF-8 content.
+    // Must fail closed by suppressing the over-cap raw body so zero unredacted bytes straddling
+    // the 2 MiB boundary can leak before downstream env-literal masking.
+    expect(cappedEvent.text).toBe(HYDRATION_TRUNCATION_MARKER);
+    expect(cappedEvent.text.includes(baseText)).toBe(false);
+    expect(cappedEvent.text.includes("🚀")).toBe(false);
     const publishedBytes = Buffer.byteLength(cappedEvent.text, "utf8");
     expect(publishedBytes).toBeLessThanOrEqual(MAX_HYDRATION_TOTAL_BYTES);
-    expect(publishedBytes).toBeGreaterThan(MAX_HYDRATION_TOTAL_BYTES - 16);
-    // Clean UTF-8 boundary: no replacement character and exact Buffer round-trip.
     expect(cappedEvent.text.includes("\uFFFD")).toBe(false);
     expect(Buffer.from(cappedEvent.text, "utf8").toString("utf8")).toBe(cappedEvent.text);
 
@@ -3357,8 +3355,8 @@ describe("T3 thread adapter hardening", () => {
       stop();
     }
 
-    // Part 2: Exact 2 MiB boundary with textTruncated=false completes WITHOUT marker,
-    // while exact 2 MiB with textTruncated=true IS explicitly capped with the marker.
+    // Part 2: Exact 2 MiB boundary with textTruncated=false completes WITHOUT omission,
+    // while exact 2 MiB with textTruncated=true IS suppressed with the omission marker.
     const exactRemaining = MAX_HYDRATION_TOTAL_BYTES - Buffer.byteLength(baseText, "utf8");
     const exactChunk = "a".repeat(exactRemaining);
 
@@ -3429,9 +3427,9 @@ describe("T3 thread adapter hardening", () => {
       throw new Error("expected message events");
     }
     expect(Buffer.byteLength(exactOk.text, "utf8")).toBe(MAX_HYDRATION_TOTAL_BYTES);
-    expect(exactOk.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(false);
+    expect(exactOk.text).not.toBe(HYDRATION_TRUNCATION_MARKER);
+    expect(exactMore.text).toBe(HYDRATION_TRUNCATION_MARKER);
     expect(Buffer.byteLength(exactMore.text, "utf8")).toBeLessThanOrEqual(MAX_HYDRATION_TOTAL_BYTES);
-    expect(exactMore.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(true);
   });
 
   test("Astra R2-1: foreign base item rejects unidentified continuation inheriting outer page thread", async () => {
@@ -4219,7 +4217,7 @@ describe("T3 thread adapter hardening", () => {
     expect(Buffer.from(ev.text, "utf8").toString("utf8")).toBe(ev.text);
 
     // Also verify when an over-budget message splits a surrogate pair right at the cap boundary,
-    // capHydratedText produces valid UTF-8 with no dangling surrogate or U+FFFD.
+    // over-cap suppression omits raw content cleanly with no dangling surrogate or U+FFFD.
     const markerBytes = Buffer.byteLength(HYDRATION_TRUNCATION_MARKER, "utf8");
     const maxContentBytes = MAX_HYDRATION_TOTAL_BYTES - markerBytes;
     const overPrefix = "b".repeat(maxContentBytes - 4) + highSurrogate;
@@ -4266,10 +4264,9 @@ describe("T3 thread adapter hardening", () => {
     expect(overHistory).toHaveLength(1);
     const overEv = overHistory[0]!;
     if (overEv.kind !== "message") throw new Error("expected message event");
-    expect(overEv.text.endsWith(HYDRATION_TRUNCATION_MARKER)).toBe(true);
-    expect(overEv.text.slice(0, -HYDRATION_TRUNCATION_MARKER.length).endsWith(rocket)).toBe(true);
+    expect(overEv.text).toBe(HYDRATION_TRUNCATION_MARKER);
     expect(overEv.text.includes("\uFFFD")).toBe(false);
-    expect(Buffer.byteLength(overEv.text, "utf8")).toBe(MAX_HYDRATION_TOTAL_BYTES);
+    expect(Buffer.byteLength(overEv.text, "utf8")).toBeLessThanOrEqual(MAX_HYDRATION_TOTAL_BYTES);
   });
 
   test("Astra R2-6: sparse even positions (>5,000 running) do not pin replay cursor on nonexistent odd positions", async () => {
@@ -17890,6 +17887,681 @@ describe("Antigravity transcript adapter hardening", () => {
       expect(liveErrors[0]).toBeInstanceOf(SourceLostError);
     } finally {
       stopLive();
+    }
+  });
+
+  test("Astra PR25 T3 Hydration Finding 1: truncated file_change hydrates continuation to validate all paths and fails closed when incomplete or over cap", async () => {
+    const allowedPrefixPatch = [
+      "diff --git a/src/allowed.ts b/src/allowed.ts",
+      "--- a/src/allowed.ts",
+      "+++ b/src/allowed.ts",
+      "@@ -1 +1 @@",
+      "-export const ok = 1;",
+      "+export const ok = 2;",
+      "",
+    ].join("\n");
+
+    const blockedContinuationPatch = [
+      "diff --git a/.env b/.env",
+      "--- a/.env",
+      "+++ b/.env",
+      "@@ -1 +1 @@",
+      "-DUMMY_KEY=old",
+      "+DUMMY_KEY=new",
+    ].join("\n");
+
+    const splitBoundaryBase = `${allowedPrefixPatch}diff --git a/.e`;
+    const splitBoundaryCont = [
+      "nv b/.env",
+      "--- a/.env",
+      "+++ b/.env",
+      "@@ -1 +1 @@",
+      "-DUMMY_KEY=old",
+      "+DUMMY_KEY=new",
+    ].join("\n");
+
+    const allowedSecondPatch = [
+      "diff --git a/src/second.ts b/src/second.ts",
+      "--- a/src/second.ts",
+      "+++ b/src/second.ts",
+      "@@ -1 +1 @@",
+      "-export const two = 1;",
+      "+export const two = 2;",
+    ].join("\n");
+
+    const outOfScopeSecondPatch = [
+      "diff --git a/private/outside.ts b/private/outside.ts",
+      "--- a/private/outside.ts",
+      "+++ b/private/outside.ts",
+      "@@ -1 +1 @@",
+      "-export const priv = 1;",
+      "+export const priv = 2;",
+    ].join("\n");
+
+    // 1. Multi-file truncated file_change items:
+    //    - fc-blocked-in-cont: second (blocked .env) header lives in continuation -> MUST BE DROPPED!
+    //    - fc-blocked-split: blocked .env header is split across chunk boundary -> MUST BE DROPPED!
+    //    - fc-allowed-multi: both files allowed -> hydrated and emitted with extraPaths!
+    //    - fc-out-of-scope-cont: continuation touches private/outside.ts -> extraPaths populated so ScopeFilter drops it!
+    const hydrationAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-fc-hydration",
+      fetcher: async (req) => {
+        if (req.itemId === "fc-blocked-in-cont") {
+          return {
+            threadId: "synthetic-fc-hydration",
+            items: [
+              threadItem(1, {
+                itemId: "fc-blocked-in-cont",
+                type: "file_change",
+                status: "completed",
+                text: blockedContinuationPatch,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "fc-blocked-split") {
+          return {
+            threadId: "synthetic-fc-hydration",
+            items: [
+              threadItem(2, {
+                itemId: "fc-blocked-split",
+                type: "file_change",
+                status: "completed",
+                text: splitBoundaryCont,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "fc-allowed-multi") {
+          return {
+            threadId: "synthetic-fc-hydration",
+            items: [
+              threadItem(3, {
+                itemId: "fc-allowed-multi",
+                type: "file_change",
+                status: "completed",
+                text: allowedSecondPatch,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "fc-out-of-scope-cont") {
+          return {
+            threadId: "synthetic-fc-hydration",
+            items: [
+              threadItem(4, {
+                itemId: "fc-out-of-scope-cont",
+                type: "file_change",
+                status: "completed",
+                text: outOfScopeSecondPatch,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "synthetic-fc-hydration",
+          items: [
+            threadItem(1, {
+              itemId: "fc-blocked-in-cont",
+              type: "file_change",
+              status: "completed",
+              filePath: "src/allowed.ts",
+              text: allowedPrefixPatch,
+              textTruncated: true,
+              nextTextOffset: allowedPrefixPatch.length,
+            }),
+            threadItem(2, {
+              itemId: "fc-blocked-split",
+              type: "file_change",
+              status: "completed",
+              filePath: "src/allowed.ts",
+              text: splitBoundaryBase,
+              textTruncated: true,
+              nextTextOffset: splitBoundaryBase.length,
+            }),
+            threadItem(3, {
+              itemId: "fc-allowed-multi",
+              type: "file_change",
+              status: "completed",
+              filePath: "src/allowed.ts",
+              text: allowedPrefixPatch,
+              textTruncated: true,
+              nextTextOffset: allowedPrefixPatch.length,
+            }),
+            threadItem(4, {
+              itemId: "fc-out-of-scope-cont",
+              type: "file_change",
+              status: "completed",
+              filePath: "src/allowed.ts",
+              text: allowedPrefixPatch,
+              textTruncated: true,
+              nextTextOffset: allowedPrefixPatch.length,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 4,
+        };
+      },
+    });
+    const [hydrationSession] = await hydrationAdapter.discoverSessions();
+    const hydrationHistory = await hydrationAdapter.readHistory(hydrationSession!);
+    expect(hydrationHistory.map((ev) => ev.id)).toEqual(["fc-allowed-multi", "fc-out-of-scope-cont"]);
+
+    const allowedMulti = hydrationHistory[0]!;
+    expect(allowedMulti.kind).toBe("file_change");
+    if (allowedMulti.kind === "file_change") {
+      expect(allowedMulti.filePath).toBe("src/allowed.ts");
+      expect(allowedMulti.context?.extraPaths).toContain("src/second.ts");
+      expect(allowedMulti.diffPatch).toBe(allowedPrefixPatch + allowedSecondPatch);
+    }
+
+    const outOfScopeEvent = hydrationHistory[1]!;
+    expect(outOfScopeEvent.kind).toBe("file_change");
+    if (outOfScopeEvent.kind === "file_change") {
+      expect(outOfScopeEvent.context?.extraPaths).toContain("private/outside.ts");
+    }
+    const customDenyPipeline = new RedactionPipeline({
+      blocklist: { extraDenyPatterns: ["private/**"] },
+    });
+    expect(customDenyPipeline.project(allowedMulti, 1).status).toBe("emitted");
+    expect(customDenyPipeline.project(outOfScopeEvent, 2)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    // 2. Fail closed when file_change continuation fails (missing item or non-advancing offset),
+    //    exceeds MAX_HYDRATION_TOTAL_BYTES, or lacks a continuation offset across all entrypoints.
+    const truncatedDirect = threadItem(10, {
+      itemId: "fc-trunc-direct",
+      type: "file_change",
+      status: "completed",
+      filePath: "src/allowed.ts",
+      text: allowedPrefixPatch,
+      textTruncated: true,
+      nextTextOffset: null,
+    });
+    expect(parseT3ThreadItems([truncatedDirect])).toEqual([]);
+    const reducedTruncFc = reduceT3ThreadPage(
+      { items: [truncatedDirect], hasMore: false, nextPosition: 10 },
+      undefined,
+      { threadId: "synthetic-fc-direct" },
+    );
+    expect(reducedTruncFc.updates).toEqual([]);
+    expect(reducedTruncFc.truncatedItemIds).toEqual(["fc-trunc-direct"]);
+    expect(reducedTruncFc.nextCursor.afterPosition).toBe(9);
+
+    const ingestTruncFc = new T3IngestState().ingestPage({
+      thread: { threadId: "synthetic-fc-direct" },
+      items: [truncatedDirect],
+      hasMore: false,
+      nextPosition: 10,
+    });
+    expect(ingestTruncFc.updates).toEqual([]);
+    expect(ingestTruncFc.truncatedItemIds).toEqual(["fc-trunc-direct"]);
+    expect(ingestTruncFc.nextAfterPosition).toBe(9);
+
+    // 2a. Missing continuation / non-advancing offset fails closed on poll 1 without emitting prefix.
+    let failPolls = 0;
+    const failContinuationAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-fc-fail-cont",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "fc-missing-cont") {
+          // Poll 1: missing continuation item; Poll 2: completes with blocked .env header!
+          if (failPolls === 1) {
+            return {
+              threadId: "synthetic-fc-fail-cont",
+              items: [],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+          return {
+            threadId: "synthetic-fc-fail-cont",
+            items: [
+              threadItem(1, {
+                itemId: "fc-missing-cont",
+                type: "file_change",
+                status: "completed",
+                text: blockedContinuationPatch,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "fc-non-advancing") {
+          return {
+            threadId: "synthetic-fc-fail-cont",
+            items: [
+              threadItem(2, {
+                itemId: "fc-non-advancing",
+                type: "file_change",
+                status: "completed",
+                text: "+extra",
+                textTruncated: true,
+                nextTextOffset: allowedPrefixPatch.length, // does NOT advance!
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        failPolls += 1;
+        const after = req.afterPosition ?? -1;
+        const pageItems: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "fc-missing-cont",
+            type: "file_change",
+            status: "completed",
+            filePath: "src/allowed.ts",
+            text: allowedPrefixPatch,
+            textTruncated: true,
+            nextTextOffset: allowedPrefixPatch.length,
+          }),
+          threadItem(2, {
+            itemId: "fc-non-advancing",
+            type: "file_change",
+            status: "completed",
+            filePath: "src/allowed.ts",
+            text: allowedPrefixPatch,
+            textTruncated: true,
+            nextTextOffset: allowedPrefixPatch.length,
+          }),
+          threadItem(3, {
+            itemId: "fc-no-offset",
+            type: "file_change",
+            status: "completed",
+            filePath: "src/allowed.ts",
+            text: allowedPrefixPatch,
+            textTruncated: true,
+            nextTextOffset: null,
+          }),
+        ].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-fc-fail-cont",
+          items: pageItems,
+          hasMore: false,
+          nextPosition: pageItems.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [failSession] = await failContinuationAdapter.discoverSessions();
+    expect(await failContinuationAdapter.readHistory(failSession!)).toEqual([]);
+
+    // 2b. Exceeding MAX_HYDRATION_TOTAL_BYTES fails closed (drops file_change completely) and
+    //     settles without pinning the cursor or re-fetching on subsequent polls.
+    const hugePadding = `+${"a".repeat(MAX_HYDRATION_TOTAL_BYTES)}\n`;
+    let overCapPolls = 0;
+    let overCapContCalls = 0;
+    const overCapAfterPositions: number[] = [];
+    const overCapFcAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-fc-over-cap",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "fc-over-cap") {
+          overCapContCalls += 1;
+          return {
+            threadId: "synthetic-fc-over-cap",
+            items: [
+              threadItem(2, {
+                itemId: "fc-over-cap",
+                type: "file_change",
+                status: "completed",
+                text: hugePadding + blockedContinuationPatch,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        overCapPolls += 1;
+        const after = req.afterPosition ?? -1;
+        overCapAfterPositions.push(after);
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "pin-running-fc",
+            type: "assistant_message",
+            status: overCapPolls <= 2 ? "running" : "completed",
+            text: overCapPolls <= 2 ? "Running..." : "Done",
+          }),
+          threadItem(2, {
+            itemId: "fc-over-cap",
+            type: "file_change",
+            status: "completed",
+            filePath: "src/allowed.ts",
+            text: allowedPrefixPatch,
+            textTruncated: true,
+            nextTextOffset: allowedPrefixPatch.length,
+          }),
+        ].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-fc-over-cap",
+          items: all,
+          hasMore: false,
+          nextPosition: all.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [overCapFcSession] = await overCapFcAdapter.discoverSessions();
+    const overCapFcHistory = await overCapFcAdapter.readHistory(overCapFcSession!);
+    expect(overCapFcHistory.map((ev) => ev.id)).toEqual(["pin-running-fc"]);
+    expect(overCapContCalls).toBe(1);
+
+    const overCapLive: RawAgentEvent[] = [];
+    const overCapErrors: Error[] = [];
+    const stopOverCap = await overCapFcAdapter.watch(
+      overCapFcSession!,
+      (ev) => overCapLive.push(ev),
+      (err) => overCapErrors.push(err),
+    );
+    try {
+      await until(() => overCapPolls >= 4 && overCapLive.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(overCapErrors).toEqual([]);
+      expect(overCapContCalls).toBe(1);
+      expect(overCapAfterPositions.slice(0, 4)).toEqual([-1, 0, 0, 2]);
+      expect(overCapLive).toHaveLength(1);
+      expect(overCapLive[0]).toMatchObject({ id: "pin-running-fc", text: "Done" });
+    } finally {
+      stopOverCap();
+    }
+
+    // 2c. Multi-poll file_change (> MAX_TEXT_CONTINUATION_PAGES) does NOT emit unverified partial
+    //     prefix on poll 1; poll 2 finishes page 33 and drops if page 33 touches a blocked file.
+    const totalFcPages = MAX_TEXT_CONTINUATION_PAGES + 1;
+    const fcBase = allowedPrefixPatch;
+    const fcChunks = Array.from({ length: totalFcPages }, (_, idx) =>
+      idx === totalFcPages - 1 ? blockedContinuationPatch : `+line_${idx}\n`,
+    );
+    const fcOffsets: number[] = [fcBase.length];
+    for (const c of fcChunks) {
+      fcOffsets.push(fcOffsets.at(-1)! + c.length);
+    }
+    let multiPollFcPages = 0;
+    const multiPollAfter: number[] = [];
+    const multiPollFcAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-fc-33-pages",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "fc-33-blocked") {
+          const idx = fcOffsets.indexOf(req.textOffset ?? -1);
+          const isLast = idx === totalFcPages - 1;
+          return {
+            threadId: "synthetic-fc-33-pages",
+            items: [
+              threadItem(1, {
+                itemId: "fc-33-blocked",
+                type: "file_change",
+                status: "completed",
+                text: fcChunks[idx]!,
+                textTruncated: !isLast,
+                nextTextOffset: isLast ? null : fcOffsets[idx + 1]!,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        multiPollFcPages += 1;
+        const after = req.afterPosition ?? -1;
+        multiPollAfter.push(after);
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "fc-33-blocked",
+            type: "file_change",
+            status: "completed",
+            filePath: "src/allowed.ts",
+            text: fcBase,
+            textTruncated: true,
+            nextTextOffset: fcBase.length,
+          }),
+          ...(multiPollFcPages >= 2
+            ? [
+                threadItem(2, {
+                  itemId: "msg-after-fc33",
+                  type: "assistant_message",
+                  status: "completed",
+                  text: "After multi-poll blocked file change",
+                }),
+              ]
+            : []),
+        ].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-fc-33-pages",
+          items: all,
+          hasMore: false,
+          nextPosition: all.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [multiPollFcSession] = await multiPollFcAdapter.discoverSessions();
+    // Poll 1: 32 pages fetched, still truncated -> MUST NOT emit partial file_change!
+    expect(await multiPollFcAdapter.readHistory(multiPollFcSession!)).toEqual([]);
+
+    const multiPollLive: RawAgentEvent[] = [];
+    const stopMultiPollFc = await multiPollFcAdapter.watch(
+      multiPollFcSession!,
+      (ev) => multiPollLive.push(ev),
+    );
+    try {
+      await until(() => multiPollFcPages >= 3 && multiPollLive.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      // Poll 2 completes page 33 (which names .env -> dropped!) and emits only msg-after-fc33.
+      expect(multiPollAfter.slice(0, 3)).toEqual([-1, 0, 2]);
+      expect(multiPollLive).toHaveLength(1);
+      expect(multiPollLive[0]).toMatchObject({ id: "msg-after-fc33" });
+    } finally {
+      stopMultiPollFc();
+    }
+  });
+
+  test("Astra PR25 T3 Hydration Finding 2: over-cap hydrated message never leaks an env literal straddling the 2 MiB cap through RedactionPipeline or SharedStreamSession", async () => {
+    const secretAtOldSlice = "SYNTHETIC_ENV_STRADDLE_OLD_SLICE_9876543210";
+    const secretAt2MiB = "SYNTHETIC_ENV_STRADDLE_EXACT_2MIB_1234567890";
+    const secretInExactComplete = "SYNTHETIC_ENV_COMPLETE_AT_TAIL_555566667777";
+    const envLiterals = [secretAtOldSlice, secretAt2MiB, secretInExactComplete];
+
+    const basePrefix = "PREFIX:";
+    // Place secretAtOldSlice straddling (2 MiB - 46) AND secretAt2MiB straddling exact 2 MiB!
+    const oldSliceOffset = MAX_HYDRATION_TOTAL_BYTES - 46 - Math.floor(secretAtOldSlice.length / 2);
+    const padBeforeOld = "p".repeat(oldSliceOffset - basePrefix.length);
+    const posAfterOld = basePrefix.length + padBeforeOld.length + secretAtOldSlice.length;
+    const exact2MiBOffset = MAX_HYDRATION_TOTAL_BYTES - Math.floor(secretAt2MiB.length / 2);
+    const padBetween = "q".repeat(exact2MiBOffset - posAfterOld);
+    const overCapChunk = padBeforeOld + secretAtOldSlice + padBetween + secretAt2MiB + "TRAILING";
+    expect(Buffer.byteLength(basePrefix + overCapChunk, "utf8")).toBeGreaterThan(
+      MAX_HYDRATION_TOTAL_BYTES,
+    );
+
+    // Also test exact 2 MiB with textTruncated=true where first half of secretAt2MiB sits at the end
+    // of the fetched chunk and second half would live in an unfetched continuation page.
+    const halfSecret = secretAt2MiB.slice(0, Math.floor(secretAt2MiB.length / 2));
+    const exactTruncatedChunk =
+      "r".repeat(MAX_HYDRATION_TOTAL_BYTES - basePrefix.length - halfSecret.length) + halfSecret;
+    expect(Buffer.byteLength(basePrefix + exactTruncatedChunk, "utf8")).toBe(
+      MAX_HYDRATION_TOTAL_BYTES,
+    );
+
+    // Also test exact 2 MiB complete (textTruncated=false) with secretInExactComplete at the tail:
+    // MUST complete in full and be cleanly masked by RedactionPipeline!
+    const exactCompleteChunk =
+      "s".repeat(MAX_HYDRATION_TOTAL_BYTES - basePrefix.length - secretInExactComplete.length) +
+      secretInExactComplete;
+    expect(Buffer.byteLength(basePrefix + exactCompleteChunk, "utf8")).toBe(
+      MAX_HYDRATION_TOTAL_BYTES,
+    );
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-cap-env-straddle",
+      fetcher: async (req) => {
+        if (req.itemId === "msg-straddle-over") {
+          return {
+            threadId: "synthetic-cap-env-straddle",
+            items: [
+              threadItem(1, {
+                itemId: "msg-straddle-over",
+                type: "assistant_message",
+                status: "completed",
+                text: overCapChunk,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "msg-straddle-exact-trunc") {
+          return {
+            threadId: "synthetic-cap-env-straddle",
+            items: [
+              threadItem(2, {
+                itemId: "msg-straddle-exact-trunc",
+                type: "assistant_message",
+                status: "completed",
+                text: exactTruncatedChunk,
+                textTruncated: true,
+                nextTextOffset: MAX_HYDRATION_TOTAL_BYTES,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "msg-exact-complete-secret") {
+          return {
+            threadId: "synthetic-cap-env-straddle",
+            items: [
+              threadItem(3, {
+                itemId: "msg-exact-complete-secret",
+                type: "assistant_message",
+                status: "completed",
+                text: exactCompleteChunk,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "synthetic-cap-env-straddle",
+          items: [
+            threadItem(1, {
+              itemId: "msg-straddle-over",
+              type: "assistant_message",
+              status: "completed",
+              text: basePrefix,
+              textTruncated: true,
+              nextTextOffset: basePrefix.length,
+            }),
+            threadItem(2, {
+              itemId: "msg-straddle-exact-trunc",
+              type: "assistant_message",
+              status: "completed",
+              text: basePrefix,
+              textTruncated: true,
+              nextTextOffset: basePrefix.length,
+            }),
+            threadItem(3, {
+              itemId: "msg-exact-complete-secret",
+              type: "assistant_message",
+              status: "completed",
+              text: basePrefix,
+              textTruncated: true,
+              nextTextOffset: basePrefix.length,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 3,
+        };
+      },
+    });
+
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(3);
+
+    const pipeline = new RedactionPipeline({ envLiterals });
+    const stream = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "synthetic-cap-env-straddle" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      envLiterals,
+      disclosure: {
+        level: "activity_plus_chat",
+        includeRawStdout: false,
+        includeRawFileContent: false,
+        includeSubagentLogs: false,
+        attachmentPolicy: "summary_only",
+        redactPii: true,
+      },
+    });
+
+    const projectedTexts = new Map<string, string>();
+    for (const [idx, rawEvent] of history.entries()) {
+      const projected = pipeline.project(rawEvent, idx + 1, {
+        level: "activity_plus_chat",
+        includeRawStdout: false,
+        includeRawFileContent: false,
+        includeSubagentLogs: false,
+        attachmentPolicy: "summary_only",
+        redactPii: true,
+      });
+      expect(projected.status).toBe("emitted");
+      if (projected.status === "emitted" && projected.event.kind === "chat") {
+        projectedTexts.set(rawEvent.id, projected.event.payload.text);
+      }
+      stream.ingest(rawEvent);
+    }
+
+    // Both over-cap events MUST suppress the raw body completely: zero bytes of either straddling
+    // secret prefix/suffix can leak in raw events, RedactionPipeline output, or SharedStreamSession.
+    for (const id of ["msg-straddle-over", "msg-straddle-exact-trunc"]) {
+      const text = projectedTexts.get(id)!;
+      expect(text).toBe(HYDRATION_TRUNCATION_MARKER);
+      for (const secret of [secretAtOldSlice, secretAt2MiB]) {
+        expect(text.includes(secret.slice(0, 8))).toBe(false);
+        expect(text.includes(secret.slice(-8))).toBe(false);
+        expect(text.includes(secret)).toBe(false);
+      }
+    }
+
+    // Exact 2 MiB complete event hydrates in full and RedactionPipeline masks the tail secret cleanly.
+    const completeText = projectedTexts.get("msg-exact-complete-secret")!;
+    expect(completeText.endsWith("[REDACTED:ENV]")).toBe(true);
+    expect(completeText.includes(secretInExactComplete)).toBe(false);
+    expect(completeText.includes(secretInExactComplete.slice(0, 12))).toBe(false);
+
+    // Verify SharedStreamSession preview events carry the same safe projected outputs.
+    const previewEvents = stream.getHostPreviewEvents();
+    expect(previewEvents).toHaveLength(3);
+    const snapSerialized = JSON.stringify(previewEvents);
+    for (const secret of envLiterals) {
+      expect(snapSerialized.includes(secret)).toBe(false);
+      expect(snapSerialized.includes(secret.slice(0, 12))).toBe(false);
+      expect(snapSerialized.includes(secret.slice(-12))).toBe(false);
     }
   });
 });

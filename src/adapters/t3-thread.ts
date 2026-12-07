@@ -62,7 +62,7 @@ const NON_TERMINAL_STATUSES = new Set(["running", "pending", "waiting", "startin
 export const MAX_TEXT_CONTINUATION_PAGES = 32;
 export const MAX_HYDRATION_REVISION_RETRIES = 3;
 export const MAX_HYDRATION_TOTAL_BYTES = 2 * 1024 * 1024;
-export const HYDRATION_TRUNCATION_MARKER = "\n...[truncated: exceeded 2 MiB hydration limit]";
+export const HYDRATION_TRUNCATION_MARKER = "[omitted: exceeded 2 MiB hydration limit]";
 export const MAX_ACTIVE_HYDRATIONS = 64;
 const MAX_DIFF_HEADER_LENGTH = 4096;
 const MAX_DIFF_GIT_SPLIT_CANDIDATES = 16;
@@ -825,48 +825,6 @@ function joinedUtf8ByteLength(
   return prefixBytes + chunkBytes - (hasSplitSurrogateBoundary(prefixText, nextChunk) ? 2 : 0);
 }
 
-function truncateUtf8ToBytes(text: string, maxBytes: number): string {
-  if (maxBytes <= 0 || text.length === 0) return "";
-  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so the prefix within maxBytes
-  // cannot exceed maxBytes UTF-16 code units. Avoid slicing in the middle of a surrogate pair.
-  let sliceEnd = Math.min(text.length, maxBytes);
-  if (sliceEnd < text.length) {
-    const lastCode = text.charCodeAt(sliceEnd - 1);
-    if (isHighSurrogate(lastCode)) {
-      sliceEnd -= 1;
-    }
-  }
-  const candidate = sliceEnd < text.length ? text.slice(0, sliceEnd) : text;
-  const buf = Buffer.from(candidate, "utf8");
-  if (buf.length <= maxBytes) return candidate;
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return buf.subarray(0, end).toString("utf8");
-}
-
-function capHydratedText(prefixText: string, prefixBytes: number, nextChunk?: string): string {
-  const markerBytes = Buffer.byteLength(HYDRATION_TRUNCATION_MARKER, "utf8");
-  const maxContentBytes = Math.max(0, MAX_HYDRATION_TOTAL_BYTES - markerBytes);
-  if (nextChunk && hasSplitSurrogateBoundary(prefixText, nextChunk)) {
-    // Joining a split surrogate pair across the boundary changes UTF-8 byte length from 3+3 to 4 (+1 net byte).
-    if (prefixBytes + 1 <= maxContentBytes) {
-      const pairPrefix = prefixText + nextChunk[0]!;
-      const pairBytes = prefixBytes + 1;
-      const chunkPrefix = truncateUtf8ToBytes(nextChunk.slice(1), maxContentBytes - pairBytes);
-      return `${pairPrefix}${chunkPrefix}${HYDRATION_TRUNCATION_MARKER}`;
-    }
-    return `${truncateUtf8ToBytes(prefixText.slice(0, -1), maxContentBytes)}${HYDRATION_TRUNCATION_MARKER}`;
-  }
-  if (prefixBytes >= maxContentBytes) {
-    return `${truncateUtf8ToBytes(prefixText, maxContentBytes)}${HYDRATION_TRUNCATION_MARKER}`;
-  }
-  const remainingBytes = maxContentBytes - prefixBytes;
-  const chunkPrefix = nextChunk ? truncateUtf8ToBytes(nextChunk, remainingBytes) : "";
-  return `${prefixText}${chunkPrefix}${HYDRATION_TRUNCATION_MARKER}`;
-}
-
 function parseSourceTimestamp(item: T3ThreadItem): number | undefined {
   if (typeof item.updatedAt === "string") {
     const updated = Date.parse(item.updatedAt);
@@ -973,6 +931,11 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
       };
     }
     case "file_change": {
+      // Fail closed on truncated/incomplete file_change items: we cannot verify that no blocked
+      // or out-of-scope file path appears in the omitted continuation of a multi-file patch.
+      if (item.textTruncated === true) {
+        return;
+      }
       const text = typeof item.text === "string" ? item.text : "";
       const firstLine = text.split(/\r?\n/, 1)[0]?.trim();
       const explicitFilePath = nonEmptyString(item.filePath);
@@ -1142,6 +1105,8 @@ export interface T3PreShareSuppression {
   prefixHash: string;
   wasTruncated: boolean;
   timestamp?: ParsedItemTimestamp;
+  filePath?: string | null;
+  title?: string | null;
 }
 
 export interface T3RetainedPreShareDigest {
@@ -1249,8 +1214,12 @@ function isRunningItem(item: T3ThreadItem): boolean {
   return NON_TERMINAL_STATUSES.has(item.status ?? "");
 }
 
-function isHydratableItemType(type: string): boolean {
+function isTextOnlyItemType(type: string): boolean {
   return type === "user_message" || type === "assistant_message";
+}
+
+function isHydratableItemType(type: string): boolean {
+  return isTextOnlyItemType(type) || type === "file_change";
 }
 
 function isHydratableTruncatedItem(item: T3ThreadItem): boolean {
@@ -1322,6 +1291,19 @@ function selectMatchingContinuationChunk(
     ) {
       sawRevisionConflict = true;
       continue;
+    }
+    if (original.type === "file_change") {
+      const origFilePath = nonEmptyString(original.filePath);
+      const candFilePath = nonEmptyString(candidate.filePath);
+      const origTitle = nonEmptyString(original.title);
+      const candTitle = nonEmptyString(candidate.title);
+      if (
+        (origFilePath !== undefined && candFilePath !== undefined && origFilePath !== candFilePath) ||
+        (origTitle !== undefined && candTitle !== undefined && origTitle !== candTitle)
+      ) {
+        sawRevisionConflict = true;
+        continue;
+      }
     }
     return { status: "matched", item: candidate };
   }
@@ -1467,6 +1449,9 @@ function computeHydrationBaseFingerprint(
         normalizeMetadataValue(item.updatedAt),
         item.text ?? "",
         item.nextTextOffset ?? null,
+        ...(item.type === "file_change"
+          ? [normalizeMetadataValue(item.filePath), normalizeMetadataValue(item.title)]
+          : []),
       ]),
     )
     .digest("hex");
@@ -1483,6 +1468,9 @@ function computePreShareIdentityFingerprint(
         effectiveThreadId ?? null,
         normalizeMetadataValue(item.createdAt),
         normalizeMetadataValue(item.updatedAt),
+        ...(item.type === "file_change"
+          ? [normalizeMetadataValue(item.filePath), normalizeMetadataValue(item.title)]
+          : []),
       ]),
     )
     .digest("hex");
@@ -1500,6 +1488,9 @@ function computePreShareBaseFingerprint(
         normalizeMetadataValue(item.createdAt),
         normalizeMetadataValue(item.updatedAt),
         item.text ?? "",
+        ...(item.type === "file_change"
+          ? [normalizeMetadataValue(item.filePath), normalizeMetadataValue(item.title)]
+          : []),
       ]),
     )
     .digest("hex");
@@ -1518,6 +1509,12 @@ function createPreShareSuppression(
     prefixHash: hashText(prefix),
     wasTruncated: item.textTruncated === true,
     ...(timestamp ? { timestamp } : {}),
+    ...(item.type === "file_change"
+      ? {
+          filePath: normalizeMetadataValue(item.filePath),
+          title: normalizeMetadataValue(item.title),
+        }
+      : {}),
   };
 }
 
@@ -1811,6 +1808,9 @@ export interface T3CompletedItemState {
   updatedAt?: string | null;
   itemType?: string;
   isTextOnly?: boolean;
+  capped?: boolean;
+  filePath?: string | null;
+  title?: string | null;
   textLength: number;
   textHash: string;
   textPrefixSample: string;
@@ -1903,9 +1903,10 @@ function createCompletedItemState(
   item: T3ThreadItem,
   priorTimestamp?: ParsedItemTimestamp,
   preShare?: boolean,
+  capped?: boolean,
 ): T3CompletedItemState {
   const text = typeof item.text === "string" ? item.text : "";
-  const isTextOnly = isHydratableItemType(item.type);
+  const isTextOnly = isTextOnlyItemType(item.type);
   const retainFull = text.length <= MAX_COMPLETED_ITEM_TEXT_CHARS;
   return {
     position: item.position,
@@ -1914,6 +1915,13 @@ function createCompletedItemState(
     updatedAt: normalizeMetadataValue(item.updatedAt),
     itemType: item.type,
     isTextOnly,
+    ...(capped ? { capped: true } : {}),
+    ...(item.type === "file_change"
+      ? {
+          filePath: normalizeMetadataValue(item.filePath),
+          title: normalizeMetadataValue(item.title),
+        }
+      : {}),
     textLength: text.length,
     textHash: hashText(text),
     textPrefixSample: retainFull ? text : text.slice(0, COMPLETED_TEXT_PREFIX_SAMPLE_CHARS),
@@ -1971,6 +1979,7 @@ function recordAcceptedItemRevision(
     extraPriorTs?: ParsedItemTimestamp;
     preShare?: boolean;
     unchangedRevision?: boolean;
+    capped?: boolean;
   },
 ): void {
   const incomingTs = parseItemTimestamp(item);
@@ -1987,9 +1996,11 @@ function recordAcceptedItemRevision(
     }
   } else {
     runningTimestamps.delete(key);
-    const nextCompleted = createCompletedItemState(item, highestKnownTs);
+    const nextCompleted = createCompletedItemState(item, highestKnownTs, undefined, options?.capped);
     const unchangedCompleted =
       existingCompleted !== undefined &&
+      !existingCompleted.capped &&
+      !nextCompleted.capped &&
       existingCompleted.itemType === nextCompleted.itemType &&
       (nextCompleted.isTextOnly === true
         ? existingCompleted.textLength === nextCompleted.textLength &&
@@ -2042,7 +2053,7 @@ function matchesTrackedDigestContent(
   }
   if (
     digest.isTextOnly === true &&
-    isHydratableItemType(item.type) &&
+    isTextOnlyItemType(item.type) &&
     (digest.itemType === undefined || digest.itemType === item.type) &&
     digest.textHash !== undefined &&
     typeof item.text === "string" &&
@@ -2053,8 +2064,13 @@ function matchesTrackedDigestContent(
   }
   if (digest.preShareSuppression !== undefined && isHydratableItemType(item.type)) {
     const sup = digest.preShareSuppression;
+    const fileChangeMetadataMatches =
+      item.type !== "file_change" ||
+      (normalizeMetadataValue(item.filePath) === (sup.filePath ?? null) &&
+        normalizeMetadataValue(item.title) === (sup.title ?? null));
     if (
       (digest.itemType === undefined || digest.itemType === item.type) &&
+      fileChangeMetadataMatches &&
       typeof item.text === "string" &&
       item.text.length === sup.prefixLength &&
       hashText(item.text) === sup.prefixHash
@@ -2141,6 +2157,19 @@ function classifyTruncatedSnapshotOfCompleted(
   completed: T3CompletedItemState,
   item: T3ThreadItem,
 ): TruncatedSnapshotComparison {
+  if (completed.capped) {
+    return "mismatch";
+  }
+  if (completed.itemType !== undefined && completed.itemType !== item.type) {
+    return "mismatch";
+  }
+  if (
+    item.type === "file_change" &&
+    (normalizeMetadataValue(item.filePath) !== (completed.filePath ?? null) ||
+      normalizeMetadataValue(item.title) !== (completed.title ?? null))
+  ) {
+    return "mismatch";
+  }
   const incomingText = typeof item.text === "string" ? item.text : "";
   if (incomingText.length > completed.textLength) {
     return "mismatch";
@@ -3184,14 +3213,21 @@ export class T3ThreadAdapter implements PublisherAdapter {
         byteLength = Buffer.byteLength(baseText, "utf8");
       }
 
-      const finishCapped = (nextChunk?: string) => {
-        const cappedText = capHydratedText(fullText, byteLength, nextChunk);
+      const finishCapped = () => {
+        // Fail closed on over-cap items: never slice raw text at the 2 MiB boundary before
+        // downstream env-literal masking and secret scrubbing, because a secret straddling
+        // the boundary would lose its full match and leak an unmasked prefix.
         hydrations.delete(trackingKey);
         hydratedFingerprints.delete(trackingKey);
         cappedHydrationFingerprints.delete(trackingKey);
         cappedHydrationFingerprints.set(trackingKey, currentBaseFingerprint);
         return {
-          item: { ...currentItem, text: cappedText, textTruncated: true, nextTextOffset: null },
+          item: {
+            ...currentItem,
+            text: HYDRATION_TRUNCATION_MARKER,
+            textTruncated: true,
+            nextTextOffset: null,
+          },
           baseItem: currentItem,
           baseFingerprint: currentBaseFingerprint,
         };
@@ -3287,7 +3323,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           nextByteLength > MAX_HYDRATION_TOTAL_BYTES ||
           (nextByteLength === MAX_HYDRATION_TOTAL_BYTES && chunkItem.textTruncated)
         ) {
-          return finishCapped(chunkItem.text);
+          return finishCapped();
         }
 
         fullText += chunkItem.text;
@@ -3833,6 +3869,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
                   requireNextTextOffset: true,
                   extraPriorTs: parseItemTimestamp(item),
                   preShare: isSuppressedPreShare,
+                  capped: hydrationCapped,
                 });
               }
             }
@@ -3880,9 +3917,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
           let unchangedActivePreShare = false;
           const activeCompleted = completedItems.get(key);
           if (!completedPreShare && activeCompleted?.preShare === true) {
-            if (isHydratableItemType(item.type)) {
+            if (isTextOnlyItemType(item.type)) {
               const txt = typeof item.text === "string" ? item.text : "";
               unchangedActivePreShare =
+                !activeCompleted.capped &&
                 activeCompleted.itemType === item.type &&
                 txt.length === activeCompleted.textLength &&
                 hashText(txt) === activeCompleted.textHash;
