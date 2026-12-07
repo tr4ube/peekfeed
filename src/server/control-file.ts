@@ -40,6 +40,16 @@ function currentUid(): number | undefined {
   return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
+function createWindowsUserSidResolver(execFile?: typeof execFileSync): () => string {
+  let cached: string | undefined;
+  return () => {
+    if (cached === undefined) {
+      cached = resolveWindowsCurrentUserSid(execFile);
+    }
+    return cached;
+  };
+}
+
 function assertTrustedAncestors(
   dirPath: string,
   options: {
@@ -47,6 +57,9 @@ function assertTrustedAncestors(
     platform?: NodeJS.Platform;
     allowMissing?: boolean;
     checkTargetDir?: boolean;
+    execFileSync?: typeof execFileSync;
+    verifyWindowsTrustedAncestor?: (ancestorPath: string, opts: WindowsTrustedAncestorOptions) => void;
+    resolveWindowsUserSid?: () => string;
   } = {},
 ): void {
   const fsLstat = options.lstatSync ?? lstatSync;
@@ -56,9 +69,12 @@ function assertTrustedAncestors(
   const uid = currentUid();
   const targetAbs = resolve(dirPath);
   let current = targetAbs;
+  const getWinUserSid = options.resolveWindowsUserSid ?? createWindowsUserSidResolver(options.execFileSync);
 
   while (true) {
     const isTargetDir = current === targetAbs;
+    const parent = dirname(current);
+    const isFilesystemRoot = parent === current;
     let st: Stats | undefined;
     try {
       st = fsLstat(current);
@@ -96,22 +112,83 @@ function assertTrustedAncestors(
             throw new Error(`Refusing group/world-writable control ancestor: ${current}`);
           }
         }
+      } else {
+        if (isFilesystemRoot) {
+          const isLocalDriveRoot = /^[A-Za-z]:[\\/]?$/.test(current) || current === "/";
+          if (isTargetDir || !isLocalDriveRoot) {
+            throw new Error(`Refusing untrusted Windows root control ancestor: ${current}`);
+          }
+        } else if (!isTargetDir || checkTargetDir) {
+          if (options.verifyWindowsTrustedAncestor) {
+            options.verifyWindowsTrustedAncestor(current, { isTargetDir });
+          } else {
+            verifyWindowsTrustedAncestorDefault(current, { isTargetDir }, options.execFileSync, getWinUserSid());
+          }
+        }
       }
     }
-    const parent = dirname(current);
-    if (parent === current) break;
+    if (isFilesystemRoot) break;
     current = parent;
   }
 }
 
 const WINDOWS_SID_RE = /^S-\d+-\d+(?:-\d+)+$/i;
 const WINDOWS_CSV_PAIR_RE = /^"((?:[^"]|"")*)","((?:[^"]|"")*)"$/;
-const WINDOWS_OWNER_SID_ENV_VAR = "PEEKFEED_ACL_PATH";
-const WINDOWS_OWNER_SID_PS_SCRIPT = [
+const WINDOWS_SYSTEM_SID = "s-1-5-18";
+const WINDOWS_ADMINISTRATORS_SID = "s-1-5-32-544";
+const WINDOWS_CREATOR_OWNER_SID = "s-1-3-0";
+
+// Exact Win32 ACCESS_MASK / .NET FileSystemRights bitmasks.
+const WIN_RIGHT_READ_DATA = 0x00000001;
+const WIN_RIGHT_READ_EA = 0x00000008;
+const WIN_RIGHT_EXECUTE = 0x00000020;
+const WIN_RIGHT_READ_ATTRIBUTES = 0x00000080;
+const WIN_RIGHT_READ_PERMISSIONS = 0x00020000;
+const WIN_RIGHT_SYNCHRONIZE = 0x00100000;
+const WIN_RIGHT_GENERIC_ALL = 0x10000000;
+const WIN_RIGHT_GENERIC_EXECUTE = 0x20000000;
+const WIN_RIGHT_GENERIC_READ = 0x80000000;
+const WIN_RIGHT_FULL_CONTROL = 0x001f01ff;
+
+// Allowlist of read/traverse-only rights permitted for non-trusted SIDs on ancestor directories.
+// Any bit outside this mask (WriteData/CreateFiles, AppendData/CreateDirectories, WriteEA,
+// DeleteSubdirectoriesAndFiles, WriteAttributes, Delete, ChangePermissions, TakeOwnership,
+// Modify, FullControl, GenericWrite, GenericAll, or unknown access bits) fails closed.
+const WIN_SAFE_ANCESTOR_NON_TRUSTED_RIGHTS =
+  (WIN_RIGHT_READ_DATA |
+    WIN_RIGHT_READ_EA |
+    WIN_RIGHT_EXECUTE |
+    WIN_RIGHT_READ_ATTRIBUTES |
+    WIN_RIGHT_READ_PERMISSIONS |
+    WIN_RIGHT_SYNCHRONIZE |
+    WIN_RIGHT_GENERIC_EXECUTE |
+    WIN_RIGHT_GENERIC_READ) >>>
+  0;
+
+// .NET InheritanceFlags / PropagationFlags
+const WIN_INHERIT_CONTAINER = 1; // ContainerInherit (CI)
+const WIN_INHERIT_OBJECT = 2; // ObjectInherit (OI)
+const WIN_PROP_NO_PROPAGATE = 1; // NoPropagateInherit (NP)
+const WIN_PROP_INHERIT_ONLY = 2; // InheritOnly (IO)
+
+const WINDOWS_ACL_PATH_ENV_VAR = "PEEKFEED_ACL_PATH";
+const WINDOWS_SD_INSPECT_PS_SCRIPT = [
   "$ErrorActionPreference = 'Stop';",
-  `$item = Get-Item -LiteralPath $env:${WINDOWS_OWNER_SID_ENV_VAR} -Force;`,
+  `$item = Get-Item -LiteralPath $env:${WINDOWS_ACL_PATH_ENV_VAR} -Force;`,
   "if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 2 };",
-  "$item.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier]).Value",
+  "$sd = $item.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access);",
+  "$owner = $sd.GetOwner([Security.Principal.SecurityIdentifier]).Value;",
+  "$aces = @($sd.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object {",
+  "  @{",
+  "    sid = $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value;",
+  "    type = $_.AccessControlType.ToString();",
+  "    rights = [int]$_.FileSystemRights;",
+  "    inherited = [bool]$_.IsInherited;",
+  "    inheritanceFlags = [int]$_.InheritanceFlags;",
+  "    propagationFlags = [int]$_.PropagationFlags;",
+  "  }",
+  "});",
+  "@{ ownerSid = $owner; protected = [bool]$sd.AreAccessRulesProtected; aces = $aces } | ConvertTo-Json -Compress -Depth 4",
 ].join(" ");
 
 const WINDOWS_SYSTEM_TOOL_REL_PATHS = {
@@ -127,9 +204,24 @@ export interface WindowsPrivateAclOptions {
   isDirectory: boolean;
 }
 
-interface WindowsCurrentUser {
-  account: string;
+export interface WindowsTrustedAncestorOptions {
+  /** True when inspecting the target control directory itself before lockdown; false for strict ancestors. */
+  isTargetDir: boolean;
+}
+
+interface WindowsAceRecord {
   sid: string;
+  type: "Allow" | "Deny";
+  rights: number;
+  inherited: boolean;
+  inheritanceFlags: number;
+  propagationFlags: number;
+}
+
+interface WindowsSecurityDescriptor {
+  ownerSid: string;
+  protected: boolean;
+  aces: WindowsAceRecord[];
 }
 
 function parseTrustedWindowsSystemRoot(raw: string | undefined): string | undefined {
@@ -160,7 +252,7 @@ function windowsSystemToolPath(tool: WindowsSystemTool, env: NodeJS.ProcessEnv =
   return `${trustedRoot}\\${WINDOWS_SYSTEM_TOOL_REL_PATHS[tool]}`;
 }
 
-function resolveWindowsCurrentUser(execFile: typeof execFileSync = execFileSync): WindowsCurrentUser {
+function resolveWindowsCurrentUserSid(execFile: typeof execFileSync = execFileSync): string {
   const whoamiPath = windowsSystemToolPath("whoami");
   let raw: string | Buffer;
   try {
@@ -186,157 +278,215 @@ function resolveWindowsCurrentUser(execFile: typeof execFileSync = execFileSync)
   if (!match) {
     throw new Error("Failed to resolve current Windows user SID: unexpected whoami format");
   }
-  const account = match[1]!.replace(/""/g, '"').trim();
+  // Extract ONLY the pure-ASCII SID column; never rely on or compare the display account name.
   const sid = match[2]!.replace(/""/g, '"').trim();
-  if (!account || !WINDOWS_SID_RE.test(sid)) {
+  if (!WINDOWS_SID_RE.test(sid)) {
     throw new Error("Failed to resolve current Windows user SID: invalid account or SID");
   }
-  return { account, sid };
+  return sid;
 }
 
-function parseIcaclsAceEntry(entry: string, targetPath: string): { principal: string; perms: string } {
-  const idx = entry.indexOf(":(");
-  if (idx <= 0) {
-    throw new Error(`Malformed Windows ACL entry for ${targetPath}: ${entry}`);
+function parseWindowsSecurityDescriptor(raw: string, targetPath: string): WindowsSecurityDescriptor {
+  const text = raw.replace(/^\uFEFF/, "").trim();
+  if (!text) {
+    throw new Error(`Failed to inspect Windows security descriptor on ${targetPath}: empty output`);
   }
-  const principal = entry.slice(0, idx).trim();
-  const perms = entry.slice(idx + 1).trim();
-  if (!principal || !/^(?:\([^()]+\))+$/.test(perms)) {
-    throw new Error(`Malformed Windows ACL entry for ${targetPath}: ${entry}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`Failed to inspect Windows security descriptor on ${targetPath}: malformed JSON output`);
   }
-  return { principal, perms };
-}
-
-function parseIcaclsOutput(output: string, targetPath: string): Array<{ principal: string; perms: string }> {
-  const lines = output.replace(/^\uFEFF/, "").split(/\r?\n/);
-  const entries: Array<{ principal: string; perms: string }> = [];
-  let started = false;
-  for (const rawLine of lines) {
-    if (!started) {
-      if (rawLine.trim().length === 0) continue;
-      started = true;
-      if (rawLine.length <= targetPath.length) {
-        throw new Error(`Unexpected icacls output for ${targetPath}`);
-      }
-      const prefix = rawLine.slice(0, targetPath.length);
-      const remainder = rawLine.slice(targetPath.length);
-      if (prefix.toLowerCase() !== targetPath.toLowerCase() || !/^\s+/.test(remainder)) {
-        throw new Error(`Unexpected icacls target line for ${targetPath}`);
-      }
-      entries.push(parseIcaclsAceEntry(remainder.trim(), targetPath));
-    } else {
-      if (rawLine.trim().length === 0) break;
-      if (!/^\s+/.test(rawLine)) {
-        throw new Error(`Unexpected icacls continuation line for ${targetPath}`);
-      }
-      entries.push(parseIcaclsAceEntry(rawLine.trim(), targetPath));
-    }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Failed to inspect Windows security descriptor on ${targetPath}: unexpected payload`);
   }
-  if (entries.length === 0) {
+  const obj = parsed as Record<string, unknown>;
+  const ownerSid = typeof obj.ownerSid === "string" ? obj.ownerSid.trim() : "";
+  if (!WINDOWS_SID_RE.test(ownerSid)) {
+    throw new Error(`Failed to verify Windows owner SID on ${targetPath}: unexpected owner SID output`);
+  }
+  if (typeof obj.protected !== "boolean") {
+    throw new Error(`Failed to inspect Windows security descriptor on ${targetPath}: missing protected flag`);
+  }
+  if (!Array.isArray(obj.aces) || obj.aces.length === 0) {
     throw new Error(`Unable to verify Windows ACL for ${targetPath}: no ACE entries found`);
   }
-  return entries;
+
+  const aces: WindowsAceRecord[] = [];
+  for (const rawAce of obj.aces) {
+    if (!rawAce || typeof rawAce !== "object" || Array.isArray(rawAce)) {
+      throw new Error(`Malformed Windows ACE entry for ${targetPath}`);
+    }
+    const rec = rawAce as Record<string, unknown>;
+    const sid = typeof rec.sid === "string" ? rec.sid.trim() : "";
+    const type = rec.type;
+    const rights = rec.rights;
+    const inherited = rec.inherited;
+    const inheritanceFlags = rec.inheritanceFlags;
+    const propagationFlags = rec.propagationFlags;
+    if (
+      !WINDOWS_SID_RE.test(sid) ||
+      (type !== "Allow" && type !== "Deny") ||
+      typeof rights !== "number" ||
+      !Number.isInteger(rights) ||
+      typeof inherited !== "boolean" ||
+      typeof inheritanceFlags !== "number" ||
+      !Number.isInteger(inheritanceFlags) ||
+      inheritanceFlags < 0 ||
+      typeof propagationFlags !== "number" ||
+      !Number.isInteger(propagationFlags) ||
+      propagationFlags < 0
+    ) {
+      throw new Error(`Malformed Windows ACE entry for ${targetPath}`);
+    }
+    aces.push({ sid, type, rights, inherited, inheritanceFlags, propagationFlags });
+  }
+  return { ownerSid, protected: obj.protected, aces };
 }
 
-function verifyWindowsOwnerSid(
+function inspectWindowsSecurityDescriptor(
   targetPath: string,
-  user: WindowsCurrentUser,
   execFile: typeof execFileSync = execFileSync,
-): void {
+): WindowsSecurityDescriptor {
+  if (!targetPath || targetPath.includes("\0")) {
+    throw new Error("Invalid Windows control path for security descriptor inspection");
+  }
   const powershellPath = windowsSystemToolPath("powershell");
   let raw: string | Buffer;
   try {
     raw = execFile(
       powershellPath,
-      ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_OWNER_SID_PS_SCRIPT],
+      ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SD_INSPECT_PS_SCRIPT],
       {
         encoding: "utf8",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,
-          [WINDOWS_OWNER_SID_ENV_VAR]: targetPath,
+          [WINDOWS_ACL_PATH_ENV_VAR]: targetPath,
         },
       },
     );
   } catch (err) {
     throw new Error(
-      `Failed to verify Windows owner SID on ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+      `Failed to verify Windows security descriptor on ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return parseWindowsSecurityDescriptor(String(raw), targetPath);
+}
+
+function verifyWindowsTrustedAncestorDefault(
+  ancestorPath: string,
+  options: WindowsTrustedAncestorOptions,
+  execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
+): void {
+  if (!ancestorPath || ancestorPath.includes("\0")) {
+    throw new Error("Invalid Windows ancestor path for security descriptor verification");
+  }
+  const userSid = resolvedUserSid ?? resolveWindowsCurrentUserSid(execFile);
+  const sd = inspectWindowsSecurityDescriptor(ancestorPath, execFile);
+  const userSidLower = userSid.toLowerCase();
+  const ownerSidLower = sd.ownerSid.toLowerCase();
+  const trustedSids = new Set([userSidLower, WINDOWS_SYSTEM_SID, WINDOWS_ADMINISTRATORS_SID]);
+
+  if (options.isTargetDir) {
+    if (ownerSidLower !== userSidLower) {
+      throw new Error(
+        `Refusing control path owned by non-current Windows SID "${sd.ownerSid}" (expected "${userSid}"): ${ancestorPath}`,
+      );
+    }
+  } else if (!trustedSids.has(ownerSidLower)) {
+    throw new Error(
+      `Refusing control ancestor owned by untrusted Windows SID "${sd.ownerSid}": ${ancestorPath}`,
     );
   }
 
-  const lines = String(raw)
-    .replace(/^\uFEFF/, "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  if (lines.length !== 1 || !WINDOWS_SID_RE.test(lines[0]!)) {
-    throw new Error(`Failed to verify Windows owner SID on ${targetPath}: unexpected owner SID output`);
+  for (const ace of sd.aces) {
+    if (ace.type === "Deny") {
+      // A Deny ACE does not grant write/delete/rename rights on an ancestor directory.
+      continue;
+    }
+    const sidLower = ace.sid.toLowerCase();
+    if (trustedSids.has(sidLower)) {
+      continue;
+    }
+    if (sidLower === WINDOWS_CREATOR_OWNER_SID && (ace.propagationFlags & WIN_PROP_INHERIT_ONLY) !== 0) {
+      // Inherit-only CREATOR OWNER grants rights only to the creator of new child objects, not peers.
+      continue;
+    }
+    const rights = ace.rights >>> 0;
+    if ((rights & ~WIN_SAFE_ANCESTOR_NON_TRUSTED_RIGHTS) !== 0) {
+      throw new Error(
+        `Refusing control ${options.isTargetDir ? "directory" : "ancestor"} granting unsafe Windows rights (0x${rights.toString(16)}) to untrusted SID "${ace.sid}": ${ancestorPath}`,
+      );
+    }
   }
-  const ownerSid = lines[0]!;
-  if (ownerSid.toLowerCase() !== user.sid.toLowerCase()) {
-    throw new Error(
-      `Refusing control path owned by non-current Windows SID "${ownerSid}" (expected "${user.sid}"): ${targetPath}`,
-    );
-  }
+}
+
+export function verifyWindowsTrustedAncestor(
+  ancestorPath: string,
+  options: WindowsTrustedAncestorOptions = { isTargetDir: false },
+  execFile: typeof execFileSync = execFileSync,
+): void {
+  verifyWindowsTrustedAncestorDefault(ancestorPath, options, execFile);
 }
 
 function verifyWindowsPrivateAclDefault(
   targetPath: string,
   options: WindowsPrivateAclOptions,
   execFile: typeof execFileSync = execFileSync,
-  resolvedUser?: WindowsCurrentUser,
+  resolvedUserSid?: string,
 ): void {
   if (!targetPath || targetPath.includes("\0")) {
     throw new Error("Invalid Windows control path for ACL verification");
   }
-  const user = resolvedUser ?? resolveWindowsCurrentUser(execFile);
-  const icaclsPath = windowsSystemToolPath("icacls");
-  let output: string | Buffer;
-  try {
-    output = execFile(icaclsPath, [targetPath, "/L"], {
-      encoding: "utf8",
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (err) {
+  const userSid = resolvedUserSid ?? resolveWindowsCurrentUserSid(execFile);
+  const sd = inspectWindowsSecurityDescriptor(targetPath, execFile);
+  const userSidLower = userSid.toLowerCase();
+
+  if (sd.ownerSid.toLowerCase() !== userSidLower) {
     throw new Error(
-      `Failed to verify Windows ACL on ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+      `Refusing control path owned by non-current Windows SID "${sd.ownerSid}" (expected "${userSid}"): ${targetPath}`,
     );
   }
+  if (!sd.protected) {
+    throw new Error(`Refusing control path with unprotected Windows DACL inheritance: ${targetPath}`);
+  }
 
-  const aces = parseIcaclsOutput(String(output), targetPath);
-  const allowedPrincipals = new Set([
-    user.account.toLowerCase(),
-    user.sid.toLowerCase(),
-    `*${user.sid.toLowerCase()}`,
-  ]);
-
+  const allowedSids = new Set([userSidLower, WINDOWS_SYSTEM_SID, WINDOWS_ADMINISTRATORS_SID]);
   let hasRequiredGrant = false;
-  for (const ace of aces) {
-    if (!allowedPrincipals.has(ace.principal.toLowerCase())) {
-      throw new Error(`Refusing control path with non-owner Windows ACL principal "${ace.principal}": ${targetPath}`);
+
+  for (const ace of sd.aces) {
+    const sidLower = ace.sid.toLowerCase();
+    if (!allowedSids.has(sidLower)) {
+      throw new Error(`Refusing control path with unauthorized Windows ACL SID "${ace.sid}": ${targetPath}`);
     }
-    const tokens = new Set(
-      (ace.perms.match(/\(([^()]+)\)/g) ?? []).map((tok) => tok.slice(1, -1).toUpperCase()),
-    );
-    if (tokens.has("I") || tokens.has("DENY") || tokens.has("N") || tokens.has("IO")) {
+    if (ace.inherited || ace.type !== "Allow" || (ace.propagationFlags & WIN_PROP_INHERIT_ONLY) !== 0) {
       throw new Error(`Refusing control path with inherited, inherit-only, or deny Windows ACE: ${targetPath}`);
     }
-    if (options.isDirectory) {
-      if (tokens.has("OI") && tokens.has("CI") && tokens.has("F")) {
+    if (sidLower === userSidLower) {
+      const rights = ace.rights >>> 0;
+      const hasFullControl =
+        (rights & WIN_RIGHT_FULL_CONTROL) === WIN_RIGHT_FULL_CONTROL ||
+        (rights & WIN_RIGHT_GENERIC_ALL) !== 0;
+      if (options.isDirectory) {
+        const hasOiCi =
+          (ace.inheritanceFlags & (WIN_INHERIT_CONTAINER | WIN_INHERIT_OBJECT)) ===
+            (WIN_INHERIT_CONTAINER | WIN_INHERIT_OBJECT) &&
+          (ace.propagationFlags & WIN_PROP_NO_PROPAGATE) === 0;
+        if (hasFullControl && hasOiCi) {
+          hasRequiredGrant = true;
+        }
+      } else if (hasFullControl) {
         hasRequiredGrant = true;
       }
-    } else if (tokens.has("F")) {
-      hasRequiredGrant = true;
     }
   }
 
   if (!hasRequiredGrant) {
     throw new Error(`Control path Windows ACL missing required current-user full-control grant: ${targetPath}`);
   }
-
-  verifyWindowsOwnerSid(targetPath, user, execFile);
 }
 
 export function verifyWindowsPrivateAcl(
@@ -351,16 +501,22 @@ function enforceWindowsPrivateAclDefault(
   targetPath: string,
   options: WindowsPrivateAclOptions,
   execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
 ): void {
   if (!targetPath || targetPath.includes("\0")) {
     throw new Error("Invalid Windows control path for ACL enforcement");
   }
-  const user = resolveWindowsCurrentUser(execFile);
-  // Verify ownership (and non-reparse-point status) BEFORE invoking the mutating icacls
-  // command so an owner-mismatch error never leaves an existing path's DACL modified.
-  verifyWindowsOwnerSid(targetPath, user, execFile);
+  const userSid = resolvedUserSid ?? resolveWindowsCurrentUserSid(execFile);
+  // Verify ownership (and non-reparse-point status) BEFORE invoking mutating icacls
+  // so an owner-mismatch or reparse-point error never leaves an existing path's DACL modified.
+  const preSd = inspectWindowsSecurityDescriptor(targetPath, execFile);
+  if (preSd.ownerSid.toLowerCase() !== userSid.toLowerCase()) {
+    throw new Error(
+      `Refusing control path owned by non-current Windows SID "${preSd.ownerSid}" (expected "${userSid}"): ${targetPath}`,
+    );
+  }
   const icaclsPath = windowsSystemToolPath("icacls");
-  const grantSpec = options.isDirectory ? `*${user.sid}:(OI)(CI)F` : `*${user.sid}:F`;
+  const grantSpec = options.isDirectory ? `*${userSid}:(OI)(CI)F` : `*${userSid}:F`;
   try {
     execFile(icaclsPath, [targetPath, "/L", "/inheritance:r", "/grant:r", grantSpec], {
       encoding: "utf8",
@@ -372,7 +528,7 @@ function enforceWindowsPrivateAclDefault(
       `Failed to enforce private Windows ACL on ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  verifyWindowsPrivateAclDefault(targetPath, options, execFile, user);
+  verifyWindowsPrivateAclDefault(targetPath, options, execFile, userSid);
 }
 
 export interface PrivateDirFsOps {
@@ -385,10 +541,13 @@ export interface PrivateDirFsOps {
   platform?: NodeJS.Platform;
   execFileSync?: typeof execFileSync;
   enforceWindowsPrivateAcl?: (targetPath: string, options: WindowsPrivateAclOptions) => void;
+  verifyWindowsPrivateAcl?: (targetPath: string, options: WindowsPrivateAclOptions) => void;
+  verifyWindowsTrustedAncestor?: (ancestorPath: string, options: WindowsTrustedAncestorOptions) => void;
 }
 
 export type ControlFilePublicationStage =
   | "before-stage"
+  | "before-secret-write"
   | "before-link"
   | "before-reclaim-unlink"
   | "before-stage-cleanup"
@@ -404,8 +563,7 @@ export interface ControlFileFsDeps extends PrivateDirFsOps {
   writeFileSync?: typeof writeFileSync;
   linkSync?: typeof linkSync;
   unlinkSync?: typeof unlinkSync;
-  verifyWindowsPrivateAcl?: (targetPath: string, options: WindowsPrivateAclOptions) => void;
-  /** Test seam invoked right before re-verifying directory identity at each publication/cleanup stage. */
+  /** Test seam invoked right before re-verifying directory/ancestor trust at each publication/cleanup stage. */
   onPublicationStage?: (stage: ControlFilePublicationStage, context: ControlFilePublicationStageContext) => void;
 }
 
@@ -415,7 +573,11 @@ interface VerifiedControlDir {
   ino: number;
 }
 
-function assertVerifiedControlDir(expected: VerifiedControlDir, ops?: ControlFileFsDeps): Stats {
+function assertVerifiedControlDir(
+  expected: VerifiedControlDir,
+  ops?: ControlFileFsDeps,
+  resolveWinUserSid?: () => string,
+): Stats {
   const fsLstat = ops?.lstatSync ?? lstatSync;
   const fsOpen = ops?.openSync ?? openSync;
   const fsFstat = ops?.fstatSync ?? fstatSync;
@@ -423,9 +585,22 @@ function assertVerifiedControlDir(expected: VerifiedControlDir, ops?: ControlFil
   const platform = ops?.platform ?? process.platform;
   const uid = currentUid();
 
-  assertTrustedAncestors(expected.dir, { lstatSync: fsLstat, platform, allowMissing: false });
-
   if (platform === "win32") {
+    const getWinUserSid = resolveWinUserSid ?? createWindowsUserSidResolver(ops?.execFileSync);
+    assertTrustedAncestors(expected.dir, {
+      lstatSync: fsLstat,
+      platform,
+      allowMissing: false,
+      checkTargetDir: false,
+      execFileSync: ops?.execFileSync,
+      verifyWindowsTrustedAncestor: ops?.verifyWindowsTrustedAncestor,
+      resolveWindowsUserSid: getWinUserSid,
+    });
+    if (ops?.verifyWindowsPrivateAcl) {
+      ops.verifyWindowsPrivateAcl(expected.dir, { isDirectory: true });
+    } else {
+      verifyWindowsPrivateAclDefault(expected.dir, { isDirectory: true }, ops?.execFileSync, getWinUserSid());
+    }
     const st = fsLstat(expected.dir);
     if (
       st.isSymbolicLink() ||
@@ -437,6 +612,8 @@ function assertVerifiedControlDir(expected: VerifiedControlDir, ops?: ControlFil
     }
     return st;
   }
+
+  assertTrustedAncestors(expected.dir, { lstatSync: fsLstat, platform, allowMissing: false });
 
   const openFlags =
     constants.O_RDONLY |
@@ -487,10 +664,11 @@ function safeUnlinkVerifiedFile(
   expectedFile: { dev: number; ino: number },
   verifiedDir: VerifiedControlDir,
   ops?: ControlFileFsDeps,
+  resolveWinUserSid?: () => string,
 ): void {
   const fsLstat = ops?.lstatSync ?? lstatSync;
   const fsUnlink = ops?.unlinkSync ?? unlinkSync;
-  assertVerifiedControlDir(verifiedDir, ops);
+  assertVerifiedControlDir(verifiedDir, ops, resolveWinUserSid);
   const st = fsLstat(filePath);
   if (st.isSymbolicLink() || !st.isFile() || st.dev !== expectedFile.dev || st.ino !== expectedFile.ino) {
     return;
@@ -506,13 +684,21 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
   const fsFchmod = ops?.fchmodSync ?? fchmodSync;
   const fsClose = ops?.closeSync ?? closeSync;
   const platform = ops?.platform ?? process.platform;
+  const getWinUserSid = createWindowsUserSidResolver(ops?.execFileSync);
   const winEnforceAcl =
     ops?.enforceWindowsPrivateAcl ??
     ((targetPath: string, aclOpts: WindowsPrivateAclOptions) =>
-      enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync));
+      enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync, getWinUserSid()));
 
   const abs = resolve(dirPath);
-  assertTrustedAncestors(abs, { lstatSync: fsLstat, platform, allowMissing: true });
+  assertTrustedAncestors(abs, {
+    lstatSync: fsLstat,
+    platform,
+    allowMissing: true,
+    execFileSync: ops?.execFileSync,
+    verifyWindowsTrustedAncestor: ops?.verifyWindowsTrustedAncestor,
+    resolveWindowsUserSid: getWinUserSid,
+  });
   const parent = dirname(abs);
   if (parent !== abs) {
     let parentStat: Stats | undefined;
@@ -555,9 +741,16 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
 
   if (platform === "win32") {
     // Windows lacks POSIX O_DIRECTORY/O_NOFOLLOW directory fds and mode-bit 0700 enforcement.
-    // Re-verify ancestors & lstat, lock down & verify a strict current-user-only ACL (fail closed),
-    // and re-verify afterwards that the directory was not swapped to a symlink/reparse point.
-    assertTrustedAncestors(abs, { lstatSync: fsLstat, platform, allowMissing: false });
+    // Re-verify ancestors & lstat, lock down & verify a strict SID-based private ACL (fail closed),
+    // and re-verify afterwards that neither ancestors nor the directory changed to untrusted/reparse targets.
+    assertTrustedAncestors(abs, {
+      lstatSync: fsLstat,
+      platform,
+      allowMissing: false,
+      execFileSync: ops?.execFileSync,
+      verifyWindowsTrustedAncestor: ops?.verifyWindowsTrustedAncestor,
+      resolveWindowsUserSid: getWinUserSid,
+    });
     const preAclStat = fsLstat(abs);
     if (preAclStat.isSymbolicLink() || !preAclStat.isDirectory()) {
       throw new Error(`Control directory must be a non-symlink directory: ${abs}`);
@@ -566,7 +759,15 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
       throw new Error(`Control directory changed during verification: ${abs}`);
     }
     winEnforceAcl(abs, { isDirectory: true });
-    assertTrustedAncestors(abs, { lstatSync: fsLstat, platform, allowMissing: false });
+    assertTrustedAncestors(abs, {
+      lstatSync: fsLstat,
+      platform,
+      allowMissing: false,
+      checkTargetDir: false,
+      execFileSync: ops?.execFileSync,
+      verifyWindowsTrustedAncestor: ops?.verifyWindowsTrustedAncestor,
+      resolveWindowsUserSid: getWinUserSid,
+    });
     const postStat = fsLstat(abs);
     if (
       postStat.isSymbolicLink() ||
@@ -679,16 +880,18 @@ export function defaultLauncherControlFilePath(workspaceDir: string): string {
 function inspectExistingFile(
   filePath: string,
   ops?: ControlFileFsDeps,
+  resolveWinUserSid?: () => string,
 ): { stat: Stats; record?: LauncherControlRecord } | undefined {
   const fsLstat = ops?.lstatSync ?? lstatSync;
   const fsOpen = ops?.openSync ?? openSync;
   const fsFstat = ops?.fstatSync ?? fstatSync;
   const fsClose = ops?.closeSync ?? closeSync;
   const platform = ops?.platform ?? process.platform;
+  const getWinUserSid = resolveWinUserSid ?? createWindowsUserSidResolver(ops?.execFileSync);
   const winVerifyAcl =
     ops?.verifyWindowsPrivateAcl ??
     ((targetPath: string, aclOpts: WindowsPrivateAclOptions) =>
-      verifyWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync));
+      verifyWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync, getWinUserSid()));
 
   let pathStat: Stats;
   try {
@@ -763,29 +966,29 @@ export function readLauncherControlFile(
   try {
     const fsLstat = ops?.lstatSync ?? lstatSync;
     const platform = ops?.platform ?? process.platform;
-    const winVerifyAcl =
-      ops?.verifyWindowsPrivateAcl ??
-      ((targetPath: string, aclOpts: WindowsPrivateAclOptions) =>
-        verifyWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync));
+    const getWinUserSid = createWindowsUserSidResolver(ops?.execFileSync);
 
     const absPath = resolve(filePath);
     const dir = dirname(absPath);
-    assertTrustedAncestors(dir, { lstatSync: fsLstat, platform, allowMissing: false });
+    assertTrustedAncestors(dir, {
+      lstatSync: fsLstat,
+      platform,
+      allowMissing: false,
+      checkTargetDir: platform !== "win32",
+      execFileSync: ops?.execFileSync,
+      verifyWindowsTrustedAncestor: ops?.verifyWindowsTrustedAncestor,
+      resolveWindowsUserSid: getWinUserSid,
+    });
     const dirStat = fsLstat(dir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return undefined;
     const uid = currentUid();
     if (platform !== "win32" && uid !== undefined && dirStat.uid !== uid) return undefined;
+    if (platform !== "win32" && (dirStat.mode & 0o777) !== 0o700) return undefined;
     const verifiedDir: VerifiedControlDir = { dir, dev: dirStat.dev, ino: dirStat.ino };
-    if (platform === "win32") {
-      winVerifyAcl(dir, { isDirectory: true });
-      assertVerifiedControlDir(verifiedDir, ops);
-    } else {
-      if ((dirStat.mode & 0o777) !== 0o700) return undefined;
-      assertVerifiedControlDir(verifiedDir, ops);
-    }
+    assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
 
-    const inspected = inspectExistingFile(absPath, ops);
-    assertVerifiedControlDir(verifiedDir, ops);
+    const inspected = inspectExistingFile(absPath, ops, getWinUserSid);
+    assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
     if (!inspected?.record) return undefined;
     if (!isProcessAlive(inspected.record.pid)) return undefined;
     return inspected.record;
@@ -799,6 +1002,7 @@ function acquirePerInodeReclaimLock(
   deadDev: number,
   deadIno: number,
   ops?: ControlFileFsDeps,
+  resolveWinUserSid?: () => string,
 ): () => void {
   const fsLstat = ops?.lstatSync ?? lstatSync;
   const fsOpen = ops?.openSync ?? openSync;
@@ -808,10 +1012,11 @@ function acquirePerInodeReclaimLock(
   const fsClose = ops?.closeSync ?? closeSync;
   const fsLink = ops?.linkSync ?? linkSync;
   const platform = ops?.platform ?? process.platform;
+  const getWinUserSid = resolveWinUserSid ?? createWindowsUserSidResolver(ops?.execFileSync);
   const winEnforceAcl =
     ops?.enforceWindowsPrivateAcl ??
     ((targetPath: string, aclOpts: WindowsPrivateAclOptions) =>
-      enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync));
+      enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync, getWinUserSid()));
 
   const { dir } = verifiedDir;
   const lockPath = join(dir, `.reclaim-${deadDev}-${deadIno}.lock`);
@@ -822,7 +1027,7 @@ function acquirePerInodeReclaimLock(
     constants.O_EXCL |
     (constants.O_NOFOLLOW ?? 0);
 
-  assertVerifiedControlDir(verifiedDir, ops);
+  assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
 
   // Stage a fully written 0600 lock file first so lockPath is never observed empty.
   const fd = fsOpen(lockStage, createFlags, 0o600);
@@ -837,8 +1042,9 @@ function acquirePerInodeReclaimLock(
     lockDev = initialSt.dev;
     lockIno = initialSt.ino;
     if (platform === "win32") {
-      assertVerifiedControlDir(verifiedDir, ops);
+      assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
       winEnforceAcl(lockStage, { isDirectory: false });
+      assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
       const postAclStat = fsLstat(lockStage);
       if (
         postAclStat.isSymbolicLink() ||
@@ -870,7 +1076,7 @@ function acquirePerInodeReclaimLock(
     }
     if (lockDev !== undefined && lockIno !== undefined) {
       try {
-        safeUnlinkVerifiedFile(lockStage, { dev: lockDev, ino: lockIno }, verifiedDir, ops);
+        safeUnlinkVerifiedFile(lockStage, { dev: lockDev, ino: lockIno }, verifiedDir, ops, getWinUserSid);
       } catch {
         // ignore
       }
@@ -884,7 +1090,7 @@ function acquirePerInodeReclaimLock(
   }
 
   try {
-    assertVerifiedControlDir(verifiedDir, ops);
+    assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
     const stageStat = fsLstat(lockStage);
     if (stageStat.isSymbolicLink() || !stageStat.isFile() || stageStat.dev !== lockDev || stageStat.ino !== lockIno) {
       throw new Error(`Reclaim lock staging file changed before link: ${lockStage}`);
@@ -901,7 +1107,7 @@ function acquirePerInodeReclaimLock(
   } finally {
     if (lockDev !== undefined && lockIno !== undefined) {
       try {
-        safeUnlinkVerifiedFile(lockStage, { dev: lockDev, ino: lockIno }, verifiedDir, ops);
+        safeUnlinkVerifiedFile(lockStage, { dev: lockDev, ino: lockIno }, verifiedDir, ops, getWinUserSid);
       } catch {
         // ignore
       }
@@ -912,7 +1118,7 @@ function acquirePerInodeReclaimLock(
   const finalLockIno = lockIno!;
   return () => {
     try {
-      safeUnlinkVerifiedFile(lockPath, { dev: finalLockDev, ino: finalLockIno }, verifiedDir, ops);
+      safeUnlinkVerifiedFile(lockPath, { dev: finalLockDev, ino: finalLockIno }, verifiedDir, ops, getWinUserSid);
     } catch {
       // ignore
     }
@@ -942,10 +1148,15 @@ export function writeLauncherControlFile(
   const fsLink = ops?.linkSync ?? linkSync;
   const fsUnlink = ops?.unlinkSync ?? unlinkSync;
   const platform = ops?.platform ?? process.platform;
+  const getWinUserSid = createWindowsUserSidResolver(ops?.execFileSync);
   const winEnforceAcl =
     ops?.enforceWindowsPrivateAcl ??
     ((targetPath: string, aclOpts: WindowsPrivateAclOptions) =>
-      enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync));
+      enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync, getWinUserSid()));
+  const winVerifyAcl =
+    ops?.verifyWindowsPrivateAcl ??
+    ((targetPath: string, aclOpts: WindowsPrivateAclOptions) =>
+      verifyWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync, getWinUserSid()));
 
   const absPath = resolve(filePath);
   const dir = dirname(absPath);
@@ -961,7 +1172,7 @@ export function writeLauncherControlFile(
     (constants.O_NOFOLLOW ?? 0);
 
   ops?.onPublicationStage?.("before-stage", { dir, targetPath: absPath, stagingPath });
-  assertVerifiedControlDir(verifiedDir, ops);
+  assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
 
   const fd = fsOpen(stagingPath, createFlags, 0o600);
   let stagedDev: number | undefined;
@@ -977,10 +1188,12 @@ export function writeLauncherControlFile(
     stagedDev = st.dev;
     stagedIno = st.ino;
     if (platform === "win32") {
-      // Enforce and verify a strict current-user-only ACL on the empty staging file
+      // Enforce and verify a strict SID-based private ACL on the empty staging file
       // BEFORE writing controlSecret (in addition to inheriting `(OI)(CI)F` from `dir`).
-      assertVerifiedControlDir(verifiedDir, ops);
+      assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
       winEnforceAcl(stagingPath, { isDirectory: false });
+      ops?.onPublicationStage?.("before-secret-write", { dir, targetPath: absPath, stagingPath });
+      assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
       const postAclStat = fsLstat(stagingPath);
       if (
         postAclStat.isSymbolicLink() ||
@@ -990,6 +1203,9 @@ export function writeLauncherControlFile(
       ) {
         throw new Error("Control staging file changed during ACL enforcement");
       }
+    } else {
+      ops?.onPublicationStage?.("before-secret-write", { dir, targetPath: absPath, stagingPath });
+      assertVerifiedControlDir(verifiedDir, ops);
     }
     fsWriteFile(fd, `${JSON.stringify(record)}\n`, "utf8");
     if (platform !== "win32") {
@@ -1020,7 +1236,7 @@ export function writeLauncherControlFile(
     if (stagedDev !== undefined && stagedIno !== undefined) {
       try {
         ops?.onPublicationStage?.("before-stage-cleanup", { dir, targetPath: absPath, stagingPath });
-        safeUnlinkVerifiedFile(stagingPath, { dev: stagedDev, ino: stagedIno }, verifiedDir, ops);
+        safeUnlinkVerifiedFile(stagingPath, { dev: stagedDev, ino: stagedIno }, verifiedDir, ops, getWinUserSid);
       } catch {
         // ignore
       }
@@ -1035,7 +1251,10 @@ export function writeLauncherControlFile(
 
   const assertReadyToLink = () => {
     ops?.onPublicationStage?.("before-link", { dir, targetPath: absPath, stagingPath });
-    assertVerifiedControlDir(verifiedDir, ops);
+    assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
+    if (platform === "win32") {
+      winVerifyAcl(stagingPath, { isDirectory: false });
+    }
     const stageStat = fsLstat(stagingPath);
     if (
       stageStat.isSymbolicLink() ||
@@ -1056,8 +1275,8 @@ export function writeLauncherControlFile(
       if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
         throw err;
       }
-      assertVerifiedControlDir(verifiedDir, ops);
-      const existing = inspectExistingFile(absPath, ops);
+      assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
+      const existing = inspectExistingFile(absPath, ops, getWinUserSid);
       if (!existing) {
         // Vanished between EEXIST and inspect; attempt one clean atomic link.
         assertReadyToLink();
@@ -1066,11 +1285,17 @@ export function writeLauncherControlFile(
         if (existing.record && isProcessAlive(existing.record.pid) && existing.record.pid !== process.pid) {
           throw new Error(`Another peekfeed launcher (pid ${existing.record.pid}) already owns ${absPath}`);
         }
-        const releaseLock = acquirePerInodeReclaimLock(verifiedDir, existing.stat.dev, existing.stat.ino, ops);
+        const releaseLock = acquirePerInodeReclaimLock(
+          verifiedDir,
+          existing.stat.dev,
+          existing.stat.ino,
+          ops,
+          getWinUserSid,
+        );
         try {
           // Re-verify dir identity and absPath still points to the exact dead inode we locked before unlinking.
-          assertVerifiedControlDir(verifiedDir, ops);
-          const current = inspectExistingFile(absPath, ops);
+          assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
+          const current = inspectExistingFile(absPath, ops, getWinUserSid);
           if (current) {
             if (current.stat.dev !== existing.stat.dev || current.stat.ino !== existing.stat.ino) {
               throw new Error(`Control file changed during reclamation: ${absPath}`);
@@ -1079,7 +1304,7 @@ export function writeLauncherControlFile(
               throw new Error(`Another peekfeed launcher (pid ${current.record.pid}) already owns ${absPath}`);
             }
             ops?.onPublicationStage?.("before-reclaim-unlink", { dir, targetPath: absPath, stagingPath });
-            assertVerifiedControlDir(verifiedDir, ops);
+            assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
             const preUnlinkStat = fsLstat(absPath);
             if (
               preUnlinkStat.isSymbolicLink() ||
@@ -1101,7 +1326,7 @@ export function writeLauncherControlFile(
   } finally {
     try {
       ops?.onPublicationStage?.("before-stage-cleanup", { dir, targetPath: absPath, stagingPath });
-      safeUnlinkVerifiedFile(stagingPath, { dev: writtenDev, ino: writtenIno }, verifiedDir, ops);
+      safeUnlinkVerifiedFile(stagingPath, { dev: writtenDev, ino: writtenIno }, verifiedDir, ops, getWinUserSid);
     } catch {
       // ignore
     }
@@ -1133,8 +1358,17 @@ export function removeLauncherControlFile(
   const absPath = resolve(filePath);
   try {
     const dir = dirname(absPath);
+    const getWinUserSid = createWindowsUserSidResolver(ops?.execFileSync);
     ops?.onPublicationStage?.("before-remove", { dir, targetPath: absPath });
-    assertTrustedAncestors(dir, { lstatSync: fsLstat, platform, allowMissing: false });
+    assertTrustedAncestors(dir, {
+      lstatSync: fsLstat,
+      platform,
+      allowMissing: false,
+      checkTargetDir: platform !== "win32",
+      execFileSync: ops?.execFileSync,
+      verifyWindowsTrustedAncestor: ops?.verifyWindowsTrustedAncestor,
+      resolveWindowsUserSid: getWinUserSid,
+    });
     const dirStat = fsLstat(dir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
     const uid = currentUid();
@@ -1145,16 +1379,16 @@ export function removeLauncherControlFile(
     if (expected?.dirDev !== undefined && dirStat.dev !== expected.dirDev) return;
     if (expected?.dirIno !== undefined && dirStat.ino !== expected.dirIno) return;
     const verifiedDir: VerifiedControlDir = { dir, dev: dirStat.dev, ino: dirStat.ino };
-    assertVerifiedControlDir(verifiedDir, ops);
+    assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
     const st = fsLstat(absPath);
     if (st.isSymbolicLink() || !st.isFile()) return;
     if (expected?.dev !== undefined && st.dev !== expected.dev) return;
     if (expected?.ino !== undefined && st.ino !== expected.ino) return;
     if (expected?.controlSecret !== undefined) {
-      const inspected = inspectExistingFile(absPath, ops);
+      const inspected = inspectExistingFile(absPath, ops, getWinUserSid);
       if (inspected?.record?.controlSecret !== expected.controlSecret) return;
     }
-    assertVerifiedControlDir(verifiedDir, ops);
+    assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
     const finalSt = fsLstat(absPath);
     if (finalSt.isSymbolicLink() || !finalSt.isFile() || finalSt.dev !== st.dev || finalSt.ino !== st.ino) {
       return;

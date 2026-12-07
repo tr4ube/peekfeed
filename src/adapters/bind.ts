@@ -38,7 +38,7 @@ interface ToolCommandSchema {
 
 const CLAUDE_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
   bash: { field: "command", valueKind: "string" },
-  shell: { field: "command", valueKind: "string-or-argv" },
+  shell: { field: "command", valueKind: "string" },
 };
 
 const CODEX_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
@@ -314,6 +314,91 @@ function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
   return matchesStandaloneBindLine(executableLines[0]!, nonce);
 }
 
+const FAILED_TOOL_STATUS_RE = /^(?:error|denied|rejected|aborted|cancelled|canceled|failed)$/i;
+const CODEX_NON_ZERO_EXIT_BANNER_RE = /^(?:Process exited with code|Exit code:)\s*(?!0(?:\s|$))-?\d+/im;
+const CODEX_DENIAL_TEXT_RE = /\b(?:rejected|denied|aborted|cancelled|canceled|permission denied|not approved)\b/i;
+
+function nonEmptyTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isFailedToolStatus(value: unknown): boolean {
+  return typeof value === "string" && FAILED_TOOL_STATUS_RE.test(value.trim());
+}
+
+function commandMatchesBindNonce(command: BindCommand, nonce: string): boolean {
+  return command.kind === "direct-echo" ? command.arg === nonce : commandRunsBindEcho(command.text, nonce);
+}
+
+function outputContainsStandaloneNonceLine(text: string, nonce: string): boolean {
+  return text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .some((line) => line.trim() === nonce);
+}
+
+function extractClaudeToolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    const obj = asObject(item);
+    if (typeof obj?.text === "string") parts.push(obj.text);
+  }
+  return parts.join("\n");
+}
+
+function evaluateCodexCallOutput(payload: JsonObject, nonce: string): "confirmed" | "denied" | "none" {
+  if (payload.is_error === true || isFailedToolStatus(payload.status)) {
+    return "denied";
+  }
+  const rawOutput = payload.output;
+  let parsedObj: JsonObject | undefined = asObject(rawOutput);
+  if (!parsedObj && typeof rawOutput === "string") {
+    const trimmed = rawOutput.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        parsedObj = asObject(JSON.parse(trimmed));
+      } catch {
+        parsedObj = undefined;
+      }
+    }
+  }
+  if (parsedObj) {
+    const meta = asObject(parsedObj.metadata);
+    const exitCode =
+      typeof meta?.exit_code === "number"
+        ? meta.exit_code
+        : typeof parsedObj.exit_code === "number"
+          ? parsedObj.exit_code
+          : undefined;
+    if (exitCode !== undefined && exitCode !== 0) return "denied";
+    if (
+      parsedObj.is_error === true ||
+      isFailedToolStatus(parsedObj.status) ||
+      (typeof parsedObj.error === "string" && parsedObj.error.trim().length > 0)
+    ) {
+      return "denied";
+    }
+    const text =
+      typeof parsedObj.output === "string"
+        ? parsedObj.output
+        : typeof parsedObj.stdout === "string"
+          ? parsedObj.stdout
+          : "";
+    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text)) return "denied";
+    return outputContainsStandaloneNonceLine(text, nonce) ? "confirmed" : "none";
+  }
+  if (typeof rawOutput === "string") {
+    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(rawOutput)) return "denied";
+    if (outputContainsStandaloneNonceLine(rawOutput, nonce)) return "confirmed";
+    if (CODEX_DENIAL_TEXT_RE.test(rawOutput)) return "denied";
+  }
+  return "none";
+}
+
 /** Commands from structured command-execution records only (never tool output or prose). */
 function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindCommand[] {
   if (agent === "claude") {
@@ -324,6 +409,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     for (const block of content) {
       const b = asObject(block);
       if (b?.type !== "tool_use") continue;
+      if (b.is_error === true || isFailedToolStatus(b.status)) continue;
       const schema = lookupToolSchema(CLAUDE_TOOL_SCHEMAS, b.name);
       if (!schema) continue;
       const cmd = commandFromSchema(asObject(b.input), schema);
@@ -335,6 +421,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     const payload = asObject(record.payload);
     if (!payload) return [];
     if (record.type === "response_item") {
+      if (payload.is_error === true || isFailedToolStatus(payload.status)) return [];
       if (payload.type === "function_call" || payload.type === "custom_tool_call") {
         const schema = lookupToolSchema(CODEX_TOOL_SCHEMAS, payload.name);
         if (!schema) return [];
@@ -362,6 +449,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     for (const call of record.tool_calls) {
       const c = asObject(call);
       if (c?.name !== "run_command") continue;
+      if (c.is_error === true || isFailedToolStatus(c.status)) continue;
       const args = asObject(c.args);
       if (typeof args?.CommandLine !== "string") continue;
       const unwrapped = unwrapJsonQuotedString(args.CommandLine);
@@ -373,6 +461,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
   }
   // generic RawAgentEvent JSONL
   if (record.kind === "tool_call") {
+    if (record.is_error === true || isFailedToolStatus(record.status)) return [];
     const command = commandFromSchema(record, { field: "command", valueKind: "string-or-argv" });
     return command !== undefined ? [command] : [];
   }
@@ -393,9 +482,211 @@ export function isStructuredBindExecutionLine(line: string, agent: DiscoveredAge
     return false;
   }
   if (!record) return false;
-  return executedCommands(record, agent).some((command) =>
-    command.kind === "direct-echo" ? command.arg === nonce : commandRunsBindEcho(command.text, nonce),
-  );
+  return executedCommands(record, agent).some((command) => commandMatchesBindNonce(command, nonce));
+}
+
+/**
+ * Scans a transcript's JSONL lines and correlates tool call requests with execution evidence so
+ * denied, aborted, or pending unapproved tool requests can never bind a session.
+ */
+export function transcriptLinesHaveBindExecution(
+  lines: readonly string[],
+  agent: DiscoveredAgentKind,
+  nonce: string,
+): boolean {
+  if (typeof nonce !== "string" || !BIND_NONCE_PATTERN.test(nonce)) return false;
+
+  if (agent === "claude") {
+    const requestedBindIds = new Set<string>();
+    const confirmedBindIds = new Set<string>();
+    const deniedIds = new Set<string>();
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (!trimmed.includes(nonce) && !trimmed.includes("tool_result")) continue;
+      let record: JsonObject | undefined;
+      try {
+        record = asObject(JSON.parse(trimmed));
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+
+      if (record.type === "assistant") {
+        const content = asObject(record.message)?.content;
+        if (!Array.isArray(content)) continue;
+        for (const block of content) {
+          const b = asObject(block);
+          if (b?.type !== "tool_use") continue;
+          const id = nonEmptyTrimmedString(b.id);
+          if (!id) continue;
+          if (b.is_error === true || isFailedToolStatus(b.status)) {
+            deniedIds.add(id);
+            continue;
+          }
+          const schema = lookupToolSchema(CLAUDE_TOOL_SCHEMAS, b.name);
+          if (!schema) continue;
+          const cmd = commandFromSchema(asObject(b.input), schema);
+          if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
+            requestedBindIds.add(id);
+          }
+        }
+        continue;
+      }
+
+      if (record.type === "user") {
+        const content = asObject(record.message)?.content;
+        if (!Array.isArray(content)) continue;
+        for (const block of content) {
+          const b = asObject(block);
+          if (b?.type !== "tool_result") continue;
+          const toolUseId = nonEmptyTrimmedString(b.tool_use_id);
+          if (!toolUseId) continue;
+          if (b.is_error === true || isFailedToolStatus(b.status)) {
+            deniedIds.add(toolUseId);
+            continue;
+          }
+          if (!requestedBindIds.has(toolUseId)) continue;
+          const text = extractClaudeToolResultText(b.content);
+          if (outputContainsStandaloneNonceLine(text, nonce)) {
+            confirmedBindIds.add(toolUseId);
+          }
+        }
+      }
+    }
+
+    for (const id of confirmedBindIds) {
+      if (!deniedIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  if (agent === "codex") {
+    const requestedBindCallIds = new Set<string>();
+    const confirmedCallIds = new Set<string>();
+    const deniedCallIds = new Set<string>();
+    let unkeyedExecBeginConfirmed = false;
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (
+        !trimmed.includes(nonce) &&
+        !trimmed.includes("exec_command_begin") &&
+        !trimmed.includes("exec_command_end") &&
+        !trimmed.includes("_call_output")
+      ) {
+        continue;
+      }
+      let record: JsonObject | undefined;
+      try {
+        record = asObject(JSON.parse(trimmed));
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+      const payload = asObject(record.payload);
+      if (!payload) continue;
+
+      if (record.type === "response_item") {
+        if (payload.type === "function_call" || payload.type === "custom_tool_call") {
+          const callId = nonEmptyTrimmedString(payload.call_id);
+          if (!callId) continue;
+          if (payload.is_error === true || isFailedToolStatus(payload.status)) {
+            deniedCallIds.add(callId);
+            continue;
+          }
+          const schema = lookupToolSchema(CODEX_TOOL_SCHEMAS, payload.name);
+          if (!schema) continue;
+          const rawArgs = payload.type === "function_call" ? payload.arguments : payload.input;
+          const cmd = commandFromSchema(parseArguments(rawArgs), schema);
+          if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
+            requestedBindCallIds.add(callId);
+          }
+          continue;
+        }
+        if (payload.type === "local_shell_call") {
+          const callId = nonEmptyTrimmedString(payload.call_id) ?? nonEmptyTrimmedString(payload.id);
+          if (!callId) continue;
+          if (payload.is_error === true || isFailedToolStatus(payload.status)) {
+            deniedCallIds.add(callId);
+            continue;
+          }
+          const action = asObject(payload.action);
+          if (!action || (action.type !== undefined && action.type !== "exec")) continue;
+          const cmd = commandFromSchema(action, { field: "command", valueKind: "string-or-argv" });
+          if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
+            requestedBindCallIds.add(callId);
+          }
+          continue;
+        }
+        if (
+          payload.type === "function_call_output" ||
+          payload.type === "custom_tool_call_output" ||
+          payload.type === "local_shell_call_output"
+        ) {
+          const callId = nonEmptyTrimmedString(payload.call_id) ?? nonEmptyTrimmedString(payload.id);
+          if (!callId) continue;
+          const verdict = evaluateCodexCallOutput(payload, nonce);
+          if (verdict === "denied") {
+            deniedCallIds.add(callId);
+          } else if (verdict === "confirmed" && requestedBindCallIds.has(callId)) {
+            confirmedCallIds.add(callId);
+          }
+        }
+        continue;
+      }
+
+      if (record.type === "event_msg") {
+        if (payload.type === "exec_command_begin") {
+          const callId = nonEmptyTrimmedString(payload.call_id);
+          if (payload.command !== undefined) {
+            const cmd = commandFromSchema(payload, { field: "command", valueKind: "string-or-argv" });
+            if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
+              if (callId) {
+                confirmedCallIds.add(callId);
+              } else {
+                unkeyedExecBeginConfirmed = true;
+              }
+            }
+          } else if (callId && requestedBindCallIds.has(callId)) {
+            confirmedCallIds.add(callId);
+          }
+          continue;
+        }
+        if (payload.type === "exec_command_end") {
+          const callId = nonEmptyTrimmedString(payload.call_id);
+          if (!callId) continue;
+          const failed =
+            (typeof payload.exit_code === "number" && payload.exit_code !== 0) ||
+            payload.is_error === true ||
+            isFailedToolStatus(payload.status);
+          if (failed) {
+            deniedCallIds.add(callId);
+            continue;
+          }
+          if (!requestedBindCallIds.has(callId)) continue;
+          const output =
+            (typeof payload.aggregated_output === "string" && payload.aggregated_output) ||
+            (typeof payload.formatted_output === "string" && payload.formatted_output) ||
+            (typeof payload.stdout === "string" && payload.stdout) ||
+            "";
+          if (output && !CODEX_NON_ZERO_EXIT_BANNER_RE.test(output) && outputContainsStandaloneNonceLine(output, nonce)) {
+            confirmedCallIds.add(callId);
+          }
+        }
+      }
+    }
+
+    if (unkeyedExecBeginConfirmed) return true;
+    for (const callId of confirmedCallIds) {
+      if (!deniedCallIds.has(callId)) return true;
+    }
+    return false;
+  }
+
+  return lines.some((line) => isStructuredBindExecutionLine(line.trim(), agent, nonce));
 }
 
 /** True when the last `maxScanBytes` of a regular, non-symlinked file hold a bind execution record. */
@@ -424,7 +715,7 @@ function fileTailHasBindExecution(
     const lines = haystack.toString("utf8").split("\n");
     // A window that starts mid-file begins with a partial record; never trust it.
     if (start > 0) lines.shift();
-    return lines.some((line) => isStructuredBindExecutionLine(line.trim(), agent, nonce));
+    return transcriptLinesHaveBindExecution(lines, agent, nonce);
   } catch {
     return false;
   } finally {

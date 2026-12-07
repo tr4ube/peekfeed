@@ -914,8 +914,17 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
         content: [{ type: "tool_use", id: "b1", name: "Bash", input: { command } }],
       },
     };
-    appendFileSync(s1, JSON.stringify(execRec) + "\n");
-    appendFileSync(s2, JSON.stringify(execRec) + "\n");
+    const execRes = {
+      type: "user",
+      uuid: "bind-exec-res",
+      cwd: workspaceDir,
+      timestamp: Date.now(),
+      message: {
+        content: [{ type: "tool_result", tool_use_id: "b1", content: `${nonce}\n` }],
+      },
+    };
+    appendFileSync(s1, JSON.stringify(execRec) + "\n" + JSON.stringify(execRes) + "\n");
+    appendFileSync(s2, JSON.stringify(execRec) + "\n" + JSON.stringify(execRes) + "\n");
 
     const multiRes = await fetch(`${started.localUrl}/api/launcher/bind/${nonce}`, {
       headers: client.getHeaders,
@@ -940,7 +949,18 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
         message: {
           content: [{ type: "tool_use", id: "b2", name: "Bash", input: { command: bind2.command } }],
         },
-      }) + "\n",
+      }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: "bind-exec-2-res",
+          cwd: workspaceDir,
+          timestamp: Date.now(),
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "b2", content: `${bind2.nonce}\n` }],
+          },
+        }) +
+        "\n",
     );
     const matchRes = await fetch(`${started.localUrl}/api/launcher/bind/${bind2.nonce}`, {
       headers: client.getHeaders,
