@@ -15,6 +15,11 @@ const SECRET_KEY_ONLY_LINE_RE = new RegExp(
   `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(?:#.*)?$`,
   "i",
 );
+const QUOTED_SECRET_OPEN_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(["'])`,
+  "gi",
+);
+const JSON_KEY_AT_RE = /"[A-Za-z0-9_.$@-]+"\s*:/y;
 const YAML_BLOCK_SCALAR_SECRET_RE = new RegExp(
   `^(([ \\t]*(?:-[ \\t]+)?)(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*:[ \\t]*)(?:(?:![^\\s]*|&[^\\s]+)[ \\t]+)*[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?[ \\t]*(?:#.*)?$`,
   "i",
@@ -64,6 +69,63 @@ function measureIndent(prefix: string): number {
   return cols;
 }
 
+function isJsonKeyStartAt(line: string, index: number): boolean {
+  JSON_KEY_AT_RE.lastIndex = index;
+  return JSON_KEY_AT_RE.test(line);
+}
+
+function findUnescapedQuote(line: string, start: number, quote: '"' | "'"): number {
+  let i = start;
+  while (i < line.length) {
+    const ch = line[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findQuotedSecretOpenEndingAt(line: string, quoteIdx: number, quote: '"' | "'"): number {
+  QUOTED_SECRET_OPEN_RE.lastIndex = 0;
+  let match = QUOTED_SECRET_OPEN_RE.exec(line);
+  while (match) {
+    const openQuotePos = match.index + match[0].length - 1;
+    if (openQuotePos === quoteIdx && match[1] === quote) {
+      return match.index;
+    }
+    if (openQuotePos > quoteIdx) {
+      break;
+    }
+    match = QUOTED_SECRET_OPEN_RE.exec(line);
+  }
+  return -1;
+}
+
+function detectUnterminatedQuotedSecret(line: string): '"' | "'" | null {
+  QUOTED_SECRET_OPEN_RE.lastIndex = 0;
+  let match = QUOTED_SECRET_OPEN_RE.exec(line);
+  while (match) {
+    const quote = match[1] as '"' | "'";
+    const valueStart = match.index + match[0].length;
+    const closeIdx = findUnescapedQuote(line, valueStart, quote);
+    if (closeIdx === -1) {
+      return quote;
+    }
+    if (quote === '"' && isJsonKeyStartAt(line, closeIdx)) {
+      QUOTED_SECRET_OPEN_RE.lastIndex = closeIdx;
+    } else {
+      QUOTED_SECRET_OPEN_RE.lastIndex = closeIdx + 1;
+    }
+    match = QUOTED_SECRET_OPEN_RE.exec(line);
+  }
+  return null;
+}
+
 function createDiagnosticLogBuffer() {
   const sanitizedLines: string[] = [];
   let sanitizedChars = 0;
@@ -71,6 +133,7 @@ function createDiagnosticLogBuffer() {
   let discardLineUntilNewline = false;
   let pendingCr = false;
   let inPrivateKeyBlock = false;
+  let openQuotedSecretQuote: '"' | "'" | null = null;
   let yamlSecretBlockIndent: number | null = null;
   let pendingSecretKeyIndent: number | null = null;
 
@@ -106,6 +169,25 @@ function createDiagnosticLogBuffer() {
       }
     }
 
+    if (openQuotedSecretQuote !== null) {
+      const closeIdx = findUnescapedQuote(line, 0, openQuotedSecretQuote);
+      if (closeIdx === -1) {
+        return null;
+      }
+      const activeQuote = openQuotedSecretQuote;
+      openQuotedSecretQuote = null;
+      pendingSecretKeyIndent = null;
+      if (activeQuote === '"' && isJsonKeyStartAt(line, closeIdx)) {
+        line = line.slice(closeIdx);
+      } else {
+        const kvStart = findQuotedSecretOpenEndingAt(line, closeIdx, activeQuote);
+        line = kvStart !== -1 ? line.slice(kvStart) : line.slice(closeIdx + 1);
+      }
+      if (!line) {
+        return null;
+      }
+    }
+
     if (yamlSecretBlockIndent !== null) {
       if (BLANK_LINE_RE.test(line)) {
         return null;
@@ -124,6 +206,10 @@ function createDiagnosticLogBuffer() {
         const prefix = line.slice(0, beginMatch.index);
         const sanitizedPrefix = prefix ? sanitizeDiagnosticLine(prefix) : "";
         inPrivateKeyBlock = true;
+        const unterminatedQuote = detectUnterminatedQuotedSecret(line);
+        if (unterminatedQuote !== null) {
+          openQuotedSecretQuote = unterminatedQuote;
+        }
         pendingSecretKeyIndent = null;
         return `${sanitizedPrefix}[REDACTED:PRIVATE_KEY]`;
       }
@@ -141,6 +227,14 @@ function createDiagnosticLogBuffer() {
       if (!BLANK_LINE_RE.test(line)) {
         const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
         if (measureIndent(leadingWs) > pendingSecretKeyIndent) {
+          const trimmed = line.slice(leadingWs.length);
+          if (
+            (trimmed[0] === '"' || trimmed[0] === "'") &&
+            findUnescapedQuote(trimmed, 1, trimmed[0]) === -1
+          ) {
+            openQuotedSecretQuote = trimmed[0];
+            pendingSecretKeyIndent = null;
+          }
           return `${leadingWs}[REDACTED:SECRET]`;
         }
       }
@@ -148,7 +242,11 @@ function createDiagnosticLogBuffer() {
     }
 
     const sanitized = sanitizeDiagnosticLine(line);
-    if (SECRET_KEY_ONLY_LINE_RE.test(line)) {
+    const unterminatedQuote = detectUnterminatedQuotedSecret(line);
+    if (unterminatedQuote !== null) {
+      openQuotedSecretQuote = unterminatedQuote;
+      pendingSecretKeyIndent = null;
+    } else if (SECRET_KEY_ONLY_LINE_RE.test(line)) {
       pendingSecretKeyIndent = measureIndent(LEADING_KEY_PREFIX_RE.exec(line)?.[1] ?? "");
     }
     return sanitized;
@@ -173,7 +271,7 @@ function createDiagnosticLogBuffer() {
     pendingLine = "";
     discardLineUntilNewline = true;
 
-    if (inPrivateKeyBlock) {
+    if (inPrivateKeyBlock || openQuotedSecretQuote !== null) {
       return;
     }
     if (yamlSecretBlockIndent !== null) {
@@ -190,12 +288,22 @@ function createDiagnosticLogBuffer() {
     }
     if (PRIVATE_KEY_BEGIN_RE.test(line) && !PRIVATE_KEY_END_RE.test(line)) {
       inPrivateKeyBlock = true;
+      const unterminatedQuote = detectUnterminatedQuotedSecret(line);
+      if (unterminatedQuote !== null) {
+        openQuotedSecretQuote = unterminatedQuote;
+      }
       pendingSecretKeyIndent = null;
       return;
     }
     const yamlBlockMatch = YAML_BLOCK_SCALAR_SECRET_RE.exec(line);
     if (yamlBlockMatch) {
       yamlSecretBlockIndent = measureIndent(yamlBlockMatch[2] ?? "");
+      pendingSecretKeyIndent = null;
+      return;
+    }
+    const unterminatedQuote = detectUnterminatedQuotedSecret(line);
+    if (unterminatedQuote !== null) {
+      openQuotedSecretQuote = unterminatedQuote;
       pendingSecretKeyIndent = null;
       return;
     }

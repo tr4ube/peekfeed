@@ -612,12 +612,74 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     );
     expect(truncatedFollowed.text).toBe('{"token":"[REDACTED:SECRET]\nnext_key: visible');
 
-    // Linear-time guard on large unterminated input containing many escape sequences.
+    // Unterminated JSON password on line 1 followed by a separate JSON object with token on line 2
+    // must redact BOTH secrets without consuming the opening quote of `"token"`.
+    const truncatedBeforeJsonObj = scrubSecretsAndPii(
+      '{"password": "truncated-pass\n{"token": "synthetic-secret-val"}',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeJsonObj.text).toBe(
+      '{"password": "[REDACTED:SECRET]\n{"token": "[REDACTED:SECRET]"}',
+    );
+    expect(truncatedBeforeJsonObj.text).not.toContain("truncated-pass");
+    expect(truncatedBeforeJsonObj.text).not.toContain("synthetic-secret-val");
+    expect(truncatedBeforeJsonObj.count).toBe(2);
+    expect(scrubSecretsAndPii(truncatedBeforeJsonObj.text, { redactHighEntropy: false })).toEqual({
+      text: truncatedBeforeJsonObj.text,
+      count: 0,
+      categories: [],
+    });
+
+    // Unterminated `"password": "part1` on line 1 followed by `"token": "part2"` on line 2 (LF and CRLF).
+    const truncatedBeforeJsonKey = scrubSecretsAndPii(
+      '"password": "part1\n"token": "part2"',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeJsonKey.text).toBe('"password": "[REDACTED:SECRET]\n"token": "[REDACTED:SECRET]"');
+    expect(truncatedBeforeJsonKey.text).not.toContain("part1");
+    expect(truncatedBeforeJsonKey.text).not.toContain("part2");
+
+    const truncatedBeforeJsonKeyCrlf = scrubSecretsAndPii(
+      '{"password": "truncated-crlf\r\n  "token": "synthetic-crlf-val"}',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeJsonKeyCrlf.text).toBe(
+      '{"password": "[REDACTED:SECRET]\r\n  "token": "[REDACTED:SECRET]"}',
+    );
+    expect(truncatedBeforeJsonKeyCrlf.text).not.toContain("truncated-crlf");
+    expect(truncatedBeforeJsonKeyCrlf.text).not.toContain("synthetic-crlf-val");
+
+    // Unterminated JSON secret on line 1 followed by a quoted KV secret on line 2 must redact both.
+    const truncatedBeforeKv = scrubSecretsAndPii(
+      '{"password": "truncated-pass\ntoken="synthetic-kv-val"',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeKv.text).toBe('{"password": "[REDACTED:SECRET]\ntoken="[REDACTED:SECRET]"');
+    expect(truncatedBeforeKv.text).not.toContain("truncated-pass");
+    expect(truncatedBeforeKv.text).not.toContain("synthetic-kv-val");
+
+    // Single-line truncated JSON secret before another JSON key on the same line redacts both.
+    const truncatedSameLine = scrubSecretsAndPii(
+      '{"password": "truncated-same, "token": "same-line-secret"}',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedSameLine.text).not.toContain("truncated-same");
+    expect(truncatedSameLine.text).not.toContain("same-line-secret");
+
+    // Linear-time guard on large adversarial unterminated inputs (many escapes and repeated truncated lines).
     const largeUnterminated = '{"password": "' + "\\a".repeat(25_000);
     const start = performance.now();
     const resLarge = scrubSecretsAndPii(largeUnterminated, { redactHighEntropy: false });
     expect(performance.now() - start).toBeLessThan(200);
     expect(resLarge.text).toBe('{"password": "[REDACTED:SECRET]');
+
+    const repeatedTruncated = '{"password": "truncated-pass\n'.repeat(10_000) + '{"token": "final-secret"}';
+    const startRepeated = performance.now();
+    const resRepeated = scrubSecretsAndPii(repeatedTruncated, { redactHighEntropy: false });
+    expect(performance.now() - startRepeated).toBeLessThan(500);
+    expect(resRepeated.text).not.toContain("truncated-pass");
+    expect(resRepeated.text).not.toContain("final-secret");
+    expect(resRepeated.count).toBe(10_001);
   });
 
   test("redacts every credential URL in comma- and semicolon-separated lists", () => {

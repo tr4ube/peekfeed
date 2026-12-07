@@ -5288,6 +5288,163 @@ describe("PR #28 Astra re-review regression tests", () => {
     }
   });
 
+  test("CommandTunnelAdapter suppresses multiline quoted secret continuations on stderr across exit, timeout, and oversized lines", async () => {
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr };
+    };
+
+    const cases: Array<{
+      label: string;
+      payload: string;
+      mode: "exit" | "timeout";
+      forbidden: string[];
+      expectedVisible: string[];
+    }> = [
+      {
+        label: "two-line JSON quoted token on stderr (early exit)",
+        payload: 'INFO booting\n{"token": "line1-part\nline2-secret"}\nINFO done\n',
+        mode: "exit",
+        forbidden: ["line1-part", "line2-secret"],
+        expectedVisible: ["INFO booting", "INFO done", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "two-line JSON quoted token on stderr (timeout)",
+        payload: 'INFO booting\n{"token": "timeout-line1-part\ntimeout-line2-secret"}\nINFO waiting\n',
+        mode: "timeout",
+        forbidden: ["timeout-line1-part", "timeout-line2-secret"],
+        expectedVisible: ["INFO booting", "INFO waiting", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "multi-line (3+ lines) JSON password with escaped quotes in continuation",
+        payload: [
+          "INFO starting",
+          '{"password": "multi-line-one',
+          'multi-line-two-\\"escaped\\"',
+          "multi-line-three",
+          'multi-line-four", "status": "ok"}',
+          "INFO finished",
+          "",
+        ].join("\n"),
+        mode: "exit",
+        forbidden: [
+          "multi-line-one",
+          "multi-line-two",
+          "escaped",
+          "multi-line-three",
+          "multi-line-four",
+        ],
+        expectedVisible: ["INFO starting", '"status": "ok"', "INFO finished"],
+      },
+      {
+        label: "multi-line KV double- and single-quoted secrets on stderr",
+        payload: [
+          'api_key="kv-double-line1',
+          "kv-double-line2",
+          'kv-double-line3"',
+          "password='kv-single-line1",
+          "kv-single-line2'",
+          "INFO kv-complete",
+          "",
+        ].join("\n"),
+        mode: "exit",
+        forbidden: [
+          "kv-double-line1",
+          "kv-double-line2",
+          "kv-double-line3",
+          "kv-single-line1",
+          "kv-single-line2",
+        ],
+        expectedVisible: ["INFO kv-complete"],
+      },
+      {
+        label: "unterminated JSON secret line followed by another JSON/KV secret line",
+        payload: [
+          '{"password": "truncated-line1-secret',
+          '{"token": "following-json-secret"}',
+          '{"client_secret": "truncated-line3-secret',
+          'auth_token="following-kv-secret"',
+          "INFO after-truncated",
+          "",
+        ].join("\n"),
+        mode: "exit",
+        forbidden: [
+          "truncated-line1-secret",
+          "following-json-secret",
+          "truncated-line3-secret",
+          "following-kv-secret",
+        ],
+        expectedVisible: ["INFO after-truncated", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "oversized opening line with unterminated quoted secret fails closed on continuation line",
+        payload: `{"token": "${"x".repeat(17_000)}\noversized-line2-secret"}\nINFO after-oversized-open\n`,
+        mode: "exit",
+        forbidden: ["oversized-line2-secret"],
+        expectedVisible: ["INFO after-oversized-open"],
+      },
+      {
+        label: "oversized continuation line inside open quoted secret fails closed through later line",
+        payload: `{"password": "open-line1-secret\n${"y".repeat(17_000)}"\npost-oversized-secret"}\nINFO after-oversized-cont\n`,
+        mode: "exit",
+        forbidden: ["open-line1-secret", "post-oversized-secret"],
+        expectedVisible: ["INFO after-oversized-cont"],
+      },
+    ];
+
+    for (const [idx, testCase] of cases.entries()) {
+      const { proc, stderr } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stderr.write(testCase.payload);
+          if (testCase.mode === "exit") {
+            stderr.end();
+            setTimeout(() => proc.emit("exit", 1, null), 10);
+          }
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: testCase.mode === "timeout" ? 60 : 1_000,
+        spawnImpl: spawnStub,
+      });
+
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: `s-multiline-quoted-${idx}` });
+      } catch (e) {
+        err = e as Error;
+      }
+      expect(err, testCase.label).toBeDefined();
+      expect(err!.message, testCase.label).toMatch(
+        testCase.mode === "timeout" ? /Timed out/i : /exited early/i,
+      );
+      for (const secret of testCase.forbidden) {
+        expect(err!.message, testCase.label).not.toContain(secret);
+      }
+      for (const visible of testCase.expectedVisible) {
+        expect(err!.message, testCase.label).toContain(visible);
+      }
+    }
+  });
+
   test("CommandTunnelAdapter diagnostic truncation never leaks password values when 4000-char cutoff lands inside the key", async () => {
     const createMockProc = () => {
       const proc = new EventEmitter() as ChildProcess;

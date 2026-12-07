@@ -41,11 +41,17 @@ const API_KEY_PATTERNS: readonly RegExp[] = [
 const SECRET_FIELD_KEY_PATTERN =
   "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
 
-// Match closed JSON string values across multiple lines (including escaped newlines/quotes),
-// and fall back to single-line redaction only when no closing quote exists (truncated input).
-const JSON_SECRET_FIELD_RE = new RegExp(
-  `("${SECRET_FIELD_KEY_PATTERN}"\\s*:\\s*")(?:([^"\\\\]*(?:\\\\[\\s\\S][^"\\\\]*)*)(")|([^\\r\\n]*))`,
+// Prefix matcher for JSON string secret fields; value boundaries are scanned in linear time
+// by redactJsonSecretFields() so multiline JSON values are fully redacted while truncated
+// single-line secrets never consume the opening quote of a subsequent field.
+const JSON_SECRET_FIELD_PREFIX_RE = new RegExp(
+  `"${SECRET_FIELD_KEY_PATTERN}"\\s*:\\s*"`,
   "gi",
+);
+const JSON_KEY_AT_RE = /"[A-Za-z0-9_.$@-]+"\s*:/y;
+const LINE_KV_SECRET_OPEN_QUOTE_RE = new RegExp(
+  `^[ \\t]*(?:["']?${SECRET_FIELD_KEY_PATTERN}["']?[ \\t]*[:=][ \\t]*)$`,
+  "i",
 );
 
 // Value forms, in order: closed "..." / '...'; an unterminated quote (redacted through end of
@@ -179,6 +185,158 @@ function isLikelySecretHighEntropy(token: string): boolean {
   return shannonEntropy(token) >= 3.8;
 }
 
+function isJsonKeyStartAt(input: string, index: number): boolean {
+  JSON_KEY_AT_RE.lastIndex = index;
+  return JSON_KEY_AT_RE.test(input);
+}
+
+function isValidMultilineJsonClose(input: string, closeIdx: number, lineStart: number): boolean {
+  if (isJsonKeyStartAt(input, closeIdx)) {
+    return false;
+  }
+  let j = closeIdx + 1;
+  while (j < input.length && (input[j] === " " || input[j] === "\t")) {
+    j += 1;
+  }
+  if (j < input.length) {
+    const ch = input[j]!;
+    if (ch !== "," && ch !== "}" && ch !== "]" && ch !== ";" && ch !== "\r" && ch !== "\n") {
+      return false;
+    }
+  }
+  if (j === input.length || input[j] === "\r" || input[j] === "\n") {
+    const beforeQuoteOnLine = input.slice(lineStart, closeIdx);
+    if (LINE_KV_SECRET_OPEN_QUOTE_RE.test(beforeQuoteOnLine)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function redactJsonSecretFields(input: string): { text: string; count: number } {
+  JSON_SECRET_FIELD_PREFIX_RE.lastIndex = 0;
+  let match = JSON_SECRET_FIELD_PREFIX_RE.exec(input);
+  if (!match) {
+    return { text: input, count: 0 };
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  let count = 0;
+
+  while (match) {
+    const valueStart = match.index + match[0].length;
+    let i = valueStart;
+    let crossedNewline = false;
+    let firstLineEnd = input.length;
+    let lineStart = valueStart;
+    let closeQuoteIdx = -1;
+
+    while (i < input.length) {
+      const ch = input[i]!;
+      if (ch === "\\") {
+        if (i + 1 < input.length) {
+          const next = input[i + 1]!;
+          if (next === "\r") {
+            if (!crossedNewline) {
+              firstLineEnd = i + 1;
+              crossedNewline = true;
+            }
+            if (i + 2 < input.length && input[i + 2] === "\n") {
+              lineStart = i + 3;
+              i += 3;
+            } else {
+              lineStart = i + 2;
+              i += 2;
+            }
+            continue;
+          }
+          if (next === "\n") {
+            if (!crossedNewline) {
+              firstLineEnd = i + 1;
+              crossedNewline = true;
+            }
+            lineStart = i + 2;
+            i += 2;
+            continue;
+          }
+          i += 2;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === "\r") {
+        if (!crossedNewline) {
+          firstLineEnd = i;
+          crossedNewline = true;
+        }
+        if (i + 1 < input.length && input[i + 1] === "\n") {
+          lineStart = i + 2;
+          i += 2;
+        } else {
+          lineStart = i + 1;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "\n") {
+        if (!crossedNewline) {
+          firstLineEnd = i;
+          crossedNewline = true;
+        }
+        lineStart = i + 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        if (crossedNewline) {
+          if (isValidMultilineJsonClose(input, i, lineStart)) {
+            closeQuoteIdx = i;
+          }
+        } else if (!isJsonKeyStartAt(input, i)) {
+          closeQuoteIdx = i;
+        }
+        break;
+      }
+      i += 1;
+    }
+
+    let valueEnd: number;
+    let nextSearchIdx: number;
+    let suffix: string;
+    if (closeQuoteIdx !== -1) {
+      valueEnd = closeQuoteIdx;
+      nextSearchIdx = closeQuoteIdx + 1;
+      suffix = '"';
+    } else if (!crossedNewline && i < input.length && input[i] === '"') {
+      valueEnd = i;
+      nextSearchIdx = i;
+      suffix = "";
+    } else {
+      valueEnd = firstLineEnd;
+      nextSearchIdx = firstLineEnd;
+      suffix = "";
+    }
+
+    const value = input.slice(valueStart, valueEnd);
+    if (value && !ALREADY_REDACTED_EXACT_RE.test(value)) {
+      parts.push(input.slice(cursor, valueStart), "[REDACTED:SECRET]", suffix);
+      cursor = nextSearchIdx;
+      count += 1;
+    }
+
+    JSON_SECRET_FIELD_PREFIX_RE.lastIndex = nextSearchIdx;
+    match = JSON_SECRET_FIELD_PREFIX_RE.exec(input);
+  }
+
+  if (count === 0) {
+    return { text: input, count: 0 };
+  }
+  parts.push(input.slice(cursor));
+  return { text: parts.join(""), count };
+}
+
 export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): ScrubResult {
   if (!input) {
     return { text: input, count: 0, categories: [] };
@@ -231,24 +389,9 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
     });
   }
 
-  text = text.replace(
-    JSON_SECRET_FIELD_RE,
-    (
-      full,
-      prefix: string,
-      closedVal: string | undefined,
-      closedQuote: string | undefined,
-      unterminatedVal: string | undefined,
-    ) => {
-      const value = closedVal ?? unterminatedVal ?? "";
-      const suffix = closedQuote ?? "";
-      if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
-        return full;
-      }
-      record("secret_field");
-      return `${prefix}[REDACTED:SECRET]${suffix}`;
-    },
-  );
+  const jsonSecrets = redactJsonSecretFields(text);
+  text = jsonSecrets.text;
+  record("secret_field", jsonSecrets.count);
 
   text = text.replace(
     KV_SECRET_FIELD_RE,
