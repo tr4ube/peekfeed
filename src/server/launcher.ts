@@ -78,6 +78,7 @@ const MAX_PREVIEW_BYTES = 8 * 1024 * 1024;
 const MAX_PRIME_BYTES = 128 * 1024 * 1024;
 const MAX_PRIME_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_PRE_CUTOFF_TRACKER_IDS = 16_384;
+const MAX_PARSER_PENDING_ENTRIES = 4_096;
 const BIND_TTL_MS = 60_000;
 const COMPLETED_START_TTL_MS = 5 * 60_000;
 const MAX_COMPLETED_STARTS = 32;
@@ -122,6 +123,8 @@ export interface LauncherServerOptions {
   maxPrimeLineBytes?: number;
   /** Optional override for max bounded pre-cutoff tracker ID/alias entries (default 16384). */
   maxPreCutoffTrackerIds?: number;
+  /** Optional override for max bounded parser pending tool/subagent entries (default 4096). */
+  maxParserPendingEntries?: number;
   /** Optional custom fd chunk reader for from_now priming (defaults to `fs.readSync`). */
   primeReadChunk?: StreamJsonlOptions["readChunk"];
   /** Optional custom fd chunk reader for shareAll preview-verified reads (defaults to `fs.readSync`). */
@@ -228,6 +231,7 @@ interface RunningShare {
   removeHostMetadata?: () => void;
   hostMetaPath?: string;
   preCutoffTracker?: PreCutoffPendingTracker;
+  getParserStats?: () => RecordParserStats;
   paused: boolean;
   pauseReason: "workspace_drift" | "source_lost" | "line_too_long" | null;
 }
@@ -562,6 +566,7 @@ export interface PreCutoffTrackerOptions {
   maxPreCutoffClaudeRecordIds?: number;
   maxPreCutoffPendingIds?: number;
   maxPreCutoffAliasEntries?: number;
+  maxLiveSubagentIds?: number;
 }
 
 export interface PreCutoffTrackerStats {
@@ -571,8 +576,15 @@ export interface PreCutoffTrackerStats {
   pendingToolIdsOverflowed: boolean;
   pendingSubagentIdsSize: number;
   pendingSubagentIdsOverflowed: boolean;
+  liveSubagentIdsSize: number;
   parentAliasSize: number;
   childAliasSize: number;
+}
+
+export interface RecordParserStats {
+  pendingToolsSize: number;
+  pendingSubagentsSize: number;
+  startedCallsSize?: number;
 }
 
 function normalizeBoundedCap(value: number | undefined, fallback: number): number {
@@ -599,8 +611,10 @@ export class PreCutoffPendingTracker {
   private readonly maxPreCutoffClaudeRecordIds: number;
   private readonly maxPreCutoffPendingIds: number;
   private readonly maxPreCutoffAliasEntries: number;
+  private readonly maxLiveSubagentIds: number;
   private readonly pendingToolIds = new Set<string>();
   private readonly pendingSubagentIds = new Set<string>();
+  private readonly liveSubagentIds = new Set<string>();
   private readonly preCutoffClaudeRecordIds = new Set<string>();
   private readonly preCutoffParentIdAliases = new Map<string, string>();
   private readonly preCutoffChildIdAliases = new Map<string, string>();
@@ -626,6 +640,10 @@ export class PreCutoffPendingTracker {
       options.maxPreCutoffAliasEntries,
       MAX_PRE_CUTOFF_TRACKER_IDS,
     );
+    this.maxLiveSubagentIds = normalizeBoundedCap(
+      options.maxLiveSubagentIds ?? options.maxPreCutoffPendingIds,
+      MAX_PRE_CUTOFF_TRACKER_IDS,
+    );
   }
 
   getStats(): PreCutoffTrackerStats {
@@ -636,6 +654,7 @@ export class PreCutoffPendingTracker {
       pendingToolIdsOverflowed: this.pendingToolIdsOverflowed,
       pendingSubagentIdsSize: this.pendingSubagentIds.size,
       pendingSubagentIdsOverflowed: this.pendingSubagentIdsOverflowed,
+      liveSubagentIdsSize: this.liveSubagentIds.size,
       parentAliasSize: this.preCutoffParentIdAliases.size,
       childAliasSize: this.preCutoffChildIdAliases.size,
     };
@@ -681,7 +700,28 @@ export class PreCutoffPendingTracker {
     this.pendingToolIds.add(id);
   }
 
+  private recordLiveSubagentId(id: string): void {
+    if (this.liveSubagentIds.has(id)) {
+      this.liveSubagentIds.delete(id);
+      this.liveSubagentIds.add(id);
+      return;
+    }
+    if (this.maxLiveSubagentIds === 0) {
+      return;
+    }
+    if (this.liveSubagentIds.size >= this.maxLiveSubagentIds) {
+      const oldest = this.liveSubagentIds.values().next().value;
+      if (oldest !== undefined) {
+        this.liveSubagentIds.delete(oldest);
+      }
+    }
+    this.liveSubagentIds.add(id);
+  }
+
   private recordPendingSubagentId(id: string): void {
+    // If a delayed pre-cutoff subagent start overwrote a same-ID live parser entry, retire the
+    // live claim so subsequent completion fails closed as pre-cutoff.
+    this.liveSubagentIds.delete(id);
     if (this.pendingSubagentIds.has(id)) {
       this.pendingSubagentIds.delete(id);
       this.pendingSubagentIds.add(id);
@@ -716,6 +756,7 @@ export class PreCutoffPendingTracker {
             }
           } else if (ev.status === "done" || ev.status === "failed") {
             this.pendingSubagentIds.delete(ev.childId);
+            this.liveSubagentIds.delete(ev.childId);
           }
         }
       }
@@ -845,6 +886,7 @@ export class PreCutoffPendingTracker {
             // Retire only the tracker entry matching the completion kind the parser actually emitted.
             if (subdoneBlocks.has(blockIdx)) {
               this.pendingSubagentIds.delete(toolUseId);
+              this.liveSubagentIds.delete(toolUseId);
             } else if (toolResBlocks.has(blockIdx)) {
               this.pendingToolIds.delete(toolUseId);
             }
@@ -899,14 +941,16 @@ export class PreCutoffPendingTracker {
   }
 
   private isHistoricalClaudeId(rawId: unknown): rawId is string {
-    return (
-      typeof rawId === "string" &&
-      rawId.length > 0 &&
-      (this.preCutoffClaudeRecordIdsOverflowed ||
-        this.pendingSubagentIdsOverflowed ||
-        this.preCutoffClaudeRecordIds.has(rawId) ||
-        this.pendingSubagentIds.has(rawId))
-    );
+    if (typeof rawId !== "string" || rawId.length === 0) {
+      return false;
+    }
+    if (this.preCutoffClaudeRecordIds.has(rawId) || this.pendingSubagentIds.has(rawId)) {
+      return true;
+    }
+    if (this.liveSubagentIds.has(rawId)) {
+      return false;
+    }
+    return this.preCutoffClaudeRecordIdsOverflowed || this.pendingSubagentIdsOverflowed;
   }
 
   private anonymizePreCutoffParentId(rawId: string): string {
@@ -1028,7 +1072,9 @@ export class PreCutoffPendingTracker {
     if (events.length === 0) {
       return [];
     }
+    const hasSubagentEvent = events.some((ev) => ev.kind === "subagent_event");
     if (
+      !hasSubagentEvent &&
       this.pendingToolIds.size === 0 &&
       this.pendingSubagentIds.size === 0 &&
       this.preCutoffClaudeRecordIds.size === 0 &&
@@ -1061,8 +1107,18 @@ export class PreCutoffPendingTracker {
         // emitted: a live subagent reusing a pre-cutoff tool's call_id completes as a
         // subagent_event while leaving the historical tool pending in the parser.
         if (events.some((ev) => ev.kind === "subagent_event")) {
-          if (this.pendingSubagentIds.has(callId) || this.pendingSubagentIdsOverflowed) {
+          if (this.pendingSubagentIds.has(callId)) {
             this.pendingSubagentIds.delete(callId);
+            this.liveSubagentIds.delete(callId);
+            return events.map((ev) =>
+              ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
+            );
+          }
+          if (this.liveSubagentIds.has(callId)) {
+            this.liveSubagentIds.delete(callId);
+            return this.escapeLiveSubagentEvents(events);
+          }
+          if (this.pendingSubagentIdsOverflowed) {
             return events.map((ev) =>
               ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
             );
@@ -1128,6 +1184,7 @@ export class PreCutoffPendingTracker {
         for (const ev of events) {
           if (ev.kind === "subagent_event" && ev.status === "running" && ev.id.endsWith(":substart")) {
             this.pendingSubagentIds.delete(ev.childId);
+            this.recordLiveSubagentId(ev.childId);
             sawSubagentStart = true;
           }
         }
@@ -1316,6 +1373,7 @@ export class PreCutoffPendingTracker {
             const toolUseId = pickNonEmptyString(rec?.id);
             if (toolUseId !== undefined) {
               this.pendingSubagentIds.delete(toolUseId);
+              this.recordLiveSubagentId(toolUseId);
             }
           }
         }
@@ -1338,8 +1396,13 @@ export class PreCutoffPendingTracker {
               subagentBlocks.add(blockIdx);
               toolBlocks.set(blockIdx, rec.is_error ? "error" : "completed");
             } else if (subdoneBlocks.has(blockIdx)) {
-              if (this.pendingSubagentIds.has(toolUseId) || this.pendingSubagentIdsOverflowed) {
+              if (this.pendingSubagentIds.has(toolUseId)) {
                 this.pendingSubagentIds.delete(toolUseId);
+                this.liveSubagentIds.delete(toolUseId);
+                subagentBlocks.add(blockIdx);
+              } else if (this.liveSubagentIds.has(toolUseId)) {
+                this.liveSubagentIds.delete(toolUseId);
+              } else if (this.pendingSubagentIdsOverflowed) {
                 subagentBlocks.add(blockIdx);
               }
             } else if (toolResBlocks.has(blockIdx)) {
@@ -1382,24 +1445,59 @@ export class PreCutoffPendingTracker {
   }
 }
 
-function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAgentEvent[] {
+interface RecordParserHandle {
+  parseLine: (line: string) => RawAgentEvent[];
+  getStats: () => RecordParserStats;
+}
+
+function createRecordParser(
+  agent: DiscoveredAgentKind,
+  options: { maxPendingEntries?: number } = {},
+): RecordParserHandle {
+  const maxPendingEntries = options.maxPendingEntries;
   if (agent === "claude") {
-    const parser = new ClaudeSessionParser();
-    return (line: string) => parser.parseLine(line);
+    const parser = new ClaudeSessionParser({
+      maxPendingTools: maxPendingEntries,
+      maxPendingSubagents: maxPendingEntries,
+    });
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      getStats: () => parser.getStats(),
+    };
   }
   if (agent === "codex") {
-    const parser = new CodexSessionParser();
-    return (line: string) => parser.parseLine(line);
+    const parser = new CodexSessionParser({
+      maxPendingCalls: maxPendingEntries,
+      maxPendingSubagents: maxPendingEntries,
+      maxTrackedCallIds: maxPendingEntries,
+    });
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      getStats: () => {
+        const stats = parser.getStats();
+        return {
+          pendingToolsSize: stats.pendingCallsSize,
+          pendingSubagentsSize: stats.pendingSubagentsSize,
+          startedCallsSize: stats.startedCallsSize,
+        };
+      },
+    };
   }
   if (agent === "antigravity") {
     const parser = new AntigravitySessionParser();
-    return (line: string) => parser.parseLine(line);
+    return {
+      parseLine: (line: string) => parser.parseLine(line),
+      getStats: () => ({ pendingToolsSize: 0, pendingSubagentsSize: 0 }),
+    };
   }
   let seq = 0;
-  return (line: string) => {
-    seq += 1;
-    const ev = parseGenericEventLine(line, seq);
-    return ev ? [ev] : [];
+  return {
+    parseLine: (line: string) => {
+      seq += 1;
+      const ev = parseGenericEventLine(line, seq);
+      return ev ? [ev] : [];
+    },
+    getStats: () => ({ pendingToolsSize: 0, pendingSubagentsSize: 0 }),
   };
 }
 
@@ -1612,6 +1710,7 @@ export class PeekfeedLauncherServer {
   private readonly maxPrimeBytes: number;
   private readonly maxPrimeLineBytes: number;
   private readonly maxPreCutoffTrackerIds: number;
+  private readonly maxParserPendingEntries: number;
 
   private server?: Server;
   private boundPort = 0;
@@ -1674,6 +1773,10 @@ export class PeekfeedLauncherServer {
       options.maxPreCutoffTrackerIds,
       MAX_PRE_CUTOFF_TRACKER_IDS,
     );
+    this.maxParserPendingEntries = normalizeBoundedCap(
+      options.maxParserPendingEntries,
+      MAX_PARSER_PENDING_ENTRIES,
+    );
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
 
@@ -1683,6 +1786,16 @@ export class PeekfeedLauncherServer {
 
   get launcherUrl(): string {
     return `${this.localUrl}/#bootstrap=${encodeURIComponent(this.initialBootstrapToken)}`;
+  }
+
+  getActiveParserStateStats():
+    | { parser?: RecordParserStats; tracker?: PreCutoffTrackerStats }
+    | undefined {
+    if (!this.active) return undefined;
+    return {
+      ...(this.active.getParserStats ? { parser: this.active.getParserStats() } : {}),
+      ...(this.active.preCutoffTracker ? { tracker: this.active.preCutoffTracker.getStats() } : {}),
+    };
   }
 
   private mintBootstrapToken(): { token: string; expiresAt: number } {
@@ -2269,7 +2382,11 @@ export class PeekfeedLauncherServer {
         let minObservedSize = verifiedInfo.size;
         let initialPendingBytes: Buffer | undefined;
         let crossingCutoffOffset: number | undefined;
-        const recordParser = createRecordParser(discovered.agent);
+        const recordParserHandle = createRecordParser(discovered.agent, {
+          maxPendingEntries: this.maxParserPendingEntries,
+        });
+        const recordParser = recordParserHandle.parseLine;
+        prepared.getParserStats = recordParserHandle.getStats;
         const cutoffSinceTs = shareAll ? undefined : now;
         let preCutoffTracker: PreCutoffPendingTracker | undefined;
         try {
@@ -2681,7 +2798,10 @@ export class PeekfeedLauncherServer {
       workspaceRoot: opened.canonicalWorkspaceRoot,
     });
 
-    const parseLine = createRecordParser(candidate.session.agent);
+    const recordParser = createRecordParser(candidate.session.agent, {
+      maxPendingEntries: this.maxParserPendingEntries,
+    });
+    const parseLine = recordParser.parseLine;
     const { lines: previewLines } = extractCompleteJsonlLinesFromBuffer(buffer);
     let safeEventCount = 0;
     for (const trimmed of previewLines) {

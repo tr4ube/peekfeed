@@ -25,7 +25,15 @@ import {
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ClaudeCodeAdapter, ClaudeSessionParser } from "../src/adapters/claude.ts";
+import {
+  ClaudeCodeAdapter,
+  ClaudeSessionParser,
+  DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+} from "../src/adapters/claude.ts";
+import {
+  CodexSessionParser,
+  DEFAULT_MAX_CODEX_PENDING_ENTRIES,
+} from "../src/adapters/codex.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
@@ -9869,6 +9877,802 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       }
     } finally {
       await closeLauncher(currentLauncher);
+    }
+  });
+
+  test("Thousands of delayed unmatched pre-cutoff Claude and Codex starts bound BOTH PreCutoffPendingTracker and parser internal maps while failing closed on evicted completions", async () => {
+    const floodCount = 4_500;
+
+    // Part A: Direct parser-level cap + fail-closed eviction check for ClaudeSessionParser.
+    const claudeParser = new ClaudeSessionParser();
+    for (let i = 0; i < floodCount; i += 1) {
+      claudeParser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: `unit-claude-u-${i}`,
+          cwd: workspaceDir,
+          timestamp: 1000 + i,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: `unit-claude-read-${i}`,
+                name: "Read",
+                input: { file_path: `src/file-${i}.ts` },
+              },
+              {
+                type: "tool_use",
+                id: `unit-claude-sub-${i}`,
+                name: "Task",
+                input: { description: `Synthetic task ${i}` },
+              },
+            ],
+          },
+        }),
+      );
+    }
+    const claudeUnitStats = claudeParser.getStats();
+    expect(claudeUnitStats.pendingToolsSize).toBe(DEFAULT_MAX_PENDING_CLAUDE_ENTRIES);
+    expect(claudeUnitStats.pendingSubagentsSize).toBe(DEFAULT_MAX_PENDING_CLAUDE_ENTRIES);
+
+    // Evicted Read and Task completions fail closed: emit nothing (never leak rawFileContent).
+    const evictedClaudeRes = claudeParser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "unit-claude-evicted-res",
+        cwd: workspaceDir,
+        timestamp: 10_000,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "unit-claude-read-0",
+              content: "SYNTHETIC_EVICTED_CLAUDE_RAW_FILE_SECRET",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "unit-claude-sub-0",
+              content: "SYNTHETIC_EVICTED_CLAUDE_SUB_SECRET",
+            },
+          ],
+        },
+      }),
+    );
+    expect(evictedClaudeRes).toHaveLength(0);
+
+    // Recent non-evicted Read still completes normally.
+    const recentClaudeRes = claudeParser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "unit-claude-recent-res",
+        cwd: workspaceDir,
+        timestamp: 10_001,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: `unit-claude-read-${floodCount - 1}`,
+              content: "recent content",
+            },
+          ],
+        },
+      }),
+    );
+    expect(recentClaudeRes).toHaveLength(1);
+    expect(claudeParser.getStats().pendingToolsSize).toBe(DEFAULT_MAX_PENDING_CLAUDE_ENTRIES - 1);
+
+    // Part B: Direct parser-level cap + fail-closed eviction check for CodexSessionParser.
+    const codexParser = new CodexSessionParser();
+    codexParser.parseLine(
+      JSON.stringify({
+        timestamp: 500,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      }),
+    );
+    for (let i = 0; i < floodCount; i += 1) {
+      codexParser.parseLine(
+        JSON.stringify({
+          timestamp: 1000 + i,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: `unit-codex-call-${i}`,
+            name: "read_file",
+            arguments: JSON.stringify({ file_path: `src/f-${i}.ts` }),
+          },
+        }),
+      );
+      codexParser.parseLine(
+        JSON.stringify({
+          timestamp: 1000 + i,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: `unit-codex-sub-${i}`,
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: `Synthetic worker ${i}` }),
+          },
+        }),
+      );
+    }
+    const codexUnitStats = codexParser.getStats();
+    expect(codexUnitStats.pendingCallsSize).toBe(DEFAULT_MAX_CODEX_PENDING_ENTRIES);
+    expect(codexUnitStats.pendingSubagentsSize).toBe(DEFAULT_MAX_CODEX_PENDING_ENTRIES);
+    expect(codexUnitStats.startedCallsSize).toBe(DEFAULT_MAX_CODEX_PENDING_ENTRIES);
+
+    // Evicted Codex call & subagent outputs fail closed (emit nothing).
+    expect(
+      codexParser.parseLine(
+        JSON.stringify({
+          timestamp: 10_000,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "unit-codex-call-0",
+            output: "SYNTHETIC_EVICTED_CODEX_CALL_SECRET",
+          },
+        }),
+      ),
+    ).toHaveLength(0);
+    expect(
+      codexParser.parseLine(
+        JSON.stringify({
+          timestamp: 10_001,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "unit-codex-sub-0",
+            output: "SYNTHETIC_EVICTED_CODEX_SUB_SECRET",
+          },
+        }),
+      ),
+    ).toHaveLength(0);
+
+    // Part C: End-to-end LauncherServer check for Claude with thousands of delayed unmatched pre-cutoff starts.
+    const now = Date.now();
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-bounded-flood", "claude-bounded-flood.jsonl"),
+      now - 60_000,
+      {
+        type: "assistant",
+        uuid: "flood-claude-anchor",
+        cwd: workspaceDir,
+        timestamp: now - 60_000,
+        message: { role: "assistant", content: "Anchor" },
+      },
+    );
+    const claudeLauncher = createLauncher({ maxPreCutoffTrackerIds: 64 });
+    try {
+      const started = await claudeLauncher.start();
+      const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+      const { sessions } = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+      ).json()) as { sessions: Array<{ pin: string; title: string }> };
+      const sess = sessions.find((s) => s.title.includes("claude-bounded-flood"));
+      expect(sess).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: sess!.pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const share = (await startRes.json()) as ActiveShareSummary;
+      const guestToken = await knockGuest(share.localUrl);
+
+      const lines: string[] = [];
+      for (let i = 0; i < floodCount; i += 1) {
+        lines.push(
+          JSON.stringify({
+            type: "assistant",
+            uuid: `delayed-flood-u-${i}`,
+            cwd: workspaceDir,
+            timestamp: now - 50_000 + i,
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: `delayed-flood-read-${i}`,
+                  name: "Read",
+                  input: { file_path: `src/item-${i}.ts` },
+                },
+                {
+                  type: "tool_use",
+                  id: `delayed-flood-sub-${i}`,
+                  name: "Task",
+                  input: { description: `SYNTHETIC_DELAYED_FLOOD_SUB_${i}` },
+                },
+              ],
+            },
+          }),
+        );
+      }
+      // Live completion for the evicted Read (`i = 0`) + live sentinel.
+      lines.push(
+        JSON.stringify({
+          type: "user",
+          uuid: "live-flood-evicted-read-res",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "delayed-flood-read-0",
+                content: "SYNTHETIC_EVICTED_LIVE_READ_LEAK_GUARD",
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "live-flood-claude-sentinel",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 250,
+          message: { role: "assistant", content: "CLAUDE_FLOOD_BOUNDED_SENTINEL" },
+        }),
+      );
+      appendFileSync(claudePath, lines.join("\n") + "\n", "utf8");
+
+      await waitFor(async () => {
+        const evs = await fetchGuestEvents(share.localUrl, guestToken);
+        return evs.some(
+          (e) => e.kind === "chat" && e.payload.text === "CLAUDE_FLOOD_BOUNDED_SENTINEL",
+        );
+      }, 10_000);
+
+      const activeStats = claudeLauncher.getActiveParserStateStats();
+      expect(activeStats?.tracker).toBeDefined();
+      expect(activeStats?.parser).toBeDefined();
+      expect(activeStats!.tracker!.pendingToolIdsSize).toBeLessThanOrEqual(64);
+      expect(activeStats!.tracker!.pendingToolIdsOverflowed).toBe(true);
+      expect(activeStats!.tracker!.pendingSubagentIdsSize).toBeLessThanOrEqual(64);
+      expect(activeStats!.tracker!.pendingSubagentIdsOverflowed).toBe(true);
+      expect(activeStats!.tracker!.preCutoffClaudeRecordIdsSize).toBeLessThanOrEqual(64);
+      expect(activeStats!.tracker!.preCutoffClaudeRecordIdsOverflowed).toBe(true);
+      expect(activeStats!.parser!.pendingToolsSize).toBeLessThanOrEqual(
+        DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+      );
+      expect(activeStats!.parser!.pendingSubagentsSize).toBeLessThanOrEqual(
+        DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+      );
+
+      const guestEvents = await fetchGuestEvents(share.localUrl, guestToken);
+      expect(JSON.stringify(guestEvents)).not.toContain("SYNTHETIC_EVICTED_LIVE_READ_LEAK_GUARD");
+    } finally {
+      await closeLauncher(claudeLauncher);
+    }
+
+    // Part D: End-to-end LauncherServer check for Codex with thousands of delayed unmatched pre-cutoff starts.
+    const codexFloodDir = join(root, "codex-bounded-flood");
+    const codexPath = writeJsonl(
+      join(codexFloodDir, "2026", "12", "07", "rollout-bounded-flood.jsonl"),
+      now - 60_000,
+      {
+        timestamp: now - 60_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+    );
+    const codexLauncher = createLauncher({
+      maxPreCutoffTrackerIds: 64,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty-flood"),
+        codexSessionsDir: codexFloodDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    });
+    try {
+      const started = await codexLauncher.start();
+      const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+      const { sessions } = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+      ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+      const sess = sessions.find((s) => s.agent === "codex");
+      expect(sess).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: sess!.pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const share = (await startRes.json()) as ActiveShareSummary;
+      const guestToken = await knockGuest(share.localUrl);
+
+      const lines: string[] = [];
+      for (let i = 0; i < floodCount; i += 1) {
+        lines.push(
+          JSON.stringify({
+            timestamp: now - 50_000 + i,
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              call_id: `delayed-codex-call-${i}`,
+              name: "read_file",
+              arguments: JSON.stringify({ file_path: `src/item-${i}.ts` }),
+            },
+          }),
+          JSON.stringify({
+            timestamp: now - 50_000 + i,
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              call_id: `delayed-codex-sub-${i}`,
+              name: "spawn_agent",
+              arguments: JSON.stringify({ role: `SYNTHETIC_CODEX_FLOOD_SUB_${i}` }),
+            },
+          }),
+        );
+      }
+      lines.push(
+        JSON.stringify({
+          timestamp: Date.now() + 200,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "delayed-codex-call-0",
+            output: "SYNTHETIC_EVICTED_CODEX_LIVE_LEAK_GUARD",
+          },
+        }),
+        JSON.stringify({
+          timestamp: Date.now() + 250,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "CODEX_FLOOD_BOUNDED_SENTINEL" }],
+          },
+        }),
+      );
+      appendFileSync(codexPath, lines.join("\n") + "\n", "utf8");
+
+      await waitFor(async () => {
+        const evs = await fetchGuestEvents(share.localUrl, guestToken);
+        return evs.some(
+          (e) => e.kind === "chat" && e.payload.text === "CODEX_FLOOD_BOUNDED_SENTINEL",
+        );
+      }, 10_000);
+
+      const activeStats = codexLauncher.getActiveParserStateStats();
+      expect(activeStats?.tracker).toBeDefined();
+      expect(activeStats?.parser).toBeDefined();
+      expect(activeStats!.tracker!.pendingToolIdsSize).toBeLessThanOrEqual(64);
+      expect(activeStats!.tracker!.pendingToolIdsOverflowed).toBe(true);
+      expect(activeStats!.tracker!.pendingSubagentIdsSize).toBeLessThanOrEqual(64);
+      expect(activeStats!.tracker!.pendingSubagentIdsOverflowed).toBe(true);
+      expect(activeStats!.parser!.pendingToolsSize).toBeLessThanOrEqual(
+        DEFAULT_MAX_CODEX_PENDING_ENTRIES,
+      );
+      expect(activeStats!.parser!.pendingSubagentsSize).toBeLessThanOrEqual(
+        DEFAULT_MAX_CODEX_PENDING_ENTRIES,
+      );
+      expect(activeStats!.parser!.startedCallsSize).toBeLessThanOrEqual(
+        DEFAULT_MAX_CODEX_PENDING_ENTRIES,
+      );
+
+      const guestEvents = await fetchGuestEvents(share.localUrl, guestToken);
+      expect(JSON.stringify(guestEvents)).not.toContain("SYNTHETIC_EVICTED_CODEX_LIVE_LEAK_GUARD");
+    } finally {
+      await closeLauncher(codexLauncher);
+    }
+  });
+
+  test("Post-cutoff Claude and Codex subagents retain their live childId across start and completion after pendingSubagentIds overflows, while evicted pre-cutoff completions remain anonymized", async () => {
+    // Part A: Claude end-to-end launcher test covering:
+    // 1. Live subagent started BEFORE overflow and completed AFTER delayed pre-cutoff overflow.
+    // 2. Live subagent started AND completed AFTER pendingSubagentIds overflows (plus sidechain tick).
+    // 3. Live subagent using reserved `pre-cutoff-child-1` prefix started & completed after overflow.
+    // 4. Genuinely pre-cutoff evicted subagent completion still anonymized to `pre-cutoff-child-*`.
+    // 5. Live subagent overwritten by a delayed pre-cutoff start with the same ID fails closed.
+    const now = Date.now();
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-postcutoff-sub-overflow", "claude-postcutoff-sub-overflow.jsonl"),
+      now - 20_000,
+      {
+        type: "assistant",
+        uuid: "postcutoff-sub-anchor",
+        cwd: workspaceDir,
+        timestamp: now - 20_000,
+        message: { role: "assistant", content: "Anchor" },
+      },
+    );
+
+    const claudeLauncher = createLauncher({ maxPreCutoffTrackerIds: 8 });
+    try {
+      const started = await claudeLauncher.start();
+      const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+      const { sessions } = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+      ).json()) as { sessions: Array<{ pin: string; title: string }> };
+      const sess = sessions.find((s) => s.title.includes("claude-postcutoff-sub-overflow"));
+      expect(sess).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: sess!.pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const share = (await startRes.json()) as ActiveShareSummary;
+      const guestToken = await knockGuest(share.localUrl);
+
+      const records: unknown[] = [
+        // Live subagent started BEFORE any pre-cutoff overflow occurs.
+        {
+          type: "assistant",
+          uuid: "live-early-sub-asst",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 50,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "live-sub-early",
+                name: "Task",
+                input: { description: "Early live audit" },
+              },
+              {
+                type: "tool_use",
+                id: "live-sub-overwritten",
+                name: "Task",
+                input: { description: "Initial live task" },
+              },
+            ],
+          },
+        },
+      ];
+
+      // Delayed pre-cutoff backfill overflowing pendingSubagentIds (> 8) plus overwriting `live-sub-overwritten`.
+      for (let i = 0; i < 24; i += 1) {
+        records.push({
+          type: "assistant",
+          uuid: `delayed-overflow-pre-u-${i}`,
+          cwd: workspaceDir,
+          timestamp: now - 10_000 + i * 10,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: `pre-evicted-sub-${i}`,
+                name: "Task",
+                input: { description: `SYNTHETIC_PRE_EVICTED_SUB_TITLE_${i}` },
+              },
+            ],
+          },
+        });
+      }
+      records.push({
+        type: "assistant",
+        uuid: "delayed-overwrite-pre-u",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "live-sub-overwritten",
+              name: "Task",
+              input: { description: "SYNTHETIC_OVERWRITTEN_PRE_SUB_SECRET" },
+            },
+          ],
+        },
+      });
+
+      // Now AFTER pendingSubagentIds has overflowed: start post-cutoff live subagents + sidechain tick + completions.
+      records.push(
+        {
+          type: "assistant",
+          uuid: "live-after-overflow-asst",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 150,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "live-sub-after-overflow",
+                name: "Task",
+                input: { description: "Post-overflow live worker" },
+              },
+              {
+                type: "tool_use",
+                id: "pre-cutoff-child-1",
+                name: "Task",
+                input: { description: "Reserved-prefix live worker" },
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          isSidechain: true,
+          uuid: "live-after-overflow-sc",
+          parentUuid: "live-after-overflow-asst",
+          agentId: "live-sub-after-overflow",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 175,
+          message: { role: "assistant", content: "Working on post-overflow live task" },
+        },
+        {
+          type: "user",
+          uuid: "live-after-overflow-done",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "live-sub-after-overflow",
+                content: "Post-overflow live completed cleanly",
+              },
+              {
+                type: "tool_result",
+                tool_use_id: "live-sub-early",
+                content: "Early live completed cleanly",
+              },
+              {
+                type: "tool_result",
+                tool_use_id: "pre-cutoff-child-1",
+                content: "Reserved-prefix live completed cleanly",
+              },
+              {
+                type: "tool_result",
+                tool_use_id: "pre-evicted-sub-0",
+                content: "Pre-cutoff evicted subagent finished",
+              },
+              {
+                type: "tool_result",
+                tool_use_id: "live-sub-overwritten",
+                content: "Overwritten subagent finished",
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "live-postcutoff-sub-sentinel",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 250,
+          message: { role: "assistant", content: "POST_OVERFLOW_CLAUDE_SUB_SENTINEL" },
+        },
+      );
+
+      appendFileSync(
+        claudePath,
+        records.map((r) => JSON.stringify(r) + "\n").join(""),
+        "utf8",
+      );
+
+      await waitFor(async () => {
+        const evs = await fetchGuestEvents(share.localUrl, guestToken);
+        return evs.some(
+          (e) => e.kind === "chat" && e.payload.text === "POST_OVERFLOW_CLAUDE_SUB_SENTINEL",
+        );
+      });
+
+      const stats = claudeLauncher.getActiveParserStateStats();
+      expect(stats?.tracker?.pendingSubagentIdsOverflowed).toBe(true);
+
+      const events = await fetchGuestEvents(share.localUrl, guestToken);
+      const status = await fetchGuestStatus(share.localUrl, guestToken);
+      const serialized = JSON.stringify({ events, status });
+
+      // Never leak pre-cutoff evicted or overwritten subagent metadata/IDs.
+      expect(serialized).not.toContain("pre-evicted-sub-0");
+      expect(serialized).not.toContain("SYNTHETIC_PRE_EVICTED_SUB_TITLE_0");
+      expect(serialized).not.toContain("SYNTHETIC_OVERWRITTEN_PRE_SUB_SECRET");
+
+      const subEvents = events.filter(
+        (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> =>
+          e.kind === "subagent_summary",
+      );
+
+      // Post-overflow live subagent: start, sidechain, and completion ALL keep `live-sub-after-overflow`.
+      const postOverflowEvents = subEvents.filter(
+        (e) => e.payload.childId === "live-sub-after-overflow",
+      );
+      expect(postOverflowEvents.some((e) => e.payload.status === "running")).toBe(true);
+      expect(postOverflowEvents.some((e) => e.payload.status === "done")).toBe(true);
+      const postOverflowTrack = status.subagents.find(
+        (s) => s.childId === "live-sub-after-overflow",
+      );
+      expect(postOverflowTrack).toBeDefined();
+      expect(postOverflowTrack?.status).toBe("done");
+      expect(postOverflowTrack?.title).toBe("Post-overflow live worker");
+
+      // Early live subagent (started before overflow) also completes on its single live track.
+      const earlyTrack = status.subagents.find((s) => s.childId === "live-sub-early");
+      expect(earlyTrack).toBeDefined();
+      expect(earlyTrack?.status).toBe("done");
+      expect(earlyTrack?.title).toBe("Early live audit");
+
+      // Reserved-prefix live subagent stays escaped identically on start & completion (single completed track).
+      const escapedTrack = status.subagents.find((s) => s.childId === "live:pre-cutoff-child-1");
+      expect(escapedTrack).toBeDefined();
+      expect(escapedTrack?.status).toBe("done");
+      expect(escapedTrack?.title).toBe("Reserved-prefix live worker");
+
+      // Genuinely pre-cutoff evicted completion (`pre-evicted-sub-0`) and overwritten completion
+      // are anonymized with `pre-cutoff-child-*` and generic title `"Subagent"`.
+      const preCutoffSubDone = subEvents.filter(
+        (e) =>
+          e.id === "live-after-overflow-done:subdone:4" ||
+          e.id === "live-after-overflow-done:subdone:5",
+      );
+      expect(preCutoffSubDone).toHaveLength(2);
+      for (const ev of preCutoffSubDone) {
+        expect(ev.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+        expect(ev.payload.title).toBe("Subagent");
+        expect(ev.payload.status).toBe("done");
+      }
+    } finally {
+      await closeLauncher(claudeLauncher);
+    }
+
+    // Part B: Codex end-to-end launcher test confirming post-cutoff live `spawn_agent`
+    // retains its real `childId` after `pendingSubagentIds` overflows, while an evicted
+    // pre-cutoff `spawn_agent` completion still uses `pre-cutoff-child-*`.
+    const codexOverflowDir = join(root, "codex-postcutoff-sub-overflow");
+    const codexPath = writeJsonl(
+      join(codexOverflowDir, "2026", "12", "07", "rollout-postcutoff-sub-overflow.jsonl"),
+      now - 20_000,
+      {
+        timestamp: now - 20_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+    );
+    const codexLauncher = createLauncher({
+      maxPreCutoffTrackerIds: 8,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty-sub-overflow"),
+        codexSessionsDir: codexOverflowDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    });
+    try {
+      const started = await codexLauncher.start();
+      const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+      const { sessions } = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+      ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+      const sess = sessions.find((s) => s.agent === "codex");
+      expect(sess).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: sess!.pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const share = (await startRes.json()) as ActiveShareSummary;
+      const guestToken = await knockGuest(share.localUrl);
+
+      const records: unknown[] = [];
+      for (let i = 0; i < 24; i += 1) {
+        records.push({
+          timestamp: now - 10_000 + i * 10,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: `codex-pre-sub-${i}`,
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: `SYNTHETIC_CODEX_PRE_SUB_${i}` }),
+          },
+        });
+      }
+      records.push(
+        {
+          timestamp: Date.now() + 150,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "codex-live-sub-after-overflow",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ role: "Live Codex worker" }),
+          },
+        },
+        {
+          timestamp: Date.now() + 200,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "codex-live-sub-after-overflow",
+            output: "Live Codex worker finished",
+          },
+        },
+        {
+          timestamp: Date.now() + 220,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "codex-pre-sub-0",
+            output: "Evicted pre-cutoff Codex subagent finished",
+          },
+        },
+        {
+          timestamp: Date.now() + 250,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "POST_OVERFLOW_CODEX_SUB_SENTINEL" }],
+          },
+        },
+      );
+      appendFileSync(
+        codexPath,
+        records.map((r) => JSON.stringify(r) + "\n").join(""),
+        "utf8",
+      );
+
+      await waitFor(async () => {
+        const evs = await fetchGuestEvents(share.localUrl, guestToken);
+        return evs.some(
+          (e) => e.kind === "chat" && e.payload.text === "POST_OVERFLOW_CODEX_SUB_SENTINEL",
+        );
+      });
+
+      const stats = codexLauncher.getActiveParserStateStats();
+      expect(stats?.tracker?.pendingSubagentIdsOverflowed).toBe(true);
+
+      const events = await fetchGuestEvents(share.localUrl, guestToken);
+      const status = await fetchGuestStatus(share.localUrl, guestToken);
+      const serialized = JSON.stringify({ events, status });
+
+      expect(serialized).not.toContain("codex-pre-sub-0");
+      expect(serialized).not.toContain("SYNTHETIC_CODEX_PRE_SUB_0");
+
+      const liveCodexTrack = status.subagents.find(
+        (s) => s.childId === "codex-live-sub-after-overflow",
+      );
+      expect(liveCodexTrack).toBeDefined();
+      expect(liveCodexTrack?.status).toBe("done");
+      expect(liveCodexTrack?.title).toBe("Live Codex worker");
+
+      const anonymizedCodexTrack = status.subagents.find((s) =>
+        /^pre-cutoff-child-\d+$/.test(s.childId),
+      );
+      expect(anonymizedCodexTrack).toBeDefined();
+      expect(anonymizedCodexTrack?.status).toBe("done");
+      expect(anonymizedCodexTrack?.title).toBe("Subagent");
+    } finally {
+      await closeLauncher(codexLauncher);
     }
   });
 });

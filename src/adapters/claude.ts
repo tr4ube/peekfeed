@@ -461,12 +461,55 @@ function buildToolSummary(toolName: string, input: Record<string, unknown> | und
   return `${toolName} call`;
 }
 
+export const DEFAULT_MAX_PENDING_CLAUDE_ENTRIES = 4_096;
+
+export interface ClaudeSessionParserOptions {
+  /** Maximum number of unmatched pending tool_use entries retained (default 4096). */
+  maxPendingTools?: number;
+  /** Maximum number of unmatched pending Task/Agent subagent entries retained (default 4096). */
+  maxPendingSubagents?: number;
+}
+
+export interface ClaudeSessionParserStats {
+  pendingToolsSize: number;
+  pendingSubagentsSize: number;
+}
+
+function normalizePendingCap(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(0, Math.floor(value));
+}
+
+function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  if (maxSize <= 0) {
+    return;
+  }
+  while (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 /**
  * Stateful parser for Claude Code JSONL session records.
  * Converts Claude Code messages, tool calls, file edits, and Task/Agent subagents
  * into harness-independent `RawAgentEvent` objects.
+ *
+ * Pending tool and subagent maps are strictly bounded (LRU eviction) so long-lived sessions
+ * with unmatched pre-cutoff or abandoned tool starts cannot exhaust memory; completions for
+ * evicted entries fail closed by emitting no event (never exposing rawFileContent or bypassing
+ * containment).
  */
 export class ClaudeSessionParser {
+  private readonly maxPendingTools: number;
+  private readonly maxPendingSubagents: number;
   private readonly pendingSubagents = new Map<string, PendingSubagentCall>();
   private readonly pendingTools = new Map<
     string,
@@ -481,6 +524,24 @@ export class ClaudeSessionParser {
     }
   >();
   private lineSeq = 0;
+
+  constructor(options: ClaudeSessionParserOptions = {}) {
+    this.maxPendingTools = normalizePendingCap(
+      options.maxPendingTools,
+      DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+    );
+    this.maxPendingSubagents = normalizePendingCap(
+      options.maxPendingSubagents,
+      DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+    );
+  }
+
+  getStats(): ClaudeSessionParserStats {
+    return {
+      pendingToolsSize: this.pendingTools.size,
+      pendingSubagentsSize: this.pendingSubagents.size,
+    };
+  }
 
   parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
     let parsed: ClaudeRawLine;
@@ -723,13 +784,18 @@ export class ClaudeSessionParser {
               const shortTitle = title.length > 80 ? `${title.slice(0, 77)}...` : title;
               const subExtraPaths = inputExtraPaths;
               if (validToolUseId !== undefined) {
-                this.pendingSubagents.set(validToolUseId, {
-                  parentEventId: baseId,
-                  childId: validToolUseId,
-                  title: shortTitle,
-                  cwd: rawCwd,
-                  ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
-                });
+                setBoundedMapEntry(
+                  this.pendingSubagents,
+                  validToolUseId,
+                  {
+                    parentEventId: baseId,
+                    childId: validToolUseId,
+                    title: shortTitle,
+                    cwd: rawCwd,
+                    ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
+                  },
+                  this.maxPendingSubagents,
+                );
               }
               events.push({
                 id: `${baseId}:substart:${blockIdx}`,
@@ -766,15 +832,20 @@ export class ClaudeSessionParser {
               });
             } else {
               if (validToolUseId !== undefined) {
-                this.pendingTools.set(validToolUseId, {
-                  toolName,
-                  filePath,
-                  command,
-                  summary,
-                  cwd: rawCwd,
-                  ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
-                  ...(hasInvalidPath ? { hasInvalidPath: true } : {}),
-                });
+                setBoundedMapEntry(
+                  this.pendingTools,
+                  validToolUseId,
+                  {
+                    toolName,
+                    filePath,
+                    command,
+                    summary,
+                    cwd: rawCwd,
+                    ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
+                    ...(hasInvalidPath ? { hasInvalidPath: true } : {}),
+                  },
+                  this.maxPendingTools,
+                );
               }
               events.push({
                 id: `${baseId}:tool:${blockIdx}`,

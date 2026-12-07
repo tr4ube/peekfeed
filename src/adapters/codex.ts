@@ -191,8 +191,31 @@ interface PendingCall {
 
 type MessageSource = "event_msg" | "response_item";
 const MAX_TRACKED_CALL_IDS = 4096;
+export const DEFAULT_MAX_CODEX_PENDING_ENTRIES = 4_096;
 /** Cap on distinct observed directories + files retained per call; beyond it the call fails closed. */
 const MAX_OBSERVED_PATHS_PER_CALL = 64;
+
+export interface CodexSessionParserOptions {
+  /** Maximum number of unmatched pending tool calls retained (default 4096). */
+  maxPendingCalls?: number;
+  /** Maximum number of unmatched pending subagent calls retained (default 4096). */
+  maxPendingSubagents?: number;
+  /** Maximum number of started call IDs retained for mirrored-start deduplication (default 4096). */
+  maxTrackedCallIds?: number;
+}
+
+export interface CodexSessionParserStats {
+  pendingCallsSize: number;
+  pendingSubagentsSize: number;
+  startedCallsSize: number;
+}
+
+function normalizeCodexCap(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(0, Math.floor(value));
+}
 
 /** Add a path to one of a track's lists, flagging overflow instead of growing past the cap. */
 function recordObserved(track: CallTrack, list: string[], path: string): void {
@@ -315,6 +338,9 @@ const MIRROR_NEUTRAL_RESPONSE_ITEMS = new Set(["message", "reasoning"]);
  * workspace drift guard sees the directory a command actually ran in rather than the session cwd.
  */
 export class CodexSessionParser {
+  private readonly maxPendingCalls: number;
+  private readonly maxPendingSubagents: number;
+  private readonly maxTrackedCallIds: number;
   private context: EventContext = {};
   private readonly pendingCalls = new Map<string, PendingCall>();
   private readonly pendingSubagents = new Map<
@@ -330,6 +356,62 @@ export class CodexSessionParser {
   private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
   private seq = 0;
 
+  constructor(options: CodexSessionParserOptions = {}) {
+    this.maxPendingCalls = normalizeCodexCap(
+      options.maxPendingCalls,
+      DEFAULT_MAX_CODEX_PENDING_ENTRIES,
+    );
+    this.maxPendingSubagents = normalizeCodexCap(
+      options.maxPendingSubagents,
+      DEFAULT_MAX_CODEX_PENDING_ENTRIES,
+    );
+    this.maxTrackedCallIds = normalizeCodexCap(
+      options.maxTrackedCallIds,
+      MAX_TRACKED_CALL_IDS,
+    );
+  }
+
+  getStats(): CodexSessionParserStats {
+    return {
+      pendingCallsSize: this.pendingCalls.size,
+      pendingSubagentsSize: this.pendingSubagents.size,
+      startedCallsSize: this.startedCalls.size,
+    };
+  }
+
+  private setPendingCall(callId: string, call: PendingCall): void {
+    if (this.pendingCalls.has(callId)) {
+      this.pendingCalls.delete(callId);
+    }
+    if (this.maxPendingCalls <= 0) {
+      return;
+    }
+    while (this.pendingCalls.size >= this.maxPendingCalls) {
+      const oldest = this.pendingCalls.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingCalls.delete(oldest);
+    }
+    this.pendingCalls.set(callId, call);
+  }
+
+  private setPendingSubagent(
+    callId: string,
+    entry: { title: string; parentEventId: string; context: EventContext },
+  ): void {
+    if (this.pendingSubagents.has(callId)) {
+      this.pendingSubagents.delete(callId);
+    }
+    if (this.maxPendingSubagents <= 0) {
+      return;
+    }
+    while (this.pendingSubagents.size >= this.maxPendingSubagents) {
+      const oldest = this.pendingSubagents.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingSubagents.delete(oldest);
+    }
+    this.pendingSubagents.set(callId, entry);
+  }
+
   private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
     const dir = resolveCallDir(pickString(...dirs), this.context.repoPath);
     return dir
@@ -339,8 +421,11 @@ export class CodexSessionParser {
 
   private markCallStarted(callId: string, track: CallTrack): void {
     this.startedCalls.delete(callId);
-    if (this.startedCalls.size >= MAX_TRACKED_CALL_IDS) {
-      // Prefer evicting a completed call; a pending call keeps its own track regardless.
+    if (this.maxTrackedCallIds <= 0) {
+      return;
+    }
+    while (this.startedCalls.size >= this.maxTrackedCallIds) {
+      // Prefer evicting a completed/evicted call; a pending call keeps its own track regardless.
       let victim: string | undefined;
       for (const key of this.startedCalls.keys()) {
         victim ??= key;
@@ -349,7 +434,8 @@ export class CodexSessionParser {
           break;
         }
       }
-      if (victim !== undefined) this.startedCalls.delete(victim);
+      if (victim === undefined) break;
+      this.startedCalls.delete(victim);
     }
     this.startedCalls.set(callId, track);
   }
@@ -437,8 +523,10 @@ export class CodexSessionParser {
         : `${name} call`;
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
-      this.pendingCalls.set(callId, { name, command, filePath: absFile, summary, context: { ...context }, track });
+      this.setPendingCall(callId, { name, command, filePath: absFile, summary, context: { ...context }, track });
     } else if (pending) {
+      this.pendingCalls.delete(callId);
+      this.pendingCalls.set(callId, pending);
       if (command && !pending.command) {
         pending.command = command;
         pending.summary = summary;
@@ -616,7 +704,7 @@ export class CodexSessionParser {
             (typeof args?.role === "string" && args.role) ||
             (typeof args?.title === "string" && args.title) ||
             "Codex subagent";
-          this.pendingSubagents.set(callId, { title, parentEventId: id, context });
+          this.setPendingSubagent(callId, { title, parentEventId: id, context });
           return [
             {
               id: `${id}:substart`,
