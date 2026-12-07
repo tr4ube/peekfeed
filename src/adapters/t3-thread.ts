@@ -481,7 +481,11 @@ export class T3IngestState {
 
     const filteredPage: T3ThreadReadResult =
       staleSkipped > 0 ? { ...page, items: filteredItems } : page;
-    const delta = collectPageDelta(filteredPage, state.baseline, state.highWaterMark, threadId, Date.now());
+    // Snapshot pages can carry historical items; never synthesize Date.now() for missing or
+    // malformed updatedAt fields or they would bypass time-based cutoffs such as `from_now`.
+    const delta = collectPageDelta(filteredPage, state.baseline, state.highWaterMark, threadId, {
+      timestampPolicy: "history",
+    });
     state.highWaterMark = Math.max(state.highWaterMark, delta.highWaterMark);
 
     for (const item of filteredItems) {

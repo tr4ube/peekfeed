@@ -14860,6 +14860,48 @@ describe("Astra re-review findings: Claude sidechain system exclusion, Win32 bri
         content: "SYNTHETIC_SIDECHAIN_TOPLEVEL_SYSTEM_SECRET_4",
       },
       {
+        type: "summary",
+        uuid: "sum-role-msg-sys-1",
+        timestamp: baseTs,
+        cwd: ws,
+        summary: "SYNTHETIC_SUMMARY_MSG_ROLE_SYSTEM_SECRET_5",
+        message: { role: "system" },
+      },
+      {
+        type: "summary",
+        uuid: "sum-role-msg-dev-1",
+        timestamp: baseTs,
+        cwd: ws,
+        summary: "SYNTHETIC_SUMMARY_MSG_ROLE_DEV_SECRET_6",
+        message: { role: "developer" },
+      },
+      {
+        type: "summary",
+        uuid: "sum-role-top-sys-1",
+        timestamp: baseTs,
+        cwd: ws,
+        role: "system",
+        summary: "SYNTHETIC_SUMMARY_TOP_ROLE_SYSTEM_SECRET_7",
+      },
+      {
+        type: "summary",
+        uuid: "sum-role-top-dev-sidechain-1",
+        parentUuid: "parent-1",
+        isSidechain: true,
+        agentId: "sub-alpha",
+        timestamp: baseTs,
+        cwd: ws,
+        role: "developer",
+        summary: "SYNTHETIC_SUMMARY_TOP_ROLE_DEV_SECRET_8",
+      },
+      {
+        type: "summary",
+        uuid: "sum-safe-1",
+        timestamp: baseTs,
+        cwd: ws,
+        summary: "Safe user-facing goal summary",
+      },
+      {
         type: "assistant",
         uuid: "sc-safe-1",
         parentUuid: "parent-1",
@@ -14872,45 +14914,56 @@ describe("Astra re-review findings: Claude sidechain system exclusion, Win32 bri
     ];
 
     const parsed = records.flatMap((rec) => parser.parseLine(JSON.stringify(rec)));
-    // System/developer sidechain records MUST NOT be converted to subagent_event.
+    // System/developer sidechain & summary records MUST NOT be converted to subagent_event or goal_update.
     expect(parsed.filter((ev) => ev.kind === "subagent_event")).toHaveLength(1);
-    expect(parsed.filter((ev) => ev.kind === "message" && (ev.role === "system" || ev.role === "developer"))).toHaveLength(4);
+    expect(parsed.filter((ev) => ev.kind === "goal_update")).toHaveLength(1);
+    expect(parsed.filter((ev) => ev.kind === "message" && (ev.role === "system" || ev.role === "developer"))).toHaveLength(8);
 
-    const disclosure = {
-      ...DEFAULT_DISCLOSURE_CONFIG,
-      level: "activity_plus_chat" as const,
-      includeSubagentLogs: true,
-    };
     const pipeline = new RedactionPipeline({ workspaceRoot: ws });
-    const projected: unknown[] = [];
-    for (let i = 0; i < parsed.length; i += 1) {
-      const res = pipeline.project(parsed[i]!, i + 1, disclosure, {
-        expandedSubagentIds: new Set(["sub-alpha"]),
-      });
-      if (parsed[i]!.kind === "message") {
-        expect(res).toEqual({ status: "dropped", reason: "blocked_source" });
-      } else {
-        expect(res.status).toBe("emitted");
-        if (res.status === "emitted") projected.push(res.event);
+    for (const level of ["activity_plus_chat", "activity_only"] as const) {
+      const disclosure = {
+        ...DEFAULT_DISCLOSURE_CONFIG,
+        level,
+        includeSubagentLogs: true,
+      };
+      const projected: unknown[] = [];
+      for (let i = 0; i < parsed.length; i += 1) {
+        const res = pipeline.project(parsed[i]!, i + 1, disclosure, {
+          expandedSubagentIds: new Set(["sub-alpha"]),
+        });
+        if (parsed[i]!.kind === "message") {
+          expect(res).toEqual({ status: "dropped", reason: "blocked_source" });
+        } else {
+          expect(res.status).toBe("emitted");
+          if (res.status === "emitted") projected.push(res.event);
+        }
       }
-    }
 
-    const session = new SharedStreamSession({
-      publisher: { kind: "claude", sessionId: "sidechain-sys-test" },
-      scope: { kind: "session", cutoff: { mode: "all" } },
-      disclosure,
-      workspaceRoot: ws,
-    });
-    session.ingestBatch(parsed);
-    const streamEvents = session.getHostPreviewEvents();
-    const serialized = JSON.stringify({ projected, streamEvents });
-    expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_SYSTEM_SECRET_1");
-    expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_DEV_SECRET_2");
-    expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_ROLE_SYSTEM_SECRET_3");
-    expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_TOPLEVEL_SYSTEM_SECRET_4");
-    expect(streamEvents).toHaveLength(1);
-    expect(streamEvents[0]!.kind).toBe("subagent_summary");
-    expect(streamEvents[0]!.payload.transcript).toBe("Safe subagent assistant reply");
+      const session = new SharedStreamSession({
+        publisher: { kind: "claude", sessionId: `sidechain-sys-test-${level}` },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure,
+        workspaceRoot: ws,
+      });
+      session.ingestBatch(parsed);
+      const streamEvents = session.getHostPreviewEvents();
+      const serialized = JSON.stringify({ projected, streamEvents });
+      expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_SYSTEM_SECRET_1");
+      expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_DEV_SECRET_2");
+      expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_ROLE_SYSTEM_SECRET_3");
+      expect(serialized).not.toContain("SYNTHETIC_SIDECHAIN_TOPLEVEL_SYSTEM_SECRET_4");
+      expect(serialized).not.toContain("SYNTHETIC_SUMMARY_MSG_ROLE_SYSTEM_SECRET_5");
+      expect(serialized).not.toContain("SYNTHETIC_SUMMARY_MSG_ROLE_DEV_SECRET_6");
+      expect(serialized).not.toContain("SYNTHETIC_SUMMARY_TOP_ROLE_SYSTEM_SECRET_7");
+      expect(serialized).not.toContain("SYNTHETIC_SUMMARY_TOP_ROLE_DEV_SECRET_8");
+      expect(streamEvents).toHaveLength(2);
+      expect(streamEvents[0]!.kind).toBe("goal_update");
+      expect(streamEvents[0]!.payload.goal).toBe("Safe user-facing goal summary");
+      expect(streamEvents[1]!.kind).toBe("subagent_summary");
+      expect(streamEvents[1]!.payload.transcript).toBe(
+        level === "activity_plus_chat" ? "Safe subagent assistant reply" : undefined,
+      );
+    }
   });
 
   test("retired Win32 PowerShell sync-worker bridge generation permanently invalidates pinned directory guard", () => {

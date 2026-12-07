@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, read as fsRead, readSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,6 +103,10 @@ export interface LauncherServerOptions {
   bootstrapTtlMs?: number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
+  /** Optional override for max bytes scanned when priming Codex `from_now` context (default 32 MiB). */
+  maxCodexPrimeBytes?: number;
+  /** Optional override for Codex priming chunk size in bytes (default 64 KiB). */
+  codexPrimeChunkBytes?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -414,13 +418,59 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
-interface RecordParserHandle {
+export interface RecordParserHandle {
   parseLine(line: string): RawAgentEvent[];
   setTimestampPolicy(policy: "history" | "live"): void;
   markContextUnknown?(): void;
 }
 
 const MAX_CODEX_PRIME_LINE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES = 32 * 1024 * 1024;
+const CODEX_PRIME_CHUNK_BYTES = 64 * 1024;
+const CODEX_PRIME_LINES_PER_YIELD = 256;
+
+export interface PrimeCodexOptions {
+  signal?: AbortSignal;
+  maxScanBytes?: number;
+  chunkSize?: number;
+  onChunkProcessed?: (bytesScanned: number) => void;
+}
+
+export class CodexPrimeAbortedError extends Error {
+  readonly code = "codex_prime_aborted" as const;
+
+  constructor(message = "Codex context priming aborted") {
+    super(message);
+    this.name = "CodexPrimeAbortedError";
+  }
+}
+
+function readFdChunkAsync(
+  fd: number,
+  buffer: Buffer,
+  length: number,
+  position: number,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    fsRead(fd, buffer, 0, length, position, (err, bytesRead) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(bytesRead);
+      }
+    });
+  });
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof setImmediate === "function") {
+      setImmediate(resolve);
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
 
 function createRecordParser(
   agent: DiscoveredAgentKind,
@@ -478,25 +528,53 @@ function createRecordParser(
 }
 
 /**
- * Streams an already-opened, identity-verified Codex rollout fd from byte 0 to `maxBytes`
+ * Asynchronously streams an already-opened, identity-verified Codex rollout fd up to `maxBytes`
  * to prime `parser`'s session/turn working directory and pending call state before `from_now`
- * live tailing begins. Never emits historical events; returns the safe byte offset for live tailing.
+ * live tailing begins. Yields between chunks/line batches and checks `signal` so concurrent
+ * launcher requests (such as stopping the active share) are never starved. When the file exceeds
+ * `maxScanBytes`, scans only the bounded tail after clearing prior context (`markContextUnknown`)
+ * so context-dependent events fail closed until a fresh `turn_context` establishes the cwd.
+ * Never emits historical events; returns the safe byte offset for live tailing.
  */
-function primeCodexParserFromOpenFd(
+export async function primeCodexParserFromOpenFd(
   fd: number,
   maxBytes: number,
   parser: RecordParserHandle,
-): number {
+  options: PrimeCodexOptions = {},
+): Promise<number> {
+  if (options.signal?.aborted) {
+    throw new CodexPrimeAbortedError();
+  }
   if (maxBytes <= 0) {
     return 0;
   }
-  const chunkSize = Math.min(64 * 1024, maxBytes);
+  const maxScanBytes = Math.max(0, options.maxScanBytes ?? DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES);
+  if (maxScanBytes === 0) {
+    parser.markContextUnknown?.();
+    return maxBytes;
+  }
+
+  const bounded = maxBytes > maxScanBytes;
+  const startOffset = bounded ? maxBytes - maxScanBytes : 0;
+  let skipFirstPartialLine = bounded;
+  if (bounded) {
+    // Earlier session_meta / turn_context / pending calls before the bounded tail window are unknown.
+    parser.markContextUnknown?.();
+  }
+
+  const remainingTotal = maxBytes - startOffset;
+  const requestedChunkSize =
+    options.chunkSize !== undefined && Number.isFinite(options.chunkSize) && options.chunkSize > 0
+      ? Math.floor(options.chunkSize)
+      : CODEX_PRIME_CHUNK_BYTES;
+  const chunkSize = Math.max(1, Math.min(requestedChunkSize, remainingTotal));
   const readBuf = Buffer.allocUnsafe(chunkSize);
-  let total = 0;
-  let lineStartOffset = 0;
+  let total = startOffset;
+  let lineStartOffset = startOffset;
   let pendingChunks: Buffer[] = [];
   let pendingBytes = 0;
   let lineOversized = false;
+  let linesSinceYield = 0;
 
   const flushCompleteLine = (segment: Buffer) => {
     if (lineOversized) {
@@ -539,8 +617,14 @@ function primeCodexParserFromOpenFd(
   };
 
   while (total < maxBytes) {
+    if (options.signal?.aborted) {
+      throw new CodexPrimeAbortedError();
+    }
     const toRead = Math.min(chunkSize, maxBytes - total);
-    const n = readSync(fd, readBuf, 0, toRead, total);
+    const n = await readFdChunkAsync(fd, readBuf, toRead, total);
+    if (options.signal?.aborted) {
+      throw new CodexPrimeAbortedError();
+    }
     if (n <= 0) {
       throw new HttpError(409, "stale_selection", "source_shrunk");
     }
@@ -548,11 +632,35 @@ function primeCodexParserFromOpenFd(
     total += n;
     const incoming = readBuf.subarray(0, n);
     let cursor = 0;
+
+    if (skipFirstPartialLine) {
+      const firstNl = incoming.indexOf(0x0a, 0);
+      if (firstNl === -1) {
+        lineStartOffset = total;
+        options.onChunkProcessed?.(total - startOffset);
+        if (total < maxBytes) {
+          await yieldToEventLoop();
+        }
+        continue;
+      }
+      cursor = firstNl + 1;
+      lineStartOffset = chunkStart + cursor;
+      skipFirstPartialLine = false;
+    }
+
     let nlIdx = incoming.indexOf(0x0a, cursor);
     while (nlIdx !== -1) {
       flushCompleteLine(incoming.subarray(cursor, nlIdx));
       cursor = nlIdx + 1;
       lineStartOffset = chunkStart + cursor;
+      linesSinceYield += 1;
+      if (linesSinceYield >= CODEX_PRIME_LINES_PER_YIELD) {
+        linesSinceYield = 0;
+        await yieldToEventLoop();
+        if (options.signal?.aborted) {
+          throw new CodexPrimeAbortedError();
+        }
+      }
       nlIdx = incoming.indexOf(0x0a, cursor);
     }
     if (cursor < incoming.length) {
@@ -566,9 +674,16 @@ function primeCodexParserFromOpenFd(
         pendingBytes += tail.length;
       }
     }
+    options.onChunkProcessed?.(total - startOffset);
+    if (total < maxBytes) {
+      await yieldToEventLoop();
+    }
   }
 
-  if (lineOversized) {
+  if (options.signal?.aborted) {
+    throw new CodexPrimeAbortedError();
+  }
+  if (skipFirstPartialLine || lineOversized) {
     parser.markContextUnknown?.();
     return total;
   }
@@ -583,14 +698,14 @@ function primeCodexParserFromOpenFd(
     }
     const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
     if (trimmed) {
-      let isValidJson = false;
+      let isValidJsonObject = false;
       try {
-        JSON.parse(trimmed);
-        isValidJson = true;
+        const parsed = JSON.parse(trimmed) as unknown;
+        isValidJsonObject = Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed));
       } catch {
-        isValidJson = false;
+        isValidJsonObject = false;
       }
-      if (isValidJson) {
+      if (isValidJsonObject) {
         parser.parseLine(trimmed);
       } else {
         // Rewind to the start of an incomplete trailing write so live tail parses it once complete.
@@ -616,6 +731,7 @@ function checkRecordBatchContainment(
 function readBoundedFromOpenFd(
   fd: number,
   maxBytes: number,
+  options?: { truncateToCompleteLine?: boolean },
 ): { raw: string; bytesRead: number; sha256: string } {
   if (maxBytes <= 0) {
     return { raw: "", bytesRead: 0, sha256: createHash("sha256").update(Buffer.alloc(0)).digest("hex") };
@@ -631,7 +747,13 @@ function readBoundedFromOpenFd(
     chunks.push(n === toRead ? buf : buf.subarray(0, n));
     total += n;
   }
-  const all = Buffer.concat(chunks, total);
+  let all = Buffer.concat(chunks, total);
+  if (options?.truncateToCompleteLine && all.length > 0 && all[all.length - 1] !== 0x0a) {
+    const lastNl = all.lastIndexOf(0x0a);
+    const completeLen = lastNl === -1 ? 0 : lastNl + 1;
+    all = all.subarray(0, completeLen);
+    total = completeLen;
+  }
   return {
     raw: all.toString("utf8"),
     bytesRead: total,
@@ -759,6 +881,8 @@ export class PeekfeedLauncherServer {
   private readonly bootstrapTtlMs: number;
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
+  private readonly maxCodexPrimeBytes: number;
+  private readonly codexPrimeChunkBytes?: number;
 
   private server?: Server;
   private boundPort = 0;
@@ -794,6 +918,9 @@ export class PeekfeedLauncherServer {
     sourceLocation?: string;
     agent?: string;
     cancelledByRevoke: boolean;
+    committed: boolean;
+    activeCallers: number;
+    abortController: AbortController;
     promise: Promise<ActiveShareSummary>;
   };
   private completedStarts = new Map<string, { fingerprint: string; summary: ActiveShareSummary; at: number }>();
@@ -816,6 +943,8 @@ export class PeekfeedLauncherServer {
     this.bootstrapTtlMs = options.bootstrapTtlMs ?? BOOTSTRAP_TTL_MS;
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
+    this.maxCodexPrimeBytes = options.maxCodexPrimeBytes ?? DEFAULT_MAX_CODEX_PRIME_SCAN_BYTES;
+    this.codexPrimeChunkBytes = options.codexPrimeChunkBytes;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
 
@@ -924,6 +1053,7 @@ export class PeekfeedLauncherServer {
   }
 
   private async shutdown(): Promise<void> {
+    this.inFlightStart?.abortController.abort("closing");
     await this.listening?.catch(() => undefined);
     clearInterval(this.lifecycleTimer);
     this.removeControlFile?.();
@@ -1282,7 +1412,13 @@ export class PeekfeedLauncherServer {
    */
   private async prepareAndCommitStart(
     request: StartRequest,
-    inFlightMeta: { cancelledByRevoke: boolean; sourceLocation?: string; agent?: string },
+    inFlightMeta: {
+      cancelledByRevoke: boolean;
+      committed: boolean;
+      abortController: AbortController;
+      sourceLocation?: string;
+      agent?: string;
+    },
   ): Promise<ActiveShareSummary> {
     const { target, level, admissionMode, ttlMs, online, shareAll, previewId } = request;
 
@@ -1509,10 +1645,27 @@ export class PeekfeedLauncherServer {
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
             }
           } else if (discovered.agent === "codex") {
-            // Prime Codex session/turn cwd and pending call state from historical records up to
-            // initialOffset before starting live tailing so `from_now` cannot miss prior out-of-scope
-            // `turn_context` transitions.
-            initialOffset = primeCodexParserFromOpenFd(openFd, initialOffset, recordParser);
+            // Prime Codex session/turn cwd and pending call state asynchronously from historical
+            // records up to initialOffset before starting live tailing so `from_now` cannot miss
+            // prior out-of-scope `turn_context` transitions without blocking concurrent HTTP work.
+            try {
+              initialOffset = await primeCodexParserFromOpenFd(openFd, initialOffset, recordParser, {
+                signal: inFlightMeta.abortController.signal,
+                maxScanBytes: this.maxCodexPrimeBytes,
+                chunkSize: this.codexPrimeChunkBytes,
+              });
+            } catch (err) {
+              if (err instanceof CodexPrimeAbortedError) {
+                if (this.closing) {
+                  throw new HttpError(503, "Launcher is closing");
+                }
+                if (inFlightMeta.cancelledByRevoke) {
+                  throw new HttpError(409, "consent_revoked", "consent_revoked");
+                }
+                throw new HttpError(409, "start_cancelled", "start_cancelled");
+              }
+              throw err;
+            }
           }
         } finally {
           // Single-owner fd release: clears openFd immediately so outer catch can never double-close (H5).
@@ -1619,6 +1772,9 @@ export class PeekfeedLauncherServer {
         ) {
           throw new HttpError(409, "consent_revoked", "consent_revoked");
         }
+        if (inFlightMeta.abortController.signal.aborted) {
+          throw new HttpError(409, "start_cancelled", "start_cancelled");
+        }
         if (target.kind === "workspace_live" && !driftGuard.verifyBatch([]).allowed) {
           throw new HttpError(409, "workspace_drift", "workspace_drift");
         }
@@ -1639,6 +1795,7 @@ export class PeekfeedLauncherServer {
         share.hostMetaPath = DEFAULT_HOST_FILE;
 
         // Now zero fallible steps remain: synchronously terminate A and commit B.
+        inFlightMeta.committed = true;
         const previous = this.active;
         if (previous) {
           previous.sidecar.stopAndTerminate("share_replaced");
@@ -1705,7 +1862,11 @@ export class PeekfeedLauncherServer {
           "preview_too_large",
         );
       }
-      ({ raw, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
+      // Truncate at the last complete newline-delimited record so an incomplete final write (e.g.,
+      // a mid-write Codex `turn_context`) is never skipped across the preview/live-tail boundary.
+      ({ raw, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size, {
+        truncateToCompleteLine: true,
+      }));
     } finally {
       try {
         closeSync(opened.fd);
@@ -1823,6 +1984,7 @@ export class PeekfeedLauncherServer {
       isWithin(revoked.realpath, this.inFlightStart.sourceLocation)
     ) {
       this.inFlightStart.cancelledByRevoke = true;
+      this.inFlightStart.abortController.abort("consent_revoked");
     }
 
     // Drop cached pins & snapshot ambiguous entries under the revoked directory.
@@ -2347,8 +2509,22 @@ export class PeekfeedLauncherServer {
             if (this.inFlightStart.fingerprint !== request.fingerprint) {
               throw new HttpError(409, "client_request_id_mismatch", "client_request_id_mismatch");
             }
-            const summary = await this.inFlightStart.promise;
-            sendJson(res, 200, summary);
+            const joined = this.inFlightStart;
+            joined.activeCallers += 1;
+            const onJoinedClose = () => {
+              if (res.writableEnded) return;
+              joined.activeCallers = Math.max(0, joined.activeCallers - 1);
+              if (joined.activeCallers === 0 && !joined.committed) {
+                joined.abortController.abort("client_disconnected");
+              }
+            };
+            res.once("close", onJoinedClose);
+            try {
+              const summary = await joined.promise;
+              sendJson(res, 200, summary);
+            } finally {
+              res.off("close", onJoinedClose);
+            }
             return;
           }
           throw new HttpError(409, "start_in_progress", "start_in_progress");
@@ -2365,13 +2541,21 @@ export class PeekfeedLauncherServer {
 
         const inFlightMeta: {
           cancelledByRevoke: boolean;
+          committed: boolean;
+          abortController: AbortController;
           sourceLocation?: string;
           agent?: string;
-        } = { cancelledByRevoke: false };
+        } = {
+          cancelledByRevoke: false,
+          committed: false,
+          abortController: new AbortController(),
+        };
         const promise = this.prepareAndCommitStart(request, inFlightMeta);
-        this.inFlightStart = {
+        const inFlightEntry = {
           clientRequestId: request.clientRequestId,
           fingerprint: request.fingerprint,
+          activeCallers: 1,
+          abortController: inFlightMeta.abortController,
           get sourceLocation() {
             return inFlightMeta.sourceLocation;
           },
@@ -2384,8 +2568,20 @@ export class PeekfeedLauncherServer {
           set cancelledByRevoke(v: boolean) {
             inFlightMeta.cancelledByRevoke = v;
           },
+          get committed() {
+            return inFlightMeta.committed;
+          },
           promise,
         };
+        this.inFlightStart = inFlightEntry;
+        const onStartClose = () => {
+          if (res.writableEnded) return;
+          inFlightEntry.activeCallers = Math.max(0, inFlightEntry.activeCallers - 1);
+          if (inFlightEntry.activeCallers === 0 && !inFlightEntry.committed) {
+            inFlightEntry.abortController.abort("client_disconnected");
+          }
+        };
+        res.once("close", onStartClose);
         try {
           const summary = await promise;
           this.completedStarts.set(request.clientRequestId, {
@@ -2399,6 +2595,7 @@ export class PeekfeedLauncherServer {
           }
           sendJson(res, 200, summary);
         } finally {
+          res.off("close", onStartClose);
           if (this.inFlightStart?.clientRequestId === request.clientRequestId) {
             this.inFlightStart = undefined;
           }

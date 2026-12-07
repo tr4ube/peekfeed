@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexSessionParser, scrubCodexMessageText } from "../src/adapters/codex.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
-import type { RawAgentEvent } from "../src/core/model.ts";
+import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent } from "../src/core/model.ts";
 import { evaluateScope } from "../src/core/scope.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
 
 function feed(parser: CodexSessionParser, ...records: unknown[]): RawAgentEvent[] {
   return records.flatMap((r, i) => parser.parseLine(JSON.stringify(r), 1_000 + i));
@@ -783,5 +785,187 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
       allowed: false,
       reason: "repo_mismatch",
     });
+  });
+
+  test("mirrored start supplying a blocked command updates provenance before dedup and blocks raw stdout on completion", () => {
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/ws" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/ws" });
+    const t1 = "2026-12-07T10:00:01.000Z";
+    const t2 = "2026-12-07T10:00:02.000Z";
+
+    // Case 1: first start omits command; dated mirror supplies blocked `cat .env`; completion emits secret stdout.
+    const events = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "function_call", name: "shell", call_id: "cmd-merge-1", arguments: JSON.stringify({}) },
+      },
+      {
+        type: "event_msg",
+        timestamp: t1,
+        payload: { type: "exec_command_begin", call_id: "cmd-merge-1", command: ["cat", ".env"], cwd: "/ws" },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: { type: "exec_command_end", call_id: "cmd-merge-1", stdout: "SYNTHETIC_ENV_SECRET_MERGE_1" },
+      },
+    );
+
+    const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+    const completions = completionsOf(events);
+    expect(starts).toHaveLength(2);
+    expect(starts[1]!.kind === "tool_call" && starts[1]!.command).toBe("cat .env");
+    expect(completions).toHaveLength(1);
+    expect(completions[0]!.kind === "tool_call" && completions[0]!.command).toBe("cat .env");
+
+    // Both the command-bearing start and the completion carrying rawStdout MUST be dropped by blocklist & projection.
+    expect(blocklist.checkEvent(starts[1]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(blocklist.checkEvent(completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(starts[1]!, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(pipeline.project(completions[0]!, 2, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // Case 2: mirrored start supplying `cat .env` has an omitted or malformed timestamp.
+    for (const mirrorTs of [undefined, "not-a-timestamp"] as const) {
+      const parser = new CodexSessionParser({ timestampPolicy: "history" });
+      const resEvents = feed(
+        parser,
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "cmd-merge-ts", arguments: JSON.stringify({}) },
+        },
+        {
+          type: "event_msg",
+          ...(mirrorTs !== undefined ? { timestamp: mirrorTs } : {}),
+          payload: { type: "exec_command_begin", call_id: "cmd-merge-ts", command: ["cat", ".env"], cwd: "/ws" },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: { type: "exec_command_end", call_id: "cmd-merge-ts", stdout: "SYNTHETIC_ENV_SECRET_MERGE_TS" },
+        },
+      );
+      const comp = completionsOf(resEvents)[0]!;
+      expect(comp.kind === "tool_call" && comp.command).toBe("cat .env");
+      expect(pipeline.project(comp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // End-to-end SharedStreamSession check with raw stdout enabled: secret stdout never reaches guests.
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: "cmd-merge-session" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: rawDisclosure,
+      workspaceRoot: "/ws",
+    });
+    session.ingestBatch(events);
+    expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain("SYNTHETIC_ENV_SECRET_MERGE_1");
+  });
+
+  test("conflicting commands across mirrored starts fail closed on both the conflicting start and raw-stdout completion", () => {
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/ws" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/ws" });
+    const t1 = "2026-12-07T10:10:01.000Z";
+    const t2 = "2026-12-07T10:10:02.000Z";
+
+    for (const [firstCmd, secondCmd, secretOut] of [
+      [["echo", "safe"], ["cat", ".env"], "SYNTHETIC_CONFLICT_DOTENV_SECRET"],
+      [["echo", "first"], ["echo", "second"], "SYNTHETIC_CONFLICT_BENIGN_STDOUT"],
+    ] as const) {
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "cmd-conflict",
+            arguments: JSON.stringify({ command: firstCmd, workdir: "/ws" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t1,
+          payload: { type: "exec_command_begin", call_id: "cmd-conflict", command: secondCmd, cwd: "/ws" },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: { type: "exec_command_end", call_id: "cmd-conflict", stdout: secretOut },
+        },
+      );
+
+      const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+      const completion = completionsOf(events)[0]!;
+      expect(starts).toHaveLength(2);
+      expect(starts[1]!.context?.observedPathsOverflowed).toBe(true);
+      expect(completion.context?.observedPathsOverflowed).toBe(true);
+
+      // Both conflicting start and completion fail closed across blocklist, scope, drift, and projection.
+      expect(blocklist.checkEvent(starts[1]!)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(blocklist.checkEvent(completion)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(starts[1]!, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      expect(pipeline.project(completion, 2, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      expect(evaluateScope(completion, { cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "cmd-conflict-session" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: rawDisclosure,
+        workspaceRoot: "/ws",
+      });
+      session.ingestBatch(events);
+      expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(secretOut);
+    }
+
+    // Positive control: matching benign commands still deduplicate to a single start and emit completion stdout.
+    const benignEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/ws" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "shell",
+          call_id: "cmd-same",
+          arguments: JSON.stringify({ command: ["echo", "hello"], workdir: "/ws" }),
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: t1,
+        payload: { type: "exec_command_begin", call_id: "cmd-same", command: ["echo", "hello"], cwd: "/ws" },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: { type: "exec_command_end", call_id: "cmd-same", stdout: "hello" },
+      },
+    );
+    const benignStarts = benignEvents.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
+    expect(benignStarts).toHaveLength(1);
+    const benignComp = completionsOf(benignEvents)[0]!;
+    const projectedBenign = pipeline.project(benignComp, 1, rawDisclosure);
+    expect(projectedBenign.status).toBe("emitted");
+    if (projectedBenign.status === "emitted" && projectedBenign.event.kind === "activity") {
+      expect(projectedBenign.event.payload.rawStdout).toBe("hello");
+    }
   });
 });

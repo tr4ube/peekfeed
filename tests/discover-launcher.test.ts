@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -30,11 +32,14 @@ import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import { parseCliArgs } from "../src/cli.ts";
 import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
 import {
+  CodexPrimeAbortedError,
   PeekfeedLauncherServer,
+  primeCodexParserFromOpenFd,
   type ActiveShareSummary,
   type LauncherAddress,
   type LauncherServerOptions,
 } from "../src/server/launcher.ts";
+import { CodexSessionParser } from "../src/adapters/codex.ts";
 
 const SECRET = "synthetic-workspace-literal";
 const api = "/api/launcher";
@@ -414,6 +419,7 @@ describe("launcher HTTP server", () => {
       thread: { threadId: "thread:synthetic" },
       items: [{
         itemId: "message", position: 1, type: "assistant_message",
+        updatedAt: new Date(Date.now() + 1000).toISOString(),
         text: `Synthetic T3 event ${hostToken} ${SECRET}`,
       }],
       hasMore: false,
@@ -1224,5 +1230,482 @@ describe("launcher HTTP server", () => {
     expect(events2.some((e) => e.kind === "chat" && e.payload.text === "Safe in-scope live message after return")).toBe(
       true,
     );
+  });
+
+  test("truncates preview boundary at last complete newline so a split Codex turn_context triggers workspace_drift once completed", async () => {
+    const nowTs = Date.now();
+
+    // Case A: partial turn_context exists at preview time and completes AFTER share start (during live tailing).
+    const splitLivePath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-split-preview-live.jsonl",
+    );
+    mkdirSync(dirname(splitLivePath), { recursive: true });
+    const completePrefix = [
+      JSON.stringify({
+        type: "session_meta",
+        timestamp: nowTs - 3000,
+        payload: { cwd: data.workspaceDir, git: { branch: "main" } },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: nowTs - 2000,
+        payload: { type: "agent_message", message: "Safe history before split turn_context" },
+      }),
+    ].join("\n") + "\n";
+    const fullTurnContextLine = `${JSON.stringify({
+      type: "turn_context",
+      timestamp: nowTs - 1000,
+      payload: { cwd: data.foreignWorkspace },
+    })}\n`;
+    const splitPoint = Math.floor(fullTurnContextLine.length / 2);
+    const partialTurnContextHead = fullTurnContextLine.slice(0, splitPoint);
+    const partialTurnContextTail = fullTurnContextLine.slice(splitPoint);
+
+    writeFileSync(splitLivePath, completePrefix + partialTurnContextHead, "utf8");
+    utimesSync(splitLivePath, nowTs / 1000, nowTs / 1000);
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const splitId = rawSessions.find((s) => s.sourceLocation === splitLivePath)!.id;
+    const splitPin = listRes.sessions.find((s) => s.id === splitId)!.pin;
+
+    const previewRes = await post(
+      `${localUrl}${api}/preview`,
+      { pin: splitPin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(previewRes.status).toBe(200);
+    const preview = (await previewRes.json()) as { previewId: string; maxByteOffset: number; maxEventCount: number };
+    // Preview MUST stop at the exact end of the last complete newline-delimited record, never mid-line.
+    expect(preview.maxByteOffset).toBe(Buffer.byteLength(completePrefix, "utf8"));
+    expect(preview.maxByteOffset).toBeLessThan(statSync(splitLivePath).size);
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin: splitPin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: true,
+        previewId: preview.previewId,
+      },
+      client.postHeaders,
+    );
+    expect(share.paused).toBe(false);
+
+    const guest = await knock(share);
+    const beforeEvents = (await getEvents(share, guest)) as Array<{ kind: string; payload: Record<string, unknown> }>;
+    expect(beforeEvents.some((e) => e.kind === "chat" && e.payload.text === "Safe history before split turn_context")).toBe(true);
+
+    // Complete the split turn_context line and append an out-of-scope live message with no explicit cwd.
+    appendFileSync(
+      splitLivePath,
+      partialTurnContextTail +
+        `${JSON.stringify({
+          type: "event_msg",
+          timestamp: Date.now() + 1000,
+          payload: { type: "agent_message", message: "SYNTHETIC_SPLIT_TURN_CONTEXT_LEAK_A" },
+        })}\n`,
+      "utf8",
+    );
+
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      activeState = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(true);
+    expect(activeState.share?.pauseReason).toBe("workspace_drift");
+
+    const afterEvents = await getEvents(share, guest);
+    expect(JSON.stringify(afterEvents)).not.toContain("SYNTHETIC_SPLIT_TURN_CONTEXT_LEAK_A");
+
+    // Case B: partial turn_context completes BETWEEN preview and share start.
+    const splitPreStartPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-split-preview-prestart.jsonl",
+    );
+    writeFileSync(splitPreStartPath, completePrefix + partialTurnContextHead, "utf8");
+    utimesSync(splitPreStartPath, (nowTs + 2000) / 1000, (nowTs + 2000) / 1000);
+
+    const rawSessions2 = await discoverSessions(data.discoverOptions);
+    const listRes2 = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const splitId2 = rawSessions2.find((s) => s.sourceLocation === splitPreStartPath)!.id;
+    const splitPin2 = listRes2.sessions.find((s) => s.id === splitId2)!.pin;
+
+    const previewRes2 = await post(
+      `${localUrl}${api}/preview`,
+      { pin: splitPin2, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(previewRes2.status).toBe(200);
+    const preview2 = (await previewRes2.json()) as { previewId: string; maxByteOffset: number };
+    expect(preview2.maxByteOffset).toBe(Buffer.byteLength(completePrefix, "utf8"));
+
+    // Finish the turn_context and append a foreign message BEFORE /api/launcher/start.
+    appendFileSync(
+      splitPreStartPath,
+      partialTurnContextTail +
+        `${JSON.stringify({
+          type: "event_msg",
+          timestamp: Date.now() + 2000,
+          payload: { type: "agent_message", message: "SYNTHETIC_SPLIT_TURN_CONTEXT_LEAK_B" },
+        })}\n`,
+      "utf8",
+    );
+
+    const share2 = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin: splitPin2 },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: true,
+        previewId: preview2.previewId,
+      },
+      client.postHeaders,
+    );
+    const guest2 = await knock(share2);
+
+    let activeState2: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline2 = Date.now() + 3_000;
+    while (Date.now() < deadline2) {
+      activeState2 = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeState2.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(activeState2.active).toBe(true);
+    expect(activeState2.share?.paused).toBe(true);
+    expect(activeState2.share?.pauseReason).toBe("workspace_drift");
+
+    const afterEvents2 = await getEvents(share2, guest2);
+    expect(JSON.stringify(afterEvents2)).not.toContain("SYNTHETIC_SPLIT_TURN_CONTEXT_LEAK_B");
+  });
+
+  test("rejects undated, malformed, and pre-cutoff T3 snapshot items on /api/host/ingest/t3 under from_now while admitting valid post-cutoff items", async () => {
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "t3_ingest", title: "T3 Cutoff Hardening" },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    const hostHeaders = readHostMetaHeaders(data.workspaceDir);
+    const guest = await knock(share);
+
+    const nowMs = Date.now();
+    const page = {
+      thread: { threadId: "thread:cutoff-test" },
+      items: [
+        {
+          itemId: "undated-old",
+          position: 1,
+          type: "assistant_message",
+          text: "SYNTHETIC_UNDATED_HISTORY_MUST_NOT_LEAK",
+        },
+        {
+          itemId: "malformed-ts",
+          position: 2,
+          type: "user_message",
+          updatedAt: "not-a-valid-iso-timestamp",
+          text: "SYNTHETIC_MALFORMED_TS_MUST_NOT_LEAK",
+        },
+        {
+          itemId: "empty-ts",
+          position: 3,
+          type: "assistant_message",
+          updatedAt: "",
+          text: "SYNTHETIC_EMPTY_TS_MUST_NOT_LEAK",
+        },
+        {
+          itemId: "pre-cutoff-dated",
+          position: 4,
+          type: "assistant_message",
+          updatedAt: new Date(nowMs - 60_000).toISOString(),
+          text: "SYNTHETIC_PRE_CUTOFF_MUST_NOT_LEAK",
+        },
+        {
+          itemId: "post-cutoff-valid",
+          position: 5,
+          type: "assistant_message",
+          updatedAt: new Date(nowMs + 5_000).toISOString(),
+          text: "Valid post-cutoff live T3 message",
+        },
+      ],
+      hasMore: false,
+      nextPosition: 5,
+    };
+
+    const ingestRes = await post(share.t3IngestUrl, page, hostHeaders);
+    expect(ingestRes.status).toBe(200);
+    expect(await ingestRes.json()).toMatchObject({
+      threadId: "thread:cutoff-test",
+      accepted: 1,
+      dropped: 4,
+      skipped: 0,
+    });
+
+    const events = (await getEvents(share, guest)) as Array<{ kind: string; payload: { text?: string } }>;
+    const serialized = JSON.stringify(events);
+    expect(serialized).toContain("Valid post-cutoff live T3 message");
+    expect(serialized).not.toContain("SYNTHETIC_UNDATED_HISTORY_MUST_NOT_LEAK");
+    expect(serialized).not.toContain("SYNTHETIC_MALFORMED_TS_MUST_NOT_LEAK");
+    expect(serialized).not.toContain("SYNTHETIC_EMPTY_TS_MUST_NOT_LEAK");
+    expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_MUST_NOT_LEAK");
+    expect(events).toHaveLength(1);
+  });
+
+  test("Codex from_now priming yields for concurrent launcher requests, respects cancellation, and fails closed on bounded scans", async () => {
+    const largeRolloutPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-large-async-prime.jsonl",
+    );
+    mkdirSync(dirname(largeRolloutPath), { recursive: true });
+    const nowTs = Date.now();
+    const lines: string[] = [
+      JSON.stringify({ type: "session_meta", timestamp: nowTs - 10_000, payload: { cwd: data.workspaceDir } }),
+    ];
+    const pad = "x".repeat(512);
+    for (let i = 0; i < 600; i += 1) {
+      lines.push(
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: nowTs - 9_000 + i,
+          payload: { type: "agent_message", message: `hist-${i}-${pad}` },
+        }),
+      );
+    }
+    lines.push(JSON.stringify({ type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.foreignWorkspace } }));
+    writeFileSync(largeRolloutPath, `${lines.join("\n")}\n`, "utf8");
+    utimesSync(largeRolloutPath, nowTs / 1000, nowTs / 1000);
+
+    // Part 1: Direct cancellation check on primeCodexParserFromOpenFd.
+    const fd = openSync(largeRolloutPath, "r");
+    try {
+      const st = statSync(largeRolloutPath);
+      const ac = new AbortController();
+      let chunksProcessed = 0;
+      const parser = new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: true });
+      await expect(
+        primeCodexParserFromOpenFd(
+          fd,
+          st.size,
+          {
+            parseLine: (line) => parser.parseLine(line),
+            setTimestampPolicy: (p) => parser.setTimestampPolicy(p),
+            markContextUnknown: () => parser.markContextUnknown(),
+          },
+          {
+            signal: ac.signal,
+            chunkSize: 4096,
+            onChunkProcessed: () => {
+              chunksProcessed += 1;
+              if (chunksProcessed === 2) {
+                ac.abort();
+              }
+            },
+          },
+        ),
+      ).rejects.toBeInstanceOf(CodexPrimeAbortedError);
+      expect(chunksProcessed).toBe(2);
+    } finally {
+      closeSync(fd);
+    }
+
+    // Part 2: Concurrent launcher HTTP requests (including stopping an active share) are NOT starved while priming.
+    const started = await startLauncher({ codexPrimeChunkBytes: 4096 });
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const activeShare = await launch(
+      localUrl,
+      { target: { kind: "demo" }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const largeId = rawSessions.find((s) => s.sourceLocation === largeRolloutPath)!.id;
+    const largePin = listRes.sessions.find((s) => s.id === largeId)!.pin;
+
+    let primingFinished = false;
+    const startReq = post(
+      `${localUrl}${api}/start`,
+      {
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: largePin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    ).finally(() => {
+      primingFinished = true;
+    });
+
+    // Give the start request a tick to enter async priming, then send concurrent active + stop requests.
+    await Bun.sleep(1);
+    const concurrentActive = await get(`${localUrl}${api}/active`, client.getHeaders);
+    expect(concurrentActive.status).toBe(200);
+    const stopRes = await post(`${localUrl}/api/host/shares/${activeShare.shareId}/stop`, {}, client.postHeaders);
+    expect(stopRes.status).toBe(200);
+    // Stop and active both returned promptly while priming was yielding across chunks.
+    const finishedBeforeStop = primingFinished;
+    const startRes = await startReq;
+    expect(startRes.status).toBe(200);
+    expect(finishedBeforeStop).toBe(false);
+
+    // Part 2b: Aborting the in-flight start request cancels priming cleanly without committing a share.
+    const stopLarge = await post(
+      `${localUrl}/api/host/shares/${((await startRes.json()) as ActiveShareSummary).shareId}/stop`,
+      {},
+      client.postHeaders,
+    );
+    expect(stopLarge.status).toBe(200);
+
+    const cancelAc = new AbortController();
+    const cancelledStartReq = fetch(`${localUrl}${api}/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...client.postHeaders },
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: largePin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      }),
+      signal: cancelAc.signal,
+    });
+    await Bun.sleep(1);
+    cancelAc.abort();
+    await expect(cancelledStartReq).rejects.toThrow();
+    await Bun.sleep(30);
+    const activeAfterCancel = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+      active: boolean;
+    };
+    expect(activeAfterCancel.active).toBe(false);
+
+    // Part 3: Bounded scan withholds context-dependent events when cwd cannot be established in the tail window.
+    await launcher!.close();
+    launcher = undefined;
+
+    const boundedRolloutPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-bounded-unknown-cwd.jsonl",
+    );
+    const boundedLines: string[] = [
+      JSON.stringify({ type: "session_meta", timestamp: nowTs - 10_000, payload: { cwd: data.workspaceDir } }),
+    ];
+    for (let i = 0; i < 40; i += 1) {
+      boundedLines.push(
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: nowTs - 9_000 + i,
+          payload: { type: "agent_message", message: `filler-${i}-${"y".repeat(256)}` },
+        }),
+      );
+    }
+    writeFileSync(boundedRolloutPath, `${boundedLines.join("\n")}\n`, "utf8");
+    utimesSync(boundedRolloutPath, (nowTs + 3000) / 1000, (nowTs + 3000) / 1000);
+
+    const boundedStarted = await startLauncher({ maxCodexPrimeBytes: 4096, codexPrimeChunkBytes: 1024 });
+    const boundedClient = await bootstrapClient(boundedStarted);
+    const rawBounded = await discoverSessions(data.discoverOptions);
+    const boundedList = (await (
+      await get(`${boundedStarted.localUrl}${api}/sessions`, boundedClient.getHeaders)
+    ).json()) as { sessions: Array<{ id: string; pin: string }> };
+    const boundedId = rawBounded.find((s) => s.sourceLocation === boundedRolloutPath)!.id;
+    const boundedPin = boundedList.sessions.find((s) => s.id === boundedId)!.pin;
+
+    const boundedShare = await launch(
+      boundedStarted.localUrl,
+      {
+        target: { kind: "discovered", pin: boundedPin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      boundedClient.postHeaders,
+    );
+    const boundedGuest = await knock(boundedShare);
+
+    // Append a context-dependent message (no cwd) — must be withheld because bounded tail had no turn_context.
+    appendFileSync(
+      boundedRolloutPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 1000,
+        payload: { type: "agent_message", message: "SYNTHETIC_WITHHELD_UNTIL_TURN_CONTEXT" },
+      })}\n`,
+      "utf8",
+    );
+    await Bun.sleep(250);
+    const withheldEvents = await getEvents(boundedShare, boundedGuest);
+    expect(JSON.stringify(withheldEvents)).not.toContain("SYNTHETIC_WITHHELD_UNTIL_TURN_CONTEXT");
+
+    // Once a live in-scope turn_context establishes the cwd, subsequent in-scope messages flow normally.
+    appendFileSync(
+      boundedRolloutPath,
+      [
+        JSON.stringify({ type: "turn_context", timestamp: Date.now() + 1500, payload: { cwd: data.workspaceDir } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: Date.now() + 2000,
+          payload: { type: "agent_message", message: "Safe live message after fresh turn_context" },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    let resumedEvents: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    const resumedDeadline = Date.now() + 3_000;
+    while (Date.now() < resumedDeadline) {
+      resumedEvents = (await getEvents(boundedShare, boundedGuest)) as Array<{
+        kind: string;
+        payload: Record<string, unknown>;
+      }>;
+      if (resumedEvents.length > 0) break;
+      await Bun.sleep(40);
+    }
+    expect(JSON.stringify(resumedEvents)).toContain("Safe live message after fresh turn_context");
+    expect(JSON.stringify(resumedEvents)).not.toContain("SYNTHETIC_WITHHELD_UNTIL_TURN_CONTEXT");
   });
 });

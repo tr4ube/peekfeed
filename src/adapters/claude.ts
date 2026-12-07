@@ -33,6 +33,7 @@ interface ClaudeContentBlock {
 
 interface ClaudeRawLine {
   type?: string;
+  role?: string;
   uuid?: string;
   parentUuid?: string | null;
   sessionId?: string;
@@ -285,6 +286,43 @@ export class ClaudeSessionParser {
 
     const events: RawAgentEvent[] = [];
 
+    // Enforce system/developer role classification BEFORE summary and sidechain conversion so
+    // role-marked `summary` records cannot expose system/developer content as `goal_update`
+    // (even under `activity_only`) and sidechain system/developer records can NEVER be wrapped
+    // into a `subagent_event` whose `rawTranscript` would bypass Stage 1 system-message exclusion.
+    const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+    const rawTopRole = typeof parsed.role === "string" ? parsed.role.trim().toLowerCase() : "";
+    const rawMessageRole =
+      typeof parsed.message?.role === "string" ? parsed.message.role.trim().toLowerCase() : "";
+    if (
+      rawType === "system" ||
+      rawType === "developer" ||
+      rawTopRole === "system" ||
+      rawTopRole === "developer" ||
+      rawMessageRole === "system" ||
+      rawMessageRole === "developer"
+    ) {
+      const text = extractTextFromContent(
+        parsed.message?.content ??
+          parsed.content ??
+          (typeof parsed.summary === "string" ? parsed.summary : undefined),
+      );
+      if (text) {
+        events.push({
+          id: `${baseId}:sys`,
+          ts,
+          kind: "message",
+          role:
+            rawType === "developer" || rawTopRole === "developer" || rawMessageRole === "developer"
+              ? "developer"
+              : "system",
+          text,
+          context,
+        });
+      }
+      return events;
+    }
+
     if (parsed.type === "summary") {
       const goal = typeof parsed.summary === "string" ? stripSystemReminders(parsed.summary) : "";
       if (goal) {
@@ -293,33 +331,6 @@ export class ClaudeSessionParser {
           ts,
           kind: "goal_update",
           goal,
-          context,
-        });
-      }
-      return events;
-    }
-
-    // Enforce system/developer role classification BEFORE sidechain conversion so a
-    // sidechain system/developer record can NEVER be wrapped into a `subagent_event`
-    // whose `rawTranscript` would bypass Stage 1 system-message exclusion when
-    // chat disclosure and expanded subagent logs are enabled.
-    const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
-    const rawRole =
-      typeof parsed.message?.role === "string" ? parsed.message.role.trim().toLowerCase() : "";
-    if (
-      rawType === "system" ||
-      rawType === "developer" ||
-      rawRole === "system" ||
-      rawRole === "developer"
-    ) {
-      const text = extractTextFromContent(parsed.message?.content ?? parsed.content);
-      if (text) {
-        events.push({
-          id: `${baseId}:sys`,
-          ts,
-          kind: "message",
-          role: rawType === "developer" || rawRole === "developer" ? "developer" : "system",
-          text,
           context,
         });
       }

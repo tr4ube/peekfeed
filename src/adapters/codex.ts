@@ -165,6 +165,10 @@ interface CallTrack {
   primaryDir?: string;
   /** The first file path any start named, anchored to that start's own directory. */
   primaryFile?: string;
+  /** The first non-empty command any start named. */
+  primaryCommand?: string;
+  /** Distinct non-empty commands were observed across starts for this call_id; fail closed. */
+  commandConflict: boolean;
   /** The first EXPLICIT directory any start named; preferred for attributing the completion. */
   firstExplicitDir?: string;
   /** Distinct EFFECTIVE directories (implicit session cwd or explicit workdir) of all starts. */
@@ -181,10 +185,22 @@ interface CallTrack {
   emittedEligibleDirs: Set<string>;
   /** Subset of `observedFiles` already emitted on an eligible start (bounded by `observedFiles`). */
   emittedEligibleFiles: Set<string>;
+  /** Command already emitted on an eligible start (when non-conflicting). */
+  emittedEligibleCommand?: string;
   /** Subset of `observedDirs` already emitted on a concrete dated start (bounded by `observedDirs`). */
   emittedDatedDirs: Set<string>;
   /** Subset of `observedFiles` already emitted on a concrete dated start (bounded by `observedFiles`). */
   emittedDatedFiles: Set<string>;
+  /** Command already emitted on a concrete dated start (when non-conflicting). */
+  emittedDatedCommand?: string;
+}
+
+function buildCodexToolSummary(name: string, command: string | undefined, filePath: string | undefined): string {
+  return command
+    ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
+    : filePath
+      ? `${name} ${filePath}`
+      : `${name} call`;
 }
 
 interface PendingCall {
@@ -519,6 +535,7 @@ export class CodexSessionParser {
     const track: CallTrack = prior ?? {
       primaryDir: dir,
       primaryFile: absFile,
+      commandConflict: false,
       observedDirs: [],
       observedFiles: [],
       overflowed: false,
@@ -530,49 +547,75 @@ export class CodexSessionParser {
       emittedDatedFiles: new Set(),
     };
 
-    // Always record observed directories and files (even when this start has an ineligible
-    // timestamp) so the call's completion and overflow guards fail closed across every path.
+    const normalizedCommand = command !== undefined && command.trim() !== "" ? command : undefined;
+    // Always record observed directories, files, and command provenance BEFORE deduplication
+    // (even when this start has an ineligible timestamp) so the call's completion and fail-closed
+    // guards inspect every path and command across all mirrored starts.
     if (dir !== undefined) recordObserved(track, track.observedDirs, dir);
     if (explicitDir && track.firstExplicitDir === undefined) track.firstExplicitDir = dir;
     if (absFile !== undefined) recordObserved(track, track.observedFiles, absFile);
+    if (normalizedCommand !== undefined) {
+      if (track.primaryCommand === undefined) {
+        track.primaryCommand = normalizedCommand;
+      } else if (track.primaryCommand !== normalizedCommand) {
+        track.commandConflict = true;
+      }
+    }
+
+    if (pending) {
+      if (track.commandConflict) {
+        pending.command = undefined;
+      } else if (track.primaryCommand !== undefined && !pending.command) {
+        pending.command = track.primaryCommand;
+        pending.summary = buildCodexToolSummary(pending.name, track.primaryCommand, pending.filePath);
+      }
+      if (absFile !== undefined && track.primaryFile === undefined) {
+        track.primaryFile = absFile;
+        pending.filePath = absFile;
+      }
+    }
 
     // A mirrored start (function_call vs. exec_command_begin) is dropped only when its effective
-    // directory (implicit session cwd or explicit workdir) and file were already emitted for this
-    // call with at least as strong timestamp eligibility:
+    // directory (implicit session cwd or explicit workdir), file, and non-conflicting command were
+    // already emitted for this call with at least as strong timestamp eligibility:
     // - Malformed-timestamp starts (`!eligibleTs`) are always rejected by ingestion, so they never
     //   mark a start as emitted and never suppress a subsequent valid start.
     // - Omitted-timestamp starts (`tsOmitted`) suppress duplicate undated starts, but never suppress
     //   a subsequent dated start that time-based cutoffs (`from_now`, `time_window`) require.
     // - Concrete dated starts suppress both subsequent dated and undated duplicates of the same
-    //   directory and file.
+    //   directory, file, and command.
     const dirEmitted =
       dir === undefined ||
       (hasConcreteTs ? track.emittedDatedDirs.has(dir) : track.emittedEligibleDirs.has(dir));
     const fileEmitted =
       absFile === undefined ||
       (hasConcreteTs ? track.emittedDatedFiles.has(absFile) : track.emittedEligibleFiles.has(absFile));
+    const commandEmitted =
+      normalizedCommand === undefined ||
+      (!track.commandConflict &&
+        (hasConcreteTs
+          ? track.emittedDatedCommand === normalizedCommand
+          : track.emittedEligibleCommand === normalizedCommand));
     const priorEmitted = hasConcreteTs ? track.emittedDatedStart : track.emittedEligibleStart;
-    if (eligibleTs && priorEmitted && dirEmitted && fileEmitted) return [];
+    if (eligibleTs && priorEmitted && dirEmitted && fileEmitted && commandEmitted && !track.commandConflict) {
+      return [];
+    }
 
     name = pending?.name ?? name;
-    command = command ?? pending?.command;
-    const summary = command
-      ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
-      : filePath
-        ? `${name} ${filePath}`
-        : `${name} call`;
+    const effectiveCommand = track.commandConflict
+      ? normalizedCommand ?? track.primaryCommand
+      : normalizedCommand ?? pending?.command ?? track.primaryCommand;
+    const summary = buildCodexToolSummary(name, effectiveCommand, filePath);
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
-      this.pendingCalls.set(callId, { name, command, filePath: absFile, summary, context: { ...context }, track });
-    } else if (pending) {
-      if (command && !pending.command) {
-        pending.command = command;
-        pending.summary = summary;
-      }
-      if (absFile !== undefined && track.primaryFile === undefined) {
-        track.primaryFile = absFile;
-        pending.filePath = absFile;
-      }
+      this.pendingCalls.set(callId, {
+        name,
+        command: track.commandConflict ? undefined : effectiveCommand,
+        filePath: absFile,
+        summary,
+        context: { ...context },
+        track,
+      });
     }
     if (eligibleTs) {
       track.emittedEligibleStart = true;
@@ -582,6 +625,9 @@ export class CodexSessionParser {
       if (absFile !== undefined && track.observedFiles.includes(absFile)) {
         track.emittedEligibleFiles.add(absFile);
       }
+      if (!track.commandConflict && effectiveCommand !== undefined) {
+        track.emittedEligibleCommand = effectiveCommand;
+      }
       if (hasConcreteTs) {
         track.emittedDatedStart = true;
         if (dir !== undefined && track.observedDirs.includes(dir)) {
@@ -590,13 +636,16 @@ export class CodexSessionParser {
         if (absFile !== undefined && track.observedFiles.includes(absFile)) {
           track.emittedDatedFiles.add(absFile);
         }
+        if (!track.commandConflict && effectiveCommand !== undefined) {
+          track.emittedDatedCommand = effectiveCommand;
+        }
       }
     }
     this.markCallStarted(callId, track);
     // The emitted start carries only its own directory and file (O(1)); the completion carries the
     // call's full observed set, built once from the track.
     const eventContext = cloneContext(context);
-    if (track.overflowed) eventContext.observedPathsOverflowed = true;
+    if (track.overflowed || track.commandConflict) eventContext.observedPathsOverflowed = true;
     return [
       {
         id: `${id}:call`,
@@ -605,7 +654,7 @@ export class CodexSessionParser {
         toolName: name,
         summary,
         filePath: absFile,
-        command,
+        command: effectiveCommand,
         context: eventContext,
       },
     ];
@@ -632,7 +681,7 @@ export class CodexSessionParser {
       ...track.observedFiles.filter((observed) => observed !== track.primaryFile),
     ];
     if (extraPaths.length > 0) context.extraPaths = extraPaths;
-    if (track.overflowed) context.observedPathsOverflowed = true;
+    if (track.overflowed || track.commandConflict) context.observedPathsOverflowed = true;
     return [
       {
         id: `${id}:out`,
@@ -641,7 +690,7 @@ export class CodexSessionParser {
         toolName: call.name,
         summary: `${call.summary} (completed)`,
         filePath,
-        command: call.command,
+        command: track.commandConflict ? undefined : call.command ?? track.primaryCommand,
         rawStdout: output || undefined,
         context,
       },
