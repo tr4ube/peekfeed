@@ -1,14 +1,15 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
+  fchmodSync,
   fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -17,6 +18,13 @@ import {
 import { resolve } from "node:path";
 
 export const DEFAULT_HOST_FILE = ".peekfeed/host.json";
+export const HOST_META_LOCK_FILE = ".peekfeed/host.lock";
+
+const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
+const DEFAULT_STALE_LOCK_MS = 2_000;
+const MAX_LOCK_BACKOFF_MS = 50;
+const MAX_IMMEDIATE_STALE_RECOVERIES = 8;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export interface HostMetadata {
   localUrl: string;
@@ -25,6 +33,17 @@ export interface HostMetadata {
   t3IngestUrl: string;
   shareUrl: string;
   startedAt: number;
+}
+
+export interface PublishHostMetadataOptions {
+  lockTimeoutMs?: number;
+  staleLockMs?: number;
+}
+
+interface LockFilePayload {
+  pid?: unknown;
+  token?: unknown;
+  createdAt?: unknown;
 }
 
 function tokensMatch(actual: unknown, expected: string): boolean {
@@ -36,22 +55,283 @@ function tokensMatch(actual: unknown, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+function sleepSync(ms: number): void {
+  const duration = Math.max(1, Math.trunc(ms));
+  try {
+    Atomics.wait(SLEEP_BUFFER, 0, 0, duration);
+  } catch {
+    const end = Date.now() + duration;
+    while (Date.now() < end) {
+      // Fallback if Atomics.wait is unavailable on this runtime.
+    }
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function writeAllSync(fd: number, payload: Buffer, context: string): void {
+  let offset = 0;
+  while (offset < payload.length) {
+    const written = writeSync(fd, payload, offset, payload.length - offset);
+    if (written <= 0) {
+      throw new Error(`Short write while writing ${context}`);
+    }
+    offset += written;
+  }
+}
+
+function readLockPayloadSync(fd: number): LockFilePayload | null {
+  const buf = Buffer.alloc(1024);
+  const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+  if (bytesRead <= 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(buf.subarray(0, bytesRead).toString("utf8")) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as LockFilePayload) : null;
+  } catch {
+    return null;
+  }
+}
+
+function assertRealDirectory(directory: string): void {
+  const existingDir = lstatSync(directory);
+  if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
+    throw new Error(`Refusing to write host metadata into non-directory or symlink: ${directory}`);
+  }
+}
+
+function releaseOwnedLockFile(
+  directory: string,
+  lockPath: string,
+  lockDev: number,
+  lockIno: number,
+  lockToken: string,
+): void {
+  let releaseFd: number | undefined;
+  try {
+    const dirStat = lstatSync(directory);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return;
+    }
+    releaseFd = openSync(
+      lockPath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    const fdStat = fstatSync(releaseFd);
+    if (!fdStat.isFile() || fdStat.dev !== lockDev || fdStat.ino !== lockIno) {
+      return;
+    }
+    const current = readLockPayloadSync(releaseFd);
+    if (!current || current.pid !== process.pid || !tokensMatch(current.token, lockToken)) {
+      return;
+    }
+    const pathStat = lstatSync(lockPath);
+    if (
+      pathStat.isSymbolicLink() ||
+      !pathStat.isFile() ||
+      pathStat.dev !== lockDev ||
+      pathStat.ino !== lockIno
+    ) {
+      return;
+    }
+    unlinkSync(lockPath);
+  } catch {
+    // A removed, replaced, or symlinked lockfile is no longer owned by this caller.
+  } finally {
+    if (releaseFd !== undefined) {
+      try {
+        closeSync(releaseFd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function acquireHostMetadataLock(
+  directory: string,
+  options?: PublishHostMetadataOptions,
+): () => void {
+  const lockPath = resolve(directory, "host.lock");
+  const timeoutMs = Math.max(1, options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
+  const staleLockMs = Math.max(1, options?.staleLockMs ?? DEFAULT_STALE_LOCK_MS);
+  const deadline = Date.now() + timeoutMs;
+  let backoffMs = 5;
+  let staleRecoveries = 0;
+
+  while (true) {
+    assertRealDirectory(directory);
+    const lockToken = randomBytes(16).toString("hex");
+    let fd: number | undefined;
+    try {
+      fd = openSync(
+        lockPath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+        0o600,
+      );
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw err;
+      }
+    }
+
+    if (fd !== undefined) {
+      let lockDev: number | undefined;
+      let lockIno: number | undefined;
+      let written = false;
+      try {
+        const st = fstatSync(fd);
+        lockDev = st.dev;
+        lockIno = st.ino;
+        const payload = Buffer.from(
+          `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`,
+          "utf8",
+        );
+        writeAllSync(fd, payload, "host metadata lockfile");
+        fchmodSync(fd, 0o600);
+        written = true;
+      } finally {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+        if (!written && lockDev !== undefined && lockIno !== undefined) {
+          try {
+            const pathStat = lstatSync(lockPath);
+            if (
+              !pathStat.isSymbolicLink() &&
+              pathStat.isFile() &&
+              pathStat.dev === lockDev &&
+              pathStat.ino === lockIno
+            ) {
+              unlinkSync(lockPath);
+            }
+          } catch {
+            // Ignore cleanup errors on partial lockfile creation failure.
+          }
+        }
+      }
+      return () => {
+        if (lockDev === undefined || lockIno === undefined) {
+          return;
+        }
+        releaseOwnedLockFile(directory, lockPath, lockDev, lockIno, lockToken);
+      };
+    }
+
+    let existingStat;
+    try {
+      existingStat = lstatSync(lockPath);
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+        continue;
+      }
+      throw statErr;
+    }
+
+    if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+
+    let inspectFd: number | undefined;
+    let recoveredStale = false;
+    try {
+      inspectFd = openSync(
+        lockPath,
+        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      );
+      const fdStat = fstatSync(inspectFd);
+      if (fdStat.isFile() && fdStat.dev === existingStat.dev && fdStat.ino === existingStat.ino) {
+        const parsed = readLockPayloadSync(inspectFd);
+        const pid = parsed?.pid;
+        const hasValidPid = typeof pid === "number" && Number.isInteger(pid) && pid > 0;
+        const ageMs = Date.now() - fdStat.mtimeMs;
+        const isStale = (hasValidPid && !isPidAlive(pid)) || (!hasValidPid && ageMs >= staleLockMs);
+        if (isStale) {
+          const reStat = lstatSync(lockPath);
+          if (
+            !reStat.isSymbolicLink() &&
+            reStat.isFile() &&
+            reStat.dev === fdStat.dev &&
+            reStat.ino === fdStat.ino
+          ) {
+            unlinkSync(lockPath);
+            recoveredStale = true;
+          }
+        }
+      }
+    } catch (inspectErr) {
+      const code = (inspectErr as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP") {
+        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+      }
+      if (code === "ENOENT") {
+        recoveredStale = true;
+      }
+    } finally {
+      if (inspectFd !== undefined) {
+        try {
+          closeSync(inspectFd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+
+    if (recoveredStale && staleRecoveries < MAX_IMMEDIATE_STALE_RECOVERIES) {
+      staleRecoveries += 1;
+      continue;
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
+    }
+    sleepSync(Math.min(backoffMs, remainingMs));
+    backoffMs = Math.min(MAX_LOCK_BACKOFF_MS, backoffMs * 2);
+  }
+}
+
+function withHostMetadataLock<T>(
+  directory: string,
+  fn: () => T,
+  options?: PublishHostMetadataOptions,
+): T {
+  const release = acquireHostMetadataLock(directory, options);
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+
 /**
  * Atomically publishes local host connection metadata to `<baseDir>/.peekfeed/host.json`
- * with mode `0600`, refusing symlinked `.peekfeed` directories and cleaning up only if
- * device, inode, regular-file status, and `hostToken` still belong to this share.
+ * with mode `0600`, serializing publication and cleanup under `<baseDir>/.peekfeed/host.lock`,
+ * refusing symlinked `.peekfeed` directories, and cleaning up only if device, inode,
+ * regular-file status, and `hostToken` still belong to this share.
  */
 export function publishHostMetadata(
   metadata: HostMetadata,
   baseDir: string = process.cwd(),
+  options?: PublishHostMetadataOptions,
 ): () => void {
   const directory = resolve(baseDir, ".peekfeed");
   const hostMetaPath = resolve(baseDir, DEFAULT_HOST_FILE);
   try {
-    const existingDir = lstatSync(directory);
-    if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
-      throw new Error(`Refusing to write host metadata into non-directory or symlink: ${directory}`);
-    }
+    assertRealDirectory(directory);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
       throw err;
@@ -70,22 +350,22 @@ export function publishHostMetadata(
       0o600,
     );
     try {
-      let offset = 0;
-      while (offset < payload.length) {
-        const written = writeSync(fd, payload, offset, payload.length - offset);
-        if (written <= 0) {
-          throw new Error("Short write while staging host metadata");
-        }
-        offset += written;
-      }
-      chmodSync(temporaryFile, 0o600);
+      writeAllSync(fd, payload, "staged host metadata");
+      fchmodSync(fd, 0o600);
       const st = fstatSync(fd);
       publishedDev = st.dev;
       publishedIno = st.ino;
     } finally {
       closeSync(fd);
     }
-    renameSync(temporaryFile, hostMetaPath);
+    withHostMetadataLock(
+      directory,
+      () => {
+        assertRealDirectory(directory);
+        renameSync(temporaryFile, hostMetaPath);
+      },
+      options,
+    );
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
@@ -93,44 +373,56 @@ export function publishHostMetadata(
     if (publishedDev === undefined || publishedIno === undefined) {
       return;
     }
-    let fd: number | undefined;
     try {
-      const dirStat = lstatSync(directory);
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      const preDirStat = lstatSync(directory);
+      if (preDirStat.isSymbolicLink() || !preDirStat.isDirectory()) {
         return;
       }
-      fd = openSync(
-        hostMetaPath,
-        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      withHostMetadataLock(
+        directory,
+        () => {
+          let fd: number | undefined;
+          try {
+            const dirStat = lstatSync(directory);
+            if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+              return;
+            }
+            fd = openSync(
+              hostMetaPath,
+              constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+            );
+            const fdStat = fstatSync(fd);
+            if (!fdStat.isFile() || fdStat.dev !== publishedDev || fdStat.ino !== publishedIno) {
+              return;
+            }
+            const current = JSON.parse(readFileSync(fd, "utf8")) as { hostToken?: unknown } | null;
+            if (!current || !tokensMatch(current.hostToken, metadata.hostToken)) {
+              return;
+            }
+            const pathStat = lstatSync(hostMetaPath);
+            if (
+              pathStat.isSymbolicLink() ||
+              !pathStat.isFile() ||
+              pathStat.dev !== publishedDev ||
+              pathStat.ino !== publishedIno
+            ) {
+              return;
+            }
+            unlinkSync(hostMetaPath);
+          } finally {
+            if (fd !== undefined) {
+              try {
+                closeSync(fd);
+              } catch {
+                // Ignore close errors.
+              }
+            }
+          }
+        },
+        options,
       );
-      const fdStat = fstatSync(fd);
-      if (!fdStat.isFile() || fdStat.dev !== publishedDev || fdStat.ino !== publishedIno) {
-        return;
-      }
-      const current = JSON.parse(readFileSync(fd, "utf8")) as { hostToken?: unknown } | null;
-      if (!current || !tokensMatch(current.hostToken, metadata.hostToken)) {
-        return;
-      }
-      const pathStat = lstatSync(hostMetaPath);
-      if (
-        pathStat.isSymbolicLink() ||
-        !pathStat.isFile() ||
-        pathStat.dev !== publishedDev ||
-        pathStat.ino !== publishedIno
-      ) {
-        return;
-      }
-      unlinkSync(hostMetaPath);
     } catch {
-      // A removed, replaced, symlinked, or unreadable file is no longer managed by this share.
-    } finally {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close errors.
-        }
-      }
+      // A removed, replaced, symlinked, locked, or unreadable file is no longer managed by this share.
     }
   };
 }

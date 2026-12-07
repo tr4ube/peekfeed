@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -16,10 +17,15 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parsePortFlag } from "../src/cli.ts";
 import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
-import { SubagentTracker } from "../src/core/subagent.ts";
-import { publishHostMetadata, type HostMetadata } from "../src/server/host-meta.ts";
+import { MAX_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
+import {
+  HOST_META_LOCK_FILE,
+  publishHostMetadata,
+  type HostMetadata,
+} from "../src/server/host-meta.ts";
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const HOST_META_MODULE_PATH = fileURLToPath(new URL("../src/server/host-meta.ts", import.meta.url));
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), `peekfeed-${prefix}-`));
@@ -46,16 +52,36 @@ async function readFirstJsonLine(proc: Bun.Subprocess<"ignore", "pipe", "pipe">)
 
 function collectIds(tracks: SubagentTrack[]): string[] {
   const out: string[] = [];
-  const walk = (node: SubagentTrack) => {
+  const stack: SubagentTrack[] = [];
+  for (let i = tracks.length - 1; i >= 0; i--) {
+    stack.push(tracks[i]!);
+  }
+  while (stack.length > 0) {
+    const node = stack.pop()!;
     out.push(node.childId);
-    for (const child of node.children) {
-      walk(child);
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      stack.push(node.children[i]!);
     }
-  };
-  for (const root of tracks) {
-    walk(root);
   }
   return out;
+}
+
+function measureMaxDepth(tracks: SubagentTrack[]): number {
+  let maxDepth = 0;
+  const stack: Array<{ node: SubagentTrack; depth: number }> = [];
+  for (const root of tracks) {
+    stack.push({ node: root, depth: 1 });
+  }
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    if (depth > maxDepth) {
+      maxDepth = depth;
+    }
+    for (const child of node.children) {
+      stack.push({ node: child, depth: depth + 1 });
+    }
+  }
+  return maxDepth;
 }
 
 function makeSubagentEvent(opts: {
@@ -107,15 +133,15 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
     );
     try {
       const startup = await readFirstJsonLine(proc);
-      expect(startup.hostMetaPath).toBe(".peekfeed/host.json");
-
       const wsHostFile = resolve(wsDir, ".peekfeed/host.json");
       const cwdHostFile = resolve(cwdDir, ".peekfeed/host.json");
+      expect(startup.hostMetaPath).toBe(wsHostFile);
+      expect(resolve(cwdDir, startup.hostMetaPath)).toBe(wsHostFile);
       expect(existsSync(wsHostFile)).toBe(true);
       expect(existsSync(cwdHostFile)).toBe(false);
       expect(statSync(wsHostFile).mode & 0o777).toBe(0o600);
 
-      const meta = JSON.parse(readFileSync(wsHostFile, "utf8"));
+      const meta = JSON.parse(readFileSync(resolve(cwdDir, startup.hostMetaPath), "utf8"));
       expect(meta.localUrl).toBe(startup.localUrl);
       expect(meta.hostToken).toMatch(/^[0-9a-f]{48}$/);
 
@@ -149,8 +175,9 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
       { cwd: cwdDir, env: {}, stdout: "pipe", stderr: "pipe" },
     );
     try {
-      await readFirstJsonLine(shareProc);
+      const startup = await readFirstJsonLine(shareProc);
       const wsHostFile = resolve(wsDir, ".peekfeed/host.json");
+      expect(startup.hostMetaPath).toBe(wsHostFile);
       expect(existsSync(wsHostFile)).toBe(true);
       expect(existsSync(resolve(cwdDir, ".peekfeed/host.json"))).toBe(false);
 
@@ -173,6 +200,36 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
       const exitCode = await ingestProc.exited;
       expect(exitCode).toBe(0);
       expect(JSON.parse(stdout)).toMatchObject({ accepted: 1, skipped: 0 });
+
+      // Passing startup.hostMetaPath directly from caller's original cwd via --host-file must also hit the share.
+      const payloadPath2 = resolve(cwdDir, "page2.json");
+      writeFileSync(
+        payloadPath2,
+        JSON.stringify({
+          thread: { threadId: "thread:ws-test" },
+          items: [
+            { itemId: "item-2", position: 2, type: "assistant_message", text: "Via hostMetaPath" },
+          ],
+          hasMore: false,
+          nextPosition: 2,
+        }),
+      );
+      const ingestByHostFile = Bun.spawn(
+        [
+          process.execPath,
+          CLI_PATH,
+          "ingest",
+          "t3",
+          "--host-file",
+          startup.hostMetaPath,
+          "--file",
+          payloadPath2,
+        ],
+        { cwd: cwdDir, env: {}, stdout: "pipe", stderr: "pipe" },
+      );
+      const stdout2 = await new Response(ingestByHostFile.stdout).text();
+      expect(await ingestByHostFile.exited).toBe(0);
+      expect(JSON.parse(stdout2)).toMatchObject({ accepted: 1, skipped: 0 });
     } finally {
       shareProc.kill("SIGTERM");
       await shareProc.exited;
@@ -412,6 +469,190 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       rmSync(targetDir, { recursive: true, force: true });
     }
   });
+
+  test("serializes exiting share cleanup and newer share publication under host.lock so newer metadata survives", async () => {
+    const dir = makeTempDir("host-meta-lock-race");
+    const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+    const metaFirst = sampleMeta("dummy-token-exiting-share", 43001);
+    const metaSecond = sampleMeta("dummy-token-newer-share", 43003);
+
+    const script = `
+      import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+      const cleanup = publishHostMetadata(${JSON.stringify(metaFirst)}, ${JSON.stringify(dir)}, { lockTimeoutMs: 3000 });
+      process.stdout.write("PUBLISHED\\n");
+      const reader = Bun.stdin.stream().getReader();
+      await reader.read();
+      cleanup();
+      process.stdout.write("CLEANED\\n");
+      process.exit(0);
+    `;
+
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      cwd: dir,
+      env: {},
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const decoder = new TextDecoder();
+    const stdoutReader = child.stdout.getReader();
+    let stdoutBuf = "";
+    const waitForLine = async (expected: string) => {
+      while (!stdoutBuf.includes(`${expected}\n`)) {
+        const { value, done } = await stdoutReader.read();
+        if (done) {
+          const stderrText = await new Response(child.stderr).text();
+          throw new Error(`Child exited before ${expected}. stdout=${stdoutBuf} stderr=${stderrText}`);
+        }
+        stdoutBuf += decoder.decode(value, { stream: true });
+      }
+    };
+
+    try {
+      await waitForLine("PUBLISHED");
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect(existsSync(lockPath)).toBe(false);
+
+      // Hold host.lock as a live process (simulating a newer share in its publish critical section).
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: process.pid, token: "live-holder-token", createdAt: Date.now() })}\n`,
+        { mode: 0o600 },
+      );
+
+      // Tell the exiting share to start cleanup while the lock is held.
+      child.stdin.write("GO\n");
+      await child.stdin.end();
+
+      // Wait briefly and confirm the exiting share is blocked by the lock and cannot unlink host.json yet.
+      await Bun.sleep(80);
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaFirst.hostToken);
+
+      // While still holding the lock, atomically replace host.json with the newer share's metadata,
+      // then release the lock so the exiting share proceeds into its critical section.
+      const stagedPath = resolve(dir, ".peekfeed/staged-newer.json");
+      writeFileSync(stagedPath, `${JSON.stringify(metaSecond)}\n`, { mode: 0o600 });
+      renameSync(stagedPath, hostMetaPath);
+      unlinkSync(lockPath);
+
+      await waitForLine("CLEANED");
+      expect(await child.exited).toBe(0);
+
+      // The exiting share must have observed the newer share's inode/token under the lock and left it intact.
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaSecond.hostToken);
+      expect(existsSync(lockPath)).toBe(false);
+
+      // Verify publishHostMetadata itself also waits on host.lock and publishes once the holder releases it.
+      const metaThird = sampleMeta("dummy-token-third-share", 43005);
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: process.pid, token: "publish-wait-holder", createdAt: Date.now() })}\n`,
+        { mode: 0o600 },
+      );
+      const publishScript = `
+        import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+        publishHostMetadata(${JSON.stringify(metaThird)}, ${JSON.stringify(dir)}, { lockTimeoutMs: 3000 });
+        process.exit(0);
+      `;
+      const publishChild = Bun.spawn([process.execPath, "-e", publishScript], {
+        cwd: dir,
+        env: {},
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      try {
+        await Bun.sleep(60);
+        // While lock is held, host.json must still hold metaSecond (publication is serialized behind host.lock).
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaSecond.hostToken);
+        unlinkSync(lockPath);
+        expect(await publishChild.exited).toBe(0);
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaThird.hostToken);
+        expect(existsSync(lockPath)).toBe(false);
+      } finally {
+        publishChild.kill();
+        await publishChild.exited;
+      }
+    } finally {
+      stdoutReader.releaseLock();
+      child.kill();
+      await child.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("recovers stale dead-PID lockfile, enforces bounded timeout on live lock, and refuses symlinked lockfile", async () => {
+    const dir = makeTempDir("host-meta-stale-lock");
+    const targetDir = makeTempDir("host-meta-lock-target");
+    const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+    try {
+      mkdirSync(resolve(dir, ".peekfeed"), { recursive: true, mode: 0o700 });
+
+      // Obtain a guaranteed-dead PID by spawning a short-lived process and waiting for exit.
+      const deadProc = Bun.spawn([process.execPath, "-e", "process.exit(0)"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const deadPid = deadProc.pid;
+      await deadProc.exited;
+
+      // Plant a stale lockfile owned by the dead PID.
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: deadPid, token: "dead-owner", createdAt: Date.now() - 10_000 })}\n`,
+        { mode: 0o600 },
+      );
+
+      // Publish must recover the stale lock, succeed, and leave no lockfile behind.
+      const cleanup = publishHostMetadata(sampleMeta("dummy-token-after-stale"), dir, {
+        lockTimeoutMs: 100,
+      });
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect(existsSync(lockPath)).toBe(false);
+
+      // Hold a live lockfile owned by this process; another publish must time out without stealing it.
+      const liveLockPayload = `${JSON.stringify({ pid: process.pid, token: "live-owner", createdAt: Date.now() })}\n`;
+      writeFileSync(lockPath, liveLockPayload, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-blocked"), dir, { lockTimeoutMs: 60 }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(liveLockPayload);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-after-stale",
+      );
+
+      // Cleanup while live lock is held must fail safe without deleting host.json or the live lockfile.
+      cleanup();
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect(readFileSync(lockPath, "utf8")).toBe(liveLockPayload);
+      unlinkSync(lockPath);
+
+      // Symlinked lockfile must be refused without touching its target or host.json.
+      const victimLock = resolve(targetDir, "victim.lock");
+      writeFileSync(victimLock, "do-not-touch\n", { mode: 0o600 });
+      symlinkSync(victimLock, lockPath);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-symlock"), dir, { lockTimeoutMs: 60 }),
+      ).toThrow(/non-regular host metadata lockfile/);
+      cleanup();
+      expect(lstatSync(lockPath).isSymbolicLink()).toBe(true);
+      expect(readFileSync(victimLock, "utf8")).toBe("do-not-touch\n");
+      expect(existsSync(hostMetaPath)).toBe(true);
+
+      // Once symlink lock is removed, normal cleanup deletes host.json cleanly.
+      unlinkSync(lockPath);
+      cleanup();
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("SubagentTracker.getTree() cycle safety", () => {
@@ -517,5 +758,60 @@ describe("SubagentTracker.getTree() cycle safety", () => {
     expect(tree[0]!.childId).toBe("r1");
     expect(tree[0]!.children.map((c) => c.childId)).toEqual(["c1", "c2"]);
     expect(tree[0]!.children[0]!.children.map((c) => c.childId)).toEqual(["gc1"]);
+  });
+
+  test("builds and JSON-serializes a 12,000-node cycle without stack overflow and emits every childId exactly once", () => {
+    const count = 12_000;
+    const tracker = new SubagentTracker();
+    for (let i = 0; i < count; i++) {
+      const parentIndex = i === 0 ? count - 1 : i - 1;
+      tracker.applyProjectedEvent(
+        makeSubagentEvent({
+          seq: i + 1,
+          ts: 1000 + i,
+          childId: `cycle-${i}`,
+          parentChildId: `cycle-${parentIndex}`,
+        }),
+      );
+    }
+
+    const tree = tracker.getTree();
+    expect(measureMaxDepth(tree)).toBeLessThanOrEqual(MAX_TREE_DEPTH);
+    expect(tree.length).toBe(Math.ceil(count / MAX_TREE_DEPTH));
+
+    const serialized = JSON.stringify(tree);
+    expect(typeof serialized).toBe("string");
+    const parsed = JSON.parse(serialized) as SubagentTrack[];
+    const ids = collectIds(parsed);
+    expect(ids).toHaveLength(count);
+    const unique = new Set(ids);
+    expect(unique.size).toBe(count);
+    expect(unique.has("cycle-0")).toBe(true);
+    expect(unique.has(`cycle-${count - 1}`)).toBe(true);
+  });
+
+  test("builds and JSON-serializes a 12,000-node deep linear chain with bounded depth and zero duplicates", () => {
+    const count = 12_000;
+    const tracker = new SubagentTracker();
+    for (let i = 0; i < count; i++) {
+      tracker.applyProjectedEvent(
+        makeSubagentEvent({
+          seq: i + 1,
+          ts: 1000 + i,
+          childId: `chain-${i}`,
+          parentChildId: i === 0 ? undefined : `chain-${i - 1}`,
+        }),
+      );
+    }
+
+    const tree = tracker.getTree();
+    expect(measureMaxDepth(tree)).toBeLessThanOrEqual(MAX_TREE_DEPTH);
+    expect(tree.length).toBe(Math.ceil(count / MAX_TREE_DEPTH));
+
+    const serialized = JSON.stringify(tree);
+    const parsed = JSON.parse(serialized) as SubagentTrack[];
+    const ids = collectIds(parsed);
+    expect(ids).toHaveLength(count);
+    expect(new Set(ids).size).toBe(count);
   });
 });

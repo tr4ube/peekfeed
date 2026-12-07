@@ -779,6 +779,10 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   });
 
   if (jsonOutput) {
+    const reportedHostMetaPath =
+      resolve(workspaceDir) === resolve(process.cwd())
+        ? DEFAULT_HOST_FILE
+        : resolve(workspaceDir, DEFAULT_HOST_FILE);
     console.log(
       JSON.stringify({
         shareUrl,
@@ -792,7 +796,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         hostControlUrl: `${hostStarted.localUrl}/api/host`,
         ingestUrl,
         t3IngestUrl,
-        hostMetaPath: DEFAULT_HOST_FILE,
+        hostMetaPath: reportedHostMetaPath,
         admissionMode,
         disclosureLevel: level,
         freshness: session.getHostPreviewStatus().freshness,

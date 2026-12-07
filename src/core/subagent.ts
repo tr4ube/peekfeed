@@ -1,5 +1,7 @@
 import type { ProjectedStreamEvent, SubagentStatus, SubagentTrack } from "./model.ts";
 
+export const MAX_TREE_DEPTH = 32;
+
 export interface SubagentRawIdentifiers {
   childId?: string;
   parentEventId?: string;
@@ -256,25 +258,68 @@ export class SubagentTracker {
     }
 
     const visited = new Set<string>();
-    const build = (node: MutableSubagentNode): SubagentTrack => {
-      visited.add(node.childId);
-      const childNodes = (childrenByParent.get(node.childId) ?? []).sort(
-        (a, b) => a.startedAt - b.startedAt,
-      );
-      const children: SubagentTrack[] = [];
-      for (const child of childNodes) {
-        if (!visited.has(child.childId)) {
-          children.push(build(child));
+    const result: SubagentTrack[] = [];
+    let promotedRoots = false;
+
+    const buildSubtrees = (initialRoot: MutableSubagentNode): void => {
+      if (visited.has(initialRoot.childId)) {
+        return;
+      }
+      const rootQueue: MutableSubagentNode[] = [initialRoot];
+      let rootCursor = 0;
+
+      while (rootCursor < rootQueue.length) {
+        const rootNode = rootQueue[rootCursor++]!;
+        if (visited.has(rootNode.childId)) {
+          continue;
+        }
+
+        visited.add(rootNode.childId);
+        const rootTrack = this.toSnapshot(rootNode, []);
+        result.push(rootTrack);
+
+        const stack: Array<{ node: MutableSubagentNode; track: SubagentTrack; depth: number }> = [
+          { node: rootNode, track: rootTrack, depth: 0 },
+        ];
+
+        while (stack.length > 0) {
+          const current = stack.pop()!;
+          const childNodes = childrenByParent.get(current.node.childId);
+          if (!childNodes || childNodes.length === 0) {
+            continue;
+          }
+          childNodes.sort((a, b) => a.startedAt - b.startedAt);
+
+          if (current.depth + 1 >= MAX_TREE_DEPTH) {
+            for (const child of childNodes) {
+              if (!visited.has(child.childId)) {
+                rootQueue.push(child);
+                promotedRoots = true;
+              }
+            }
+            continue;
+          }
+
+          const toExpand: Array<{ node: MutableSubagentNode; track: SubagentTrack; depth: number }> =
+            [];
+          for (const child of childNodes) {
+            if (visited.has(child.childId)) {
+              continue;
+            }
+            visited.add(child.childId);
+            const childTrack = this.toSnapshot(child, []);
+            current.track.children.push(childTrack);
+            toExpand.push({ node: child, track: childTrack, depth: current.depth + 1 });
+          }
+          for (let i = toExpand.length - 1; i >= 0; i--) {
+            stack.push(toExpand[i]!);
+          }
         }
       }
-      return this.toSnapshot(node, children);
     };
 
-    const result: SubagentTrack[] = [];
     for (const root of roots.sort((a, b) => a.startedAt - b.startedAt)) {
-      if (!visited.has(root.childId)) {
-        result.push(build(root));
-      }
+      buildSubtrees(root);
     }
 
     if (visited.size < this.nodes.size) {
@@ -305,10 +350,12 @@ export class SubagentTracker {
               ? this.nodes.get(curr.parentChildId)
               : undefined;
         }
-        if (!visited.has(cycleRoot.childId)) {
-          result.push(build(cycleRoot));
-        }
+        buildSubtrees(cycleRoot);
       }
+      promotedRoots = true;
+    }
+
+    if (promotedRoots) {
       result.sort((a, b) => a.startedAt - b.startedAt);
     }
 
