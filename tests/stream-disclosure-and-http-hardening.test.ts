@@ -4909,7 +4909,7 @@ describe("Astra round 4 Finding 5: launcher advertised ingest URL enforces stric
     const tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-launcher-ingest-"));
     const workspaceDir = join(tmpRoot, "repo");
     const consentConfigDir = join(tmpRoot, "config");
-    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
     mkdirSync(consentConfigDir, { recursive: true });
 
     const launcher = new PeekfeedLauncherServer({
