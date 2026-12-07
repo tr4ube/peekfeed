@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
@@ -8,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
   renameSync,
@@ -57,6 +59,7 @@ import type { RawAgentEvent, StreamScope } from "../src/core/model.ts";
 import { evaluateScope } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
+import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/launcher.ts";
 
 const POLL_MS = 10;
 const fixtureDirs: string[] = [];
@@ -16394,5 +16397,497 @@ describe("Antigravity transcript adapter hardening", () => {
       kind: "tool_call",
       summary: "Updated structured tool summary",
     });
+  });
+
+  test("Astra Review Finding 1 (P1): launcher binds authorizedRootDev/authorizedRootIno into picker pin and rejects stale pin when explicit brainDir is replaced with same transcript inode", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "workspace");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic workspace\n", "utf8");
+
+    const brainDir = join(fixture, "brain");
+    const convDir = join(brainDir, "conv-root-pin");
+    const transcriptPath = join(convDir, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(transcriptPath), { recursive: true });
+    writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: "2026-01-01T00:00:00.000Z",
+        content: "Initial verified message",
+        tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "README.md") } }],
+      })}\n`,
+      "utf8",
+    );
+
+    const consentConfigDir = join(fixture, "consent-config");
+    const consentStore = new DirectoryConsentStore({ configDir: consentConfigDir });
+    consentStore.grant("antigravity", brainDir);
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      consentStore,
+      disableControlFile: true,
+      discoverOptions: {
+        antigravityBrainDir: brainDir,
+        claudeProjectsDir: join(fixture, "absent-claude"),
+        codexSessionsDir: join(fixture, "absent-codex"),
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+      renderHtml: () => "<html><body>synthetic picker</body></html>",
+    });
+
+    const started = await launcher.start();
+    try {
+      const bootRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootRes.status).toBe(200);
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+      const getHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const postHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Content-Type": "application/json",
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      const sessRes1 = await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes1.status).toBe(200);
+      const sessData1 = (await sessRes1.json()) as {
+        sessions: Array<{ pin: string; identityHash: string; agent: string }>;
+      };
+      expect(sessData1.sessions).toHaveLength(1);
+      const oldSession = sessData1.sessions[0]!;
+      expect(oldSession.agent).toBe("antigravity");
+
+      // Capture a valid preview BEFORE replacing the brain root.
+      const prePreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ pin: oldSession.pin, disclosure: "activity_plus_chat" }),
+      });
+      expect(prePreviewRes.status).toBe(200);
+      const prePreview = (await prePreviewRes.json()) as { previewId: string };
+
+      const origBrainStat = lstatSync(brainDir, { bigint: true });
+      const origTranscriptStat = lstatSync(transcriptPath, { bigint: true });
+
+      // Replace the explicitly configured brain root directory while preserving the exact same
+      // transcript inode at the exact same relative path.
+      const movedBrain = join(fixture, "brain-replaced-old");
+      renameSync(brainDir, movedBrain);
+      mkdirSync(brainDir, { recursive: true });
+      renameSync(join(movedBrain, "conv-root-pin"), convDir);
+
+      const newBrainStat = lstatSync(brainDir, { bigint: true });
+      const preservedTranscriptStat = lstatSync(transcriptPath, { bigint: true });
+      expect(newBrainStat.ino).not.toBe(origBrainStat.ino);
+      expect(preservedTranscriptStat.dev).toBe(origTranscriptStat.dev);
+      expect(preservedTranscriptStat.ino).toBe(origTranscriptStat.ino);
+
+      // Stale pin MUST be rejected for preview, from_now start, and shareAll start!
+      const stalePreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ pin: oldSession.pin, disclosure: "activity_plus_chat" }),
+      });
+      expect(stalePreviewRes.status).toBe(409);
+
+      const staleStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: oldSession.pin },
+          level: "activity_plus_chat",
+          admissionMode: "manual",
+          ttl: "1h",
+          online: false,
+          shareAll: false,
+        }),
+      });
+      expect(staleStartRes.status).toBe(409);
+
+      const staleShareAllRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: oldSession.pin },
+          level: "activity_plus_chat",
+          admissionMode: "manual",
+          ttl: "1h",
+          online: false,
+          shareAll: true,
+          previewId: prePreview.previewId,
+        }),
+      });
+      expect(staleShareAllRes.status).toBe(409);
+
+      // Even after re-granting consent to the replacement directory, the OLD pin stays rejected
+      // and discovery mints a brand-new identityHash & pin bound to the new root inode.
+      consentStore.grant("antigravity", brainDir);
+      const stillStaleRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ pin: oldSession.pin, disclosure: "activity_plus_chat" }),
+      });
+      expect(stillStaleRes.status).toBe(409);
+
+      const sessRes2 = await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes2.status).toBe(200);
+      const sessData2 = (await sessRes2.json()) as {
+        sessions: Array<{ pin: string; identityHash: string; agent: string }>;
+      };
+      expect(sessData2.sessions).toHaveLength(1);
+      const freshSession = sessData2.sessions[0]!;
+      expect(freshSession.identityHash).not.toBe(oldSession.identityHash);
+      expect(freshSession.pin).not.toBe(oldSession.pin);
+
+      // Start a live share with the fresh pin, then replace the brain directory AGAIN while
+      // preserving the transcript inode: live delivery MUST pause with source_lost and NOT deliver
+      // post-replacement lines.
+      const startFreshRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: freshSession.pin },
+          level: "activity_plus_chat",
+          admissionMode: "auto",
+          ttl: "1h",
+          online: false,
+          shareAll: false,
+        }),
+      });
+      expect(startFreshRes.status).toBe(200);
+      const startedShare = (await startFreshRes.json()) as ActiveShareSummary;
+
+      const movedBrain2 = join(fixture, "brain-replaced-old-2");
+      renameSync(brainDir, movedBrain2);
+      mkdirSync(brainDir, { recursive: true });
+      renameSync(join(movedBrain2, "conv-root-pin"), convDir);
+
+      appendFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          created_at: "2026-01-01T00:01:00.000Z",
+          content: "SYNTHETIC-POST-ROOT-SWAP-MUST-NOT-DELIVER",
+        })}\n`,
+        "utf8",
+      );
+
+      let paused = false;
+      let pauseReason: string | null = null;
+      // Poll /api/launcher/active until tailer detects the append and pauses on root pin mismatch.
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders });
+        const activeBody = (await activeRes.json()) as { active: boolean; share?: ActiveShareSummary };
+        if (activeBody.active && activeBody.share?.paused) {
+          paused = true;
+          pauseReason = activeBody.share.pauseReason;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(paused).toBe(true);
+      expect(pauseReason).toBe("source_lost");
+
+      const stateRes = await fetch(
+        `${started.localUrl}/api/host/shares/${encodeURIComponent(startedShare.shareId)}/state`,
+        { headers: getHeaders },
+      );
+      expect(stateRes.status).toBe(200);
+      const stateText = await stateRes.text();
+      expect(stateText).not.toContain("SYNTHETIC-POST-ROOT-SWAP-MUST-NOT-DELIVER");
+    } finally {
+      await launcher.close();
+    }
+  });
+
+  test("Astra Review Finding 2 (P1): Antigravity readHistory fails closed and returns no events if source moves outside authorized root or root is swapped during read", async () => {
+    const fixture = createFixture();
+
+    // 2a. Transcript moves outside brainDir during readFileSync(fd) while open fd remains readable.
+    const brainA = join(fixture, "brain-a");
+    const outsideA = join(fixture, "outside-a");
+    mkdirSync(outsideA, { recursive: true });
+    const transcriptA = join(brainA, "conv-move", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(transcriptA), { recursive: true });
+    writeFileSync(
+      transcriptA,
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: "2026-01-01T00:00:00.000Z",
+        content: "SYNTHETIC-MOVED-OUTSIDE-HISTORY",
+      })}\n`,
+      "utf8",
+    );
+    let movedDuringRead = false;
+    const adapterA = new AntigravityTranscriptAdapter({
+      brainDir: brainA,
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        readFileSync: (fd) => {
+          const data = readFileSync(fd);
+          if (!movedDuringRead) {
+            movedDuringRead = true;
+            renameSync(transcriptA, join(outsideA, "moved-transcript.jsonl"));
+          }
+          return data;
+        },
+      },
+    });
+    const sessionsA = await adapterA.discoverSessions();
+    expect(sessionsA).toHaveLength(1);
+    await expect(adapterA.readHistory(sessionsA[0]!)).rejects.toThrow(SourceLostError);
+    expect(movedDuringRead).toBe(true);
+
+    // 2b. brainDir itself is swapped during readFileSync(fd) while preserving transcript inode at same path.
+    const brainB = join(fixture, "brain-b");
+    const convB = join(brainB, "conv-swap");
+    const transcriptB = join(convB, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(transcriptB), { recursive: true });
+    writeFileSync(
+      transcriptB,
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: "2026-01-01T00:00:00.000Z",
+        content: "SYNTHETIC-SWAPPED-ROOT-HISTORY",
+      })}\n`,
+      "utf8",
+    );
+    let swappedRootDuringRead = false;
+    const adapterB = new AntigravityTranscriptAdapter({
+      brainDir: brainB,
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        readFileSync: (fd) => {
+          const data = readFileSync(fd);
+          if (!swappedRootDuringRead) {
+            swappedRootDuringRead = true;
+            const backup = join(fixture, "brain-b-old");
+            renameSync(brainB, backup);
+            mkdirSync(brainB, { recursive: true });
+            renameSync(join(backup, "conv-swap"), convB);
+          }
+          return data;
+        },
+      },
+    });
+    const sessionsB = await adapterB.discoverSessions();
+    expect(sessionsB).toHaveLength(1);
+    await expect(adapterB.readHistory(sessionsB[0]!)).rejects.toThrow(SourceLostError);
+    expect(swappedRootDuringRead).toBe(true);
+
+    // 2c. Conversation dir moves outside brainDir and is replaced by a symlink pointing outside during read.
+    const brainC = join(fixture, "brain-c");
+    const outsideC = join(fixture, "outside-c-conv");
+    const convC = join(brainC, "conv-sym");
+    const transcriptC = join(convC, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(transcriptC), { recursive: true });
+    writeFileSync(
+      transcriptC,
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: "2026-01-01T00:00:00.000Z",
+        content: "SYNTHETIC-SYMLINK-ESCAPE-HISTORY",
+      })}\n`,
+      "utf8",
+    );
+    let symlinkedDuringRead = false;
+    const adapterC = new AntigravityTranscriptAdapter({
+      brainDir: brainC,
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        readFileSync: (fd) => {
+          const data = readFileSync(fd);
+          if (!symlinkedDuringRead) {
+            symlinkedDuringRead = true;
+            renameSync(convC, outsideC);
+            symlinkSync(outsideC, convC, "dir");
+          }
+          return data;
+        },
+      },
+    });
+    const sessionsC = await adapterC.discoverSessions();
+    expect(sessionsC).toHaveLength(1);
+    await expect(adapterC.readHistory(sessionsC[0]!)).rejects.toThrow(SourceLostError);
+    expect(symlinkedDuringRead).toBe(true);
+  });
+
+  test("Astra Review Finding 3 (P1): JsonlFileTailer accumulates valid short readSync chunks without false rejection during overlap fingerprint handoff", async () => {
+    const fixture = createFixture();
+
+    // 3a. Direct JsonlFileTailer with incomplete trailing record overlap + multi-chunk short reads.
+    const filePath = join(fixture, "short-read-overlap.jsonl");
+    const line1 = `${JSON.stringify({ id: "l1", text: "first complete record" })}\n`;
+    const partialLine2 = `{"id":"l2","text":"incomplete trailing record `;
+    const line2Rest = `completed later"}\n`;
+    const line3 = `${JSON.stringify({ id: "l3", text: "subsequent live record" })}\n`;
+    const initialBytes = Buffer.from(line1 + partialLine2, "utf8");
+    writeFileSync(filePath, initialBytes);
+
+    const handoffOffset = Buffer.byteLength(line1, "utf8");
+    const observedFp = computeHistoryObservedFingerprint(initialBytes, handoffOffset)!;
+    expect(observedFp.offset).toBe(0);
+    expect(observedFp.length).toBe(initialBytes.length);
+    const overlapLen = observedFp.length - handoffOffset;
+    expect(overlapLen).toBeGreaterThan(20);
+
+    // Append completion of line 2 right before start() so initial drain must verify the overlap
+    // and emit line 2, with readSync returning at most 7 bytes per call (multiple chunks!).
+    appendFileSync(filePath, line2Rest, "utf8");
+
+    let chunkedReadCalls = 0;
+    const chunkedReadSync = ((fd, buffer, offset, length, position) => {
+      chunkedReadCalls += 1;
+      const capped = Math.min(length, 7);
+      return readSync(fd, buffer, offset, capped, position);
+    }) as typeof readSync;
+
+    const tailer = new JsonlFileTailer(filePath, {
+      startFrom: "end",
+      pollIntervalMs: POLL_MS,
+      startOffset: handoffOffset,
+      observedByteLength: initialBytes.length,
+      observedFingerprint: observedFp,
+      fsOps: { readSync: chunkedReadSync },
+    });
+
+    const lines: string[] = [];
+    const errors: Error[] = [];
+    const stop = tailer.start(
+      (line) => lines.push(line),
+      (err) => errors.push(err),
+    );
+    try {
+      expect(errors).toEqual([]);
+      expect(lines).toEqual([partialLine2 + line2Rest.trimEnd()]);
+      expect(chunkedReadCalls).toBeGreaterThan(4);
+
+      // Subsequent live appends continue cleanly even with short reads.
+      appendFileSync(filePath, line3, "utf8");
+      await until(() => lines.length >= 2, 1000);
+      expect(errors).toEqual([]);
+      expect(lines[1]).toBe(line3.trimEnd());
+    } finally {
+      stop();
+    }
+
+    // 3b. End-to-end AntigravityTranscriptAdapter readHistory() -> watch() with incomplete trailing
+    //     record and chunked short readSync returning overlap in multiple chunks.
+    const agFile = join(fixture, "ag-short-read.jsonl");
+    const agLine1 = `${JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      created_at: "2026-01-01T00:00:00.000Z",
+      content: "History message one",
+    })}\n`;
+    const agPartial = `{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-01-01T00:00:01.000Z","content":"Completed `;
+    const agPartialRest = `after handoff"}\n`;
+    const agLiveLine = `${JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 3,
+      created_at: "2026-01-01T00:00:02.000Z",
+      content: "Live message three",
+    })}\n`;
+    writeFileSync(agFile, agLine1 + agPartial, "utf8");
+
+    let agShortReads = 0;
+    const agAdapter = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        readSync: ((fd, buffer, offset, length, position) => {
+          agShortReads += 1;
+          return readSync(fd, buffer, offset, Math.min(length, 9), position);
+        }) as typeof readSync,
+      },
+    });
+    const agDesc = AntigravityTranscriptAdapter.descriptorForFile(agFile);
+    const history = await agAdapter.readHistory(agDesc);
+    expect(history).toMatchObject([{ id: "agy-1-assistant", kind: "message", text: "History message one" }]);
+
+    appendFileSync(agFile, agPartialRest, "utf8");
+    const liveEvents: RawAgentEvent[] = [];
+    const liveErrors: Error[] = [];
+    const stopAg = await agAdapter.watch(
+      agDesc,
+      (ev) => liveEvents.push(ev),
+      (err) => liveErrors.push(err),
+    );
+    try {
+      expect(liveErrors).toEqual([]);
+      expect(liveEvents).toMatchObject([
+        { id: "agy-2-assistant", kind: "message", text: "Completed after handoff" },
+      ]);
+      expect(agShortReads).toBeGreaterThan(2);
+
+      appendFileSync(agFile, agLiveLine, "utf8");
+      await until(() => liveEvents.length >= 2, 1000);
+      expect(liveErrors).toEqual([]);
+      expect(liveEvents[1]).toMatchObject({
+        id: "agy-3-assistant",
+        kind: "message",
+        text: "Live message three",
+      });
+    } finally {
+      stopAg();
+    }
+
+    // 3c. Genuine premature EOF (file truncated before overlap finishes) MUST still fail closed.
+    const truncFile = join(fixture, "short-read-genuine-eof.jsonl");
+    writeFileSync(truncFile, initialBytes);
+    let simulateEofAfterFirstChunk = false;
+    const truncTailer = new JsonlFileTailer(truncFile, {
+      startFrom: "end",
+      pollIntervalMs: POLL_MS,
+      startOffset: handoffOffset,
+      observedByteLength: initialBytes.length,
+      observedFingerprint: observedFp,
+      fsOps: {
+        readSync: ((fd, buffer, offset, length, position) => {
+          if (simulateEofAfterFirstChunk && typeof position === "number" && position >= handoffOffset) {
+            // Return only 5 bytes on first read from handoffOffset, then genuine EOF (0).
+            if (position === handoffOffset) {
+              return readSync(fd, buffer, offset, Math.min(length, 5), position);
+            }
+            return 0;
+          }
+          return readSync(fd, buffer, offset, length, position);
+        }) as typeof readSync,
+      },
+    });
+    simulateEofAfterFirstChunk = true;
+    const truncErrors: Error[] = [];
+    const stopTrunc = truncTailer.start(
+      () => {},
+      (err) => truncErrors.push(err),
+    );
+    try {
+      expect(truncErrors).toHaveLength(1);
+      expect(truncErrors[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopTrunc();
+    }
   });
 });

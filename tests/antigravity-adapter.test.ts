@@ -10,6 +10,7 @@ import {
 } from "../src/adapters/antigravity.ts";
 import { findSessionByBindNonce, isStructuredBindExecutionLine } from "../src/adapters/bind.ts";
 import { discoverSessions } from "../src/adapters/discover.ts";
+import { parseFsIdentity, toFsIdentityValue } from "../src/adapters/fs-identity.ts";
 import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
@@ -311,8 +312,8 @@ describe("AntigravityTranscriptAdapter", () => {
     const adapter = new AntigravityTranscriptAdapter({ brainDir });
     expect(await new AntigravityTranscriptAdapter().discoverSessions()).toEqual([]);
     expect(await new AntigravityTranscriptAdapter({ brainDir: join(fixture, "missing") }).discoverSessions()).toEqual([]);
-    const nestedStat = statSync(nested);
-    const directStat = statSync(direct);
+    const nestedStat = statSync(nested, { bigint: true });
+    const directStat = statSync(direct, { bigint: true });
     const sessions = await adapter.discoverSessions();
     expect(sessions).toEqual([
       {
@@ -321,8 +322,8 @@ describe("AntigravityTranscriptAdapter", () => {
         title: "Antigravity (conv-42)",
         sourceLocation: nested,
         updatedAt: 200_000,
-        pinnedDev: nestedStat.dev,
-        pinnedIno: nestedStat.ino,
+        pinnedDev: toFsIdentityValue(nestedStat.dev),
+        pinnedIno: toFsIdentityValue(nestedStat.ino),
       },
       {
         kind: "custom",
@@ -330,10 +331,14 @@ describe("AntigravityTranscriptAdapter", () => {
         title: "Antigravity (direct)",
         sourceLocation: direct,
         updatedAt: 100_000,
-        pinnedDev: directStat.dev,
-        pinnedIno: directStat.ino,
+        pinnedDev: toFsIdentityValue(directStat.dev),
+        pinnedIno: toFsIdentityValue(directStat.ino),
       },
     ]);
+    expect(parseFsIdentity(sessions[0]!.pinnedDev)).toBe(nestedStat.dev);
+    expect(parseFsIdentity(sessions[0]!.pinnedIno)).toBe(nestedStat.ino);
+    expect(parseFsIdentity(sessions[1]!.pinnedDev)).toBe(directStat.dev);
+    expect(parseFsIdentity(sessions[1]!.pinnedIno)).toBe(directStat.ino);
     expect(AntigravityTranscriptAdapter.descriptorForFile(nested, "Custom title"))
       .toEqual({
         kind: "custom",

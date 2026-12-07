@@ -17,6 +17,7 @@ import {
   statDevBigInt,
   statInoBigInt,
   statMtimeMsNumber,
+  statNlinkBigInt,
   statSizeNumber,
   toFsIdentityValue,
   type FsIdentityValue,
@@ -562,9 +563,34 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     try {
       fdStat = fsFstat(fd, { bigint: true });
       if (!sameFile(fdStat, stat)) throw new Error("Antigravity transcript changed before history read");
+      if (statNlinkBigInt(fdStat) === 0n) {
+        throw new SourceLostError("Antigravity transcript was unlinked before history read");
+      }
       assertPinnedIdentity(fdStat, session);
       this.assertBrainRootUnchanged(brainRoot, "before history read");
       raw = fsReadFile(fd);
+
+      const afterFdStat = fsFstat(fd, { bigint: true });
+      if (!sameFile(afterFdStat, fdStat) || statNlinkBigInt(afterFdStat) === 0n) {
+        throw new SourceLostError("Antigravity transcript changed or was unlinked during history read");
+      }
+      this.assertBrainRootUnchanged(brainRoot, "during history read");
+      let afterSource: { path: string; stat: BigIntStats };
+      try {
+        afterSource = checkedSource(session.sourceLocation, brainRoot?.path, this.fsOps);
+      } catch (err) {
+        if (err instanceof SourceLostError) throw err;
+        throw new SourceLostError(
+          err instanceof Error
+            ? `Antigravity transcript changed during history read: ${err.message}`
+            : "Antigravity transcript changed during history read",
+        );
+      }
+      if (afterSource.path !== path || !sameFile(afterSource.stat, fdStat)) {
+        throw new SourceLostError("Antigravity transcript changed during history read");
+      }
+      assertPinnedIdentity(afterSource.stat, session);
+      this.assertBrainRootUnchanged(brainRoot, "after history read");
     } finally {
       fsClose(fd);
     }

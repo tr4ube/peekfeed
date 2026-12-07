@@ -218,6 +218,25 @@ export function computeHistoryObservedFingerprint(
   return computeByteFingerprint(raw, 0, raw.length);
 }
 
+function readFdFully(
+  fd: number,
+  buffer: Buffer,
+  length: number,
+  position: number,
+  fsReadSync: typeof readSync = readSync,
+): number {
+  let total = 0;
+  while (total < length) {
+    const toRead = length - total;
+    const n = fsReadSync(fd, buffer, total, toRead, position + total);
+    if (n <= 0) {
+      break;
+    }
+    total += Math.min(n, toRead);
+  }
+  return total;
+}
+
 function feedFdRangeToHashes(
   fd: number,
   hashes: readonly Hash[],
@@ -241,12 +260,13 @@ function feedFdRangeToHashes(
     if (n <= 0) {
       return false;
     }
-    const slice = buf.subarray(0, n);
+    const readCount = Math.min(n, toRead);
+    const slice = buf.subarray(0, readCount);
     for (const hash of hashes) {
       hash.update(slice);
     }
-    pos += n;
-    remaining -= n;
+    pos += readCount;
+    remaining -= readCount;
   }
   return true;
 }
@@ -690,7 +710,7 @@ export class JsonlFileTailer {
 
         const bytesToRead = fdSize - this.offset;
         const buffer = Buffer.alloc(bytesToRead);
-        const bytesRead = fsRead(this.fd!, buffer, 0, bytesToRead, this.offset);
+        const bytesRead = readFdFully(this.fd!, buffer, bytesToRead, this.offset, fsRead);
         if (bytesRead < bytesToRead && this.failOnShrink) {
           const afterReadStat = fsFstat(this.fd!, { bigint: true });
           if (statSizeNumber(afterReadStat) < Math.max(this.offset, this.observedSize)) {
@@ -861,8 +881,9 @@ export class JsonlFileTailer {
     this.stopped = true;
     this.pendingChunks = [];
     this.pendingBytes = 0;
-    this.prefixHash = undefined;
-    this.prefixHashedBytes = 0;
+    this.rangeHash = undefined;
+    this.rangeHashedBytes = 0;
+    this.rangeHashOffset = 0;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;
