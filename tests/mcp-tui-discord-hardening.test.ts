@@ -33,6 +33,7 @@ import {
   type ReadOnlyStreamClient,
 } from "../src/mcp/server.ts";
 import { DEFAULT_HOST_FILE } from "../src/server/host-meta.ts";
+import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
@@ -1530,19 +1531,30 @@ describe("CLI admission and watch hardening", () => {
 });
 
 describe("MCP JSON-RPC 2.0 id and params validation", () => {
-  const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir: tmpdir() });
+  async function withIsolatedWorkspace<T>(fn: (workspaceDir: string) => Promise<T>): Promise<T> {
+    const workspaceDir = mkdtempSync(resolve(tmpdir(), "peekfeed-mcp-empty-"));
+    try {
+      return await fn(workspaceDir);
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  }
+
   const badIds: unknown[] = [true, false, {}, [], Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
 
   for (const badId of badIds) {
     test(`rejects invalid JSON-RPC id (${String(badId)}) with -32600 and id null on both servers`, async () => {
-      const req = { jsonrpc: "2.0", id: badId, method: "ping" };
-      const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
-      const pubResp = await publisher.handle(req as never);
+      await withIsolatedWorkspace(async (workspaceDir) => {
+        const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir });
+        const req = { jsonrpc: "2.0", id: badId, method: "ping" };
+        const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+        const pubResp = await publisher.handle(req as never);
 
-      for (const resp of [roResp, pubResp]) {
-        expect(resp?.error?.code).toBe(-32600);
-        expect(resp?.id).toBeNull();
-      }
+        for (const resp of [roResp, pubResp]) {
+          expect(resp?.error?.code).toBe(-32600);
+          expect(resp?.id).toBeNull();
+        }
+      });
     });
   }
 
@@ -1550,15 +1562,18 @@ describe("MCP JSON-RPC 2.0 id and params validation", () => {
 
   for (const params of badParams) {
     test(`rejects non-object tools/call params (${JSON.stringify(params)}) with -32602`, async () => {
-      const req = { jsonrpc: "2.0", id: 10, method: "tools/call", params };
-      const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
-      const pubResp = await publisher.handle(req as never);
+      await withIsolatedWorkspace(async (workspaceDir) => {
+        const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir });
+        const req = { jsonrpc: "2.0", id: 10, method: "tools/call", params };
+        const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+        const pubResp = await publisher.handle(req as never);
 
-      for (const resp of [roResp, pubResp]) {
-        expect(resp?.id).toBe(10);
-        expect(resp?.error?.code).toBe(-32602);
-        expect(resp?.error?.message).toBe("Invalid params");
-      }
+        for (const resp of [roResp, pubResp]) {
+          expect(resp?.id).toBe(10);
+          expect(resp?.error?.code).toBe(-32602);
+          expect(resp?.error?.message).toBe("Invalid params");
+        }
+      });
     });
   }
 
@@ -1566,105 +1581,114 @@ describe("MCP JSON-RPC 2.0 id and params validation", () => {
 
   for (const args of badArguments) {
     test(`rejects non-object tools/call arguments (${JSON.stringify(args)}) with -32602`, async () => {
-      const roReq = {
-        jsonrpc: "2.0",
-        id: "req-ro",
-        method: "tools/call",
-        params: { name: "peek_status", arguments: args },
-      };
-      const pubReq = {
-        jsonrpc: "2.0",
-        id: "req-pub",
-        method: "tools/call",
-        params: { name: "peek_publish_status", arguments: args },
-      };
+      await withIsolatedWorkspace(async (workspaceDir) => {
+        const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir });
+        const roReq = {
+          jsonrpc: "2.0",
+          id: "req-ro",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: args },
+        };
+        const pubReq = {
+          jsonrpc: "2.0",
+          id: "req-pub",
+          method: "tools/call",
+          params: { name: "peek_publish_status", arguments: args },
+        };
 
-      const roResp = await handleMcpJsonRpcRequest(roReq as never, dummyClient);
-      const pubResp = await publisher.handle(pubReq as never);
+        const roResp = await handleMcpJsonRpcRequest(roReq as never, dummyClient);
+        const pubResp = await publisher.handle(pubReq as never);
 
-      expect(roResp?.id).toBe("req-ro");
-      expect(roResp?.error?.code).toBe(-32602);
-      expect(roResp?.error?.message).toBe("Invalid params");
+        expect(roResp?.id).toBe("req-ro");
+        expect(roResp?.error?.code).toBe(-32602);
+        expect(roResp?.error?.message).toBe("Invalid params");
 
-      expect(pubResp?.id).toBe("req-pub");
-      expect(pubResp?.error?.code).toBe(-32602);
-      expect(pubResp?.error?.message).toBe("Invalid params");
+        expect(pubResp?.id).toBe("req-pub");
+        expect(pubResp?.error?.code).toBe(-32602);
+        expect(pubResp?.error?.message).toBe("Invalid params");
+      });
     });
   }
 
   test("accepts valid id types and omitted arguments on tools/call", async () => {
-    const roResp = await handleMcpJsonRpcRequest(
-      { jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "peek_status" } },
-      dummyClient,
-    );
-    expect(roResp?.id).toBe(0);
-    expect(roResp?.error).toBeUndefined();
-    expect((roResp?.result as { isError?: boolean })?.isError).toBe(false);
+    await withIsolatedWorkspace(async (workspaceDir) => {
+      const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir });
+      const roResp = await handleMcpJsonRpcRequest(
+        { jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "peek_status" } },
+        dummyClient,
+      );
+      expect(roResp?.id).toBe(0);
+      expect(roResp?.error).toBeUndefined();
+      expect((roResp?.result as { isError?: boolean })?.isError).toBe(false);
 
-    const pubResp = await publisher.handle({
-      jsonrpc: "2.0",
-      id: null,
-      method: "tools/call",
-      params: { name: "peek_publish_status" },
+      const pubResp = await publisher.handle({
+        jsonrpc: "2.0",
+        id: null,
+        method: "tools/call",
+        params: { name: "peek_publish_status" },
+      });
+      expect(pubResp?.id).toBeNull();
+      expect(pubResp?.error).toBeUndefined();
+      expect((pubResp?.result as { isError?: boolean })?.isError).toBe(false);
     });
-    expect(pubResp?.id).toBeNull();
-    expect(pubResp?.error).toBeUndefined();
-    expect((pubResp?.result as { isError?: boolean })?.isError).toBe(false);
   });
 
   test("suppresses ALL responses for JSON-RPC notifications (ping, tools/list, tools/call valid and invalid) on both servers and stdio", async () => {
-    const notifications: Record<string, unknown>[] = [
-      { jsonrpc: "2.0", method: "initialize", params: {} },
-      { jsonrpc: "2.0", method: "ping" },
-      { jsonrpc: "2.0", method: "tools/list" },
-      { jsonrpc: "2.0", method: "tools/call", params: { name: "peek_status", arguments: {} } },
-      { jsonrpc: "2.0", method: "tools/call", params: { name: "peek_publish_status", arguments: {} } },
-      { jsonrpc: "2.0", method: "tools/call", params: "not-an-object" },
-      { jsonrpc: "2.0", method: "tools/call", params: { name: "peek_status", arguments: ["bad"] } },
-      { jsonrpc: "2.0", method: "tools/call", params: { name: "peek_publish_status", arguments: 123 } },
-      { jsonrpc: "2.0", method: "tools/call", params: { name: "unknown_tool", arguments: {} } },
-      { jsonrpc: "2.0", method: "unknown/method" },
-    ];
+    await withIsolatedWorkspace(async (workspaceDir) => {
+      const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir });
+      const notifications: Record<string, unknown>[] = [
+        { jsonrpc: "2.0", method: "initialize", params: {} },
+        { jsonrpc: "2.0", method: "ping" },
+        { jsonrpc: "2.0", method: "tools/list" },
+        { jsonrpc: "2.0", method: "tools/call", params: { name: "peek_status", arguments: {} } },
+        { jsonrpc: "2.0", method: "tools/call", params: { name: "peek_publish_status", arguments: {} } },
+        { jsonrpc: "2.0", method: "tools/call", params: "not-an-object" },
+        { jsonrpc: "2.0", method: "tools/call", params: { name: "peek_status", arguments: ["bad"] } },
+        { jsonrpc: "2.0", method: "tools/call", params: { name: "peek_publish_status", arguments: 123 } },
+        { jsonrpc: "2.0", method: "tools/call", params: { name: "unknown_tool", arguments: {} } },
+        { jsonrpc: "2.0", method: "unknown/method" },
+      ];
 
-    for (const notif of notifications) {
-      expect(await handleMcpJsonRpcRequest(notif as never, dummyClient)).toBeNull();
-      expect(await publisher.handle(notif as never)).toBeNull();
-    }
+      for (const notif of notifications) {
+        expect(await handleMcpJsonRpcRequest(notif as never, dummyClient)).toBeNull();
+        expect(await publisher.handle(notif as never)).toBeNull();
+      }
 
-    // Verify over stdio that none of the notifications emit any stdout line, while a subsequent
-    // request with an id receives its normal response.
-    const stdioPayload =
-      [
-        ...notifications.map((n) => JSON.stringify(n)),
-        JSON.stringify({ jsonrpc: "2.0", id: "sentinel", method: "ping" }),
-      ].join("\n") + "\n";
+      // Verify over stdio that none of the notifications emit any stdout line, while a subsequent
+      // request with an id receives its normal response.
+      const stdioPayload =
+        [
+          ...notifications.map((n) => JSON.stringify(n)),
+          JSON.stringify({ jsonrpc: "2.0", id: "sentinel", method: "ping" }),
+        ].join("\n") + "\n";
 
-    async function collectStdioResponses(
-      serve: (input: PassThrough, output: PassThrough) => { close: () => void },
-    ): Promise<Record<string, unknown>[]> {
-      const input = new PassThrough();
-      const output = new PassThrough();
-      let buf = "";
-      output.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-      });
-      const handle = serve(input, output);
-      input.write(stdioPayload);
-      await new Promise((r) => setTimeout(r, 80));
-      handle.close();
-      return buf
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as Record<string, unknown>);
-    }
+      async function collectStdioResponses(
+        serve: (input: PassThrough, output: PassThrough) => { close: () => void },
+      ): Promise<Record<string, unknown>[]> {
+        const input = new PassThrough();
+        const output = new PassThrough();
+        let buf = "";
+        output.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+        });
+        const handle = serve(input, output);
+        input.write(stdioPayload);
+        await new Promise((r) => setTimeout(r, 80));
+        handle.close();
+        return buf
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+      }
 
-    const roStdio = await collectStdioResponses((i, o) => serveMcpOverStdio(dummyClient, i, o));
-    expect(roStdio).toEqual([{ jsonrpc: "2.0", id: "sentinel", result: {} }]);
+      const roStdio = await collectStdioResponses((i, o) => serveMcpOverStdio(dummyClient, i, o));
+      expect(roStdio).toEqual([{ jsonrpc: "2.0", id: "sentinel", result: {} }]);
 
-    const pubStdio = await collectStdioResponses((i, o) =>
-      servePublisherMcpOverStdio({ env: {}, workspaceDir: tmpdir() }, i, o),
-    );
-    expect(pubStdio).toEqual([{ jsonrpc: "2.0", id: "sentinel", result: {} }]);
+      const pubStdio = await collectStdioResponses((i, o) =>
+        servePublisherMcpOverStdio({ env: {}, workspaceDir }, i, o),
+      );
+      expect(pubStdio).toEqual([{ jsonrpc: "2.0", id: "sentinel", result: {} }]);
+    });
   });
 });
 
@@ -2697,7 +2721,22 @@ describe("watch scrubbing, seq bounds, guest context URLs, and publisher status 
         try {
           const deadline = Date.now() + 8_000;
           while (Date.now() < deadline) {
-            const { value, done } = await reader.read();
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0) break;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const timeoutPromise = new Promise<{ timeout: true }>((resolveTimeout) => {
+              timer = setTimeout(() => resolveTimeout({ timeout: true }), remainingMs);
+            });
+            const outcome = await Promise.race([
+              reader.read().then((res) => ({ timeout: false as const, res })),
+              timeoutPromise,
+            ]).finally(() => {
+              if (timer !== undefined) clearTimeout(timer);
+            });
+            if (outcome.timeout) {
+              throw new Error(`Timed out waiting for first line from peekfeed ${args.join(" ")}`);
+            }
+            const { value, done } = outcome.res;
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             const nl = buffer.indexOf("\n");
@@ -2707,9 +2746,14 @@ describe("watch scrubbing, seq bounds, guest context URLs, and publisher status 
           }
           return buffer;
         } finally {
-          reader.releaseLock();
           proc.kill();
           await proc.exited;
+          await reader.cancel().catch(() => {});
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore if lock already released
+          }
         }
       };
 
@@ -2997,6 +3041,703 @@ describe("watch scrubbing, seq bounds, guest context URLs, and publisher status 
       expect(strGoalRes.structuredContent?.currentGoal).toBe("Goal echoing [REDACTED]");
       expect(strGoalRes.content?.[0]?.text).not.toContain(hostToken);
       expect(strGoalRes.content?.[0]?.text).not.toContain("\n  ");
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe("PR #28 Astra re-review regression tests", () => {
+  test("scrubs guest bearer tokens split by DEL (\\x7f) in both watch events and approval-denial reasons", async () => {
+    const guestToken = "DUMMY_SPLIT_DEL_BEARER_TOKEN_42";
+    const splitToken = `${guestToken.slice(0, 12)}\x7f${guestToken.slice(12)}`;
+
+    // 1. Direct formatWatchEventLine scrubbing after terminal sanitization.
+    const watchScrubber = createTokenScrubber(guestToken);
+    const delEvent = {
+      seq: 1,
+      id: "evt-del-1",
+      ts: 1_700_000_000_001,
+      kind: "goal_update",
+      payload: { goal: `Split secret: ${splitToken}` },
+    };
+    const formattedLine = formatWatchEventLine(delEvent, watchScrubber);
+    expect(formattedLine).toContain("[REDACTED:TOKEN]");
+    expect(formattedLine).not.toContain(guestToken);
+    expect(formattedLine).not.toContain("\x7f");
+
+    // 2. Approval-denial reason with DEL-split token in knockAndWaitForApproval.
+    let mode: "deny" | "watch" = "deny";
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (url.pathname === "/api/knock") {
+        res.end(
+          JSON.stringify({
+            guestId: "g-del-1",
+            guestToken,
+            state: mode === "deny" ? "pending" : "approved",
+          }),
+        );
+        return;
+      }
+      if (url.pathname === "/api/knock/g-del-1/status") {
+        res.end(
+          JSON.stringify({
+            state: "denied",
+            streamState: "active",
+            reason: `Denied for ${splitToken}`,
+          }),
+        );
+        return;
+      }
+      if (url.pathname === "/api/stream/events") {
+        res.end(
+          JSON.stringify({
+            events: [delEvent],
+            nextCursor: 1,
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      let deniedErr: Error | undefined;
+      try {
+        await knockAndWaitForApproval(baseUrl, "Guest", "cli", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        });
+      } catch (err) {
+        deniedErr = err as Error;
+      }
+      expect(deniedErr).toBeDefined();
+      expect(deniedErr?.message).toContain("Access denied:");
+      expect(deniedErr?.message).toContain("[REDACTED]");
+      expect(deniedErr?.message).not.toContain(guestToken);
+      expect(deniedErr?.message).not.toContain("\x7f");
+
+      // 3. End-to-end plain-text CLI `watch` scrubs DEL-split bearer token after sanitization.
+      mode = "watch";
+      const proc = Bun.spawn(["bun", "run", "src/cli.ts", "watch", baseUrl], {
+        cwd: resolve(import.meta.dir, ".."),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      try {
+        const deadline = Date.now() + 8_000;
+        while (Date.now() < deadline) {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) break;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeoutPromise = new Promise<{ timeout: true }>((resolveTimeout) => {
+            timer = setTimeout(() => resolveTimeout({ timeout: true }), remainingMs);
+          });
+          const outcome = await Promise.race([
+            reader.read().then((res) => ({ timeout: false as const, res })),
+            timeoutPromise,
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
+          if (outcome.timeout) {
+            throw new Error("Timed out waiting for plain-text watch output");
+          }
+          const { value, done } = outcome.res;
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          if (buffer.includes("\n")) break;
+        }
+      } finally {
+        proc.kill();
+        await proc.exited;
+        await reader.cancel().catch(() => {});
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+      const firstLine = buffer.split("\n")[0] ?? "";
+      expect(firstLine).toContain("[REDACTED:TOKEN]");
+      expect(firstLine).not.toContain(guestToken);
+      expect(firstLine).not.toContain("\x7f");
+    } finally {
+      await close();
+    }
+  });
+
+  test("guest page routes all runtime fetch, EventSource, and attachment URLs through mount path and query params", async () => {
+    const shareUrl = "https://tunnel.example.test/share?route=eu1";
+    const guestHtml = renderGuestUiHtml({ shareUrl });
+    const scriptMatches = Array.from(guestHtml.matchAll(/<script>([\s\S]*?)<\/script>/g));
+    expect(scriptMatches.length).toBeGreaterThan(0);
+    const scriptBody = scriptMatches[0]![1]!;
+
+    const runGuestRuntime = async (opts: {
+      pageHref: string;
+      advertisedShareUrl: string;
+      admissionMode: "auto" | "manual";
+    }) => {
+      const fetchUrls: string[] = [];
+      const sseUrls: string[] = [];
+      const createdImages: Array<{ src: string; alt: string; style: Record<string, string> }> = [];
+      const activeIntervals: Array<ReturnType<typeof setInterval>> = [];
+      const activeTimeouts: Array<ReturnType<typeof setTimeout>> = [];
+
+      const makeElement = (id = "") => {
+        const listeners: Record<string, Array<(e?: unknown) => void>> = {};
+        const classes = new Set<string>();
+        const attrs = new Map<string, string>();
+        let htmlContent = "";
+        const el: Record<string, unknown> = {
+          id,
+          textContent: "",
+          value: "Guest",
+          title: "",
+          disabled: false,
+          dataset: {} as Record<string, string>,
+          style: {} as Record<string, string>,
+          className: "",
+          classList: {
+            add: (c: string) => classes.add(c),
+            remove: (c: string) => classes.delete(c),
+            toggle: (c: string, force?: boolean) => {
+              if (force === undefined) {
+                if (classes.has(c)) classes.delete(c);
+                else classes.add(c);
+              } else if (force) {
+                classes.add(c);
+              } else {
+                classes.delete(c);
+              }
+            },
+            contains: (c: string) => classes.has(c),
+          },
+          get innerHTML() {
+            return htmlContent;
+          },
+          set innerHTML(val: string) {
+            htmlContent = String(val);
+          },
+          setAttribute: (k: string, v: string) => attrs.set(k, v),
+          getAttribute: (k: string) => attrs.get(k) ?? null,
+          addEventListener: (ev: string, fn: (e?: unknown) => void) => {
+            (listeners[ev] ??= []).push(fn);
+          },
+          dispatchClick: () => {
+            for (const fn of listeners.click ?? []) fn({ currentTarget: el, target: el });
+          },
+          querySelector: () => null,
+          querySelectorAll: (selector: string) => {
+            if (selector === "[data-img-slot]") {
+              const slots: Array<Record<string, unknown>> = [];
+              const re = /data-img-slot="([^"]+)"/g;
+              let m: RegExpExecArray | null;
+              while ((m = re.exec(htmlContent)) !== null) {
+                const slotVal = m[1]!;
+                slots.push({
+                  getAttribute: (attr: string) => (attr === "data-img-slot" ? slotVal : null),
+                  appendChild: () => {},
+                });
+              }
+              return slots;
+            }
+            return [];
+          },
+          appendChild: () => {},
+          focus: () => {},
+        };
+        return el;
+      };
+
+      const elements = new Map<string, ReturnType<typeof makeElement>>();
+      const getEl = (id: string) => {
+        let el = elements.get(id);
+        if (!el) {
+          el = makeElement(id);
+          elements.set(id, el);
+        }
+        return el;
+      };
+
+      const fakeLocation = new URL(opts.pageHref);
+      const fakeDocument = {
+        body: { dataset: { shareUrl: opts.advertisedShareUrl } },
+        documentElement: { scrollHeight: 400 },
+        visibilityState: "visible",
+        getElementById: getEl,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        createElement: (tag: string) => {
+          if (tag === "img") {
+            const img = { src: "", alt: "", style: {} as Record<string, string> };
+            createdImages.push(img);
+            return img;
+          }
+          return makeElement();
+        },
+        createTreeWalker: () => ({ nextNode: () => null }),
+      };
+
+      const fakeWindow = {
+        location: fakeLocation,
+        scrollY: 0,
+        innerHeight: 800,
+        scrollTo: () => {},
+        addEventListener: () => {},
+      };
+
+      const fakeFetch = async (input: string | URL) => {
+        const urlStr = String(input);
+        fetchUrls.push(urlStr);
+        const parsed = new URL(urlStr);
+        const path = parsed.pathname;
+        if (path.endsWith("/api/info")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              admissionMode: opts.admissionMode,
+              state: "active",
+              remainingMs: 60_000,
+            }),
+          };
+        }
+        if (path.endsWith("/api/knock")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              guestId: "g-rt-1",
+              guestToken: "DUMMY_RT_TOKEN",
+              state: opts.admissionMode === "auto" ? "approved" : "pending",
+            }),
+          };
+        }
+        if (path.endsWith("/api/knock/g-rt-1/status")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "approved",
+              streamState: "active",
+            }),
+          };
+        }
+        if (path.endsWith("/api/stream/status")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              streamId: "s-rt",
+              publisher: { kind: "claude" },
+              state: "active",
+              admissionMode: opts.admissionMode,
+              disclosure: { level: "activity_plus_chat" },
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              remainingMs: 60_000,
+              activeFiles: [],
+            }),
+          };
+        }
+        if (path.endsWith("/api/stream/events")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [
+                {
+                  seq: 1,
+                  id: "ev-att-1",
+                  ts: 1_700_000_000_001,
+                  kind: "chat",
+                  payload: {
+                    role: "assistant",
+                    text: "Screenshot attached",
+                    attachments: [
+                      {
+                        id: "att-1",
+                        name: "preview.png",
+                        mimeType: "image/png",
+                        kind: "image",
+                        shared: true,
+                        url: "/api/stream/attachments/att-1",
+                      },
+                    ],
+                  },
+                },
+              ],
+              nextCursor: 1,
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+
+      class FakeEventSource {
+        url: string;
+        constructor(url: string) {
+          this.url = String(url);
+          sseUrls.push(this.url);
+        }
+        addEventListener() {}
+        close() {}
+      }
+
+      const trackedSetInterval = (fn: () => void, ms?: number) => {
+        const id = setInterval(fn, ms);
+        activeIntervals.push(id);
+        return id;
+      };
+      const trackedSetTimeout = (fn: () => void, ms?: number) => {
+        const id = setTimeout(fn, ms);
+        activeTimeouts.push(id);
+        return id;
+      };
+
+      try {
+        const runner = new Function(
+          "window",
+          "location",
+          "document",
+          "fetch",
+          "EventSource",
+          "setInterval",
+          "clearInterval",
+          "setTimeout",
+          "clearTimeout",
+          "NodeFilter",
+          "Element",
+          `${scriptBody}\nreturn { buildGuestRuntimeUrl };`,
+        );
+        const exported = runner(
+          fakeWindow,
+          fakeLocation,
+          fakeDocument,
+          fakeFetch,
+          FakeEventSource,
+          trackedSetInterval,
+          clearInterval,
+          trackedSetTimeout,
+          clearTimeout,
+          { SHOW_TEXT: 4 },
+          class FakeElement {},
+        ) as {
+          buildGuestRuntimeUrl: (endpointPath: string, extraParams?: Record<string, string | number>) => string;
+        };
+
+        await new Promise((r) => setTimeout(r, 30));
+        if (opts.admissionMode === "manual") {
+          (getEl("btn-knock").dispatchClick as () => void)();
+          await new Promise((r) => setTimeout(r, 40));
+        }
+
+        return { fetchUrls, sseUrls, createdImages, buildGuestRuntimeUrl: exported.buildGuestRuntimeUrl };
+      } finally {
+        for (const id of activeIntervals) clearInterval(id);
+        for (const id of activeTimeouts) clearTimeout(id);
+      }
+    };
+
+    // 1. Auto mode at https://tunnel.example.test/share?route=eu1
+    const autoRun = await runGuestRuntime({
+      pageHref: shareUrl,
+      advertisedShareUrl: shareUrl,
+      admissionMode: "auto",
+    });
+    expect(autoRun.fetchUrls).toContain("https://tunnel.example.test/share/api/info?route=eu1");
+    expect(autoRun.fetchUrls).toContain("https://tunnel.example.test/share/api/knock?route=eu1");
+    expect(autoRun.fetchUrls).toContain("https://tunnel.example.test/share/api/stream/status?route=eu1");
+    expect(autoRun.fetchUrls).toContain(
+      "https://tunnel.example.test/share/api/stream/events?route=eu1&afterSeq=0&limit=500",
+    );
+    expect(autoRun.sseUrls).toEqual([
+      "https://tunnel.example.test/share/api/stream/sse?route=eu1&token=DUMMY_RT_TOKEN",
+    ]);
+    expect(autoRun.createdImages.map((img) => img.src)).toEqual([
+      "https://tunnel.example.test/share/api/stream/attachments/att-1?route=eu1&token=DUMMY_RT_TOKEN",
+    ]);
+
+    // 2. Manual mode also routes /api/knock/<id>/status through /share?route=eu1
+    const manualRun = await runGuestRuntime({
+      pageHref: "https://tunnel.example.test/share/guest?route=eu1",
+      advertisedShareUrl: shareUrl,
+      admissionMode: "manual",
+    });
+    expect(manualRun.fetchUrls).toContain("https://tunnel.example.test/share/api/info?route=eu1");
+    expect(manualRun.fetchUrls).toContain("https://tunnel.example.test/share/api/knock?route=eu1");
+    expect(manualRun.fetchUrls).toContain(
+      "https://tunnel.example.test/share/api/knock/g-rt-1/status?route=eu1",
+    );
+    expect(manualRun.fetchUrls).toContain("https://tunnel.example.test/share/api/stream/status?route=eu1");
+    expect(manualRun.sseUrls).toEqual([
+      "https://tunnel.example.test/share/api/stream/sse?route=eu1&token=DUMMY_RT_TOKEN",
+    ]);
+
+    // 3. When advertised mount itself is /guest (or /live), do NOT strip it; endpoint params take precedence.
+    const guestMountRun = await runGuestRuntime({
+      pageHref: "https://tunnel.example.test/guest?route=eu1&token=stale",
+      advertisedShareUrl: "https://tunnel.example.test/guest?route=eu1",
+      admissionMode: "auto",
+    });
+    expect(guestMountRun.fetchUrls).toContain(
+      "https://tunnel.example.test/guest/api/info?route=eu1&token=stale",
+    );
+    expect(guestMountRun.sseUrls).toEqual([
+      "https://tunnel.example.test/guest/api/stream/sse?route=eu1&token=DUMMY_RT_TOKEN",
+    ]);
+  });
+
+  test("guest page POSIX single-quotes share URLs and tokens in copyable shell commands", () => {
+    const shareUrl = "https://tunnel.example.test/share?route=eu1&v=2";
+    const guestHtml = renderGuestUiHtml({ shareUrl });
+    const scriptBody = Array.from(guestHtml.matchAll(/<script>([\s\S]*?)<\/script>/g))[0]![1]!;
+    const fnStart = scriptBody.indexOf("function buildGuestShareEndpointUrl(");
+    const fnEnd = scriptBody.indexOf('document.getElementById("btn-copy-agent")', fnStart);
+    const extracted = scriptBody.slice(fnStart, fnEnd);
+
+    const elements: Record<string, { textContent: string }> = {
+      "agent-prompt-text": { textContent: "" },
+      "qr-url": { textContent: "" },
+      "mcp-cmd-text": { textContent: "" },
+    };
+    const fakeDocument = {
+      body: { dataset: { shareUrl } },
+      getElementById: (id: string) => elements[id] ?? { textContent: "" },
+      querySelectorAll: () => [],
+    };
+    const fakeLocation = { origin: "https://tunnel.example.test" };
+
+    const harness = new Function(
+      "document",
+      "location",
+      `
+      const baseUrl = "${shareUrl}";
+      let streamState = "active";
+      let admissionMode = "manual";
+      let guestToken = "tok'en&1";
+      let activeTab = "claude";
+      ${extracted}
+      return {
+        setTab(tab) { activeTab = tab; },
+        buildGuestAgentCopyText,
+        updateAgentSheet,
+      };
+      `,
+    )(fakeDocument, fakeLocation) as {
+      setTab: (tab: string) => void;
+      buildGuestAgentCopyText: () => string;
+      updateAgentSheet: () => void;
+    };
+
+    expect(harness.buildGuestAgentCopyText()).toBe(
+      "bun run src/cli.ts mcp 'https://tunnel.example.test/share?route=eu1&v=2'",
+    );
+
+    harness.setTab("claude");
+    harness.updateAgentSheet();
+    expect(elements["mcp-cmd-text"]!.textContent).toBe(
+      "claude mcp add peekfeed -- bun run src/cli.ts mcp 'https://tunnel.example.test/share?route=eu1&v=2' --token 'tok'\\''en&1'",
+    );
+
+    harness.setTab("codex");
+    harness.updateAgentSheet();
+    expect(elements["mcp-cmd-text"]!.textContent).toBe(
+      "codex mcp add peekfeed -- bun run src/cli.ts mcp 'https://tunnel.example.test/share?route=eu1&v=2' --token 'tok'\\''en&1'",
+    );
+
+    harness.setTab("cli");
+    harness.updateAgentSheet();
+    expect(elements["mcp-cmd-text"]!.textContent).toBe(
+      "bun run src/cli.ts watch 'https://tunnel.example.test/share?route=eu1&v=2' --json",
+    );
+  });
+
+  test("setPublicBaseUrl strips trailing slashes only from pathname while preserving query string verbatim", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Query Trailing Slash Test",
+    });
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    sidecar.setPublicBaseUrl("https://tunnel.example.test/share/?route=team/");
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test/share?route=team/");
+
+    sidecar.setPublicBaseUrl("https://tunnel.example.test///");
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test");
+
+    sidecar.setPublicBaseUrl("https://tunnel.example.test/?route=team/");
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test/?route=team/");
+
+    const sidecarCtor = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      publicBaseUrl: "https://tunnel.example.test/share/?route=team/",
+    });
+    expect(sidecarCtor.shareUrl).toBe("https://tunnel.example.test/share?route=team/");
+  });
+
+  test("standalone share rejects invalid tunnel URL before writing host.json and terminates detached tunnel", async () => {
+    const workDir = mkdtempSync(resolve(tmpdir(), "peekfeed-bad-tunnel-"));
+    const pidFile = join(workDir, "tunnel.pid");
+    const fakeTunnelScript = join(workDir, "fake-tunnel.ts");
+    writeFileSync(
+      fakeTunnelScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        "writeFileSync(process.argv[2]!, String(process.pid));",
+        'console.log("https://bad..example.com");',
+        "setInterval(() => {}, 10_000);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    let tunnelPid: number | undefined;
+    try {
+      const cliPath = resolve(import.meta.dir, "../src/cli.ts");
+      const tunnelCmd = `bun run '${fakeTunnelScript}' '${pidFile}' {port}`;
+      const proc = Bun.spawn(
+        ["bun", "run", cliPath, "share", "--demo", "--no-tui", "--json", "--tunnel-cmd", tunnelCmd],
+        {
+          cwd: workDir,
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const exitCode = await Promise.race([
+        proc.exited,
+        new Promise<number>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            proc.kill();
+            reject(new Error("CLI share hung after invalid tunnel URL"));
+          }, 10_000);
+        }),
+      ]).finally(() => {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+      });
+
+      const stderrText = await new Response(proc.stderr).text();
+      expect(exitCode).not.toBe(0);
+      expect(stderrText).toMatch(/valid hostname/i);
+      expect(existsSync(join(workDir, DEFAULT_HOST_FILE))).toBe(false);
+
+      expect(existsSync(pidFile)).toBe(true);
+      tunnelPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(Number.isSafeInteger(tunnelPid) && tunnelPid > 0).toBe(true);
+
+      // Verify the detached tunnel child process was terminated cleanly.
+      const waitDeadUntil = Date.now() + 2_000;
+      let stillAlive = true;
+      while (Date.now() < waitDeadUntil) {
+        try {
+          process.kill(tunnelPid, 0);
+          await new Promise((r) => setTimeout(r, 50));
+        } catch {
+          stillAlive = false;
+          break;
+        }
+      }
+      expect(stillAlive).toBe(false);
+    } finally {
+      if (tunnelPid) {
+        try {
+          process.kill(tunnelPid, "SIGKILL");
+        } catch {
+          // already terminated
+        }
+      }
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects negative and fractional count/remainingMs values in both publisher and guest MCP status parsers", async () => {
+    const hostToken = "DUMMY_NUM_VAL_HOST_TOKEN";
+    const guestToken = "DUMMY_NUM_VAL_GUEST_TOKEN";
+    let pubPayload = "";
+    let guestPayload = "";
+
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (url.pathname === "/api/host/state") {
+        res.end(pubPayload);
+        return;
+      }
+      if (url.pathname === "/api/stream/status") {
+        res.end(guestPayload);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const pubServer = new PeekfeedPublisherMcpServer({ localUrl: baseUrl, hostToken, env: {} });
+      const badPubStatuses = [
+        { state: "active", viewerCount: 1.5, remainingMs: 1000 },
+        { state: "active", viewerCount: -1, remainingMs: 1000 },
+        { state: "active", viewerCount: Number.MAX_SAFE_INTEGER + 1, remainingMs: 1000 },
+        { state: "active", viewerCount: 1, remainingMs: -1 },
+        { state: "active", viewerCount: 1, remainingMs: -0.5 },
+      ];
+      for (const [idx, status] of badPubStatuses.entries()) {
+        pubPayload = JSON.stringify({ shareUrl: "https://live.example.test", status });
+        const resp = await pubServer.handle({
+          jsonrpc: "2.0",
+          id: `pub-num-${idx}`,
+          method: "tools/call",
+          params: { name: "peek_publish_status", arguments: {} },
+        });
+        const result = resp?.result as { isError?: boolean; content?: Array<{ text: string }> };
+        expect(result.isError).toBe(true);
+        expect(result.content?.[0]?.text).toMatch(/Invalid status response/i);
+      }
+
+      const guestClient = new RemoteHttpStreamClient(baseUrl, guestToken);
+      const badGuestSnapshots = [
+        { ...VALID_STATUS_SNAPSHOT, viewerCount: -1 },
+        { ...VALID_STATUS_SNAPSHOT, viewerCount: 1.5 },
+        { ...VALID_STATUS_SNAPSHOT, viewerCount: Number.MAX_SAFE_INTEGER + 1 },
+        { ...VALID_STATUS_SNAPSHOT, pendingKnockCount: -1 },
+        { ...VALID_STATUS_SNAPSHOT, pendingKnockCount: 0.5 },
+        { ...VALID_STATUS_SNAPSHOT, remainingMs: -1 },
+        { ...VALID_STATUS_SNAPSHOT, remainingMs: -0.25 },
+      ];
+      for (const bad of badGuestSnapshots) {
+        guestPayload = JSON.stringify(bad);
+        await expect(guestClient.getStatus()).rejects.toThrow(/Invalid JSON response/i);
+      }
+
+      // Valid zero boundaries succeed on both parsers.
+      pubPayload = JSON.stringify({
+        shareUrl: "https://live.example.test",
+        status: { state: "active", viewerCount: 0, remainingMs: 0 },
+      });
+      const validPub = await pubServer.handle({
+        jsonrpc: "2.0",
+        id: "pub-num-ok",
+        method: "tools/call",
+        params: { name: "peek_publish_status", arguments: {} },
+      });
+      expect((validPub?.result as { isError?: boolean }).isError).toBe(false);
+
+      guestPayload = JSON.stringify({
+        ...VALID_STATUS_SNAPSHOT,
+        viewerCount: 0,
+        pendingKnockCount: 0,
+        remainingMs: 0,
+      });
+      const validGuest = await guestClient.getStatus();
+      expect(validGuest.viewerCount).toBe(0);
+      expect(validGuest.pendingKnockCount).toBe(0);
+      expect(validGuest.remainingMs).toBe(0);
     } finally {
       await close();
     }

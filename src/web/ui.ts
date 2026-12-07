@@ -2897,7 +2897,19 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
   <script>
 ${BROWSER_MARKDOWN_SCRIPT}
 ${SHARED_VIEWER_JS}
-    const baseUrl = (document.body.dataset.shareUrl || location.origin).replace(/\\/+$/, "");
+    function normalizeShareBaseUrl(raw) {
+      const input = String(raw || location.origin);
+      try {
+        const parsed = new URL(input, location.origin);
+        const strippedPath = parsed.pathname.replace(/\\/+$/, "");
+        const pathPart = strippedPath || (parsed.search || parsed.hash ? "/" : "");
+        return parsed.origin + pathPart + parsed.search + parsed.hash;
+      } catch {
+        return input.replace(/\\/+$/, "");
+      }
+    }
+
+    const baseUrl = normalizeShareBaseUrl(document.body.dataset.shareUrl || location.origin);
     let guestId = null;
     let guestToken = null;
     let admissionMode = "manual";
@@ -3095,6 +3107,64 @@ ${SHARED_VIEWER_JS}
       updateTtlDisplay();
     }
 
+    function getAdvertisedMountPath() {
+      const rawAdvertised = document.body && document.body.dataset ? document.body.dataset.shareUrl : "";
+      if (!rawAdvertised) return "";
+      try {
+        return new URL(rawAdvertised, location.origin).pathname.replace(/\\/+$/, "");
+      } catch {
+        return "";
+      }
+    }
+
+    function buildGuestRuntimeUrl(endpointPath, extraParams) {
+      const runtimeHref =
+        typeof window !== "undefined" && window.location && window.location.href
+          ? window.location.href
+          : (location.href || location.origin);
+      const u = new URL(runtimeHref);
+      let mountPath = u.pathname.replace(/\\/+$/, "");
+      const advertisedMount = getAdvertisedMountPath();
+      if (
+        mountPath &&
+        mountPath !== advertisedMount &&
+        (mountPath === "/guest" ||
+          mountPath === "/live" ||
+          mountPath.endsWith("/guest") ||
+          mountPath.endsWith("/live"))
+      ) {
+        mountPath = mountPath.replace(/\\/(?:guest|live)$/, "");
+      }
+      const rawEndpoint = String(endpointPath || "");
+      const normalizedEndpoint = rawEndpoint.startsWith("/") ? rawEndpoint : "/" + rawEndpoint;
+      const safeEndpoint = "/" + normalizedEndpoint.replace(/^\\/+/, "");
+      const parsedEndpoint = new URL(safeEndpoint, "http://peekfeed.invalid");
+      const target = new URL(u.origin);
+      target.pathname = mountPath + parsedEndpoint.pathname;
+      u.searchParams.forEach((v, k) => {
+        target.searchParams.append(k, v);
+      });
+      const epKeys = new Set();
+      parsedEndpoint.searchParams.forEach((_v, k) => {
+        epKeys.add(k);
+      });
+      epKeys.forEach((k) => {
+        target.searchParams.delete(k);
+        parsedEndpoint.searchParams.getAll(k).forEach((v) => {
+          target.searchParams.append(k, v);
+        });
+      });
+      if (extraParams) {
+        for (const [k, v] of Object.entries(extraParams)) {
+          if (v !== undefined && v !== null) {
+            target.searchParams.set(k, String(v));
+          }
+        }
+      }
+      target.hash = "";
+      return target.toString();
+    }
+
     function buildGuestShareEndpointUrl(endpointPath, extraParams) {
       const cleanEndpoint = endpointPath.startsWith("/") ? endpointPath : "/" + endpointPath;
       const rawBase = document.body.dataset.shareUrl || location.origin;
@@ -3125,12 +3195,16 @@ ${SHARED_VIEWER_JS}
       }
     }
 
+    function shellQuote(arg) {
+      return "'" + String(arg).replace(/'/g, "'\\\\''") + "'";
+    }
+
     function buildGuestAgentCopyText() {
       if (streamState !== "active") return "";
       if (admissionMode === "auto") {
         return "この共有セッションを読んで今の作業状況を教えて: " + buildGuestShareEndpointUrl("/context.md");
       }
-      return "bun run src/cli.ts mcp " + baseUrl;
+      return "bun run src/cli.ts mcp " + shellQuote(baseUrl);
     }
 
     function updateAgentSheet() {
@@ -3141,12 +3215,13 @@ ${SHARED_VIEWER_JS}
         "この共有セッションを読んで今の作業状況を教えて: " + ctxUrl;
       document.getElementById("qr-url").textContent = baseUrl;
 
-      const tokenFlag = guestToken ? " --token " + guestToken : "";
+      const quotedBaseUrl = shellQuote(baseUrl);
+      const tokenFlag = guestToken ? " --token " + shellQuote(guestToken) : "";
       const cmds = {
-        claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
-        codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
+        claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
+        codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
         cursor: "POST " + buildGuestShareEndpointUrl("/mcp") + "\\nAuthorization: Bearer " + (guestToken || "<token>"),
-        cli: "bun run src/cli.ts watch " + baseUrl + " --json"
+        cli: "bun run src/cli.ts watch " + quotedBaseUrl + " --json"
       };
       document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];
       document.querySelectorAll(".mcp-tabs button").forEach((b) => {
@@ -3770,7 +3845,7 @@ ${SHARED_VIEWER_JS}
             if (pageTimeout.signal) fetchOpts.signal = pageTimeout.signal;
             const eventsRes = await pageTimeout.race(
               fetch(
-                "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+                buildGuestRuntimeUrl("/api/stream/events", { afterSeq: cursor, limit: pageLimit }),
                 fetchOpts,
               ),
             );
@@ -3993,7 +4068,9 @@ ${SHARED_VIEWER_JS}
         try {
           const statusFetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
           if (statusTimeout.signal) statusFetchOpts.signal = statusTimeout.signal;
-          statusRes = await statusTimeout.race(fetch("/api/stream/status", statusFetchOpts));
+          statusRes = await statusTimeout.race(
+            fetch(buildGuestRuntimeUrl("/api/stream/status"), statusFetchOpts),
+          );
           if (activeEpoch !== syncEpoch) return;
           if (statusRes.status === 403) {
             terminalAuthError = true;
@@ -4204,7 +4281,9 @@ ${SHARED_VIEWER_JS}
       try {
         const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
         if (statusTimeout.signal) fetchOpts.signal = statusTimeout.signal;
-        const res = await statusTimeout.race(fetch("/api/stream/status", fetchOpts));
+        const res = await statusTimeout.race(
+          fetch(buildGuestRuntimeUrl("/api/stream/status"), fetchOpts),
+        );
         if (res.status === 403) {
           const { code } = await statusTimeout.race(res.json());
           if (epoch !== syncEpoch || streamState !== "active") return;
@@ -4253,18 +4332,20 @@ ${SHARED_VIEWER_JS}
       if (!isSseStale()) return;
 
       const waitMs = opts && typeof opts.waitMs === "number" && opts.waitMs > 0 ? opts.waitMs : 0;
-      const waitParam = waitMs > 0 ? "&waitMs=" + encodeURIComponent(String(waitMs)) : "";
+      const pollParams = waitMs > 0
+        ? { afterSeq: getMaxSeq(), limit: 200, waitMs }
+        : { afterSeq: getMaxSeq(), limit: 200 };
       pollInFlight = true;
       const activeEpoch = syncEpoch;
       try {
         const res = await fetch(
-          "/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200" + waitParam,
+          buildGuestRuntimeUrl("/api/stream/events", pollParams),
           { headers: { "Authorization": "Bearer " + guestToken } },
         );
         if (activeEpoch !== syncEpoch) return;
         if (res.status === 403) {
           try {
-            const infoRes = await fetch("/api/info");
+            const infoRes = await fetch(buildGuestRuntimeUrl("/api/info"));
             if (activeEpoch !== syncEpoch) return;
             if (infoRes.ok) {
               const info = await infoRes.json();
@@ -4439,9 +4520,9 @@ ${SHARED_VIEWER_JS}
         const parts = String(slot.getAttribute("data-img-slot") || "").split(":");
         const ev = received[Number(parts[0])];
         const att = ev && ev.payload && ev.payload.attachments ? ev.payload.attachments[Number(parts[1])] : null;
-        if (!att || !att.url) return;
+        if (!att || !att.url || typeof att.url !== "string" || !att.url.startsWith("/") || att.url.startsWith("//")) return;
         const img = document.createElement("img");
-        img.src = att.url + "?token=" + encodeURIComponent(guestToken || "");
+        img.src = buildGuestRuntimeUrl(att.url, { token: guestToken || "" });
         img.alt = String(att.summary || att.name || "");
         img.style.maxWidth = "100%";
         img.style.borderRadius = "10px";
@@ -4478,7 +4559,7 @@ ${SHARED_VIEWER_JS}
     });
 
     async function sendKnock(name) {
-      const res = await fetch("/api/knock", {
+      const res = await fetch(buildGuestRuntimeUrl("/api/knock"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ guestName: name || "Guest", agentName: "Web Viewer" }),
@@ -4504,7 +4585,7 @@ ${SHARED_VIEWER_JS}
     });
 
     async function pollApproval() {
-      const res = await fetch("/api/knock/" + encodeURIComponent(guestId) + "/status", {
+      const res = await fetch(buildGuestRuntimeUrl("/api/knock/" + encodeURIComponent(guestId) + "/status"), {
         headers: { "Authorization": "Bearer " + guestToken },
       });
       if (!res.ok) return;
@@ -4563,7 +4644,7 @@ ${SHARED_VIEWER_JS}
       }
       if (streamState !== "active" || !guestToken) return;
       sseOpenedAt = Date.now();
-      const es = new EventSource("/api/stream/sse?token=" + encodeURIComponent(guestToken));
+      const es = new EventSource(buildGuestRuntimeUrl("/api/stream/sse", { token: guestToken }));
       activeEventSource = es;
       let sseConnectionRevision = null;
 
@@ -4746,7 +4827,7 @@ ${SHARED_VIEWER_JS}
 
     async function boot() {
       try {
-        const res = await fetch("/api/info");
+        const res = await fetch(buildGuestRuntimeUrl("/api/info"));
         if (res.ok) {
           const info = await res.json();
           admissionMode = info.admissionMode || "manual";

@@ -547,14 +547,16 @@ export class PeekfeedPublisherMcpServer {
     if (
       rawStatus.viewerCount !== undefined &&
       (typeof rawStatus.viewerCount !== "number" ||
-        !Number.isFinite(rawStatus.viewerCount) ||
+        !Number.isSafeInteger(rawStatus.viewerCount) ||
         rawStatus.viewerCount < 0)
     ) {
       throw new Error("Invalid status response from peekfeed host");
     }
     if (
       rawStatus.remainingMs !== undefined &&
-      (typeof rawStatus.remainingMs !== "number" || !Number.isFinite(rawStatus.remainingMs))
+      (typeof rawStatus.remainingMs !== "number" ||
+        !Number.isFinite(rawStatus.remainingMs) ||
+        rawStatus.remainingMs < 0)
     ) {
       throw new Error("Invalid status response from peekfeed host");
     }

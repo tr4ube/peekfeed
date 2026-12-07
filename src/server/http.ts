@@ -548,6 +548,13 @@ function extractBearerToken(req: IncomingMessage, url: URL): string | undefined 
   return queryToken?.trim() || undefined;
 }
 
+function normalizePublicBaseUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  const strippedPath = parsed.pathname.replace(/\/+$/, "");
+  const pathPart = strippedPath || (parsed.search || parsed.hash ? "/" : "");
+  return `${parsed.origin}${pathPart}${parsed.search}${parsed.hash}`;
+}
+
 export class PeekfeedSidecarServer {
   readonly session: SharedStreamSession;
   readonly hostToken: string;
@@ -578,7 +585,10 @@ export class PeekfeedSidecarServer {
     this.restrictHostAdminToLocal = options.restrictHostAdminToLocal ?? true;
     this.t3ThreadId = options.t3ThreadId;
     this.hostToken = options.hostToken ?? randomBytes(24).toString("hex");
-    this.publicBaseUrl = options.publicBaseUrl;
+    this.publicBaseUrl =
+      options.publicBaseUrl !== undefined
+        ? normalizePublicBaseUrl(options.publicBaseUrl)
+        : undefined;
     this.listenerMode = options.listenerMode ?? "combined";
     this.guestSidecar = options.guestSidecar;
   }
@@ -601,7 +611,7 @@ export class PeekfeedSidecarServer {
   }
 
   setPublicBaseUrl(url: string): void {
-    this.publicBaseUrl = url.replace(/\/+$/, "");
+    this.publicBaseUrl = normalizePublicBaseUrl(url);
   }
 
   async start(): Promise<{ port: number; localUrl: string; hostUiUrl: string }> {

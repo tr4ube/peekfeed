@@ -100,13 +100,17 @@ function formatWatchTimestamp(ts: unknown): string {
   return "--:--:--";
 }
 
-export function formatWatchEventLine(ev: unknown): string {
+export function formatWatchEventLine(
+  ev: unknown,
+  scrub: (value: string) => string = (value) => value,
+): string {
+  const sanitize = (value: string): string => scrub(sanitizeTerminalText(scrub(value)));
   const record = ev && typeof ev === "object" ? (ev as Record<string, unknown>) : {};
-  const time = sanitizeTerminalText(formatWatchTimestamp(record.ts));
+  const time = sanitize(formatWatchTimestamp(record.ts));
   const seq = isValidWatchSeq(record.seq) ? String(record.seq) : "?";
   const kind =
     typeof record.kind === "string"
-      ? sanitizeTerminalText(record.kind).trim() || "unknown"
+      ? sanitize(record.kind).trim() || "unknown"
       : "unknown";
   let rawPayload: string;
   try {
@@ -114,8 +118,8 @@ export function formatWatchEventLine(ev: unknown): string {
   } catch {
     rawPayload = "[unserializable]";
   }
-  const payload = sanitizeTerminalText(rawPayload);
-  return sanitizeTerminalText(`[${time}] #${seq} (${kind}) ${payload}`);
+  const payload = sanitize(rawPayload);
+  return sanitize(`[${time}] #${seq} (${kind}) ${payload}`);
 }
 
 export function parseDurationMs(input: string | undefined, fallback = DEFAULT_TTL_MS): number {
@@ -343,6 +347,7 @@ export async function knockAndWaitForApproval(
   };
   const scrub = (value: string) =>
     guestToken ? value.split(guestToken).join("[REDACTED]") : value;
+  const sanitizeAndScrub = (value: string) => scrub(sanitizeTerminalText(scrub(value)));
 
   if (state === "approved") {
     log(`[peekfeed] Auto-approved! Connected as "${sanitizeTerminalText(guestName)}".`);
@@ -419,14 +424,14 @@ export async function knockAndWaitForApproval(
     if (status.state === "denied" || status.state === "revoked") {
       const safeReason =
         typeof status.reason === "string" && status.reason
-          ? sanitizeTerminalText(scrub(status.reason))
+          ? sanitizeAndScrub(status.reason)
           : "";
       throw new Error(
-        `Access ${sanitizeTerminalText(scrub(status.state))}${safeReason ? `: ${safeReason}` : ""}`,
+        `Access ${sanitizeAndScrub(status.state)}${safeReason ? `: ${safeReason}` : ""}`,
       );
     }
     if (status.streamState !== "active") {
-      throw new Error(`Stream is ${sanitizeTerminalText(scrub(status.streamState))}`);
+      throw new Error(`Stream is ${sanitizeAndScrub(status.streamState)}`);
     }
     await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
@@ -662,9 +667,17 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     guestSidecar.stopAndTerminate("stream_stopped");
     hostServer.stopAndTerminate("stream_stopped");
     await Promise.allSettled(adapterStops.map((stop) => Promise.resolve().then(() => stop())));
-    await transportHandle?.close();
-    await Promise.allSettled([guestSidecar.close(), hostServer.close()]);
+    await Promise.allSettled([
+      Promise.resolve().then(() => transportHandle?.close()),
+      guestSidecar.close(),
+      hostServer.close(),
+    ]);
   };
+
+  let shareUrl: string;
+  let contextUrl: string;
+  let guestAgentPrompt: string;
+  let discordShareText: string;
 
   try {
     if (tunnelCmd) {
@@ -697,6 +710,17 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       guestSidecar.setPublicBaseUrl(transportHandle.publicUrl);
       hostServer.setPublicBaseUrl(transportHandle.publicUrl);
     }
+
+    // Validate share URL and Discord share formatting BEFORE starting adapters or
+    // publishing host.json so invalid tunnel URLs trigger cleanupResources().
+    shareUrl = guestSidecar.shareUrl;
+    contextUrl = deriveDefaultContextUrl(shareUrl);
+    formatDiscordShareMessage({
+      shareUrl,
+      contextUrl,
+      admissionMode,
+      state: session.getState(),
+    });
 
     const reportAdapterError = (err: Error) => {
       console.error(`[peekfeed] adapter error: ${sanitizeTerminalText(err.message)}`);
@@ -778,67 +802,74 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       );
       adapterStops.push(stopSensor);
     }
+    if (agent !== "t3" && !sessionPath && isDemo) {
+      const demoEvents: RawAgentEvent[] = [
+        {
+          id: "demo-1",
+          ts: now + 1,
+          kind: "goal_update",
+          goal: "共有ストリームの Read-only MCP サーバーと Claude Code アダプタを繋ぐ",
+        },
+        {
+          id: "demo-2",
+          ts: now + 2,
+          kind: "message",
+          role: "user",
+          text: "Claude Code のアダプタから始めて、どのエージェントからでも Read-only MCP で接続できるようにしてほしい。",
+        },
+        {
+          id: "demo-3",
+          ts: now + 3,
+          kind: "file_change",
+          filePath: "src/mcp/server.ts",
+          changeType: "modify",
+          diffSummary: "peek_status / peek_recent_events / peek_diff_summary / peek_search を追加",
+        },
+        {
+          id: "demo-4",
+          ts: now + 4,
+          kind: "subagent_event",
+          parentEventId: "demo-3",
+          childId: "sub-security-audit",
+          title: "Verify secret redaction",
+          status: "done",
+          touchedFiles: ["src/security/scrubber.ts", "tests/redaction.test.ts"],
+          summary: "Bearer・ダミー .env の漏れゼロを確認（生ログ折りたたみ）",
+          rawTranscript: "Internal subagent transcript hidden by default",
+        },
+        {
+          id: "demo-5",
+          ts: now + 5,
+          kind: "message",
+          role: "assistant",
+          text: "接続完了しました。Authorization: Bearer DemoSecretToken123456 は自動で伏せているので、Discord のリンクを開いた相手はそのまま自分のエージェントへ渡せます。",
+        },
+      ];
+      for (const ev of demoEvents) {
+        session.ingest(ev);
+      }
+    }
+
+    guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
+    discordShareText = formatDiscordShareMessage({
+      shareUrl,
+      contextUrl,
+      goal: session.getHostPreviewStatus().currentGoal,
+      admissionMode,
+      state: session.getState(),
+    });
+
     removeHostMetadata = publishHostMetadata({
       localUrl: hostStarted.localUrl,
       hostToken: hostServer.hostToken,
       ingestUrl,
       t3IngestUrl,
-      shareUrl: guestSidecar.shareUrl,
+      shareUrl,
       startedAt: now,
     });
   } catch (err) {
     await cleanupResources();
     throw err;
-  }
-
-  const shareUrl = guestSidecar.shareUrl;
-
-  if (agent !== "t3" && !sessionPath && isDemo) {
-    const demoEvents: RawAgentEvent[] = [
-      {
-        id: "demo-1",
-        ts: now + 1,
-        kind: "goal_update",
-        goal: "共有ストリームの Read-only MCP サーバーと Claude Code アダプタを繋ぐ",
-      },
-      {
-        id: "demo-2",
-        ts: now + 2,
-        kind: "message",
-        role: "user",
-        text: "Claude Code のアダプタから始めて、どのエージェントからでも Read-only MCP で接続できるようにしてほしい。",
-      },
-      {
-        id: "demo-3",
-        ts: now + 3,
-        kind: "file_change",
-        filePath: "src/mcp/server.ts",
-        changeType: "modify",
-        diffSummary: "peek_status / peek_recent_events / peek_diff_summary / peek_search を追加",
-      },
-      {
-        id: "demo-4",
-        ts: now + 4,
-        kind: "subagent_event",
-        parentEventId: "demo-3",
-        childId: "sub-security-audit",
-        title: "Verify secret redaction",
-        status: "done",
-        touchedFiles: ["src/security/scrubber.ts", "tests/redaction.test.ts"],
-        summary: "Bearer・ダミー .env の漏れゼロを確認（生ログ折りたたみ）",
-        rawTranscript: "Internal subagent transcript hidden by default",
-      },
-      {
-        id: "demo-5",
-        ts: now + 5,
-        kind: "message",
-        role: "assistant",
-        text: "接続完了しました。Authorization: Bearer DemoSecretToken123456 は自動で伏せているので、Discord のリンクを開いた相手はそのまま自分のエージェントへ渡せます。",
-      },
-    ];
-    for (const ev of demoEvents) {
-      session.ingest(ev);
-    }
   }
 
   let stopTui: (() => void) | undefined;
@@ -865,16 +896,6 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
-
-  const contextUrl = deriveDefaultContextUrl(shareUrl);
-  const guestAgentPrompt = `この共有セッションを読んで今の作業状況を教えて: ${contextUrl}`;
-  const discordShareText = formatDiscordShareMessage({
-    shareUrl,
-    contextUrl,
-    goal: session.getHostPreviewStatus().currentGoal,
-    admissionMode,
-    state: session.getState(),
-  });
 
   if (jsonOutput) {
     console.log(
@@ -1135,6 +1156,7 @@ async function runWatch(
   const { guestToken } = await knockAndWaitForApproval(shareUrl, guestName, agentName, (m) =>
     console.error(m),
   );
+  const scrubWatchToken = createTokenScrubber(guestToken);
 
   let cursor = 0;
 
@@ -1153,7 +1175,7 @@ async function runWatch(
       if (asJson) {
         console.log(stringifySafeJsonLine(ev));
       } else {
-        console.log(formatWatchEventLine(ev));
+        console.log(formatWatchEventLine(ev, scrubWatchToken));
       }
     }
     await new Promise((r) => setTimeout(r, 1000));

@@ -557,9 +557,9 @@ function parseStreamStatusSnapshot(
     allowedGuestViews: expectEnumArray(raw.allowedGuestViews, GUEST_VIEW_MODES),
     createdAt: expectFiniteNumber(raw.createdAt),
     expiresAt: expectFiniteNumber(raw.expiresAt),
-    remainingMs: expectFiniteNumber(raw.remainingMs),
-    viewerCount: expectFiniteNumber(raw.viewerCount),
-    pendingKnockCount: expectFiniteNumber(raw.pendingKnockCount),
+    remainingMs: expectNonNegativeFiniteNumber(raw.remainingMs),
+    viewerCount: expectNonNegativeSafeInteger(raw.viewerCount),
+    pendingKnockCount: expectNonNegativeSafeInteger(raw.pendingKnockCount),
     activeFiles: expectStringArray(raw.activeFiles, scrub).slice(0, MAX_ACTIVE_FILES),
     subagents: parseSubagentTrackList(raw.subagents, scrub),
     latestSeq: expectNonNegativeSafeInteger(raw.latestSeq),
@@ -575,7 +575,7 @@ function parseStreamStatusSnapshot(
 function parseRedactionReport(raw: unknown): RedactionReport {
   if (!isPlainObject(raw)) invalidRemoteResponse();
   return {
-    count: expectNonNegativeFiniteNumber(raw.count),
+    count: expectNonNegativeSafeInteger(raw.count),
     categories: expectEnumArray(raw.categories, REDACTION_CATEGORIES),
   };
 }
@@ -710,7 +710,7 @@ function parseDiffFileSummary(
   const summary: DiffFileSummary = {
     filePath: expectString(raw.filePath, scrub),
     lastChangeType: expectEnum(raw.lastChangeType, DIFF_CHANGE_TYPES),
-    touchCount: expectFiniteNumber(raw.touchCount),
+    touchCount: expectNonNegativeSafeInteger(raw.touchCount),
     lastUpdatedAt: expectFiniteNumber(raw.lastUpdatedAt),
   };
   const lastDiffSummary = expectOptionalString(raw.lastDiffSummary, scrub);
