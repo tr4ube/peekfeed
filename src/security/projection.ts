@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
   DEFAULT_DISCLOSURE_CONFIG,
   type DisclosureConfig,
@@ -58,6 +58,9 @@ class RedactionAccumulator {
 
 const MAX_ATTACHMENTS_PER_EVENT = 16;
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const FALLBACK_MIME_TYPE = "application/octet-stream";
+const RFC6838_MIME_RE =
+  /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}$/;
 
 function decodeAttachment(encoded: string): Buffer {
   const decoded = Buffer.from(encoded, "base64");
@@ -74,11 +77,23 @@ export interface ProjectionContext {
   onAttachment?: (attachment: ProjectedAttachment, bytes: Buffer) => void;
 }
 
+export type ProjectedIdentifierKind = "event" | "subagent" | "speaker";
+
+export interface RedactProjectedEventOptions {
+  /**
+   * Optional canonical raw-identifier resolver (e.g. from a session's alias-to-raw map).
+   * When provided, identifier redaction hashes the canonical raw identity instead of
+   * re-hashing an already-projected identifier.
+   */
+  resolveRawIdentifier?: (id: string, kind: ProjectedIdentifierKind) => string;
+}
+
 export class RedactionPipeline {
   private readonly blocklist: PathSourceBlocklist;
   private readonly envMasker: EnvLiteralMasker;
   private readonly redactHighEntropy: boolean;
   private readonly workspaceRoot?: string;
+  private readonly identifierSalt = randomBytes(16);
 
   constructor(options: RedactionPipelineOptions = {}) {
     this.blocklist = new PathSourceBlocklist(options.blocklist);
@@ -115,6 +130,59 @@ export class RedactionPipeline {
     return scrubbed.text;
   }
 
+  redactIdentifier(
+    input: string,
+    disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
+    acc?: RedactionAccumulator,
+  ): string {
+    if (!input) {
+      return input;
+    }
+    const scrubbed = this.redactText(input, disclosure, acc);
+    if (scrubbed === input) {
+      return input;
+    }
+    const digest = createHmac("sha256", this.identifierSalt)
+      .update(input)
+      .digest("hex")
+      .slice(0, 8);
+    return `${scrubbed}-id${digest}`;
+  }
+
+  sanitizeMimeType(
+    input: string,
+    disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
+    acc?: RedactionAccumulator,
+  ): string {
+    if (typeof input !== "string" || !input) {
+      return FALLBACK_MIME_TYPE;
+    }
+    const semiIdx = input.indexOf(";");
+    const essence = (semiIdx >= 0 ? input.slice(0, semiIdx) : input).trim();
+    if (!RFC6838_MIME_RE.test(essence)) {
+      return FALLBACK_MIME_TYPE;
+    }
+    const scrubbedOriginal = this.redactText(essence, disclosure, acc);
+    if (scrubbedOriginal !== essence) {
+      return FALLBACK_MIME_TYPE;
+    }
+    const normalized = essence.toLowerCase();
+    if (normalized !== essence) {
+      const scrubbedLower = this.redactText(normalized, disclosure, acc);
+      if (scrubbedLower !== normalized) {
+        return FALLBACK_MIME_TYPE;
+      }
+    }
+    const subtype = normalized.slice(normalized.indexOf("/") + 1);
+    if (subtype.startsWith("x-")) {
+      const bareExperimental = subtype.slice(2);
+      if (bareExperimental && this.redactText(bareExperimental, disclosure, acc) !== bareExperimental) {
+        return FALLBACK_MIME_TYPE;
+      }
+    }
+    return normalized;
+  }
+
   project(
     rawEvent: RawAgentEvent,
     seq: number,
@@ -141,6 +209,7 @@ export class RedactionPipeline {
     }
 
     const acc = new RedactionAccumulator();
+    const safeEventId = this.redactIdentifier(rawEvent.id, disclosure, acc);
     const clean = (value: string | undefined): string | undefined =>
       value === undefined ? undefined : this.redactText(value, disclosure, acc);
     const cleanPath = (filePath: string): string => {
@@ -153,7 +222,7 @@ export class RedactionPipeline {
           status: "emitted",
           event: {
             seq,
-            id: rawEvent.id,
+            id: safeEventId,
             ts: rawEvent.ts,
             kind: "goal_update",
             payload: {
@@ -189,11 +258,11 @@ export class RedactionPipeline {
           status: "emitted",
           event: {
             seq,
-            id: rawEvent.id,
+            id: safeEventId,
             ts: rawEvent.ts,
             kind: "activity",
             payload: {
-              toolName: rawEvent.toolName,
+              toolName: this.redactText(rawEvent.toolName, disclosure, acc),
               summary: this.redactText(rawEvent.summary, disclosure, acc),
               filePath: rawEvent.filePath === undefined ? undefined : cleanPath(rawEvent.filePath),
               command: clean(rawEvent.command),
@@ -224,7 +293,7 @@ export class RedactionPipeline {
           status: "emitted",
           event: {
             seq,
-            id: rawEvent.id,
+            id: safeEventId,
             ts: rawEvent.ts,
             kind: "file_change",
             payload: {
@@ -247,7 +316,10 @@ export class RedactionPipeline {
           ? {
               name: this.redactText(rawEvent.speaker.name, disclosure, acc),
               kind: rawEvent.speaker.kind,
-              id: rawEvent.speaker.id,
+              id:
+                rawEvent.speaker.id === undefined
+                  ? undefined
+                  : this.redactIdentifier(rawEvent.speaker.id, disclosure, acc),
             }
           : {
               name: safeRole === "user" ? "user" : "assistant",
@@ -277,7 +349,7 @@ export class RedactionPipeline {
             const attachment: ProjectedAttachment = {
               id,
               name: this.redactText(att.name, disclosure, acc),
-              mimeType: att.mimeType,
+              mimeType: this.sanitizeMimeType(att.mimeType, disclosure, acc),
               kind: att.kind,
               summary: clean(att.summary ?? att.altText),
               shared,
@@ -301,7 +373,7 @@ export class RedactionPipeline {
           status: "emitted",
           event: {
             seq,
-            id: rawEvent.id,
+            id: safeEventId,
             ts: rawEvent.ts,
             kind: "chat",
             payload: {
@@ -325,9 +397,17 @@ export class RedactionPipeline {
           }
         }
 
+        const safeChildId = this.redactIdentifier(rawEvent.childId, disclosure, acc);
+        const safeParentChildId =
+          rawEvent.parentChildId === undefined
+            ? undefined
+            : this.redactIdentifier(rawEvent.parentChildId, disclosure, acc);
+        const safeParentEventId = this.redactIdentifier(rawEvent.parentEventId, disclosure, acc);
+
         const isTrackExpanded =
           disclosure.includeSubagentLogs ||
-          (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false);
+          (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false) ||
+          (ctx.expandedSubagentIds?.has(safeChildId) ?? false);
         const logsHidden = !isTrackExpanded;
         // Never expose subagent conversation transcripts under activity_only (Logs only).
         const transcript =
@@ -340,13 +420,13 @@ export class RedactionPipeline {
           status: "emitted",
           event: {
             seq,
-            id: rawEvent.id,
+            id: safeEventId,
             ts: rawEvent.ts,
             kind: "subagent_summary",
             payload: {
-              parentEventId: rawEvent.parentEventId,
-              parentChildId: rawEvent.parentChildId,
-              childId: rawEvent.childId,
+              parentEventId: safeParentEventId,
+              parentChildId: safeParentChildId,
+              childId: safeChildId,
               title: this.redactText(rawEvent.title, disclosure, acc),
               status: rawEvent.status,
               touchedFiles: safeTouchedFiles,
@@ -359,6 +439,116 @@ export class RedactionPipeline {
           },
         };
       }
+    }
+  }
+
+  redactProjectedEvent(
+    event: ProjectedStreamEvent,
+    disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
+    options?: RedactProjectedEventOptions,
+  ): ProjectedStreamEvent {
+    const acc = new RedactionAccumulator();
+    acc.merge(event.redactions.count, event.redactions.categories);
+    const redactId = (id: string, kind: ProjectedIdentifierKind): string => {
+      const canonicalRaw = options?.resolveRawIdentifier?.(id, kind) ?? id;
+      return this.redactIdentifier(canonicalRaw, disclosure, acc);
+    };
+    const safeEventId = redactId(event.id, "event");
+    const clean = (value: string | undefined): string | undefined =>
+      value === undefined ? undefined : this.redactText(value, disclosure, acc);
+    const cleanStr = (value: string): string => this.redactText(value, disclosure, acc);
+
+    switch (event.kind) {
+      case "goal_update":
+        return {
+          ...event,
+          id: safeEventId,
+          payload: {
+            ...event.payload,
+            goal: cleanStr(event.payload.goal),
+          },
+          redactions: acc.toReport(),
+        };
+
+      case "activity":
+        return {
+          ...event,
+          id: safeEventId,
+          payload: {
+            ...event.payload,
+            toolName: cleanStr(event.payload.toolName),
+            summary: cleanStr(event.payload.summary),
+            filePath: clean(event.payload.filePath),
+            command: clean(event.payload.command),
+            diffSummary: clean(event.payload.diffSummary),
+            diffPatch: clean(event.payload.diffPatch),
+            rawStdout: clean(event.payload.rawStdout),
+            rawFileContent: clean(event.payload.rawFileContent),
+          },
+          redactions: acc.toReport(),
+        };
+
+      case "file_change":
+        return {
+          ...event,
+          id: safeEventId,
+          payload: {
+            ...event.payload,
+            filePath: cleanStr(event.payload.filePath),
+            diffSummary: clean(event.payload.diffSummary),
+            diffPatch: clean(event.payload.diffPatch),
+            rawFileContent: clean(event.payload.rawFileContent),
+          },
+          redactions: acc.toReport(),
+        };
+
+      case "chat": {
+        const attachments = event.payload.attachments?.map((att) => ({
+          ...att,
+          name: cleanStr(att.name),
+          mimeType: this.sanitizeMimeType(att.mimeType, disclosure, acc),
+          summary: clean(att.summary),
+        }));
+        return {
+          ...event,
+          id: safeEventId,
+          payload: {
+            ...event.payload,
+            speaker: {
+              ...event.payload.speaker,
+              name: cleanStr(event.payload.speaker.name),
+              id:
+                event.payload.speaker.id === undefined
+                  ? undefined
+                  : redactId(event.payload.speaker.id, "speaker"),
+            },
+            text: cleanStr(event.payload.text),
+            attachments,
+          },
+          redactions: acc.toReport(),
+        };
+      }
+
+      case "subagent_summary":
+        return {
+          ...event,
+          id: safeEventId,
+          payload: {
+            ...event.payload,
+            parentEventId: redactId(event.payload.parentEventId, "event"),
+            parentChildId:
+              event.payload.parentChildId === undefined
+                ? undefined
+                : redactId(event.payload.parentChildId, "subagent"),
+            childId: redactId(event.payload.childId, "subagent"),
+            title: cleanStr(event.payload.title),
+            touchedFiles: event.payload.touchedFiles.map(cleanStr),
+            summary: clean(event.payload.summary),
+            transcript: clean(event.payload.transcript),
+            toolLog: clean(event.payload.toolLog),
+          },
+          redactions: acc.toReport(),
+        };
     }
   }
 }

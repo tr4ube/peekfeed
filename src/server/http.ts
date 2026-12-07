@@ -14,7 +14,7 @@ import {
   type ProjectedStreamEvent,
   type RawAgentEvent,
 } from "../core/model.ts";
-import { AccessDeniedError, SharedStreamSession } from "../core/stream.ts";
+import { AccessDeniedError, isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
 import {
   handleMcpJsonRpcRequest,
   LocalGuestStreamClient,
@@ -37,10 +37,15 @@ export function parseFlexibleDurationMs(input: string): number {
     throw new Error("Duration must be greater than zero");
   }
   const unit = match[2] ?? "m";
-  if (unit === "ms") return Math.round(value);
-  if (unit.startsWith("s")) return Math.round(value * 1000);
-  if (unit.startsWith("h")) return Math.round(value * 60 * 60 * 1000);
-  return Math.round(value * 60 * 1000);
+  let ms: number;
+  if (unit === "ms") ms = Math.round(value);
+  else if (unit.startsWith("s")) ms = Math.round(value * 1000);
+  else if (unit.startsWith("h")) ms = Math.round(value * 60 * 60 * 1000);
+  else ms = Math.round(value * 60 * 1000);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new Error("Duration must be greater than zero");
+  }
+  return ms;
 }
 
 export interface SidecarServerOptions {
@@ -124,8 +129,12 @@ const SSE_HEARTBEAT_MS = 15_000;
 const SSE_MAX_BUFFERED_BYTES = 256 * 1024;
 const SSE_MAX_PENDING_FRAMES = 1024;
 
-function formatDisclosureEvent(level: DisclosureLevel): string {
-  const payload = { level, allowedGuestViews: allowedGuestViewsForDisclosure(level) };
+function formatDisclosureEvent(level: DisclosureLevel, disclosureRevision: number): string {
+  const payload = {
+    level,
+    disclosureRevision,
+    allowedGuestViews: allowedGuestViewsForDisclosure(level),
+  };
   return `event: disclosure\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
@@ -133,9 +142,13 @@ function formatStreamEvent(ev: ProjectedStreamEvent): string {
   return `id: ${ev.seq}\nevent: stream_event\ndata: ${JSON.stringify(ev)}\n\n`;
 }
 
-function* replaySseBacklog(backlog: ProjectedStreamEvent[], level: DisclosureLevel): Generator<string> {
+function* replaySseBacklog(
+  backlog: ProjectedStreamEvent[],
+  level: DisclosureLevel,
+  disclosureRevision: number,
+): Generator<string> {
   yield ": connected\nretry: 3000\n\n";
-  yield formatDisclosureEvent(level);
+  yield formatDisclosureEvent(level, disclosureRevision);
   for (const ev of backlog) yield formatStreamEvent(ev);
 }
 
@@ -287,7 +300,7 @@ function parseDisclosurePatch(body: Record<string, unknown>): Partial<Disclosure
 
 /** Returns ttlMs, or undefined when the body carries neither a valid `ttlMs` nor `duration`. */
 function parseTtlBodyMs(body: Record<string, unknown>): number | undefined {
-  if (typeof body.ttlMs === "number" && body.ttlMs > 0) {
+  if (typeof body.ttlMs === "number" && Number.isFinite(body.ttlMs) && body.ttlMs > 0) {
     return body.ttlMs;
   }
   if (typeof body.duration === "string" && body.duration.trim()) {
@@ -297,7 +310,182 @@ function parseTtlBodyMs(body: Record<string, unknown>): number | undefined {
 }
 
 function parseExtendMinutes(body: Record<string, unknown>): number {
-  return typeof body.minutes === "number" && body.minutes > 0 ? body.minutes : 60;
+  return typeof body.minutes === "number" &&
+    Number.isFinite(body.minutes) &&
+    body.minutes > 0 &&
+    Number.isFinite(body.minutes * 60 * 1000)
+    ? body.minutes
+    : 60;
+}
+
+const MAX_STREAM_EVENTS_LIMIT = 500;
+const VALID_CHAT_ROLES = new Set(["user", "assistant", "system", "developer"]);
+const VALID_SPEAKER_KINDS = new Set(["human", "agent", "bot", "subagent"]);
+const VALID_FILE_CHANGE_TYPES = new Set(["create", "modify", "delete", "rename"]);
+const VALID_SUBAGENT_STATUSES = new Set(["running", "done", "failed"]);
+const VALID_ATTACHMENT_KINDS = new Set(["image", "file"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === "string";
+}
+
+function isOptionalBoolean(value: unknown): value is boolean | undefined {
+  return value === undefined || typeof value === "boolean";
+}
+
+function isOptionalStringArray(value: unknown): value is string[] | undefined {
+  return (
+    value === undefined ||
+    (Array.isArray(value) && value.every((item) => typeof item === "string"))
+  );
+}
+
+function isValidEventContext(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObject(value)) return false;
+  return (
+    isOptionalString(value.repoPath) &&
+    isOptionalString(value.branch) &&
+    isOptionalString(value.topicTag) &&
+    isOptionalString(value.channelId) &&
+    isOptionalString(value.threadId) &&
+    isOptionalString(value.sourcePath) &&
+    isOptionalStringArray(value.extraPaths) &&
+    (value.observedPathsOverflowed === undefined || value.observedPathsOverflowed === true)
+  );
+}
+
+function isValidSpeaker(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObject(value)) return false;
+  return (
+    isNonEmptyString(value.name) &&
+    typeof value.kind === "string" &&
+    VALID_SPEAKER_KINDS.has(value.kind) &&
+    isOptionalString(value.id)
+  );
+}
+
+function isValidAttachment(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.name) &&
+    isNonEmptyString(value.mimeType) &&
+    typeof value.kind === "string" &&
+    VALID_ATTACHMENT_KINDS.has(value.kind) &&
+    isOptionalString(value.summary) &&
+    isOptionalString(value.altText) &&
+    isOptionalString(value.dataBase64) &&
+    isOptionalString(value.sourcePath)
+  );
+}
+
+function isValidAttachments(value: unknown): boolean {
+  if (value === undefined) return true;
+  return Array.isArray(value) && value.every(isValidAttachment);
+}
+
+export function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
+  if (!isPlainObject(candidate)) {
+    return false;
+  }
+  if (
+    !isNonEmptyString(candidate.id) ||
+    !isValidTimestampMs(candidate.ts) ||
+    typeof candidate.kind !== "string" ||
+    !isValidEventContext(candidate.context)
+  ) {
+    return false;
+  }
+
+  switch (candidate.kind) {
+    case "goal_update":
+      return isNonEmptyString(candidate.goal);
+    case "message":
+      return (
+        typeof candidate.role === "string" &&
+        VALID_CHAT_ROLES.has(candidate.role) &&
+        typeof candidate.text === "string" &&
+        isValidSpeaker(candidate.speaker) &&
+        isValidAttachments(candidate.attachments) &&
+        isOptionalBoolean(candidate.isMemory)
+      );
+    case "tool_call":
+      return (
+        isNonEmptyString(candidate.toolName) &&
+        typeof candidate.summary === "string" &&
+        isOptionalString(candidate.filePath) &&
+        isOptionalString(candidate.command) &&
+        isOptionalString(candidate.diffSummary) &&
+        isOptionalString(candidate.diffPatch) &&
+        isOptionalString(candidate.rawStdout) &&
+        isOptionalString(candidate.rawFileContent)
+      );
+    case "file_change":
+      return (
+        isNonEmptyString(candidate.filePath) &&
+        typeof candidate.changeType === "string" &&
+        VALID_FILE_CHANGE_TYPES.has(candidate.changeType) &&
+        isOptionalString(candidate.diffSummary) &&
+        isOptionalString(candidate.diffPatch) &&
+        isOptionalString(candidate.rawFileContent)
+      );
+    case "subagent_event":
+      return (
+        isNonEmptyString(candidate.parentEventId) &&
+        isOptionalString(candidate.parentChildId) &&
+        isNonEmptyString(candidate.childId) &&
+        isNonEmptyString(candidate.title) &&
+        typeof candidate.status === "string" &&
+        VALID_SUBAGENT_STATUSES.has(candidate.status) &&
+        isOptionalStringArray(candidate.touchedFiles) &&
+        isOptionalString(candidate.summary) &&
+        isOptionalString(candidate.rawTranscript) &&
+        isOptionalString(candidate.rawToolLog)
+      );
+    default:
+      return false;
+  }
+}
+
+export function isValidRawEventBatch(candidate: unknown): candidate is RawAgentEvent[] {
+  if (!Array.isArray(candidate)) {
+    return false;
+  }
+  for (let i = 0; i < candidate.length; i += 1) {
+    if (!isValidRawEvent(candidate[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasProxyHeaders(req: IncomingMessage): boolean {
+  for (const key of Object.keys(req.headers)) {
+    if (req.headers[key] === undefined) {
+      continue;
+    }
+    const lower = key.toLowerCase();
+    if (
+      lower === "forwarded" ||
+      lower === "via" ||
+      lower === "x-real-ip" ||
+      lower.startsWith("x-forwarded-") ||
+      lower.startsWith("cf-")
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 class RequestBodyTooLargeError extends Error {
@@ -369,14 +557,18 @@ export class PeekfeedSidecarServer {
   private readonly t3ThreadId?: string;
   private publicBaseUrl?: string;
   private server?: Server;
+  private starting?: Promise<{ port: number; localUrl: string; hostUiUrl: string }>;
+  private cancelStarting?: (err: Error) => void;
   private boundPort = 0;
   private readonly tokenToGuestId = new Map<string, string>();
+  private readonly guestIdToToken = new Map<string, string>();
   private readonly sseClients = new Set<SseClient>();
   /** Wakes an in-flight long-poll. With a `reason`, the long-poll is ended synchronously with `410`. */
   private readonly longPollClosers = new Set<(terminationReason?: string) => void>();
   readonly listenerMode: SidecarListenerMode;
   private readonly guestSidecar?: PeekfeedSidecarServer;
   private unsubscribeDisclosure?: () => void;
+  private unsubscribeGuestEvicted?: () => void;
 
   constructor(options: SidecarServerOptions) {
     this.session = options.session;
@@ -412,52 +604,156 @@ export class PeekfeedSidecarServer {
   }
 
   async start(): Promise<{ port: number; localUrl: string; hostUiUrl: string }> {
+    if (this.starting) {
+      return this.starting;
+    }
     if (this.server) {
       return { port: this.boundPort, localUrl: this.localUrl, hostUiUrl: this.hostUiUrl };
     }
 
-    this.server = createServer((req, res) => {
+    const server = createServer((req, res) => {
       void this.handleRequest(req, res).catch(() => res.destroy());
     });
+    this.server = server;
 
-    await new Promise<void>((resolve, reject) => {
-      this.server!.once("error", reject);
-      this.server!.listen(this.requestedPort, this.host, () => {
-        const addr = this.server!.address();
-        if (addr && typeof addr === "object") {
-          this.boundPort = addr.port;
+    let cancelStart: ((err: Error) => void) | undefined;
+    const startPromise = new Promise<{ port: number; localUrl: string; hostUiUrl: string }>(
+      (resolve, reject) => {
+        let settled = false;
+        const cleanupStartListeners = () => {
+          server.off("error", onError);
+          server.off("listening", onListening);
+          if (this.cancelStarting === cancelStart) {
+            this.cancelStarting = undefined;
+          }
+        };
+        const settleReject = (err: Error) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanupStartListeners();
+          reject(err);
+        };
+        const settleResolve = (value: { port: number; localUrl: string; hostUiUrl: string }) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanupStartListeners();
+          resolve(value);
+        };
+        const onError = (err: Error) => {
+          settleReject(err);
+        };
+        const onListening = () => {
+          if (this.server !== server) {
+            try {
+              server.close();
+            } catch {}
+            settleReject(new Error("Server closed while starting"));
+            return;
+          }
+          const addr = server.address();
+          if (addr && typeof addr === "object") {
+            this.boundPort = addr.port;
+          }
+          this.unsubscribeDisclosure = this.session.subscribeDisclosure((level, disclosureRevision) => {
+            if (this.sseClients.size === 0) {
+              return;
+            }
+            const approvedGuestIds = new Set(this.session.listApprovedGuests().map((g) => g.guestId));
+            const event = formatDisclosureEvent(level, disclosureRevision);
+            for (const client of this.sseClients) {
+              if (approvedGuestIds.has(client.guestId)) {
+                client.writeDisclosure(event);
+              }
+            }
+          });
+          this.unsubscribeGuestEvicted = this.session.subscribeGuestEvicted((guest) => {
+            const token = this.guestIdToToken.get(guest.guestId);
+            if (token !== undefined) {
+              this.guestIdToToken.delete(guest.guestId);
+              this.tokenToGuestId.delete(token);
+            }
+          });
+          this.reconcileGuestTokens();
+          settleResolve({ port: this.boundPort, localUrl: this.localUrl, hostUiUrl: this.hostUiUrl });
+        };
+        cancelStart = (err: Error) => {
+          // Swallow any late bind error after cancelling start() so it never becomes uncaught.
+          server.on("error", () => {});
+          settleReject(err);
+        };
+
+        this.cancelStarting = cancelStart;
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(this.requestedPort, this.host);
+      },
+    )
+      .then((result) => {
+        if (this.starting === startPromise) {
+          this.starting = undefined;
         }
-        resolve();
+        return result;
+      })
+      .catch((err) => {
+        if (this.server === server) {
+          this.server = undefined;
+          this.boundPort = 0;
+        }
+        if (this.starting === startPromise) {
+          this.starting = undefined;
+        }
+        throw err;
       });
-    });
 
-    this.unsubscribeDisclosure = this.session.subscribeDisclosure((level) => {
-      if (this.sseClients.size === 0) {
-        return;
-      }
-      const approvedGuestIds = new Set(this.session.listApprovedGuests().map((g) => g.guestId));
-      const event = formatDisclosureEvent(level);
-      for (const client of this.sseClients) {
-        if (approvedGuestIds.has(client.guestId)) {
-          client.writeDisclosure(event);
-        }
-      }
-    });
+    this.starting = startPromise;
+    return startPromise;
+  }
 
-    return { port: this.boundPort, localUrl: this.localUrl, hostUiUrl: this.hostUiUrl };
+  private reconcileGuestTokens(): void {
+    if (this.guestIdToToken.size === 0 && this.tokenToGuestId.size === 0) {
+      return;
+    }
+    const activeGuestIds = new Set(this.session.listAllGuests().map((g) => g.guestId));
+    for (const [guestId, token] of Array.from(this.guestIdToToken.entries())) {
+      if (!activeGuestIds.has(guestId)) {
+        this.guestIdToToken.delete(guestId);
+        this.tokenToGuestId.delete(token);
+      }
+    }
+    for (const [token, guestId] of Array.from(this.tokenToGuestId.entries())) {
+      if (!activeGuestIds.has(guestId)) {
+        this.tokenToGuestId.delete(token);
+        this.guestIdToToken.delete(guestId);
+      }
+    }
   }
 
   async close(): Promise<void> {
+    const cancelStarting = this.cancelStarting;
+    this.cancelStarting = undefined;
+    this.starting = undefined;
     this.unsubscribeDisclosure?.();
     this.unsubscribeDisclosure = undefined;
+    this.unsubscribeGuestEvicted?.();
+    this.unsubscribeGuestEvicted = undefined;
     this.closeAllSseClients();
-    if (!this.server) {
-      return;
-    }
     const srv = this.server;
     this.server = undefined;
+    this.boundPort = 0;
+    cancelStarting?.(new Error("Server closed while starting"));
+    if (!srv) {
+      return;
+    }
     await new Promise<void>((resolve) => {
-      srv.close(() => resolve());
+      try {
+        srv.close(() => resolve());
+      } catch {
+        resolve();
+      }
     });
   }
 
@@ -510,9 +806,10 @@ export class PeekfeedSidecarServer {
     res: ServerResponse,
     backlog: ProjectedStreamEvent[],
     level: DisclosureLevel,
+    disclosureRevision: number,
   ): void {
     // Keep a cursor over the session's bounded snapshot and serialize each event as it is sent.
-    let replay: Generator<string> | undefined = replaySseBacklog(backlog, level);
+    let replay: Generator<string> | undefined = replaySseBacklog(backlog, level, disclosureRevision);
     // Bound the live queue and the response buffer independently.
     const pending: Array<{ frame: string; bytes: number }> = [];
     let pendingBytes = 0;
@@ -636,16 +933,16 @@ export class PeekfeedSidecarServer {
     if (!requireLocal) {
       return true;
     }
-    if (
-      req.headers["cf-connecting-ip"] !== undefined ||
-      req.headers["cf-ray"] !== undefined ||
-      req.headers["x-forwarded-for"] !== undefined
-    ) {
+    if (hasProxyHeaders(req)) {
       return false;
     }
-    const hostHeader = String(req.headers.host ?? "").toLowerCase();
+    const rawHost = req.headers.host;
+    if (typeof rawHost !== "string") {
+      return false;
+    }
+    const hostHeader = rawHost.trim().toLowerCase();
     const hostname = hostHeader.replace(/:\d+$/, "");
-    if (hostname && hostname !== "127.0.0.1" && hostname !== "localhost" && hostname !== "[::1]") {
+    if (hostname !== "127.0.0.1" && hostname !== "localhost" && hostname !== "[::1]") {
       return false;
     }
     const remote = req.socket?.remoteAddress ?? "";
@@ -696,7 +993,7 @@ export class PeekfeedSidecarServer {
     if (this.listenerMode === "guest_only") {
       // L2: host-control routes are physically absent. Answer 404 before any auth/token inspection.
       if (isHostOnlyPath(pathname)) {
-        sendJson(res, 404, { error: "Not found" });
+        sendJsonNoCors(res, 404, { error: "Not found" });
         return;
       }
       if (method !== "OPTIONS" && !isGuestAllowlistedRoute(method, pathname)) {
@@ -706,6 +1003,11 @@ export class PeekfeedSidecarServer {
     }
 
     if (method === "OPTIONS") {
+      if (isHostOnlyPath(pathname)) {
+        res.writeHead(204, { "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
       sendJson(res, 204, {});
       return;
     }
@@ -776,7 +1078,7 @@ export class PeekfeedSidecarServer {
 
       if (method === "GET" && pathname === "/host") {
         if (!this.isLocalDirectRequest(req) || url.searchParams.has("token")) {
-          sendJson(res, 403, { error: "Direct loopback request required without query token" });
+          sendJsonNoCors(res, 403, { error: "Direct loopback request required without query token" });
           return;
         }
         sendHtml(
@@ -800,6 +1102,7 @@ export class PeekfeedSidecarServer {
         const record = this.session.knock({ guestName, agentName, note });
         const guestToken = randomBytes(24).toString("hex");
         this.tokenToGuestId.set(guestToken, record.guestId);
+        this.guestIdToToken.set(record.guestId, guestToken);
 
         sendJson(res, 201, {
           guestId: record.guestId,
@@ -836,14 +1139,21 @@ export class PeekfeedSidecarServer {
       if (pathname.startsWith("/api/host/")) {
         const isT3Ingest = method === "POST" && pathname === "/api/host/ingest/t3";
         const isGenericIngest = method === "POST" && pathname === "/api/host/ingest";
-        if (!this.isHostAuthorized(req, url, isT3Ingest || isGenericIngest || this.restrictHostAdminToLocal)) {
-          sendJson(res, 403, { error: "Host authorization required" });
+        const isBatchIngest = method === "POST" && pathname === "/api/host/ingest-batch";
+        if (
+          !this.isHostAuthorized(
+            req,
+            url,
+            isT3Ingest || isGenericIngest || isBatchIngest || this.restrictHostAdminToLocal,
+          )
+        ) {
+          sendJsonNoCors(res, 403, { error: "Host authorization required" });
           return;
         }
 
         if (method === "GET" && pathname === "/api/host/state") {
           const status = this.session.getHostPreviewStatus();
-          sendJson(res, 200, {
+          sendJsonNoCors(res, 200, {
             shareUrl: this.shareUrl,
             discordShareText: formatDiscordShareMessage({
               shareUrl: this.shareUrl,
@@ -864,15 +1174,18 @@ export class PeekfeedSidecarServer {
         if (method === "POST" && pathname === "/api/host/disclosure") {
           const body = await readJsonBody(req);
           const updated = this.session.setDisclosure(parseDisclosurePatch(body));
-          sendJson(res, 200, { disclosure: updated });
+          sendJsonNoCors(res, 200, { disclosure: updated });
           return;
         }
 
-        if (method === "POST" && pathname === "/api/host/ingest-batch") {
+        if (isBatchIngest) {
           const body = await readJsonBody(req);
-          const rawEvents = Array.isArray(body.events) ? (body.events as RawAgentEvent[]) : [];
-          const results = this.session.ingestBatch(rawEvents);
-          sendJson(res, 200, { count: results.length, results });
+          if (!isValidRawEventBatch(body.events)) {
+            sendJsonNoCors(res, 400, { error: "events must be an array of valid RawAgentEvent objects" });
+            return;
+          }
+          const results = this.session.ingestBatch(body.events);
+          sendJsonNoCors(res, 200, { count: results.length, results });
           return;
         }
 
@@ -884,7 +1197,7 @@ export class PeekfeedSidecarServer {
             action === "expand"
               ? this.session.expandSubagent(childId)
               : this.session.collapseSubagent(childId);
-          sendJson(res, 200, { expandedSubagentIds: expanded });
+          sendJsonNoCors(res, 200, { expandedSubagentIds: expanded });
           return;
         }
 
@@ -894,14 +1207,14 @@ export class PeekfeedSidecarServer {
           const action = attActionMatch[2]!;
           if (action === "approve") {
             if (!this.session.approveAttachment(attId)) {
-              sendJson(res, 404, { error: "Attachment unavailable" });
+              sendJsonNoCors(res, 404, { error: "Attachment unavailable" });
               return;
             }
-            sendJson(res, 200, { attachmentId: attId, shared: true });
+            sendJsonNoCors(res, 200, { attachmentId: attId, shared: true });
             return;
           }
           this.session.revokeAttachment(attId);
-          sendJson(res, 200, { attachmentId: attId, shared: false });
+          sendJsonNoCors(res, 200, { attachmentId: attId, shared: false });
           return;
         }
 
@@ -910,7 +1223,7 @@ export class PeekfeedSidecarServer {
           const attId = decodeURIComponent(hostAttPreviewMatch[1]!);
           const stored = this.session.getAttachmentForHost(attId);
           if (!stored) {
-            sendJson(res, 404, { error: "Attachment not found" });
+            sendJsonNoCors(res, 404, { error: "Attachment not found" });
             return;
           }
           res.writeHead(200, buildSafeAttachmentHeaders(stored.bytes, stored.name));
@@ -921,11 +1234,11 @@ export class PeekfeedSidecarServer {
         if (method === "POST" && pathname === "/api/host/admission") {
           const body = await readJsonBody(req);
           if (body.mode !== "auto" && body.mode !== "manual") {
-            sendJson(res, 400, { error: 'mode must be "auto" or "manual"' });
+            sendJsonNoCors(res, 400, { error: 'mode must be "auto" or "manual"' });
             return;
           }
           const mode: AdmissionMode = this.session.setAdmissionMode(body.mode);
-          sendJson(res, 200, { admissionMode: mode });
+          sendJsonNoCors(res, 200, { admissionMode: mode });
           return;
         }
 
@@ -933,11 +1246,11 @@ export class PeekfeedSidecarServer {
           const body = await readJsonBody(req);
           const ttlMs = parseTtlBodyMs(body);
           if (ttlMs === undefined) {
-            sendJson(res, 400, { error: "Provide duration (e.g. '30m', '2h') or ttlMs" });
+            sendJsonNoCors(res, 400, { error: "Provide duration (e.g. '30m', '2h') or ttlMs" });
             return;
           }
           const expiresAt = this.session.setTtlFromNow(ttlMs);
-          sendJson(res, 200, { expiresAt, remainingMs: Math.max(0, expiresAt - Date.now()) });
+          sendJsonNoCors(res, 200, { expiresAt, remainingMs: Math.max(0, expiresAt - Date.now()) });
           return;
         }
 
@@ -945,14 +1258,14 @@ export class PeekfeedSidecarServer {
           const body = await readJsonBody(req);
           const minutes = parseExtendMinutes(body);
           const expiresAt = this.session.extendTtl(minutes * 60 * 1000);
-          sendJson(res, 200, { expiresAt });
+          sendJsonNoCors(res, 200, { expiresAt });
           return;
         }
 
         if (method === "POST" && pathname === "/api/host/stop") {
           const stopped = this.stopAndTerminate("stream_stopped");
           this.guestSidecar?.terminateConnections("stream_stopped");
-          sendJson(res, 200, { stream: stopped });
+          sendJsonNoCors(res, 200, { stream: stopped });
           return;
         }
 
@@ -966,49 +1279,28 @@ export class PeekfeedSidecarServer {
           for (const event of updates) {
             if (this.session.ingest(event).status === "emitted") accepted += 1;
           }
-          sendJson(res, 200, { ...delta, accepted, dropped: updates.length - accepted });
+          sendJsonNoCors(res, 200, { ...delta, accepted, dropped: updates.length - accepted });
           return;
         }
 
         if (isGenericIngest) {
           const body = await readJsonBody(req);
-          const validKinds = new Set([
-            "goal_update",
-            "tool_call",
-            "file_change",
-            "message",
-            "subagent_event",
-          ]);
-          const isValidRawEvent = (candidate: unknown): candidate is RawAgentEvent => {
-            if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
-              return false;
-            }
-            const ev = candidate as Record<string, unknown>;
-            return (
-              typeof ev.id === "string" &&
-              ev.id.length > 0 &&
-              typeof ev.ts === "number" &&
-              Number.isFinite(ev.ts) &&
-              typeof ev.kind === "string" &&
-              validKinds.has(ev.kind)
-            );
-          };
           if (Object.hasOwn(body, "events")) {
-            if (!Array.isArray(body.events) || !body.events.every(isValidRawEvent)) {
-              sendJson(res, 400, { error: "events must be an array of valid RawAgentEvent objects" });
+            if (!isValidRawEventBatch(body.events)) {
+              sendJsonNoCors(res, 400, { error: "events must be an array of valid RawAgentEvent objects" });
               return;
             }
             const results = body.events.map((event) => this.session.ingest(event));
             const accepted = results.filter((result) => result.status === "emitted").length;
-            sendJson(res, 200, { accepted, dropped: results.length - accepted, results });
+            sendJsonNoCors(res, 200, { accepted, dropped: results.length - accepted, results });
             return;
           }
           if (!isValidRawEvent(body)) {
-            sendJson(res, 400, { error: "Invalid RawAgentEvent payload" });
+            sendJsonNoCors(res, 400, { error: "Invalid RawAgentEvent payload" });
             return;
           }
           const result = this.session.ingest(body);
-          sendJson(res, 200, result);
+          sendJsonNoCors(res, 200, result);
           return;
         }
 
@@ -1023,21 +1315,21 @@ export class PeekfeedSidecarServer {
 
           if (action === "approve") {
             const guest = this.session.approveGuest(guestId);
-            sendJson(res, 200, { guest });
+            sendJsonNoCors(res, 200, { guest });
             return;
           }
           if (action === "deny") {
             const guest = this.session.denyGuest(guestId, reason);
             this.closeGuestConnections(guestId);
             this.guestSidecar?.closeGuestConnections(guestId);
-            sendJson(res, 200, { guest });
+            sendJsonNoCors(res, 200, { guest });
             return;
           }
           if (action === "revoke") {
             const guest = this.session.revokeGuest(guestId, reason);
             this.closeGuestConnections(guestId);
             this.guestSidecar?.closeGuestConnections(guestId);
-            sendJson(res, 200, { guest });
+            sendJsonNoCors(res, 200, { guest });
             return;
           }
         }
@@ -1073,23 +1365,33 @@ export class PeekfeedSidecarServer {
         }
 
         if (method === "GET" && pathname === "/api/stream/events") {
-          const hasExplicitAfterSeq = url.searchParams.has("afterSeq");
-          const afterSeq = Number(url.searchParams.get("afterSeq") ?? "0") || 0;
+          const afterSeqParam = url.searchParams.get("afterSeq");
+          const parsedAfterSeq =
+            afterSeqParam !== null && afterSeqParam.trim() !== ""
+              ? Number(afterSeqParam)
+              : Number.NaN;
+          const hasExplicitAfterSeq = Number.isFinite(parsedAfterSeq);
+          const afterSeq = hasExplicitAfterSeq ? Math.max(0, Math.floor(parsedAfterSeq)) : 0;
           const limitParam = url.searchParams.get("limit");
-          const limit = limitParam ? Number(limitParam) : 50;
+          const rawLimit =
+            limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : Number.NaN;
+          const limit = Number.isFinite(rawLimit)
+            ? Math.max(0, Math.min(MAX_STREAM_EVENTS_LIMIT, Math.floor(rawLimit)))
+            : 50;
           const rawWaitMs = Number(url.searchParams.get("waitMs") ?? "0");
           const waitMs = Number.isFinite(rawWaitMs)
             ? Math.max(0, Math.min(25_000, Math.floor(rawWaitMs)))
             : 0;
           const direction = hasExplicitAfterSeq ? "forward" : "latest";
-
-          let events = this.session.getRecentEventsForGuest(guestId, {
-            afterSeq,
+          const queryOptions = {
+            ...(hasExplicitAfterSeq ? { afterSeq } : {}),
             limit,
             direction,
-          });
+          } as const;
 
-          if (events.length === 0 && waitMs > 0) {
+          let events = this.session.getRecentEventsForGuest(guestId, queryOptions);
+
+          if (events.length === 0 && waitMs > 0 && limit > 0) {
             await new Promise<void>((resolveWait) => {
               let settled = false;
               let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1128,11 +1430,7 @@ export class PeekfeedSidecarServer {
             if (req.destroyed || res.destroyed || res.writableEnded) {
               return;
             }
-            events = this.session.getRecentEventsForGuest(guestId, {
-              afterSeq,
-              limit,
-              direction,
-            });
+            events = this.session.getRecentEventsForGuest(guestId, queryOptions);
           }
 
           const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
@@ -1141,6 +1439,7 @@ export class PeekfeedSidecarServer {
             events,
             nextCursor,
             disclosureLevel: level,
+            disclosureRevision: this.session.getDisclosureRevision(),
             allowedGuestViews: allowedGuestViewsForDisclosure(level),
           });
           return;
@@ -1182,24 +1481,27 @@ export class PeekfeedSidecarServer {
           // Authorize & fetch backlog first
           const backlog = this.session.getRecentEventsForGuest(guestId, { afterSeq });
           const { level } = this.session.getStream().disclosure;
+          const disclosureRevision = this.session.getDisclosureRevision();
 
-          this.openSseClient(guestId, res, backlog, level);
+          this.openSseClient(guestId, res, backlog, level, disclosureRevision);
           return;
         }
       }
 
-      sendJson(res, 404, { error: "Not found" });
+      const respondJson = isHostOnlyPath(pathname) ? sendJsonNoCors : sendJson;
+      respondJson(res, 404, { error: "Not found" });
     } catch (err) {
+      const respondJson = isHostOnlyPath(pathname) ? sendJsonNoCors : sendJson;
       if (err instanceof RequestBodyTooLargeError) {
-        sendJson(res, 413, { error: err.message });
+        respondJson(res, 413, { error: err.message });
         return;
       }
       if (err instanceof AccessDeniedError) {
-        sendJson(res, 403, { error: err.message, code: err.code });
+        respondJson(res, 403, { error: err.message, code: err.code });
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      sendJson(res, 400, { error: message });
+      respondJson(res, 400, { error: message });
     }
   }
 }

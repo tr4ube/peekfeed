@@ -225,9 +225,9 @@ describe("Web UI Viewer (Guest & Host)", () => {
     // HTTP-first initial backlog loading in openLiveStream() alongside EventSource
     expect(guestHtml).toContain("function openLiveStream()");
     expect(guestHtml).toContain("void loadInitialBacklog(startEpoch);");
-    expect(guestHtml).toContain("function fetchAuthorizedBacklog(activeEpoch)");
+    expect(guestHtml).toContain("function fetchAuthorizedBacklog(activeEpoch, opts)");
     expect(guestHtml).toContain("const pageLimit = 500;");
-    expect(guestHtml).toContain("for (let page = 0; page < 10; page += 1)");
+    expect(guestHtml).toContain("for (let page = 0; page < maxPages; page += 1)");
 
     // Resilient incremental HTTP fallback polling every 3000ms when SSE is stale (>20s after heartbeat, >4s silent connect) or errored
     expect(guestHtml).toContain("let lastSseMessageAt = 0;");
@@ -587,6 +587,13 @@ describe("Web UI Viewer (Guest & Host)", () => {
     expect(api.getSseState().lastSseMessageAt).toBe(0);
     expect(api.isSseStale(nowMs + 3000)).toBe(false);
     expect(api.isSseStale(nowMs + 4500)).toBe(true);
+
+    // Server always sends opening disclosure frame with revision before stream_event rows
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
 
     // Emit running message m1 (seq 2), then m2 (seq 3)
     es.emit("stream_event", {

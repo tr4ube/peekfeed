@@ -461,8 +461,15 @@ describe("AntigravityTranscriptAdapter", () => {
       step_index: 5,
       tool_calls: [
         { name: "read_file", args: { Path: join(workspaceDir, "README.md") } },
-        { name: "run_command", args: { CommandLine: `echo ${nonce}` } },
+        { id: "ag-run-1", name: "run_command", args: { CommandLine: `echo ${nonce}` } },
       ],
+    });
+    const targetRespLine = JSON.stringify({
+      type: "TOOL_RESPONSE",
+      step_index: 6,
+      tool_call_id: "ag-run-1",
+      name: "run_command",
+      output: `${nonce}\n`,
     });
     const launcherProseLine = JSON.stringify({
       type: "USER_INPUT",
@@ -479,6 +486,7 @@ describe("AntigravityTranscriptAdapter", () => {
     expect(isStructuredBindExecutionLine(launcherProseLine, "antigravity", nonce)).toBe(false);
     expect(isStructuredBindExecutionLine(launcherOutputLine, "antigravity", nonce)).toBe(false);
 
+    // Pending PLANNER_RESPONSE alone must not bind before completion evidence arrives.
     writeFileSync(targetLog, `${targetExecLine}\n`);
     writeFileSync(launcherLog, `${JSON.stringify({
       type: "PLANNER_RESPONSE",
@@ -492,6 +500,16 @@ describe("AntigravityTranscriptAdapter", () => {
       includeDefaultAgentDirs: false,
     });
     expect(discovered.filter((s) => s.agent === "antigravity" && s.matchesWorkspace)).toHaveLength(2);
+
+    expect(
+      await findSessionByBindNonce(nonce, {
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+      }),
+    ).toBeUndefined();
+
+    appendFileSync(targetLog, `${targetRespLine}\n`);
 
     const bound = await findSessionByBindNonce(nonce, {
       workspaceDir,

@@ -211,6 +211,87 @@ function cloneContext(context: EventContext): EventContext {
   return copy;
 }
 
+interface ParsedApplyPatch {
+  filePath: string;
+  changeType: "create" | "modify" | "delete" | "rename";
+  extraPaths: string[];
+  overflowed: boolean;
+}
+
+const APPLY_PATCH_FILE_HEADER = /^\*\*\* (Update|Add|Delete) File:[ \t]*(.+)$/;
+const APPLY_PATCH_MOVE_HEADER = /^\*\*\* Move to:[ \t]*(.+)$/;
+
+function parseApplyPatch(
+  patchText: string,
+  repoPath: string | undefined,
+): ParsedApplyPatch {
+  let primaryPath: string | undefined;
+  const headerOps: Array<"Update" | "Add" | "Delete"> = [];
+  let hasMove = false;
+  const observedPaths: string[] = [];
+  const seenPaths = new Set<string>();
+  let overflowed = false;
+
+  const recordPath = (rawPath: string) => {
+    const add = (candidate: string) => {
+      if (seenPaths.has(candidate)) return;
+      if (observedPaths.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+        overflowed = true;
+        return;
+      }
+      seenPaths.add(candidate);
+      observedPaths.push(candidate);
+    };
+
+    add(rawPath);
+    if (!isAbsolute(rawPath) && repoPath) {
+      const resolved = resolveCallDir(rawPath, repoPath);
+      const cwdResolved =
+        resolved && resolved !== rawPath
+          ? resolved
+          : `${repoPath}${repoPath.endsWith(sep) ? "" : sep}${rawPath}`;
+      add(cwdResolved);
+    }
+  };
+
+  for (const rawLine of patchText.split(/\r?\n/)) {
+    const fileHeader = APPLY_PATCH_FILE_HEADER.exec(rawLine);
+    if (fileHeader) {
+      const op = fileHeader[1] as "Update" | "Add" | "Delete";
+      const target = fileHeader[2]!.trim();
+      if (target) {
+        headerOps.push(op);
+        primaryPath ??= target;
+        recordPath(target);
+      }
+      continue;
+    }
+    const moveHeader = APPLY_PATCH_MOVE_HEADER.exec(rawLine);
+    if (moveHeader) {
+      const target = moveHeader[1]!.trim();
+      if (target) {
+        hasMove = true;
+        recordPath(target);
+      }
+    }
+  }
+
+  const filePath = primaryPath ?? "unknown-file";
+  let changeType: "create" | "modify" | "delete" | "rename";
+  if (headerOps.length === 1 && headerOps[0] === "Update" && hasMove) {
+    changeType = "rename";
+  } else if (headerOps.length > 0 && headerOps.every((op) => op === "Add")) {
+    changeType = "create";
+  } else if (headerOps.length > 0 && headerOps.every((op) => op === "Delete")) {
+    changeType = "delete";
+  } else {
+    changeType = "modify";
+  }
+
+  const extraPaths = observedPaths.filter((p) => p !== filePath);
+  return { filePath, changeType, extraPaths, overflowed };
+}
+
 /**
  * Records that may sit between a message and its mirror from the other source without ending the
  * turn. Every other record (turn_context, tool calls/outputs, task boundaries, unknown types) clears
@@ -553,28 +634,25 @@ export class CodexSessionParser {
 
         if (name === "apply_patch") {
           const patchText =
-            typeof payload.input === "string"
-              ? payload.input
-              : typeof args?.patch === "string"
-                ? args.patch
+            typeof args?.patch === "string"
+              ? args.patch
+              : typeof payload.input === "string"
+                ? payload.input
                 : "";
-          const fileMatch = patchText.match(/\*\*\* (?:Update|Add|Delete) File: (.+)/);
-          const filePath = fileMatch?.[1]?.trim() ?? "unknown-file";
-          const changeType = patchText.includes("*** Add File:")
-            ? "create"
-            : patchText.includes("*** Delete File:")
-              ? "delete"
-              : "modify";
+          const parsed = parseApplyPatch(patchText, context.repoPath);
+          const eventContext = cloneContext(context);
+          if (parsed.extraPaths.length > 0) eventContext.extraPaths = parsed.extraPaths;
+          if (parsed.overflowed) eventContext.observedPathsOverflowed = true;
           return [
             {
               id: `${id}:patch`,
               ts,
               kind: "file_change",
-              filePath,
-              changeType,
-              diffSummary: `apply_patch (${changeType}) ${filePath}`,
+              filePath: parsed.filePath,
+              changeType: parsed.changeType,
+              diffSummary: `apply_patch (${parsed.changeType}) ${parsed.filePath}`,
               diffPatch: patchText || undefined,
-              context: { ...context },
+              context: eventContext,
             },
           ];
         }
@@ -648,14 +726,19 @@ function collectRolloutFiles(rootDir: string, maxDepth = 4): string[] {
   return results;
 }
 
+interface CodexHistoryHandoff {
+  sourceLocation: string;
+  offset: number;
+  dev: number;
+  ino: number;
+  parser: CodexSessionParser;
+}
+
 export class CodexCliAdapter implements PublisherAdapter {
   readonly kind = "codex" as const;
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
-  private readonly historyPins = new WeakMap<
-    SessionDescriptor,
-    { path: string; dev: number; ino: number }
-  >();
+  private readonly historyHandoffs = new WeakMap<SessionDescriptor, CodexHistoryHandoff>();
 
   constructor(options: CodexAdapterOptions = {}) {
     this.sessionsDir = options.sessionsDir;
@@ -709,23 +792,55 @@ export class CodexCliAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const { raw, stat } = readPinnedFile(session.sourceLocation, {
+    this.historyHandoffs.delete(session);
+    const { raw: fullBuffer, stat: st } = readPinnedFile(session.sourceLocation, {
       pinnedDev: session.pinnedDev,
       pinnedIno: session.pinnedIno,
     });
     const parser = new CodexSessionParser();
     const events: RawAgentEvent[] = [];
-    for (const line of raw.toString("utf8").split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
+
+    let cursor = 0;
+    let nlIdx = fullBuffer.indexOf(0x0a, cursor);
+    while (nlIdx !== -1) {
+      let lineEnd = nlIdx;
+      if (lineEnd > cursor && fullBuffer[lineEnd - 1] === 0x0d) {
+        lineEnd -= 1;
       }
-      events.push(...parser.parseLine(trimmed));
+      const trimmed = fullBuffer.subarray(cursor, lineEnd).toString("utf8").trim();
+      if (trimmed) {
+        events.push(...parser.parseLine(trimmed));
+      }
+      cursor = nlIdx + 1;
+      nlIdx = fullBuffer.indexOf(0x0a, cursor);
     }
-    this.historyPins.set(session, {
-      path: session.sourceLocation,
-      dev: stat.dev,
-      ino: stat.ino,
+
+    let handoffOffset = fullBuffer.length;
+    if (cursor < fullBuffer.length) {
+      const trimmed = fullBuffer.subarray(cursor).toString("utf8").trim();
+      if (trimmed) {
+        let isValidJson = false;
+        try {
+          JSON.parse(trimmed);
+          isValidJson = true;
+        } catch {
+          isValidJson = false;
+        }
+        if (isValidJson) {
+          events.push(...parser.parseLine(trimmed));
+        } else {
+          // Leave offset at the start of an incomplete trailing line so watch() parses it once finished.
+          handoffOffset = cursor;
+        }
+      }
+    }
+
+    this.historyHandoffs.set(session, {
+      sourceLocation: session.sourceLocation,
+      offset: handoffOffset,
+      dev: st.dev,
+      ino: st.ino,
+      parser,
     });
     return events;
   }
@@ -735,19 +850,28 @@ export class CodexCliAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    const historyPin = this.historyPins.get(session);
-    const matchingHistoryPin = historyPin?.path === session.sourceLocation ? historyPin : undefined;
-    const hasExplicitPin = session.pinnedDev !== undefined || session.pinnedIno !== undefined;
-    const pinnedDev = hasExplicitPin ? session.pinnedDev : matchingHistoryPin?.dev;
-    const pinnedIno = hasExplicitPin ? session.pinnedIno : matchingHistoryPin?.ino;
+    const pendingHandoff = this.historyHandoffs.get(session);
+    this.historyHandoffs.delete(session);
+
+    const handoff =
+      session.startOffset === undefined &&
+      pendingHandoff !== undefined &&
+      pendingHandoff.sourceLocation === session.sourceLocation &&
+      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
+      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+        ? pendingHandoff
+        : undefined;
+
+    const pinnedDev = session.pinnedDev ?? handoff?.dev;
+    const pinnedIno = session.pinnedIno ?? handoff?.ino;
     const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
-    const parser = new CodexSessionParser();
+    const parser = handoff?.parser ?? new CodexSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev,
       pinnedIno,
-      startOffset: session.startOffset,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
     let starting = true;
     let startupError: Error | undefined;

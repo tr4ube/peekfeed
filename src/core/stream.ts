@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   AdmissionController,
+  type GuestEvictedListener,
   type GuestRecord,
   type KnockInput,
 } from "./admission.ts";
@@ -24,11 +25,12 @@ import {
   type SubagentTrack,
 } from "./model.ts";
 import { evaluateScope, sliceEventsForScope, type ScopeEvaluation } from "./scope.ts";
-import { SubagentTracker } from "./subagent.ts";
+import { SubagentTracker, type SubagentRawIdentifiers } from "./subagent.ts";
 import type { BlocklistOptions } from "../security/blocklist.ts";
 import {
   RedactionPipeline,
   type DropReason,
+  type ProjectedIdentifierKind,
   type ProjectionResult,
 } from "../security/projection.ts";
 
@@ -59,7 +61,28 @@ export interface CreateStreamOptions {
   redactHighEntropy?: boolean;
   workspaceRoot?: string;
   maxBufferedEvents?: number;
+  maxGuests?: number;
   clock?: () => number;
+}
+
+export const MAX_JS_DATE_MS = 8_640_000_000_000_000;
+
+export function isValidTimestampMs(ts: unknown): ts is number {
+  return (
+    typeof ts === "number" &&
+    Number.isFinite(ts) &&
+    Math.abs(ts) <= MAX_JS_DATE_MS &&
+    !Number.isNaN(new Date(ts).getTime())
+  );
+}
+
+function formatEventTimeUtc(ts: number): string {
+  if (!isValidTimestampMs(ts)) {
+    return "unknown";
+  }
+  const iso = new Date(ts).toISOString();
+  const tIndex = iso.indexOf("T");
+  return tIndex >= 0 ? iso.slice(tIndex + 1, tIndex + 9) : iso;
 }
 
 export type IngestResult =
@@ -69,6 +92,7 @@ export type IngestResult =
       reason:
         | "stream_expired"
         | "stream_stopped"
+        | "invalid_timestamp"
         | NonNullable<ScopeEvaluation["reason"]>
         | DropReason;
     };
@@ -88,6 +112,7 @@ export interface StreamStatusSnapshot {
   state: StreamLifecycleState;
   admissionMode: AdmissionMode;
   disclosure: DisclosureConfig;
+  disclosureRevision?: number;
   allowedGuestViews: GuestViewMode[];
   freshness?: StreamFreshness;
   createdAt: number;
@@ -120,6 +145,7 @@ export function isProjectedEventVisibleForDisclosure(
 export function sanitizeProjectedEventForDisclosure(
   event: ProjectedStreamEvent,
   disclosure: DisclosureConfig | DisclosureLevel,
+  expandedSubagentIds?: ReadonlySet<string>,
 ): ProjectedStreamEvent {
   const level = typeof disclosure === "string" ? disclosure : disclosure.level;
   if (typeof disclosure !== "string" && event.kind === "activity") {
@@ -138,16 +164,27 @@ export function sanitizeProjectedEventForDisclosure(
     if (rawFileContent !== undefined) payload.suppressedFields = [...payload.suppressedFields, "rawFileContent"];
     return { ...event, payload };
   }
-  if (
-    level === "activity_only" &&
-    event.kind === "subagent_summary" &&
-    event.payload.transcript !== undefined
-  ) {
-    const { transcript: _omitted, ...restPayload } = event.payload;
-    return {
-      ...event,
-      payload: restPayload,
-    };
+  if (event.kind === "subagent_summary") {
+    if (
+      typeof disclosure !== "string" &&
+      !(disclosure.includeSubagentLogs || expandedSubagentIds?.has(event.payload.childId))
+    ) {
+      const { transcript: _omittedTranscript, toolLog: _omittedToolLog, ...restPayload } = event.payload;
+      return {
+        ...event,
+        payload: {
+          ...restPayload,
+          logsHidden: true,
+        },
+      };
+    }
+    if (level === "activity_only" && event.payload.transcript !== undefined) {
+      const { transcript: _omitted, ...restPayload } = event.payload;
+      return {
+        ...event,
+        payload: restPayload,
+      };
+    }
   }
   return event;
 }
@@ -172,12 +209,18 @@ export class SharedStreamSession {
   private readonly events: ProjectedStreamEvent[] = [];
   private readonly fileSummaries = new Map<string, DiffFileSummary>();
   private readonly guestListeners = new Map<string, Set<GuestEventListener>>();
-  private readonly disclosureListeners = new Set<(level: DisclosureLevel) => void>();
+  private readonly disclosureListeners = new Set<(level: DisclosureLevel, disclosureRevision: number) => void>();
   private readonly expandedSubagentIds = new Set<string>();
+  private readonly subagentAliasToRaw = new Map<string, string>();
+  private readonly retainedEventSubagentRefCounts = new Map<string, number>();
+  private readonly eventIdAliasToRaw = new Map<string, string>();
+  private readonly speakerIdAliasToRaw = new Map<string, string>();
   private readonly approvedAttachmentIds = new Set<string>();
+  private readonly revokedAttachmentIds = new Set<string>();
   private readonly storedAttachments = new Map<string, { stored: StoredAttachment; projected: ProjectedAttachment }>();
   private storedAttachmentBytes = 0;
   private readonly maxBufferedEvents: number;
+  private disclosureRevision = 0;
   private nextSeq = 1;
   private currentGoal?: string;
 
@@ -185,7 +228,7 @@ export class SharedStreamSession {
     this.clock = options.clock ?? Date.now;
     const now = this.clock();
     const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
-    if (ttlMs <= 0) {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !isValidTimestampMs(now + ttlMs)) {
       throw new Error("ttlMs must be a positive number");
     }
 
@@ -224,7 +267,12 @@ export class SharedStreamSession {
       redactHighEntropy: options.redactHighEntropy,
       workspaceRoot: options.workspaceRoot,
     });
-    this.admission = new AdmissionController(this.clock, admissionMode);
+    this.admission = new AdmissionController(this.clock, admissionMode, {
+      maxGuests: options.maxGuests,
+      onGuestEvicted: (guest) => {
+        this.guestListeners.delete(guest.guestId);
+      },
+    });
     this.maxBufferedEvents = options.maxBufferedEvents ?? 2000;
   }
 
@@ -257,20 +305,26 @@ export class SharedStreamSession {
   }
 
   setDisclosure(patch: Partial<DisclosureConfig>): DisclosureConfig {
+    const prevRedactPii = this.stream.disclosure.redactPii;
     this.stream.disclosure = {
       ...this.stream.disclosure,
       ...patch,
     };
+    if (!prevRedactPii && this.stream.disclosure.redactPii) {
+      this.rescrubRetainedState();
+    } else if (prevRedactPii && !this.stream.disclosure.redactPii) {
+      this.syncSubagentIdsForCurrentDisclosure();
+    }
     if (patch.attachmentPolicy !== undefined) {
       this.syncAttachmentFlags();
     }
-    for (const listener of this.disclosureListeners) {
-      listener(this.stream.disclosure.level);
-    }
+    this.notifyDisclosureListeners();
     return { ...this.stream.disclosure };
   }
 
-  subscribeDisclosure(listener: (level: DisclosureLevel) => void): () => void {
+  subscribeDisclosure(
+    listener: (level: DisclosureLevel, disclosureRevision: number) => void,
+  ): () => void {
     this.disclosureListeners.add(listener);
     return () => {
       this.disclosureListeners.delete(listener);
@@ -283,17 +337,37 @@ export class SharedStreamSession {
   }
 
   expandSubagent(childId: string): string[] {
-    this.expandedSubagentIds.add(childId);
+    const resolvedId = this.resolveSubagentId(childId);
+    this.registerSubagentId(childId, resolvedId);
+    if (!this.expandedSubagentIds.has(resolvedId)) {
+      this.expandedSubagentIds.add(resolvedId);
+      this.notifyDisclosureListeners();
+    }
     return Array.from(this.expandedSubagentIds);
   }
 
   collapseSubagent(childId: string): string[] {
-    this.expandedSubagentIds.delete(childId);
+    const resolvedId = this.resolveSubagentId(childId);
+    const removedResolved = this.expandedSubagentIds.delete(resolvedId);
+    const removedRaw = resolvedId !== childId && this.expandedSubagentIds.delete(childId);
+    if (removedResolved || removedRaw) {
+      if (removedResolved) {
+        this.pruneSubagentAliasIfUnreferenced(resolvedId);
+      }
+      if (removedRaw) {
+        this.pruneSubagentAliasIfUnreferenced(childId);
+      }
+      this.notifyDisclosureListeners();
+    }
     return Array.from(this.expandedSubagentIds);
   }
 
   getExpandedSubagentIds(): string[] {
     return Array.from(this.expandedSubagentIds);
+  }
+
+  getDisclosureRevision(): number {
+    return this.disclosureRevision;
   }
 
   approveAttachment(attachmentId: string): boolean {
@@ -302,22 +376,35 @@ export class SharedStreamSession {
       return false;
     }
     if (!this.storedAttachments.has(attachmentId)) return false;
+    const wasShared = this.isAttachmentShared(attachmentId);
+    this.revokedAttachmentIds.delete(attachmentId);
     this.approvedAttachmentIds.add(attachmentId);
     if (this.stream.disclosure.attachmentPolicy === "summary_only") {
       this.setAttachmentPolicy("per_item_approve");
     } else {
       this.syncAttachmentFlags();
+      if (!wasShared) {
+        this.notifyDisclosureListeners();
+      }
     }
     return true;
   }
 
   revokeAttachment(attachmentId: string): void {
+    const wasShared = this.isAttachmentShared(attachmentId);
     this.approvedAttachmentIds.delete(attachmentId);
+    if (this.storedAttachments.has(attachmentId)) {
+      this.revokedAttachmentIds.add(attachmentId);
+    }
     this.syncAttachmentFlags();
+    if (wasShared) {
+      this.notifyDisclosureListeners();
+    }
   }
 
   isAttachmentShared(attachmentId: string): boolean {
-    if (this.stream.state !== "active") {
+    this.syncLifecycle();
+    if (this.stream.state !== "active" || this.revokedAttachmentIds.has(attachmentId)) {
       return false;
     }
     if (this.stream.disclosure.attachmentPolicy === "auto_share") {
@@ -357,10 +444,11 @@ export class SharedStreamSession {
     if (this.stream.state !== "active") {
       throw new Error(`Cannot set TTL when stream is ${this.stream.state}`);
     }
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+    const now = this.clock();
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !isValidTimestampMs(now + ttlMs)) {
       throw new Error("ttlMs must be a positive number");
     }
-    this.stream.expiresAt = this.clock() + ttlMs;
+    this.stream.expiresAt = now + ttlMs;
     return this.stream.expiresAt;
   }
 
@@ -369,7 +457,11 @@ export class SharedStreamSession {
     if (this.stream.state !== "active") {
       throw new Error(`Cannot extend TTL when stream is ${this.stream.state}`);
     }
-    if (additionalMs <= 0) {
+    if (
+      !Number.isFinite(additionalMs) ||
+      additionalMs <= 0 ||
+      !isValidTimestampMs(this.stream.expiresAt + additionalMs)
+    ) {
       throw new Error("additionalMs must be positive");
     }
     this.stream.expiresAt += additionalMs;
@@ -390,14 +482,10 @@ export class SharedStreamSession {
   // --- Knock Admission ---
 
   knock(input: KnockInput = {}): GuestRecord {
-    this.syncLifecycle();
-    if (this.stream.state === "expired") {
-      throw new AccessDeniedError("STREAM_EXPIRED", "Stream has expired");
-    }
-    if (this.stream.state === "stopped") {
-      throw new AccessDeniedError("STREAM_STOPPED", "Stream has been stopped");
-    }
-    return this.admission.knock(input);
+    this.assertActive();
+    return this.admission.knock(input, {
+      beforeInsert: () => this.assertActive(),
+    });
   }
 
   approveNextPending(): GuestRecord | undefined {
@@ -451,6 +539,10 @@ export class SharedStreamSession {
   listAllGuests(): GuestRecord[] {
     this.syncLifecycle();
     return this.admission.listAll();
+  }
+
+  subscribeGuestEvicted(listener: GuestEvictedListener): () => void {
+    return this.admission.onEvict(listener);
   }
 
   subscribeGuest(guestId: string, listener: GuestEventListener): () => void {
@@ -510,6 +602,9 @@ export class SharedStreamSession {
     if (this.stream.state === "stopped") {
       return { status: "dropped", reason: "stream_stopped" };
     }
+    if (!isValidTimestampMs(rawEvent.ts)) {
+      return { status: "dropped", reason: "invalid_timestamp" };
+    }
 
     const scopeResult = evaluateScope(rawEvent, this.stream.scope);
     if (!scopeResult.allowed) {
@@ -530,6 +625,30 @@ export class SharedStreamSession {
     }
 
     const event = projection.event;
+    this.registerEventId(rawEvent.id, event.id);
+    if (
+      rawEvent.kind === "message" &&
+      rawEvent.speaker?.id &&
+      event.kind === "chat" &&
+      event.payload.speaker.id
+    ) {
+      this.registerSpeakerId(rawEvent.speaker.id, event.payload.speaker.id);
+    }
+    const rawSubagentIds: SubagentRawIdentifiers | undefined =
+      rawEvent.kind === "subagent_event"
+        ? {
+            childId: rawEvent.childId,
+            parentEventId: rawEvent.parentEventId,
+            parentChildId: rawEvent.parentChildId,
+          }
+        : undefined;
+    if (rawEvent.kind === "subagent_event" && event.kind === "subagent_summary") {
+      this.registerSubagentId(rawEvent.childId, event.payload.childId);
+      if (rawEvent.parentChildId && event.payload.parentChildId) {
+        this.registerSubagentId(rawEvent.parentChildId, event.payload.parentChildId);
+      }
+      this.registerEventId(rawEvent.parentEventId, event.payload.parentEventId);
+    }
     this.nextSeq += 1;
     if (this.stream.freshness && (event.kind === "chat" || event.kind === "goal_update")) {
       this.stream.freshness = {
@@ -537,17 +656,51 @@ export class SharedStreamSession {
         lastChatSyncAt: this.clock(),
       };
     }
-    this.recordEvent(event);
+    this.recordEvent(event, rawSubagentIds);
 
+    const projectedRevision = this.disclosureRevision;
     const deliveredTo: string[] = [];
-    for (const [guestId, listeners] of this.guestListeners.entries()) {
-      if (!this.admission.canReceiveEvents(guestId)) {
-        continue;
+    for (const [guestId, listeners] of Array.from(this.guestListeners.entries())) {
+      let deliveredToGuest = false;
+      for (const listener of Array.from(listeners)) {
+        this.syncLifecycle();
+        if (this.stream.state !== "active") {
+          break;
+        }
+        if (!this.admission.canReceiveEvents(guestId)) {
+          break;
+        }
+        if (!this.guestListeners.get(guestId)?.has(listener)) {
+          continue;
+        }
+        let deliverable: ProjectedStreamEvent | undefined = event;
+        if (this.disclosureRevision !== projectedRevision) {
+          const retained = this.findRetainedEventBySeq(event.seq);
+          if (
+            !retained ||
+            !isProjectedEventVisibleForDisclosure(retained, this.stream.disclosure.level)
+          ) {
+            deliverable = undefined;
+          } else {
+            deliverable = sanitizeProjectedEventForDisclosure(
+              retained,
+              this.stream.disclosure,
+              this.expandedSubagentIds,
+            );
+          }
+        }
+        if (!deliverable) {
+          continue;
+        }
+        listener(deliverable);
+        deliveredToGuest = true;
       }
-      for (const listener of listeners) {
-        listener(event);
+      if (deliveredToGuest) {
+        deliveredTo.push(guestId);
       }
-      deliveredTo.push(guestId);
+      if (this.stream.state !== "active") {
+        break;
+      }
     }
 
     return { status: "emitted", event, deliveredTo };
@@ -600,11 +753,20 @@ export class SharedStreamSession {
 
     const safePublisher: StreamPublisher = {
       kind: this.stream.publisher.kind,
-      agentVersion: this.stream.publisher.agentVersion,
+      agentVersion:
+        this.stream.publisher.agentVersion !== undefined
+          ? this.redactForDisplay(this.stream.publisher.agentVersion)
+          : undefined,
       sessionId: this.stream.publisher.sessionId
         ? this.redactForDisplay(this.stream.publisher.sessionId)
         : undefined,
     };
+    const safeFreshness: StreamFreshness | undefined = this.stream.freshness
+      ? {
+          ...this.stream.freshness,
+          label: this.redactForDisplay(this.stream.freshness.label),
+        }
+      : undefined;
 
     return {
       streamId: this.stream.id,
@@ -613,8 +775,9 @@ export class SharedStreamSession {
       state: this.stream.state,
       admissionMode: this.stream.admissionMode,
       disclosure: { ...this.stream.disclosure },
+      disclosureRevision: this.disclosureRevision,
       allowedGuestViews: allowedGuestViewsForDisclosure(level),
-      freshness: this.stream.freshness ? { ...this.stream.freshness } : undefined,
+      freshness: safeFreshness,
       createdAt: this.stream.createdAt,
       expiresAt: this.stream.expiresAt,
       remainingMs,
@@ -662,7 +825,7 @@ export class SharedStreamSession {
       lines.push(`(no events yet)`);
     } else {
       for (const ev of events) {
-        const t = new Date(ev.ts).toISOString().slice(11, 19);
+        const t = formatEventTimeUtc(ev.ts);
         if (ev.kind === "chat") {
           const speakerLabel = ev.payload.speaker?.name ?? ev.payload.role;
           const attNotes = (ev.payload.attachments ?? [])
@@ -697,17 +860,26 @@ export class SharedStreamSession {
   getHostPreviewEvents(
     options: { afterSeq?: number; limit?: number; direction?: "forward" | "latest" } = {},
   ): ProjectedStreamEvent[] {
-    const afterSeq = options.afterSeq ?? 0;
+    const hasExplicitAfterSeq =
+      options.afterSeq !== undefined && Number.isFinite(options.afterSeq);
+    const afterSeq = hasExplicitAfterSeq ? Math.max(0, Math.floor(options.afterSeq!)) : 0;
     const { level } = this.stream.disclosure;
     const filtered = this.events
       .filter((event) => event.seq > afterSeq && isProjectedEventVisibleForDisclosure(event, level))
-      .map((event) => sanitizeProjectedEventForDisclosure(event, this.stream.disclosure));
-    if (options.limit !== undefined && options.limit >= 0) {
-      // Explicit forward-cursor paging returns the earliest N matches so callers never skip events.
-      // Initial snapshot requests (afterSeq === 0 without explicit forward direction) keep latest-N semantics.
+      .map((event) =>
+        sanitizeProjectedEventForDisclosure(event, this.stream.disclosure, this.expandedSubagentIds),
+      );
+    if (options.limit !== undefined && Number.isFinite(options.limit) && options.limit >= 0) {
+      const limit = Math.floor(options.limit);
+      if (limit === 0) {
+        return [];
+      }
+      // Explicit afterSeq cursor paging (including afterSeq: 0) returns the earliest N matches so
+      // callers never skip events. Requests that omit afterSeq (without explicit forward direction)
+      // keep latest-N semantics.
       const useForward =
-        options.direction === "forward" || (options.direction === undefined && afterSeq > 0);
-      return useForward ? filtered.slice(0, options.limit) : filtered.slice(-options.limit);
+        options.direction === "forward" || (options.direction === undefined && hasExplicitAfterSeq);
+      return useForward ? filtered.slice(0, limit) : filtered.slice(-limit);
     }
     return filtered;
   }
@@ -732,7 +904,11 @@ export class SharedStreamSession {
       if (!isProjectedEventVisibleForDisclosure(event, level)) {
         continue;
       }
-      const sanitized = sanitizeProjectedEventForDisclosure(event, this.stream.disclosure);
+      const sanitized = sanitizeProjectedEventForDisclosure(
+        event,
+        this.stream.disclosure,
+        this.expandedSubagentIds,
+      );
       if (JSON.stringify(sanitized.payload).toLowerCase().includes(needle)) {
         matches.push(sanitized);
       }
@@ -741,6 +917,290 @@ export class SharedStreamSession {
   }
 
   // --- Internal helpers ---
+
+  private findRetainedEventBySeq(seq: number): ProjectedStreamEvent | undefined {
+    for (let i = this.events.length - 1; i >= 0; i -= 1) {
+      const ev = this.events[i]!;
+      if (ev.seq === seq) {
+        return ev;
+      }
+      if (ev.seq < seq) {
+        break;
+      }
+    }
+    return undefined;
+  }
+
+  private registerBoundedAlias(
+    map: Map<string, string>,
+    rawOrAliasId: string,
+    projectedId?: string,
+  ): void {
+    if (!rawOrAliasId) {
+      return;
+    }
+    const canonicalRaw = map.get(rawOrAliasId) ?? rawOrAliasId;
+    if (projectedId && projectedId !== canonicalRaw) {
+      // Refresh LRU insertion order so active/reused aliases stay fresh.
+      map.delete(projectedId);
+      map.set(projectedId, canonicalRaw);
+      const maxEntries = Math.max(1024, this.maxBufferedEvents * 4);
+      if (map.size > maxEntries) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) {
+          map.delete(oldest);
+        }
+      }
+    }
+  }
+
+  private registerEventId(rawOrAliasId: string, projectedId?: string): void {
+    const canonicalRaw = this.getCanonicalRawIdentifier(rawOrAliasId, "event");
+    this.registerBoundedAlias(this.eventIdAliasToRaw, canonicalRaw, projectedId);
+  }
+
+  private registerSpeakerId(rawOrAliasId: string, projectedId?: string): void {
+    this.registerBoundedAlias(this.speakerIdAliasToRaw, rawOrAliasId, projectedId);
+  }
+
+  private getCanonicalRawIdentifier(id: string, kind: ProjectedIdentifierKind): string {
+    if (!id) {
+      return id;
+    }
+    if (kind === "subagent") {
+      return this.subagentAliasToRaw.get(id) ?? this.subagents.getCanonicalRawChildId(id) ?? id;
+    }
+    if (kind === "speaker") {
+      return this.speakerIdAliasToRaw.get(id) ?? id;
+    }
+    return this.eventIdAliasToRaw.get(id) ?? this.subagents.getCanonicalRawParentEventId(id) ?? id;
+  }
+
+  private resolveEventId(eventId: string): string {
+    if (!eventId) {
+      return eventId;
+    }
+    const canonicalRaw = this.getCanonicalRawIdentifier(eventId, "event");
+    return this.pipeline.redactIdentifier(canonicalRaw, this.stream.disclosure);
+  }
+
+  private registerSubagentId(rawId: string, projectedId?: string): void {
+    if (!rawId) {
+      return;
+    }
+    const canonicalRaw = this.getCanonicalRawIdentifier(rawId, "subagent");
+    if (projectedId && projectedId !== canonicalRaw) {
+      this.subagentAliasToRaw.set(projectedId, canonicalRaw);
+    }
+  }
+
+  private incrementRetainedEventSubagentRef(id: string): void {
+    if (!id) {
+      return;
+    }
+    this.retainedEventSubagentRefCounts.set(id, (this.retainedEventSubagentRefCounts.get(id) ?? 0) + 1);
+  }
+
+  private decrementRetainedEventSubagentRef(id: string): void {
+    if (!id) {
+      return;
+    }
+    const next = (this.retainedEventSubagentRefCounts.get(id) ?? 0) - 1;
+    if (next <= 0) {
+      this.retainedEventSubagentRefCounts.delete(id);
+    } else {
+      this.retainedEventSubagentRefCounts.set(id, next);
+    }
+  }
+
+  private isSubagentAliasReferenced(alias: string): boolean {
+    return (
+      this.retainedEventSubagentRefCounts.has(alias) ||
+      this.expandedSubagentIds.has(alias) ||
+      this.subagents.getCanonicalRawChildId(alias) !== undefined
+    );
+  }
+
+  private pruneSubagentAliasIfUnreferenced(alias: string): void {
+    if (!alias || this.isSubagentAliasReferenced(alias)) {
+      return;
+    }
+    this.subagentAliasToRaw.delete(alias);
+  }
+
+  private rebuildRetainedSubagentTracking(): void {
+    this.retainedEventSubagentRefCounts.clear();
+    for (const ev of this.events) {
+      if (ev.kind !== "subagent_summary") {
+        continue;
+      }
+      this.incrementRetainedEventSubagentRef(ev.payload.childId);
+      if (ev.payload.parentChildId) {
+        this.incrementRetainedEventSubagentRef(ev.payload.parentChildId);
+      }
+    }
+    for (const alias of Array.from(this.subagentAliasToRaw.keys())) {
+      if (!this.isSubagentAliasReferenced(alias)) {
+        this.subagentAliasToRaw.delete(alias);
+      }
+    }
+  }
+
+  private resolveSubagentId(childId: string): string {
+    if (!childId) {
+      return childId;
+    }
+    const canonicalRaw = this.getCanonicalRawIdentifier(childId, "subagent");
+    return this.pipeline.redactIdentifier(canonicalRaw, this.stream.disclosure);
+  }
+
+  private syncSubagentIdsForCurrentDisclosure(): void {
+    const remap = (id: string) => {
+      const next = this.resolveSubagentId(id);
+      this.registerSubagentId(id, next);
+      return next;
+    };
+    for (let i = 0; i < this.events.length; i += 1) {
+      const ev = this.events[i]!;
+      if (ev.kind !== "subagent_summary") {
+        continue;
+      }
+      const nextChildId = remap(ev.payload.childId);
+      const nextParentChildId =
+        ev.payload.parentChildId !== undefined ? remap(ev.payload.parentChildId) : undefined;
+      if (nextChildId !== ev.payload.childId || nextParentChildId !== ev.payload.parentChildId) {
+        this.registerSubagentId(ev.payload.childId, nextChildId);
+        if (ev.payload.parentChildId && nextParentChildId) {
+          this.registerSubagentId(ev.payload.parentChildId, nextParentChildId);
+        }
+        this.events[i] = {
+          ...ev,
+          payload: {
+            ...ev.payload,
+            childId: nextChildId,
+            parentChildId: nextParentChildId,
+          },
+        };
+      }
+    }
+    this.subagents.remapChildIds(remap);
+    const remappedExpanded = new Set<string>();
+    for (const id of this.expandedSubagentIds) {
+      const nextId = remap(id);
+      this.registerSubagentId(id, nextId);
+      remappedExpanded.add(nextId);
+    }
+    this.expandedSubagentIds.clear();
+    for (const id of remappedExpanded) {
+      this.expandedSubagentIds.add(id);
+    }
+    this.rebuildRetainedSubagentTracking();
+  }
+
+  private rescrubRetainedState(): void {
+    const disclosure = this.stream.disclosure;
+    const resolveRawIdentifier = (id: string, kind: ProjectedIdentifierKind): string =>
+      this.getCanonicalRawIdentifier(id, kind);
+    for (let i = 0; i < this.events.length; i += 1) {
+      const prev = this.events[i]!;
+      const scrubbed = this.pipeline.redactProjectedEvent(prev, disclosure, {
+        resolveRawIdentifier,
+      });
+      this.events[i] = scrubbed;
+      this.registerEventId(prev.id, scrubbed.id);
+      if (
+        prev.kind === "chat" &&
+        prev.payload.speaker.id &&
+        scrubbed.kind === "chat" &&
+        scrubbed.payload.speaker.id
+      ) {
+        this.registerSpeakerId(prev.payload.speaker.id, scrubbed.payload.speaker.id);
+      }
+      if (prev.kind === "subagent_summary" && scrubbed.kind === "subagent_summary") {
+        this.registerSubagentId(prev.payload.childId, scrubbed.payload.childId);
+        if (prev.payload.parentChildId && scrubbed.payload.parentChildId) {
+          this.registerSubagentId(prev.payload.parentChildId, scrubbed.payload.parentChildId);
+        }
+        this.registerEventId(prev.payload.parentEventId, scrubbed.payload.parentEventId);
+      }
+      if (scrubbed.kind === "chat" && scrubbed.payload.attachments) {
+        for (const att of scrubbed.payload.attachments) {
+          const entry = this.storedAttachments.get(att.id);
+          if (entry) {
+            entry.projected = att;
+            entry.stored.name = att.name;
+            entry.stored.mimeType = att.mimeType;
+          }
+        }
+      }
+    }
+    if (this.currentGoal !== undefined) {
+      this.currentGoal = this.redactForDisplay(this.currentGoal);
+    }
+    const remappedSubagents = this.subagents.rescrub(
+      (text) => this.redactForDisplay(text),
+      (id) => {
+        const next = this.resolveSubagentId(id);
+        this.registerSubagentId(id, next);
+        return next;
+      },
+      (id) => {
+        const next = this.resolveEventId(id);
+        this.registerEventId(id, next);
+        return next;
+      },
+    );
+    for (const [oldId, newId] of remappedSubagents) {
+      this.registerSubagentId(oldId, newId);
+    }
+    const remappedExpanded = new Set<string>();
+    for (const id of this.expandedSubagentIds) {
+      const nextId = this.resolveSubagentId(id);
+      this.registerSubagentId(id, nextId);
+      remappedExpanded.add(nextId);
+    }
+    this.expandedSubagentIds.clear();
+    for (const id of remappedExpanded) {
+      this.expandedSubagentIds.add(id);
+    }
+    this.rebuildRetainedSubagentTracking();
+    const rebuiltSummaries = new Map<string, DiffFileSummary>();
+    for (const summary of this.fileSummaries.values()) {
+      const safePath = this.redactForDisplay(summary.filePath);
+      const safeDiffSummary =
+        summary.lastDiffSummary !== undefined
+          ? this.redactForDisplay(summary.lastDiffSummary)
+          : undefined;
+      const existing = rebuiltSummaries.get(safePath);
+      if (!existing) {
+        rebuiltSummaries.set(safePath, {
+          ...summary,
+          filePath: safePath,
+          lastDiffSummary: safeDiffSummary,
+        });
+      } else {
+        existing.touchCount += summary.touchCount;
+        if (summary.lastUpdatedAt >= existing.lastUpdatedAt) {
+          existing.lastChangeType = summary.lastChangeType;
+          existing.lastUpdatedAt = summary.lastUpdatedAt;
+          if (safeDiffSummary !== undefined) {
+            existing.lastDiffSummary = safeDiffSummary;
+          }
+        }
+      }
+    }
+    this.fileSummaries.clear();
+    for (const [k, v] of rebuiltSummaries) {
+      this.fileSummaries.set(k, v);
+    }
+  }
+
+  private notifyDisclosureListeners(): void {
+    this.disclosureRevision += 1;
+    for (const listener of this.disclosureListeners) {
+      listener(this.stream.disclosure.level, this.disclosureRevision);
+    }
+  }
 
   private syncLifecycle(): void {
     if (this.stream.state === "active" && this.clock() >= this.stream.expiresAt) {
@@ -769,6 +1229,7 @@ export class SharedStreamSession {
     this.storedAttachmentBytes -= entry.stored.bytes.length;
     this.storedAttachments.delete(id);
     this.approvedAttachmentIds.delete(id);
+    this.revokedAttachmentIds.delete(id);
     entry.projected.shared = false;
     delete entry.projected.url;
   }
@@ -776,11 +1237,15 @@ export class SharedStreamSession {
   private syncAttachmentFlags(): void {
     for (const [id, { projected }] of this.storedAttachments) {
       projected.shared = this.isAttachmentShared(id);
-      projected.url = projected.shared ? `/api/stream/attachments/${id}` : undefined;
+      if (projected.shared) {
+        projected.url = `/api/stream/attachments/${id}`;
+      } else {
+        delete projected.url;
+      }
     }
   }
 
-  private assertGuestAuthorized(guestId: string): void {
+  private assertActive(): void {
     this.syncLifecycle();
     if (this.stream.state === "expired") {
       throw new AccessDeniedError("STREAM_EXPIRED", "Stream has expired");
@@ -788,6 +1253,10 @@ export class SharedStreamSession {
     if (this.stream.state === "stopped") {
       throw new AccessDeniedError("STREAM_STOPPED", "Stream has been stopped");
     }
+  }
+
+  private assertGuestAuthorized(guestId: string): void {
+    this.assertActive();
     if (!this.admission.canReceiveEvents(guestId)) {
       throw new AccessDeniedError(
         "GUEST_NOT_APPROVED",
@@ -796,12 +1265,27 @@ export class SharedStreamSession {
     }
   }
 
-  private recordEvent(event: ProjectedStreamEvent): void {
+  private recordEvent(
+    event: ProjectedStreamEvent,
+    rawSubagentIds?: SubagentRawIdentifiers,
+  ): void {
     this.events.push(event);
+    if (event.kind === "subagent_summary") {
+      this.incrementRetainedEventSubagentRef(event.payload.childId);
+      if (event.payload.parentChildId) {
+        this.incrementRetainedEventSubagentRef(event.payload.parentChildId);
+      }
+    }
+    let evicted: ProjectedStreamEvent | undefined;
     if (this.events.length > this.maxBufferedEvents) {
-      const evicted = this.events.shift();
+      evicted = this.events.shift();
       if (evicted?.kind === "chat") {
         for (const attachment of evicted.payload.attachments ?? []) this.releaseAttachment(attachment.id);
+      } else if (evicted?.kind === "subagent_summary") {
+        this.decrementRetainedEventSubagentRef(evicted.payload.childId);
+        if (evicted.payload.parentChildId) {
+          this.decrementRetainedEventSubagentRef(evicted.payload.parentChildId);
+        }
       }
     }
 
@@ -828,13 +1312,20 @@ export class SharedStreamSession {
         }
         break;
       case "subagent_summary":
-        this.subagents.applyProjectedEvent(event);
+        this.subagents.applyProjectedEvent(event, rawSubagentIds);
         for (const filePath of event.payload.touchedFiles) {
           this.upsertFileSummary(filePath, "tool_touch", event.ts, undefined);
         }
         break;
       case "chat":
         break;
+    }
+
+    if (evicted?.kind === "subagent_summary") {
+      this.pruneSubagentAliasIfUnreferenced(evicted.payload.childId);
+      if (evicted.payload.parentChildId) {
+        this.pruneSubagentAliasIfUnreferenced(evicted.payload.parentChildId);
+      }
     }
   }
 

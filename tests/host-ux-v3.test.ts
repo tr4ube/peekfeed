@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -16,8 +17,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, request, type Server } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { discoverSessions } from "../src/adapters/discover.ts";
 import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
@@ -107,7 +108,7 @@ let launcher: PeekfeedLauncherServer | undefined;
 const extraServers: Server[] = [];
 
 beforeEach(() => {
-  root = mkdtempSync(fileURLToPath(new URL("../.test-host-ux-v3-", import.meta.url)));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-host-ux-v3-")));
   workspaceDir = join(root, "repo-alpha");
   otherWorkspaceDir = join(root, "repo-beta");
   claudeDir = join(root, "claude-projects");
@@ -316,8 +317,10 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
 
     // Control file is 0600 inside 0700 dir with matching PID and secret.
     expect(existsSync(controlPath)).toBe(true);
-    expect(statSync(controlPath).mode & 0o777).toBe(0o600);
-    expect(statSync(dirname(controlPath)).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") {
+      expect(statSync(controlPath).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(controlPath)).mode & 0o777).toBe(0o700);
+    }
     const rec = readLauncherControlFile(controlPath);
     expect(rec).toMatchObject({
       pid: process.pid,
@@ -913,8 +916,17 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
         content: [{ type: "tool_use", id: "b1", name: "Bash", input: { command } }],
       },
     };
-    appendFileSync(s1, JSON.stringify(execRec) + "\n");
-    appendFileSync(s2, JSON.stringify(execRec) + "\n");
+    const execRes = {
+      type: "user",
+      uuid: "bind-exec-res",
+      cwd: workspaceDir,
+      timestamp: Date.now(),
+      message: {
+        content: [{ type: "tool_result", tool_use_id: "b1", content: `${nonce}\n` }],
+      },
+    };
+    appendFileSync(s1, JSON.stringify(execRec) + "\n" + JSON.stringify(execRes) + "\n");
+    appendFileSync(s2, JSON.stringify(execRec) + "\n" + JSON.stringify(execRes) + "\n");
 
     const multiRes = await fetch(`${started.localUrl}/api/launcher/bind/${nonce}`, {
       headers: client.getHeaders,
@@ -939,7 +951,18 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
         message: {
           content: [{ type: "tool_use", id: "b2", name: "Bash", input: { command: bind2.command } }],
         },
-      }) + "\n",
+      }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: "bind-exec-2-res",
+          cwd: workspaceDir,
+          timestamp: Date.now(),
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "b2", content: `${bind2.nonce}\n` }],
+          },
+        }) +
+        "\n",
     );
     const matchRes = await fetch(`${started.localUrl}/api/launcher/bind/${bind2.nonce}`, {
       headers: client.getHeaders,

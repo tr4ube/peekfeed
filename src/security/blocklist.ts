@@ -93,14 +93,26 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(out, "i");
 }
 
+function collapseSingleDotSegments(path: string): string {
+  if (!path.includes(".")) {
+    return path;
+  }
+  const leadingSlash = path.startsWith("/");
+  const rawParts = (leadingSlash ? path.slice(1) : path).split("/");
+  // Collapse redundant `.` segments while preserving `..` so traversal past denied dirs stays blocked.
+  const parts = rawParts.filter((part) => part !== "" && part !== ".");
+  if (parts.length === 0) {
+    return leadingSlash ? "/" : ".";
+  }
+  return leadingSlash ? `/${parts.join("/")}` : parts.join("/");
+}
+
 function normalizeCandidatePath(rawPath: string): string {
   let normalized = normalizePathForMatch(rawPath.trim());
   if (normalized.startsWith("~/")) {
     normalized = `home/${normalized.slice(2)}`;
-  } else if (normalized.startsWith("./")) {
-    normalized = normalized.slice(2);
   }
-  return normalized;
+  return collapseSingleDotSegments(normalized);
 }
 
 function getBasename(normalizedPath: string): string {
@@ -108,15 +120,25 @@ function getBasename(normalizedPath: string): string {
   return idx === -1 ? normalizedPath : normalizedPath.slice(idx + 1);
 }
 
-function stripT3WorktreePrefix(candidate: string): string {
+function expandT3WorktreeCandidates(candidate: string): string[] {
   // User git checkouts created by T3 live under `.t3/worktrees/<project>/<branch>/...`.
-  // Strip that outer worktree prefix so normal project files are not over-blocked by `**/.t3/**`,
-  // while still blocking traversal (`..`), nested `.t3/` directories, `.env`, `T3-CONTEXT.md`, etc.
+  // Strip ONLY the first `.t3/worktrees/` segment while preserving any parent prefix (so denied
+  // ancestors like `.ssh/.t3/worktrees/...` or `.t3/userdata/.t3/worktrees/...` remain blocked)
+  // and requiring at least `<project>/<branch>` after it.
+  // Also retain the worktree-relative `<project>/<branch>/...` form so anchored custom deny
+  // patterns (e.g. `project/branch/private/**`) continue matching absolute worktree paths.
   if (/(?:^|\/)\.\.(?:\/|$)/.test(candidate)) {
-    return candidate;
+    return [candidate];
   }
-  const match = /^(?:.*\/)?\.t3\/worktrees\/([^/]+(?:\/[^/]+)*)$/i.exec(candidate);
-  return match ? match[1]! : candidate;
+  const match = /^((?:.*?\/)?)\.t3\/worktrees\/([^/]+\/[^/]+(?:\/.*)?)$/i.exec(candidate);
+  if (!match) {
+    return [candidate];
+  }
+  const ancestorPreserving = `${match[1]}${match[2]}`;
+  const worktreeRelative = match[2]!;
+  return ancestorPreserving === worktreeRelative
+    ? [ancestorPreserving]
+    : [ancestorPreserving, worktreeRelative];
 }
 
 export class PathSourceBlocklist {
@@ -137,16 +159,14 @@ export class PathSourceBlocklist {
     if (!filePath.trim()) {
       return false;
     }
-    const candidate = stripT3WorktreePrefix(normalizeCandidatePath(filePath));
-    const basename = getBasename(candidate).toLowerCase();
-    const withLeadingSlash = candidate.startsWith("/") ? candidate : `/${candidate}`;
+    const candidates = expandT3WorktreeCandidates(normalizeCandidatePath(filePath));
+    const basename = getBasename(candidates[0]!).toLowerCase();
+    const matchForms = candidates.flatMap((candidate) =>
+      candidate.startsWith("/") ? [candidate] : [candidate, `/${candidate}`],
+    );
 
     // Denied directories / non-env artifacts always take precedence over env template exemptions.
-    if (
-      this.compiledStrictPatterns.some(
-        (regex) => regex.test(candidate) || regex.test(withLeadingSlash),
-      )
-    ) {
+    if (this.compiledStrictPatterns.some((regex) => matchForms.some((form) => regex.test(form)))) {
       return true;
     }
 
@@ -154,9 +174,7 @@ export class PathSourceBlocklist {
       return false;
     }
 
-    return this.compiledEnvPatterns.some(
-      (regex) => regex.test(candidate) || regex.test(withLeadingSlash),
-    );
+    return this.compiledEnvPatterns.some((regex) => matchForms.some((form) => regex.test(form)));
   }
 
   /**
