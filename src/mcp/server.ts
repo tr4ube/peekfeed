@@ -573,6 +573,9 @@ function parseStreamStatusSnapshot(
   };
   const title = expectOptionalString(raw.title, scrub);
   if (title !== undefined) status.title = title;
+  if (raw.disclosureRevision !== undefined) {
+    status.disclosureRevision = expectNonNegativeSafeInteger(raw.disclosureRevision);
+  }
   if (freshness !== undefined) status.freshness = freshness;
   const currentGoal = expectOptionalString(raw.currentGoal, scrub);
   if (currentGoal !== undefined) status.currentGoal = currentGoal;

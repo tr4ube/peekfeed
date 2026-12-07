@@ -1235,6 +1235,18 @@ function createGuestUiHarness(
     upsertEventRecord,
   };`;
 
+  const normalizedFetchHandler = (url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => {
+    try {
+      const parsed = new URL(url, "https://guest.example.test");
+      if (parsed.origin === "https://guest.example.test") {
+        return fetchHandler(`${parsed.pathname}${parsed.search}`, init);
+      }
+    } catch {
+      // Fall through to raw URL.
+    }
+    return fetchHandler(url, init);
+  };
+
   const api = new Function(
     "window",
     "document",
@@ -1253,9 +1265,9 @@ function createGuestUiHarness(
   )(
     fakeWin,
     fakeDoc,
-    { origin: "https://guest.example.test" },
+    { origin: "https://guest.example.test", href: "https://guest.example.test/" },
     { clipboard: { writeText: async () => {} } },
-    fetchHandler,
+    normalizedFetchHandler,
     FakeEventSource,
     Date,
     fakeSetTimeout,
