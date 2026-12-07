@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EnvLiteralMasker, parseEnvLiterals } from "../src/security/env-masker.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
 import { scrubSecretsAndPii, shannonEntropy } from "../src/security/scrubber.ts";
 
 describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", () => {
@@ -42,6 +43,102 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
     for (const url of ["https://example.com/@user", "https://example.com:8443/@user"]) {
       const res = scrubSecretsAndPii(url, { redactPii: true });
       expect(res.text).toBe(url);
+      expect(res.count).toBe(0);
+      expect(res.categories).toEqual([]);
+    }
+  });
+
+  test("redacts connection strings with apostrophes in userinfo while preserving surrounding quotes", () => {
+    const cases = [
+      {
+        input: "postgres://user:demo'pass@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["demo'pass", "demo", "pass"],
+      },
+      {
+        input: "'postgres://user:demo'pass@localhost/db'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost/db'",
+        leaks: ["demo'pass", "demo", "pass"],
+      },
+      {
+        input: String.raw`'postgres://user:demo\'pass@localhost/db'`,
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost/db'",
+        leaks: ["demo", "pass"],
+      },
+      {
+        input: "'postgres://user:pass@localhost/db'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost/db'",
+        leaks: ["user:pass", "pass"],
+      },
+      {
+        input: `"postgres://user:demo'pass@localhost/db"`,
+        expected: '"postgres://[REDACTED:CREDENTIALS]@localhost/db"',
+        leaks: ["demo'pass", "demo", "pass"],
+      },
+      {
+        input: "postgres://o'neil:demo'pass@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["o'neil", "demo'pass"],
+      },
+      {
+        input: "redis://:demo'pass@localhost:6379",
+        expected: "redis://[REDACTED:CREDENTIALS]@localhost:6379",
+        leaks: ["demo'pass"],
+      },
+      {
+        input: "mongodb+srv://user:demo'pass@cluster.example.invalid/db",
+        expected: "mongodb+srv://[REDACTED:CREDENTIALS]@cluster.example.invalid/db",
+        leaks: ["demo'pass"],
+      },
+      {
+        input: "mysql://user:demo'pass@db.internal:3306/app",
+        expected: "mysql://[REDACTED:CREDENTIALS]@db.internal:3306/app",
+        leaks: ["demo'pass"],
+      },
+      {
+        input: "https://user:demo'pass@git.example.invalid/repo.git",
+        expected: "https://[REDACTED:CREDENTIALS]@git.example.invalid/repo.git",
+        leaks: ["demo'pass"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of cases) {
+      // Default scrubber options
+      const res = scrubSecretsAndPii(input);
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["connection_string"]);
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+
+      // Idempotent on second pass
+      const again = scrubSecretsAndPii(res.text);
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
+
+    // Multiple single-quoted credential URLs with apostrophes on one line
+    const multi = scrubSecretsAndPii(
+      "'postgres://u1:d'p1@h1/d1','redis://:d'p2@h2:6379'",
+      { redactPii: false, redactHighEntropy: false },
+    );
+    expect(multi.text).toBe(
+      "'postgres://[REDACTED:CREDENTIALS]@h1/d1','redis://[REDACTED:CREDENTIALS]@h2:6379'",
+    );
+    expect(multi.count).toBe(2);
+
+    // Adjacent single-quoted non-credential URLs and emails must never be misclassified as credentials
+    const nonCredentialAdjacent = [
+      "['https://example.com:8443','alice@example.com']",
+      "{'url':'postgres://localhost:5432','email':'bob@example.com'}",
+      "{'https://example.com:8443':'alice@example.com'}",
+      "'https://example.com:8443'+'alice@example.com'",
+      "url=https://example.com:8443,'alice@example.com'",
+    ];
+    for (const safe of nonCredentialAdjacent) {
+      const res = scrubSecretsAndPii(safe, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(safe);
       expect(res.count).toBe(0);
       expect(res.categories).toEqual([]);
     }
@@ -170,7 +267,7 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
     expect(twoSingleQuoted.text).toBe("Compare '[REDACTED:HOME]/' and '[REDACTED:HOME]'");
     expect(twoSingleQuoted.count).toBe(2);
 
-    // Bare multi-word Windows home paths (both `/` and `\`) redact the entire username.
+    // Bare multi-word Windows home paths (both `/` and `\`, any capitalization when isolated) redact the entire username.
     const bareMultiWordCases = [
       { input: "C:/Users/Carol Smith", expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Carol Smith`, expected: "[REDACTED:HOME]" },
@@ -181,9 +278,21 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: String.raw`C:\Users\Carol SMITH-JONES`, expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Carol ANDERSON`, expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Mary O'Brien`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\alice smith`, expected: "[REDACTED:HOME]" },
+      { input: "C:/Users/alice smith", expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\alice marie smith`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\alice o'neil`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\alice Smith`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\will smith`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\alice smith\repo\file.ts`, expected: "[REDACTED:HOME]/repo/file.ts" },
+      { input: "C:/Users/alice smith/projects/app", expected: "[REDACTED:HOME]/projects/app" },
       { input: "C:/Users/Carol Smith\nnext line", expected: "[REDACTED:HOME]\nnext line" },
+      { input: String.raw`C:\Users\alice smith` + "\nnext line", expected: "[REDACTED:HOME]\nnext line" },
       { input: String.raw`Path (C:\Users\Carol Smith) exists`, expected: "Path ([REDACTED:HOME]) exists" },
+      { input: String.raw`Path (C:\Users\alice smith) exists`, expected: "Path ([REDACTED:HOME]) exists" },
       { input: String.raw`"Home dir is C:\Users\Carol Smith"`, expected: '"Home dir is [REDACTED:HOME]"' },
+      { input: String.raw`"Home dir is C:\Users\alice smith"`, expected: '"Home dir is [REDACTED:HOME]"' },
+      { input: String.raw`HOME=C:\Users\alice smith`, expected: "HOME=[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Carol Smith wrote code`, expected: "[REDACTED:HOME] wrote code" },
     ];
     for (const { input, expected } of bareMultiWordCases) {
@@ -191,6 +300,10 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       expect(res.text).toBe(expected);
       expect(res.text).not.toContain("Carol");
       expect(res.text).not.toContain("CAROL");
+      expect(res.text).not.toContain("alice");
+      expect(res.text).not.toContain("marie");
+      expect(res.text).not.toContain("will");
+      expect(res.text).not.toContain("smith");
       expect(res.text).not.toContain("Smith");
       expect(res.text).not.toContain("SMITH");
       expect(res.text).not.toContain("JONES");
@@ -198,11 +311,37 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       expect(res.text).not.toContain("Mary");
       expect(res.text).not.toContain("O'Brien");
       expect(res.text).not.toContain("O'BRIEN");
+      expect(res.text).not.toContain("o'neil");
       expect(res.count).toBe(1);
+    }
+
+    // Structured path fields mask the entire bare Windows home account component regardless of words/case.
+    const pipeline = new RedactionPipeline();
+    for (const filePath of [String.raw`C:\Users\alice smith`, String.raw`C:\Users\alice in workspace`]) {
+      const projected = pipeline.project(
+        {
+          id: "win-path",
+          ts: 1,
+          kind: "file_change",
+          filePath,
+          changeType: "modify",
+        },
+        1,
+      );
+      expect(projected).toMatchObject({
+        status: "emitted",
+        event: {
+          kind: "file_change",
+          payload: { filePath: "[REDACTED:HOME]" },
+          redactions: { count: 1, categories: ["local_path"] },
+        },
+      });
     }
 
     // Trailing lowercase prose, uppercase connectors, and adjacent paths after bare Windows usernames stay intact.
     const proseCases = [
+      { input: String.raw`C:\Users\alice in workspace`, expected: "[REDACTED:HOME] in workspace", count: 1 },
+      { input: String.raw`C:\Users\Alice and C:\Users\Bob`, expected: "[REDACTED:HOME] and [REDACTED:HOME]", count: 2 },
       { input: String.raw`C:\Users\Alice wrote code`, expected: "[REDACTED:HOME] wrote code", count: 1 },
       { input: String.raw`C:\Users\Alice is ready`, expected: "[REDACTED:HOME] is ready", count: 1 },
       { input: "C:/Users/Alice wrote code", expected: "[REDACTED:HOME] wrote code", count: 1 },
@@ -406,6 +545,74 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
       categories: [],
     });
   });
+
+  test("redacts YAML literal and folded block scalar bodies while preserving sibling keys", () => {
+    const cases = [
+      {
+        name: "literal block scalar (|)",
+        input: "password: |\n  super_secret_line1\n  super_secret_line2\nnext_key: safe",
+        expected: "password: |\n  [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["super_secret_line1", "super_secret_line2"],
+      },
+      {
+        name: "folded block scalar (>)",
+        input: "api_key: >\n  folded_secret_part1\n  folded_secret_part2\nnext_key: safe",
+        expected: "api_key: >\n  [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["folded_secret_part1", "folded_secret_part2"],
+      },
+      {
+        name: "strip literal block scalar (|-) with blank lines inside scalar",
+        input: "client_secret: |-\n  secret_chunk_one\n\n  secret_chunk_two\n\nnext_key: safe",
+        expected: "client_secret: |-\n  [REDACTED:SECRET]\n\nnext_key: safe",
+        leaks: ["secret_chunk_one", "secret_chunk_two"],
+      },
+      {
+        name: "keep folded block scalar (>+) with indent indicator and trailing comment",
+        input:
+          "auth:\n  db_password: >2+ # rotated weekly\n    nested_secret_1\n      deeper_secret_2\n\n    nested_secret_3\n  next_key: safe",
+        expected:
+          "auth:\n  db_password: >2+ # rotated weekly\n    [REDACTED:SECRET]\n  next_key: safe",
+        leaks: ["nested_secret_1", "deeper_secret_2", "nested_secret_3"],
+      },
+      {
+        name: "sequence item mapping with block scalar",
+        input: "items:\n  - token: |2-\n      item_secret_1\n      item_secret_2\n    next_key: safe",
+        expected: "items:\n  - token: |2-\n      [REDACTED:SECRET]\n    next_key: safe",
+        leaks: ["item_secret_1", "item_secret_2"],
+      },
+      {
+        name: "CRLF line endings and quoted YAML key",
+        input: '"password": |+\r\n  crlf_secret_1\r\n  crlf_secret_2\r\nnext_key: safe',
+        expected: '"password": |+\r\n  [REDACTED:SECRET]\r\nnext_key: safe',
+        leaks: ["crlf_secret_1", "crlf_secret_2"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of cases) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["secret_field"]);
+      expect(res.text).toContain("next_key: safe");
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+
+      // Idempotent on second pass
+      const again = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
+
+    // PEM private key inside a YAML block scalar does not double-count and stays idempotent
+    const pemYaml =
+      "private_key: |\n  -----BEGIN RSA PRIVATE KEY-----\n  DUMMY_KEY_BODY\n  -----END RSA PRIVATE KEY-----\nnext_key: safe";
+    const pemRes = scrubSecretsAndPii(pemYaml, { redactHighEntropy: false });
+    expect(pemRes.text).toBe("private_key: |\n  [REDACTED:PRIVATE_KEY]\nnext_key: safe");
+    expect(pemRes.count).toBe(1);
+    expect(pemRes.categories).toEqual(["private_key"]);
+    expect(scrubSecretsAndPii(pemRes.text, { redactHighEntropy: false }).count).toBe(0);
+  });
 });
 
 describe("Env masker regression: escaped double quotes, continuation worklist, and single-pass masking", () => {
@@ -428,6 +635,46 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
       const res = masker.mask(`leaked=${variant}`);
       expect(res.text).toBe("leaked=[REDACTED:ENV]");
       expect(res.count).toBe(1);
+    }
+  });
+
+  test("extracts and masks runtime-decoded \\r, \\r\\n, and \\t escapes in double-quoted dotenv values", () => {
+    const content = [
+      String.raw`CR_TOKEN="dummy\rsecret"`,
+      String.raw`CRLF_TOKEN="dummy\r\nsecret"`,
+      String.raw`TAB_TOKEN="dummy\tsecret"`,
+      String.raw`COMBO_SECRET="dummy\"quote\\slash\r\nline2"`,
+    ].join("\n");
+
+    const parsed = parseEnvLiterals(content);
+    const masker = new EnvLiteralMasker(parsed);
+
+    const decodedCases = [
+      "dummy\rsecret",
+      "dummy\r\nsecret",
+      "dummy\tsecret",
+      String.raw`dummy\rsecret`,
+      String.raw`dummy\r\nsecret`,
+      'dummy"quote\\slash\r\nline2',
+      'dummy\\"quote\\\\slash\r\nline2',
+    ];
+    for (const variant of decodedCases) {
+      expect(parsed).toContain(variant);
+      const masked = masker.mask(`leaked=${variant};`);
+      expect(masked.text).toBe("leaked=[REDACTED:ENV];");
+      expect(masked.count).toBe(1);
+    }
+
+    // Runtime parity check against util.parseEnv when available
+    const nodeUtil = require("node:util") as { parseEnv?: (s: string) => Record<string, string> };
+    if (typeof nodeUtil.parseEnv === "function") {
+      const runtimeEnv = nodeUtil.parseEnv(content);
+      for (const runtimeValue of Object.values(runtimeEnv)) {
+        expect(parsed).toContain(runtimeValue);
+        const masked = masker.mask(`runtime=${runtimeValue}!`);
+        expect(masked.text).toBe("runtime=[REDACTED:ENV]!");
+        expect(masked.count).toBe(1);
+      }
     }
   });
 

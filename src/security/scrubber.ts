@@ -6,6 +6,7 @@ export interface ScrubOptions {
   redactHighEntropy?: boolean;
   redactLocalPaths?: boolean;
   workspaceRoot?: string;
+  standalonePath?: boolean;
 }
 
 export interface ScrubResult {
@@ -19,8 +20,16 @@ const PRIVATE_KEY_RE =
 
 // Match up to `@` only (leaving host/tail intact) so subsequent credential URLs on the same line
 // are scanned independently regardless of separator (`+`, `|`, `?next=`, `,`, `;`, etc.).
-const CONNECTION_STRING_RE =
-  /\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\/\/([^:\s/@"'`]*):([^@\s"'`/]+)@/gi;
+// Allow apostrophes inside URI userinfo (RFC 3986 sub-delims) while stopping before a closing
+// quote followed by whitespace, punctuation delimiters, or end-of-string (and before a newly
+// opened single quote after `,`, `;`, `(`, `[`, `{`) so adjacent single-quoted non-credential
+// URLs and emails remain intact and outer quotes are preserved.
+const URI_USER_CHAR = String.raw`(?:[^:\s/@"'\x60]|(?<![,;\(\[\{])'(?![\s,;\)\]\}]|[+|]'|$))`;
+const URI_PASS_CHAR = String.raw`(?:[^@\s/"'\x60]|(?<![,;\(\[\{])'(?![\s,;\)\]\}]|[+|:]'|$))`;
+const CONNECTION_STRING_RE = new RegExp(
+  `\\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|redis|rediss|amqp|amqps|mssql|https?):\\/\\/(${URI_USER_CHAR}*):(${URI_PASS_CHAR}+)@`,
+  "gi",
+);
 
 const BEARER_TOKEN_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
 
@@ -47,6 +56,120 @@ const JSON_SECRET_FIELD_RE = new RegExp(
 );
 
 const KV_SECRET_KEY_PATTERN = `(?:(?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}|"${SECRET_FIELD_KEY_PATTERN}"|'${SECRET_FIELD_KEY_PATTERN}')`;
+
+const YAML_BLOCK_SCALAR_INDICATOR = String.raw`[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?`;
+const YAML_BLOCK_SCALAR_HEADER_RE = new RegExp(
+  `^([ \\t]*(?:-[ \\t]+)*)(${KV_SECRET_KEY_PATTERN})[ \\t]*:[ \\t]*(${YAML_BLOCK_SCALAR_INDICATOR})(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+  "i",
+);
+const YAML_BLOCK_SCALAR_VALUE_RE = new RegExp(`^${YAML_BLOCK_SCALAR_INDICATOR}$`);
+const YAML_BLOCK_SCALAR_TRAILING_RE = /^(?:[ \t]+#[^\r\n]*)?[ \t]*(?:\r?\n|$)/;
+
+interface TextLine {
+  content: string;
+  eol: string;
+}
+
+function splitLinesPreservingEol(input: string): TextLine[] {
+  const lines: TextLine[] = [];
+  let start = 0;
+  while (start < input.length) {
+    const lf = input.indexOf("\n", start);
+    if (lf === -1) {
+      lines.push({ content: input.slice(start), eol: "" });
+      break;
+    }
+    const isCrlf = lf > start && input[lf - 1] === "\r";
+    const contentEnd = isCrlf ? lf - 1 : lf;
+    lines.push({
+      content: input.slice(start, contentEnd),
+      eol: isCrlf ? "\r\n" : "\n",
+    });
+    start = lf + 1;
+  }
+  return lines;
+}
+
+function leadingIndentLength(line: string): number {
+  let i = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) {
+    i += 1;
+  }
+  return i;
+}
+
+function scrubYamlBlockScalars(input: string): { text: string; count: number } {
+  if (
+    !input.includes("\n") ||
+    !input.includes(":") ||
+    (!input.includes("|") && !input.includes(">"))
+  ) {
+    return { text: input, count: 0 };
+  }
+
+  const lines = splitLinesPreservingEol(input);
+  const out: string[] = [];
+  let count = 0;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const headerMatch = YAML_BLOCK_SCALAR_HEADER_RE.exec(line.content);
+    if (!headerMatch) {
+      out.push(line.content + line.eol);
+      i += 1;
+      continue;
+    }
+
+    const keyIndent = headerMatch[1]!.length;
+    let j = i + 1;
+    let firstBodyIndent = "";
+    let lastNonBlankBodyLine = -1;
+
+    while (j < lines.length) {
+      const candidate = lines[j]!.content;
+      if (candidate.trim().length === 0) {
+        j += 1;
+        continue;
+      }
+      const indentLen = leadingIndentLength(candidate);
+      if (indentLen <= keyIndent) {
+        break;
+      }
+      if (!firstBodyIndent) {
+        firstBodyIndent = candidate.slice(0, indentLen);
+      }
+      lastNonBlankBodyLine = j;
+      j += 1;
+    }
+
+    out.push(line.content + line.eol);
+
+    if (lastNonBlankBodyLine === -1) {
+      i += 1;
+      continue;
+    }
+
+    const bodyRaw = lines
+      .slice(i + 1, lastNonBlankBodyLine + 1)
+      .map((l) => l.content)
+      .join("\n")
+      .trim();
+
+    if (ALREADY_REDACTED_EXACT_RE.test(bodyRaw)) {
+      for (let k = i + 1; k <= lastNonBlankBodyLine; k += 1) {
+        out.push(lines[k]!.content + lines[k]!.eol);
+      }
+    } else {
+      count += 1;
+      out.push(`${firstBodyIndent}[REDACTED:SECRET]${lines[lastNonBlankBodyLine]!.eol}`);
+    }
+
+    i = lastNonBlankBodyLine + 1;
+  }
+
+  return { text: out.join(""), count };
+}
 
 // Value forms, in order: closed "..." / '...' / `...`; an unterminated quote (redacted through end
 // of line so trailing words never leak); or a bare token. Keys may be unquoted or wrapped in
@@ -83,21 +206,33 @@ const PATH_SEPARATOR = String.raw`[/\\]+`;
 const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\x60<>()\[\]{},;:|]`;
 const PATH_TAIL = String.raw`[^\s'"\x60<>()\[\]{},;:|]*`;
 const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|(?<=\p{L})\\?'(?=\p{L}))+`;
-// For bare Windows home paths without a trailing separator, only consume space-separated
-// Title Case, initial, or all-uppercase surname tokens (e.g. `Carol Smith`, `Carol SMITH`,
-// `Mary O'Brien`, `Carol J. Smith`) while excluding short uppercase English connectors
-// so trailing prose like `C:\Users\Alice wrote code` or `C:\Users\Alice AND C:\Users\Bob`
-// is never swallowed.
+// For bare Windows home paths without a trailing separator, consume space-separated:
+// 1. Title Case, initial, or all-uppercase surname tokens (e.g. `Carol Smith`, `Carol SMITH`,
+//    `Mary O'Brien`, `Carol J. Smith`) while excluding short uppercase English connectors so
+//    trailing prose like `C:\Users\Alice wrote code` or `C:\Users\Alice AND C:\Users\Bob`
+//    is never swallowed; or
+// 2. Multi-word account names of any capitalization (e.g. `C:\Users\alice smith`,
+//    `C:\Users\alice o'neil`) when the path is isolated (ends at line/string end or a closing
+//    delimiter) and none of the continuation words are common English prose stopwords/verbs
+//    (so `C:\Users\alice in workspace`, `C:\Users\Alice wrote code`, and
+//    `C:\Users\Alice and C:\Users\Bob` keep their trailing prose intact).
 const WINDOWS_BARE_UPPER_STOPWORDS = String.raw`(?:AND|OR|TO|IN|ON|AT|BY|FOR|OF|IS|WAS|ARE|THE|WITH|FROM|BUT|NOT|NOR|YET|SO|AS)`;
 const WINDOWS_BARE_UPPER_PART = String.raw`(?!${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'-]))\p{Lu}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{Lu}-])+(?<![-])`;
 const WINDOWS_BARE_NAME_PART = String.raw`(?:\p{Lu}\.|\p{Lu}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{Lu}\p{N}_-])*\p{Ll}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{L}\p{N}_-])*|${WINDOWS_BARE_UPPER_PART})`;
 const WINDOWS_BARE_NAME_BOUNDARY = String.raw`(?=$|[\s'"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|]))`;
-const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+${WINDOWS_BARE_NAME_BOUNDARY}|${USER_SEGMENT}`;
+const WINDOWS_BARE_PROSE_STOPWORDS = String.raw`(?:and|or|to|in|on|at|by|for|of|is|was|are|were|be|been|being|the|a|an|with|from|but|not|nor|yet|so|as|if|then|else|when|where|while|into|onto|over|under|about|after|before|between|through|during|without|within|that|this|these|those|which|who|whom|whose|has|have|had|do|does|did|can|could|will|would|shall|should|may|might|must|wrote|read|reads|edited|ran|run|runs|exited|exit|failed|fail|fails|passed|pass|exists|exist|missing|found|opened|closed|created|deleted|removed|updated|changed|fixed|built|started|stopped|returned|printed|logged|contains|uses|used|needs|wants|says|said|told|asked|checked|tested|pushed|pulled|merged|committed|cloned|installed|configured|worked|works|working|ready|done|here|there|now|today|already|still|also|only|just|true|false)`;
+const WINDOWS_BARE_LOWER_PART = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'-]))(?:\p{Ll}\.|[\p{Ll}\p{Lo}](?:(?<=\p{L})\\?'(?=\p{L})|[\p{L}\p{N}_-])*)`;
+const WINDOWS_BARE_ISOLATED_FIRST = String.raw`(?:\p{L}\.|(?:${PATH_SEGMENT_CHAR}|(?<=\p{L})\\?'(?=\p{L}))+(?<![.!?]))`;
+const WINDOWS_BARE_ISOLATED_PART = String.raw`(?:${WINDOWS_BARE_NAME_PART}|${WINDOWS_BARE_LOWER_PART})`;
+const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r?\n)|['"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|]))`;
+const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+${WINDOWS_BARE_NAME_BOUNDARY}|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){1,3}${WINDOWS_BARE_ISOLATED_END}|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
   `${PATH_START}(?:[A-Za-z]:${PATH_SEPARATOR}[Uu][Ss][Ee][Rr][Ss]${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:[Hh][Oo][Mm][Ee]|[Uu][Ss][Ee][Rr][Ss])${PATH_SEPARATOR}${USER_SEGMENT})` +
     `(${PATH_SEPARATOR}${PATH_TAIL})?`,
   "gu",
 );
+const STANDALONE_HOME_PATH_RE =
+  /^(?:file:\/\/(?:\/(?=[A-Za-z]:))?)?(?:[A-Za-z]:[/\\]+Users[/\\]+[^/\\\r\n]+|[/\\]+(?:home|Users)[/\\]+[^/\\\r\n]+)([/\\]+[^\r\n]*)?$/i;
 
 const QUOTED_HOME_PREFIX_START = String.raw`(?:file://(?:/(?=[A-Za-z]:))?)?`;
 const SQ_USER_SEGMENT = String.raw`(?:\\'(?=[\p{L}\p{N}])|(?<=\p{L})'(?=\p{L})|[^/\\'\r\n])+`;
@@ -122,7 +257,11 @@ const QUOTED_HOME_PATH_PATTERNS: readonly RegExp[] = [
   ),
 ];
 
-export function scrubLocalPaths(input: string, workspaceRoot?: string): Pick<ScrubResult, "text" | "count"> {
+export function scrubLocalPaths(
+  input: string,
+  workspaceRoot?: string,
+  options?: { standalonePath?: boolean },
+): Pick<ScrubResult, "text" | "count"> {
   let text = input;
   let count = 0;
 
@@ -170,6 +309,18 @@ export function scrubLocalPaths(input: string, workspaceRoot?: string): Pick<Scr
         return `${quote}[REDACTED:HOME]${cleanRest}${quote}`;
       },
     );
+  }
+
+  if (options?.standalonePath) {
+    const standaloneMatch = STANDALONE_HOME_PATH_RE.exec(text);
+    if (standaloneMatch) {
+      count += 1;
+      const rest = standaloneMatch[1];
+      return {
+        text: "[REDACTED:HOME]" + (rest ? rest.replace(/[/\\]+/g, "/") : ""),
+        count,
+      };
+    }
   }
 
   text = text.replace(HOME_PATH_RE, (_full, rest: string | undefined) => {
@@ -462,6 +613,10 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
     return `${prefix}[REDACTED:SECRET]${suffix}`;
   });
 
+  const yamlBlockResult = scrubYamlBlockScalars(text);
+  text = yamlBlockResult.text;
+  record("secret_field", yamlBlockResult.count);
+
   text = text.replace(
     KV_SECRET_FIELD_RE,
     (
@@ -481,11 +636,22 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
       uqOpen: string | undefined,
       uqVal: string | undefined,
       uqClose: string | undefined,
+      offset: number,
+      source: string,
     ) => {
       const openQuote = dqOpen ?? sqOpen ?? btOpen ?? utOpen ?? uqOpen ?? "";
       const value = dqVal ?? sqVal ?? btVal ?? utVal ?? uqVal ?? "";
       const closeQuote = dqClose ?? sqClose ?? btClose ?? uqClose ?? "";
       if (!value || ALREADY_REDACTED_EXACT_RE.test(value)) {
+        return full;
+      }
+      if (
+        !openQuote &&
+        !closeQuote &&
+        /:[ \t]*$/.test(prefix) &&
+        YAML_BLOCK_SCALAR_VALUE_RE.test(value) &&
+        YAML_BLOCK_SCALAR_TRAILING_RE.test(source.slice(offset + full.length))
+      ) {
         return full;
       }
       record("secret_field");
@@ -494,7 +660,9 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
   );
 
   if (options.redactLocalPaths ?? true) {
-    const localPaths = scrubLocalPaths(text, options.workspaceRoot);
+    const localPaths = scrubLocalPaths(text, options.workspaceRoot, {
+      standalonePath: options.standalonePath,
+    });
     text = localPaths.text;
     record("local_path", localPaths.count);
   }

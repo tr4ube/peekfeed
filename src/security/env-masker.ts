@@ -57,11 +57,31 @@ function findEscapeAwareClose(src: string, quote: string, from: number): number 
   return -1;
 }
 
+function expandDoubleQuotedEscapes(
+  raw: string,
+  escapes: Readonly<Record<string, string>>,
+): string {
+  return raw.replace(/\\(.)/g, (match, ch: string) => escapes[ch] ?? match);
+}
+
 function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
   values.add(raw);
-  values.add(raw.replace(/\\n/g, "\n"));
-  values.add(raw.replace(/\\(["\\])/g, "$1"));
-  values.add(raw.replace(/\\(["\\n])/g, (_match, ch: string) => (ch === "n" ? "\n" : ch)));
+  // Node `util.parseEnv` / Bun `--env-file`: expand `\n` and `\r` while keeping `\\` intact.
+  values.add(
+    raw.replace(/\\(\\|[nr])/g, (match, ch: string) =>
+      ch === "n" ? "\n" : ch === "r" ? "\r" : match,
+    ),
+  );
+  // npm `dotenv`: global `\n` and `\r` replacement without consuming preceding backslashes.
+  values.add(raw.replace(/\\n/g, "\n").replace(/\\r/g, "\r"));
+  // Unescape `\"` and `\\` only.
+  values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\" }));
+  // Unescape `\"`, `\\`, `\n`, and `\r` (dotenv / Bun / godotenv).
+  values.add(expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r" }));
+  // Unescape `\"`, `\\`, `\n`, `\r`, and `\t` (python-dotenv / Ruby dotenv).
+  values.add(
+    expandDoubleQuotedEscapes(raw, { '"': '"', "\\": "\\", n: "\n", r: "\r", t: "\t" }),
+  );
 }
 
 function nextLineOffset(src: string, from: number): number {
@@ -81,10 +101,11 @@ function nextLineOffset(src: string, from: number): number {
  *   following lines into a multiline quoted value on its own authority: runtimes disagree (Bun drops
  *   `SOME BAD KEY="` and loads the next line's `TOKEN=...`, Node keeps the multiline value), so both
  *   readings are reported and parsing resumes on the very next line;
- * - double-quoted values expand `\n` and (in dotenv/Bun) `\"`/`\\`; raw, `\n`-expanded, and
- *   unescaped forms are all returned so every runtime rendering is masked. Where `close` and
- *   `escapeAwareClose` land on different lines, both continuation line offsets are explored via a
- *   visited-offset worklist so neither interpretation skips subsequent secrets.
+ * - double-quoted values expand `\n`, `\r` (including `\r\n`), and (across dotenv runtimes)
+ *   `\t`, `\"`, and `\\`; raw, newline/CR-expanded, and unescaped forms are all returned so
+ *   every runtime rendering is masked. Where `close` and `escapeAwareClose` land on different
+ *   lines, both continuation line offsets are explored via a visited-offset worklist so neither
+ *   interpretation skips subsequent secrets.
  *
  * Over-reporting candidate values is safe for a masker; under-reporting leaks.
  */
