@@ -2376,7 +2376,7 @@ export class PeekfeedLauncherServer {
             sendJson(res, 200, { status: "pending", matched: false });
             return;
           }
-          if (!this.verifyBindCandidateIdentity(matched.candidate)) {
+          if (!record.candidates.every((c) => this.verifyBindCandidateIdentity(c))) {
             this.activeBinds.delete(nonce);
             sendJson(res, 409, { error: "incomplete_bind_scan" });
             return;

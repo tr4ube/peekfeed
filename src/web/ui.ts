@@ -3444,7 +3444,7 @@ ${SHARED_VIEWER_JS}
     function addSeqToOverflowRanges(ranges, seq) {
       const len = ranges.length;
       if (len === 0) {
-        ranges.push({ lo: seq, hi: seq, count: 1, exact: true });
+        ranges.push({ lo: seq, hi: seq, count: 1, maxCount: 1, exact: true });
         return;
       }
       const last = ranges[len - 1];
@@ -3452,9 +3452,10 @@ ${SHARED_VIEWER_JS}
         if (last.exact && seq === last.hi + 1) {
           last.hi = seq;
           last.count += 1;
+          last.maxCount = last.count;
           return;
         }
-        ranges.push({ lo: seq, hi: seq, count: 1, exact: true });
+        ranges.push({ lo: seq, hi: seq, count: 1, maxCount: 1, exact: true });
       } else {
         let left = 0;
         let right = len;
@@ -3467,12 +3468,21 @@ ${SHARED_VIEWER_JS}
           const cur = ranges[left];
           if (!cur.exact && seq !== cur.lo && seq !== cur.hi) {
             const span = cur.hi - cur.lo + 1;
-            if (cur.count < span) {
-              cur.count += 1;
+            const prevMax = typeof cur.maxCount === "number" ? cur.maxCount : cur.count;
+            if (cur.hi > cur.lo && cur.count === 2 && prevMax === 2) {
+              // Only the two endpoints were previously observed, so the first interior seq is provably newly distinct.
+              cur.count = 3;
+              cur.maxCount = 3;
               if (cur.count >= span) {
                 cur.count = span;
+                cur.maxCount = span;
                 cur.exact = true;
               }
+            } else if (prevMax < span) {
+              // Exact interior membership is no longer tracked once an interior observation may already exist:
+              // keep guaranteed-distinct count conservative (never flip to exact on duplicate interior replays)
+              // and raise only the conservative upper bound maxCount.
+              cur.maxCount = prevMax + 1;
             }
           }
           return;
@@ -3484,20 +3494,23 @@ ${SHARED_VIEWER_JS}
         if (touchPrev && touchNext) {
           prev.hi = next.hi;
           prev.count += next.count + 1;
+          prev.maxCount = prev.count;
           ranges.splice(left, 1);
           return;
         }
         if (touchPrev) {
           prev.hi = seq;
           prev.count += 1;
+          prev.maxCount = prev.count;
           return;
         }
         if (touchNext) {
           next.lo = seq;
           next.count += 1;
+          next.maxCount = next.count;
           return;
         }
-        ranges.splice(left, 0, { lo: seq, hi: seq, count: 1, exact: true });
+        ranges.splice(left, 0, { lo: seq, hi: seq, count: 1, maxCount: 1, exact: true });
       }
       if (ranges.length > MAX_RESYNC_OVERFLOW_BUCKET_RANGES) {
         let bestIdx = 0;
@@ -3517,12 +3530,16 @@ ${SHARED_VIEWER_JS}
         const a = ranges[bestIdx];
         const b = ranges[bestIdx + 1];
         const span = b.hi - a.lo + 1;
-        const totalCount = Math.min(span, a.count + b.count);
+        const aMax = typeof a.maxCount === "number" ? a.maxCount : a.count;
+        const bMax = typeof b.maxCount === "number" ? b.maxCount : b.count;
+        const totalMin = Math.min(span, a.count + b.count);
+        const totalMax = Math.min(span, aMax + bMax);
         ranges[bestIdx] = {
           lo: a.lo,
           hi: b.hi,
-          count: totalCount,
-          exact: totalCount === span,
+          count: totalMin,
+          maxCount: Math.max(totalMin, totalMax),
+          exact: totalMin === span,
         };
         ranges.splice(bestIdx + 1, 1);
       }
@@ -3701,7 +3718,7 @@ ${SHARED_VIEWER_JS}
           minSeq: ovSeq,
           maxSeq: ovSeq,
           count: 1,
-          ranges: [{ lo: ovSeq, hi: ovSeq, count: 1, exact: true }],
+          ranges: [{ lo: ovSeq, hi: ovSeq, count: 1, maxCount: 1, exact: true }],
           kind: ev.kind || "",
           entryRev,
           evRev,
@@ -5830,8 +5847,9 @@ ${SHARED_VIEWER_JS}
                     : [{
                         lo: bucket.minSeq,
                         hi: bucket.maxSeq,
-                        count: Math.min(bucket.count || 1, bucket.maxSeq - bucket.minSeq + 1),
-                        exact: (bucket.count || 0) >= (bucket.maxSeq - bucket.minSeq + 1),
+                        count: bucket.maxSeq > bucket.minSeq ? 2 : 1,
+                        maxCount: Math.min(bucket.count || 1, bucket.maxSeq - bucket.minSeq + 1),
+                        exact: bucket.maxSeq === bucket.minSeq,
                       }];
                 for (let j = 0; j < ranges.length; j += 1) {
                   const r = ranges[j];
@@ -5862,10 +5880,13 @@ ${SHARED_VIEWER_JS}
                     recordGapRange(r.hi, r.hi, 1, 1, true, bucketKind);
                   }
                   const endpointCount = r.hi > r.lo ? 2 : 1;
-                  const interiorCount = Math.max(0, r.count - endpointCount);
+                  const rangeMinCount = r.count;
+                  const rangeMaxCount = typeof r.maxCount === "number" ? Math.max(rangeMinCount, r.maxCount) : rangeMinCount;
+                  const interiorMinCount = Math.max(0, rangeMinCount - endpointCount);
+                  const interiorMaxCount = Math.max(interiorMinCount, rangeMaxCount - endpointCount);
                   const intLo = r.lo + 1;
                   const intHi = r.hi - 1;
-                  if (interiorCount <= 0 || intHi < intLo) continue;
+                  if (interiorMaxCount <= 0 || intHi < intLo) continue;
                   const intUncovered = [];
                   for (let w = 0; w < windows.length; w += 1) {
                     const clippedIntLo = Math.max(intLo, windows[w][0]);
@@ -5878,13 +5899,18 @@ ${SHARED_VIEWER_JS}
                   }
                   if (intUncovered.length === 0) continue;
                   const interiorSpan = intHi - intLo + 1;
-                  let effectiveInteriorCount = interiorCount;
+                  let effectiveInteriorMin = interiorMinCount;
+                  let effectiveInteriorMax = interiorMaxCount;
                   let effectiveInteriorSpan = interiorSpan;
                   if (r.hi > lastWindowMax && Array.isArray(kindRanges)) {
                     const afterLo = Math.max(intLo, lastWindowMax + 1);
                     if (afterLo <= intHi) {
                       const retainedAfterWindow = countObservedSeqsInRange(kindRanges, afterLo, intHi);
-                      effectiveInteriorCount = Math.max(0, interiorCount - retainedAfterWindow);
+                      effectiveInteriorMin = Math.max(0, interiorMinCount - retainedAfterWindow);
+                      effectiveInteriorMax = Math.max(
+                        effectiveInteriorMin,
+                        interiorMaxCount - retainedAfterWindow,
+                      );
                       if (typeof snapshotMaxSeq === "number" && snapshotMaxSeq >= intHi) {
                         effectiveInteriorSpan = Math.max(0, Math.min(intHi, lastWindowMax) - intLo + 1);
                       } else if (retainedAfterWindow > 0) {
@@ -5892,17 +5918,17 @@ ${SHARED_VIEWER_JS}
                       }
                     }
                   }
-                  if (effectiveInteriorCount <= 0 || effectiveInteriorSpan <= 0) continue;
+                  if (effectiveInteriorMax <= 0 || effectiveInteriorSpan <= 0) continue;
                   let intUncoveredSpan = 0;
                   for (let k = 0; k < intUncovered.length; k += 1) {
                     intUncoveredSpan += intUncovered[k][1] - intUncovered[k][0] + 1;
                   }
                   const excludedInteriorSpan = Math.max(0, effectiveInteriorSpan - intUncoveredSpan);
-                  const maxPossible = Math.min(effectiveInteriorCount, intUncoveredSpan);
+                  const maxPossible = Math.min(effectiveInteriorMax, intUncoveredSpan);
                   if (maxPossible <= 0) continue;
                   const minPossible = Math.min(
                     maxPossible,
-                    Math.max(0, effectiveInteriorCount - excludedInteriorSpan),
+                    Math.max(0, effectiveInteriorMin - excludedInteriorSpan),
                   );
                   const gapIntLo = intUncovered[0][0];
                   const gapIntHi = intUncovered[intUncovered.length - 1][1];

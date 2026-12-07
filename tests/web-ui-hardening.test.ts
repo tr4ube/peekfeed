@@ -530,6 +530,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
       fetchAuthorizedBacklog,
       pruneClientStateForDisclosure,
       addEventDedup,
+      addSeqToOverflowRanges,
       upsertEventRecord,
       renderChatCard,
       renderFeed,
@@ -613,6 +614,10 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     }>;
     pruneClientStateForDisclosure: (level: string, opts?: { stripRevocable?: boolean }) => void;
     addEventDedup: (ev: unknown, outcome?: unknown, opts?: { replaceSameSeq?: boolean }) => boolean;
+    addSeqToOverflowRanges: (
+      ranges: Array<{ lo: number; hi: number; count: number; maxCount?: number; exact: boolean }>,
+      seq: number,
+    ) => void;
     upsertEventRecord: (
       list: unknown[],
       byId: Map<string, unknown>,
@@ -14424,6 +14429,588 @@ describe("Web UI Hardening regressions", () => {
       expect(pollBody.matched).toBe(true);
       expect(pollBody.pinRefreshed).toBe(true);
       expect(pollBody.pin).not.toBe(oldPin);
+    }
+  });
+
+  test("Astra bind scan TOCTOU: concurrent append to earlier candidate during later candidate read never returns 200 matched", async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-scan-toctou-"));
+    const workspaceDir = join(tmpRoot, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
+
+    const claudeRec = (uuid: string, text: string) => ({
+      type: "assistant",
+      uuid,
+      cwd: workspaceDir,
+      timestamp: new Date().toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+    const writeJsonl = (filePath: string, mtimeMs: number, ...records: unknown[]) => {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      const t = new Date(mtimeMs);
+      utimesSync(filePath, t, t);
+      return filePath;
+    };
+    const appendBindExec = (filePath: string, idPrefix: string, nonce: string, command: string) => {
+      appendFileSync(
+        filePath,
+        JSON.stringify({
+          type: "assistant",
+          uuid: `${idPrefix}-call`,
+          cwd: workspaceDir,
+          timestamp: new Date().toISOString(),
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: `${idPrefix}-tu`, name: "Bash", input: { command } }],
+          },
+        }) +
+          "\n" +
+          JSON.stringify({
+            type: "user",
+            uuid: `${idPrefix}-res`,
+            cwd: workspaceDir,
+            timestamp: new Date().toISOString(),
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: `${idPrefix}-tu`, content: nonce }],
+            },
+          }) +
+          "\n",
+      );
+    };
+
+    let fakeNow = Date.now();
+    let targetSuffix = "";
+    let onTargetRead: (() => void) | null = null;
+    let onDiscoverHook: (() => void) | null = null;
+    let targetReadCount = 0;
+    const targetFds = new Set<number>();
+
+    const discoverOptions = {
+      claudeProjectsDir: join(tmpRoot, "claude-toctou-a"),
+      codexSessionsDir: join(tmpRoot, "empty-codex"),
+      antigravityBrainDir: join(tmpRoot, "empty-ag"),
+      includeDefaultAgentDirs: false,
+    };
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentConfigDir: join(tmpRoot, "consents"),
+      pinTtlMs: 200,
+      bindTtlMs: 500,
+      now: () => fakeNow,
+      discoverOptions,
+      discoverSessionsFn: async (opts) => {
+        const result = await discoverSessions(opts);
+        const hook = onDiscoverHook;
+        onDiscoverHook = null;
+        hook?.();
+        return result;
+      },
+      bindScanFsOps: {
+        openSync: ((p, flags, mode) => {
+          const fd = openSync(p, flags, mode);
+          if (targetSuffix && String(p).endsWith(targetSuffix)) {
+            targetFds.add(fd);
+          }
+          return fd;
+        }) as typeof openSync,
+        readSync: ((fd, buf, offset, length, position) => {
+          if (targetFds.has(fd)) {
+            targetReadCount += 1;
+            onTargetRead?.();
+          }
+          return readSync(fd, buf, offset, length, position);
+        }) as typeof readSync,
+        closeSync: ((fd) => {
+          targetFds.delete(fd);
+          closeSync(fd);
+        }) as typeof closeSync,
+      },
+    });
+    activeLauncher = launcher;
+    const addr = await launcher.start();
+
+    const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+      method: "POST",
+      headers: {
+        Origin: addr.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+    });
+    const boot = (await bootRes.json()) as { sessionBearer: string };
+    const getHeaders = {
+      Origin: addr.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+      Authorization: `Bearer ${boot.sessionBearer}`,
+    };
+    const postHeaders = { ...getHeaders, "Content-Type": "application/json" };
+
+    // s1 is newer than s2, so candidate scan order is strictly [s1, s2].
+    // Only s2 initially contains the nonce; the hook appends to earlier candidate s1 while s2 is read.
+    const setupPair = (caseName: string) => {
+      const dir = join(tmpRoot!, `claude-${caseName}`);
+      discoverOptions.claudeProjectsDir = dir;
+      const s1 = writeJsonl(join(dir, "proj", `${caseName}-s1.jsonl`), fakeNow, claudeRec(`${caseName}-1`, `${caseName} One`));
+      const s2 = writeJsonl(
+        join(dir, "proj", `${caseName}-s2.jsonl`),
+        fakeNow - 2_000,
+        claudeRec(`${caseName}-2`, `${caseName} Two`),
+      );
+      return { s1, s2, s2Suffix: `${caseName}-s2.jsonl` };
+    };
+
+    // Case A: Concurrent nonce append to earlier candidate c1 while c2 is read -> retry detects ambiguity (409 ambiguous_bind_nonce)
+    {
+      const { s1, s2, s2Suffix } = setupPair("toctou-a");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s2, "toctou-a-s2", bind.nonce, bind.command);
+
+      const s1FdBefore = openSync(s1, 0);
+      const s1StatBefore = fstatSync(s1FdBefore);
+      closeSync(s1FdBefore);
+      let appended = false;
+      targetSuffix = s2Suffix;
+      targetReadCount = 0;
+      onTargetRead = () => {
+        if (!appended) {
+          appended = true;
+          appendBindExec(s1, "toctou-a-s1", bind.nonce, bind.command);
+        }
+      };
+
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      onTargetRead = null;
+      targetSuffix = "";
+
+      const s1FdAfter = openSync(s1, 0);
+      const s1StatAfter = fstatSync(s1FdAfter);
+      closeSync(s1FdAfter);
+      expect(appended).toBe(true);
+      expect(s1StatAfter.dev).toBe(s1StatBefore.dev);
+      expect(s1StatAfter.ino).toBe(s1StatBefore.ino);
+      expect(s1StatAfter.size).toBeGreaterThan(s1StatBefore.size);
+      expect(targetReadCount).toBeGreaterThanOrEqual(2);
+      expect(pollRes.status).toBe(409);
+      expect(await pollRes.json()).toMatchObject({ error: "ambiguous_bind_nonce" });
+
+      const followUp = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(followUp.status).toBe(404);
+    }
+
+    // Case B: Earlier candidate keeps changing on every scan pass -> bounded retries exhaust and return 409 incomplete_bind_scan
+    {
+      const { s1, s2, s2Suffix } = setupPair("toctou-b");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s2, "toctou-b-s2", bind.nonce, bind.command);
+
+      let mutCount = 0;
+      targetSuffix = s2Suffix;
+      targetReadCount = 0;
+      onTargetRead = () => {
+        mutCount += 1;
+        appendFileSync(s1, JSON.stringify(claudeRec(`toctou-b-noise-${mutCount}`, `noise ${mutCount}`)) + "\n");
+      };
+
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      onTargetRead = null;
+      targetSuffix = "";
+
+      expect(mutCount).toBe(3); // 1 initial pass + 2 bounded retries
+      expect(pollRes.status).toBe(409);
+      expect(await pollRes.json()).toMatchObject({ error: "incomplete_bind_scan" });
+
+      const followUp = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(followUp.status).toBe(404);
+    }
+
+    // Case C: Concurrent nonce append to earlier candidate during post-refresh rescan in resolveUsableBindCandidate
+    {
+      const { s1, s2, s2Suffix } = setupPair("toctou-c");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s2, "toctou-c-s2", bind.nonce, bind.command);
+
+      // Expire pin (200ms) while nonce stays valid (500ms) so initial scan passes, then refreshSessionsSnapshot runs,
+      // and then post-refresh rescan hits our concurrent append hook while reading s2.
+      fakeNow += 250;
+      let appendedDuringPostRefresh = false;
+      onDiscoverHook = () => {
+        targetSuffix = s2Suffix;
+        targetReadCount = 0;
+        onTargetRead = () => {
+          if (!appendedDuringPostRefresh) {
+            appendedDuringPostRefresh = true;
+            appendBindExec(s1, "toctou-c-s1", bind.nonce, bind.command);
+          }
+        };
+      };
+
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      onTargetRead = null;
+      targetSuffix = "";
+
+      expect(appendedDuringPostRefresh).toBe(true);
+      expect(targetReadCount).toBeGreaterThanOrEqual(2);
+      expect(pollRes.status).toBe(409);
+      expect(await pollRes.json()).toMatchObject({ error: "ambiguous_bind_nonce" });
+    }
+
+    // Case D: Continuous appends during post-refresh rescan exhaust retries -> 409 incomplete_bind_scan
+    {
+      const { s1, s2, s2Suffix } = setupPair("toctou-d");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s2, "toctou-d-s2", bind.nonce, bind.command);
+
+      fakeNow += 250;
+      let postRefreshMutCount = 0;
+      onDiscoverHook = () => {
+        targetSuffix = s2Suffix;
+        targetReadCount = 0;
+        onTargetRead = () => {
+          postRefreshMutCount += 1;
+          appendFileSync(
+            s1,
+            JSON.stringify(claudeRec(`toctou-d-noise-${postRefreshMutCount}`, `noise ${postRefreshMutCount}`)) + "\n",
+          );
+        };
+      };
+
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      onTargetRead = null;
+      targetSuffix = "";
+
+      expect(postRefreshMutCount).toBe(3);
+      expect(pollRes.status).toBe(409);
+      expect(await pollRes.json()).toMatchObject({ error: "incomplete_bind_scan" });
+    }
+
+    // Case E: Control — one-off benign non-nonce append to c1 during pass 1 succeeds cleanly on retry (200 matched)
+    {
+      const { s1, s2, s2Suffix } = setupPair("toctou-e");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s2, "toctou-e-s2", bind.nonce, bind.command);
+
+      let appendedOnce = false;
+      targetSuffix = s2Suffix;
+      targetReadCount = 0;
+      onTargetRead = () => {
+        if (!appendedOnce) {
+          appendedOnce = true;
+          appendFileSync(s1, JSON.stringify(claudeRec("toctou-e-benign", "ordinary assistant line")) + "\n");
+        }
+      };
+
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      onTargetRead = null;
+      targetSuffix = "";
+
+      expect(appendedOnce).toBe(true);
+      expect(targetReadCount).toBe(2); // pass 1 detected stamp drift, pass 2 stabilized
+      expect(pollRes.status).toBe(200);
+      const pollBody = (await pollRes.json()) as { status: string; matched: boolean; id: string };
+      expect(pollBody.status).toBe("matched");
+      expect(pollBody.matched).toBe(true);
+    }
+  });
+
+  test("Astra overflow range duplicates: duplicate interior observations in compacted range never falsely mark exact or report false exact loss", async () => {
+    // 1. Direct unit check on addSeqToOverflowRanges:
+    //    513 sparse observations compact [1, 1] and [5, 5] into [1, 5], then seq=2 is observed 3 times.
+    {
+      const h = createGuestHarness({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      });
+      const ranges: Array<{ lo: number; hi: number; count: number; maxCount?: number; exact: boolean }> = [];
+      h.api.addSeqToOverflowRanges(ranges, 1);
+      h.api.addSeqToOverflowRanges(ranges, 5);
+      for (let i = 1; i <= 511; i += 1) {
+        h.api.addSeqToOverflowRanges(ranges, i * 100);
+      }
+      expect(ranges.length).toBe(512);
+      expect(ranges[0]).toEqual({ lo: 1, hi: 5, count: 2, maxCount: 2, exact: false });
+
+      // Observe seq 2 three times (plus extra replays): MUST NOT increment guaranteed-distinct count past 3
+      // and MUST NEVER flip [1, 5] to exact=true.
+      h.api.addSeqToOverflowRanges(ranges, 2);
+      expect(ranges[0]).toEqual({ lo: 1, hi: 5, count: 3, maxCount: 3, exact: false });
+
+      h.api.addSeqToOverflowRanges(ranges, 2);
+      expect(ranges[0]).toEqual({ lo: 1, hi: 5, count: 3, maxCount: 4, exact: false });
+
+      h.api.addSeqToOverflowRanges(ranges, 2);
+      expect(ranges[0]).toEqual({ lo: 1, hi: 5, count: 3, maxCount: 5, exact: false });
+
+      for (let extra = 0; extra < 10; extra += 1) {
+        h.api.addSeqToOverflowRanges(ranges, 2);
+      }
+      expect(ranges[0]).toEqual({ lo: 1, hi: 5, count: 3, maxCount: 5, exact: false });
+
+      // Pre-merged interior case: compacting {1}, {3}, {5} into [1, 5] (count=3, maxCount=3),
+      // then replaying interior seq 3 twice MUST keep count=3 and exact=false.
+      const preMerged: Array<{ lo: number; hi: number; count: number; maxCount?: number; exact: boolean }> = [];
+      h.api.addSeqToOverflowRanges(preMerged, 1);
+      h.api.addSeqToOverflowRanges(preMerged, 3);
+      h.api.addSeqToOverflowRanges(preMerged, 5);
+      for (let i = 1; i <= 511; i += 1) {
+        h.api.addSeqToOverflowRanges(preMerged, i * 100);
+      }
+      expect(preMerged.length).toBe(512);
+      expect(preMerged[0]).toEqual({ lo: 1, hi: 5, count: 3, maxCount: 3, exact: false });
+      h.api.addSeqToOverflowRanges(preMerged, 3);
+      h.api.addSeqToOverflowRanges(preMerged, 3);
+      expect(preMerged[0]).toEqual({ lo: 1, hi: 5, count: 3, maxCount: 5, exact: false });
+
+      // Legitimate single-interior-slot case: [1, 3] has only one interior integer (2), so observing 2 once IS exact.
+      const singleSlot: Array<{ lo: number; hi: number; count: number; maxCount?: number; exact: boolean }> = [];
+      h.api.addSeqToOverflowRanges(singleSlot, 1);
+      h.api.addSeqToOverflowRanges(singleSlot, 3);
+      for (let i = 1; i <= 511; i += 1) {
+        h.api.addSeqToOverflowRanges(singleSlot, i * 100);
+      }
+      expect(singleSlot[0]).toEqual({ lo: 1, hi: 3, count: 2, maxCount: 2, exact: false });
+      h.api.addSeqToOverflowRanges(singleSlot, 2);
+      expect(singleSlot[0]).toEqual({ lo: 1, hi: 3, count: 3, maxCount: 3, exact: true });
+    }
+
+    // 2. End-to-end SSE overflow resync test:
+    //    513 sparse overflow observations compact [1002, 1006] into one range, followed by seq 1003 observed 3 times.
+    const runDuplicateOverflowResync = async (opts: { include1003InBuffer: boolean }) => {
+      let holdFirstBacklogPage = false;
+      let backlogHeld = false;
+      let releaseFirstBacklogPage!: () => void;
+      const backlogPageHold = new Promise<void>((r) => {
+        releaseFirstBacklogPage = r;
+      });
+      let currentRev = 1;
+      const allowedViews = ["activity_only"];
+      const bufferedSeqs: number[] = [];
+      if (opts.include1003InBuffer) {
+        for (let s = 2; s <= 1000; s += 1) bufferedSeqs.push(s); // 999 events
+        bufferedSeqs.push(1003); // +1 = 1,000 (covers 1003!)
+      } else {
+        for (let s = 2; s <= 1001; s += 1) bufferedSeqs.push(s); // 1,000 events
+      }
+      const tailSparse: number[] = [];
+      for (let i = 1; i <= 511; i += 1) {
+        tailSparse.push(1100 + i * 100);
+      }
+      // 513 sparse observations (1002, 1006, plus 511 sparse tail seqs) compact [1002, 1006],
+      // then duplicate interior seq 1003 arrives 3 times!
+      const overflowSeqs = [1002, 1006, ...tailSparse, 1003, 1003, 1003];
+      const allActivitySet = new Set<number>([1, ...bufferedSeqs, ...overflowSeqs]);
+      const serverMaxSeq = Math.max(...allActivitySet);
+      const minRetainedSeq = 1100;
+
+      const makeAct = (seq: number) => ({
+        id: `dup-ev-${seq}`,
+        seq,
+        ts: 1000 + seq,
+        kind: "activity",
+        payload: { toolName: "bash", summary: `Activity ${seq}`, suppressedFields: [] },
+        redactions: { count: 0, categories: [] },
+      });
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_only", includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: allowedViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            if (currentRev === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: afterSeq < 1 ? [makeAct(1)] : [],
+                  nextCursor: 1,
+                  disclosureLevel: "activity_only",
+                  disclosure: { level: "activity_only", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: allowedViews,
+                }),
+              };
+            }
+            if (holdFirstBacklogPage && !backlogHeld && afterSeq === 0) {
+              backlogHeld = true;
+              await backlogPageHold;
+            }
+            const start = Math.max(afterSeq + 1, minRetainedSeq);
+            const events = [];
+            let scanEnd = afterSeq;
+            for (let s = start; s <= serverMaxSeq && events.length < limit; s += 1) {
+              scanEnd = s;
+              if (!allActivitySet.has(s)) continue;
+              events.push(makeAct(s));
+            }
+            const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+            const hasMore = scanEnd < serverMaxSeq && events.length === limit;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                hasMore,
+                disclosureLevel: "activity_only",
+                disclosure: { level: "activity_only", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: allowedViews,
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_dup_ov", "tok_dup_ov");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdFirstBacklogPage = true;
+      emitSse("disclosure", {
+        level: "activity_only",
+        allowedGuestViews: allowedViews,
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      for (const seq of bufferedSeqs) {
+        emitSse("stream_event", makeAct(seq));
+      }
+      for (const seq of overflowSeqs) {
+        emitSse("stream_event", makeAct(seq));
+      }
+
+      releaseFirstBacklogPage();
+      for (let i = 0; i < 80 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      return h;
+    };
+
+    // Case A: [1002, 1006] uncovered, true distinct lost events = {1002, 1003, 1006} (3).
+    // Must report conservative bounds [3, 5] (bounded), NEVER exact 5!
+    {
+      const h = await runDuplicateOverflowResync({ include1003InBuffer: false });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1006,
+        missingCount: null,
+        minLost: 3,
+        maxLost: 5,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-certainty")).toBe("bounded");
+      expect(gapBar.getAttribute("data-gap-count")).toBeNull();
+      expect(gapBar.getAttribute("data-gap-min")).toBe("3");
+      expect(gapBar.getAttribute("data-gap-max")).toBe("5");
+      const text = h.getEl("g-gap-notice-text").textContent;
+      expect(text).toContain("少なくとも3件");
+      expect(text).toContain("最大5件");
+    }
+
+    // Case B: seq 1003 was already covered in buffer, so true lost events = {1002, 1006} (2)
+    // and 1004..1005 never existed. Must report bounded [2, 4], NEVER false exact 4!
+    {
+      const h = await runDuplicateOverflowResync({ include1003InBuffer: true });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1006,
+        missingCount: null,
+        minLost: 2,
+        maxLost: 4,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-certainty")).toBe("bounded");
+      expect(gapBar.getAttribute("data-gap-count")).toBeNull();
+      expect(gapBar.getAttribute("data-gap-min")).toBe("2");
+      expect(gapBar.getAttribute("data-gap-max")).toBe("4");
     }
   });
 });
