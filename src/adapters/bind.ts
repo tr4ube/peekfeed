@@ -388,14 +388,38 @@ function inspectExitCode(obj: JsonObject): "zero" | "nonzero" | "absent" {
 }
 
 function hasExplicitErrorField(obj: JsonObject): boolean {
-  return (
+  if (
     obj.is_error === true ||
     obj.isError === true ||
+    obj.denied === true ||
     isFailedToolStatus(obj.status) ||
     obj.error === true ||
     (typeof obj.error === "string" && obj.error.trim().length > 0) ||
     asObject(obj.error) !== undefined
-  );
+  ) {
+    return true;
+  }
+  const meta = asObject(obj.metadata);
+  if (meta) {
+    return (
+      meta.is_error === true ||
+      meta.isError === true ||
+      meta.denied === true ||
+      isFailedToolStatus(meta.status) ||
+      meta.error === true ||
+      (typeof meta.error === "string" && meta.error.trim().length > 0) ||
+      asObject(meta.error) !== undefined
+    );
+  }
+  return false;
+}
+
+function hasNonCompletedStatus(obj: JsonObject): boolean {
+  if (obj.status !== undefined && !isCompletedToolStatus(obj.status)) {
+    return true;
+  }
+  const meta = asObject(obj.metadata);
+  return meta !== undefined && meta.status !== undefined && !isCompletedToolStatus(meta.status);
 }
 
 function commandMatchesBindNonce(command: BindCommand, nonce: string): boolean {
@@ -455,8 +479,44 @@ function extractTextContent(content: unknown): string | undefined {
   return parts.join("\n");
 }
 
-function extractAntigravityResponseObjects(record: JsonObject): JsonObject[] {
-  const out: JsonObject[] = [];
+interface AntigravityResponseCandidate {
+  readonly resp: JsonObject;
+  readonly ancestors: readonly JsonObject[];
+}
+
+const ANTIGRAVITY_NESTED_RESPONSE_KEYS = [
+  "toolResponse",
+  "tool_response",
+  "functionResponse",
+  "function_response",
+  "toolResult",
+  "tool_result",
+] as const;
+
+function pushAntigravityPartResponses(
+  items: readonly unknown[],
+  baseAncestors: readonly JsonObject[],
+  out: AntigravityResponseCandidate[],
+): void {
+  for (const item of items) {
+    const obj = asObject(item);
+    if (!obj) continue;
+    const itemAncestors = [...baseAncestors, obj];
+    for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
+      const nested = asObject(obj[key]);
+      if (nested) out.push({ resp: nested, ancestors: itemAncestors });
+    }
+    if (typeof obj.type === "string") {
+      const itemType = obj.type.trim().toLowerCase();
+      if (itemType === "tool_result" || itemType === "tool_response" || itemType === "function_response") {
+        out.push({ resp: obj, ancestors: baseAncestors });
+      }
+    }
+  }
+}
+
+function extractAntigravityResponseObjects(record: JsonObject): AntigravityResponseCandidate[] {
+  const out: AntigravityResponseCandidate[] = [];
   const typeLower = typeof record.type === "string" ? record.type.trim().toLowerCase() : "";
   if (
     typeLower === "tool_response" ||
@@ -466,18 +526,11 @@ function extractAntigravityResponseObjects(record: JsonObject): JsonObject[] {
     typeLower === "toolresponse" ||
     typeLower === "functionresponse"
   ) {
-    out.push(record);
+    out.push({ resp: record, ancestors: [] });
   }
-  for (const key of [
-    "toolResponse",
-    "tool_response",
-    "functionResponse",
-    "function_response",
-    "toolResult",
-    "tool_result",
-  ]) {
+  for (const key of ANTIGRAVITY_NESTED_RESPONSE_KEYS) {
     const nested = asObject(record[key]);
-    if (nested) out.push(nested);
+    if (nested) out.push({ resp: nested, ancestors: [record] });
   }
   for (const key of [
     "toolResponses",
@@ -491,27 +544,19 @@ function extractAntigravityResponseObjects(record: JsonObject): JsonObject[] {
     if (Array.isArray(arr)) {
       for (const item of arr) {
         const obj = asObject(item);
-        if (obj) out.push(obj);
+        if (obj) out.push({ resp: obj, ancestors: [record] });
       }
     }
   }
   for (const key of ["parts", "content"]) {
     const arr = record[key];
-    if (!Array.isArray(arr)) continue;
-    for (const item of arr) {
-      const obj = asObject(item);
-      if (!obj) continue;
-      const fnResp = asObject(obj.functionResponse) ?? asObject(obj.function_response);
-      if (fnResp) out.push(fnResp);
-      const toolResp = asObject(obj.toolResponse) ?? asObject(obj.tool_response);
-      if (toolResp) out.push(toolResp);
-      if (typeof obj.type === "string") {
-        const itemType = obj.type.trim().toLowerCase();
-        if (itemType === "tool_result" || itemType === "tool_response" || itemType === "function_response") {
-          out.push(obj);
-        }
-      }
+    if (Array.isArray(arr)) {
+      pushAntigravityPartResponses(arr, [record], out);
     }
+  }
+  const contentObj = asObject(record.content);
+  if (contentObj && Array.isArray(contentObj.parts)) {
+    pushAntigravityPartResponses(contentObj.parts, [record, contentObj], out);
   }
   return out;
 }
@@ -519,9 +564,10 @@ function extractAntigravityResponseObjects(record: JsonObject): JsonObject[] {
 function evaluateAntigravityToolResponse(
   resp: JsonObject,
   nonce: string,
+  ancestors: readonly JsonObject[] = [],
 ): { callId?: string; verdict: "confirmed" | "denied" | "none" } {
   const inner = asObject(resp.response) ?? asObject(resp.result) ?? asObject(resp.payload);
-  const callId =
+  let callId =
     nonEmptyTrimmedString(resp.tool_call_id) ??
     nonEmptyTrimmedString(resp.toolCallId) ??
     nonEmptyTrimmedString(resp.call_id) ??
@@ -535,6 +581,18 @@ function evaluateAntigravityToolResponse(
         nonEmptyTrimmedString(inner.callId) ??
         nonEmptyTrimmedString(inner.id)
       : undefined);
+  if (!callId) {
+    for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+      const ancestor = ancestors[i]!;
+      callId =
+        nonEmptyTrimmedString(ancestor.tool_call_id) ??
+        nonEmptyTrimmedString(ancestor.toolCallId) ??
+        nonEmptyTrimmedString(ancestor.call_id) ??
+        nonEmptyTrimmedString(ancestor.callId) ??
+        nonEmptyTrimmedString(ancestor.tool_use_id);
+      if (callId) break;
+    }
+  }
   if (!callId) return { verdict: "none" };
 
   const respName = nonEmptyTrimmedString(resp.name) ?? (inner ? nonEmptyTrimmedString(inner.name) : undefined);
@@ -544,27 +602,18 @@ function evaluateAntigravityToolResponse(
 
   const outerExit = inspectExitCode(resp);
   const innerExit = inner ? inspectExitCode(inner) : "absent";
-  if (
-    hasExplicitErrorField(resp) ||
-    (inner && hasExplicitErrorField(inner)) ||
-    outerExit === "nonzero" ||
-    innerExit === "nonzero"
-  ) {
-    return { callId, verdict: "denied" };
-  }
+  const allContainers: JsonObject[] = [...ancestors, resp, ...(inner ? [inner] : [])];
 
-  for (const s of [resp.stderr, resp.rawStderr, inner?.stderr, inner?.rawStderr]) {
-    if (typeof s === "string" && s.trim().length > 0) {
+  for (const container of allContainers) {
+    if (hasExplicitErrorField(container) || inspectExitCode(container) === "nonzero") {
       return { callId, verdict: "denied" };
     }
+    for (const s of [container.stderr, container.rawStderr]) {
+      if (typeof s === "string" && s.trim().length > 0) {
+        return { callId, verdict: "denied" };
+      }
+    }
   }
-
-  const statusValues = [resp.status, inner?.status].filter((v) => v !== undefined);
-  if (statusValues.some((v) => !isCompletedToolStatus(v))) {
-    return { callId, verdict: "none" };
-  }
-  const hasCompletedStatus = statusValues.length > 0 && statusValues.every((v) => isCompletedToolStatus(v));
-  const hasZeroExit = outerExit === "zero" || innerExit === "zero";
 
   const outputCandidates: unknown[] = [];
   for (const container of inner ? [inner, resp] : [resp]) {
@@ -576,23 +625,37 @@ function evaluateAntigravityToolResponse(
     }
   }
 
-  if (outputCandidates.length > 0) {
-    let anyClean = false;
-    for (const raw of outputCandidates) {
-      const text = extractTextContent(raw);
-      if (text === undefined) {
-        return { callId, verdict: "none" };
-      }
-      if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) {
-        return { callId, verdict: "denied" };
-      }
-      if (!outputIsCleanAntigravityBindNonce(text, nonce)) {
-        return { callId, verdict: "none" };
-      }
-      anyClean = true;
+  let allOutputsClean = outputCandidates.length > 0;
+  for (const raw of outputCandidates) {
+    const text = extractTextContent(raw);
+    if (text === undefined) {
+      allOutputsClean = false;
+      continue;
     }
-    return { callId, verdict: anyClean ? "confirmed" : "none" };
+    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) {
+      return { callId, verdict: "denied" };
+    }
+    if (!outputIsCleanAntigravityBindNonce(text, nonce)) {
+      allOutputsClean = false;
+    }
   }
+
+  if (allContainers.some((container) => hasNonCompletedStatus(container))) {
+    return { callId, verdict: "none" };
+  }
+
+  if (outputCandidates.length > 0) {
+    return { callId, verdict: allOutputsClean ? "confirmed" : "none" };
+  }
+
+  const ownStatusValues = [
+    resp.status,
+    asObject(resp.metadata)?.status,
+    inner?.status,
+    inner ? asObject(inner.metadata)?.status : undefined,
+  ].filter((v) => v !== undefined);
+  const hasCompletedStatus = ownStatusValues.length > 0 && ownStatusValues.every((v) => isCompletedToolStatus(v));
+  const hasZeroExit = outerExit === "zero" || innerExit === "zero";
 
   if (hasCompletedStatus && hasZeroExit) {
     return { callId, verdict: "confirmed" };
@@ -600,10 +663,11 @@ function evaluateAntigravityToolResponse(
   return { callId, verdict: "none" };
 }
 
-function evaluateCodexCallOutput(payload: JsonObject, nonce: string): "confirmed" | "denied" | "none" {
-  if (payload.is_error === true || isFailedToolStatus(payload.status)) {
-    return "denied";
-  }
+function evaluateCodexCallOutput(
+  payload: JsonObject,
+  nonce: string,
+  record?: JsonObject,
+): "confirmed" | "denied" | "none" {
   const rawOutput = payload.output;
   let parsedObj: JsonObject | undefined = asObject(rawOutput);
   if (!parsedObj && typeof rawOutput === "string") {
@@ -616,44 +680,57 @@ function evaluateCodexCallOutput(payload: JsonObject, nonce: string): "confirmed
       }
     }
   }
+
+  const containers: JsonObject[] = [];
+  if (record) containers.push(record);
+  containers.push(payload);
+  if (parsedObj) containers.push(parsedObj);
+
+  for (const container of containers) {
+    if (hasExplicitErrorField(container) || inspectExitCode(container) === "nonzero") {
+      return "denied";
+    }
+    for (const field of ["stderr", "rawStderr"]) {
+      const stderrText = container[field];
+      if (
+        typeof stderrText === "string" &&
+        stderrText.trim().length > 0 &&
+        (CODEX_NON_ZERO_EXIT_BANNER_RE.test(stderrText) || CODEX_DENIAL_TEXT_RE.test(stderrText))
+      ) {
+        return "denied";
+      }
+    }
+  }
+
+  let outputText: string | undefined;
   if (parsedObj) {
-    const meta = asObject(parsedObj.metadata);
-    const hasMetaExit =
-      meta !== undefined && Object.prototype.hasOwnProperty.call(meta, "exit_code") && meta.exit_code !== undefined;
-    const hasTopExit =
-      Object.prototype.hasOwnProperty.call(parsedObj, "exit_code") && parsedObj.exit_code !== undefined;
-    if ((hasMetaExit && meta.exit_code !== 0) || (hasTopExit && parsedObj.exit_code !== 0)) {
-      return "denied";
+    for (const candidate of [parsedObj.output, parsedObj.stdout]) {
+      if (
+        typeof candidate === "string" &&
+        (CODEX_NON_ZERO_EXIT_BANNER_RE.test(candidate) || CODEX_DENIAL_TEXT_RE.test(candidate))
+      ) {
+        return "denied";
+      }
     }
-    if (
-      parsedObj.is_error === true ||
-      isFailedToolStatus(parsedObj.status) ||
-      (typeof parsedObj.error === "string" && parsedObj.error.trim().length > 0) ||
-      parsedObj.error === true ||
-      asObject(parsedObj.error) !== undefined
-    ) {
-      return "denied";
-    }
-    const text =
+    outputText =
       typeof parsedObj.output === "string"
         ? parsedObj.output
         : typeof parsedObj.stdout === "string"
           ? parsedObj.stdout
           : "";
-    const stderrText = typeof parsedObj.stderr === "string" ? parsedObj.stderr : "";
-    if (
-      CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) ||
-      CODEX_DENIAL_TEXT_RE.test(text) ||
-      (stderrText !== "" && (CODEX_NON_ZERO_EXIT_BANNER_RE.test(stderrText) || CODEX_DENIAL_TEXT_RE.test(stderrText)))
-    ) {
+  } else if (typeof rawOutput === "string") {
+    outputText = rawOutput;
+    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(outputText) || CODEX_DENIAL_TEXT_RE.test(outputText)) {
       return "denied";
     }
-    return outputContainsStandaloneNonceLine(text, nonce) ? "confirmed" : "none";
   }
-  if (typeof rawOutput === "string") {
-    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(rawOutput)) return "denied";
-    if (CODEX_DENIAL_TEXT_RE.test(rawOutput)) return "denied";
-    if (outputContainsStandaloneNonceLine(rawOutput, nonce)) return "confirmed";
+
+  if (containers.some((container) => hasNonCompletedStatus(container))) {
+    return "none";
+  }
+
+  if (outputText !== undefined && outputContainsStandaloneNonceLine(outputText, nonce)) {
+    return "confirmed";
   }
   return "none";
 }
@@ -680,7 +757,14 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     const payload = asObject(record.payload);
     if (!payload) return [];
     if (record.type === "response_item") {
-      if (payload.is_error === true || isFailedToolStatus(payload.status)) return [];
+      if (
+        hasExplicitErrorField(record) ||
+        hasExplicitErrorField(payload) ||
+        inspectExitCode(record) === "nonzero" ||
+        inspectExitCode(payload) === "nonzero"
+      ) {
+        return [];
+      }
       if (payload.type === "function_call" || payload.type === "custom_tool_call") {
         const schema = lookupToolSchema(CODEX_TOOL_SCHEMAS, payload.name);
         if (!schema) return [];
@@ -697,6 +781,14 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
       return [];
     }
     if (record.type === "event_msg" && payload.type === "exec_command_begin") {
+      if (
+        hasExplicitErrorField(record) ||
+        hasExplicitErrorField(payload) ||
+        inspectExitCode(record) === "nonzero" ||
+        inspectExitCode(payload) === "nonzero"
+      ) {
+        return [];
+      }
       const cmd = commandFromSchema(payload, { field: "command", valueKind: "argv" });
       return cmd !== undefined ? [cmd] : [];
     }
@@ -857,7 +949,12 @@ export function transcriptLinesHaveBindExecution(
         if (payload.type === "function_call" || payload.type === "custom_tool_call") {
           const callId = nonEmptyTrimmedString(payload.call_id);
           if (!callId) continue;
-          if (payload.is_error === true || isFailedToolStatus(payload.status)) {
+          if (
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(payload) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(payload) === "nonzero"
+          ) {
             deniedCallIds.add(callId);
             continue;
           }
@@ -873,7 +970,12 @@ export function transcriptLinesHaveBindExecution(
         if (payload.type === "local_shell_call") {
           const callId = nonEmptyTrimmedString(payload.call_id) ?? nonEmptyTrimmedString(payload.id);
           if (!callId) continue;
-          if (payload.is_error === true || isFailedToolStatus(payload.status)) {
+          if (
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(payload) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(payload) === "nonzero"
+          ) {
             deniedCallIds.add(callId);
             continue;
           }
@@ -892,7 +994,7 @@ export function transcriptLinesHaveBindExecution(
         ) {
           const callId = nonEmptyTrimmedString(payload.call_id) ?? nonEmptyTrimmedString(payload.id);
           if (!callId) continue;
-          const verdict = evaluateCodexCallOutput(payload, nonce);
+          const verdict = evaluateCodexCallOutput(payload, nonce, record);
           if (verdict === "denied") {
             deniedCallIds.add(callId);
           } else if (verdict === "confirmed" && requestedBindCallIds.has(callId)) {
@@ -906,7 +1008,12 @@ export function transcriptLinesHaveBindExecution(
         if (payload.type === "exec_command_begin") {
           const callId = nonEmptyTrimmedString(payload.call_id);
           if (!callId) continue;
-          if (payload.is_error === true || isFailedToolStatus(payload.status)) {
+          if (
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(payload) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(payload) === "nonzero"
+          ) {
             deniedCallIds.add(callId);
             continue;
           }
@@ -922,9 +1029,10 @@ export function transcriptLinesHaveBindExecution(
           const callId = nonEmptyTrimmedString(payload.call_id);
           if (!callId) continue;
           const failed =
-            (payload.exit_code !== undefined && payload.exit_code !== 0) ||
-            payload.is_error === true ||
-            isFailedToolStatus(payload.status);
+            hasExplicitErrorField(record) ||
+            hasExplicitErrorField(payload) ||
+            inspectExitCode(record) === "nonzero" ||
+            inspectExitCode(payload) === "nonzero";
           if (failed) {
             deniedCallIds.add(callId);
             continue;
@@ -934,13 +1042,19 @@ export function transcriptLinesHaveBindExecution(
             (typeof payload.formatted_output === "string" && payload.formatted_output) ||
             (typeof payload.stdout === "string" && payload.stdout) ||
             "";
-          const stderrOutput = typeof payload.stderr === "string" ? payload.stderr : "";
+          const stderrOutput =
+            (typeof payload.stderr === "string" && payload.stderr) ||
+            (typeof payload.rawStderr === "string" && payload.rawStderr) ||
+            "";
           if (
             (output && (CODEX_NON_ZERO_EXIT_BANNER_RE.test(output) || CODEX_DENIAL_TEXT_RE.test(output))) ||
             (stderrOutput &&
               (CODEX_NON_ZERO_EXIT_BANNER_RE.test(stderrOutput) || CODEX_DENIAL_TEXT_RE.test(stderrOutput)))
           ) {
             deniedCallIds.add(callId);
+            continue;
+          }
+          if (hasNonCompletedStatus(record) || hasNonCompletedStatus(payload)) {
             continue;
           }
           if (!requestedBindCallIds.has(callId)) continue;
@@ -974,6 +1088,7 @@ export function transcriptLinesHaveBindExecution(
       if (!record) continue;
 
       if (record.type === "PLANNER_RESPONSE" && Array.isArray(record.tool_calls)) {
+        const recordFailed = hasExplicitErrorField(record) || inspectExitCode(record) === "nonzero";
         for (const call of record.tool_calls) {
           const c = asObject(call);
           if (c?.name !== "run_command") continue;
@@ -984,7 +1099,7 @@ export function transcriptLinesHaveBindExecution(
             nonEmptyTrimmedString(c.tool_call_id) ??
             nonEmptyTrimmedString(c.toolCallId);
           if (!id) continue;
-          if (hasExplicitErrorField(c) || inspectExitCode(c) === "nonzero") {
+          if (recordFailed || hasExplicitErrorField(c) || inspectExitCode(c) === "nonzero") {
             deniedIds.add(id);
             continue;
           }
@@ -998,8 +1113,8 @@ export function transcriptLinesHaveBindExecution(
       }
 
       const responses = extractAntigravityResponseObjects(record);
-      for (const resp of responses) {
-        const { callId, verdict } = evaluateAntigravityToolResponse(resp, nonce);
+      for (const { resp, ancestors } of responses) {
+        const { callId, verdict } = evaluateAntigravityToolResponse(resp, nonce, ancestors);
         if (!callId) continue;
         if (verdict === "denied") {
           deniedIds.add(callId);
@@ -1032,7 +1147,7 @@ export function transcriptLinesHaveBindExecution(
       }
       if (!record) continue;
 
-      const kind = typeof record.kind === "string" ? record.kind : typeof record.type === "string" ? record.type : "";
+      const kind = typeof record.kind === "string" ? record.kind : "";
 
       if (kind === "tool_call") {
         const callId =
@@ -1069,7 +1184,7 @@ export function transcriptLinesHaveBindExecution(
         if (!isKnownBindRequest) continue;
 
         // Pending/running/in_progress/unknown statuses NEVER confirm.
-        if (record.status !== undefined && !isCompletedToolStatus(record.status)) {
+        if (hasNonCompletedStatus(record)) {
           continue;
         }
 
@@ -1135,7 +1250,7 @@ export function transcriptLinesHaveBindExecution(
           continue;
         }
 
-        if (record.status !== undefined && !isCompletedToolStatus(record.status)) {
+        if (hasNonCompletedStatus(record)) {
           continue;
         }
 

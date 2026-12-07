@@ -29,6 +29,7 @@ import {
   scanCandidatesForBindNonce,
   transcriptLinesHaveBindExecution,
 } from "../src/adapters/bind.ts";
+import { parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
   ensurePrivateDirNoSymlink,
   readLauncherControlFile,
@@ -879,6 +880,144 @@ describe("bind.ts hardening", () => {
         ),
       ).toBe(false);
 
+      // Enclosing denied/failed/error/nonzero-exit envelopes wrapping nested functionResponse/toolResponse
+      // with the call ID and clean nonce MUST NOT bind AND MUST invalidate any prior confirmation.
+      const deniedEnclosingResponses = [
+        line({
+          type: "TOOL_RESPONSE",
+          status: "denied",
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          status: "failed",
+          toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` },
+        }),
+        line({
+          type: "USER_INPUT",
+          is_error: true,
+          toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` },
+        }),
+        line({
+          type: "USER_INPUT",
+          isError: true,
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "USER_INPUT",
+          denied: true,
+          toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` },
+        }),
+        line({
+          type: "USER_INPUT",
+          error: "blocked by policy",
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "USER_INPUT",
+          exit_code: 1,
+          toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` },
+        }),
+        line({
+          type: "USER_INPUT",
+          exitCode: 1,
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "USER_INPUT",
+          stderr: "permission denied",
+          toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` },
+        }),
+        line({
+          type: "USER_INPUT",
+          status: "denied",
+          parts: [{ functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } } }],
+        }),
+        line({
+          type: "USER_INPUT",
+          parts: [{ status: "denied", functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } } }],
+        }),
+        line({
+          type: "USER_INPUT",
+          parts: [{ exit_code: 1, toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` } }],
+        }),
+        line({
+          type: "USER_INPUT",
+          content: {
+            status: "denied",
+            parts: [{ functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } } }],
+          },
+        }),
+        line({
+          type: "USER_INPUT",
+          exit_code: 1,
+          toolResponses: [{ id: "ag-1", name: "run_command", output: `${nonce}\n` }],
+        }),
+      ];
+      for (const deniedEnvelope of deniedEnclosingResponses) {
+        expect(transcriptLinesHaveBindExecution([agRequest("ag-1"), deniedEnvelope], "antigravity", nonce)).toBe(false);
+        // Must also invalidate an earlier confirmation for the same call ID.
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              agRequest("ag-1"),
+              line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", name: "run_command", output: `${nonce}\n` }),
+              deniedEnvelope,
+            ],
+            "antigravity",
+            nonce,
+          ),
+        ).toBe(false);
+      }
+
+      // Enclosing pending/running/in_progress/queued envelopes (or intermediate ancestors) wrapping nested
+      // functionResponse/toolResponse with the call ID and clean nonce MUST NOT bind.
+      for (const pendingEnvelope of [
+        line({
+          type: "TOOL_RESPONSE",
+          status: "pending",
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          status: "running",
+          toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` },
+        }),
+        line({
+          type: "USER_INPUT",
+          status: "in_progress",
+          parts: [{ functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } } }],
+        }),
+        line({
+          type: "USER_INPUT",
+          parts: [{ status: "pending", toolResponse: { id: "ag-1", name: "run_command", output: `${nonce}\n` } }],
+        }),
+        line({
+          type: "USER_INPUT",
+          status: "queued",
+          toolResponses: [{ id: "ag-1", name: "run_command", output: `${nonce}\n` }],
+        }),
+      ]) {
+        expect(transcriptLinesHaveBindExecution([agRequest("ag-1"), pendingEnvelope], "antigravity", nonce)).toBe(false);
+      }
+
+      // Outer completed envelope MUST NOT fabricate completion for an empty nested response.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            agRequest("ag-1"),
+            line({
+              type: "USER_INPUT",
+              status: "completed",
+              exit_code: 0,
+              toolResponse: { id: "ag-1", name: "run_command" },
+            }),
+          ],
+          "antigravity",
+          nonce,
+        ),
+      ).toBe(false);
+
       // Correlated non-error completion evidence BINDS.
       for (const okResp of [
         line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", name: "run_command", output: `${nonce}\n` }),
@@ -896,6 +1035,12 @@ describe("bind.ts hardening", () => {
         line({
           type: "USER_INPUT",
           toolResponse: { id: "ag-1", name: "run_command", status: "succeeded", exitCode: 0 },
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          status: "completed",
+          exit_code: 0,
+          functionResponse: { id: "ag-1", name: "run_command", response: { output: `${nonce}\n` } },
         }),
         line({
           parts: [
@@ -1115,13 +1260,39 @@ describe("bind.ts hardening", () => {
         ),
       ).toBe(true);
 
-      // End-to-end candidate scanning for generic: pending and denied sessions are ignored; completed binds.
+      // Records with `type: "tool_call"` (missing `kind: "tool_call"`) or `type: "tool_result"`
+      // (missing `kind: "tool_result"`) are discarded by the generic adapter and MUST NOT bind.
+      const typeOnlyToolCall = line({
+        type: "tool_call",
+        id: "g-type-only",
+        toolName: "bash",
+        command: `echo ${nonce}`,
+        status: "completed",
+        exitCode: 0,
+        rawStdout: `${nonce}\n`,
+      });
+      expect(parseGenericEventLine(typeOnlyToolCall)).toBeNull();
+      expect(isStructuredBindExecutionLine(typeOnlyToolCall, "generic", nonce)).toBe(false);
+      expect(transcriptLinesHaveBindExecution([typeOnlyToolCall], "generic", nonce)).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            pendingReq,
+            line({ type: "tool_result", tool_call_id: "g-1", status: "completed", exitCode: 0, output: `${nonce}\n` }),
+          ],
+          "generic",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // End-to-end candidate scanning for generic: pending, denied, and type-only sessions are ignored; completed binds.
       const genericRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-generic-corr-")));
       try {
         const bindNonce = generateBindNonce();
         const cmd = formatBindCommand(bindNonce);
         const pendingFile = join(genericRoot, "pending.jsonl");
         const deniedFile = join(genericRoot, "denied.jsonl");
+        const typeOnlyFile = join(genericRoot, "type-only.jsonl");
         const completedFile = join(genericRoot, "completed.jsonl");
 
         writeFileSync(
@@ -1136,6 +1307,18 @@ describe("bind.ts hardening", () => {
           ].join("\n")}\n`,
         );
         writeFileSync(
+          typeOnlyFile,
+          `${line({
+            type: "tool_call",
+            id: "gt-1",
+            toolName: "bash",
+            command: cmd,
+            status: "completed",
+            exitCode: 0,
+            rawStdout: `${bindNonce}\n`,
+          })}\n`,
+        );
+        writeFileSync(
           completedFile,
           `${[
             line({ kind: "tool_call", id: "gok-1", toolName: "bash", command: cmd, status: "pending" }),
@@ -1145,18 +1328,21 @@ describe("bind.ts hardening", () => {
 
         const pendingReal = realpathSync(pendingFile);
         const deniedReal = realpathSync(deniedFile);
+        const typeOnlyReal = realpathSync(typeOnlyFile);
         const completedReal = realpathSync(completedFile);
 
         expect(
           scanCandidatesForBindNonce(bindNonce, [
             { sourceLocation: pendingReal, agent: "generic" },
             { sourceLocation: deniedReal, agent: "generic" },
+            { sourceLocation: typeOnlyReal, agent: "generic" },
           ]),
         ).toBeUndefined();
 
         const matched = scanCandidatesForBindNonce(bindNonce, [
           { sourceLocation: pendingReal, agent: "generic" },
           { sourceLocation: deniedReal, agent: "generic" },
+          { sourceLocation: typeOnlyReal, agent: "generic" },
           { sourceLocation: completedReal, agent: "generic" },
         ]);
         expect(matched?.sourceLocation).toBe(completedReal);
@@ -1252,6 +1438,193 @@ describe("bind.ts hardening", () => {
           nonce,
         ),
       ).toBe(false);
+
+      // Conflicting outer payload/envelope vs. inner output evidence MUST NOT bind:
+      // 1. Outer failure / nonzero exit code / error flags with inner clean nonce output MUST deny
+      //    (and invalidate any prior confirmation for the same call_id).
+      const cleanInnerJson = JSON.stringify({ output: `${nonce}\n`, metadata: { exit_code: 0 } });
+      const priorOkOutput = line({
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-1",
+          status: "completed",
+          exit_code: 0,
+          output: cleanInnerJson,
+        },
+      });
+      for (const conflictingFailureRecord of [
+        line({
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-1", exit_code: 1, output: cleanInnerJson },
+        }),
+        line({
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-1", exitCode: 1, output: `${nonce}\n` },
+        }),
+        line({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-1",
+            metadata: { exit_code: 1 },
+            output: cleanInnerJson,
+          },
+        }),
+        line({
+          type: "response_item",
+          exit_code: 1,
+          payload: { type: "function_call_output", call_id: "call-1", output: cleanInnerJson },
+        }),
+        line({
+          type: "response_item",
+          exitCode: 1,
+          payload: { type: "function_call_output", call_id: "call-1", output: `${nonce}\n` },
+        }),
+        line({
+          type: "response_item",
+          is_error: true,
+          payload: { type: "function_call_output", call_id: "call-1", output: cleanInnerJson },
+        }),
+        line({
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-1", isError: true, output: cleanInnerJson },
+        }),
+        line({
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-1", denied: true, output: cleanInnerJson },
+        }),
+        line({
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-1", error: "blocked", output: cleanInnerJson },
+        }),
+        line({
+          type: "response_item",
+          status: "failed",
+          payload: { type: "function_call_output", call_id: "call-1", output: cleanInnerJson },
+        }),
+        line({
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-1", status: "cancelled", output: cleanInnerJson },
+        }),
+        // Outer exit_code: 0 contradicted by inner nonzero exit code or nonzero exit banner.
+        line({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-1",
+            status: "completed",
+            exit_code: 0,
+            output: JSON.stringify({ output: `${nonce}\n`, metadata: { exit_code: 1 } }),
+          },
+        }),
+        line({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-1",
+            status: "completed",
+            exit_code: 0,
+            output: JSON.stringify({ output: `${nonce}\n`, exitCode: 1 }),
+          },
+        }),
+        line({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-1",
+            status: "completed",
+            exit_code: 0,
+            output: `Process exited with code 1\nOutput:\n${nonce}\n`,
+          },
+        }),
+      ]) {
+        expect(transcriptLinesHaveBindExecution([fnCall, conflictingFailureRecord], "codex", nonce)).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution([fnCall, priorOkOutput, conflictingFailureRecord], "codex", nonce),
+        ).toBe(false);
+      }
+
+      // 2. Pending / running / in_progress / queued status on outer envelope, payload, or decoded output MUST NOT bind.
+      for (const nonFinalStatus of ["pending", "running", "in_progress", "queued"]) {
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              fnCall,
+              line({
+                type: "response_item",
+                payload: {
+                  type: "function_call_output",
+                  call_id: "call-1",
+                  status: nonFinalStatus,
+                  output: cleanInnerJson,
+                },
+              }),
+            ],
+            "codex",
+            nonce,
+          ),
+        ).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              fnCall,
+              line({
+                type: "response_item",
+                status: nonFinalStatus,
+                payload: {
+                  type: "function_call_output",
+                  call_id: "call-1",
+                  exit_code: 0,
+                  output: `${nonce}\n`,
+                },
+              }),
+            ],
+            "codex",
+            nonce,
+          ),
+        ).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              fnCall,
+              line({
+                type: "response_item",
+                payload: {
+                  type: "function_call_output",
+                  call_id: "call-1",
+                  exit_code: 0,
+                  output: JSON.stringify({ output: `${nonce}\n`, status: nonFinalStatus, metadata: { exit_code: 0 } }),
+                },
+              }),
+            ],
+            "codex",
+            nonce,
+          ),
+        ).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              localShellCall,
+              line({
+                type: "event_msg",
+                payload: {
+                  type: "exec_command_end",
+                  call_id: "call-2",
+                  status: nonFinalStatus,
+                  exit_code: 0,
+                  stdout: `${nonce}\n`,
+                },
+              }),
+            ],
+            "codex",
+            nonce,
+          ),
+        ).toBe(false);
+      }
+
+      // 3. Outer completed + exit_code: 0 with clean inner JSON output BINDS.
+      expect(transcriptLinesHaveBindExecution([fnCall, priorOkOutput], "codex", nonce)).toBe(true);
 
       // exec_command_begin alone stays pending (never confirms before completion outcome is known).
       const execBegin = line({
