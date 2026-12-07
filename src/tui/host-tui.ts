@@ -151,9 +151,9 @@ export class HostTerminalTui {
     const copied = this.copyToClipboard(this.shareUrl);
     this.statusNotice = copied ? "共有URLをコピーしました" : `URL: ${this.shareUrl}`;
 
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
-    process.stdin.setEncoding("utf8");
+    let rawModeEnabled = false;
+    let resumed = false;
+    let listenerAttached = false;
 
     const onKey = (chunk: string) => {
       void this.handleKey(chunk).catch((err) => {
@@ -165,22 +165,57 @@ export class HostTerminalTui {
         }
       });
     };
-    process.stdin.on("data", onKey);
 
-    this.render();
-    this.timer = setInterval(() => this.render(), 1000);
-
-    return () => {
+    const stop = () => {
       if (this.timer) {
         clearInterval(this.timer);
         this.timer = undefined;
       }
-      process.stdin.off("data", onKey);
-      if (process.stdin.isTTY) {
-        process.stdin.setRawMode(false);
+      if (listenerAttached) {
+        listenerAttached = false;
+        try {
+          process.stdin.off("data", onKey);
+        } catch {
+          // ignore cleanup errors
+        }
       }
-      process.stdin.pause();
+      if (rawModeEnabled) {
+        rawModeEnabled = false;
+        if (process.stdin.isTTY) {
+          try {
+            process.stdin.setRawMode(false);
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+      if (resumed) {
+        resumed = false;
+        try {
+          process.stdin.pause();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
     };
+
+    try {
+      process.stdin.setRawMode(true);
+      rawModeEnabled = true;
+      process.stdin.resume();
+      resumed = true;
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("data", onKey);
+      listenerAttached = true;
+
+      this.render();
+      this.timer = setInterval(() => this.render(), 1000);
+    } catch (err) {
+      stop();
+      throw err;
+    }
+
+    return stop;
   }
 
   private async handleKey(chunk: string): Promise<void> {

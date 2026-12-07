@@ -7,7 +7,12 @@ import { join, resolve } from "node:path";
 import { spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_process";
 import { createShareCleanup, createShareShutdown, handleShareStartupFailure } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
-import { signalGroup, terminate, type ProcessKillFn } from "../src/transport/command.ts";
+import {
+  signalGroup,
+  terminate,
+  type ProcessKillFn,
+  type WindowsProcessTreeHandle,
+} from "../src/transport/command.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import {
   CloudflareTunnelAdapter,
@@ -521,24 +526,48 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     expect(killed).toEqual([]);
   });
 
-  test("leader alive + taskkill failure falls back to child.kill() and still rejects because tree termination is unconfirmed", async () => {
+  test("leader alive + taskkill error preserves live leader without calling child.kill() so retry can succeed", async () => {
     const { child, killed } = fakeChild(false);
-    await expect(
-      terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") }))),
-    ).rejects.toThrow(/taskkill error: boom/i);
-    expect(killed).toEqual(["kill"]);
+    let attempts = 0;
+    const taskkill = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return { code: null, error: new Error("boom") };
+      }
+      (child as any).exitCode = 0;
+      return { code: 0 };
+    };
+    await expect(terminate(child, () => false, win(taskkill))).rejects.toThrow(/taskkill error: boom/i);
+    expect(killed).toEqual([]);
+    expect(child.exitCode).toBeNull();
+
+    // Retry while leader is still alive succeeds cleanly.
+    await terminate(child, () => false, win(taskkill));
+    expect(attempts).toBe(2);
+    expect(killed).toEqual([]);
   });
 
-  test("leader alive + taskkill non-zero exit falls back to child.kill() and rejects even after leader exits", async () => {
+  test("leader alive + taskkill non-zero exit preserves live leader without calling child.kill() so retry can succeed", async () => {
     const { child, killed } = fakeChild(false);
-    await expect(
-      terminate(child, () => false, win(async () => ({ code: 1 }))),
-    ).rejects.toThrow(/taskkill exit code 1/i);
-    expect(killed).toEqual(["kill"]);
-    expect(child.exitCode).toBe(1);
+    let attempts = 0;
+    const taskkill = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return { code: 1 };
+      }
+      (child as any).exitCode = 0;
+      return { code: 0 };
+    };
+    await expect(terminate(child, () => false, win(taskkill))).rejects.toThrow(/taskkill exit code 1/i);
+    expect(killed).toEqual([]);
+    expect(child.exitCode).toBeNull();
+
+    await terminate(child, () => false, win(taskkill));
+    expect(attempts).toBe(2);
+    expect(killed).toEqual([]);
   });
 
-  posixTest("Windows fallback kills shell while descendant survives: terminate() rejects instead of resolving", async () => {
+  posixTest("Windows taskkill failure preserves live shell leader instead of orphaning surviving descendants", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peekfeed-win-fallback-"));
     const childPidFile = join(dir, "descendant.pid");
     let descendantPid = 0;
@@ -560,13 +589,40 @@ describe("terminate() Windows branch (injected taskkill)", () => {
       }, 3000)).toBe(true);
       expect(pidAlive(descendantPid)).toBe(true);
 
+      let taskkillCalls = 0;
       await expect(
-        terminate(shellProc, () => false, win(async () => ({ code: 1 }))),
+        terminate(
+          shellProc,
+          () => false,
+          win(async () => {
+            taskkillCalls += 1;
+            return { code: 1 };
+          }),
+        ),
       ).rejects.toThrow(/Failed to terminate tunnel process tree.*taskkill exit code 1/i);
 
-      // The fallback killed the shell leader, while the descendant process survived.
-      expect(shellProc.exitCode !== null || shellProc.signalCode !== null).toBe(true);
+      // The live shell leader MUST stay alive (not killed via child.kill()) so retries remain possible.
+      expect(taskkillCalls).toBe(1);
+      expect(shellProc.exitCode).toBeNull();
+      expect(shellProc.signalCode).toBeNull();
       expect(pidAlive(descendantPid)).toBe(true);
+
+      // Retry succeeds once taskkill terminates the tree.
+      await terminate(
+        shellProc,
+        () => false,
+        win(async () => {
+          taskkillCalls += 1;
+          try {
+            process.kill(descendantPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+          shellProc.kill("SIGKILL");
+          return { code: 0 };
+        }),
+      );
+      expect(taskkillCalls).toBe(2);
     } finally {
       if (shellProc.exitCode === null && !shellProc.signalCode) {
         try {
@@ -584,6 +640,232 @@ describe("terminate() Windows branch (injected taskkill)", () => {
       }
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("Windows process-tree handle: failed command with NO descendants resolves teardown and lets runShare() exit cleanly without retry keep-alive", async () => {
+    let pendingTransportHandle: { close: () => Promise<void> } | undefined;
+    let emptyChecks = 0;
+    let terminateTreeCalls = 0;
+
+    const createWinProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killCalls = 0;
+      Object.defineProperty(proc, "pid", { value: 41001 });
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => {
+        killCalls += 1;
+        return true;
+      }) as ChildProcess["kill"];
+      setTimeout(() => {
+        stderr.write("command not found: nonexistent-tunnel\n");
+        stderr.end();
+        stdout.end();
+        exitCode = 1;
+        proc.emit("exit", 1, null);
+      }, 5);
+      return { proc, getKillCalls: () => killCalls };
+    };
+
+    const { proc, getKillCalls } = createWinProc();
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "nonexistent-tunnel --port {port}",
+      isWindows: true,
+      spawnImpl: (() => proc) as unknown as typeof spawn,
+      createWindowsTreeHandle: (): WindowsProcessTreeHandle => ({
+        isTreeEmpty: () => {
+          emptyChecks += 1;
+          return true; // No descendants left after shell exit.
+        },
+        terminateTree: async () => {
+          terminateTreeCalls += 1;
+        },
+      }),
+    });
+
+    let startupErr: Error | undefined;
+    try {
+      await adapter.start({
+        localPort: 4173,
+        streamId: "win-no-descendants",
+        onPendingHandle: (handle) => {
+          pendingTransportHandle = handle;
+        },
+      });
+    } catch (err) {
+      startupErr = err as Error;
+    }
+
+    expect(startupErr).toBeDefined();
+    expect(startupErr!.message).toContain("Tunnel command exited early (code=1)");
+    expect(startupErr!.message).not.toMatch(/recycled PID|Failed to confirm/i);
+    expect(emptyChecks).toBeGreaterThanOrEqual(1);
+    expect(terminateTreeCalls).toBe(0);
+    expect(getKillCalls()).toBe(0);
+
+    // Wire through runShare()'s exact cleanup/shutdown/startup-failure state machine.
+    let retainedCount = 0;
+    let completedExitCode: number | undefined;
+    let exitedCode: number | undefined;
+    let recordedStartupError: Error | undefined;
+    const errors: string[] = [];
+
+    const cleanup = createShareCleanup(() => ({
+      guestSidecar: { stopAndTerminate: () => {}, close: async () => {} },
+      hostServer: { stopAndTerminate: () => {}, close: async () => {} },
+      adapterStops: [],
+      transportHandle: pendingTransportHandle,
+    }));
+    const shutdown = createShareShutdown({
+      cleanup,
+      successExitCode: () => (recordedStartupError ? 1 : 0),
+      onComplete: (code) => {
+        completedExitCode = code;
+      },
+      onFailureRetained: () => {
+        retainedCount += 1;
+      },
+      onError: (msg) => errors.push(msg),
+      exit: (code) => {
+        exitedCode = code;
+      },
+    });
+
+    await handleShareStartupFailure({
+      error: startupErr,
+      shutdownTriggeredBySignal: false,
+      startupAborted: false,
+      markStartupError: (e) => {
+        recordedStartupError = e;
+      },
+      shutdown,
+      onError: (msg) => errors.push(msg),
+    });
+
+    expect(retainedCount).toBe(0);
+    expect(completedExitCode).toBe(1);
+    expect(exitedCode).toBe(1);
+  });
+
+  test("Windows process-tree handle: failed command with surviving descendants retries teardown cleanly after transient failure", async () => {
+    let pendingTransportHandle: { close: () => Promise<void> } | undefined;
+    let descendantAlive = true;
+    let terminateAttempts = 0;
+    let killCalls = 0;
+
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let exitCode: number | null = null;
+    Object.defineProperty(proc, "pid", { value: 41002 });
+    Object.defineProperty(proc, "stdout", { value: stdout });
+    Object.defineProperty(proc, "stderr", { value: stderr });
+    Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+    Object.defineProperty(proc, "signalCode", { get: () => null });
+    proc.kill = (() => {
+      killCalls += 1;
+      return true;
+    }) as ChildProcess["kill"];
+    setTimeout(() => {
+      stderr.write("spawned detached child before failing\n");
+      stderr.end();
+      stdout.end();
+      exitCode = 1;
+      proc.emit("exit", 1, null);
+    }, 5);
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "detached-child-tunnel --port {port}",
+      isWindows: true,
+      spawnImpl: (() => proc) as unknown as typeof spawn,
+      createWindowsTreeHandle: (): WindowsProcessTreeHandle => ({
+        isTreeEmpty: () => !descendantAlive,
+        terminateTree: async () => {
+          terminateAttempts += 1;
+          if (terminateAttempts <= 2) {
+            throw new Error(`transient job terminate failure #${terminateAttempts}`);
+          }
+          descendantAlive = false;
+        },
+      }),
+    });
+
+    let startupErr: Error | undefined;
+    try {
+      await adapter.start({
+        localPort: 4173,
+        streamId: "win-surviving-descendant",
+        onPendingHandle: (handle) => {
+          pendingTransportHandle = handle;
+        },
+      });
+    } catch (err) {
+      startupErr = err as Error;
+    }
+
+    // Attempt 1 ran inside adapter.start()'s early-exit finish() and failed transiently.
+    expect(startupErr).toBeDefined();
+    expect(startupErr!.message).toContain("transient job terminate failure #1");
+    expect(terminateAttempts).toBe(1);
+    expect(descendantAlive).toBe(true);
+    expect(killCalls).toBe(0);
+
+    let retainedCount = 0;
+    let completedExitCode: number | undefined;
+    let exitedCode: number | undefined;
+    let recordedStartupError: Error | undefined;
+    const errors: string[] = [];
+
+    const cleanup = createShareCleanup(() => ({
+      guestSidecar: { stopAndTerminate: () => {}, close: async () => {} },
+      hostServer: { stopAndTerminate: () => {}, close: async () => {} },
+      adapterStops: [],
+      transportHandle: pendingTransportHandle,
+    }));
+    const shutdown = createShareShutdown({
+      cleanup,
+      successExitCode: () => (recordedStartupError ? 1 : 0),
+      onComplete: (code) => {
+        completedExitCode = code;
+      },
+      onFailureRetained: () => {
+        retainedCount += 1;
+      },
+      onError: (msg) => errors.push(msg),
+      exit: (code) => {
+        exitedCode = code;
+      },
+    });
+
+    // Attempt 2 inside handleShareStartupFailure() fails transiently -> retains handle for retry.
+    await handleShareStartupFailure({
+      error: startupErr,
+      shutdownTriggeredBySignal: false,
+      startupAborted: false,
+      markStartupError: (e) => {
+        recordedStartupError = e;
+      },
+      shutdown,
+      onError: (msg) => errors.push(msg),
+    });
+
+    expect(terminateAttempts).toBe(2);
+    expect(descendantAlive).toBe(true);
+    expect(retainedCount).toBe(1);
+    expect(exitedCode).toBeUndefined();
+
+    // Attempt 3 (simulated second SIGINT retry) terminates the surviving descendant via Job handle and exits cleanly!
+    await shutdown();
+    expect(terminateAttempts).toBe(3);
+    expect(descendantAlive).toBe(false);
+    expect(completedExitCode).toBe(1);
+    expect(exitedCode).toBe(1);
+    expect(killCalls).toBe(0);
   });
 });
 

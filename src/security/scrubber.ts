@@ -546,6 +546,9 @@ const LINE_KV_SECRET_OPEN_QUOTE_RE = new RegExp(
   `^[ \\t]*(?:["']?${SECRET_FIELD_KEY_PATTERN}["']?[ \\t]*[:=][ \\t]*)$`,
   "i",
 );
+const LINE_ANY_KV_OPEN_QUOTE_RE = /^[ \t]*(?:["']?[A-Za-z0-9_.$@-]+["']?[ \t]*[:=][ \t]*)$/;
+const TRAILING_LOG_FIELD_AT_RE =
+  /(?:[A-Za-z0-9_.$@-]+[ \t]*[:=]|"[A-Za-z0-9_.$@-]+"[ \t]*:|'[A-Za-z0-9_.$@-]+'[ \t]*:)/y;
 
 const KV_SECRET_KEY_PATTERN = `(?:(?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}|"${SECRET_FIELD_KEY_PATTERN}"|'${SECRET_FIELD_KEY_PATTERN}')`;
 
@@ -1195,6 +1198,11 @@ function isQuotedKeyStartAt(input: string, index: number, quoteChar: "'" | '"'):
   return re.test(input);
 }
 
+function isTrailingLogFieldAt(input: string, index: number): boolean {
+  TRAILING_LOG_FIELD_AT_RE.lastIndex = index;
+  return TRAILING_LOG_FIELD_AT_RE.test(input);
+}
+
 function isValidMultilineQuoteClose(
   input: string,
   closeIdx: number,
@@ -1202,6 +1210,7 @@ function isValidMultilineQuoteClose(
   quoteChar: "'" | '"',
   lineEnd: number = input.length,
   checkKvOpenPrefix = true,
+  trailingMode: "strict" | "log_field" | "any_whitespace" = "log_field",
 ): boolean {
   if (isQuotedKeyStartAt(input, closeIdx, quoteChar)) {
     return false;
@@ -1211,17 +1220,29 @@ function isValidMultilineQuoteClose(
     j += 1;
   }
   const atLineEnd = j === lineEnd || isEolCode(input.charCodeAt(j));
-  const hasTrailingComment = !atLineEnd && j > closeIdx + 1 && input.charCodeAt(j) === 35;
-  if (!atLineEnd && !hasTrailingComment) {
-    const ch = input[j]!;
-    if (ch !== "," && ch !== "}" && ch !== "]" && ch !== ";") {
-      return false;
-    }
-  }
+  const hasHorizontalSpace = j > closeIdx + 1;
+  const hasTrailingComment = !atLineEnd && hasHorizontalSpace && input.charCodeAt(j) === 35;
   if (checkKvOpenPrefix) {
     const beforeQuoteOnLine = input.slice(lineStart, closeIdx);
     if (LINE_KV_SECRET_OPEN_QUOTE_RE.test(beforeQuoteOnLine)) {
       return false;
+    }
+    if (!atLineEnd && LINE_ANY_KV_OPEN_QUOTE_RE.test(beforeQuoteOnLine)) {
+      return false;
+    }
+  }
+  if (!atLineEnd && !hasTrailingComment) {
+    const ch = input[j]!;
+    if (ch !== "," && ch !== "}" && ch !== "]" && ch !== ";") {
+      if (!hasHorizontalSpace) {
+        return false;
+      }
+      if (trailingMode === "strict") {
+        return false;
+      }
+      if (trailingMode === "log_field" && !isTrailingLogFieldAt(input, j)) {
+        return false;
+      }
     }
   }
   return true;
@@ -1295,7 +1316,15 @@ function findYamlQuotedContinuation(
       const closeIdx = findFirstUnescapedQuoteOnLine(input, contentStart, lineEnd, quoteChar);
       if (
         closeIdx !== -1 &&
-        !isValidMultilineQuoteClose(input, closeIdx, pos, quoteChar, lineEnd)
+        !isValidMultilineQuoteClose(
+          input,
+          closeIdx,
+          pos,
+          quoteChar,
+          lineEnd,
+          true,
+          "any_whitespace",
+        )
       ) {
         return -1;
       }
@@ -1310,7 +1339,7 @@ function findYamlQuotedContinuation(
       const closeIdx = findFirstUnescapedQuoteOnLine(input, contentStart, lineEnd, quoteChar);
       if (
         closeIdx !== -1 &&
-        isValidMultilineQuoteClose(input, closeIdx, pos, quoteChar, lineEnd)
+        isValidMultilineQuoteClose(input, closeIdx, pos, quoteChar, lineEnd, true, "log_field")
       ) {
         return contentStart;
       }
@@ -3162,7 +3191,18 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
       if (ch === '"') {
         if (crossedNewline) {
           const checkKvOpenPrefix = quotesSeenOnLine <= 2;
-          if (isValidMultilineQuoteClose(input, i, lineStart, '"', input.length, checkKvOpenPrefix)) {
+          const trailingMode = quotesSeenOnLine === 0 ? "log_field" : "strict";
+          if (
+            isValidMultilineQuoteClose(
+              input,
+              i,
+              lineStart,
+              '"',
+              input.length,
+              checkKvOpenPrefix,
+              trailingMode,
+            )
+          ) {
             closeQuoteIdx = i;
             break;
           }

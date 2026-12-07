@@ -6248,4 +6248,325 @@ describe("PR #28 Astra re-review regression tests", () => {
       rmSync(tmpBase, { recursive: true, force: true });
     }
   });
+
+  test("PeekfeedLauncherServer retains failed transport handles on stop, replacement, and close retries, withholding onShareStopped until teardown succeeds", async () => {
+    const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-launcher-transport-retry-"));
+    let stopCallbacks = 0;
+    const closeAttemptsByShare: number[] = [];
+    const failCountByShare: number[] = [1, 1, 2]; // share 0 fails once (retry via stop), share 1 fails once (retry via replacement), share 2 fails twice (retry via launcher.close())
+
+    let nextShareIdx = 0;
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: tmpBase,
+      renderHtml: () => "",
+      disableControlFile: true,
+      consentConfigDir: join(tmpBase, "consent"),
+      verifyRetryDelayMs: 0,
+      discoverOptions: {
+        workspaceDir: tmpBase,
+        includeDefaultAgentDirs: false,
+      },
+      onShareStopped: () => {
+        stopCallbacks += 1;
+      },
+      tunnelFactory: async ({ streamId }) => {
+        const idx = nextShareIdx++;
+        closeAttemptsByShare[idx] = 0;
+        return {
+          mode: "local_tunnel",
+          publicUrl: `https://retry-${idx}.example.test`,
+          close: async () => {
+            closeAttemptsByShare[idx] = (closeAttemptsByShare[idx] ?? 0) + 1;
+            const maxFails = failCountByShare[idx] ?? 0;
+            if (closeAttemptsByShare[idx]! <= maxFails) {
+              throw new Error(`synthetic cloudflared SIGKILL survival #${idx}-${closeAttemptsByShare[idx]}`);
+            }
+          },
+        };
+      },
+      publicInfoFetcher: async (url) => {
+        // Extract share index from publicUrl and return matching streamId via live launcher active/prepare
+        return new Response(JSON.stringify({ streamId: currentExpectedStreamId }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+    // Use tunnelFactory to capture streamId for verifyPublicInfo cleanly.
+    let currentExpectedStreamId = "";
+    const origFactory = (launcher as unknown as { options: { tunnelFactory: (...args: unknown[]) => Promise<unknown> } }).options.tunnelFactory;
+    (launcher as unknown as { options: { tunnelFactory: (params: { streamId: string }) => Promise<unknown> } }).options.tunnelFactory = async (params) => {
+      currentExpectedStreamId = params.streamId;
+      return origFactory(params);
+    };
+
+    try {
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+      const postHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      };
+
+      const startDemo = async (reqId: string) => {
+        const res = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({
+            clientRequestId: reqId,
+            target: { kind: "demo" },
+            admissionMode: "auto",
+            online: true,
+          }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as { shareId: string; localUrl: string };
+      };
+
+      // 1. Stop failure propagates error, terminates guest access & host.json, withholds onShareStopped,
+      //    and retains handle so retrying stop succeeds.
+      const share0 = await startDemo("33333333-3333-4333-8333-333333333301");
+      expect(existsSync(join(tmpBase, DEFAULT_HOST_FILE))).toBe(true);
+
+      const stop0Fail = await fetch(`${started.localUrl}/api/host/shares/${share0.shareId}/stop`, {
+        method: "POST",
+        headers: postHeaders,
+        body: "{}",
+      });
+      expect(stop0Fail.status).toBe(500);
+      expect(closeAttemptsByShare[0]).toBe(1);
+      expect(stopCallbacks).toBe(0);
+      // Guest access and host metadata are already terminated even though transport.close() rejected.
+      expect(existsSync(join(tmpBase, DEFAULT_HOST_FILE))).toBe(false);
+      await expect(fetch(`${share0.localUrl}/api/info`)).rejects.toThrow();
+
+      // Retry stop for share0 -> transport.close() now succeeds, onShareStopped fires!
+      const stop0Retry = await fetch(`${started.localUrl}/api/host/shares/${share0.shareId}/stop`, {
+        method: "POST",
+        headers: postHeaders,
+        body: "{}",
+      });
+      expect(stop0Retry.status).toBe(200);
+      expect(closeAttemptsByShare[0]).toBe(2);
+      expect(stopCallbacks).toBe(1);
+
+      // 2. Replacement failure retains share1's transport handle and withholds onShareStopped
+      //    until a subsequent replacement retries and closes it.
+      const share1 = await startDemo("33333333-3333-4333-8333-333333333302");
+      const share2 = await startDemo("33333333-3333-4333-8333-333333333303");
+      // share1's transport failed once during replacement by share2: guest access closed, onShareStopped withheld.
+      expect(closeAttemptsByShare[1]).toBe(1);
+      expect(stopCallbacks).toBe(1);
+      await expect(fetch(`${share1.localUrl}/api/info`)).rejects.toThrow();
+
+      // Starting share3 (local) replaces share2 (whose transport fails attempt #1) AND retries share1 (succeeds attempt #2!).
+      const share3Res = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: "33333333-3333-4333-8333-333333333304",
+          target: { kind: "demo" },
+          admissionMode: "auto",
+          online: false,
+        }),
+      });
+      expect(share3Res.status).toBe(200);
+      expect(closeAttemptsByShare[1]).toBe(2); // share1 retried and succeeded!
+      expect(closeAttemptsByShare[2]).toBe(1); // share2 tried once and failed!
+      expect(stopCallbacks).toBe(2); // share1 notified; share2 still withheld!
+      await expect(fetch(`${share2.localUrl}/api/info`)).rejects.toThrow();
+
+      // 3. launcher.close() retries share2's retained transport; first close() rejects (attempt #2 fails),
+      //    second close() retries (attempt #3 succeeds) and fires onShareStopped for share2!
+      await expect(launcher.close()).rejects.toThrow(/synthetic cloudflared SIGKILL survival #2-2/);
+      expect(closeAttemptsByShare[2]).toBe(2);
+      expect(stopCallbacks).toBe(3); // share3 stopped cleanly; share2 still withheld!
+
+      await launcher.close();
+      expect(closeAttemptsByShare[2]).toBe(3);
+      expect(stopCallbacks).toBe(4); // share2 finally notified!
+    } finally {
+      await launcher.close().catch(() => {});
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("buildEndpointUrl, RemoteHttpStreamClient, fetchWatchEvents, and peekfeed watch preserve raw signed routing query bytes across pagination", async () => {
+    // 1. Direct buildEndpointUrl verification: preserves %20, %2F, empty segments &&, strips fragments,
+    //    and replaces/deletes colliding keys without mutating untouched raw segments.
+    const signedBase = "https://signed.example.test/share///?route=a%20b&&sig=x%2Fy#frag";
+    expect(buildEndpointUrl(signedBase, "/api/stream/events", { afterSeq: "0", limit: "50" })).toBe(
+      "https://signed.example.test/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=0&limit=50",
+    );
+    expect(
+      buildEndpointUrl(
+        "https://signed.example.test/share?route=a%20b&&afterSeq=99&sig=x%2Fy#frag",
+        "/api/stream/events#ignored",
+        { afterSeq: "12", limit: "25" },
+      ),
+    ).toBe(
+      "https://signed.example.test/share/api/stream/events?route=a%20b&&afterSeq=12&sig=x%2Fy&limit=25",
+    );
+    expect(
+      buildEndpointUrl(
+        "https://signed.example.test/share?route=a%20b&&afterSeq=99&limit=99&sig=x%2Fy#frag",
+        "/api/stream/events",
+        { afterSeq: undefined, limit: undefined },
+      ),
+    ).toBe("https://signed.example.test/share/api/stream/events?route=a%20b&&sig=x%2Fy");
+
+    // 2. End-to-end HTTP verification for RemoteHttpStreamClient (MCP), fetchWatchEvents, and `peekfeed watch`.
+    const seenUrls: string[] = [];
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      const rawUrl = req.url ?? "";
+      seenUrls.push(rawUrl);
+      res.setHeader("Content-Type", "application/json");
+      if (rawUrl.includes("/api/knock")) {
+        if (rawUrl !== "/share/api/knock?route=a%20b&&sig=x%2Fy") {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ error: "signature mismatch" }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            guestId: "g-signed-1",
+            state: "approved",
+            guestToken: "DUMMY_SIGNED_QUERY_TOKEN",
+          }),
+        );
+        return;
+      }
+      if (rawUrl.includes("/api/stream/status")) {
+        res.end(JSON.stringify(VALID_STATUS_SNAPSHOT));
+        return;
+      }
+      if (rawUrl.includes("/api/stream/events")) {
+        // Verify the signed raw routing query prefix is untouched byte-for-byte before responding!
+        if (!rawUrl.includes("?route=a%20b&&sig=x%2Fy")) {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ error: "signature mismatch" }));
+          return;
+        }
+        const events = rawUrl.includes("afterSeq=0")
+          ? [
+              {
+                id: "ev-signed-1",
+                seq: 1,
+                ts: 1_700_000_000_001,
+                kind: "chat",
+                redacted: false,
+                payload: {
+                  role: "assistant",
+                  speaker: { name: "Assistant", kind: "agent" },
+                  text: "signed-route-ok",
+                },
+              },
+            ]
+          : [];
+        res.end(JSON.stringify({ events }));
+        return;
+      }
+      if (rawUrl.includes("/api/stream/search")) {
+        if (!rawUrl.includes("?route=a%20b&&sig=x%2Fy")) {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ error: "signature mismatch" }));
+          return;
+        }
+        res.end(JSON.stringify({ events: [] }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    const cliCwd = mkdtempSync(join(tmpdir(), "peekfeed-watch-signed-query-"));
+    try {
+      const shareUrl = `${baseUrl}/share?route=a%20b&&sig=x%2Fy#frag`;
+      const guestToken = "DUMMY_SIGNED_QUERY_TOKEN";
+
+      // MCP RemoteHttpStreamClient paginated and search calls
+      const client = new RemoteHttpStreamClient(shareUrl, guestToken);
+      await client.getStatus();
+      const mcpEvents = await client.getRecentEvents({ afterSeq: 0, limit: 25 });
+      expect(mcpEvents).toHaveLength(1);
+      await client.searchEvents("signed");
+
+      // CLI fetchWatchEvents pagination
+      const watchPage0 = await fetchWatchEvents(shareUrl, guestToken, { afterSeq: 0, limit: 50 });
+      expect(watchPage0).toHaveLength(1);
+      const watchPage1 = await fetchWatchEvents(shareUrl, guestToken, { afterSeq: 1, limit: 50 });
+      expect(watchPage1).toEqual([]);
+
+      expect(seenUrls.slice(0, 5)).toEqual([
+        "/share/api/stream/status?route=a%20b&&sig=x%2Fy",
+        "/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=0&limit=25",
+        "/share/api/stream/search?route=a%20b&&sig=x%2Fy&q=signed",
+        "/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=0&limit=50",
+        "/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=1&limit=50",
+      ]);
+
+      // Real `peekfeed watch` CLI subprocess knocking and polling across pages
+      const watchStartIdx = seenUrls.length;
+      const proc = Bun.spawn(
+        ["bun", "--no-env-file", "run", CLI_ENTRY_PATH, "watch", shareUrl, "--json"],
+        {
+          cwd: cliCwd,
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      let stdoutText = "";
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      const pump = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            stdoutText += decoder.decode(value, { stream: true });
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      })();
+      const stderrPromise = new Response(proc.stderr).text().catch(() => "");
+      try {
+        const deadline = Date.now() + 8_000;
+        while (
+          (!stdoutText.includes("signed-route-ok") || seenUrls.length < watchStartIdx + 3) &&
+          Date.now() < deadline
+        ) {
+          await Bun.sleep(40);
+        }
+      } finally {
+        proc.kill("SIGTERM");
+        await Promise.allSettled([proc.exited, pump, stderrPromise]);
+      }
+
+      const cliWatchUrls = seenUrls.slice(watchStartIdx);
+      expect(cliWatchUrls.length).toBeGreaterThanOrEqual(3);
+      expect(cliWatchUrls[0]).toBe("/share/api/knock?route=a%20b&&sig=x%2Fy");
+      expect(cliWatchUrls[1]).toBe(
+        "/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=0&limit=50",
+      );
+      expect(cliWatchUrls[2]).toBe(
+        "/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=1&limit=50",
+      );
+      expect(stdoutText).toContain("signed-route-ok");
+    } finally {
+      rmSync(cliCwd, { recursive: true, force: true });
+      await close();
+    }
+  });
 });

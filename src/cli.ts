@@ -737,7 +737,7 @@ export async function handleShareStartupFailure(options: {
   await options.shutdown();
 }
 
-async function runShare(flags: Record<string, string | boolean>): Promise<void> {
+export async function runShare(flags: Record<string, string | boolean>): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
   const levelFlag = getStringFlag(flags, "level") ?? "all";
@@ -1256,6 +1256,71 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       shareUrl,
       startedAt: now,
     });
+
+    expiryWatcher = setInterval(() => {
+      if (session.getState() !== "active") {
+        void shutdown();
+      }
+    }, 5000);
+
+    const { mcpCommand, watchCommand } = formatShareCliCommands(shareUrl);
+
+    if (jsonOutput) {
+      console.log(
+        JSON.stringify({
+          shareUrl,
+          localUrl: hostStarted.localUrl,
+          guestLocalUrl: guestStarted.localUrl,
+          tunnelActive: Boolean(transportHandle),
+          contextUrl,
+          ...(includeHostToken
+            ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
+            : {}),
+          hostControlUrl: `${hostStarted.localUrl}/api/host`,
+          ingestUrl,
+          t3IngestUrl,
+          hostMetaPath: DEFAULT_HOST_FILE,
+          admissionMode,
+          disclosureLevel: level,
+          freshness: session.getHostPreviewStatus().freshness,
+          expiresAt: session.getStream().expiresAt,
+          envLiteralsArmed: envLiterals.length,
+          discordShareText,
+          guestAgentPrompt,
+          mcpCommand,
+          watchCommand,
+        }),
+      );
+      return;
+    }
+
+    if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
+      const tui = new HostTerminalTui({
+        session,
+        shareUrl,
+        hostUiUrl: hostStarted.hostUiUrl,
+        onStop: shutdown,
+      });
+      stopTui = tui.start();
+      return;
+    }
+
+    const safeShareUrl = sanitizeTerminalText(shareUrl);
+    const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
+    const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
+    const safeMcpCommand = formatShareCliCommands(safeShareUrl).mcpCommand;
+
+    console.log(`\npeekfeed sidecar running!`);
+    console.log(`  Guest Share URL : ${safeShareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
+    console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
+    console.log(`  Admission       : ${admissionMode}`);
+    console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
+    console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
+    console.log(`  .env literals   : ${envLiterals.length} values armed`);
+    console.log(`\nPass to ANY agent (simplest):`);
+    console.log(`  ${safeGuestAgentPrompt}`);
+    console.log(`\nOr connect via Read-only MCP:`);
+    console.log(`  ${safeMcpCommand}`);
   } catch (err) {
     await handleShareStartupFailure({
       error: err,
@@ -1269,71 +1334,6 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     });
     return;
   }
-
-  expiryWatcher = setInterval(() => {
-    if (session.getState() !== "active") {
-      void shutdown();
-    }
-  }, 5000);
-
-  const { mcpCommand, watchCommand } = formatShareCliCommands(shareUrl);
-
-  if (jsonOutput) {
-    console.log(
-      JSON.stringify({
-        shareUrl,
-        localUrl: hostStarted.localUrl,
-        guestLocalUrl: guestStarted.localUrl,
-        tunnelActive: Boolean(transportHandle),
-        contextUrl,
-        ...(includeHostToken
-          ? { hostUiUrl: hostStarted.hostUiUrl, hostToken: hostServer.hostToken }
-          : {}),
-        hostControlUrl: `${hostStarted.localUrl}/api/host`,
-        ingestUrl,
-        t3IngestUrl,
-        hostMetaPath: DEFAULT_HOST_FILE,
-        admissionMode,
-        disclosureLevel: level,
-        freshness: session.getHostPreviewStatus().freshness,
-        expiresAt: session.getStream().expiresAt,
-        envLiteralsArmed: envLiterals.length,
-        discordShareText,
-        guestAgentPrompt,
-        mcpCommand,
-        watchCommand,
-      }),
-    );
-    return;
-  }
-
-  if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
-    const tui = new HostTerminalTui({
-      session,
-      shareUrl,
-      hostUiUrl: hostStarted.hostUiUrl,
-      onStop: shutdown,
-    });
-    stopTui = tui.start();
-    return;
-  }
-
-  const safeShareUrl = sanitizeTerminalText(shareUrl);
-  const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
-  const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
-  const safeMcpCommand = formatShareCliCommands(safeShareUrl).mcpCommand;
-
-  console.log(`\npeekfeed sidecar running!`);
-  console.log(`  Guest Share URL : ${safeShareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
-  console.log(`  Host Preview UI : ${safeHostUiUrl} (local only)`);
-  console.log(`  Admission       : ${admissionMode}`);
-  console.log(`  Disclosure      : ${level} (rawStdout=OFF, subagentLogs=OFF)`);
-  console.log(`  Cutoff          : ${shareAll ? "all" : "from_now"}`);
-  console.log(`  .env literals   : ${envLiterals.length} values armed`);
-  console.log(`\nPass to ANY agent (simplest):`);
-  console.log(`  ${safeGuestAgentPrompt}`);
-  console.log(`\nOr connect via Read-only MCP:`);
-  console.log(`  ${safeMcpCommand}`);
 }
 
 async function runHostNote(

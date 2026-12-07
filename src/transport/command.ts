@@ -808,6 +808,19 @@ function extractValidatedTunnelUrl(token: string, urlPattern: RegExp): string | 
 
 export type ProcessKillFn = (pid: number, signal?: NodeJS.Signals | number) => unknown;
 
+export interface WindowsProcessTreeHandle {
+  /**
+   * Returns `true` ONLY when the Windows process tree (leader + all descendants) is confirmed empty.
+   * Returns `false` if any descendant may still be alive or emptiness cannot be confirmed.
+   */
+  isTreeEmpty: () => boolean | Promise<boolean>;
+  /**
+   * Terminates the entire Windows process tree (including surviving descendants after shell exit)
+   * and confirms emptiness before resolving. Must preserve the handle for retry on rejection.
+   */
+  terminateTree: () => Promise<void>;
+}
+
 export interface CommandTunnelOptions {
   /**
    * Shell command template containing `{port}`, e.g.:
@@ -821,6 +834,15 @@ export interface CommandTunnelOptions {
   spawnImpl?: typeof spawn;
   /** Optional custom signal function for POSIX process-group teardown (for deterministic unit tests). */
   killImpl?: ProcessKillFn;
+  /** Override platform detection (for deterministic cross-platform Windows teardown tests). */
+  isWindows?: boolean;
+  /** Optional custom taskkill runner for Windows fallback teardown tests. */
+  taskkillImpl?: (pid: number) => Promise<TaskkillResult>;
+  /**
+   * Optional Windows process-tree handle factory (for deterministic tests or custom supervision).
+   * On Windows with the default spawner, CommandTunnelAdapter automatically uses a Job Object supervisor.
+   */
+  createWindowsTreeHandle?: (child: ChildProcess) => WindowsProcessTreeHandle;
   /** Override SIGTERM grace window in ms for teardown (defaults to 2000ms). */
   termGraceMs?: number;
   /** Override post-SIGKILL reap/probe window in ms for teardown (defaults to 1000ms). */
@@ -860,6 +882,248 @@ const POSIX_SUPERVISOR_SCRIPT = [
   "while IFS= read -r _; do :; done",
   'exit "$code"',
 ].join("\n");
+
+/**
+ * Lightweight Windows Job Object supervisor (zero external dependencies).
+ *
+ * Launches `cmd.exe /d /s /c <command>` suspended, assigns it to a kernel Job Object configured
+ * with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and resumes it. Because the Job Object owns the
+ * entire process tree by kernel handle (never by a recyclable PID):
+ * - When `cmd.exe` exits with zero active processes remaining in the job (`ActiveProcesses == 0`),
+ *   the supervisor closes the job and exits immediately with `cmd.exe`'s exit code.
+ * - If any descendant survives `cmd.exe`, the supervisor stays alive holding the Job Object open
+ *   until either all descendants exit or the parent writes `"TERMINATE\n"` to stdin, triggering
+ *   `TerminateJobObject` and waiting for `ActiveProcesses == 0` before exiting.
+ */
+const WINDOWS_JOB_SUPERVISOR_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+$cmdB64 = $env:PEEKFEED_TUNNEL_CMD_B64
+[Environment]::SetEnvironmentVariable('PEEKFEED_TUNNEL_CMD_B64', $null)
+if (-not $cmdB64) { exit 2 }
+$cmdText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($cmdB64))
+$killWaitMs = 1000
+if ($env:PEEKFEED_KILL_WAIT_MS) {
+  [int]::TryParse($env:PEEKFEED_KILL_WAIT_MS, [ref]$killWaitMs) | Out-Null
+  [Environment]::SetEnvironmentVariable('PEEKFEED_KILL_WAIT_MS', $null)
+}
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class PeekfeedWinJob {
+  public const uint CREATE_SUSPENDED = 0x00000004;
+  public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+  public const int JobObjectBasicAccountingInformation = 1;
+  public const int JobObjectExtendedLimitInformation = 9;
+  public const uint STILL_ACTIVE = 259;
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct STARTUPINFO {
+    public uint cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public uint dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public ushort wShowWindow, cbReserved2;
+    public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION {
+    public IntPtr hProcess, hThread;
+    public uint dwProcessId, dwThreadId;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass, SchedulingClass;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct IO_COUNTERS {
+    public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+    public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+    public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+    public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+  }
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbLength);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbLength, out uint lpReturnLength);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern bool CreateProcessW(
+    string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+    bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory,
+    ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern uint ResumeThread(IntPtr hThread);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool CloseHandle(IntPtr hObject);
+
+  public static uint GetActiveProcesses(IntPtr hJob) {
+    int size = Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+    IntPtr buf = Marshal.AllocHGlobal(size);
+    try {
+      uint retLen;
+      if (!QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation, buf, (uint)size, out retLen)) {
+        return 1;
+      }
+      var info = (JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)Marshal.PtrToStructure(buf, typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+      return info.ActiveProcesses;
+    } finally {
+      Marshal.FreeHGlobal(buf);
+    }
+  }
+}
+"@
+
+$hJob = [PeekfeedWinJob]::CreateJobObjectW([IntPtr]::Zero, $null)
+if ($hJob -eq [IntPtr]::Zero) { exit 2 }
+
+$ext = New-Object PeekfeedWinJob+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+$ext.BasicLimitInformation.LimitFlags = [PeekfeedWinJob]::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+$extSize = [System.Runtime.InteropServices.Marshal]::SizeOf($ext)
+$extPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($extSize)
+try {
+  [System.Runtime.InteropServices.Marshal]::StructureToPtr($ext, $extPtr, $false)
+  if (-not [PeekfeedWinJob]::SetInformationJobObject($hJob, [PeekfeedWinJob]::JobObjectExtendedLimitInformation, $extPtr, [uint32]$extSize)) {
+    [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+    exit 2
+  }
+} finally {
+  [System.Runtime.InteropServices.Marshal]::FreeHGlobal($extPtr)
+}
+
+$si = New-Object PeekfeedWinJob+STARTUPINFO
+$si.cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($si)
+$pi = New-Object PeekfeedWinJob+PROCESS_INFORMATION
+$comspec = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+$cmdLine = '"' + $comspec + '" /d /s /c "' + $cmdText + '"'
+if (-not [PeekfeedWinJob]::CreateProcessW($comspec, $cmdLine, [IntPtr]::Zero, [IntPtr]::Zero, $true, [PeekfeedWinJob]::CREATE_SUSPENDED, [IntPtr]::Zero, $null, [ref]$si, [ref]$pi)) {
+  [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+  exit 2
+}
+
+if (-not [PeekfeedWinJob]::AssignProcessToJobObject($hJob, $pi.hProcess)) {
+  [PeekfeedWinJob]::TerminateJobObject($hJob, 1) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+  exit 2
+}
+[PeekfeedWinJob]::ResumeThread($pi.hThread) | Out-Null
+[PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
+
+$readTask = [Console]::In.ReadLineAsync()
+$childExited = $false
+$childCode = 0
+
+while ($true) {
+  if ($readTask.IsCompleted) {
+    $line = $null
+    try { $line = $readTask.Result } catch { $line = $null }
+    if ($null -eq $line -or $line.Trim() -eq 'TERMINATE') {
+      [PeekfeedWinJob]::TerminateJobObject($hJob, 1) | Out-Null
+      $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(50, $killWaitMs))
+      while ([PeekfeedWinJob]::GetActiveProcesses($hJob) -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 25
+      }
+      if ([PeekfeedWinJob]::GetActiveProcesses($hJob) -eq 0) {
+        [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+        [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+        exit 0
+      }
+      if ($null -eq $line) {
+        [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+        [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+        exit 1
+      }
+    }
+    $readTask = [Console]::In.ReadLineAsync()
+  }
+
+  if (-not $childExited) {
+    $wait = [PeekfeedWinJob]::WaitForSingleObject($pi.hProcess, 25)
+    if ($wait -eq 0) {
+      $code = [uint32]0
+      [PeekfeedWinJob]::GetExitCodeProcess($pi.hProcess, [ref]$code) | Out-Null
+      $childCode = [int]$code
+      $childExited = $true
+    }
+  } else {
+    Start-Sleep -Milliseconds 25
+  }
+
+  if ($childExited -and [PeekfeedWinJob]::GetActiveProcesses($hJob) -eq 0) {
+    [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+    [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+    exit $childCode
+  }
+}
+`;
+
+function createWindowsJobSupervisorHandle(
+  child: ChildProcess,
+  killWaitMs: number,
+): WindowsProcessTreeHandle {
+  const isGone = () => child.exitCode !== null || !!child.signalCode;
+  return {
+    isTreeEmpty: () => isGone(),
+    terminateTree: async () => {
+      if (isGone()) {
+        return;
+      }
+      try {
+        if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+          child.stdin.write("TERMINATE\n");
+        }
+      } catch {
+        // Ignore broken-pipe write errors if supervisor is already exiting.
+      }
+      await waitForExit(child, killWaitMs);
+      if (!isGone()) {
+        throw new Error("Failed to confirm Windows tunnel process tree termination");
+      }
+    },
+  };
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -990,9 +1254,15 @@ export interface TerminateOptions {
    * descendant processes. On Windows, if the shell leader has already exited before tree kill
    * starts (or exits before `taskkill /T /F` finds it), descendant termination cannot be
    * confirmed without risking a recycled PID — so teardown fails closed unless `shellWrapped`
-   * is explicitly `false`.
+   * is explicitly `false` or a `windowsTree` handle confirms emptiness / terminates the tree.
    */
   shellWrapped?: boolean;
+  /**
+   * Optional Windows process-tree handle (e.g. backed by a Windows Job Object) that tracks
+   * process-tree emptiness after shell exit and terminates surviving descendants safely without
+   * relying on a potentially recycled shell PID.
+   */
+  windowsTree?: WindowsProcessTreeHandle;
 }
 
 /** Tears down the tunnel process tree. Rejects if teardown could not be confirmed. */
@@ -1008,16 +1278,29 @@ export async function terminate(
   const killWaitMs = opts.killWaitMs ?? KILL_WAIT_MS;
   const pinnedPosixSupervisor = opts.pinnedPosixSupervisor ?? false;
   const shellWrapped = opts.shellWrapped ?? true;
+  const windowsTree = opts.windowsTree;
   const pid = child.pid;
   const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
   let confirmedTerminated = false;
 
   try {
-    if (isWindows && pid !== undefined) {
+    if (isWindows && windowsTree) {
+      if (leaderGoneAtStart && (await windowsTree.isTreeEmpty())) {
+        confirmedTerminated = true;
+        return;
+      }
+      await windowsTree.terminateTree();
+      await waitForExit(child, killWaitMs);
+      if (!(await windowsTree.isTreeEmpty())) {
+        throw new Error("Failed to confirm Windows tunnel process tree termination");
+      }
+      confirmedTerminated = true;
+      return;
+    } else if (isWindows && pid !== undefined) {
       if (leaderGoneAtStart) {
         // Windows can reuse a PID immediately after the leader exits, so never call taskkill
         // on an already-exited PID (it could terminate an unrelated process tree).
-        if (shellWrapped) {
+        if (shellWrapped && !groupKnownGone()) {
           throw new Error(
             "Failed to confirm tunnel process tree termination (shell leader already exited before tree kill; refusing to run taskkill on a potentially recycled PID)",
           );
@@ -1031,23 +1314,13 @@ export async function terminate(
         // Re-read leader state: it may have exited while taskkill was running.
         const leaderGone = child.exitCode !== null || !!child.signalCode;
         if (!leaderGone) {
-          // Tree kill failed with a live leader: fall back to killing the shell for best-effort
-          // cleanup, but reject because descendant termination could not be confirmed.
-          try {
-            child.kill();
-          } catch {
-            // ignore
-          }
-          await waitForExit(child, termGraceMs);
-          if (child.exitCode === null && !child.signalCode) {
-            throw new Error(
-              `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); leader did not exit`,
-            );
-          }
+          // Tree kill failed while the shell leader is still alive: never call child.kill()
+          // here, because killing the shell alone while descendants survive would drop the
+          // leader PID and trap every subsequent retry in the already-exited-leader guard.
           throw new Error(
-            `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); fallback only terminated shell leader`,
+            `Failed to terminate tunnel process tree (taskkill ${taskkillDetail}); preserving live leader for retry`,
           );
-        } else if (res.code !== TASKKILL_NOT_FOUND || shellWrapped) {
+        } else if (res.code !== TASKKILL_NOT_FOUND || (shellWrapped && !groupKnownGone())) {
           // For a shell-wrapped command on Windows, exit code 128 ("not found") only proves the
           // shell PID was absent when taskkill ran; descendant tunnel processes may still be alive.
           throw new Error(
@@ -1056,6 +1329,8 @@ export async function terminate(
               : `Failed to terminate tunnel process tree (taskkill ${taskkillDetail})`,
           );
         }
+      } else {
+        await waitForExit(child, killWaitMs);
       }
     } else if (!isWindows && pid !== undefined) {
       if (leaderGoneAtStart) {
@@ -1152,9 +1427,14 @@ export async function terminate(
     }
     confirmedTerminated = true;
   } finally {
-    // Preserve the supervisor control pipe (stdin) and tracking pipes across retryable failures
-    // while the pinning supervisor is still alive so closing stdin cannot release the PGID pin.
-    if (confirmedTerminated || !pinnedPosixSupervisor || child.exitCode !== null || !!child.signalCode) {
+    // Preserve control/stdio pipes across retryable failures while a pinning supervisor or live
+    // Windows leader/tree handle is still alive so subsequent retries remain possible.
+    const preserveLiveSupervisorStdio =
+      !confirmedTerminated &&
+      child.exitCode === null &&
+      !child.signalCode &&
+      (pinnedPosixSupervisor || isWindows);
+    if (!preserveLiveSupervisorStdio) {
       destroyStdio(child);
     }
   }
@@ -1241,7 +1521,10 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
     const killFn = this.options.killImpl ?? process.kill;
-    const usePosixSupervisor = !IS_WINDOWS && !this.options.spawnImpl;
+    const effectiveIsWindows = this.options.isWindows ?? IS_WINDOWS;
+    const usePosixSupervisor = !effectiveIsWindows && !this.options.spawnImpl;
+    const useWindowsJobSupervisor =
+      effectiveIsWindows && !this.options.spawnImpl && !this.options.createWindowsTreeHandle;
 
     const child = usePosixSupervisor
       ? spawnFn("/bin/sh", ["-c", POSIX_SUPERVISOR_SCRIPT, "_", command], {
@@ -1249,13 +1532,39 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
         })
-      : spawnFn(command, {
-          shell: true,
-          // POSIX: own process group so close()/failure can signal the shell AND its children.
-          detached: !IS_WINDOWS,
-          windowsHide: true,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+      : useWindowsJobSupervisor
+        ? spawnFn(
+            "powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", WINDOWS_JOB_SUPERVISOR_SCRIPT],
+            {
+              detached: false,
+              windowsHide: true,
+              stdio: ["pipe", "pipe", "pipe"],
+              env: {
+                ...process.env,
+                PEEKFEED_TUNNEL_CMD_B64: Buffer.from(command, "utf8").toString("base64"),
+                PEEKFEED_KILL_WAIT_MS: String(this.options.killWaitMs ?? KILL_WAIT_MS),
+              },
+            },
+          )
+        : spawnFn(command, {
+            shell: true,
+            // POSIX: own process group so close()/failure can signal the shell AND its children.
+            detached: !effectiveIsWindows,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+    const windowsTree: WindowsProcessTreeHandle | undefined = this.options.createWindowsTreeHandle
+      ? this.options.createWindowsTreeHandle(child)
+      : useWindowsJobSupervisor
+        ? createWindowsJobSupervisorHandle(child, this.options.killWaitMs ?? KILL_WAIT_MS)
+        : undefined;
+    if (useWindowsJobSupervisor) {
+      child.stdin?.on("error", () => {
+        // Ignore broken-pipe errors if the Windows Job supervisor exits early.
+      });
+    }
 
     let groupGone = false;
     const groupKnownGone = () => groupGone;
@@ -1317,7 +1626,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       }
     } else {
       child.once("exit", () => {
-        if (!IS_WINDOWS && child.pid !== undefined) {
+        if (!effectiveIsWindows && child.pid !== undefined) {
           try {
             if (!signalGroup(child.pid, 0, killFn)) {
               groupGone = true;
@@ -1355,6 +1664,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       ((targetChild: ChildProcess, knownGone: () => boolean) => {
         if (!usePosixSupervisor) {
           return terminate(targetChild, knownGone, {
+            isWindows: effectiveIsWindows,
+            taskkill: this.options.taskkillImpl,
+            windowsTree,
             killImpl: killFn,
             termGraceMs: this.options.termGraceMs,
             killWaitMs: this.options.killWaitMs,

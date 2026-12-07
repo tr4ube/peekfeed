@@ -750,6 +750,46 @@ export function normalizeRemoteBaseUrl(raw: string): URL {
   return parsed;
 }
 
+function decodeQuerySegmentKey(rawSegment: string): string | undefined {
+  if (!rawSegment) {
+    return undefined;
+  }
+  const eqIdx = rawSegment.indexOf("=");
+  const rawKey = eqIdx === -1 ? rawSegment : rawSegment.slice(0, eqIdx);
+  const withSpaces = rawKey.replace(/\+/g, " ");
+  try {
+    return decodeURIComponent(withSpaces);
+  } catch {
+    return withSpaces;
+  }
+}
+
+function setRawQuerySegment(segments: string[], key: string, encodedSegment: string): void {
+  let replaced = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    if (decodeQuerySegmentKey(segments[i]!) === key) {
+      if (!replaced) {
+        segments[i] = encodedSegment;
+        replaced = true;
+      } else {
+        segments.splice(i, 1);
+        i -= 1;
+      }
+    }
+  }
+  if (!replaced) {
+    segments.push(encodedSegment);
+  }
+}
+
+function deleteRawQueryKey(segments: string[], key: string): void {
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    if (decodeQuerySegmentKey(segments[i]!) === key) {
+      segments.splice(i, 1);
+    }
+  }
+}
+
 export function buildEndpointUrl(
   baseUrl: string | URL,
   endpointPath: string,
@@ -757,25 +797,43 @@ export function buildEndpointUrl(
 ): string {
   const url =
     baseUrl instanceof URL ? new URL(baseUrl.toString()) : normalizeRemoteBaseUrl(baseUrl);
-  const [rawPath, rawEndpointQuery] = endpointPath.split("?", 2);
+  const hashIdx = endpointPath.indexOf("#");
+  const endpointWithoutHash = hashIdx === -1 ? endpointPath : endpointPath.slice(0, hashIdx);
+  const qIdx = endpointWithoutHash.indexOf("?");
+  const rawPath = qIdx === -1 ? endpointWithoutHash : endpointWithoutHash.slice(0, qIdx);
+  const rawEndpointQuery = qIdx === -1 ? "" : endpointWithoutHash.slice(qIdx + 1);
   const basePath = url.pathname.replace(/\/+$/, "");
-  const cleanEndpointPath = rawPath!.startsWith("/") ? rawPath! : `/${rawPath!}`;
+  const cleanEndpointPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
   url.pathname = `${basePath}${cleanEndpointPath}`;
   url.hash = "";
-  if (rawEndpointQuery) {
-    const endpointParams = new URLSearchParams(rawEndpointQuery);
-    for (const [key, value] of endpointParams.entries()) {
-      url.searchParams.set(key, value);
-    }
-  }
-  if (query) {
-    for (const [key, value] of Object.entries(query)) {
-      if (value === undefined) {
-        url.searchParams.delete(key);
-      } else {
-        url.searchParams.set(key, value);
+
+  // Merge query parameters directly onto url.search without mutating url.searchParams so raw
+  // bytes of untouched routing/signed query segments (e.g. %20, %2F, and empty segments &&)
+  // stay verbatim while colliding keys are replaced or deleted.
+  const rawBaseQuery = url.search.startsWith("?") ? url.search.slice(1) : "";
+  const hasMutations =
+    Boolean(rawEndpointQuery) || (query !== undefined && Object.keys(query).length > 0);
+  if (hasMutations) {
+    const segments = rawBaseQuery.length > 0 ? rawBaseQuery.split("&") : [];
+    if (rawEndpointQuery) {
+      for (const rawSeg of rawEndpointQuery.split("&")) {
+        if (!rawSeg) continue;
+        const key = decodeQuerySegmentKey(rawSeg);
+        if (key !== undefined) {
+          setRawQuerySegment(segments, key, rawSeg);
+        }
       }
     }
+    if (query) {
+      for (const [key, value] of Object.entries(query)) {
+        if (value === undefined) {
+          deleteRawQueryKey(segments, key);
+        } else {
+          setRawQuerySegment(segments, key, new URLSearchParams([[key, value]]).toString());
+        }
+      }
+    }
+    url.search = segments.length > 0 ? `?${segments.join("&")}` : "";
   }
   return url.toString();
 }

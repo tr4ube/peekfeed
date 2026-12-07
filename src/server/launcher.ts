@@ -201,8 +201,17 @@ interface RunningShare {
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => void;
   hostMetaPath?: string;
+  sidecarClosed?: boolean;
   paused: boolean;
   pauseReason: "workspace_drift" | "source_lost" | null;
+}
+
+interface PendingShareDisposal {
+  shareId: string;
+  share: RunningShare;
+  removeHostMeta: boolean;
+  terminateReason: string;
+  notifyStopped: boolean;
 }
 
 export interface LauncherAddress {
@@ -532,15 +541,52 @@ async function disposeShare(
   share: RunningShare,
   opts: { removeHostMeta?: boolean; terminateReason?: string } = {},
 ): Promise<void> {
-  if (opts.removeHostMeta !== false) {
-    share.removeHostMetadata?.();
+  if (opts.removeHostMeta !== false && share.removeHostMetadata) {
+    try {
+      share.removeHostMetadata();
+      share.removeHostMetadata = undefined;
+    } catch {
+      // Best-effort host metadata removal; continue tearing down guest access and transport.
+    }
   }
   share.sidecar.stopAndTerminate(opts.terminateReason ?? "stream_stopped");
-  await Promise.allSettled([
-    Promise.resolve().then(() => share.stopAdapter?.()),
-    Promise.resolve().then(() => share.transport?.close()),
-    share.sidecar.close(),
+
+  const adapterPromise = share.stopAdapter
+    ? Promise.resolve()
+        .then(() => share.stopAdapter?.())
+        .then(() => {
+          share.stopAdapter = undefined;
+        })
+    : Promise.resolve();
+
+  const transport = share.transport;
+  const transportPromise = transport
+    ? Promise.resolve()
+        .then(() => transport.close())
+        .then(() => {
+          if (share.transport === transport) {
+            share.transport = undefined;
+          }
+        })
+    : Promise.resolve();
+
+  const sidecarPromise = share.sidecarClosed
+    ? Promise.resolve()
+    : share.sidecar.close().then(() => {
+        share.sidecarClosed = true;
+      });
+
+  const [, transportResult] = await Promise.allSettled([
+    adapterPromise,
+    transportPromise,
+    sidecarPromise,
   ]);
+
+  if (transportResult.status === "rejected") {
+    throw transportResult.reason instanceof Error
+      ? transportResult.reason
+      : new Error(String(transportResult.reason));
+  }
 }
 
 function canonicalDir(dirPath: string): string {
@@ -566,6 +612,8 @@ export class PeekfeedLauncherServer {
   private boundPort = 0;
   private listening?: Promise<LauncherAddress>;
   private closing?: Promise<void>;
+  private isClosing = false;
+  private closed = false;
   private operation: Promise<unknown> = Promise.resolve();
   private lifecycleTimer?: ReturnType<typeof setInterval>;
   private removeControlFile?: () => void;
@@ -600,8 +648,10 @@ export class PeekfeedLauncherServer {
   };
   private completedStarts = new Map<string, { fingerprint: string; summary: ActiveShareSummary; at: number }>();
 
-  // Committed active share
+  // Committed active share & retained failed disposals awaiting transport close retry
   private active?: RunningShare;
+  private pendingDisposals = new Map<string, PendingShareDisposal>();
+  private inFlightDisposals = new Set<Promise<void>>();
 
   constructor(options: LauncherServerOptions) {
     if (options.host !== undefined && options.host !== HOST) {
@@ -657,7 +707,7 @@ export class PeekfeedLauncherServer {
   }
 
   start(): Promise<LauncherAddress> {
-    if (this.closing) return Promise.reject(new Error("Launcher is closed"));
+    if (this.isClosing) return Promise.reject(new Error("Launcher is closed"));
     if (this.listening) return this.listening;
 
     const server = createServer((req, res) => {
@@ -698,7 +748,7 @@ export class PeekfeedLauncherServer {
 
         this.lifecycleTimer = setInterval(() => {
           if (this.active && this.active.sidecar.session.getState() !== "active") {
-            void this.runExclusive(() => this.stopInactiveShare());
+            void this.runExclusive(() => this.stopInactiveShare()).catch(() => undefined);
           }
         }, 1000);
         this.lifecycleTimer.unref?.();
@@ -720,13 +770,29 @@ export class PeekfeedLauncherServer {
   }
 
   close(): Promise<void> {
-    this.closing ??= this.shutdown();
+    if (this.closed) return Promise.resolve();
+    this.isClosing = true;
+    if (!this.closing) {
+      const attempt = this.shutdown().then(
+        () => {
+          this.closed = true;
+        },
+        (err) => {
+          if (this.closing === attempt) {
+            this.closing = undefined;
+          }
+          throw err;
+        },
+      );
+      this.closing = attempt;
+    }
     return this.closing;
   }
 
   private async shutdown(): Promise<void> {
     await this.listening?.catch(() => undefined);
     clearInterval(this.lifecycleTimer);
+    this.lifecycleTimer = undefined;
     this.removeControlFile?.();
     this.removeControlFile = undefined;
     const closingServer = new Promise<void>((done) => {
@@ -738,7 +804,16 @@ export class PeekfeedLauncherServer {
       this.server.closeAllConnections();
       this.server = undefined;
     });
-    await Promise.all([closingServer, this.runExclusive(() => this.stopActiveShare())]);
+    const teardownAll = async () => {
+      if (this.inFlightDisposals.size > 0) {
+        await Promise.allSettled(Array.from(this.inFlightDisposals));
+      }
+      await this.runExclusive(() => this.stopActiveShare());
+    };
+    const [, teardownResult] = await Promise.allSettled([closingServer, teardownAll()]);
+    if (teardownResult.status === "rejected") {
+      throw teardownResult.reason;
+    }
   }
 
   private runExclusive<T>(operation: () => Promise<T>): Promise<T> {
@@ -1006,15 +1081,73 @@ export class PeekfeedLauncherServer {
     }
   }
 
-  private async stopActiveShare(): Promise<void> {
-    const share = this.active;
-    if (!share) return;
-    this.active = undefined;
-    await disposeShare(share, { removeHostMeta: true, terminateReason: "stream_stopped" });
+  private notifyShareStopped(): void {
     try {
       this.options.onShareStopped?.();
     } catch {
       // Listener failures cannot interrupt resource cleanup.
+    }
+  }
+
+  private async disposeAndRetainOnFailure(entry: PendingShareDisposal): Promise<void> {
+    this.pendingDisposals.set(entry.shareId, entry);
+    await disposeShare(entry.share, {
+      removeHostMeta: entry.removeHostMeta,
+      terminateReason: entry.terminateReason,
+    });
+    this.pendingDisposals.delete(entry.shareId);
+    if (entry.notifyStopped) {
+      this.notifyShareStopped();
+    }
+  }
+
+  private async flushPendingDisposals(excludeShareId?: string): Promise<void> {
+    const entries = Array.from(this.pendingDisposals.values()).filter(
+      (entry) => entry.shareId !== excludeShareId,
+    );
+    let firstError: Error | undefined;
+    for (const entry of entries) {
+      try {
+        await this.disposeAndRetainOnFailure(entry);
+      } catch (err) {
+        if (!firstError) {
+          firstError = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+    }
+    if (firstError) {
+      throw firstError;
+    }
+  }
+
+  private async stopActiveShare(terminateReason = "stream_stopped"): Promise<void> {
+    const share = this.active;
+    this.active = undefined;
+    let activeError: Error | undefined;
+    if (share) {
+      try {
+        await this.disposeAndRetainOnFailure({
+          shareId: share.shareId,
+          share,
+          removeHostMeta: true,
+          terminateReason,
+          notifyStopped: true,
+        });
+      } catch (err) {
+        activeError = err instanceof Error ? err : new Error(String(err));
+      }
+    }
+    let pendingError: Error | undefined;
+    try {
+      await this.flushPendingDisposals(share?.shareId);
+    } catch (err) {
+      pendingError = err instanceof Error ? err : new Error(String(err));
+    }
+    if (activeError) {
+      throw activeError;
+    }
+    if (pendingError) {
+      throw pendingError;
     }
   }
 
@@ -1357,8 +1490,8 @@ export class PeekfeedLauncherServer {
       }
 
       // Synchronous atomic commit inside runExclusive (Spec §6 step 3 + H4 + H7).
-      return await this.runExclusive(async () => {
-        if (this.closing) {
+      const summary = await this.runExclusive(async () => {
+        if (this.isClosing) {
           throw new HttpError(503, "Launcher is closing");
         }
         // H4: Revalidate Antigravity consent inside runExclusive before touching active share A.
@@ -1371,9 +1504,9 @@ export class PeekfeedLauncherServer {
 
         // Validate public URL / Discord share formatting and materialize summary BEFORE
         // publishing host metadata, stopping previous share A, or mutating this.active.
-        let summary: ActiveShareSummary;
+        let committedSummary: ActiveShareSummary;
         try {
-          summary = summarizeShare(
+          committedSummary = summarizeShare(
             { ...prepared, hostMetaPath: DEFAULT_HOST_FILE },
             this.localUrl,
           );
@@ -1401,32 +1534,52 @@ export class PeekfeedLauncherServer {
         const previous = this.active;
         if (previous) {
           previous.sidecar.stopAndTerminate("share_replaced");
+          this.pendingDisposals.set(previous.shareId, {
+            shareId: previous.shareId,
+            share: previous,
+            removeHostMeta: false,
+            terminateReason: "share_replaced",
+            notifyStopped: true,
+          });
         }
         this.active = prepared;
 
-        if (previous) {
-          void disposeShare(previous, {
-            removeHostMeta: false,
-            terminateReason: "share_replaced",
-          }).finally(() => {
-            try {
-              this.options.onShareStopped?.();
-            } catch {
-              // ignore
-            }
-          });
-        }
-
         try {
-          this.options.onShareStarted?.(summary);
+          this.options.onShareStarted?.(committedSummary);
         } catch {
           // Listener cannot invalidate a committed share.
         }
-        return summary;
+        return committedSummary;
       });
+
+      // Dispose the replaced share and retry any previously retained failed transports.
+      // Any still-failing transport stays in pendingDisposals for future stop/replacement/close retries.
+      if (this.pendingDisposals.size > 0) {
+        const disposalTask = this.runExclusive(() =>
+          this.flushPendingDisposals().catch(() => undefined),
+        );
+        this.inFlightDisposals.add(disposalTask);
+        try {
+          await disposalTask;
+        } finally {
+          this.inFlightDisposals.delete(disposalTask);
+        }
+      }
+
+      return summary;
     } catch (error) {
       closeOpenFd();
-      await disposeShare(prepared, { removeHostMeta: false });
+      try {
+        await this.disposeAndRetainOnFailure({
+          shareId: prepared.shareId,
+          share: prepared,
+          removeHostMeta: false,
+          terminateReason: "stream_stopped",
+          notifyStopped: false,
+        });
+      } catch {
+        // Retained in pendingDisposals so launcher.close() or subsequent stop/replacement can retry.
+      }
       throw error;
     }
   }
@@ -1598,14 +1751,7 @@ export class PeekfeedLauncherServer {
         this.active.sourceLocation &&
         isWithin(revoked.realpath, this.active.sourceLocation)
       ) {
-        const share = this.active;
-        this.active = undefined;
-        await disposeShare(share, { removeHostMeta: true, terminateReason: "consent_revoked" });
-        try {
-          this.options.onShareStopped?.();
-        } catch {
-          // ignore
-        }
+        await this.stopActiveShare("consent_revoked");
       }
     });
 
@@ -1656,7 +1802,7 @@ export class PeekfeedLauncherServer {
       const method = req.method ?? "GET";
       const pathname = url.pathname;
 
-      if (this.closing) {
+      if (this.isClosing) {
         sendJson(res, 503, { error: "Launcher is closing" });
         return;
       }
@@ -1835,6 +1981,26 @@ export class PeekfeedLauncherServer {
 
       // --- Share-scoped host controls (/api/host/shares/:shareId/*) ---
       if (pathname.startsWith("/api/host/shares/")) {
+        const stopMatch =
+          method === "POST" ? pathname.match(/^\/api\/host\/shares\/([^/]+)\/stop$/) : null;
+        if (stopMatch) {
+          const requestedShareId = decodeURIComponent(stopMatch[1]!);
+          const retriedStream = await this.runExclusive(async () => {
+            if (this.active?.shareId === requestedShareId) {
+              return null;
+            }
+            const pending = this.pendingDisposals.get(requestedShareId);
+            if (!pending) {
+              return null;
+            }
+            await this.flushPendingDisposals();
+            return pending.share.sidecar.session.getStream();
+          });
+          if (retriedStream) {
+            sendJson(res, 200, { shareId: requestedShareId, stream: retriedStream });
+            return;
+          }
+        }
         await this.runExclusive(() => this.stopInactiveShare());
         const current = this.active;
         const handled = await handleHostControlRoute(req, res, {
@@ -1844,16 +2010,9 @@ export class PeekfeedLauncherServer {
           onStop: async () => {
             await this.runExclusive(async () => {
               if (this.active && current && this.active.shareId === current.shareId) {
-                this.active = undefined;
-                await disposeShare(current, {
-                  removeHostMeta: true,
-                  terminateReason: "stream_stopped",
-                });
-                try {
-                  this.options.onShareStopped?.();
-                } catch {
-                  // ignore
-                }
+                await this.stopActiveShare("stream_stopped");
+              } else {
+                await this.flushPendingDisposals();
               }
             });
           },

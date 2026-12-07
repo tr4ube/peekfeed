@@ -1638,7 +1638,13 @@ export async function handleHostControlRoute(
 
     if (action === "/stop") {
       const stream = sidecar ? sidecar.stopAndTerminate("stream_stopped") : session.stop();
-      await options.onStop?.(shareId);
+      try {
+        await options.onStop?.(shareId);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        sendJsonNoCors(res, 500, { error: message });
+        return true;
+      }
       sendJsonNoCors(res, 200, { shareId, stream });
       return true;
     }

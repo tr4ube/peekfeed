@@ -782,6 +782,53 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(multilineWithComment.text).toBe('"password": "[REDACTED:SECRET]" # comment\nnext_key: visible');
     expect(multilineWithComment.count).toBe(1);
 
+    // Multiline single- and double-quoted YAML secrets whose closing quote is followed by whitespace
+    // and another log field (`mode=live`) must redact ALL continuation lines without leaking tail text.
+    const multilineDoubleWithLogField = scrubSecretsAndPii(
+      'password: "dummy-first\n  dummy-last" mode=live',
+      { redactHighEntropy: false },
+    );
+    expect(multilineDoubleWithLogField.text).toBe('password: "[REDACTED:SECRET]" mode=live');
+    expect(multilineDoubleWithLogField.text).not.toContain("dummy-first");
+    expect(multilineDoubleWithLogField.text).not.toContain("dummy-last");
+    expect(multilineDoubleWithLogField.count).toBe(1);
+    expect(
+      scrubSecretsAndPii(multilineDoubleWithLogField.text, { redactHighEntropy: false }).count,
+    ).toBe(0);
+
+    const multilineSingleWithLogField = scrubSecretsAndPii(
+      "password: 'dummy-first\n  dummy-last' mode=live",
+      { redactHighEntropy: false },
+    );
+    expect(multilineSingleWithLogField.text).toBe("password: '[REDACTED:SECRET]' mode=live");
+    expect(multilineSingleWithLogField.text).not.toContain("dummy-first");
+    expect(multilineSingleWithLogField.text).not.toContain("dummy-last");
+    expect(multilineSingleWithLogField.count).toBe(1);
+    expect(
+      scrubSecretsAndPii(multilineSingleWithLogField.text, { redactHighEntropy: false }).count,
+    ).toBe(0);
+
+    // Closing quote followed by another secret log field redacts both secrets.
+    const multilineFollowedBySecretField = scrubSecretsAndPii(
+      'password: "dummy-first\n  dummy-last" token="dummy-second"',
+      { redactHighEntropy: false },
+    );
+    expect(multilineFollowedBySecretField.text).toBe(
+      'password: "[REDACTED:SECRET]" token="[REDACTED:SECRET]"',
+    );
+    expect(multilineFollowedBySecretField.count).toBe(2);
+
+    // Indented next-field KV opener (`mode="live"` or `token="secret"`) after an unclosed secret
+    // must still be distinguished from a closing quote.
+    const unclosedBeforeIndentedKvSecret = scrubSecretsAndPii(
+      'password: "dummy-first\n  token="dummy-second"',
+      { redactHighEntropy: false },
+    );
+    expect(unclosedBeforeIndentedKvSecret.text).toBe(
+      'password: "[REDACTED:SECRET]\n  token="[REDACTED:SECRET]"',
+    );
+    expect(unclosedBeforeIndentedKvSecret.count).toBe(2);
+
     // Linear-time guard on large adversarial unterminated inputs (many escapes, stray quotes, and repeated truncated lines).
     const largeUnterminated = '{"password": "' + "\\a".repeat(25_000);
     const start = performance.now();

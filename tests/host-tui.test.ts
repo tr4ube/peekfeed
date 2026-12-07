@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -703,4 +703,244 @@ describe("CLI watch event formatting and sanitization", () => {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
   });
+});
+
+describe("HostTerminalTui startup rollback & runShare guarded TUI startup", () => {
+  function patchProcessTty(overrides: {
+    setRawMode: (mode: boolean) => unknown;
+    resume?: () => unknown;
+    pause?: () => unknown;
+    setEncoding?: (enc: BufferEncoding) => unknown;
+    stdoutWrite?: typeof process.stdout.write;
+  }) {
+    const stdin = process.stdin as unknown as Record<string, unknown>;
+    const stdout = process.stdout as unknown as Record<string, unknown>;
+    const saved = {
+      stdinIsTTY: Object.getOwnPropertyDescriptor(process.stdin, "isTTY"),
+      stdoutIsTTY: Object.getOwnPropertyDescriptor(process.stdout, "isTTY"),
+      setRawMode: stdin.setRawMode,
+      resume: stdin.resume,
+      pause: stdin.pause,
+      setEncoding: stdin.setEncoding,
+      stdoutWrite: process.stdout.write,
+    };
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+    stdin.setRawMode = overrides.setRawMode;
+    if (overrides.resume) stdin.resume = overrides.resume;
+    if (overrides.pause) stdin.pause = overrides.pause;
+    if (overrides.setEncoding) stdin.setEncoding = overrides.setEncoding;
+    if (overrides.stdoutWrite) process.stdout.write = overrides.stdoutWrite;
+
+    return () => {
+      if (saved.stdinIsTTY) Object.defineProperty(process.stdin, "isTTY", saved.stdinIsTTY);
+      else delete stdin.isTTY;
+      if (saved.stdoutIsTTY) Object.defineProperty(process.stdout, "isTTY", saved.stdoutIsTTY);
+      else delete stdout.isTTY;
+      stdin.setRawMode = saved.setRawMode;
+      stdin.resume = saved.resume;
+      stdin.pause = saved.pause;
+      stdin.setEncoding = saved.setEncoding;
+      process.stdout.write = saved.stdoutWrite as typeof process.stdout.write;
+    };
+  }
+
+  test("HostTerminalTui.start() rolls back cleanly when setRawMode(true) throws", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      admissionMode: "auto",
+    });
+    const tui = new HostTerminalTui({
+      session,
+      shareUrl: "https://share.example.invalid/s/demo",
+      hostUiUrl: "http://127.0.0.1:41234",
+      onStop: () => {},
+      copyToClipboard: () => false,
+    });
+
+    const calls: string[] = [];
+    const beforeListeners = process.stdin.listenerCount("data");
+    const restore = patchProcessTty({
+      setRawMode: (mode) => {
+        calls.push(`setRawMode(${mode})`);
+        if (mode) throw new Error("ENOTTY: setRawMode failed");
+      },
+      resume: () => {
+        calls.push("resume");
+      },
+      pause: () => {
+        calls.push("pause");
+      },
+      setEncoding: () => {
+        calls.push("setEncoding");
+      },
+    });
+
+    try {
+      expect(() => tui.start()).toThrow("ENOTTY: setRawMode failed");
+      expect(calls).toEqual(["setRawMode(true)"]);
+      expect(process.stdin.listenerCount("data")).toBe(beforeListeners);
+    } finally {
+      restore();
+    }
+  });
+
+  test("HostTerminalTui.start() rolls back raw mode, stdin listener, and pause when initial render() throws", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      admissionMode: "auto",
+    });
+    const tui = new HostTerminalTui({
+      session,
+      shareUrl: "https://share.example.invalid/s/demo",
+      hostUiUrl: "http://127.0.0.1:41234",
+      onStop: () => {},
+      copyToClipboard: () => false,
+    });
+
+    const calls: string[] = [];
+    const beforeListeners = process.stdin.listenerCount("data");
+    const restore = patchProcessTty({
+      setRawMode: (mode) => {
+        calls.push(`setRawMode(${mode})`);
+      },
+      resume: () => {
+        calls.push("resume");
+      },
+      pause: () => {
+        calls.push("pause");
+      },
+      setEncoding: (enc) => {
+        calls.push(`setEncoding(${enc})`);
+      },
+      stdoutWrite: (() => {
+        calls.push("stdout.write");
+        throw new Error("EPIPE: stdout closed during render");
+      }) as unknown as typeof process.stdout.write,
+    });
+
+    try {
+      expect(() => tui.start()).toThrow("EPIPE: stdout closed during render");
+      expect(calls[0]).toBe("setRawMode(true)");
+      expect(calls.slice(-3)).toEqual(["stdout.write", "setRawMode(false)", "pause"]);
+      expect(calls.filter((c) => c.startsWith("setRawMode"))).toEqual([
+        "setRawMode(true)",
+        "setRawMode(false)",
+      ]);
+      expect(process.stdin.listenerCount("data")).toBe(beforeListeners);
+    } finally {
+      restore();
+    }
+  });
+
+  for (const failureMode of ["setRawMode", "render"] as const) {
+    test(`runShare() cleans up host.json, terminates detached tunnel, and rolls back terminal when TUI ${failureMode} fails`, async () => {
+      const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+      const workDir = mkdtempSync(join(tmpdir(), `peekfeed-tui-fail-${failureMode}-`));
+      const tunnelPidFile = join(workDir, "tunnel.pid");
+      const traceFile = join(workDir, "tty-trace.json");
+      const tunnelCmd =
+        process.platform === "win32"
+          ? `echo https://tui-fail.example.test && ping -n 30 127.0.0.1 >NUL`
+          : `sh -c 'echo $$ > "${tunnelPidFile}"; echo "https://tui-fail.example.test"; exec sleep 30'`;
+
+      const harness = `
+        import { writeFileSync } from "node:fs";
+        import { runShare } from ${JSON.stringify(cliPath)};
+        const mode = ${JSON.stringify(failureMode)};
+        const trace = { rawModeCalls: [], paused: false, listenersAfter: -1 };
+        const beforeListeners = process.stdin.listenerCount("data");
+        Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+        Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+        process.stdin.setRawMode = (flag) => {
+          trace.rawModeCalls.push(flag);
+          if (mode === "setRawMode" && flag) {
+            throw new Error("synthetic setRawMode failure");
+          }
+          return process.stdin;
+        };
+        process.stdin.resume = () => process.stdin;
+        process.stdin.setEncoding = () => process.stdin;
+        process.stdin.pause = () => {
+          trace.paused = true;
+          return process.stdin;
+        };
+        if (mode === "render") {
+          process.stdout.write = () => {
+            throw new Error("synthetic render failure");
+          };
+        }
+        const origExit = process.exit.bind(process);
+        process.exit = ((code) => {
+          trace.listenersAfter = process.stdin.listenerCount("data") - beforeListeners;
+          writeFileSync(${JSON.stringify(traceFile)}, JSON.stringify(trace));
+          origExit(code);
+        });
+        await runShare({ demo: true, "tunnel-cmd": ${JSON.stringify(tunnelCmd)} });
+      `;
+
+      const proc = Bun.spawn(["bun", "--no-env-file", "-e", harness], {
+        cwd: workDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      try {
+        const [exitCode, stderr] = await Promise.all([
+          proc.exited,
+          new Response(proc.stderr).text(),
+        ]);
+        expect(exitCode).toBe(1);
+        expect(stderr).toContain(
+          failureMode === "setRawMode"
+            ? "synthetic setRawMode failure"
+            : "synthetic render failure",
+        );
+
+        // Host metadata must have been cleaned up by handleShareStartupFailure().
+        expect(existsSync(join(workDir, ".peekfeed", "host.json"))).toBe(false);
+
+        // Terminal state must be rolled back with zero leaked stdin listeners.
+        expect(existsSync(traceFile)).toBe(true);
+        const trace = JSON.parse(readFileSync(traceFile, "utf8")) as {
+          rawModeCalls: boolean[];
+          paused: boolean;
+          listenersAfter: number;
+        };
+        expect(trace.listenersAfter).toBe(0);
+        if (failureMode === "setRawMode") {
+          expect(trace.rawModeCalls).toEqual([true]);
+          expect(trace.paused).toBe(false);
+        } else {
+          expect(trace.rawModeCalls).toEqual([true, false]);
+          expect(trace.paused).toBe(true);
+        }
+
+        // Detached tunnel child process must have been terminated.
+        if (process.platform !== "win32" && existsSync(tunnelPidFile)) {
+          const tunnelPid = Number.parseInt(readFileSync(tunnelPidFile, "utf8").trim(), 10);
+          expect(Number.isInteger(tunnelPid) && tunnelPid > 0).toBe(true);
+          let alive = true;
+          try {
+            process.kill(tunnelPid, 0);
+          } catch {
+            alive = false;
+          }
+          expect(alive).toBe(false);
+        }
+      } finally {
+        if (process.platform !== "win32" && existsSync(tunnelPidFile)) {
+          const pid = Number.parseInt(readFileSync(tunnelPidFile, "utf8").trim(), 10);
+          if (Number.isInteger(pid) && pid > 0) {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // already gone
+            }
+          }
+        }
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    });
+  }
 });
