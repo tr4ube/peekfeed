@@ -4383,4 +4383,282 @@ describe("PR #28 Astra re-review regression tests", () => {
       }),
     ).rejects.toThrow(/afterSeq.*non-negative safe integer/i);
   });
+
+  test("CommandTunnelAdapter buffers split URL chunks per stream and flushes complete tokens on delimiter or EOF", async () => {
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr };
+    };
+
+    // (a) Split write where chunk 1 ends right after the hostname and chunk 2 delivers ?route=eu1\n,
+    // with interleaved stderr output that must not corrupt stdout's pending token.
+    {
+      const { proc, stdout, stderr } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => stdout.write("Forwarding https://tunnel.example.test"), 5);
+        setTimeout(() => stderr.write("INFO tunnel handshake complete\n"), 12);
+        setTimeout(() => stdout.write("?route=eu1\n"), 20);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-split-query" });
+      expect(handle.publicUrl).toBe("https://tunnel.example.test/?route=eu1");
+      await handle.close();
+    }
+
+    // Split across port, path, and a multi-byte UTF-8 sequence in the query string.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => stdout.write(Buffer.from("https://tunnel.example.test")), 5);
+        setTimeout(
+          () => stdout.write(Buffer.concat([Buffer.from(":8443/share?route=caf"), Buffer.from([0xc3])])),
+          12,
+        );
+        setTimeout(
+          () => stdout.write(Buffer.concat([Buffer.from([0xa9]), Buffer.from("\n")])),
+          20,
+        );
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-split-utf8" });
+      expect(handle.publicUrl).toBe("https://tunnel.example.test:8443/share?route=caf%C3%A9");
+      await handle.close();
+    }
+
+    // EOF terminates a complete URL token even when no trailing whitespace/newline is written.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write("https://eof-only.example.test/prefix?route=us1");
+          stdout.end();
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-eof" });
+      expect(handle.publicUrl).toBe("https://eof-only.example.test/prefix?route=us1");
+      await handle.close();
+    }
+  });
+
+  test("CommandTunnelAdapter rejects credential-bearing authority URLs instead of partially matching a hostname prefix", async () => {
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr };
+    };
+
+    const credentialLines = [
+      "Forwarding https://user.example:pass@host.example/path -> http://127.0.0.1:4173\n",
+      "Forwarding https://user.example:8443@host.example/path -> http://127.0.0.1:4173\n",
+      "Forwarding https://user.example@host.example/path -> http://127.0.0.1:4173\n",
+      "Forwarding https://@host.example/path -> http://127.0.0.1:4173\n",
+      "Forwarding https://:@host.example/path -> http://127.0.0.1:4173\n",
+    ];
+
+    for (const [idx, line] of credentialLines.entries()) {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write(line);
+          stdout.end();
+          setTimeout(() => proc.emit("exit", 0, null), 10);
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 1_000,
+        spawnImpl: spawnStub,
+      });
+      await expect(adapter.start({ localPort: 4173, streamId: `s-cred-${idx}` })).rejects.toThrow(
+        /exited early/i,
+      );
+    }
+
+    // Even with a permissive custom urlPattern, credential-bearing URLs must still be rejected.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write("Forwarding https://user.example:pass@host.example/path\n");
+          stdout.end();
+          setTimeout(() => proc.emit("exit", 0, null), 10);
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        urlPattern: /https:\/\/\S+/i,
+        startupTimeoutMs: 1_000,
+        spawnImpl: spawnStub,
+      });
+      await expect(adapter.start({ localPort: 4173, streamId: "s-cred-custom-pattern" })).rejects.toThrow(
+        /exited early/i,
+      );
+    }
+
+    // When a credential-bearing URL precedes a valid tunnel URL, skip the credential URL and publish the valid one.
+    {
+      const { proc, stdout } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stdout.write("Proxy https://user.example:pass@host.example/path\n");
+          stdout.write("Forwarding https://safe-tunnel.example.test?route=eu1\n");
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: spawnStub,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-cred-then-valid" });
+      expect(handle.publicUrl).toBe("https://safe-tunnel.example.test/?route=eu1");
+      await handle.close();
+    }
+  });
+
+  test("Read-only and publisher MCP handlers return JSON-RPC errors when notification methods carry an id and null when id-less", async () => {
+    const readOnlyClient: ReadOnlyStreamClient = {
+      getStatus: () => VALID_STATUS_SNAPSHOT,
+      getRecentEvents: () => [],
+      getDiffSummary: () => [],
+      searchEvents: () => [],
+    };
+    const publisherServer = new PeekfeedPublisherMcpServer();
+    const notificationMethods = ["notifications/initialized", "notifications/cancelled"] as const;
+    const validRequestIds: Array<string | number | null> = ["notif-req-1", 42, 0, "", null];
+
+    for (const method of notificationMethods) {
+      // True notifications (omitted id or undefined id) must return null on both servers.
+      expect(await handleMcpJsonRpcRequest({ jsonrpc: "2.0", method }, readOnlyClient)).toBeNull();
+      expect(
+        await handleMcpJsonRpcRequest({ jsonrpc: "2.0", id: undefined, method }, readOnlyClient),
+      ).toBeNull();
+      expect(await publisherServer.handle({ jsonrpc: "2.0", method })).toBeNull();
+      expect(await publisherServer.handle({ jsonrpc: "2.0", id: undefined, method })).toBeNull();
+
+      // Requests carrying an id on notification methods must return a JSON-RPC error with matching id.
+      for (const id of validRequestIds) {
+        const readOnlyResp = await handleMcpJsonRpcRequest(
+          { jsonrpc: "2.0", id, method },
+          readOnlyClient,
+        );
+        expect(readOnlyResp).not.toBeNull();
+        expect(readOnlyResp?.jsonrpc).toBe("2.0");
+        expect(readOnlyResp?.id).toBe(id);
+        expect(readOnlyResp?.result).toBeUndefined();
+        expect(readOnlyResp?.error?.code).toBe(-32600);
+        expect(readOnlyResp?.error?.message).toContain(method);
+
+        const publisherResp = await publisherServer.handle({ jsonrpc: "2.0", id, method });
+        expect(publisherResp).not.toBeNull();
+        expect(publisherResp?.jsonrpc).toBe("2.0");
+        expect(publisherResp?.id).toBe(id);
+        expect(publisherResp?.result).toBeUndefined();
+        expect(publisherResp?.error?.code).toBe(-32600);
+        expect(publisherResp?.error?.message).toContain(method);
+      }
+    }
+
+    // Verify end-to-end stdio framing for both servers: no output for notifications, error frames for ID-bearing requests.
+    const runStdioCheck = async (
+      startStdio: (input: PassThrough, output: PassThrough) => { close: () => void },
+    ) => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let outText = "";
+      output.on("data", (chunk) => {
+        outText += chunk.toString("utf8");
+      });
+
+      const handle = startStdio(input, output);
+      try {
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled" })}\n`);
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: "init-with-id", method: "notifications/initialized" })}\n`,
+        );
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "notifications/cancelled" })}\n`,
+        );
+        input.end();
+
+        await new Promise((r) => setTimeout(r, 30));
+        const lines = outText
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { jsonrpc: string; id: unknown; error?: { code: number; message: string } });
+
+        expect(lines).toHaveLength(2);
+        expect(lines[0]).toMatchObject({
+          jsonrpc: "2.0",
+          id: "init-with-id",
+          error: { code: -32600 },
+        });
+        expect(lines[1]).toMatchObject({
+          jsonrpc: "2.0",
+          id: 7,
+          error: { code: -32600 },
+        });
+      } finally {
+        handle.close();
+      }
+    };
+
+    await runStdioCheck((input, output) => serveMcpOverStdio(readOnlyClient, input, output));
+    await runStdioCheck((input, output) => servePublisherMcpOverStdio({}, input, output));
+  });
 });

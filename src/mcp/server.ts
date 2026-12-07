@@ -1034,7 +1034,14 @@ export async function handleMcpJsonRpcRequest(
     isNotification ? null : response;
 
   if (request.method === "notifications/initialized" || request.method === "notifications/cancelled") {
-    return null;
+    return reply({
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code: -32600,
+        message: `Notification method must not include an id: ${request.method}`,
+      },
+    });
   }
 
   if (request.method === "initialize") {
