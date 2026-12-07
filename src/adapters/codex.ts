@@ -1131,8 +1131,8 @@ export interface CodexRawLinePathEvidence {
 
 /**
  * Extract all populated directory and file-path aliases from a raw Codex rollout JSONL line,
- * anchoring relative paths against explicit directories when available. For completions,
- * check the retained call base or the workspace root alongside active session directories.
+ * anchoring relative paths against explicit directories when available. Completions without
+ * explicit directories use the retained call base (or workspace root) and active session aliases.
  */
 export function extractCodexRawLinePathEvidence(
   rawLine: string,
@@ -1234,19 +1234,17 @@ export function extractCodexRawLinePathEvidence(
   }
 
   addPath(retainedCompletionBase);
-  if (retainedCompletionBase !== undefined && !seenSessionDirs.has(retainedCompletionBase)) {
-    activeSessionDirs.unshift(retainedCompletionBase);
-  }
-  const fallbackDirs = isCompletion && retainedCompletionBase === undefined
-    ? [undefined, ...activeSessionDirs]
-    : activeSessionDirs;
-  const effectiveDirs = resolvedDirs.length > 0 ? resolvedDirs : fallbackDirs;
+  const fileBases = resolvedDirs.length > 0
+    ? resolvedDirs
+    : isCompletion
+      ? [retainedCompletionBase, ...activeSessionDirs.filter((dir) => dir !== retainedCompletionBase)]
+      : activeSessionDirs;
 
   const addFile = (rawFile: string): void => {
-    if (isAbsolute(rawFile) || effectiveDirs.length === 0) {
+    if (isAbsolute(rawFile) || fileBases.length === 0) {
       addPath(rawFile);
     } else {
-      for (const baseDir of effectiveDirs) {
+      for (const baseDir of fileBases) {
         addPath(resolveCallDir(rawFile, baseDir) ?? rawFile);
       }
     }
@@ -2408,9 +2406,8 @@ export class CodexSessionParser {
         call.summary = formatToolCallSummary(call.name, call.command, call.filePath);
       }
     }
-    const startDirs = [...track.observedDirs];
     const currentDirs = this.activeSessionDirs;
-    const knownDirs = [...new Set([...startDirs, ...currentDirs])];
+    const endDirs = new Set<string>();
     let firstEndDir: string | undefined;
     for (const rawDir of provenance.dirs) {
       // With no session cwd, an explicit start and completion can repeat the same
@@ -2418,12 +2415,13 @@ export class CodexSessionParser {
       const repeatsRelativeStart =
         !this.cwdTainted &&
         currentDirs.length === 0 &&
-        startDirs.length === 1 &&
+        track.observedDirs.length === 1 &&
         track.firstExplicitDir !== undefined &&
         !isAbsolute(rawDir) &&
         normalizeDirForCompare(rawDir) === normalizeDirForCompare(track.firstExplicitDir);
-      const base = repeatsRelativeStart ? undefined : retainedDir ?? this.context.repoPath;
-      if (!repeatsRelativeStart && !isAbsolute(rawDir) && (!base || !isAbsolute(base))) {
+      const base = repeatsRelativeStart ? undefined : this.context.repoPath ?? retainedDir;
+      if (!repeatsRelativeStart && !isAbsolute(rawDir) &&
+        (this.cwdTainted || !base || !isAbsolute(base))) {
         track.overflowed = true;
       }
       const dir = resolveCallDir(rawDir, base) ?? rawDir;
@@ -2431,22 +2429,29 @@ export class CodexSessionParser {
         track.overflowed = true;
       }
       firstEndDir ??= dir;
-      if (track.firstExplicitDir !== undefined && !startDirs.some(
-        (startDir) => normalizeDirForCompare(startDir) === normalizeDirForCompare(dir),
-      )) track.overflowed = true;
-      recordObserved(track, track.observedDirs, dir);
-      if (!repeatsRelativeStart && !isAbsolute(rawDir)) {
-        for (const alt of knownDirs) {
+      if (track.firstExplicitDir !== undefined &&
+        normalizeDirForCompare(track.firstExplicitDir) !== normalizeDirForCompare(dir)) {
+        track.overflowed = true;
+      }
+      endDirs.add(dir);
+      if (!isAbsolute(rawDir)) {
+        for (const alt of currentDirs) {
+          if (alt === base) continue;
           if (!isAbsolute(alt)) track.overflowed = true;
           const resolved = resolveCallDir(rawDir, alt);
-          if (resolved) recordObserved(track, track.observedDirs, resolved);
+          if (resolved) endDirs.add(resolved);
         }
       }
-      track.firstExplicitDir ??= dir;
     }
+    for (const dir of endDirs) recordObserved(track, track.observedDirs, dir);
+    track.firstExplicitDir ??= firstEndDir;
     const repoPath = track.firstExplicitDir ?? track.primaryDir;
     const fileBase = firstEndDir ?? retainedDir ?? this.context.repoPath;
-    const fileBases = new Set([fileBase, ...track.observedDirs, ...currentDirs]);
+    // Earlier directories and files remain in the track as independent evidence. The
+    // completion's relative files use its declared working directory when it specifies one.
+    const fileBases = endDirs.size > 0
+      ? endDirs
+      : new Set([fileBase, ...track.observedDirs, ...currentDirs]);
     const firstEndFile = provenance.files[0];
     const primaryCompletionFile = resolveCallDir(firstEndFile, fileBase);
     track.primaryCompletionFile ??= primaryCompletionFile;
