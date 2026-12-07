@@ -1220,6 +1220,12 @@ function createGuestUiHarness(
     getMaxSeq: () => maxSeenSeq,
     getSyncEpoch: () => syncEpoch,
     getSelectedFileFilter: () => selectedFileFilter,
+    getActiveResyncLiveBuffer: () => activeResyncLiveBuffer,
+    getResyncLimits: () => ({
+      maxEvents: MAX_RESYNC_LIVE_BUFFER_EVENTS,
+      maxBytes: MAX_RESYNC_LIVE_BUFFER_BYTES,
+      fetchTimeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+    }),
     toggleFileFilter,
     fetchAuthorizedBacklog,
     resyncAfterDisclosureChange,
@@ -1270,6 +1276,18 @@ function createGuestUiHarness(
     getMaxSeq: () => number;
     getSyncEpoch: () => number;
     getSelectedFileFilter: () => string | null;
+    getActiveResyncLiveBuffer: () => {
+      items: Array<{ ev: unknown; revision: number | null }>;
+      bytes: number;
+      overflowed: boolean;
+      maxCount: number;
+      maxBytes: number;
+    } | null;
+    getResyncLimits: () => {
+      maxEvents: number;
+      maxBytes: number;
+      fetchTimeoutMs: number;
+    };
     toggleFileFilter: (filePath: string) => void;
     fetchAuthorizedBacklog: (
       activeEpoch: number,
@@ -6072,5 +6090,586 @@ describe("Astra re-review round 6: live-buffer merge when retention window advan
     expect(feedHtml.split("Buffered event eleven").length - 1).toBe(1);
     expect(feedHtml.split("Buffered event twelve").length - 1).toBe(1);
     expect(feedHtml.split("Buffered event thirteen").length - 1).toBe(1);
+  });
+});
+
+describe("Astra re-review round 7: bounded resync live buffer, fetch abort timeouts, and bounded subagent alias retention", () => {
+  test("Finding 1a: stalled status fetch bounds resync live buffer by event count, times out cleanly via AbortController, and recovers fresh authorized snapshot", async () => {
+    const piiEmail = "stalled.count.owner@example.test";
+    const session = new SharedStreamSession({
+      title: `Stalled Resync for ${piiEmail}`,
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      maxBufferedEvents: 20,
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+
+    expect(
+      session.ingest({
+        id: "stalled-init-1",
+        ts: 1_700_000_001_000,
+        kind: "message",
+        role: "assistant",
+        text: `Initial unredacted message for ${piiEmail}`,
+      }).status,
+    ).toBe("emitted");
+
+    let guestId = "";
+    let stallNextStatus = false;
+    let stalledStatusSignal: AbortSignal | undefined;
+    let stalledStatusCount = 0;
+
+    const { api, getEl, eventSources, timers } = createGuestUiHarness(async (url, opts) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "StalledStatusViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-stalled-status-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        if (stallNextStatus) {
+          stallNextStatus = false;
+          stalledStatusCount += 1;
+          stalledStatusSignal = opts?.signal ?? undefined;
+          return await new Promise<never>((_resolve, reject) => {
+            if (opts?.signal) {
+              if (opts.signal.aborted) {
+                reject(new Error("aborted"));
+                return;
+              }
+              opts.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            }
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(eventSources).toHaveLength(1);
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    expect(getEl("g-feed").innerHTML).toContain(piiEmail);
+
+    const { maxEvents, maxBytes, fetchTimeoutMs } = api.getResyncLimits();
+    expect(maxEvents).toBeGreaterThan(0);
+    expect(maxBytes).toBeGreaterThan(0);
+    expect(fetchTimeoutMs).toBeGreaterThan(0);
+
+    // Toggle redactPii ON and stall /api/stream/status indefinitely.
+    session.setDisclosure({ redactPii: true });
+    stallNextStatus = true;
+
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Fail-closed immediately while /api/stream/status is pending.
+    expect(stalledStatusCount).toBe(1);
+    expect(stalledStatusSignal).toBeDefined();
+    expect(stalledStatusSignal!.aborted).toBe(false);
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
+    expect(getEl("g-feed").innerHTML).not.toContain(piiEmail);
+
+    const liveBuf = api.getActiveResyncLiveBuffer();
+    expect(liveBuf).not.toBeNull();
+
+    // Flood SSE with more events than maxEvents while /api/stream/status remains stalled.
+    let peakCount = 0;
+    let peakBytes = 0;
+    const totalFlood = maxEvents + 250;
+    for (let i = 1; i <= totalFlood; i += 1) {
+      es.emit("stream_event", {
+        id: `flood-small-${i}`,
+        seq: 1 + i,
+        ts: 1_700_000_010_000 + i,
+        kind: "activity",
+        payload: {
+          toolName: "Read",
+          summary: `Flood step ${i}`,
+          suppressedFields: [],
+        },
+        redactions: { count: 0, categories: [] },
+      });
+      expect(liveBuf!.items.length).toBeLessThanOrEqual(maxEvents);
+      expect(liveBuf!.bytes).toBeLessThanOrEqual(maxBytes);
+      if (liveBuf!.items.length > peakCount) peakCount = liveBuf!.items.length;
+      if (liveBuf!.bytes > peakBytes) peakBytes = liveBuf!.bytes;
+    }
+
+    // Buffer reached cap, marked overflowed, and dropped buffered items instead of growing unbounded.
+    expect(peakCount).toBeLessThanOrEqual(maxEvents);
+    expect(peakBytes).toBeLessThanOrEqual(maxBytes);
+    expect(liveBuf!.overflowed).toBe(true);
+    expect(liveBuf!.items.length).toBe(0);
+    expect(liveBuf!.bytes).toBe(0);
+
+    // Stalled status fetch has an active timeout timer; firing it aborts the fetch cleanly.
+    expect(timers.getPendingTimeouts().some((t) => t.ms === fetchTimeoutMs)).toBe(true);
+    expect(timers.runMatchingTimeout((ms) => ms === fetchTimeoutMs)).toBe(true);
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(stalledStatusSignal!.aborted).toBe(true);
+    expect(api.getActiveResyncLiveBuffer()).toBeNull();
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
+    expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
+
+    // Server ingests a fresh post-redaction event and is now responsive; fire retry to recover!
+    const recoveryIngest = session.ingest({
+      id: "stalled-recovery-fresh",
+      ts: 1_700_001_000_000,
+      kind: "message",
+      role: "assistant",
+      text: `Fresh recovered snapshot for ${piiEmail}`,
+    });
+    expect(recoveryIngest.status).toBe("emitted");
+
+    expect(timers.runMatchingTimeout((ms) => ms === 300)).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(getEl("g-feed").innerHTML).not.toContain("Refreshing view…");
+    expect(getEl("g-feed").innerHTML).not.toContain(piiEmail);
+    expect(getEl("g-feed").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-feed").innerHTML).toContain("Fresh recovered snapshot");
+    expect(api.getReceived().map((ev) => ev.id)).toEqual([
+      "stalled-init-1",
+      "stalled-recovery-fresh",
+    ]);
+  });
+
+  test("Finding 1b: large SSE payloads enforce byte cap and trigger fresh snapshot recovery; stalled backlog fetch aborts on timeout", async () => {
+    const piiEmail = "stalled.bytes.owner@example.test";
+    const session = new SharedStreamSession({
+      title: `Byte Cap Resync for ${piiEmail}`,
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      maxBufferedEvents: 20,
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+
+    expect(
+      session.ingest({
+        id: "byte-init-1",
+        ts: 1_700_000_001_000,
+        kind: "message",
+        role: "assistant",
+        text: `Byte cap baseline for ${piiEmail}`,
+      }).status,
+    ).toBe("emitted");
+
+    let guestId = "";
+    let holdStatusPromise: Promise<void> | null = null;
+    let releaseStatus: (() => void) | null = null;
+    let eventsRequestsDuringOverflow = 0;
+    let trackOverflowEvents = false;
+    let stallNextEvents = false;
+    let stalledEventsSignal: AbortSignal | undefined;
+
+    const { api, getEl, eventSources, timers } = createGuestUiHarness(async (url, opts) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "ByteCapViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-byte-cap-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        if (holdStatusPromise) {
+          const pending = holdStatusPromise;
+          holdStatusPromise = null;
+          await pending;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        if (trackOverflowEvents) eventsRequestsDuringOverflow += 1;
+        if (stallNextEvents) {
+          stallNextEvents = false;
+          stalledEventsSignal = opts?.signal ?? undefined;
+          return await new Promise<never>((_resolve, reject) => {
+            if (opts?.signal) {
+              if (opts.signal.aborted) {
+                reject(new Error("aborted"));
+                return;
+              }
+              opts.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            }
+          });
+        }
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    const { maxEvents, maxBytes, fetchTimeoutMs } = api.getResyncLimits();
+
+    // Part A: Hold /api/stream/status open while delivering ~64 KiB JSON SSE events (far fewer than maxEvents)
+    // to exceed maxBytes, then resolve status 200 BEFORE timing out.
+    session.setDisclosure({ redactPii: true });
+    holdStatusPromise = new Promise<void>((resolve) => {
+      releaseStatus = resolve;
+    });
+    trackOverflowEvents = true;
+    eventsRequestsDuringOverflow = 0;
+
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    const liveBuf = api.getActiveResyncLiveBuffer();
+    expect(liveBuf).not.toBeNull();
+
+    const largeChunk = "X".repeat(64 * 1024);
+    for (let i = 1; i <= 25; i += 1) {
+      es.emit("stream_event", {
+        id: `large-sse-${i}`,
+        seq: 1 + i,
+        ts: 1_700_000_020_000 + i,
+        kind: "chat",
+        payload: {
+          role: "assistant",
+          speaker: { name: "Bot", kind: "agent" },
+          text: `${largeChunk}-${i}`,
+        },
+        redactions: { count: 0, categories: [] },
+      });
+      expect(liveBuf!.items.length).toBeLessThan(maxEvents);
+      expect(liveBuf!.bytes).toBeLessThanOrEqual(maxBytes);
+    }
+    expect(liveBuf!.overflowed).toBe(true);
+    expect(liveBuf!.items.length).toBe(0);
+    expect(liveBuf!.bytes).toBe(0);
+
+    // Resolve the slow status fetch BEFORE timeout: because liveBuf overflowed, it MUST NOT commit an
+    // incomplete snapshot and must instead schedule a fresh authorized resync retry!
+    releaseStatus!();
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(eventsRequestsDuringOverflow).toBe(0);
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
+    expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
+
+    // Add a fresh authorized event on the server, fire retry -> fresh snapshot succeeds cleanly!
+    trackOverflowEvents = false;
+    expect(
+      session.ingest({
+        id: "byte-after-overflow",
+        ts: 1_700_000_050_000,
+        kind: "message",
+        role: "assistant",
+        text: `Recovered after byte overflow for ${piiEmail}`,
+      }).status,
+    ).toBe("emitted");
+
+    expect(timers.runMatchingTimeout((ms) => ms === 300)).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(getEl("g-feed").innerHTML).not.toContain("Refreshing view…");
+    expect(getEl("g-feed").innerHTML).not.toContain(piiEmail);
+    expect(api.getReceived().map((ev) => ev.id)).toEqual(["byte-init-1", "byte-after-overflow"]);
+
+    // Part B: Status returns 200 quickly, then /api/stream/events stalls -> AbortController timeout aborts it
+    // cleanly and retry recovers fresh authorized snapshot.
+    session.setDisclosure({ includeSubagentLogs: true });
+    stallNextEvents = true;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: session.getDisclosureRevision(),
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(stalledEventsSignal).toBeDefined();
+    expect(stalledEventsSignal!.aborted).toBe(false);
+    expect(timers.getPendingTimeouts().some((t) => t.ms === fetchTimeoutMs)).toBe(true);
+
+    expect(timers.runMatchingTimeout((ms) => ms === fetchTimeoutMs)).toBe(true);
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(stalledEventsSignal!.aborted).toBe(true);
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
+    expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
+
+    expect(timers.runMatchingTimeout((ms) => ms === 300)).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(getEl("g-feed").innerHTML).not.toContain("Refreshing view…");
+    expect(api.getReceived().map((ev) => ev.id)).toEqual(["byte-init-1", "byte-after-overflow"]);
+  });
+
+  test("Finding 2: repeated updates to one tracked child with changing parentChildId values prune obsolete subagent aliases and keep map bounded", () => {
+    const historyLimit = 5;
+    const session = new SharedStreamSession({
+      title: "Bounded Subagent Alias Retention",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      maxBufferedEvents: historyLimit,
+      envLiterals: ["SYNTH_SUB_ENV_7741"],
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: true },
+    });
+
+    const internal = session as unknown as {
+      subagentAliasToRaw: Map<string, string>;
+      retainedEventSubagentRefCounts: Map<string, number>;
+      subagents: { nodes: Map<string, unknown> };
+    };
+
+    const rawChildId = "single-child-owner@example.test";
+    const rawOriginParentId = "parent-origin-0@example.test";
+    const rawExpandedOnlyId = "expanded-only-worker@example.test";
+
+    // Expand an independent subagent not yet in history to confirm active expansion aliases are kept until collapse.
+    const expandedList = session.expandSubagent(rawExpandedOnlyId);
+    expect(expandedList).toHaveLength(1);
+    const projectedExpandedOnlyId = expandedList[0]!;
+    expect(internal.subagentAliasToRaw.get(projectedExpandedOnlyId)).toBe(rawExpandedOnlyId);
+
+    const valuesSpy = spyOn(internal.subagents.nodes, "values");
+    const projectedParentIds: string[] = [];
+
+    try {
+      // Event 1 establishes the single tracked child and its original parentChildId.
+      const first = session.ingest({
+        id: "sub-churn-0",
+        ts: 1_700_000_000_000,
+        kind: "subagent_event",
+        parentEventId: "pe-0",
+        childId: rawChildId,
+        parentChildId: rawOriginParentId,
+        title: "Single Tracked Child",
+        status: "running",
+      });
+      expect(first.status).toBe("emitted");
+      if (first.status !== "emitted" || first.event.kind !== "subagent_summary") {
+        throw new Error("Expected emitted subagent_summary");
+      }
+      const projectedChildId = first.event.payload.childId;
+      const projectedOriginParentId = first.event.payload.parentChildId!;
+      projectedParentIds.push(projectedOriginParentId);
+
+      // Send 300 subsequent updates to the EXACT SAME child with distinct changing parentChildId values.
+      for (let i = 1; i <= 300; i += 1) {
+        const res = session.ingest({
+          id: `sub-churn-${i}`,
+          ts: 1_700_000_000_000 + i * 100,
+          kind: "subagent_event",
+          parentEventId: `pe-${i}`,
+          childId: rawChildId,
+          parentChildId: `parent-churn-${i}@example.test`,
+          title: `Single Tracked Child #${i}`,
+          status: "running",
+        });
+        expect(res.status).toBe("emitted");
+        if (res.status !== "emitted" || res.event.kind !== "subagent_summary") {
+          throw new Error("Expected emitted subagent_summary");
+        }
+        projectedParentIds.push(res.event.payload.parentChildId!);
+        // Alias map stays strictly bounded on every single ingest:
+        // at most 1 tracked child + 1 original parent + historyLimit retained parents + 1 expanded subagent.
+        expect(internal.subagentAliasToRaw.size).toBeLessThanOrEqual(historyLimit + 3);
+      }
+
+      // O(1) ingest invariant preserved: zero linear scans of tracked subagents.
+      expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+      // Only 1 tracked child exists in SubagentTracker, preserving its original parentChildId.
+      const tracked = session.getHostPreviewStatus().subagents;
+      expect(tracked).toHaveLength(1);
+      expect(tracked[0]!.childId).toBe(projectedChildId);
+      expect(tracked[0]!.parentChildId).toBe(projectedOriginParentId);
+
+      // Exact live alias set: tracked child + original parent + 5 retained events (296..300) + 1 expanded = 8.
+      expect(internal.subagentAliasToRaw.size).toBe(historyLimit + 3);
+      expect(internal.subagentAliasToRaw.get(projectedChildId)).toBe(rawChildId);
+      expect(internal.subagentAliasToRaw.get(projectedOriginParentId)).toBe(rawOriginParentId);
+      expect(internal.subagentAliasToRaw.get(projectedExpandedOnlyId)).toBe(rawExpandedOnlyId);
+      for (let i = 296; i <= 300; i += 1) {
+        expect(internal.subagentAliasToRaw.get(projectedParentIds[i]!)).toBe(
+          `parent-churn-${i}@example.test`,
+        );
+      }
+
+      // Obsolete parent aliases (events 1..295, aged out of history and not in SubagentTracker) MUST be released!
+      for (let i = 1; i <= 295; i += 1) {
+        expect(internal.subagentAliasToRaw.has(projectedParentIds[i]!)).toBe(false);
+      }
+
+      // Re-encountering a previously pruned parentChildId deterministically produces the exact same alias.
+      const reEncounter = session.ingest({
+        id: "sub-churn-reencounter-10",
+        ts: 1_700_000_100_000,
+        kind: "subagent_event",
+        parentEventId: "pe-re-10",
+        childId: rawChildId,
+        parentChildId: "parent-churn-10@example.test",
+        title: "Single Tracked Child Re-encounter",
+        status: "running",
+      });
+      expect(reEncounter.status).toBe("emitted");
+      if (reEncounter.status !== "emitted" || reEncounter.event.kind !== "subagent_summary") {
+        throw new Error("Expected emitted subagent_summary");
+      }
+      expect(reEncounter.event.payload.parentChildId).toBe(projectedParentIds[10]);
+      // Event 296 was evicted as reEncounter entered; its alias is released while 10 is now retained.
+      expect(internal.subagentAliasToRaw.has(projectedParentIds[296]!)).toBe(false);
+      expect(internal.subagentAliasToRaw.get(projectedParentIds[10]!)).toBe(
+        "parent-churn-10@example.test",
+      );
+      expect(internal.subagentAliasToRaw.size).toBe(historyLimit + 3);
+
+      // Collapsing the expanded-only subagent immediately releases its alias.
+      session.collapseSubagent(rawExpandedOnlyId);
+      expect(internal.subagentAliasToRaw.has(projectedExpandedOnlyId)).toBe(false);
+      expect(internal.subagentAliasToRaw.size).toBe(historyLimit + 2);
+
+      // Toggling redactPii OFF restores canonical raw IDs for tracked child, original parent, and retained events,
+      // and releases all obsolete redacted aliases.
+      session.setDisclosure({ redactPii: false });
+      const trackedOff = session.getHostPreviewStatus().subagents;
+      expect(trackedOff).toHaveLength(1);
+      expect(trackedOff[0]!.childId).toBe(rawChildId);
+      expect(trackedOff[0]!.parentChildId).toBe(rawOriginParentId);
+      const retainedOff = session.getHostPreviewEvents();
+      expect(retainedOff).toHaveLength(historyLimit);
+      expect(
+        retainedOff.map((e) => (e.kind === "subagent_summary" ? e.payload.parentChildId : undefined)),
+      ).toEqual([
+        "parent-churn-297@example.test",
+        "parent-churn-298@example.test",
+        "parent-churn-299@example.test",
+        "parent-churn-300@example.test",
+        "parent-churn-10@example.test",
+      ]);
+      expect(internal.subagentAliasToRaw.size).toBe(0);
+
+      // Toggling redactPii back ON re-establishes identical projected IDs with strictly bounded map size.
+      session.setDisclosure({ redactPii: true });
+      const trackedBackOn = session.getHostPreviewStatus().subagents;
+      expect(trackedBackOn[0]!.childId).toBe(projectedChildId);
+      expect(trackedBackOn[0]!.parentChildId).toBe(projectedOriginParentId);
+      expect(internal.subagentAliasToRaw.size).toBe(historyLimit + 2);
+    } finally {
+      valuesSpy.mockRestore();
+    }
+
+    // Plain (unredacted) changing parentChildId values also never accumulate in subagentAliasToRaw.
+    const plainSession = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      maxBufferedEvents: 4,
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+    const plainInternal = plainSession as unknown as { subagentAliasToRaw: Map<string, string> };
+    for (let i = 0; i < 100; i += 1) {
+      expect(
+        plainSession.ingest({
+          id: `plain-sub-${i}`,
+          ts: 1_700_000_000_000 + i * 10,
+          kind: "subagent_event",
+          parentEventId: `plain-pe-${i}`,
+          childId: "plain-child-1",
+          parentChildId: `plain-parent-${i}`,
+          title: `Plain Worker #${i}`,
+          status: "running",
+        }).status,
+      ).toBe("emitted");
+    }
+    expect(plainInternal.subagentAliasToRaw.size).toBe(0);
   });
 });

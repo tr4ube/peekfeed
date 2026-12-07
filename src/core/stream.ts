@@ -212,6 +212,7 @@ export class SharedStreamSession {
   private readonly disclosureListeners = new Set<(level: DisclosureLevel, disclosureRevision: number) => void>();
   private readonly expandedSubagentIds = new Set<string>();
   private readonly subagentAliasToRaw = new Map<string, string>();
+  private readonly retainedEventSubagentRefCounts = new Map<string, number>();
   private readonly eventIdAliasToRaw = new Map<string, string>();
   private readonly speakerIdAliasToRaw = new Map<string, string>();
   private readonly approvedAttachmentIds = new Set<string>();
@@ -350,6 +351,12 @@ export class SharedStreamSession {
     const removedResolved = this.expandedSubagentIds.delete(resolvedId);
     const removedRaw = resolvedId !== childId && this.expandedSubagentIds.delete(childId);
     if (removedResolved || removedRaw) {
+      if (removedResolved) {
+        this.pruneSubagentAliasIfUnreferenced(resolvedId);
+      }
+      if (removedRaw) {
+        this.pruneSubagentAliasIfUnreferenced(childId);
+      }
       this.notifyDisclosureListeners();
     }
     return Array.from(this.expandedSubagentIds);
@@ -982,9 +989,60 @@ export class SharedStreamSession {
       return;
     }
     const canonicalRaw = this.getCanonicalRawIdentifier(rawId, "subagent");
-    this.subagentAliasToRaw.set(canonicalRaw, canonicalRaw);
-    if (projectedId) {
+    if (projectedId && projectedId !== canonicalRaw) {
       this.subagentAliasToRaw.set(projectedId, canonicalRaw);
+    }
+  }
+
+  private incrementRetainedEventSubagentRef(id: string): void {
+    if (!id) {
+      return;
+    }
+    this.retainedEventSubagentRefCounts.set(id, (this.retainedEventSubagentRefCounts.get(id) ?? 0) + 1);
+  }
+
+  private decrementRetainedEventSubagentRef(id: string): void {
+    if (!id) {
+      return;
+    }
+    const next = (this.retainedEventSubagentRefCounts.get(id) ?? 0) - 1;
+    if (next <= 0) {
+      this.retainedEventSubagentRefCounts.delete(id);
+    } else {
+      this.retainedEventSubagentRefCounts.set(id, next);
+    }
+  }
+
+  private isSubagentAliasReferenced(alias: string): boolean {
+    return (
+      this.retainedEventSubagentRefCounts.has(alias) ||
+      this.expandedSubagentIds.has(alias) ||
+      this.subagents.getCanonicalRawChildId(alias) !== undefined
+    );
+  }
+
+  private pruneSubagentAliasIfUnreferenced(alias: string): void {
+    if (!alias || this.isSubagentAliasReferenced(alias)) {
+      return;
+    }
+    this.subagentAliasToRaw.delete(alias);
+  }
+
+  private rebuildRetainedSubagentTracking(): void {
+    this.retainedEventSubagentRefCounts.clear();
+    for (const ev of this.events) {
+      if (ev.kind !== "subagent_summary") {
+        continue;
+      }
+      this.incrementRetainedEventSubagentRef(ev.payload.childId);
+      if (ev.payload.parentChildId) {
+        this.incrementRetainedEventSubagentRef(ev.payload.parentChildId);
+      }
+    }
+    for (const alias of Array.from(this.subagentAliasToRaw.keys())) {
+      if (!this.isSubagentAliasReferenced(alias)) {
+        this.subagentAliasToRaw.delete(alias);
+      }
     }
   }
 
@@ -1036,6 +1094,7 @@ export class SharedStreamSession {
     for (const id of remappedExpanded) {
       this.expandedSubagentIds.add(id);
     }
+    this.rebuildRetainedSubagentTracking();
   }
 
   private rescrubRetainedState(): void {
@@ -1104,6 +1163,7 @@ export class SharedStreamSession {
     for (const id of remappedExpanded) {
       this.expandedSubagentIds.add(id);
     }
+    this.rebuildRetainedSubagentTracking();
     const rebuiltSummaries = new Map<string, DiffFileSummary>();
     for (const summary of this.fileSummaries.values()) {
       const safePath = this.redactForDisplay(summary.filePath);
@@ -1210,10 +1270,22 @@ export class SharedStreamSession {
     rawSubagentIds?: SubagentRawIdentifiers,
   ): void {
     this.events.push(event);
+    if (event.kind === "subagent_summary") {
+      this.incrementRetainedEventSubagentRef(event.payload.childId);
+      if (event.payload.parentChildId) {
+        this.incrementRetainedEventSubagentRef(event.payload.parentChildId);
+      }
+    }
+    let evicted: ProjectedStreamEvent | undefined;
     if (this.events.length > this.maxBufferedEvents) {
-      const evicted = this.events.shift();
+      evicted = this.events.shift();
       if (evicted?.kind === "chat") {
         for (const attachment of evicted.payload.attachments ?? []) this.releaseAttachment(attachment.id);
+      } else if (evicted?.kind === "subagent_summary") {
+        this.decrementRetainedEventSubagentRef(evicted.payload.childId);
+        if (evicted.payload.parentChildId) {
+          this.decrementRetainedEventSubagentRef(evicted.payload.parentChildId);
+        }
       }
     }
 
@@ -1247,6 +1319,13 @@ export class SharedStreamSession {
         break;
       case "chat":
         break;
+    }
+
+    if (evicted?.kind === "subagent_summary") {
+      this.pruneSubagentAliasIfUnreferenced(evicted.payload.childId);
+      if (evicted.payload.parentChildId) {
+        this.pruneSubagentAliasIfUnreferenced(evicted.payload.parentChildId);
+      }
     }
   }
 

@@ -2924,9 +2924,13 @@ ${SHARED_VIEWER_JS}
     let syncEpoch = 0;
     let activeResyncLiveBuffer = null;
     let activeResyncEpoch = -1;
+    let activeResyncAbortController = null;
     let disclosureResyncRetryTimer = null;
     let sseReconnectTimer = null;
     const MAX_DISCLOSURE_RESYNC_RETRIES = 5;
+    const DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS = 10000;
+    const MAX_RESYNC_LIVE_BUFFER_EVENTS = 1000;
+    const MAX_RESYNC_LIVE_BUFFER_BYTES = 2 * 1024 * 1024;
     let initialBacklogSettled = false;
     let liveStarted = false;
     let maxSeenSeq = 0;
@@ -3007,9 +3011,20 @@ ${SHARED_VIEWER_JS}
       }
     }
 
+    function abortActiveResync() {
+      if (activeResyncAbortController) {
+        const ctrl = activeResyncAbortController;
+        activeResyncAbortController = null;
+        try { ctrl.abort(); } catch {}
+      }
+      activeResyncLiveBuffer = null;
+      activeResyncEpoch = -1;
+    }
+
     function stopLiveBackgroundTasks() {
       clearDisclosureResyncRetry();
       clearSseReconnectTimer();
+      abortActiveResync();
       if (fallbackPollTimer !== null) {
         clearInterval(fallbackPollTimer);
         fallbackPollTimer = null;
@@ -3385,6 +3400,112 @@ ${SHARED_VIEWER_JS}
       return ev;
     }
 
+    function estimateResyncLiveEventBytes(ev, rawText) {
+      if (typeof rawText === "string") {
+        return Math.max(64, rawText.length * 2);
+      }
+      try {
+        const serialized = JSON.stringify(ev);
+        return Math.max(64, serialized ? serialized.length * 2 : 64);
+      } catch {
+        return 4096;
+      }
+    }
+
+    function createResyncLiveBuffer(maxCount, maxBytes) {
+      return {
+        items: [],
+        bytes: 0,
+        overflowed: false,
+        maxCount:
+          typeof maxCount === "number" && maxCount > 0
+            ? Math.floor(maxCount)
+            : MAX_RESYNC_LIVE_BUFFER_EVENTS,
+        maxBytes:
+          typeof maxBytes === "number" && maxBytes > 0
+            ? Math.floor(maxBytes)
+            : MAX_RESYNC_LIVE_BUFFER_BYTES,
+      };
+    }
+
+    function pushResyncLiveBuffer(buf, ev, revision, rawText) {
+      if (!buf || buf.overflowed) return false;
+      const itemBytes = estimateResyncLiveEventBytes(ev, rawText);
+      if (buf.items.length >= buf.maxCount || buf.bytes + itemBytes > buf.maxBytes) {
+        buf.overflowed = true;
+        buf.items.length = 0;
+        buf.bytes = 0;
+        return false;
+      }
+      buf.items.push({ ev, revision });
+      buf.bytes += itemBytes;
+      return true;
+    }
+
+    function createFetchTimeout(timeoutMs, externalSignal) {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      let timerId = null;
+      let timedOut = false;
+      let rejectAbort = null;
+      const abortPromise = new Promise((_, reject) => {
+        rejectAbort = reject;
+      });
+      abortPromise.catch(() => {});
+
+      const triggerAbort = (reason) => {
+        if (controller && !controller.signal.aborted) {
+          try {
+            controller.abort(reason);
+          } catch {
+            try { controller.abort(); } catch {}
+          }
+        }
+        if (rejectAbort) {
+          const fn = rejectAbort;
+          rejectAbort = null;
+          fn(reason);
+        }
+      };
+
+      const onExternalAbort = () => {
+        triggerAbort(new Error("Request aborted"));
+      };
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          onExternalAbort();
+        } else if (typeof externalSignal.addEventListener === "function") {
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
+      if (typeof timeoutMs === "number" && timeoutMs > 0 && (!controller || !controller.signal.aborted)) {
+        timerId = setTimeout(() => {
+          timerId = null;
+          timedOut = true;
+          triggerAbort(new Error("Request timed out"));
+        }, timeoutMs);
+      }
+
+      return {
+        signal: controller ? controller.signal : undefined,
+        race(promise) {
+          return Promise.race([promise, abortPromise]);
+        },
+        isTimedOut() {
+          return timedOut;
+        },
+        cleanup() {
+          if (timerId !== null) {
+            clearTimeout(timerId);
+            timerId = null;
+          }
+          if (externalSignal && typeof externalSignal.removeEventListener === "function") {
+            externalSignal.removeEventListener("abort", onExternalAbort);
+          }
+        },
+      };
+    }
+
     function addEventDedup(ev, outcome, opts) {
       if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) return false;
       const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
@@ -3393,7 +3514,7 @@ ${SHARED_VIEWER_JS}
         maxSeenSeq = incomingLatest;
       }
       if (activeResyncLiveBuffer && activeResyncEpoch === syncEpoch && !(opts && opts.fromBacklog)) {
-        activeResyncLiveBuffer.push({ ev: safeEv, revision: observedDisclosureRevision });
+        pushResyncLiveBuffer(activeResyncLiveBuffer, safeEv, observedDisclosureRevision);
       }
       const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv, opts);
       if (outcome) {
@@ -3585,6 +3706,11 @@ ${SHARED_VIEWER_JS}
         opts && typeof opts.maxPages === "number" && opts.maxPages > 0
           ? Math.floor(opts.maxPages)
           : 10000;
+      const fetchTimeoutMs =
+        opts && typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
+          ? opts.timeoutMs
+          : DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS;
+      const externalSignal = opts && opts.signal ? opts.signal : undefined;
       let cursor = 0;
       const pageLimit = 500;
       let totalAdded = 0;
@@ -3595,7 +3721,7 @@ ${SHARED_VIEWER_JS}
       const stagedById = authoritative ? new Map() : null;
       const stagedSeenNoIdSeqs = authoritative ? new Set() : null;
       const ownsLiveBuffer = authoritative && !(opts && opts.liveBuffer);
-      let liveBuffer = authoritative ? ((opts && opts.liveBuffer) || []) : null;
+      const liveBuffer = authoritative ? ((opts && opts.liveBuffer) || createResyncLiveBuffer()) : null;
 
       if (ownsLiveBuffer) {
         activeResyncLiveBuffer = liveBuffer;
@@ -3604,14 +3730,32 @@ ${SHARED_VIEWER_JS}
 
       try {
         for (let page = 0; page < maxPages; page += 1) {
-          const eventsRes = await fetch(
-            "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
-            { headers: { "Authorization": "Bearer " + guestToken } },
-          );
+          if (liveBuffer && liveBuffer.overflowed) {
+            return { aborted: true, totalAdded, overflowed: true };
+          }
+          const pageTimeout = createFetchTimeout(fetchTimeoutMs, externalSignal);
+          let payload;
+          try {
+            const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
+            if (pageTimeout.signal) fetchOpts.signal = pageTimeout.signal;
+            const eventsRes = await pageTimeout.race(
+              fetch(
+                "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+                fetchOpts,
+              ),
+            );
+            if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+            if (!eventsRes.ok) return { aborted: true, totalAdded, status: eventsRes.status };
+            payload = await pageTimeout.race(eventsRes.json());
+          } catch {
+            return { aborted: true, totalAdded, timedOut: pageTimeout.isTimedOut() };
+          } finally {
+            pageTimeout.cleanup();
+          }
           if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
-          if (!eventsRes.ok) return { aborted: true, totalAdded, status: eventsRes.status };
-          const payload = await eventsRes.json();
-          if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+          if (liveBuffer && liveBuffer.overflowed) {
+            return { aborted: true, totalAdded, overflowed: true };
+          }
           if (typeof payload.disclosureRevision === "number") {
             const pageRev = payload.disclosureRevision;
             if (observedDisclosureRevision !== null && pageRev < observedDisclosureRevision) {
@@ -3687,6 +3831,9 @@ ${SHARED_VIEWER_JS}
         }
         if (authoritative) {
           if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+          if (liveBuffer && liveBuffer.overflowed) {
+            return { aborted: true, totalAdded, overflowed: true };
+          }
           received.length = 0;
           byEventId.clear();
           seenNoIdSeqs.clear();
@@ -3700,10 +3847,11 @@ ${SHARED_VIEWER_JS}
               if (evLatest != null) seenNoIdSeqs.add("s:" + evLatest);
             }
           }
-          if (liveBuffer && liveBuffer.length > 0) {
+          const bufferedItems = liveBuffer && Array.isArray(liveBuffer.items) ? liveBuffer.items : null;
+          if (bufferedItems && bufferedItems.length > 0) {
             const unverifiedBoundarySeq = targetLatestSeq !== null ? targetLatestSeq : cursor;
-            for (let i = 0; i < liveBuffer.length; i += 1) {
-              const buffered = liveBuffer[i];
+            for (let i = 0; i < bufferedItems.length; i += 1) {
+              const buffered = bufferedItems[i];
               const liveEv = buffered && buffered.ev ? buffered.ev : buffered;
               const liveRev = buffered && typeof buffered.revision === "number" ? buffered.revision : null;
               if (baselineRev !== null && liveRev !== baselineRev) continue;
@@ -3793,36 +3941,53 @@ ${SHARED_VIEWER_JS}
       const attempt = typeof retryAttempt === "number" && retryAttempt >= 0 ? retryAttempt : 0;
       const activeEpoch = typeof epoch === "number" ? epoch : ++syncEpoch;
       clearDisclosureResyncRetry();
+      abortActiveResync();
       disclosureResyncInFlight = true;
       pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
-      const resyncLiveBuffer = [];
+      const resyncLiveBuffer = createResyncLiveBuffer();
+      const resyncController = typeof AbortController === "function" ? new AbortController() : null;
       activeResyncLiveBuffer = resyncLiveBuffer;
       activeResyncEpoch = activeEpoch;
+      activeResyncAbortController = resyncController;
 
       let succeeded = false;
       let terminalAuthError = false;
       let statusData = null;
       let backlogResult = null;
       try {
-        const statusRes = await fetch("/api/stream/status", {
-          headers: { "Authorization": "Bearer " + guestToken },
-        });
-        if (activeEpoch !== syncEpoch) return;
-        if (statusRes.status === 403) {
-          terminalAuthError = true;
-          try {
-            const { code } = await statusRes.json();
-            if (activeEpoch !== syncEpoch) return;
-            if (code === "STREAM_EXPIRED") applyLifetimeSnapshot({ state: "expired", remainingMs: 0 });
-            if (code === "STREAM_STOPPED") applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
-          } catch {}
-          return;
-        }
-        if (statusRes.ok) {
-          statusData = await statusRes.json();
+        const statusTimeout = createFetchTimeout(
+          DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+          resyncController ? resyncController.signal : undefined,
+        );
+        let statusRes = null;
+        try {
+          const statusFetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
+          if (statusTimeout.signal) statusFetchOpts.signal = statusTimeout.signal;
+          statusRes = await statusTimeout.race(fetch("/api/stream/status", statusFetchOpts));
           if (activeEpoch !== syncEpoch) return;
+          if (statusRes.status === 403) {
+            terminalAuthError = true;
+            try {
+              const { code } = await statusTimeout.race(statusRes.json());
+              if (activeEpoch !== syncEpoch) return;
+              if (code === "STREAM_EXPIRED") applyLifetimeSnapshot({ state: "expired", remainingMs: 0 });
+              if (code === "STREAM_STOPPED") applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
+            } catch {}
+            return;
+          }
+          if (statusRes.ok) {
+            statusData = await statusTimeout.race(statusRes.json());
+          }
+        } finally {
+          statusTimeout.cleanup();
+        }
+        if (activeEpoch !== syncEpoch) return;
+        if (statusRes && statusRes.ok && statusData) {
           const statusRev = typeof statusData.disclosureRevision === "number" ? statusData.disclosureRevision : null;
-          if (statusRev !== null && observedDisclosureRevision !== null && statusRev < observedDisclosureRevision) {
+          if (
+            resyncLiveBuffer.overflowed ||
+            (statusRev !== null && observedDisclosureRevision !== null && statusRev < observedDisclosureRevision)
+          ) {
             statusData = null;
           } else {
             if (statusRev !== null) {
@@ -3847,9 +4012,11 @@ ${SHARED_VIEWER_JS}
               expectedRevision: statusRev,
               targetLatestSeq: statusLatestSeq,
               liveBuffer: resyncLiveBuffer,
+              timeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+              signal: resyncController ? resyncController.signal : undefined,
             });
             if (activeEpoch !== syncEpoch) return;
-            if (!backlogResult.aborted) {
+            if (!backlogResult.aborted && !resyncLiveBuffer.overflowed) {
               succeeded = true;
             } else if (backlogResult.status === 403) {
               terminalAuthError = true;
@@ -3857,6 +4024,9 @@ ${SHARED_VIEWER_JS}
           }
         }
       } catch {} finally {
+        if (activeResyncAbortController === resyncController) {
+          activeResyncAbortController = null;
+        }
         if (activeResyncLiveBuffer === resyncLiveBuffer) {
           activeResyncLiveBuffer = null;
           activeResyncEpoch = -1;
@@ -4000,23 +4170,25 @@ ${SHARED_VIEWER_JS}
       }
       statusRefreshInFlight = true;
       const epoch = syncEpoch;
+      const statusTimeout = createFetchTimeout(DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS);
       try {
-        const res = await fetch("/api/stream/status", {
-          headers: { "Authorization": "Bearer " + guestToken },
-        });
+        const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
+        if (statusTimeout.signal) fetchOpts.signal = statusTimeout.signal;
+        const res = await statusTimeout.race(fetch("/api/stream/status", fetchOpts));
         if (res.status === 403) {
-          const { code } = await res.json();
+          const { code } = await statusTimeout.race(res.json());
           if (epoch !== syncEpoch || streamState !== "active") return;
           if (code === "STREAM_EXPIRED") applyLifetimeSnapshot({ state: "expired", remainingMs: 0 });
           if (code === "STREAM_STOPPED") applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
           return;
         }
         if (epoch !== syncEpoch || !res.ok) return;
-        const st = await res.json();
+        const st = await statusTimeout.race(res.json());
         if (epoch !== syncEpoch || streamState !== "active") return;
         lastStatusRefreshAt = Date.now();
         applyStatusSnapshot(st);
       } catch {} finally {
+        statusTimeout.cleanup();
         statusRefreshInFlight = false;
         if (statusRefreshQueued && streamState === "active") {
           statusRefreshQueued = false;
@@ -4453,6 +4625,16 @@ ${SHARED_VIEWER_JS}
         ) {
           return;
         }
+        if (
+          disclosureResyncPending &&
+          activeResyncLiveBuffer &&
+          activeResyncEpoch === syncEpoch &&
+          activeResyncLiveBuffer.overflowed
+        ) {
+          lastSseMessageAt = Date.now();
+          sseErrored = false;
+          return;
+        }
         let ev;
         try { ev = JSON.parse(msg.data); } catch { return; }
         lastSseMessageAt = Date.now();
@@ -4463,7 +4645,7 @@ ${SHARED_VIEWER_JS}
             activeResyncEpoch === syncEpoch &&
             sseConnectionRevision !== null
           ) {
-            activeResyncLiveBuffer.push({ ev, revision: sseConnectionRevision });
+            pushResyncLiveBuffer(activeResyncLiveBuffer, ev, sseConnectionRevision, msg.data);
           }
           return;
         }
