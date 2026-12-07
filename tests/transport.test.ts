@@ -1,13 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess, spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
   createWindowsJobStderrFramer,
+  extractGenericHttpsUrl,
+  inspectPosixProcessGroup,
+  parseLinuxProcStat,
+  parsePsOutputForGroup,
+  spawnPosixSupervisedCommand,
   spawnWindowsJobCommand,
   terminate,
   TunnelTerminationError,
@@ -1638,5 +1643,328 @@ describe("CommandTunnelAdapter POSIX PGID ownership & reuse safety (injected pro
     await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
     expect(killLog.some((entry) => entry.target === -pid && entry.signal === "SIGTERM")).toBe(true);
     expect(killLog.some((entry) => entry.target === -pid && entry.signal === "SIGKILL")).toBe(false);
+  });
+});
+
+describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cleanup, worker handoff, signal preservation)", () => {
+  const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+    const err = new Error(message) as NodeJS.ErrnoException;
+    err.code = code;
+    return err;
+  };
+
+  test("Finding 2: URL scanner parses complete delimited tokens preserving explicit ports, IPv6, paths, and host-only queries", async () => {
+    // Unit-level scanner verification
+    expect(extractGenericHttpsUrl("https://relay.example.test:8443/path\n", false)).toBe(
+      "https://relay.example.test:8443/path",
+    );
+    expect(extractGenericHttpsUrl("https://relay.example.test?room=abc\n", false)).toBe(
+      "https://relay.example.test?room=abc",
+    );
+    expect(extractGenericHttpsUrl("https://[2001:db8::1]:8443/path?room=abc\n", false)).toBe(
+      "https://[2001:db8::1]:8443/path?room=abc",
+    );
+    // Delimiter must immediately follow the token; invalid port/host must NOT commit a truncated prefix.
+    expect(extractGenericHttpsUrl("https://relay.example.test:notaport/path\n", false)).toBeUndefined();
+    expect(extractGenericHttpsUrl("https://relay.example.test:\n", false)).toBeUndefined();
+    expect(extractGenericHttpsUrl("https://relay.example.", true)).toBeUndefined();
+    expect(extractGenericHttpsUrl("https://relay.example.test:8443/path", false)).toBeUndefined();
+    expect(extractGenericHttpsUrl("https://relay.example.test:8443/path", true)).toBe(
+      "https://relay.example.test:8443/path",
+    );
+    // Skips malformed earlier URL token and selects valid following URL token.
+    expect(
+      extractGenericHttpsUrl(
+        "bad https://relay.example.test:99999/bad ok https://relay.example.test:8443/good?k=1\n",
+        false,
+      ),
+    ).toBe("https://relay.example.test:8443/good?k=1");
+
+    // End-to-end CommandTunnelAdapter verification across chunk splits
+    const runUrlCase = async (chunks: Array<{ delayMs: number; text: string }>, expected: string) => {
+      const fake = createFakeChild();
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-url-tunnel --port {port}",
+        startupTimeoutMs: 1_500,
+        spawnImpl: (() => {
+          for (const chunk of chunks) {
+            setTimeout(() => {
+              fake.stdout.write(chunk.text);
+            }, chunk.delayMs);
+          }
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "url-case" });
+      expect(handle.publicUrl).toBe(expected);
+      await handle.close();
+    };
+
+    await runUrlCase(
+      [{ delayMs: 5, text: "Tunnel ready: https://relay.example.test:8443/path\n" }],
+      "https://relay.example.test:8443/path",
+    );
+    await runUrlCase(
+      [{ delayMs: 5, text: "Tunnel ready: https://relay.example.test?room=abc\n" }],
+      "https://relay.example.test?room=abc",
+    );
+    await runUrlCase(
+      [
+        { delayMs: 5, text: "Forwarding https://relay.example.test" },
+        { delayMs: 40, text: ":8443/path?room=abc\n" },
+      ],
+      "https://relay.example.test:8443/path?room=abc",
+    );
+    await runUrlCase(
+      [
+        { delayMs: 5, text: "Forwarding https://relay.example.test" },
+        { delayMs: 40, text: "?room=abc\n" },
+      ],
+      "https://relay.example.test?room=abc",
+    );
+    await runUrlCase(
+      [{ delayMs: 5, text: "IPv6 ready: [https://[2001:db8::1]:8443/live?v=2]" }],
+      "https://[2001:db8::1]:8443/live?v=2",
+    );
+  });
+
+  posixTest("Finding 3: POSIX supervisor does not mask genuine stdout EOF when command closes fd 1 and keeps running", async () => {
+    const startedAt = Date.now();
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "printf 'https://relay.example.test'; exec 1>&-; exec sleep 1",
+      // Must resolve on immediate stdout EOF, well before the 1s sleep ends or 600ms timeout hits.
+      startupTimeoutMs: 600,
+    });
+    const handle = await adapter.start({ localPort: 4173, streamId: "posix-stdout-eof" });
+    try {
+      expect(handle.publicUrl).toBe("https://relay.example.test");
+      expect(Date.now() - startedAt).toBeLessThan(550);
+    } finally {
+      await expect(handle.close()).resolves.toBeUndefined();
+    }
+  });
+
+  posixTest("Finding 5: POSIX supervisor stays pinned across worker-to-successor handoff and close() terminates final worker", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-handoff-"));
+    const wrapperPidFile = join(dir, "wrapper.pid");
+    const workerAPidFile = join(dir, "worker-a.pid");
+    const workerBPidFile = join(dir, "worker-b.pid");
+    let workerAPid = 0;
+    let workerBPid = 0;
+    try {
+      // Wrapper prints URL, spawns worker A, and exits immediately.
+      // Worker A waits briefly (letting wrapper exit and be reaped), spawns successor worker B
+      // (which sleeps 30s), writes worker B's PID, and exits so only worker B survives.
+      const cmd = [
+        `echo $$ > '${wrapperPidFile}';`,
+        `sh -c "echo \\$\\$ > '${workerAPidFile}'; sleep 0.05; sleep 30 & echo \\$! > '${workerBPidFile}'; exit 0" &`,
+        `echo https://handoff.example.test`,
+      ].join(" ");
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: cmd,
+        startupTimeoutMs: 5000,
+        termGraceMs: 150,
+        killWaitMs: 1000,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "posix-handoff" });
+      expect(handle.publicUrl).toBe("https://handoff.example.test");
+
+      const wrapperPid = readPid(wrapperPidFile);
+      expect(
+        await waitFor(() => {
+          try {
+            workerAPid = readPid(workerAPidFile);
+            workerBPid = readPid(workerBPidFile);
+            return workerAPid > 0 && workerBPid > 0;
+          } catch {
+            return false;
+          }
+        }, 3000),
+      ).toBe(true);
+
+      // Wait until both wrapper and worker A have exited completely, leaving ONLY successor worker B.
+      expect(await waitFor(() => !pidAlive(wrapperPid) && !pidAlive(workerAPid), 3000)).toBe(true);
+      // Pause beyond legacy /proc poll intervals to confirm the supervisor does NOT retire early.
+      await new Promise((r) => setTimeout(r, 180));
+      expect(pidAlive(workerBPid)).toBe(true);
+
+      // Explicit close() must terminate the surviving successor worker cleanly.
+      await expect(handle.close()).resolves.toBeUndefined();
+      expect(pidAlive(workerBPid)).toBe(false);
+    } finally {
+      for (const p of [workerAPid, workerBPid]) {
+        if (p && pidAlive(p)) {
+          try {
+            process.kill(p, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("Finding 4: zombie-only process groups (Linux /proc Z state and BSD/macOS ps Z state) do not block tunnel cleanup", async () => {
+    // 1. Unit checks for Linux `/proc/<pid>/stat` and BSD/macOS `ps` parsers (including comm with spaces/parens)
+    expect(parseLinuxProcStat("50001 (defunct ) worker) Z 1 50000 50000 0 -1")).toEqual({
+      state: "Z",
+      pgrp: 50000,
+    });
+    expect(parseLinuxProcStat("50002 (live worker) S 1 50000 50000 0 -1")).toEqual({
+      state: "S",
+      pgrp: 50000,
+    });
+    expect(
+      parsePsOutputForGroup(
+        ["  50000 50000 S+", "  50001 50000 Z", "  50002 50000 Z+", "  50003 50000 X"].join("\n"),
+        50000,
+        new Set([50000]),
+      ),
+    ).toEqual({
+      livePids: [],
+      zombiePids: [50001, 50002, 50003],
+      inspected: true,
+    });
+    expect(
+      parsePsOutputForGroup(
+        ["  50000 50000 S+", "  50001 50000 Z", "  50004 50000 S"].join("\n"),
+        50000,
+        new Set([50000]),
+      ),
+    ).toEqual({
+      livePids: [50004],
+      zombiePids: [50001],
+      inspected: true,
+    });
+
+    const fakeProc = mkdtempSync(join(tmpdir(), "peekfeed-fake-proc-"));
+    try {
+      // 2. Real production POSIX supervisor with synthetic `/proc` fixture:
+      //    - A live `S` entry in the group causes shutdown to fail closed with TunnelTerminationError.
+      //    - Once that entry transitions to `Z` (unreaped zombie under PID 1), retry succeeds cleanly!
+      const spawned = spawnPosixSupervisedCommand("echo https://zombie-sup.example.test; exec sleep 30", {
+        procRoot: fakeProc,
+      });
+      const pgid = spawned.child.pid!;
+      expect(pgid).toBeGreaterThan(1);
+
+      const fakeWorkerPid = 999_991;
+      const fakeWorkerDir = join(fakeProc, String(fakeWorkerPid));
+      mkdirSync(fakeWorkerDir, { recursive: true });
+      writeFileSync(
+        join(fakeWorkerDir, "stat"),
+        `${fakeWorkerPid} (stubborn worker) S 1 ${pgid} ${pgid} 0 -1\n`,
+      );
+
+      // While a live `S` entry remains in the process group, shutdown fails closed.
+      const failedRes = await spawned.supervisor.shutdown({ termGraceMs: 40, killWaitMs: 60 });
+      expect(failedRes.terminated).toBe(false);
+      expect(failedRes.error?.message).toMatch(/survived SIGKILL/i);
+
+      // Transition the fake entry to zombie `Z` state (simulating an unreaped orphan under PID 1).
+      writeFileSync(
+        join(fakeWorkerDir, "stat"),
+        `${fakeWorkerPid} (defunct worker) Z 1 ${pgid} ${pgid} 0 -1\n`,
+      );
+      expect(inspectPosixProcessGroup(pgid, { procRoot: fakeProc, excludePids: new Set([pgid]) })).toEqual({
+        livePids: [],
+        zombiePids: [fakeWorkerPid],
+        inspected: true,
+      });
+
+      // Retrying shutdown now confirms zero live members (ignoring `Z` zombie) and exits cleanly!
+      const okRes = await spawned.supervisor.shutdown({ termGraceMs: 40, killWaitMs: 60 });
+      expect(okRes.terminated).toBe(true);
+      expect(spawned.supervisor.isGroupGone()).toBe(true);
+
+      // 3. Parent completion check (`terminate()`) with mocked `process.kill(-pgid, 0)` succeeding
+      //    only because of a zombie-only group in `posixProcRoot` resolves cleanly, while a live
+      //    member alongside the zombie still fails closed.
+      const mockPgid = 615_200;
+      const zombieDir = join(fakeProc, "615201");
+      mkdirSync(zombieDir, { recursive: true });
+      writeFileSync(join(zombieDir, "stat"), `615201 (zombie) Z 1 ${mockPgid} ${mockPgid} 0 -1\n`);
+
+      const makeMockChild = (exited: boolean) => {
+        const proc = new EventEmitter() as ChildProcess;
+        Object.defineProperty(proc, "pid", { value: mockPgid });
+        Object.defineProperty(proc, "exitCode", { value: exited ? 0 : null });
+        Object.defineProperty(proc, "signalCode", { value: null });
+        proc.kill = (() => true) as ChildProcess["kill"];
+        return proc;
+      };
+      const alwaysAliveKill = ((target: number) => {
+        if (target === -mockPgid) return true;
+        throw makeErrno("ESRCH", "No such process");
+      }) as typeof process.kill;
+
+      // Zombie-only group -> terminate() recognizes zero live members and resolves cleanly.
+      await expect(
+        terminate(makeMockChild(true), () => false, {
+          isWindows: false,
+          processKillImpl: alwaysAliveKill,
+          posixProcRoot: fakeProc,
+          termGraceMs: 30,
+          killWaitMs: 30,
+        }),
+      ).resolves.toBeUndefined();
+
+      // Add a live `S` member alongside the zombie -> terminate() MUST still fail closed!
+      const liveDir = join(fakeProc, "615202");
+      mkdirSync(liveDir, { recursive: true });
+      writeFileSync(join(liveDir, "stat"), `615202 (live) S 1 ${mockPgid} ${mockPgid} 0 -1\n`);
+      await expect(
+        terminate(makeMockChild(true), () => false, {
+          isWindows: false,
+          processKillImpl: alwaysAliveKill,
+          posixProcRoot: fakeProc,
+          termGraceMs: 30,
+          killWaitMs: 30,
+        }),
+      ).rejects.toBeInstanceOf(TunnelTerminationError);
+    } finally {
+      rmSync(fakeProc, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("Finding 6: signaled commands before URL publication preserve distinct signal names and 128+signum exit codes", async () => {
+    const runSignaledCommand = async (cmd: string, streamId: string): Promise<string> => {
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: cmd,
+        startupTimeoutMs: 5000,
+      });
+      try {
+        await adapter.start({ localPort: 4173, streamId });
+        throw new Error("expected signaled command to fail startup");
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    };
+
+    const termCode = 128 + osConstants.signals.SIGTERM;
+    const killCode = 128 + osConstants.signals.SIGKILL;
+    const usr1Code = 128 + osConstants.signals.SIGUSR1;
+
+    const termMsg = await runSignaledCommand("kill -TERM $$", "posix-sig-term");
+    const killMsg = await runSignaledCommand("kill -KILL $$", "posix-sig-kill");
+    const usr1Msg = await runSignaledCommand("kill -USR1 $$", "posix-sig-usr1");
+
+    expect(termMsg).toContain(`signal=SIGTERM`);
+    expect(termMsg).toContain(`code=${termCode}`);
+    expect(termMsg).not.toContain("code=128");
+
+    expect(killMsg).toContain(`signal=SIGKILL`);
+    expect(killMsg).toContain(`code=${killCode}`);
+    expect(killMsg).not.toContain("code=128");
+
+    expect(usr1Msg).toContain(`signal=SIGUSR1`);
+    expect(usr1Msg).toContain(`code=${usr1Code}`);
+    expect(usr1Msg).not.toContain("code=128");
+
+    expect(termMsg).not.toBe(killMsg);
+    expect(termMsg).not.toBe(usr1Msg);
+    expect(killMsg).not.toBe(usr1Msg);
   });
 });

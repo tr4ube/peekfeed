@@ -939,6 +939,7 @@ export class PeekfeedLauncherServer {
     return resolveCloudflaredBinary({
       binaryPath: this.options.tunnelBinaryPath,
       workspaceDir: this.options.tunnelWorkspaceDir ?? TRUSTED_PEEKFEED_ROOT,
+      untrustedWorkspaceDirs: [this.options.workspaceDir],
     });
   }
 
@@ -1715,6 +1716,7 @@ export class PeekfeedLauncherServer {
           const tunnel = new CloudflareTunnelAdapter({
             ...(this.options.tunnelBinaryPath ? { binaryPath: this.options.tunnelBinaryPath } : {}),
             workspaceDir: this.options.tunnelWorkspaceDir ?? TRUSTED_PEEKFEED_ROOT,
+            untrustedWorkspaceDirs: [this.options.workspaceDir],
             expectedLocalPort: port,
           });
           prepared.transport = await tunnel.start({

@@ -106,6 +106,11 @@ export interface CloudflareTunnelOptions extends WindowsCloudflaredValidationHoo
   binaryPath?: string;
   /** Working directory used to locate `.peekfeed/bin/cloudflared`. Defaults to `process.cwd()`. */
   workspaceDir?: string;
+  /**
+   * Additional untrusted workspace directories excluded from automatic `PATH` discovery
+   * (in addition to `process.cwd()` and `workspaceDir`). Ignored when `binaryPath` is explicit.
+   */
+  untrustedWorkspaceDirs?: readonly string[];
   /** Startup timeout in ms waiting for trycloudflare URL. Defaults to 20000ms. */
   startupTimeoutMs?: number;
   /** Optional protocol override (`http2` or `quic`). */
@@ -134,12 +139,50 @@ export function getLocalCloudflaredPath(
 }
 
 interface RejectedWorkspaceBinMatcher {
+  matchesRawCandidate?(rawPath: string): boolean;
   matchesVisitedNode(nodePath: string, nodeLstat: Stats | undefined): boolean;
   matchesResolvedTarget(resolvedPath: string, finalStat: Stats): boolean;
 }
 
 function normalizePathKey(filePath: string, platform: NodeJS.Platform = process.platform): string {
   return platform === "win32" ? filePath.toLowerCase() : filePath;
+}
+
+function normalizeContainmentPath(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  let normalized = platform === "win32" ? filePath.replace(/\\/g, "/").toLowerCase() : filePath;
+  while (
+    normalized.length > 1 &&
+    normalized.endsWith("/") &&
+    !(platform === "win32" && /^[a-z]:\/$/.test(normalized))
+  ) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
+function isFilesystemRootContainmentPath(
+  normalizedPath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (normalizedPath === "/") {
+    return true;
+  }
+  if (platform === "win32") {
+    return /^[a-z]:\/$/.test(normalizedPath) || /^\/\/[^/]+\/[^/]+$/.test(normalizedPath);
+  }
+  return false;
+}
+
+function isPathEqualOrInsideDir(
+  candidatePath: string,
+  excludedDirKey: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const cand = normalizeContainmentPath(candidatePath, platform);
+  return cand === excludedDirKey || cand.startsWith(`${excludedDirKey}/`);
 }
 
 function tryRealpath(filePath: string): string | undefined {
@@ -562,8 +605,95 @@ function isExecutableCandidate(candidatePath: string, platform: NodeJS.Platform)
   }
 }
 
+function buildUntrustedDiscoveryMatcher(options: {
+  workspaceDir?: string;
+  untrustedWorkspaceDirs?: readonly string[];
+  rejectedWorkspaceBin?: RejectedWorkspaceBinMatcher;
+  platform: NodeJS.Platform;
+}): RejectedWorkspaceBinMatcher {
+  const { platform, rejectedWorkspaceBin } = options;
+  const excludedDirKeys = new Set<string>();
+  const excludedDirStats: Stats[] = [];
+
+  const addExcludedDir = (rawDir: string | undefined) => {
+    if (!rawDir || !rawDir.trim()) {
+      return;
+    }
+    const resolvedDir = resolve(rawDir);
+    const resolvedKey = normalizeContainmentPath(resolvedDir, platform);
+    if (!isFilesystemRootContainmentPath(resolvedKey, platform)) {
+      excludedDirKeys.add(resolvedKey);
+      const lstat = tryLstat(resolvedDir);
+      if (lstat) {
+        excludedDirStats.push(lstat);
+      }
+    }
+    const realDir = tryRealpath(resolvedDir);
+    if (realDir) {
+      const realKey = normalizeContainmentPath(realDir, platform);
+      if (!isFilesystemRootContainmentPath(realKey, platform)) {
+        excludedDirKeys.add(realKey);
+        const realStat = tryLstat(realDir);
+        if (realStat) {
+          excludedDirStats.push(realStat);
+        }
+      }
+    }
+  };
+
+  // Always exclude process.cwd() and the workspace root(s) from automatic PATH discovery so
+  // absolute or symlink-aliased workspace entries (e.g. `$PWD/node_modules/.bin`) are never
+  // auto-executed without explicit `--tunnel-bin`.
+  try {
+    addExcludedDir(process.cwd());
+  } catch {
+    // process.cwd() can fail if cwd was unlinked; continue with explicit untrusted dirs.
+  }
+  addExcludedDir(options.workspaceDir);
+  for (const dir of options.untrustedWorkspaceDirs ?? []) {
+    addExcludedDir(dir);
+  }
+
+  const isInsideExcludedDir = (candidatePath: string): boolean => {
+    for (const dirKey of excludedDirKeys) {
+      if (isPathEqualOrInsideDir(candidatePath, dirKey, platform)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return {
+    matchesRawCandidate(rawPath: string): boolean {
+      return isInsideExcludedDir(rawPath);
+    },
+    matchesVisitedNode(nodePath: string, nodeLstat: Stats | undefined): boolean {
+      if (rejectedWorkspaceBin?.matchesVisitedNode(nodePath, nodeLstat)) {
+        return true;
+      }
+      if (isInsideExcludedDir(nodePath)) {
+        return true;
+      }
+      if (nodeLstat) {
+        for (const excludedStat of excludedDirStats) {
+          if (sameFileId(nodeLstat, excludedStat)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    },
+    matchesResolvedTarget(resolvedPath: string, finalStat: Stats): boolean {
+      if (rejectedWorkspaceBin?.matchesResolvedTarget(resolvedPath, finalStat)) {
+        return true;
+      }
+      return isInsideExcludedDir(resolvedPath);
+    },
+  };
+}
+
 function resolveCloudflaredBinaryOnPath(
-  rejectedWorkspaceBin?: RejectedWorkspaceBinMatcher,
+  matcher?: RejectedWorkspaceBinMatcher,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   const pathEnv = process.env.PATH ?? "";
@@ -573,7 +703,8 @@ function resolveCloudflaredBinaryOnPath(
     if (!dir) continue;
     const rawCandidate = buildRawAbsolutePathCandidate(dir, binName, platform);
     if (!rawCandidate) continue;
-    const walked = walkAbsolutePathCandidate(rawCandidate, platform, rejectedWorkspaceBin);
+    if (matcher?.matchesRawCandidate?.(rawCandidate)) continue;
+    const walked = walkAbsolutePathCandidate(rawCandidate, platform, matcher);
     if (
       walked.status === "ok" &&
       walked.resolvedPath &&
@@ -589,6 +720,7 @@ export function resolveCloudflaredBinary(
   options: {
     binaryPath?: string;
     workspaceDir?: string;
+    untrustedWorkspaceDirs?: readonly string[];
   } & WindowsCloudflaredValidationHooks = {},
 ): string | undefined {
   if (options.binaryPath) {
@@ -615,7 +747,13 @@ export function resolveCloudflaredBinary(
     }
   }
 
-  return resolveCloudflaredBinaryOnPath(rejectedWorkspaceBin, platform);
+  const discoveryMatcher = buildUntrustedDiscoveryMatcher({
+    workspaceDir: options.workspaceDir,
+    untrustedWorkspaceDirs: options.untrustedWorkspaceDirs,
+    rejectedWorkspaceBin,
+    platform,
+  });
+  return resolveCloudflaredBinaryOnPath(discoveryMatcher, platform);
 }
 
 export function getCloudflaredDownloadUrl(
@@ -1522,6 +1660,7 @@ export function ensureCloudflaredBinDirectory(
 export async function ensureCloudflaredBinary(
   options: {
     workspaceDir?: string;
+    untrustedWorkspaceDirs?: readonly string[];
     onLog?: (msg: string) => void;
     /** Optional custom fetch implementation (for deterministic synthetic tests). */
     fetchImpl?: typeof fetch;
@@ -1547,7 +1686,12 @@ export async function ensureCloudflaredBinary(
     );
   }
 
-  const existingOnPath = resolveCloudflaredBinaryOnPath(undefined, platform);
+  const discoveryMatcher = buildUntrustedDiscoveryMatcher({
+    workspaceDir: options.workspaceDir,
+    untrustedWorkspaceDirs: options.untrustedWorkspaceDirs,
+    platform,
+  });
+  const existingOnPath = resolveCloudflaredBinaryOnPath(discoveryMatcher, platform);
   if (existingOnPath) {
     return existingOnPath;
   }
@@ -2007,6 +2151,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       this.options.binaryPath ??
       resolveCloudflaredBinary({
         workspaceDir: this.options.workspaceDir,
+        untrustedWorkspaceDirs: this.options.untrustedWorkspaceDirs,
         platformOverride: this.options.platformOverride,
         windowsExecFileSync: this.options.windowsExecFileSync,
         inspectWindowsSecurityDescriptor: this.options.inspectWindowsSecurityDescriptor,

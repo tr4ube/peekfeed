@@ -9498,16 +9498,21 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     try {
       const trustedRoot = resolve(dir, "trusted-install-root");
       const untrustedCwd = resolve(dir, "untrusted-workspace");
+      const untrustedCwdAlias = resolve(dir, "untrusted-workspace-alias");
+      const externalSymlinkDir = resolve(dir, "external-symlink-dir");
       const relNodeBin = resolve(untrustedCwd, "node_modules", ".bin");
       const absGoodBinDir = resolve(dir, "abs-system-bin");
       mkdirSync(trustedRoot, { recursive: true, mode: 0o700 });
       mkdirSync(relNodeBin, { recursive: true, mode: 0o755 });
       mkdirSync(absGoodBinDir, { recursive: true, mode: 0o755 });
+      mkdirSync(externalSymlinkDir, { recursive: true, mode: 0o755 });
+      symlinkSync(untrustedCwd, untrustedCwdAlias);
 
       const markerFile = resolve(dir, "untrusted-executed.marker");
       const fakeRelBin = resolve(relNodeBin, "cloudflared");
       const fakeDotBin = resolve(untrustedCwd, "cloudflared");
       const absGoodBin = resolve(absGoodBinDir, "cloudflared");
+      symlinkSync(fakeRelBin, resolve(externalSymlinkDir, "cloudflared"));
 
       const fakeScript = [
         "#!/bin/sh",
@@ -9538,6 +9543,82 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(
         resolveCloudflaredBinary({ workspaceDir: trustedRoot, platformOverride: "win32" }),
       ).toBeUndefined();
+
+      // 3b. Astra re-review Finding 1: absolute `$PWD/node_modules/.bin`, symlink alias to workspace,
+      //     and external symlink pointing into the workspace MUST all be rejected during automatic
+      //     discovery (both from `cwd === untrustedCwd` and from another cwd via `untrustedWorkspaceDirs`),
+      //     falling through only to an independent binary outside the workspace.
+      const absAliasNodeBin = resolve(untrustedCwdAlias, "node_modules", ".bin");
+      process.env.PATH = `${relNodeBin}:${absAliasNodeBin}:${externalSymlinkDir}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: trustedRoot })).toBeUndefined();
+      process.env.PATH = `${relNodeBin}:${absAliasNodeBin}:${externalSymlinkDir}:${absGoodBinDir}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: trustedRoot })).toBe(absGoodBin);
+
+      // ensureCloudflaredBinary must also reject absolute `$PWD/node_modules/.bin` on PATH rather than reusing it.
+      process.env.PATH = `${relNodeBin}:${absAliasNodeBin}`;
+      let downloadAttempted = false;
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: trustedRoot,
+          downloadUrlOverride: "https://downloads.example.test/cloudflared",
+          fetchImpl: (async () => {
+            downloadAttempted = true;
+            return new Response("not found", { status: 404, statusText: "Not Found" });
+          }) as unknown as typeof fetch,
+        }),
+      ).rejects.toThrow(/Failed to download cloudflared/i);
+      expect(downloadAttempted).toBe(true);
+
+      // Even when invoked from a different cwd, passing `untrustedWorkspaceDirs: [untrustedCwd]`
+      // rejects absolute and symlink-aliased workspace PATH entries.
+      process.chdir(savedCwd);
+      process.env.PATH = `${relNodeBin}:${absAliasNodeBin}:${externalSymlinkDir}`;
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: trustedRoot,
+          untrustedWorkspaceDirs: [untrustedCwd],
+        }),
+      ).toBeUndefined();
+      process.env.PATH = `${relNodeBin}:${absAliasNodeBin}:${externalSymlinkDir}:${absGoodBinDir}`;
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: trustedRoot,
+          untrustedWorkspaceDirs: [untrustedCwd],
+        }),
+      ).toBe(absGoodBin);
+
+      // End-to-end CLI runShare from another cwd with `--workspace untrustedCwd` and absolute
+      // workspace PATH entry MUST fail closed and never execute the workspace fake binary.
+      process.env.PATH = `${relNodeBin}:${absAliasNodeBin}:${externalSymlinkDir}`;
+      await expect(
+        runShare(
+          {
+            demo: true,
+            workspace: untrustedCwd,
+            tunnel: "cloudflare",
+            json: true,
+          },
+          { tunnelWorkspaceDir: trustedRoot },
+        ),
+      ).rejects.toThrow(/cloudflared not found/i);
+      expect(existsSync(markerFile)).toBe(false);
+
+      // End-to-end CLI runShare from `cwd === untrustedCwd` with absolute `$PWD/node_modules/.bin`
+      // first on PATH and NO `--tunnel-bin` MUST also fail closed without executing the workspace binary.
+      process.chdir(untrustedCwd);
+      process.env.PATH = `${relNodeBin}:${absAliasNodeBin}:${externalSymlinkDir}`;
+      await expect(
+        runShare(
+          {
+            demo: true,
+            workspace: untrustedCwd,
+            tunnel: "cloudflare",
+            json: true,
+          },
+          { tunnelWorkspaceDir: trustedRoot },
+        ),
+      ).rejects.toThrow(/cloudflared not found/i);
+      expect(existsSync(markerFile)).toBe(false);
 
       // 4. End-to-end CLI runShare from untrusted cwd with relative PATH entries and NO --tunnel-bin:
       //    must fail with "cloudflared not found" and MUST NOT execute the workspace fake binary.

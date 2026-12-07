@@ -808,12 +808,19 @@ export async function runShare(
         inFlightTunnelStart = undefined;
       }
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
-      // Never auto-execute cloudflared from an untrusted target --workspace directory.
+      // Never auto-execute cloudflared from an untrusted target --workspace directory or cwd.
+      const untrustedWorkspaceDirs = boundWorkspaceDir
+        ? [workspaceDir, boundWorkspaceDir]
+        : [workspaceDir];
       if (!explicitTunnelBin && !internalDeps?.cloudflareTunnelOptions?.binaryPath) {
-        const existingBinary = resolveCloudflaredBinary({ workspaceDir: tunnelWorkspaceDir });
+        const existingBinary = resolveCloudflaredBinary({
+          workspaceDir: tunnelWorkspaceDir,
+          untrustedWorkspaceDirs,
+        });
         if (!existingBinary && installTunnel && !shuttingDown) {
           await ensureCloudflaredBinary({
             workspaceDir: tunnelWorkspaceDir,
+            untrustedWorkspaceDirs,
             onLog: (m) => console.error(sanitizeTerminalText(m)),
           });
         }
@@ -823,6 +830,7 @@ export async function runShare(
           ...internalDeps?.cloudflareTunnelOptions,
           ...(explicitTunnelBin ? { binaryPath: explicitTunnelBin } : {}),
           workspaceDir: tunnelWorkspaceDir,
+          untrustedWorkspaceDirs,
           expectedLocalPort: guestStarted.port,
         });
         const tunnelStartPromise = adapter.start({
@@ -1299,6 +1307,7 @@ export async function runPicker(
   const startupTunnelBinary = resolveCloudflaredBinary({
     binaryPath: explicitTunnelBin,
     workspaceDir: tunnelWorkspaceDir,
+    untrustedWorkspaceDirs: [workspaceDir],
   });
 
   // Re-entry path (Host UX v3 §4): if a live launcher daemon already owns this workspace,

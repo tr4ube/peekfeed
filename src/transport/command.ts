@@ -1,5 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { constants as osConstants } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import {
@@ -10,7 +13,210 @@ import {
 
 export { TunnelTerminationError };
 
-const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>)\]]*)?/i;
+const GENERIC_HTTPS_TOKEN_RE =
+  /https:\/\/(?:\[[0-9a-f:.]+\]|[^\s"'<>)\]]+)[^\s"'<>)\]]*/gi;
+const URL_TERMINATOR_CHAR_RE = /^[\s"'<>)\]]/;
+const EMPTY_PORT_AUTHORITY_RE = /^https:\/\/(?:\[[0-9a-f:.]+\]|[^/:?#]+):(?=[/?#]|$)/i;
+const VALID_PUBLIC_HOSTNAME_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i;
+
+function isValidGenericHttpsUrl(candidate: string): boolean {
+  if (EMPTY_PORT_AUTHORITY_RE.test(candidate)) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") {
+    return false;
+  }
+  const host = parsed.hostname;
+  if (!host) {
+    return false;
+  }
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return true;
+  }
+  return VALID_PUBLIC_HOSTNAME_RE.test(host);
+}
+
+function normalizeExtractedHttpsUrl(rawToken: string): string {
+  if (!rawToken.includes("?") && !rawToken.includes("#")) {
+    return rawToken.replace(/\/+$/, "");
+  }
+  return rawToken;
+}
+
+/**
+ * Scans `scanWindow` for a complete `https://` URL token bounded immediately by a delimiter
+ * (`[\s"'<>)\]]`) or stream EOF, validates it with `new URL(...)`, and preserves explicit
+ * `:port`, IPv6 literals, path, and `?query` components.
+ *
+ * @internal Exported for deterministic unit testing.
+ */
+export function extractGenericHttpsUrl(
+  scanWindow: string,
+  streamEnded: boolean,
+): string | undefined {
+  GENERIC_HTTPS_TOKEN_RE.lastIndex = 0;
+  for (const match of scanWindow.matchAll(GENERIC_HTTPS_TOKEN_RE)) {
+    const rawToken = match[0];
+    const index = match.index;
+    if (!rawToken || index === undefined) continue;
+    const matchEnd = index + rawToken.length;
+    const hasImmediateDelimiter =
+      matchEnd < scanWindow.length && URL_TERMINATOR_CHAR_RE.test(scanWindow[matchEnd]!);
+    if (!hasImmediateDelimiter && !streamEnded) {
+      continue;
+    }
+    if (!isValidGenericHttpsUrl(rawToken)) {
+      continue;
+    }
+    return normalizeExtractedHttpsUrl(rawToken);
+  }
+  return undefined;
+}
+
+function signalToPosixExitCode(signal: NodeJS.Signals | null | undefined): number | null {
+  if (!signal) {
+    return null;
+  }
+  const sigNum = (osConstants.signals as Record<string, number | undefined>)[signal];
+  return typeof sigNum === "number" ? 128 + sigNum : null;
+}
+
+function formatEarlyExitMessage(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  logs: string,
+  explicitExitCode?: number | null,
+): string {
+  if (signal) {
+    const derivedCode = explicitExitCode ?? signalToPosixExitCode(signal);
+    const codeSuffix = derivedCode !== null ? `, code=${derivedCode}` : "";
+    return `Tunnel command exited early (signal=${signal}${codeSuffix}). Output:\n${logs}`;
+  }
+  return `Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`;
+}
+
+export interface PosixGroupInspection {
+  /** PIDs in `pgid` in a live (non-zombie, non-dead) state. */
+  livePids: number[];
+  /** PIDs in `pgid` in zombie (`Z`) or dead (`X`/`x`) state. */
+  zombiePids: number[];
+  /** True when the process table could be inspected cleanly. */
+  inspected: boolean;
+}
+
+/** @internal Exported for deterministic unit testing of Linux `/proc/<pid>/stat` parsing. */
+export function parseLinuxProcStat(
+  statContent: string,
+): { state: string; pgrp: number } | undefined {
+  const rp = statContent.lastIndexOf(")");
+  if (rp < 0 || statContent[rp + 1] !== " ") {
+    return undefined;
+  }
+  const fields = statContent.slice(rp + 2).split(" ");
+  if (fields.length < 3) {
+    return undefined;
+  }
+  const state = fields[0]!;
+  const pgrp = Number(fields[2]);
+  if (!state || !Number.isInteger(pgrp) || pgrp <= 0) {
+    return undefined;
+  }
+  return { state, pgrp };
+}
+
+/** @internal Exported for deterministic unit testing of BSD/macOS `ps` output parsing. */
+export function parsePsOutputForGroup(
+  stdout: string,
+  pgid: number,
+  excludePids?: ReadonlySet<number>,
+): PosixGroupInspection {
+  const livePids: number[] = [];
+  const zombiePids: number[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length < 3) continue;
+    const pid = Number(parts[0]);
+    const pgrp = Number(parts[1]);
+    const stat = parts[2]!;
+    if (!Number.isInteger(pid) || pgrp !== pgid || excludePids?.has(pid)) {
+      continue;
+    }
+    if (stat.startsWith("Z") || stat.startsWith("X") || stat.startsWith("x")) {
+      zombiePids.push(pid);
+    } else {
+      livePids.push(pid);
+    }
+  }
+  return { livePids, zombiePids, inspected: true };
+}
+
+/**
+ * Inspects a POSIX process group to distinguish live members from zombie (`Z`) / dead (`X`)
+ * entries so an unreaped zombie under a non-reaping PID 1 does not make cleanup fail permanently.
+ *
+ * @internal Exported for deterministic unit testing.
+ */
+export function inspectPosixProcessGroup(
+  pgid: number,
+  options: { procRoot?: string; excludePids?: ReadonlySet<number> } = {},
+): PosixGroupInspection {
+  const procRoot = options.procRoot;
+  const useProc = procRoot !== undefined || existsSync("/proc/self/stat");
+  if (useProc) {
+    const root = procRoot ?? "/proc";
+    try {
+      const entries = readdirSync(root);
+      const livePids: number[] = [];
+      const zombiePids: number[] = [];
+      for (const entry of entries) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number(entry);
+        if (options.excludePids?.has(pid)) continue;
+        try {
+          const parsed = parseLinuxProcStat(readFileSync(join(root, entry, "stat"), "utf8"));
+          if (!parsed || parsed.pgrp !== pgid) continue;
+          if (parsed.state === "Z" || parsed.state === "X" || parsed.state === "x") {
+            zombiePids.push(pid);
+          } else {
+            livePids.push(pid);
+          }
+        } catch {
+          // Process exited between readdir and stat read.
+        }
+      }
+      return { livePids, zombiePids, inspected: true };
+    } catch {
+      return { livePids: [], zombiePids: [], inspected: false };
+    }
+  }
+
+  try {
+    const psPath = existsSync("/bin/ps") ? "/bin/ps" : "ps";
+    const res = spawnSync(psPath, ["-o", "pid=,pgid=,stat=", "-ax"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (res.error || res.status !== 0 || typeof res.stdout !== "string") {
+      return { livePids: [], zombiePids: [], inspected: false };
+    }
+    const excluded = new Set<number>(options.excludePids ?? []);
+    if (typeof res.pid === "number") {
+      excluded.add(res.pid);
+    }
+    return parsePsOutputForGroup(res.stdout, pgid, excluded);
+  } catch {
+    return { livePids: [], zombiePids: [], inspected: false };
+  }
+}
 
 export interface WindowsJobTerminationResult {
   terminated: boolean;
@@ -65,6 +271,8 @@ export interface CommandTunnelOptions {
   termGraceMs?: number;
   /** Optional post-SIGKILL wait window (ms) before failing teardown. */
   killWaitMs?: number;
+  /** @internal Optional synthetic `/proc` root override for deterministic POSIX zombie/group tests. */
+  posixProcRoot?: string;
 }
 
 const IS_WINDOWS = process.platform === "win32";
@@ -76,46 +284,96 @@ const WINDOWS_JOB_CMD_ENV_VAR = "PEEKFEED_TUNNEL_COMMAND";
 const WINDOWS_JOB_CMD_EXE_ENV_VAR = "PEEKFEED_TUNNEL_CMD_EXE";
 const WINDOWS_JOB_TOKEN_ENV_VAR = "PEEKFEED_JOB_TOKEN";
 const POSIX_SUPERVISOR_CMD_ENV_VAR = "PEEKFEED_POSIX_TUNNEL_COMMAND";
+const POSIX_SUPERVISOR_PROC_ROOT_ENV_VAR = "PEEKFEED_POSIX_PROC_ROOT";
+
+export interface PosixSupervisorExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  exitCode: number | null;
+  hasLiveMembers: boolean;
+}
+
+export interface PosixSupervisorTerminationResult {
+  terminated: boolean;
+  error?: Error;
+}
+
+export interface PosixSupervisorController {
+  /** Sends explicit SHUTDOWN to the pinned POSIX supervisor and waits for confirmed group-empty ack. */
+  shutdown(options?: {
+    termGraceMs?: number;
+    killWaitMs?: number;
+  }): Promise<PosixSupervisorTerminationResult>;
+  /** Returns true once the supervisor confirmed the process group is empty and retired. */
+  isGroupGone(): boolean;
+  /** Subscribe to wrapper child exit info (preserving exact signal name and POSIX exit code). */
+  onChildExit(listener: (info: PosixSupervisorExitInfo) => void): () => void;
+  /** Subscribe to supervisor child spawn error (e.g. `/bin/sh` failed to spawn). */
+  onSpawnError(listener: (err: Error) => void): () => void;
+}
+
+export interface PosixSupervisedSpawnResult {
+  child: ChildProcess;
+  supervisor: PosixSupervisorController;
+  controlStream?: NodeJS.ReadableStream | null;
+}
 
 const POSIX_SUPERVISOR_SCRIPT = [
   "const { spawn, spawnSync } = require('node:child_process');",
   "const fs = require('node:fs');",
+  "const os = require('node:os');",
   `const cmd = process.env.${POSIX_SUPERVISOR_CMD_ENV_VAR} ?? '';`,
   `delete process.env.${POSIX_SUPERVISOR_CMD_ENV_VAR};`,
+  `const customProcRoot = process.env.${POSIX_SUPERVISOR_PROC_ROOT_ENV_VAR} || '';`,
+  `delete process.env.${POSIX_SUPERVISOR_PROC_ROOT_ENV_VAR};`,
   "const pgid = process.pid;",
   "const shellPath = process.platform === 'android' ? '/system/bin/sh' : '/bin/sh';",
   "const psPath = fs.existsSync('/bin/ps') ? '/bin/ps' : 'ps';",
-  "let shuttingDown = false;",
   "let parentGone = false;",
   "let childExited = false;",
-  "let childExitCode = 0;",
-  "let pollTimer = null;",
-  "let pollIntervalMs = 0;",
-  "function hasOtherGroupMembers() {",
-  "  try {",
-  "    if (fs.existsSync('/proc/self/stat')) {",
-  "      for (const entry of fs.readdirSync('/proc')) {",
+  "let shutdownInProgress = false;",
+  "let activeCheck = null;",
+  "function sendControl(payload) {",
+  "  try { fs.writeSync(3, JSON.stringify(payload) + '\\n'); } catch {}",
+  "}",
+  "function inspectLiveOtherMembers() {",
+  "  const useProc = Boolean(customProcRoot) || fs.existsSync('/proc/self/stat');",
+  "  if (useProc) {",
+  "    const root = customProcRoot || '/proc';",
+  "    try {",
+  "      const livePids = [];",
+  "      for (const entry of fs.readdirSync(root)) {",
   "        if (!/^\\d+$/.test(entry)) continue;",
   "        const pid = Number(entry);",
   "        if (pid === pgid) continue;",
   "        try {",
-  "          const stat = fs.readFileSync('/proc/' + entry + '/stat', 'utf8');",
+  "          const stat = fs.readFileSync(root + '/' + entry + '/stat', 'utf8');",
   "          const rp = stat.lastIndexOf(')');",
-  "          if (rp < 0) continue;",
+  "          if (rp < 0 || stat[rp + 1] !== ' ') continue;",
   "          const fields = stat.slice(rp + 2).split(' ');",
-  "          if (Number(fields[2]) === pgid && fields[0] !== 'X') return true;",
+  "          if (fields.length < 3) continue;",
+  "          const state = fields[0];",
+  "          const pgrp = Number(fields[2]);",
+  "          if (pgrp === pgid && state !== 'Z' && state !== 'X' && state !== 'x') {",
+  "            livePids.push(pid);",
+  "          }",
   "        } catch {}",
   "      }",
-  "      return false;",
+  "      return { inspected: true, livePids };",
+  "    } catch {",
+  "      return { inspected: false, livePids: [] };",
   "    }",
-  "  } catch {}",
+  "  }",
   "  try {",
   "    const res = spawnSync(psPath, ['-o', 'pid=,pgid=,stat=', '-ax'], {",
   "      encoding: 'utf8',",
   "      stdio: ['ignore', 'pipe', 'ignore'],",
   "    });",
-  "    if (res.error || res.status !== 0 || typeof res.stdout !== 'string') return true;",
+  "    if (res.error || res.status !== 0 || typeof res.stdout !== 'string') {",
+  "      return { inspected: false, livePids: [] };",
+  "    }",
   "    const psPid = res.pid;",
+  "    const livePids = [];",
   "    for (const rawLine of res.stdout.split(/\\r?\\n/)) {",
   "      const line = rawLine.trim();",
   "      if (!line) continue;",
@@ -123,99 +381,465 @@ const POSIX_SUPERVISOR_SCRIPT = [
   "      if (parts.length < 3) continue;",
   "      const pid = Number(parts[0]);",
   "      const pgrp = Number(parts[1]);",
-  "      if (pgrp === pgid && pid !== pgid && pid !== psPid) return true;",
+  "      const stat = parts[2];",
+  "      if (pgrp === pgid && pid !== pgid && pid !== psPid && !stat.startsWith('Z') && !stat.startsWith('X') && !stat.startsWith('x')) {",
+  "        livePids.push(pid);",
+  "      }",
   "    }",
-  "    return false;",
+  "    return { inspected: true, livePids };",
   "  } catch {",
-  "    return true;",
+  "    return { inspected: false, livePids: [] };",
   "  }",
   "}",
-  "function schedulePoll() {",
-  "  const desired = shuttingDown ? 20 : 100;",
-  "  if (pollTimer && pollIntervalMs === desired) return;",
-  "  if (pollTimer) clearInterval(pollTimer);",
-  "  pollIntervalMs = desired;",
-  "  pollTimer = setInterval(checkDone, desired);",
+  "function isGroupConfirmedEmpty() {",
+  "  if (!childExited) return false;",
+  "  const info = inspectLiveOtherMembers();",
+  "  return info.inspected && info.livePids.length === 0;",
   "}",
-  "function checkDone() {",
-  "  if (!childExited) return;",
-  "  if (!hasOtherGroupMembers()) {",
-  "    if (pollTimer) clearInterval(pollTimer);",
-  "    process.exit(shuttingDown ? 0 : childExitCode);",
+  "function killLiveMembersOnce() {",
+  "  if (!childExited && childProc && childProc.pid) {",
+  "    try { process.kill(childProc.pid, 'SIGKILL'); } catch {}",
   "  }",
-  "  schedulePoll();",
+  "  const info = inspectLiveOtherMembers();",
+  "  if (info.inspected) {",
+  "    for (const p of info.livePids) {",
+  "      try { process.kill(p, 'SIGKILL'); } catch {}",
+  "    }",
+  "  }",
+  "}",
+  "function beginShutdown(termGraceMs, killWaitMs, fromParentGone) {",
+  "  if (shutdownInProgress) return;",
+  "  shutdownInProgress = true;",
+  "  if (isGroupConfirmedEmpty()) {",
+  "    sendControl({ type: 'group_gone' });",
+  "    process.exit(0);",
+  "  }",
+  "  try { process.kill(-pgid, 'SIGTERM'); } catch {}",
+  "  const termDeadline = Date.now() + Math.max(0, termGraceMs);",
+  "  let termTimer = null;",
+  "  let killTimer = null;",
+  "  const finishGone = () => {",
+  "    if (termTimer) { clearInterval(termTimer); termTimer = null; }",
+  "    if (killTimer) { clearInterval(killTimer); killTimer = null; }",
+  "    activeCheck = null;",
+  "    sendControl({ type: 'group_gone' });",
+  "    process.exit(0);",
+  "  };",
+  "  const startKillPhase = () => {",
+  "    if (termTimer) { clearInterval(termTimer); termTimer = null; }",
+  "    if (fromParentGone || parentGone) {",
+  "      try { process.kill(-pgid, 'SIGKILL'); } catch {}",
+  "      process.exit(1);",
+  "    }",
+  "    killLiveMembersOnce();",
+  "    const killDeadline = Date.now() + Math.max(0, killWaitMs);",
+  "    const tickKill = () => {",
+  "      if (isGroupConfirmedEmpty()) {",
+  "        finishGone();",
+  "        return;",
+  "      }",
+  "      if (Date.now() >= killDeadline) {",
+  "        if (killTimer) { clearInterval(killTimer); killTimer = null; }",
+  "        activeCheck = null;",
+  "        shutdownInProgress = false;",
+  "        const info = inspectLiveOtherMembers();",
+  "        const reason = !childExited ? 'child process survived SIGKILL' : (!info.inspected ? 'failed to inspect process group' : 'process group members survived SIGKILL');",
+  "        sendControl({ type: 'shutdown_failed', reason });",
+  "        if (parentGone) {",
+  "          try { process.kill(-pgid, 'SIGKILL'); } catch {}",
+  "          process.exit(1);",
+  "        }",
+  "        return;",
+  "      }",
+  "      killLiveMembersOnce();",
+  "    };",
+  "    activeCheck = tickKill;",
+  "    killTimer = setInterval(tickKill, 20);",
+  "  };",
+  "  const tickTerm = () => {",
+  "    if (isGroupConfirmedEmpty()) {",
+  "      finishGone();",
+  "      return;",
+  "    }",
+  "    if (Date.now() >= termDeadline) {",
+  "      startKillPhase();",
+  "    }",
+  "  };",
+  "  activeCheck = tickTerm;",
+  "  termTimer = setInterval(tickTerm, 20);",
   "}",
   "// Catch SIGTERM (not SIG_IGN, so exec resets SIGTERM to SIG_DFL in the tunnel shell and workers).",
-  "// Keeping the supervisor alive while any descendant survives preserves PGID ownership so the",
-  "// parent can safely escalate SIGTERM -> SIGKILL against -pgid without PID/PGID recycling risk.",
-  "process.on('SIGTERM', () => {",
-  "  shuttingDown = true;",
-  "  checkDone();",
+  "// Keep the supervisor pinned as PGID leader until an explicit SHUTDOWN command or parent EOF.",
+  "process.on('SIGTERM', () => {});",
+  "let childProc = null;",
+  "try {",
+  "  childProc = spawn(shellPath, ['-c', cmd], { stdio: ['ignore', 'inherit', 'inherit'] });",
+  "} catch (err) {",
+  "  childExited = true;",
+  "  sendControl({ type: 'spawn_error', message: err && err.message ? String(err.message) : String(err) });",
+  "}",
+  "// Immediately release the supervisor's copies of stdout (fd 1) and stderr (fd 2) so ONLY the",
+  "// tunnel child owns the pipe write ends and closing stdout/stderr propagates EOF immediately.",
+  "try { fs.closeSync(1); } catch {}",
+  "try { fs.closeSync(2); } catch {}",
+  "try { fs.openSync('/dev/null', 'w'); } catch {}",
+  "try { fs.openSync('/dev/null', 'w'); } catch {}",
+  "if (childProc) {",
+  "  childProc.once('error', (err) => {",
+  "    childExited = true;",
+  "    sendControl({ type: 'spawn_error', message: err && err.message ? String(err.message) : String(err) });",
+  "    if (activeCheck) activeCheck();",
+  "  });",
+  "  childProc.once('exit', (code, signal) => {",
+  "    childExited = true;",
+  "    const sigNum = signal && os.constants && os.constants.signals ? os.constants.signals[signal] : undefined;",
+  "    const exitCode = code !== null ? code : (typeof sigNum === 'number' ? 128 + sigNum : null);",
+  "    const info = inspectLiveOtherMembers();",
+  "    const hasLiveMembers = !info.inspected || info.livePids.length > 0;",
+  "    sendControl({",
+  "      type: 'child_exit',",
+  "      code: code !== null ? code : null,",
+  "      signal: signal || null,",
+  "      exitCode,",
+  "      hasLiveMembers,",
+  "    });",
+  "    if (activeCheck) activeCheck();",
+  "  });",
+  "}",
+  "let stdinBuf = '';",
+  "process.stdin.setEncoding('utf8');",
+  "process.stdin.on('data', (chunk) => {",
+  "  stdinBuf += chunk;",
+  "  let nl;",
+  "  while ((nl = stdinBuf.indexOf('\\n')) !== -1) {",
+  "    const line = stdinBuf.slice(0, nl).trim();",
+  "    stdinBuf = stdinBuf.slice(nl + 1);",
+  "    const m = /^SHUTDOWN(?::(\\d+):(\\d+))?$/.exec(line);",
+  "    if (m) {",
+  "      const tg = m[1] !== undefined ? Number(m[1]) : 2000;",
+  "      const kw = m[2] !== undefined ? Number(m[2]) : 1000;",
+  "      beginShutdown(tg, kw, false);",
+  "    }",
+  "  }",
   "});",
   "function onParentGone() {",
   "  if (parentGone) return;",
   "  parentGone = true;",
-  "  shuttingDown = true;",
-  "  try { process.kill(-pgid, 'SIGTERM'); } catch {}",
-  "  setTimeout(() => {",
-  "    if (!childExited || hasOtherGroupMembers()) {",
-  "      try { process.kill(-pgid, 'SIGKILL'); } catch {}",
-  "    }",
-  "    process.exit(1);",
-  "  }, 1500).unref();",
-  "  checkDone();",
+  "  if (!shutdownInProgress) {",
+  "    beginShutdown(1500, 500, true);",
+  "  }",
   "}",
-  "process.stdin.resume();",
   "process.stdin.on('end', onParentGone);",
   "process.stdin.on('close', onParentGone);",
-  "if (shuttingDown || parentGone) process.exit(0);",
-  "const childProc = spawn(shellPath, ['-c', cmd], { stdio: ['ignore', 'inherit', 'inherit'] });",
-  "childProc.once('error', () => {",
-  "  childExited = true;",
-  "  childExitCode = 127;",
-  "  checkDone();",
-  "});",
-  "childProc.once('exit', (code, signal) => {",
-  "  childExited = true;",
-  "  childExitCode = code !== null ? code : (signal ? 128 : 0);",
-  "  checkDone();",
-  "});",
-  "if (shuttingDown || parentGone) {",
-  "  try { process.kill(-pgid, 'SIGTERM'); } catch {}",
-  "}",
+  "process.stdin.resume();",
 ].join("\n");
 
 /**
  * Spawns a POSIX tunnel shell command under a lightweight detached process-group supervisor.
- * Because the supervisor remains alive as the process-group leader (`pid === pgid`) until both
- * the wrapper shell and every descendant in the process group have exited, the OS cannot recycle
- * the PGID while a background worker survives, allowing `close()` to safely escalate
- * `SIGTERM` -> `SIGKILL` against `-pgid`.
+ *
+ * - Immediately closes the supervisor's inherited stdout/stderr descriptors after spawning
+ *   `/bin/sh`, so child stdout/stderr EOF propagates to the parent without masking.
+ * - Keeps the supervisor pinned as process-group leader (`pid === pgid`) for the entire handle
+ *   lifetime (never auto-exiting on a `/proc` race during worker handoffs).
+ * - Uses a dedicated control channel (stdin + fd 3) to report child exit diagnostics (including
+ *   exact signal names and `128 + signum` codes) and to perform an explicit `SHUTDOWN` ->
+ *   `group_gone` handshake that ignores dead/zombie (`Z`) entries in non-reaping containers.
  */
 export function spawnPosixSupervisedCommand(
   command: string,
-  options: { spawnImpl?: typeof spawn; env?: NodeJS.ProcessEnv } = {},
-): ChildProcess {
+  options: {
+    spawnImpl?: typeof spawn;
+    env?: NodeJS.ProcessEnv;
+    procRoot?: string;
+    processKillImpl?: typeof process.kill;
+  } = {},
+): PosixSupervisedSpawnResult {
   if (command.includes("\0")) {
     throw new Error("Tunnel command must not contain NUL bytes");
   }
   const spawnFn = options.spawnImpl ?? spawn;
-  const env = options.env ?? process.env;
-  const supervisor = spawnFn(process.execPath, ["-e", POSIX_SUPERVISOR_SCRIPT], {
+  const killProcess = options.processKillImpl ?? process.kill;
+  const childEnv: NodeJS.ProcessEnv = {
+    ...(options.env ?? process.env),
+    [POSIX_SUPERVISOR_CMD_ENV_VAR]: command,
+  };
+  if (options.procRoot !== undefined) {
+    childEnv[POSIX_SUPERVISOR_PROC_ROOT_ENV_VAR] = options.procRoot;
+  } else {
+    delete childEnv[POSIX_SUPERVISOR_PROC_ROOT_ENV_VAR];
+  }
+
+  const child = spawnFn(process.execPath, ["-e", POSIX_SUPERVISOR_SCRIPT], {
     detached: true,
     windowsHide: true,
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...env,
-      [POSIX_SUPERVISOR_CMD_ENV_VAR]: command,
-    },
+    stdio: ["pipe", "pipe", "pipe", "pipe"],
+    env: childEnv,
   });
-  if (supervisor.stdin && typeof supervisor.stdin.on === "function") {
-    supervisor.stdin.on("error", () => {
+
+  if (child.stdin && typeof child.stdin.on === "function") {
+    child.stdin.on("error", () => {
       // Ignore EPIPE when supervisor exits before stdin is destroyed.
     });
   }
-  return supervisor;
+
+  const controlStream = (child.stdio?.[3] as NodeJS.ReadableStream | null | undefined) ?? null;
+  let groupGone = false;
+  let supervisorExited = child.exitCode !== null || Boolean(child.signalCode);
+  let lastChildExit: PosixSupervisorExitInfo | undefined;
+  let lastSpawnError: Error | undefined;
+  let lastControlError: Error | undefined;
+  const childExitListeners = new Set<(info: PosixSupervisorExitInfo) => void>();
+  const spawnErrorListeners = new Set<(err: Error) => void>();
+
+  interface PendingShutdownWaiter {
+    resolve: (res: PosixSupervisorTerminationResult) => void;
+    onControlEnded: () => void;
+  }
+  const pendingShutdownWaiters: PendingShutdownWaiter[] = [];
+
+  const settleWaiters = (res: PosixSupervisorTerminationResult) => {
+    while (pendingShutdownWaiters.length > 0) {
+      const w = pendingShutdownWaiters.shift()!;
+      w.resolve(res);
+    }
+  };
+
+  const handleControlLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (msg.type === "child_exit") {
+      const info: PosixSupervisorExitInfo = {
+        code: typeof msg.code === "number" ? msg.code : null,
+        signal: typeof msg.signal === "string" ? (msg.signal as NodeJS.Signals) : null,
+        exitCode: typeof msg.exitCode === "number" ? msg.exitCode : null,
+        hasLiveMembers: msg.hasLiveMembers === true,
+      };
+      lastChildExit = info;
+      for (const listener of childExitListeners) {
+        listener(info);
+      }
+    } else if (msg.type === "spawn_error") {
+      const err = new Error(
+        typeof msg.message === "string" && msg.message.length > 0
+          ? msg.message
+          : "POSIX tunnel supervisor failed to spawn shell",
+      );
+      lastSpawnError = err;
+      for (const listener of spawnErrorListeners) {
+        listener(err);
+      }
+    } else if (msg.type === "group_gone") {
+      groupGone = true;
+      void waitForExit(child, 500).then(() => {
+        settleWaiters({ terminated: true });
+      });
+    } else if (msg.type === "shutdown_failed") {
+      const err = new Error(
+        typeof msg.reason === "string" && msg.reason.length > 0
+          ? msg.reason
+          : "POSIX supervisor could not confirm process group termination",
+      );
+      lastControlError = err;
+      settleWaiters({ terminated: false, error: err });
+    }
+  };
+
+  if (controlStream) {
+    const decoder = new StringDecoder("utf8");
+    let ctrlBuf = "";
+    const flushControl = (text: string, ended: boolean) => {
+      if (text.length > 0) {
+        ctrlBuf += text;
+        let nl: number;
+        while ((nl = ctrlBuf.indexOf("\n")) !== -1) {
+          const line = ctrlBuf.slice(0, nl);
+          ctrlBuf = ctrlBuf.slice(nl + 1);
+          handleControlLine(line);
+        }
+      }
+      if (ended) {
+        if (ctrlBuf.trim().length > 0) {
+          handleControlLine(ctrlBuf);
+          ctrlBuf = "";
+        }
+        for (const waiter of [...pendingShutdownWaiters]) {
+          waiter.onControlEnded();
+        }
+      }
+    };
+    controlStream.on("data", (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+      flushControl(text, false);
+    });
+    controlStream.once("end", () => {
+      flushControl(decoder.end(), true);
+    });
+    controlStream.once("close", () => {
+      flushControl(decoder.end(), true);
+    });
+    controlStream.on("error", () => {
+      flushControl("", true);
+    });
+  }
+
+  child.once("exit", () => {
+    supervisorExited = true;
+    if (!groupGone) {
+      for (const waiter of [...pendingShutdownWaiters]) {
+        waiter.onControlEnded();
+      }
+    }
+  });
+
+  const supervisor: PosixSupervisorController = {
+    isGroupGone: () => groupGone,
+    onChildExit(listener) {
+      childExitListeners.add(listener);
+      if (lastChildExit) {
+        listener(lastChildExit);
+      }
+      return () => {
+        childExitListeners.delete(listener);
+      };
+    },
+    onSpawnError(listener) {
+      spawnErrorListeners.add(listener);
+      if (lastSpawnError) {
+        listener(lastSpawnError);
+      }
+      return () => {
+        spawnErrorListeners.delete(listener);
+      };
+    },
+    async shutdown(shutdownOpts = {}): Promise<PosixSupervisorTerminationResult> {
+      if (groupGone) {
+        return { terminated: true };
+      }
+      const termGraceMs = Math.max(0, Math.floor(shutdownOpts.termGraceMs ?? TERM_GRACE_MS));
+      const killWaitMs = Math.max(0, Math.floor(shutdownOpts.killWaitMs ?? KILL_WAIT_MS));
+      const pid = child.pid;
+      const canSignalPid =
+        pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+
+      const fallbackCheckOrEscalate = async (
+        reason: string,
+      ): Promise<PosixSupervisorTerminationResult> => {
+        if (groupGone) {
+          return { terminated: true };
+        }
+        if (supervisorExited) {
+          if (!canSignalPid || !isGroupAlive(pid, killProcess, options.procRoot)) {
+            groupGone = true;
+            return { terminated: true };
+          }
+          return {
+            terminated: false,
+            error:
+              lastControlError ??
+              new Error(
+                `Cannot safely terminate POSIX tunnel process group (pgid=${pid}): supervisor exited before confirming cleanup`,
+              ),
+          };
+        }
+        // Supervisor is still alive (so we still own -pgid): force SIGKILL escalation as a last resort.
+        if (canSignalPid) {
+          const killRes = sendGroupSignal(pid, "SIGKILL", killProcess);
+          if (killRes.esrch) {
+            groupGone = true;
+            await waitForExit(child, 500);
+            return { terminated: true };
+          }
+          if (!killRes.error) {
+            const gone = await waitForGroupGone(
+              pid,
+              killWaitMs,
+              killProcess,
+              () => groupGone,
+              options.procRoot,
+            );
+            if (gone) {
+              groupGone = true;
+              await waitForExit(child, 500);
+              return { terminated: true };
+            }
+          }
+        }
+        return {
+          terminated: false,
+          error: lastControlError ?? new Error(reason),
+        };
+      };
+
+      if (supervisorExited || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+        return fallbackCheckOrEscalate("POSIX supervisor control pipe unavailable");
+      }
+
+      const overallTimeoutMs = Math.max(1000, termGraceMs + killWaitMs + 500);
+      const handshakeResult = await new Promise<PosixSupervisorTerminationResult>((resolveDone) => {
+        let done = false;
+        let endDrainTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const finish = (res: PosixSupervisorTerminationResult) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (endDrainTimer !== undefined) {
+            clearTimeout(endDrainTimer);
+          }
+          const idx = pendingShutdownWaiters.indexOf(waiter);
+          if (idx >= 0) pendingShutdownWaiters.splice(idx, 1);
+          resolveDone(res);
+        };
+
+        const waiter: PendingShutdownWaiter = {
+          resolve: finish,
+          onControlEnded() {
+            if (done || groupGone) return;
+            if (endDrainTimer === undefined) {
+              endDrainTimer = setTimeout(() => {
+                void fallbackCheckOrEscalate("POSIX supervisor control channel closed").then(
+                  finish,
+                );
+              }, 50);
+            }
+          },
+        };
+
+        const timer = setTimeout(() => {
+          void fallbackCheckOrEscalate(
+            `Timed out after ${overallTimeoutMs}ms waiting for POSIX supervisor shutdown`,
+          ).then(finish);
+        }, overallTimeoutMs);
+
+        pendingShutdownWaiters.push(waiter);
+        try {
+          child.stdin!.write(`SHUTDOWN:${termGraceMs}:${killWaitMs}\n`, (writeErr) => {
+            if (writeErr && !groupGone) {
+              waiter.onControlEnded();
+            }
+          });
+        } catch {
+          if (!groupGone) {
+            waiter.onControlEnded();
+          }
+        }
+      });
+
+      return handshakeResult;
+    },
+  };
+
+  return {
+    child,
+    supervisor,
+    controlStream,
+  };
 }
 
 const WINDOWS_JOB_SUPERVISOR_PS_SCRIPT = [
@@ -854,14 +1478,37 @@ function isErrnoCode(err: unknown, code: string): boolean {
   return (err as NodeJS.ErrnoException | null | undefined)?.code === code;
 }
 
-/** Probe whether the POSIX process group led by `pid` still has at least one member. */
-function isGroupAlive(pid: number, killProcess: typeof process.kill = process.kill): boolean {
+/** Probe whether the POSIX process group led by `pid` still has at least one LIVE (non-zombie) member. */
+function isGroupAlive(
+  pid: number,
+  killProcess: typeof process.kill = process.kill,
+  procRoot?: string,
+): boolean {
   try {
     killProcess(-pid, 0);
-    return true;
   } catch (err) {
     return !isErrnoCode(err, "ESRCH");
   }
+  // Distinguish zombie-only groups (e.g. under a non-reaping PID 1 container) from live members
+  // when using the real OS kill probe or an explicit synthetic `/proc` fixture.
+  if (killProcess === process.kill || procRoot !== undefined) {
+    const info = inspectPosixProcessGroup(pid, { procRoot });
+    if (info.inspected) {
+      if (info.livePids.length > 0) {
+        return true;
+      }
+      if (info.zombiePids.length > 0) {
+        return false;
+      }
+      try {
+        killProcess(-pid, 0);
+        return true;
+      } catch (err) {
+        return !isErrnoCode(err, "ESRCH");
+      }
+    }
+  }
+  return true;
 }
 
 /** Signal the whole POSIX process group led by `pid`. Returns `esrch` when already gone or `error` on failure (e.g. EPERM). */
@@ -886,11 +1533,12 @@ async function waitForGroupGone(
   timeoutMs: number,
   killProcess: typeof process.kill = process.kill,
   isRetired?: () => boolean,
+  procRoot?: string,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     if (isRetired?.()) return true;
-    if (!isGroupAlive(pid, killProcess)) return true;
+    if (!isGroupAlive(pid, killProcess, procRoot)) return true;
     if (Date.now() >= deadline) return false;
     await sleep(POLL_MS);
   }
@@ -939,6 +1587,10 @@ export interface TerminateOptions {
   isWindows?: boolean;
   /** Retained Windows Job Object handle used for race-free tree teardown without numeric PIDs. */
   windowsJob?: WindowsJobController;
+  /** Pinned POSIX supervisor controller used for race-free, zombie-safe process-group teardown. */
+  posixSupervisor?: PosixSupervisorController;
+  /** @internal Optional synthetic `/proc` root override for deterministic POSIX zombie/group tests. */
+  posixProcRoot?: string;
   processKillImpl?: typeof process.kill;
   termGraceMs?: number;
   killWaitMs?: number;
@@ -980,7 +1632,13 @@ export async function terminate(
 
   const onExit = () => {
     sawExit = true;
-    if (!isWindows && canSignalPid && !isGroupRetired() && !isGroupAlive(pid, killProcess)) {
+    if (
+      !isWindows &&
+      !opts.posixSupervisor &&
+      canSignalPid &&
+      !isGroupRetired() &&
+      !isGroupAlive(pid, killProcess, opts.posixProcRoot)
+    ) {
       markGroupGone();
     }
   };
@@ -1027,6 +1685,25 @@ export async function terminate(
         }`,
         res.error ? { cause: res.error } : undefined,
       );
+    } else if (!isWindows && opts.posixSupervisor) {
+      if (isGroupRetired()) {
+        return;
+      }
+      if (opts.posixSupervisor.isGroupGone()) {
+        markGroupGone();
+        return;
+      }
+      const res = await opts.posixSupervisor.shutdown({ termGraceMs, killWaitMs });
+      if (res.terminated) {
+        markGroupGone();
+        return;
+      }
+      throw new TunnelTerminationError(
+        `Failed to terminate POSIX tunnel process group${canSignalPid ? ` (pid=${pid})` : ""}: ${
+          res.error ? res.error.message : "process group termination could not be confirmed"
+        }`,
+        res.error ? { cause: res.error } : undefined,
+      );
     } else if (!isWindows && canSignalPid) {
       // Spawned detached: pid is the owned pgid only while the shell leader is still alive.
       // Once the leader exits, a surviving descendant could exit and the OS could recycle the
@@ -1046,7 +1723,7 @@ export async function terminate(
         if (!hasChildExited()) {
           return false;
         }
-        if (!isGroupAlive(pid, killProcess)) {
+        if (!isGroupAlive(pid, killProcess, opts.posixProcRoot)) {
           markGroupGone();
           if (priorError) {
             throw new TunnelTerminationError(
@@ -1070,7 +1747,13 @@ export async function terminate(
           markGroupGone();
         } else if (
           termRes.error ||
-          !(await waitForGroupGone(pid, termGraceMs, killProcess, isGroupRetired))
+          !(await waitForGroupGone(
+            pid,
+            termGraceMs,
+            killProcess,
+            isGroupRetired,
+            opts.posixProcRoot,
+          ))
         ) {
           if (!ensureGroupOwnershipOrProbeGone(termRes.error)) {
             const killRes = sendGroupSignal(pid, "SIGKILL", killProcess);
@@ -1094,7 +1777,15 @@ export async function terminate(
                   { cause: signalError },
                 );
               }
-              if (!(await waitForGroupGone(pid, killWaitMs, killProcess, isGroupRetired))) {
+              if (
+                !(await waitForGroupGone(
+                  pid,
+                  killWaitMs,
+                  killProcess,
+                  isGroupRetired,
+                  opts.posixProcRoot,
+                ))
+              ) {
                 throw new TunnelTerminationError(
                   `Failed to terminate tunnel process group (pid=${pid}): process group survived SIGKILL`,
                 );
@@ -1147,7 +1838,10 @@ export async function terminate(
     const keepControlPipeForRetry =
       !isGroupRetired() &&
       ((isWindows && Boolean(opts.windowsJob) && !windowsConfirmedTrees.has(child)) ||
-        (!isWindows && canSignalPid && !hasChildExited()));
+        (!isWindows &&
+          (opts.posixSupervisor
+            ? !opts.posixSupervisor.isGroupGone() && !hasChildExited()
+            : canSignalPid && !hasChildExited())));
     if (!keepControlPipeForRetry) {
       destroyStdio(child, opts.extraStreams);
     }
@@ -1203,7 +1897,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const command = this.options.commandTemplate
       .replaceAll("{port}", String(params.localPort))
       .replaceAll("{streamId}", params.streamId);
-    const urlPattern = this.options.urlPattern ?? GENERIC_HTTPS_URL_RE;
+    const customUrlPattern = this.options.urlPattern;
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
     const killProcess = this.options.processKillImpl ?? process.kill;
@@ -1211,6 +1905,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
     let child: ChildProcess;
     let windowsJob: WindowsJobController | undefined;
+    let posixSupervisor: PosixSupervisorController | undefined;
     let childStdout: NodeJS.ReadableStream | null | undefined;
     let childStderr: NodeJS.ReadableStream | null | undefined;
     const extraStreams: Array<NodeJS.ReadableStream | null | undefined> = [];
@@ -1233,9 +1928,17 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         extraStreams.push(childStderr);
       }
     } else if (!isWindows && !this.options.spawnImpl) {
-      child = spawnPosixSupervisedCommand(command);
+      const spawned = spawnPosixSupervisedCommand(command, {
+        procRoot: this.options.posixProcRoot,
+        processKillImpl: this.options.processKillImpl,
+      });
+      child = spawned.child;
+      posixSupervisor = spawned.supervisor;
       childStdout = child.stdout;
       childStderr = child.stderr;
+      if (spawned.controlStream) {
+        extraStreams.push(spawned.controlStream);
+      }
     } else {
       child = spawnFn(command, {
         shell: true,
@@ -1263,6 +1966,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const terminateOpts: TerminateOptions = {
       isWindows,
       windowsJob,
+      posixSupervisor,
+      posixProcRoot: this.options.posixProcRoot,
       processKillImpl: this.options.processKillImpl,
       termGraceMs: this.options.termGraceMs,
       killWaitMs: this.options.killWaitMs,
@@ -1270,12 +1975,24 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       markGroupGone,
       extraStreams,
     };
-    if (!isWindows && childExited && canSignalPid && !isGroupAlive(pid, killProcess)) {
+    if (
+      !isWindows &&
+      !posixSupervisor &&
+      childExited &&
+      canSignalPid &&
+      !isGroupAlive(pid, killProcess, this.options.posixProcRoot)
+    ) {
       groupGone = true;
     }
     child.once("exit", () => {
       childExited = true;
-      if (!isWindows && canSignalPid && !groupGone && !isGroupAlive(pid, killProcess)) {
+      if (
+        !isWindows &&
+        !posixSupervisor &&
+        canSignalPid &&
+        !groupGone &&
+        !isGroupAlive(pid, killProcess, this.options.posixProcRoot)
+      ) {
         groupGone = true;
       }
     });
@@ -1296,17 +2013,22 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       return promise;
     };
 
-    const matchPattern =
-      urlPattern.global || urlPattern.sticky
-        ? new RegExp(urlPattern.source, urlPattern.flags.replace(/[gy]/g, ""))
-        : urlPattern;
-    const isCustomUrlPattern = this.options.urlPattern !== undefined;
+    const matchPattern = customUrlPattern
+      ? customUrlPattern.global || customUrlPattern.sticky
+        ? new RegExp(customUrlPattern.source, customUrlPattern.flags.replace(/[gy]/g, ""))
+        : customUrlPattern
+      : undefined;
     const URL_SCAN_TAIL_CHARS = 4000;
-    const URL_TERMINATOR_RE = /[\s"'<>)\]]/;
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let logs = "";
+      let stdoutEnded = !childStdout;
+      let stderrEnded = !childStderr;
+      let pendingPosixEarlyExit: PosixSupervisorExitInfo | undefined;
+      let earlyExitDrainTimer: ReturnType<typeof setTimeout> | undefined;
+      let unsubPosixChildExit: (() => void) | undefined;
+      let unsubPosixSpawnError: (() => void) | undefined;
 
       interface StreamScanner {
         onData: (chunk: Buffer | string) => void;
@@ -1316,21 +2038,45 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
       const scanners: StreamScanner[] = [];
 
-      const createStreamScanner = (): StreamScanner => {
+      const maybeRejectPosixEarlyExit = () => {
+        if (
+          settled ||
+          !pendingPosixEarlyExit ||
+          pendingPosixEarlyExit.hasLiveMembers ||
+          !stdoutEnded ||
+          !stderrEnded
+        ) {
+          return;
+        }
+        finish(
+          new Error(
+            formatEarlyExitMessage(
+              pendingPosixEarlyExit.code,
+              pendingPosixEarlyExit.signal,
+              logs,
+              pendingPosixEarlyExit.exitCode,
+            ),
+          ),
+        );
+      };
+
+      const createStreamScanner = (kind: "stdout" | "stderr"): StreamScanner => {
         const decoder = new StringDecoder("utf8");
         let streamTail = "";
+        let ended = false;
 
         const inspectWindow = (scanWindow: string, streamEnded: boolean): boolean => {
           if (settled) return true;
-          const m = scanWindow.match(matchPattern);
-          if (!m?.[0] || m.index === undefined) {
-            return false;
+          if (matchPattern) {
+            const m = scanWindow.match(matchPattern);
+            if (!m?.[0]) {
+              return false;
+            }
+            finish(null, normalizeExtractedHttpsUrl(m[0]));
+            return true;
           }
-          const matchedUrl = m[0].replace(/\/+$/, "");
-          const matchEnd = m.index + m[0].length;
-          const trailing = scanWindow.slice(matchEnd);
-          const hasExplicitDelimiter = trailing.length > 0 && URL_TERMINATOR_RE.test(trailing);
-          if (isCustomUrlPattern || streamEnded || hasExplicitDelimiter) {
+          const matchedUrl = extractGenericHttpsUrl(scanWindow, streamEnded);
+          if (matchedUrl) {
             finish(null, matchedUrl);
             return true;
           }
@@ -1360,8 +2106,16 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             appendText(text, false);
           },
           onEnd() {
+            if (ended) return;
+            ended = true;
             const tail = decoder.end();
             appendText(tail, true);
+            if (kind === "stdout") {
+              stdoutEnded = true;
+            } else {
+              stderrEnded = true;
+            }
+            maybeRejectPosixEarlyExit();
           },
           clear() {
             streamTail = "";
@@ -1371,8 +2125,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         return scanner;
       };
 
-      const stdoutScanner = childStdout ? createStreamScanner() : undefined;
-      const stderrScanner = childStderr ? createStreamScanner() : undefined;
+      const stdoutScanner = childStdout ? createStreamScanner("stdout") : undefined;
+      const stderrScanner = childStderr ? createStreamScanner("stderr") : undefined;
 
       const onAbort = () => {
         finish(new Error("Tunnel command startup aborted"));
@@ -1382,14 +2136,33 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         finish(err);
       };
 
-      const onChildExit = (code: number | null) => {
-        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
+      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (pendingPosixEarlyExit) {
+          finish(
+            new Error(
+              formatEarlyExitMessage(
+                pendingPosixEarlyExit.code,
+                pendingPosixEarlyExit.signal,
+                logs,
+                pendingPosixEarlyExit.exitCode,
+              ),
+            ),
+          );
+          return;
+        }
+        finish(new Error(formatEarlyExitMessage(code, signal, logs)));
       };
 
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (earlyExitDrainTimer !== undefined) {
+          clearTimeout(earlyExitDrainTimer);
+          earlyExitDrainTimer = undefined;
+        }
+        unsubPosixChildExit?.();
+        unsubPosixSpawnError?.();
         for (const scanner of scanners) {
           scanner.clear();
         }
@@ -1453,6 +2226,33 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         childStderr.on("data", stderrScanner.onData);
         childStderr.once("end", stderrScanner.onEnd);
         childStderr.once("close", stderrScanner.onEnd);
+      }
+      if (posixSupervisor) {
+        unsubPosixSpawnError = posixSupervisor.onSpawnError((err) => {
+          finish(err);
+        });
+        unsubPosixChildExit = posixSupervisor.onChildExit((info) => {
+          pendingPosixEarlyExit = info;
+          if (!info.hasLiveMembers) {
+            maybeRejectPosixEarlyExit();
+            if (!settled && earlyExitDrainTimer === undefined) {
+              earlyExitDrainTimer = setTimeout(() => {
+                if (!settled && pendingPosixEarlyExit && !pendingPosixEarlyExit.hasLiveMembers) {
+                  finish(
+                    new Error(
+                      formatEarlyExitMessage(
+                        pendingPosixEarlyExit.code,
+                        pendingPosixEarlyExit.signal,
+                        logs,
+                        pendingPosixEarlyExit.exitCode,
+                      ),
+                    ),
+                  );
+                }
+              }, Math.min(200, timeoutMs));
+            }
+          }
+        });
       }
       child.once("error", onChildError);
       child.once("exit", onChildExit);
