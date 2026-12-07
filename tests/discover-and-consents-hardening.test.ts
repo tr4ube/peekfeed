@@ -1543,6 +1543,64 @@ describe("consents.ts hardening", () => {
     expect(pausedStore.hasValidConsent("antigravity", pausedBrainA)).toBe(false);
     expect(pausedStore.list()).toEqual([]);
 
+    // Same-inode lock replacement (in-place overwrite preserving exact dev/ino):
+    // 1) verifyHeldLock must detect token mismatch and releaseLock must preserve the replacement lock.
+    const sameInodeLockPath = join(pausedConfigDir, ".consents.lock");
+    const sameInodeWriter2Content = JSON.stringify({ pid: process.pid, token: "writer-2-same-inode", createdAt: Date.now() }) + "\n";
+    let beforeSameInodeStat: fs.BigIntStats | undefined;
+    let writer1PausedSameInode = false;
+    const sameInodeSpy = spyOn(fs, "writeFileSync").mockImplementation((...args) => {
+      realWriteFileSync(...(args as Parameters<typeof realWriteFileSync>));
+      if (!writer1PausedSameInode && Buffer.isBuffer(args[1])) {
+        writer1PausedSameInode = true;
+        beforeSameInodeStat = lstatSync(sameInodeLockPath, { bigint: true });
+        // Overwrite in place without unlinking so (dev, ino) is guaranteed identical on every filesystem.
+        realWriteFileSync(sameInodeLockPath, sameInodeWriter2Content, { mode: 0o600 });
+        const replacedStat = lstatSync(sameInodeLockPath, { bigint: true });
+        expect(replacedStat.dev).toBe(beforeSameInodeStat.dev);
+        expect(replacedStat.ino).toBe(beforeSameInodeStat.ino);
+      }
+    });
+    try {
+      expect(() => pausedStore.grant("antigravity", pausedBrainB)).toThrow(/lock ownership lost/i);
+    } finally {
+      sameInodeSpy.mockRestore();
+    }
+    expect(writer1PausedSameInode).toBe(true);
+    const afterSameInodeStat = lstatSync(sameInodeLockPath, { bigint: true });
+    expect(afterSameInodeStat.dev).toBe(beforeSameInodeStat!.dev);
+    expect(afterSameInodeStat.ino).toBe(beforeSameInodeStat!.ino);
+    expect(readFileSync(sameInodeLockPath, "utf8")).toBe(sameInodeWriter2Content);
+    unlinkSync(sameInodeLockPath);
+    expect(pausedStore.list()).toEqual([]);
+
+    // 2) Even if Writer 1 aborts from an unrelated write error before verifyHeldLock re-runs,
+    //    releaseLock MUST verify exact lock (pid, token) and NEVER unlink a same-inode replacement lock.
+    const sameInodeFailContent = JSON.stringify({ pid: process.pid, token: "writer-2-same-inode-on-error", createdAt: Date.now() }) + "\n";
+    let beforeErrorSameInodeStat: fs.BigIntStats | undefined;
+    let writer1FailedWithSameInodeReplacement = false;
+    const sameInodeErrorSpy = spyOn(fs, "writeFileSync").mockImplementation((...args) => {
+      if (!writer1FailedWithSameInodeReplacement && Buffer.isBuffer(args[1])) {
+        writer1FailedWithSameInodeReplacement = true;
+        beforeErrorSameInodeStat = lstatSync(sameInodeLockPath, { bigint: true });
+        realWriteFileSync(sameInodeLockPath, sameInodeFailContent, { mode: 0o600 });
+        throw new Error("simulated write failure before verifyHeldLock");
+      }
+      realWriteFileSync(...(args as Parameters<typeof realWriteFileSync>));
+    });
+    try {
+      expect(() => pausedStore.grant("antigravity", pausedBrainB)).toThrow(/simulated write failure/i);
+    } finally {
+      sameInodeErrorSpy.mockRestore();
+    }
+    expect(writer1FailedWithSameInodeReplacement).toBe(true);
+    const afterErrorSameInodeStat = lstatSync(sameInodeLockPath, { bigint: true });
+    expect(afterErrorSameInodeStat.dev).toBe(beforeErrorSameInodeStat!.dev);
+    expect(afterErrorSameInodeStat.ino).toBe(beforeErrorSameInodeStat!.ino);
+    expect(readFileSync(sameInodeLockPath, "utf8")).toBe(sameInodeFailContent);
+    unlinkSync(sameInodeLockPath);
+    expect(pausedStore.list()).toEqual([]);
+
     // Symlink at lock path fails closed without unlinking or modifying the symlink target.
     const decoyTarget = join(root, "decoy-lock-target.txt");
     writeFileSync(decoyTarget, "untouched\n", { mode: 0o600 });
