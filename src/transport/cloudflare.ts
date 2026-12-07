@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -18,6 +18,12 @@ import {
   type Stats,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
+import {
+  createWindowsUserSidResolver,
+  enforceWindowsPrivateAcl,
+  inspectWindowsSecurityDescriptor,
+  type WindowsSecurityDescriptor,
+} from "../server/control-file.ts";
 import { normalizeNewlyCreatedPrivateDirectory } from "../server/host-meta.ts";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
@@ -28,6 +34,49 @@ const DEFAULT_TERM_GRACE_MS = 1000;
 const DEFAULT_KILL_WAIT_MS = 1000;
 const TERMINATE_POLL_MS = 25;
 
+const WINDOWS_SID_RE = /^S-\d+-\d+(?:-\d+)+$/i;
+const WINDOWS_SYSTEM_SID = "s-1-5-18";
+const WINDOWS_ADMINISTRATORS_SID = "s-1-5-32-544";
+const WINDOWS_CREATOR_OWNER_SID = "s-1-3-0";
+
+// Exact Win32 ACCESS_MASK / .NET FileSystemRights read/traverse/execute-only allowlist.
+// Any bit outside this mask (WriteData/CreateFiles, AppendData/CreateDirectories, WriteEA,
+// DeleteSubdirectoriesAndFiles, WriteAttributes, Delete, ChangePermissions/WRITE_DAC,
+// TakeOwnership/WRITE_OWNER, Modify, FullControl, GenericWrite, GenericAll,
+// AccessSystemSecurity, MaximumAllowed, or any unknown bit) fails closed.
+const WIN_RIGHT_READ_DATA = 0x00000001;
+const WIN_RIGHT_READ_EA = 0x00000008;
+const WIN_RIGHT_EXECUTE = 0x00000020;
+const WIN_RIGHT_READ_ATTRIBUTES = 0x00000080;
+const WIN_RIGHT_READ_PERMISSIONS = 0x00020000;
+const WIN_RIGHT_SYNCHRONIZE = 0x00100000;
+const WIN_RIGHT_GENERIC_EXECUTE = 0x20000000;
+const WIN_RIGHT_GENERIC_READ = 0x80000000;
+const WIN_SAFE_NON_TRUSTED_RIGHTS =
+  (WIN_RIGHT_READ_DATA |
+    WIN_RIGHT_READ_EA |
+    WIN_RIGHT_EXECUTE |
+    WIN_RIGHT_READ_ATTRIBUTES |
+    WIN_RIGHT_READ_PERMISSIONS |
+    WIN_RIGHT_SYNCHRONIZE |
+    WIN_RIGHT_GENERIC_EXECUTE |
+    WIN_RIGHT_GENERIC_READ) >>>
+  0;
+const WIN_PROP_INHERIT_ONLY = 2;
+
+export interface WindowsCloudflaredValidationHooks {
+  /** @internal Test hook to emulate another OS platform (e.g. `"win32"` on Linux CI). */
+  platformOverride?: NodeJS.Platform;
+  /** @internal Test hook to override `execFileSync` used by Windows ACL helpers (`whoami.exe`, `powershell.exe`, `icacls.exe`). */
+  windowsExecFileSync?: typeof execFileSync;
+  /** @internal Test hook to override Windows security descriptor inspection directly. */
+  inspectWindowsSecurityDescriptor?: (targetPath: string) => WindowsSecurityDescriptor;
+  /** @internal Test hook to override current Windows user SID resolution directly. */
+  resolveWindowsUserSid?: () => string;
+  /** @internal Test hook to override Windows private ACL enforcement on newly created directories. */
+  enforceWindowsPrivateAcl?: (targetPath: string, options: { isDirectory: boolean }) => void;
+}
+
 export class TunnelTerminationError extends Error {
   readonly code = "TUNNEL_TERMINATION_FAILED" as const;
   constructor(message: string, options?: { cause?: unknown }) {
@@ -36,7 +85,7 @@ export class TunnelTerminationError extends Error {
   }
 }
 
-export interface CloudflareTunnelOptions {
+export interface CloudflareTunnelOptions extends WindowsCloudflaredValidationHooks {
   /** Explicit path to cloudflared binary. Falls back to `.peekfeed/bin/cloudflared` and `PATH`. */
   binaryPath?: string;
   /** Working directory used to locate `.peekfeed/bin/cloudflared`. Defaults to `process.cwd()`. */
@@ -47,6 +96,8 @@ export interface CloudflareTunnelOptions {
   protocol?: "http2" | "quic";
   /** Optional custom spawn implementation (for deterministic unit tests). */
   spawnImpl?: typeof spawn;
+  /** @internal Optional custom `process.kill` implementation (for deterministic unit tests). */
+  processKillImpl?: typeof process.kill;
   /** Optional SIGTERM grace window (ms) before escalating to SIGKILL during teardown. */
   termGraceMs?: number;
   /** Optional post-SIGKILL wait window (ms) before failing teardown. */
@@ -58,8 +109,11 @@ export interface CloudflareTunnelOptions {
   expectedLocalPort?: number;
 }
 
-export function getLocalCloudflaredPath(workspaceDir = process.cwd()): string {
-  const ext = process.platform === "win32" ? ".exe" : "";
+export function getLocalCloudflaredPath(
+  workspaceDir = process.cwd(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const ext = platform === "win32" ? ".exe" : "";
   return resolve(workspaceDir, ".peekfeed", "bin", `cloudflared${ext}`);
 }
 
@@ -67,8 +121,8 @@ interface RejectedWorkspaceBinMatcher {
   matches(candidatePath: string): boolean;
 }
 
-function normalizePathKey(filePath: string): string {
-  return process.platform === "win32" ? filePath.toLowerCase() : filePath;
+function normalizePathKey(filePath: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? filePath.toLowerCase() : filePath;
 }
 
 function tryRealpath(filePath: string): string | undefined {
@@ -112,13 +166,14 @@ function matchesRejectedDirChain(
   expectedPaths: Set<string>,
   expectedLstat: Stats | undefined,
   expectedRealKey: string | undefined,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
   let curDir = resolve(startDir);
   const visited = new Set<string>();
   let hops = 0;
 
   while (true) {
-    if (expectedPaths.has(normalizePathKey(curDir))) {
+    if (expectedPaths.has(normalizePathKey(curDir, platform))) {
       return true;
     }
 
@@ -129,7 +184,7 @@ function matchesRejectedDirChain(
 
     if (expectedRealKey) {
       const curReal = tryRealpath(curDir);
-      if (curReal && normalizePathKey(curReal) === expectedRealKey) {
+      if (curReal && normalizePathKey(curReal, platform) === expectedRealKey) {
         return true;
       }
     }
@@ -161,6 +216,7 @@ function matchesRejectedDirChain(
 function buildRejectedWorkspaceBinMatcher(
   workspaceDir: string | undefined,
   localBin: string,
+  platform: NodeJS.Platform = process.platform,
 ): RejectedWorkspaceBinMatcher {
   const wsDir = resolve(workspaceDir ?? process.cwd());
   const peekfeedDir = resolve(wsDir, ".peekfeed");
@@ -168,16 +224,16 @@ function buildRejectedWorkspaceBinMatcher(
   const resolvedLocalBin = resolve(localBin);
   const binName = basename(resolvedLocalBin);
 
-  const rejectedPaths = new Set<string>([normalizePathKey(resolvedLocalBin)]);
-  const rejectedBinDirPaths = new Set<string>([normalizePathKey(binDir)]);
-  const rejectedPeekfeedDirPaths = new Set<string>([normalizePathKey(peekfeedDir)]);
+  const rejectedPaths = new Set<string>([normalizePathKey(resolvedLocalBin, platform)]);
+  const rejectedBinDirPaths = new Set<string>([normalizePathKey(binDir, platform)]);
+  const rejectedPeekfeedDirPaths = new Set<string>([normalizePathKey(peekfeedDir, platform)]);
   const canonicalWsDir = tryRealpath(wsDir);
   if (canonicalWsDir) {
     const canonicalPeekfeedDir = resolve(canonicalWsDir, ".peekfeed");
     const canonicalBinDir = resolve(canonicalPeekfeedDir, "bin");
-    rejectedPeekfeedDirPaths.add(normalizePathKey(canonicalPeekfeedDir));
-    rejectedBinDirPaths.add(normalizePathKey(canonicalBinDir));
-    rejectedPaths.add(normalizePathKey(resolve(canonicalBinDir, binName)));
+    rejectedPeekfeedDirPaths.add(normalizePathKey(canonicalPeekfeedDir, platform));
+    rejectedBinDirPaths.add(normalizePathKey(canonicalBinDir, platform));
+    rejectedPaths.add(normalizePathKey(resolve(canonicalBinDir, binName), platform));
   }
 
   const peekfeedLstat = tryLstat(peekfeedDir);
@@ -191,13 +247,15 @@ function buildRejectedWorkspaceBinMatcher(
   // (not symlinks pointing at an independent system bin dir such as `/usr/local/bin`).
   const rejectedBinDirReal =
     !peekfeedIsSymlink && !binDirIsSymlink ? tryRealpath(binDir) : undefined;
-  const rejectedBinDirRealKey = rejectedBinDirReal ? normalizePathKey(rejectedBinDirReal) : undefined;
+  const rejectedBinDirRealKey = rejectedBinDirReal
+    ? normalizePathKey(rejectedBinDirReal, platform)
+    : undefined;
   const rejectedLocalBinReal =
     !peekfeedIsSymlink && !binDirIsSymlink && !localBinIsSymlink
       ? tryRealpath(resolvedLocalBin)
       : undefined;
   const rejectedLocalBinRealKey = rejectedLocalBinReal
-    ? normalizePathKey(rejectedLocalBinReal)
+    ? normalizePathKey(rejectedLocalBinReal, platform)
     : undefined;
   const rejectedLocalBinFile =
     localBinLstat !== undefined
@@ -211,20 +269,32 @@ function buildRejectedWorkspaceBinMatcher(
       let hops = 0;
 
       while (true) {
-        if (rejectedPaths.has(normalizePathKey(curPath))) {
+        if (rejectedPaths.has(normalizePathKey(curPath, platform))) {
           return true;
         }
 
         const curDir = dirname(curPath);
         if (
-          matchesRejectedDirChain(curDir, rejectedBinDirPaths, binDirLstat, rejectedBinDirRealKey)
+          matchesRejectedDirChain(
+            curDir,
+            rejectedBinDirPaths,
+            binDirLstat,
+            rejectedBinDirRealKey,
+            platform,
+          )
         ) {
           return true;
         }
 
         const curParentDir = dirname(curDir);
         if (
-          matchesRejectedDirChain(curParentDir, rejectedPeekfeedDirPaths, peekfeedLstat, undefined)
+          matchesRejectedDirChain(
+            curParentDir,
+            rejectedPeekfeedDirPaths,
+            peekfeedLstat,
+            undefined,
+            platform,
+          )
         ) {
           return true;
         }
@@ -236,7 +306,7 @@ function buildRejectedWorkspaceBinMatcher(
 
         if (rejectedLocalBinRealKey) {
           const curReal = tryRealpath(curPath);
-          if (curReal && normalizePathKey(curReal) === rejectedLocalBinRealKey) {
+          if (curReal && normalizePathKey(curReal, platform) === rejectedLocalBinRealKey) {
             return true;
           }
         }
@@ -271,10 +341,11 @@ function buildRejectedWorkspaceBinMatcher(
 
 function resolveCloudflaredBinaryOnPath(
   rejectedWorkspaceBin?: RejectedWorkspaceBinMatcher,
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   const pathEnv = process.env.PATH ?? "";
-  const sep = process.platform === "win32" ? ";" : ":";
-  const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
+  const sep = platform === "win32" ? ";" : ":";
+  const binName = platform === "win32" ? "cloudflared.exe" : "cloudflared";
   for (const dir of pathEnv.split(sep)) {
     if (!dir) continue;
     const candidate = resolve(dir, binName);
@@ -289,28 +360,37 @@ function resolveCloudflaredBinaryOnPath(
   return undefined;
 }
 
-export function resolveCloudflaredBinary(options: {
-  binaryPath?: string;
-  workspaceDir?: string;
-} = {}): string | undefined {
+export function resolveCloudflaredBinary(
+  options: {
+    binaryPath?: string;
+    workspaceDir?: string;
+  } & WindowsCloudflaredValidationHooks = {},
+): string | undefined {
   if (options.binaryPath) {
     return existsSync(options.binaryPath) ? options.binaryPath : undefined;
   }
 
-  const localBin = getLocalCloudflaredPath(options.workspaceDir);
+  const platform = options.platformOverride ?? process.platform;
+  const localBin = getLocalCloudflaredPath(options.workspaceDir, platform);
   let rejectedWorkspaceBin: RejectedWorkspaceBinMatcher | undefined;
   if (hasExistingPathEntryQuiet(localBin)) {
     try {
-      validateExistingWorkspaceCloudflaredBinary(options.workspaceDir, localBin);
+      validateExistingWorkspaceCloudflaredBinary(options.workspaceDir, localBin, undefined, {
+        winCtx: createWindowsValidationContext(options),
+      });
       return localBin;
     } catch {
       // Never return an unsafe or symlinked workspace binary, even if `.peekfeed/bin`
       // is also on PATH; fall back only to an independent installation on PATH.
-      rejectedWorkspaceBin = buildRejectedWorkspaceBinMatcher(options.workspaceDir, localBin);
+      rejectedWorkspaceBin = buildRejectedWorkspaceBinMatcher(
+        options.workspaceDir,
+        localBin,
+        platform,
+      );
     }
   }
 
-  return resolveCloudflaredBinaryOnPath(rejectedWorkspaceBin);
+  return resolveCloudflaredBinaryOnPath(rejectedWorkspaceBin, platform);
 }
 
 export function getCloudflaredDownloadUrl(
@@ -335,6 +415,138 @@ export function getCloudflaredDownloadUrl(
   );
 }
 
+interface WindowsValidationContext {
+  platform: NodeJS.Platform;
+  getUserSid: () => string;
+  inspectSd: (targetPath: string) => WindowsSecurityDescriptor;
+  enforcePrivateDirAcl: (targetPath: string) => void;
+  verifiedEntries: Set<string>;
+}
+
+function createWindowsValidationContext(
+  hooks?: WindowsCloudflaredValidationHooks,
+): WindowsValidationContext {
+  const platform = hooks?.platformOverride ?? process.platform;
+  const execFile = hooks?.windowsExecFileSync;
+  const getUserSid = hooks?.resolveWindowsUserSid ?? createWindowsUserSidResolver(execFile);
+  const inspectSd =
+    hooks?.inspectWindowsSecurityDescriptor ??
+    ((targetPath: string) => inspectWindowsSecurityDescriptor(targetPath, execFile));
+  const enforcePrivateDirAcl = (targetPath: string) => {
+    if (hooks?.enforceWindowsPrivateAcl) {
+      hooks.enforceWindowsPrivateAcl(targetPath, { isDirectory: true });
+      return;
+    }
+    enforceWindowsPrivateAcl(targetPath, { isDirectory: true }, execFile, getUserSid());
+  };
+  return {
+    platform,
+    getUserSid,
+    inspectSd,
+    enforcePrivateDirAcl,
+    verifiedEntries: new Set<string>(),
+  };
+}
+
+function verifyWindowsCloudflaredPathAcl(
+  targetPath: string,
+  st: Stats,
+  options: { isDirectory: boolean },
+  winCtx: WindowsValidationContext,
+): void {
+  const cacheKey = `${options.isDirectory ? "d" : "f"}:${targetPath}:${st.dev}:${st.ino}`;
+  if (winCtx.verifiedEntries.has(cacheKey)) {
+    return;
+  }
+
+  const kindLabel = options.isDirectory ? "directory" : "workspace cloudflared binary";
+  const userSid = winCtx.getUserSid();
+  if (typeof userSid !== "string" || !WINDOWS_SID_RE.test(userSid.trim())) {
+    throw new Error(
+      `Refusing to use ${kindLabel} without verified current Windows user SID: ${targetPath}`,
+    );
+  }
+  const userSidLower = userSid.trim().toLowerCase();
+  const sd = winCtx.inspectSd(targetPath);
+
+  if (!sd || typeof sd.ownerSid !== "string" || !WINDOWS_SID_RE.test(sd.ownerSid.trim())) {
+    throw new Error(
+      `Refusing to use ${kindLabel} without verified Windows owner SID: ${targetPath}`,
+    );
+  }
+  if (!Array.isArray(sd.aces) || sd.aces.length === 0) {
+    throw new Error(
+      `Refusing to use ${kindLabel} without verified Windows DACL entries: ${targetPath}`,
+    );
+  }
+
+  const trustedSids = new Set([userSidLower, WINDOWS_SYSTEM_SID, WINDOWS_ADMINISTRATORS_SID]);
+  const ownerSidLower = sd.ownerSid.trim().toLowerCase();
+  if (!trustedSids.has(ownerSidLower)) {
+    throw new Error(
+      `Refusing to use ${kindLabel} owned by untrusted Windows SID "${sd.ownerSid}": ${targetPath}`,
+    );
+  }
+
+  for (const ace of sd.aces) {
+    if (!ace || typeof ace !== "object") {
+      throw new Error(`Refusing to use ${kindLabel} with malformed Windows ACE entry: ${targetPath}`);
+    }
+    if (ace.type === "Deny") {
+      // Never assume a Deny ACE neutralizes an Allow ACE; inspect all Allow ACEs fail-closed.
+      continue;
+    }
+    if (ace.type !== "Allow") {
+      throw new Error(
+        `Refusing to use ${kindLabel} with unexpected Windows ACE type: ${targetPath}`,
+      );
+    }
+    if (
+      typeof ace.sid !== "string" ||
+      !WINDOWS_SID_RE.test(ace.sid.trim()) ||
+      typeof ace.rights !== "number" ||
+      !Number.isInteger(ace.rights) ||
+      ace.rights < -0x80000000 ||
+      ace.rights > 0xffffffff
+    ) {
+      throw new Error(
+        `Refusing to use ${kindLabel} with malformed Windows ACE entry: ${targetPath}`,
+      );
+    }
+    const sidLower = ace.sid.trim().toLowerCase();
+    if (trustedSids.has(sidLower)) {
+      continue;
+    }
+    if (
+      options.isDirectory &&
+      sidLower === WINDOWS_CREATOR_OWNER_SID &&
+      (ace.propagationFlags & WIN_PROP_INHERIT_ONLY) !== 0
+    ) {
+      // Inherit-only CREATOR OWNER template ACE grants no rights on the directory itself.
+      continue;
+    }
+    const rights = ace.rights >>> 0;
+    if ((rights & ~WIN_SAFE_NON_TRUSTED_RIGHTS) !== 0) {
+      throw new Error(
+        `Refusing to use ${kindLabel} granting unsafe Windows rights (0x${rights.toString(16)}) to untrusted SID "${ace.sid}": ${targetPath}`,
+      );
+    }
+  }
+
+  // Re-verify path identity immediately after ACL inspection to detect swaps during inspection.
+  const postStat = lstatSync(targetPath);
+  const expectedTypeOk = options.isDirectory
+    ? !postStat.isSymbolicLink() && postStat.isDirectory()
+    : !postStat.isSymbolicLink() && postStat.isFile();
+  if (!expectedTypeOk || postStat.dev !== st.dev || postStat.ino !== st.ino) {
+    throw new Error(
+      `Refusing to use ${kindLabel} whose identity changed during Windows ACL verification: ${targetPath}`,
+    );
+  }
+
+  winCtx.verifiedEntries.add(cacheKey);
+}
+
 interface ValidatedCloudflaredDirectories {
   peekfeedDir: string;
   peekfeedDev: number;
@@ -342,10 +554,14 @@ interface ValidatedCloudflaredDirectories {
   binDir: string;
   binDev: number;
   binIno: number;
+  winCtx: WindowsValidationContext;
 }
 
-function getCurrentUid(posixIdentityOverride?: { uid?: number }): number | undefined {
-  if (process.platform === "win32") {
+function getCurrentUid(
+  posixIdentityOverride?: { uid?: number },
+  platform: NodeJS.Platform = process.platform,
+): number | undefined {
+  if (platform === "win32") {
     return undefined;
   }
   if (posixIdentityOverride?.uid !== undefined) {
@@ -358,12 +574,25 @@ function assertSafePrivateInstallDirectory(
   dirPath: string,
   st: Stats,
   currentUid: number | undefined,
+  winCtx?: WindowsValidationContext,
 ): void {
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${dirPath}`);
   }
-  if (currentUid === undefined) {
+  const platform = winCtx?.platform ?? process.platform;
+  if (platform === "win32") {
+    verifyWindowsCloudflaredPathAcl(
+      dirPath,
+      st,
+      { isDirectory: true },
+      winCtx ?? createWindowsValidationContext(),
+    );
     return;
+  }
+  if (currentUid === undefined) {
+    throw new Error(
+      `Refusing to install cloudflared into directory without verified POSIX ownership: ${dirPath}`,
+    );
   }
   if (st.uid !== currentUid) {
     throw new Error(
@@ -506,14 +735,27 @@ function assertSafeExistingWorkspaceBinary(
   binPath: string,
   st: Stats,
   currentUid: number | undefined,
+  winCtx?: WindowsValidationContext,
 ): void {
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error(
       `Refusing to use non-regular or symlinked workspace cloudflared binary: ${binPath}`,
     );
   }
-  if (currentUid === undefined) {
+  const platform = winCtx?.platform ?? process.platform;
+  if (platform === "win32") {
+    verifyWindowsCloudflaredPathAcl(
+      binPath,
+      st,
+      { isDirectory: false },
+      winCtx ?? createWindowsValidationContext(),
+    );
     return;
+  }
+  if (currentUid === undefined) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary without verified POSIX ownership: ${binPath}`,
+    );
   }
   if (st.uid !== currentUid) {
     throw new Error(
@@ -559,13 +801,17 @@ function validateExistingWorkspaceCloudflaredBinary(
   workspaceDir = process.cwd(),
   expectedBinPath?: string,
   posixIdentityOverride?: { uid?: number },
-  options?: { migrateLegacyDirectories?: boolean },
+  options?: {
+    migrateLegacyDirectories?: boolean;
+    winCtx?: WindowsValidationContext;
+  },
 ): string {
+  const winCtx = options?.winCtx ?? createWindowsValidationContext();
   const wsDir = resolve(workspaceDir);
   const peekfeedDir = resolve(wsDir, ".peekfeed");
   const binDir = resolve(peekfeedDir, "bin");
-  const binPath = expectedBinPath ?? getLocalCloudflaredPath(wsDir);
-  const currentUid = getCurrentUid(posixIdentityOverride);
+  const binPath = expectedBinPath ?? getLocalCloudflaredPath(wsDir, winCtx.platform);
+  const currentUid = getCurrentUid(posixIdentityOverride, winCtx.platform);
   const migrateLegacy = options?.migrateLegacyDirectories === true;
 
   let peekfeedStat: Stats;
@@ -585,7 +831,7 @@ function validateExistingWorkspaceCloudflaredBinary(
   ) {
     peekfeedStat = migrateLegacyPrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
   }
-  assertSafePrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
+  assertSafePrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid, winCtx);
 
   let binDirStat: Stats;
   try {
@@ -604,7 +850,7 @@ function validateExistingWorkspaceCloudflaredBinary(
   ) {
     binDirStat = migrateLegacyPrivateInstallDirectory(binDir, binDirStat, currentUid);
   }
-  assertSafePrivateInstallDirectory(binDir, binDirStat, currentUid);
+  assertSafePrivateInstallDirectory(binDir, binDirStat, currentUid, winCtx);
 
   let binFileStat: Stats;
   try {
@@ -614,11 +860,11 @@ function validateExistingWorkspaceCloudflaredBinary(
       `Refusing to use workspace cloudflared binary: file unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${binPath}`,
     );
   }
-  assertSafeExistingWorkspaceBinary(binPath, binFileStat, currentUid);
+  assertSafeExistingWorkspaceBinary(binPath, binFileStat, currentUid, winCtx);
 
   // Re-verify ancestor directories and binary identity did not swap during validation.
   const recheckPeekfeedStat = lstatSync(peekfeedDir);
-  assertSafePrivateInstallDirectory(peekfeedDir, recheckPeekfeedStat, currentUid);
+  assertSafePrivateInstallDirectory(peekfeedDir, recheckPeekfeedStat, currentUid, winCtx);
   if (recheckPeekfeedStat.dev !== peekfeedStat.dev || recheckPeekfeedStat.ino !== peekfeedStat.ino) {
     throw new Error(
       `Refusing to use workspace cloudflared binary: validated directory was replaced: ${peekfeedDir}`,
@@ -626,7 +872,7 @@ function validateExistingWorkspaceCloudflaredBinary(
   }
 
   const recheckBinDirStat = lstatSync(binDir);
-  assertSafePrivateInstallDirectory(binDir, recheckBinDirStat, currentUid);
+  assertSafePrivateInstallDirectory(binDir, recheckBinDirStat, currentUid, winCtx);
   if (recheckBinDirStat.dev !== binDirStat.dev || recheckBinDirStat.ino !== binDirStat.ino) {
     throw new Error(
       `Refusing to use workspace cloudflared binary: validated bin directory was replaced: ${binDir}`,
@@ -634,7 +880,7 @@ function validateExistingWorkspaceCloudflaredBinary(
   }
 
   const recheckBinFileStat = lstatSync(binPath);
-  assertSafeExistingWorkspaceBinary(binPath, recheckBinFileStat, currentUid);
+  assertSafeExistingWorkspaceBinary(binPath, recheckBinFileStat, currentUid, winCtx);
   if (recheckBinFileStat.dev !== binFileStat.dev || recheckBinFileStat.ino !== binFileStat.ino) {
     throw new Error(
       `Refusing to use workspace cloudflared binary: binary was replaced during validation: ${binPath}`,
@@ -645,7 +891,7 @@ function validateExistingWorkspaceCloudflaredBinary(
 }
 
 function revalidateCloudflaredInstallDirectories(validated: ValidatedCloudflaredDirectories): void {
-  const currentUid = getCurrentUid();
+  const currentUid = getCurrentUid(undefined, validated.winCtx.platform);
 
   let peekfeedStat: Stats;
   try {
@@ -655,7 +901,12 @@ function revalidateCloudflaredInstallDirectories(validated: ValidatedCloudflared
       `Refusing to install cloudflared: validated directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${validated.peekfeedDir}`,
     );
   }
-  assertSafePrivateInstallDirectory(validated.peekfeedDir, peekfeedStat, currentUid);
+  assertSafePrivateInstallDirectory(
+    validated.peekfeedDir,
+    peekfeedStat,
+    currentUid,
+    validated.winCtx,
+  );
   if (peekfeedStat.dev !== validated.peekfeedDev || peekfeedStat.ino !== validated.peekfeedIno) {
     throw new Error(
       `Refusing to install cloudflared: validated directory was replaced: ${validated.peekfeedDir}`,
@@ -670,7 +921,7 @@ function revalidateCloudflaredInstallDirectories(validated: ValidatedCloudflared
       `Refusing to install cloudflared: validated bin directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${validated.binDir}`,
     );
   }
-  assertSafePrivateInstallDirectory(validated.binDir, binStat, currentUid);
+  assertSafePrivateInstallDirectory(validated.binDir, binStat, currentUid, validated.winCtx);
   if (binStat.dev !== validated.binDev || binStat.ino !== validated.binIno) {
     throw new Error(
       `Refusing to install cloudflared: validated bin directory was replaced: ${validated.binDir}`,
@@ -706,7 +957,7 @@ function cleanupTemporaryCloudflaredFile(
         return;
       }
     }
-    const currentUid = getCurrentUid();
+    const currentUid = getCurrentUid(undefined, validated.winCtx.platform);
     if (currentUid !== undefined && st.uid !== currentUid) {
       return;
     }
@@ -718,13 +969,15 @@ function cleanupTemporaryCloudflaredFile(
 
 function ensureValidatedCloudflaredBinDirectories(
   workspaceDir = process.cwd(),
+  hooks?: WindowsCloudflaredValidationHooks,
 ): ValidatedCloudflaredDirectories {
+  const winCtx = createWindowsValidationContext(hooks);
   const wsDir = resolve(workspaceDir);
   if (!existsSync(wsDir)) {
     mkdirSync(wsDir, { recursive: true });
   }
 
-  const currentUid = getCurrentUid();
+  const currentUid = getCurrentUid(undefined, winCtx.platform);
 
   const peekfeedDir = resolve(wsDir, ".peekfeed");
   let createdPeekfeedDir = false;
@@ -741,12 +994,26 @@ function ensureValidatedCloudflaredBinDirectories(
   if (peekfeedStat.isSymbolicLink() || !peekfeedStat.isDirectory()) {
     throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${peekfeedDir}`);
   }
-  if (currentUid !== undefined && (peekfeedStat.mode & 0o7777) !== 0o700) {
+  if (winCtx.platform === "win32" && createdPeekfeedDir) {
+    winCtx.enforcePrivateDirAcl(peekfeedDir);
+    const postAclStat = lstatSync(peekfeedDir);
+    if (
+      postAclStat.isSymbolicLink() ||
+      !postAclStat.isDirectory() ||
+      postAclStat.dev !== peekfeedStat.dev ||
+      postAclStat.ino !== peekfeedStat.ino
+    ) {
+      throw new Error(
+        `Refusing to install cloudflared: directory identity changed during Windows ACL enforcement: ${peekfeedDir}`,
+      );
+    }
+    peekfeedStat = postAclStat;
+  } else if (currentUid !== undefined && (peekfeedStat.mode & 0o7777) !== 0o700) {
     peekfeedStat = createdPeekfeedDir
       ? normalizeNewlyCreatedPrivateDirectory(peekfeedDir, peekfeedStat, currentUid)
       : migrateLegacyPrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
   }
-  assertSafePrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
+  assertSafePrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid, winCtx);
 
   const binDir = resolve(peekfeedDir, "bin");
   let createdBinDir = false;
@@ -763,16 +1030,30 @@ function ensureValidatedCloudflaredBinDirectories(
   if (binStat.isSymbolicLink() || !binStat.isDirectory()) {
     throw new Error(`Refusing to install cloudflared into non-directory or symlink: ${binDir}`);
   }
-  if (currentUid !== undefined && (binStat.mode & 0o7777) !== 0o700) {
+  if (winCtx.platform === "win32" && createdBinDir) {
+    winCtx.enforcePrivateDirAcl(binDir);
+    const postAclStat = lstatSync(binDir);
+    if (
+      postAclStat.isSymbolicLink() ||
+      !postAclStat.isDirectory() ||
+      postAclStat.dev !== binStat.dev ||
+      postAclStat.ino !== binStat.ino
+    ) {
+      throw new Error(
+        `Refusing to install cloudflared: bin directory identity changed during Windows ACL enforcement: ${binDir}`,
+      );
+    }
+    binStat = postAclStat;
+  } else if (currentUid !== undefined && (binStat.mode & 0o7777) !== 0o700) {
     binStat = createdBinDir
       ? normalizeNewlyCreatedPrivateDirectory(binDir, binStat, currentUid)
       : migrateLegacyPrivateInstallDirectory(binDir, binStat, currentUid);
   }
-  assertSafePrivateInstallDirectory(binDir, binStat, currentUid);
+  assertSafePrivateInstallDirectory(binDir, binStat, currentUid, winCtx);
 
   // Re-verify `.peekfeed` did not change while creating/validating `bin`.
   const recheckPeekfeedStat = lstatSync(peekfeedDir);
-  assertSafePrivateInstallDirectory(peekfeedDir, recheckPeekfeedStat, currentUid);
+  assertSafePrivateInstallDirectory(peekfeedDir, recheckPeekfeedStat, currentUid, winCtx);
   if (recheckPeekfeedStat.dev !== peekfeedStat.dev || recheckPeekfeedStat.ino !== peekfeedStat.ino) {
     throw new Error(
       `Refusing to install cloudflared: validated directory was replaced: ${peekfeedDir}`,
@@ -786,6 +1067,7 @@ function ensureValidatedCloudflaredBinDirectories(
     binDir,
     binDev: binStat.dev,
     binIno: binStat.ino,
+    winCtx,
   };
 }
 
@@ -795,50 +1077,57 @@ function ensureValidatedCloudflaredBinDirectories(
  * when newly created under a setgid parent) so subsequent `host.json` publication in the
  * same workspace remains compatible with strict `0700` validation.
  */
-export function ensureCloudflaredBinDirectory(workspaceDir = process.cwd()): string {
-  return ensureValidatedCloudflaredBinDirectories(workspaceDir).binDir;
+export function ensureCloudflaredBinDirectory(
+  workspaceDir = process.cwd(),
+  options?: WindowsCloudflaredValidationHooks,
+): string {
+  return ensureValidatedCloudflaredBinDirectories(workspaceDir, options).binDir;
 }
 
 /**
  * Downloads the official cloudflared binary into `<workspaceDir>/.peekfeed/bin/cloudflared`
  * (gitignored, repo-local) without touching global system directories.
  */
-export async function ensureCloudflaredBinary(options: {
-  workspaceDir?: string;
-  onLog?: (msg: string) => void;
-  /** Optional custom fetch implementation (for deterministic synthetic tests). */
-  fetchImpl?: typeof fetch;
-  /** @internal Optional override for the temporary filename inside `.peekfeed/bin` (for deterministic tests). */
-  tempFileName?: string;
-  /** @internal Optional hook invoked after closing the staged temp file and before final revalidation + `renameSync`. */
-  onBeforeRename?: (stage: { tmpDest: string; dest: string; binDir: string }) => void;
-  /** @internal Optional override for POSIX uid checks (for deterministic synthetic tests). */
-  posixIdentityOverride?: { uid?: number };
-} = {}): Promise<string> {
-  const localBin = getLocalCloudflaredPath(options.workspaceDir);
+export async function ensureCloudflaredBinary(
+  options: {
+    workspaceDir?: string;
+    onLog?: (msg: string) => void;
+    /** Optional custom fetch implementation (for deterministic synthetic tests). */
+    fetchImpl?: typeof fetch;
+    /** @internal Optional override for the temporary filename inside `.peekfeed/bin` (for deterministic tests). */
+    tempFileName?: string;
+    /** @internal Optional hook invoked after closing the staged temp file and before final revalidation + `renameSync`. */
+    onBeforeRename?: (stage: { tmpDest: string; dest: string; binDir: string }) => void;
+    /** @internal Optional override for POSIX uid checks (for deterministic synthetic tests). */
+    posixIdentityOverride?: { uid?: number };
+  } & WindowsCloudflaredValidationHooks = {},
+): Promise<string> {
+  const winCtx = createWindowsValidationContext(options);
+  const platform = winCtx.platform;
+  const localBin = getLocalCloudflaredPath(options.workspaceDir, platform);
   if (hasExistingPathEntry(localBin)) {
     return validateExistingWorkspaceCloudflaredBinary(
       options.workspaceDir,
       localBin,
       options.posixIdentityOverride,
-      { migrateLegacyDirectories: true },
+      { migrateLegacyDirectories: true, winCtx },
     );
   }
 
-  const existingOnPath = resolveCloudflaredBinaryOnPath();
+  const existingOnPath = resolveCloudflaredBinaryOnPath(undefined, platform);
   if (existingOnPath) {
     return existingOnPath;
   }
 
-  const url = getCloudflaredDownloadUrl();
+  const url = getCloudflaredDownloadUrl(platform);
   if (url.endsWith(".tgz")) {
     throw new Error(
-      `Please install cloudflared via Homebrew (brew install cloudflared) on macOS, or place the binary at ${getLocalCloudflaredPath(options.workspaceDir)}.`,
+      `Please install cloudflared via Homebrew (brew install cloudflared) on macOS, or place the binary at ${getLocalCloudflaredPath(options.workspaceDir, platform)}.`,
     );
   }
 
-  const validatedDirs = ensureValidatedCloudflaredBinDirectories(options.workspaceDir);
-  const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
+  const validatedDirs = ensureValidatedCloudflaredBinDirectories(options.workspaceDir, options);
+  const binName = platform === "win32" ? "cloudflared.exe" : "cloudflared";
   const dest = resolve(validatedDirs.binDir, binName);
 
   options.onLog?.(`[peekfeed] Downloading cloudflared to ${dest}...`);
@@ -865,7 +1154,7 @@ export async function ensureCloudflaredBinary(options: {
     throw new Error(`Invalid temporary cloudflared filename: ${tmpName}`);
   }
   const tmpDest = resolve(validatedDirs.binDir, tmpName);
-  const currentUid = getCurrentUid();
+  const currentUid = getCurrentUid(undefined, platform);
 
   let fd: number | undefined;
   let tmpCreated = false;
@@ -892,7 +1181,7 @@ export async function ensureCloudflaredBinary(options: {
       const payload = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       writeAllSync(fd, payload, "cloudflared binary");
 
-      if (process.platform !== "win32") {
+      if (platform !== "win32") {
         fchmodSync(fd, 0o755);
         const chmodStat = fstatSync(fd);
         if (
@@ -940,7 +1229,7 @@ export async function ensureCloudflaredBinary(options: {
         `Refusing to publish temporary cloudflared binary whose identity changed: ${tmpDest}`,
       );
     }
-    if (process.platform !== "win32" && (tmpPathStat.mode & 0o7777) !== 0o755) {
+    if (platform !== "win32" && (tmpPathStat.mode & 0o7777) !== 0o755) {
       throw new Error(
         `Refusing to publish temporary cloudflared binary whose permissions changed: ${tmpDest}`,
       );
@@ -973,21 +1262,25 @@ function destroyChildStdio(child: ChildProcess): void {
   }
 }
 
-function isPidGone(pid: number): boolean {
+function isErrnoCode(err: unknown, code: string): boolean {
+  return (err as NodeJS.ErrnoException | null | undefined)?.code === code;
+}
+
+function isPidGone(pid: number, killProcess: typeof process.kill = process.kill): boolean {
   try {
-    process.kill(pid, 0);
+    killProcess(pid, 0);
     return false;
   } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+    return isErrnoCode(err, "ESRCH");
   }
 }
 
-function isProcessGroupGone(pid: number): boolean {
+function isProcessGroupGone(pid: number, killProcess: typeof process.kill = process.kill): boolean {
   try {
-    process.kill(-pid, 0);
+    killProcess(-pid, 0);
     return false;
   } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+    return isErrnoCode(err, "ESRCH");
   }
 }
 
@@ -997,48 +1290,68 @@ async function terminateChild(
     detached: boolean;
     termGraceMs?: number;
     killWaitMs?: number;
+    processKillImpl?: typeof process.kill;
+    hasExited?: () => boolean;
   },
 ): Promise<void> {
   const termGraceMs = options.termGraceMs ?? DEFAULT_TERM_GRACE_MS;
   const killWaitMs = options.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
+  const killProcess = options.processKillImpl ?? process.kill;
   const pid = child.pid;
-  const canSignalPid = pid !== undefined && Number.isInteger(pid) && pid > 0 && pid !== process.pid;
-  let sawExitOrClose = child.exitCode !== null || Boolean(child.signalCode);
+  // Require pid > 1 so POSIX kill(-pid, ...) can never target -1 (all user processes).
+  const canSignalPid = pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+  let sawExit =
+    Boolean(options.hasExited?.()) || child.exitCode !== null || Boolean(child.signalCode);
 
-  const onExitOrClose = () => {
-    sawExitOrClose = true;
+  const onExit = () => {
+    sawExit = true;
   };
-  child.on("exit", onExitOrClose);
-  child.on("close", onExitOrClose);
+  const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (code !== null || signal !== null) {
+      sawExit = true;
+    }
+  };
+  child.on("exit", onExit);
+  child.on("close", onClose);
 
   const isTerminated = (): boolean => {
-    const exited = sawExitOrClose || child.exitCode !== null || Boolean(child.signalCode);
+    const exited =
+      sawExit ||
+      Boolean(options.hasExited?.()) ||
+      child.exitCode !== null ||
+      Boolean(child.signalCode);
     if (canSignalPid) {
       if (options.detached) {
-        return isProcessGroupGone(pid) && (exited || isPidGone(pid));
+        return isProcessGroupGone(pid, killProcess) && (exited || isPidGone(pid, killProcess));
       }
-      return exited || isPidGone(pid);
+      return exited || isPidGone(pid, killProcess);
     }
     return exited;
   };
 
-  const sendSignal = (signal: NodeJS.Signals): void => {
+  const sendSignal = (signal: NodeJS.Signals): { signalError?: unknown } => {
     let groupSignalled = false;
+    let signalError: unknown;
     if (options.detached && canSignalPid) {
       try {
-        process.kill(-pid, signal);
+        killProcess(-pid, signal);
         groupSignalled = true;
-      } catch {
-        // Process group may already be gone or running under a test stub; fall through to child.kill.
+      } catch (err) {
+        if (!isErrnoCode(err, "ESRCH")) {
+          signalError = err;
+        }
       }
     }
     if (!groupSignalled || signal === "SIGKILL") {
       try {
         child.kill(signal);
-      } catch {
-        // Ignore ESRCH/already-exited errors; termination is explicitly verified below.
+      } catch (err) {
+        if (!isErrnoCode(err, "ESRCH")) {
+          signalError ??= err;
+        }
       }
     }
+    return { signalError };
   };
 
   const waitUntilTerminated = (timeoutMs: number): Promise<boolean> => {
@@ -1057,7 +1370,7 @@ async function terminateChild(
         if (pollTimer !== undefined) clearInterval(pollTimer);
         if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
         child.off("exit", check);
-        child.off("close", check);
+        child.off("close", checkClose);
         resolveWait(ok);
       };
 
@@ -1069,8 +1382,15 @@ async function terminateChild(
         }
       };
 
+      const checkClose = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (code !== null || signal !== null) {
+          sawExit = true;
+        }
+        check();
+      };
+
       child.on("exit", check);
-      child.on("close", check);
+      child.on("close", checkClose);
       pollTimer = setInterval(check, TERMINATE_POLL_MS);
       timeoutTimer = setTimeout(() => finish(isTerminated()), timeoutMs);
     });
@@ -1081,12 +1401,21 @@ async function terminateChild(
       return;
     }
 
-    sendSignal("SIGTERM");
-    if (await waitUntilTerminated(termGraceMs)) {
+    const termResult = sendSignal("SIGTERM");
+    if (!termResult.signalError && (await waitUntilTerminated(termGraceMs))) {
       return;
     }
 
-    sendSignal("SIGKILL");
+    const killResult = sendSignal("SIGKILL");
+    const signalError = killResult.signalError ?? termResult.signalError;
+    if (signalError) {
+      throw new TunnelTerminationError(
+        `Failed to terminate cloudflared process${canSignalPid ? ` (pid=${pid})` : ""}: ${
+          signalError instanceof Error ? signalError.message : String(signalError)
+        }`,
+        { cause: signalError },
+      );
+    }
     if (await waitUntilTerminated(killWaitMs)) {
       return;
     }
@@ -1095,8 +1424,8 @@ async function terminateChild(
       `Failed to terminate cloudflared process${canSignalPid ? ` (pid=${pid})` : ""}: process did not exit after SIGKILL`,
     );
   } finally {
-    child.off("exit", onExitOrClose);
-    child.off("close", onExitOrClose);
+    child.off("exit", onExit);
+    child.off("close", onClose);
     destroyChildStdio(child);
   }
 }
@@ -1128,13 +1457,21 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         `Refusing to tunnel port ${params.localPort}: only the guest-only listener port ${expectedPort} may be exposed.`,
       );
     }
+    const platform = this.options.platformOverride ?? process.platform;
     const bin =
       this.options.binaryPath ??
-      resolveCloudflaredBinary({ workspaceDir: this.options.workspaceDir });
+      resolveCloudflaredBinary({
+        workspaceDir: this.options.workspaceDir,
+        platformOverride: this.options.platformOverride,
+        windowsExecFileSync: this.options.windowsExecFileSync,
+        inspectWindowsSecurityDescriptor: this.options.inspectWindowsSecurityDescriptor,
+        resolveWindowsUserSid: this.options.resolveWindowsUserSid,
+        enforceWindowsPrivateAcl: this.options.enforceWindowsPrivateAcl,
+      });
 
     if (!bin) {
       throw new Error(
-        `cloudflared not found on PATH or at ${getLocalCloudflaredPath(this.options.workspaceDir)}. Run with --install-tunnel or install cloudflared.`,
+        `cloudflared not found on PATH or at ${getLocalCloudflaredPath(this.options.workspaceDir, platform)}. Run with --install-tunnel or install cloudflared.`,
       );
     }
 
@@ -1148,20 +1485,38 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       args.push("--protocol", this.options.protocol);
     }
 
-    const detached = process.platform !== "win32";
+    const detached = platform !== "win32";
     const spawnFn = this.options.spawnImpl ?? spawn;
     const child = spawnFn(bin, args, {
       stdio: ["ignore", "pipe", "pipe"],
       detached,
     });
 
+    let childExited = child.exitCode !== null || Boolean(child.signalCode);
+    child.once("exit", () => {
+      childExited = true;
+    });
+
     let stopPromise: Promise<void> | undefined;
-    const stopChild = () =>
-      (stopPromise ??= terminateChild(child, {
+    const stopChild = () => {
+      if (stopPromise) {
+        return stopPromise;
+      }
+      const promise = terminateChild(child, {
         detached,
         termGraceMs: this.options.termGraceMs,
         killWaitMs: this.options.killWaitMs,
-      }));
+        processKillImpl: this.options.processKillImpl,
+        hasExited: () => childExited,
+      }).catch((err) => {
+        if (stopPromise === promise) {
+          stopPromise = undefined;
+        }
+        throw err;
+      });
+      stopPromise = promise;
+      return promise;
+    };
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {

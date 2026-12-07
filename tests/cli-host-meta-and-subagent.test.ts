@@ -7249,6 +7249,674 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       }
     }
   });
+
+  test("Windows automatic tunnel discovery validates owner SID and DACL on cloudflared.exe and containing directories and fails closed", async () => {
+    const dir = makeTempDir("cloudflared-win-acl");
+    const savedPath = process.env.PATH;
+    const savedSystemRoot = process.env.SystemRoot;
+    const savedSYSTEMROOT = process.env.SYSTEMROOT;
+    const savedWindir = process.env.WINDIR;
+    const savedLowerWindir = process.env.windir;
+
+    const currentUserSid = "S-1-5-21-3623811015-3361044348-30300820-1001";
+    const otherUserSid = "S-1-5-21-3623811015-3361044348-30300820-1002";
+    const systemSid = "S-1-5-18";
+    const adminsSid = "S-1-5-32-544";
+    const usersSid = "S-1-5-32-545";
+    const everyoneSid = "S-1-1-0";
+    const creatorOwnerSid = "S-1-3-0";
+
+    const WIN_FULL = 0x001f01ff;
+    const WIN_MODIFY = 0x001301bf;
+    const WIN_READ_EXEC = 0x001200a9;
+    const WIN_WRITE_DATA = 0x00000002;
+    const WIN_APPEND_DATA = 0x00000004;
+    const WIN_DELETE_CHILD = 0x00000040;
+    const WIN_WRITE_DAC = 0x00040000;
+    const WIN_TAKE_OWNERSHIP = 0x00080000;
+    const WIN_GENERIC_WRITE = 0x40000000;
+    const WIN_GENERIC_ALL = 0x10000000;
+    const WIN_PROP_INHERIT_ONLY = 2;
+
+    type MockWinAce = {
+      sid: string;
+      type: "Allow" | "Deny";
+      rights: number;
+      inherited: boolean;
+      inheritanceFlags: number;
+      propagationFlags: number;
+    };
+    type MockWinSd = {
+      ownerSid: string;
+      protected: boolean;
+      aces: MockWinAce[];
+    };
+
+    const makeTrustedSd = (
+      ownerSid: string,
+      isDir: boolean,
+      extraAces: MockWinAce[] = [],
+    ): MockWinSd => ({
+      ownerSid,
+      protected: true,
+      aces: [
+        {
+          sid: currentUserSid,
+          type: "Allow",
+          rights: WIN_FULL,
+          inherited: false,
+          inheritanceFlags: isDir ? 3 : 0,
+          propagationFlags: 0,
+        },
+        {
+          sid: systemSid,
+          type: "Allow",
+          rights: WIN_FULL,
+          inherited: false,
+          inheritanceFlags: isDir ? 3 : 0,
+          propagationFlags: 0,
+        },
+        {
+          sid: adminsSid,
+          type: "Allow",
+          rights: WIN_FULL,
+          inherited: false,
+          inheritanceFlags: isDir ? 3 : 0,
+          propagationFlags: 0,
+        },
+        ...extraAces,
+      ],
+    });
+
+    const createMockWinExec = (config: {
+      sds: Map<string, MockWinSd | string | Error>;
+      whoamiResult?: string | Error;
+    }): typeof execFileSync => {
+      return ((cmd: string, _args: readonly string[] = [], opts?: { env?: NodeJS.ProcessEnv }) => {
+        const lowerCmd = cmd.toLowerCase();
+        if (lowerCmd.endsWith("\\whoami.exe")) {
+          if (config.whoamiResult instanceof Error) {
+            throw config.whoamiResult;
+          }
+          return config.whoamiResult ?? `"TESTHOST\\\\devuser","${currentUserSid}"\r\n`;
+        }
+        if (lowerCmd.endsWith("\\powershell.exe")) {
+          const target = opts?.env?.PEEKFEED_ACL_PATH ?? "";
+          const entry = config.sds.get(target);
+          if (entry instanceof Error) {
+            throw entry;
+          }
+          if (typeof entry === "string") {
+            return entry;
+          }
+          if (entry) {
+            return JSON.stringify(entry);
+          }
+          throw new Error(`No synthetic Windows SD configured for ${target}`);
+        }
+        throw new Error(`Unexpected Windows command: ${cmd}`);
+      }) as unknown as typeof execFileSync;
+    };
+
+    let fetchCalls = 0;
+    const failingFetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("fetchImpl must not be called when validating existing Windows cloudflared.exe");
+    }) as typeof fetch;
+
+    const createWorkspace = (name: string) => {
+      const ws = resolve(dir, name);
+      const peekfeedDir = resolve(ws, ".peekfeed");
+      const binDir = resolve(peekfeedDir, "bin");
+      const binPath = resolve(binDir, "cloudflared.exe");
+      mkdirSync(binDir, { recursive: true, mode: 0o700 });
+      writeFileSync(binPath, "MZ-synthetic-cloudflared-exe\n", { mode: 0o755 });
+      return { ws, peekfeedDir, binDir, binPath };
+    };
+
+    try {
+      process.env.PATH = "";
+      process.env.SystemRoot = "C:\\Windows";
+      delete process.env.SYSTEMROOT;
+      delete process.env.WINDIR;
+      delete process.env.windir;
+
+      // 1. Trusted owner (current user / SYSTEM / Administrators) with trusted-only ACEs passes
+      //    (including optional read-only Users RX and inherit-only CREATOR OWNER on directories).
+      for (const ownerSid of [currentUserSid, systemSid, adminsSid]) {
+        const { ws, peekfeedDir, binDir, binPath } = createWorkspace(`trusted-${ownerSid}`);
+        const sds = new Map<string, MockWinSd>([
+          [
+            peekfeedDir,
+            makeTrustedSd(ownerSid, true, [
+              {
+                sid: creatorOwnerSid,
+                type: "Allow",
+                rights: WIN_FULL,
+                inherited: false,
+                inheritanceFlags: 3,
+                propagationFlags: WIN_PROP_INHERIT_ONLY,
+              },
+            ]),
+          ],
+          [
+            binDir,
+            makeTrustedSd(ownerSid, true, [
+              {
+                sid: usersSid,
+                type: "Allow",
+                rights: WIN_READ_EXEC,
+                inherited: true,
+                inheritanceFlags: 3,
+                propagationFlags: 0,
+              },
+            ]),
+          ],
+          [
+            binPath,
+            makeTrustedSd(ownerSid, false, [
+              {
+                sid: usersSid,
+                type: "Allow",
+                rights: WIN_READ_EXEC,
+                inherited: true,
+                inheritanceFlags: 0,
+                propagationFlags: 0,
+              },
+            ]),
+          ],
+        ]);
+        const winExec = createMockWinExec({ sds });
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: ws,
+            platformOverride: "win32",
+            windowsExecFileSync: winExec,
+          }),
+        ).toBe(binPath);
+        const ensured = await ensureCloudflaredBinary({
+          workspaceDir: ws,
+          fetchImpl: failingFetch,
+          platformOverride: "win32",
+          windowsExecFileSync: winExec,
+        });
+        expect(ensured).toBe(binPath);
+      }
+
+      // 2. Writable cloudflared.exe by Users, Everyone, or another local account (across write,
+      //    append, modify, full-control, WRITE_DAC, TakeOwnership, GenericWrite, GenericAll, and
+      //    even when paired with a Deny ACE) MUST fail closed and never be reused even via PATH.
+      const independentPathDir = resolve(dir, "good-win-path");
+      mkdirSync(independentPathDir, { mode: 0o755 });
+      const independentPathBin = resolve(independentPathDir, "cloudflared.exe");
+      writeFileSync(independentPathBin, "MZ-independent-path-cloudflared\n", { mode: 0o755 });
+
+      const unsafeBinaryCases: Array<{ label: string; sid: string; rights: number; withDeny?: boolean }> = [
+        { label: "users-write-data", sid: usersSid, rights: WIN_WRITE_DATA },
+        { label: "users-append-data", sid: usersSid, rights: WIN_APPEND_DATA },
+        { label: "users-modify", sid: usersSid, rights: WIN_MODIFY },
+        { label: "users-full-control", sid: usersSid, rights: WIN_FULL },
+        { label: "users-write-dac", sid: usersSid, rights: WIN_WRITE_DAC },
+        { label: "users-take-ownership", sid: usersSid, rights: WIN_TAKE_OWNERSHIP },
+        { label: "everyone-generic-write", sid: everyoneSid, rights: WIN_GENERIC_WRITE, withDeny: true },
+        { label: "everyone-generic-all", sid: everyoneSid, rights: WIN_GENERIC_ALL },
+        { label: "other-account-write", sid: otherUserSid, rights: WIN_READ_EXEC | WIN_WRITE_DATA },
+      ];
+
+      for (const tc of unsafeBinaryCases) {
+        const { ws, peekfeedDir, binDir, binPath } = createWorkspace(`unsafe-bin-${tc.label}`);
+        const extraAces: MockWinAce[] = [];
+        if (tc.withDeny) {
+          extraAces.push({
+            sid: tc.sid,
+            type: "Deny",
+            rights: tc.rights,
+            inherited: true,
+            inheritanceFlags: 0,
+            propagationFlags: 0,
+          });
+        }
+        extraAces.push({
+          sid: tc.sid,
+          type: "Allow",
+          rights: tc.rights,
+          inherited: true,
+          inheritanceFlags: 0,
+          propagationFlags: 0,
+        });
+        const sds = new Map<string, MockWinSd>([
+          [peekfeedDir, makeTrustedSd(currentUserSid, true)],
+          [binDir, makeTrustedSd(currentUserSid, true)],
+          [binPath, makeTrustedSd(currentUserSid, false, extraAces)],
+        ]);
+        const winExec = createMockWinExec({ sds });
+
+        // Even when `.peekfeed/bin` is on PATH, the rejected binary MUST NOT be returned.
+        process.env.PATH = binDir;
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: ws,
+            platformOverride: "win32",
+            windowsExecFileSync: winExec,
+          }),
+        ).toBeUndefined();
+
+        // With an independent PATH entry after `.peekfeed/bin`, fallback skips the unsafe workspace binary.
+        process.env.PATH = `${binDir};${independentPathDir}`;
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: ws,
+            platformOverride: "win32",
+            windowsExecFileSync: winExec,
+          }),
+        ).toBe(independentPathBin);
+
+        process.env.PATH = "";
+        await expect(
+          ensureCloudflaredBinary({
+            workspaceDir: ws,
+            fetchImpl: failingFetch,
+            platformOverride: "win32",
+            windowsExecFileSync: winExec,
+          }),
+        ).rejects.toThrow(/unsafe Windows rights/);
+      }
+
+      // 3. Untrusted owner on binary or containing directory fails closed, and CloudflareTunnelAdapter refuses to spawn it.
+      for (const targetKind of ["binary", "binDir", "peekfeedDir"] as const) {
+        const { ws, peekfeedDir, binDir, binPath } = createWorkspace(`untrusted-owner-${targetKind}`);
+        const sds = new Map<string, MockWinSd>([
+          [peekfeedDir, makeTrustedSd(targetKind === "peekfeedDir" ? otherUserSid : currentUserSid, true)],
+          [binDir, makeTrustedSd(targetKind === "binDir" ? otherUserSid : currentUserSid, true)],
+          [binPath, makeTrustedSd(targetKind === "binary" ? otherUserSid : currentUserSid, false)],
+        ]);
+        const winExec = createMockWinExec({ sds });
+        let spawnCalled = false;
+        const adapter = new CloudflareTunnelAdapter({
+          workspaceDir: ws,
+          platformOverride: "win32",
+          windowsExecFileSync: winExec,
+          spawnImpl: (() => {
+            spawnCalled = true;
+            throw new Error("spawnImpl must not be called for untrusted Windows binary");
+          }) as unknown as typeof spawn,
+        });
+
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: ws,
+            platformOverride: "win32",
+            windowsExecFileSync: winExec,
+          }),
+        ).toBeUndefined();
+        await expect(
+          ensureCloudflaredBinary({
+            workspaceDir: ws,
+            fetchImpl: failingFetch,
+            platformOverride: "win32",
+            windowsExecFileSync: winExec,
+          }),
+        ).rejects.toThrow(/owned by untrusted Windows SID/);
+        await expect(
+          adapter.start({ localPort: 4173, streamId: `win-owner-${targetKind}` }),
+        ).rejects.toThrow(/cloudflared not found/);
+        expect(spawnCalled).toBe(false);
+      }
+
+      // 4. Writable containing directory (`.peekfeed` or `.peekfeed/bin`) by Users / Everyone / another account fails closed.
+      const unsafeDirCases: Array<{
+        label: string;
+        dirKind: "peekfeedDir" | "binDir";
+        sid: string;
+        rights: number;
+      }> = [
+        { label: "peekfeed-users-append", dirKind: "peekfeedDir", sid: usersSid, rights: WIN_APPEND_DATA },
+        { label: "peekfeed-everyone-delete-child", dirKind: "peekfeedDir", sid: everyoneSid, rights: WIN_DELETE_CHILD },
+        { label: "bindir-users-write", dirKind: "binDir", sid: usersSid, rights: WIN_WRITE_DATA },
+        { label: "bindir-everyone-modify", dirKind: "binDir", sid: everyoneSid, rights: WIN_MODIFY },
+        { label: "bindir-other-write-dac", dirKind: "binDir", sid: otherUserSid, rights: WIN_WRITE_DAC },
+      ];
+      for (const tc of unsafeDirCases) {
+        const { ws, peekfeedDir, binDir, binPath } = createWorkspace(`unsafe-dir-${tc.label}`);
+        const badAce: MockWinAce = {
+          sid: tc.sid,
+          type: "Allow",
+          rights: tc.rights,
+          inherited: false,
+          inheritanceFlags: 3,
+          propagationFlags: 0,
+        };
+        const sds = new Map<string, MockWinSd>([
+          [peekfeedDir, makeTrustedSd(currentUserSid, true, tc.dirKind === "peekfeedDir" ? [badAce] : [])],
+          [binDir, makeTrustedSd(currentUserSid, true, tc.dirKind === "binDir" ? [badAce] : [])],
+          [binPath, makeTrustedSd(currentUserSid, false)],
+        ]);
+        const winExec = createMockWinExec({ sds });
+        process.env.PATH = binDir;
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: ws,
+            platformOverride: "win32",
+            windowsExecFileSync: winExec,
+          }),
+        ).toBeUndefined();
+        process.env.PATH = "";
+        await expect(
+          ensureCloudflaredBinary({
+            workspaceDir: ws,
+            fetchImpl: failingFetch,
+            platformOverride: "win32",
+            windowsExecFileSync: winExec,
+          }),
+        ).rejects.toThrow(/unsafe Windows rights/);
+      }
+
+      // 5. Uninspectable ACLs fail closed (whoami error, powershell error/reparse point, malformed JSON, empty ACEs/NULL DACL, missing SystemRoot).
+      const { ws: wsInspect, peekfeedDir: inspectPeekfeed, binDir: inspectBinDir, binPath: inspectBin } =
+        createWorkspace("uninspectable");
+      const uninspectableCases: Array<{
+        label: string;
+        exec: typeof execFileSync;
+        pattern: RegExp;
+      }> = [
+        {
+          label: "whoami-error",
+          exec: createMockWinExec({ sds: new Map(), whoamiResult: new Error("whoami failed") }),
+          pattern: /Failed to resolve current Windows user SID/,
+        },
+        {
+          label: "powershell-reparse-error",
+          exec: createMockWinExec({
+            sds: new Map<string, MockWinSd | Error>([
+              [inspectPeekfeed, makeTrustedSd(currentUserSid, true)],
+              [inspectBinDir, makeTrustedSd(currentUserSid, true)],
+              [inspectBin, new Error("PowerShell exited with code 2 (reparse point)")],
+            ]),
+          }),
+          pattern: /Failed to verify Windows security descriptor/,
+        },
+        {
+          label: "malformed-json",
+          exec: createMockWinExec({
+            sds: new Map<string, MockWinSd | string>([
+              [inspectPeekfeed, makeTrustedSd(currentUserSid, true)],
+              [inspectBinDir, makeTrustedSd(currentUserSid, true)],
+              [inspectBin, "{not-valid-json"],
+            ]),
+          }),
+          pattern: /malformed JSON/,
+        },
+        {
+          label: "null-dacl-empty-aces",
+          exec: createMockWinExec({
+            sds: new Map<string, MockWinSd>([
+              [inspectPeekfeed, makeTrustedSd(currentUserSid, true)],
+              [inspectBinDir, makeTrustedSd(currentUserSid, true)],
+              [inspectBin, { ownerSid: currentUserSid, protected: true, aces: [] }],
+            ]),
+          }),
+          pattern: /no ACE entries found/,
+        },
+      ];
+      for (const tc of uninspectableCases) {
+        expect(
+          resolveCloudflaredBinary({
+            workspaceDir: wsInspect,
+            platformOverride: "win32",
+            windowsExecFileSync: tc.exec,
+          }),
+        ).toBeUndefined();
+        await expect(
+          ensureCloudflaredBinary({
+            workspaceDir: wsInspect,
+            fetchImpl: failingFetch,
+            platformOverride: "win32",
+            windowsExecFileSync: tc.exec,
+          }),
+        ).rejects.toThrow(tc.pattern);
+      }
+
+      // Missing SystemRoot/WINDIR also fails closed without invoking any external tool.
+      delete process.env.SystemRoot;
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: wsInspect,
+          platformOverride: "win32",
+        }),
+      ).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsInspect,
+          fetchImpl: failingFetch,
+          platformOverride: "win32",
+        }),
+      ).rejects.toThrow(/SystemRoot\/WINDIR/);
+
+      // Direct injectable Windows ACL hooks also pass when trusted and fail closed when writable.
+      const trustedHooks = {
+        platformOverride: "win32" as const,
+        resolveWindowsUserSid: () => currentUserSid,
+        inspectWindowsSecurityDescriptor: (targetPath: string) =>
+          makeTrustedSd(currentUserSid, targetPath !== inspectBin),
+      };
+      expect(resolveCloudflaredBinary({ workspaceDir: wsInspect, ...trustedHooks })).toBe(inspectBin);
+      expect(
+        resolveCloudflaredBinary({
+          workspaceDir: wsInspect,
+          platformOverride: "win32",
+          resolveWindowsUserSid: () => currentUserSid,
+          inspectWindowsSecurityDescriptor: () => {
+            throw new Error("ACL query denied");
+          },
+        }),
+      ).toBeUndefined();
+      expect(fetchCalls).toBe(0);
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+      if (savedSystemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = savedSystemRoot;
+      if (savedSYSTEMROOT === undefined) delete process.env.SYSTEMROOT;
+      else process.env.SYSTEMROOT = savedSYSTEMROOT;
+      if (savedWindir === undefined) delete process.env.WINDIR;
+      else process.env.WINDIR = savedWindir;
+      if (savedLowerWindir === undefined) delete process.env.windir;
+      else process.env.windir = savedLowerWindir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CloudflareTunnelAdapter rejects teardown with TunnelTerminationError (and does not cache success) when signaling throws EPERM", async () => {
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // 1. child.kill() throws EPERM (even if a stray close(null, null) event fires):
+    //    handle.close() MUST reject with TunnelTerminationError (preserving EPERM cause)
+    //    and MUST NOT cache success on subsequent close() retries.
+    const makeEpermChild = (opts?: { pid?: number; failOnlyOnSigkill?: boolean }) => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const signals: string[] = [];
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      if (opts?.pid !== undefined) {
+        Object.defineProperty(proc, "pid", { value: opts.pid });
+      }
+      Object.defineProperty(proc, "exitCode", { get: () => null });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      Object.defineProperty(proc, "killed", { get: () => false });
+      proc.kill = ((signal?: NodeJS.Signals | number) => {
+        const sig = String(signal ?? "SIGTERM");
+        signals.push(sig);
+        // Simulate a stray stdio close without process exit; must NOT be treated as termination.
+        proc.emit("close", null, null);
+        if (!opts?.failOnlyOnSigkill || sig === "SIGKILL") {
+          throw makeErrno("EPERM", `kill ${sig} EPERM`);
+        }
+        return true;
+      }) as ChildProcess["kill"];
+      return { proc, stdout, stderr, signals };
+    };
+
+    const epermChild = makeEpermChild();
+    const epermAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          epermChild.stderr.write("INF https://eperm-close-11.trycloudflare.com\n");
+        }, 10);
+        return epermChild.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handle = await epermAdapter.start({ localPort: 4173, streamId: "eperm-close" });
+    expect(handle.publicUrl).toBe("https://eperm-close-11.trycloudflare.com");
+
+    let firstErr: unknown;
+    try {
+      await handle.close();
+    } catch (err) {
+      firstErr = err;
+    }
+    expect(firstErr).toBeInstanceOf(TunnelTerminationError);
+    expect(((firstErr as Error).cause as NodeJS.ErrnoException)?.code).toBe("EPERM");
+    expect(epermChild.signals).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // Second close() call MUST also reject (never cache success) and re-attempt signaling.
+    let secondErr: unknown;
+    try {
+      await handle.close();
+    } catch (err) {
+      secondErr = err;
+    }
+    expect(secondErr).toBeInstanceOf(TunnelTerminationError);
+    expect(((secondErr as Error).cause as NodeJS.ErrnoException)?.code).toBe("EPERM");
+    expect(epermChild.signals).toEqual(["SIGTERM", "SIGKILL", "SIGTERM", "SIGKILL"]);
+
+    // 2. Mid-startup abort when child.kill() throws EPERM rejects with TunnelTerminationError.
+    const abortEpermChild = makeEpermChild();
+    const abortEpermAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      spawnImpl: (() => abortEpermChild.proc) as unknown as typeof spawn,
+    });
+    const abortController = new AbortController();
+    const abortPromise = abortEpermAdapter.start({
+      localPort: 4173,
+      streamId: "eperm-abort",
+      signal: abortController.signal,
+    });
+    abortController.abort();
+    await expect(abortPromise).rejects.toBeInstanceOf(TunnelTerminationError);
+
+    // 3. Detached process group signaling (`process.kill(-pid, ...)`) throwing EPERM MUST reject
+    //    with TunnelTerminationError (even if SIGTERM on leader succeeded or child.kill did not throw).
+    const groupKillCalls: Array<{ target: number; signal: string | number }> = [];
+    const groupChild = new EventEmitter() as ChildProcess;
+    const groupStdout = new PassThrough();
+    const groupStderr = new PassThrough();
+    Object.defineProperty(groupChild, "stdout", { value: groupStdout });
+    Object.defineProperty(groupChild, "stderr", { value: groupStderr });
+    Object.defineProperty(groupChild, "pid", { value: 424242 });
+    Object.defineProperty(groupChild, "exitCode", { get: () => null });
+    Object.defineProperty(groupChild, "signalCode", { get: () => null });
+    Object.defineProperty(groupChild, "killed", { get: () => false });
+    groupChild.kill = (() => true) as ChildProcess["kill"];
+
+    const groupEpermAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      platformOverride: "linux",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          groupStderr.write("INF https://eperm-pgid-22.trycloudflare.com\n");
+        }, 10);
+        return groupChild;
+      }) as unknown as typeof spawn,
+      processKillImpl: ((target: number, signal?: string | number) => {
+        groupKillCalls.push({ target, signal: signal ?? "SIGTERM" });
+        throw makeErrno("EPERM", `kill(${target}, ${String(signal)}) EPERM`);
+      }) as typeof process.kill,
+    });
+    const groupHandle = await groupEpermAdapter.start({ localPort: 4173, streamId: "eperm-pgid" });
+    let groupErr: unknown;
+    try {
+      await groupHandle.close();
+    } catch (err) {
+      groupErr = err;
+    }
+    expect(groupErr).toBeInstanceOf(TunnelTerminationError);
+    expect(((groupErr as Error).cause as NodeJS.ErrnoException)?.code).toBe("EPERM");
+    expect(groupKillCalls.some((c) => c.target === -424242 && c.signal === "SIGTERM")).toBe(true);
+    expect(groupKillCalls.some((c) => c.target === -424242 && c.signal === "SIGKILL")).toBe(true);
+
+    // 4. SIGTERM succeeds without exit, then SIGKILL throws EPERM -> rejects with TunnelTerminationError.
+    const sigkillEpermChild = makeEpermChild({ failOnlyOnSigkill: true });
+    const sigkillEpermAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 30,
+      killWaitMs: 30,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          sigkillEpermChild.stderr.write("INF https://eperm-sigkill-33.trycloudflare.com\n");
+        }, 10);
+        return sigkillEpermChild.proc;
+      }) as unknown as typeof spawn,
+    });
+    const sigkillHandle = await sigkillEpermAdapter.start({
+      localPort: 4173,
+      streamId: "eperm-sigkill",
+    });
+    let sigkillErr: unknown;
+    try {
+      await sigkillHandle.close();
+    } catch (err) {
+      sigkillErr = err;
+    }
+    expect(sigkillErr).toBeInstanceOf(TunnelTerminationError);
+    expect(((sigkillErr as Error).cause as NodeJS.ErrnoException)?.code).toBe("EPERM");
+    expect(sigkillEpermChild.signals).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // 5. Benign ESRCH when process has already exited still resolves cleanly.
+    const esrchChild = new EventEmitter() as ChildProcess;
+    const esrchStdout = new PassThrough();
+    const esrchStderr = new PassThrough();
+    let esrchExitCode: number | null = null;
+    Object.defineProperty(esrchChild, "stdout", { value: esrchStdout });
+    Object.defineProperty(esrchChild, "stderr", { value: esrchStderr });
+    Object.defineProperty(esrchChild, "exitCode", { get: () => esrchExitCode });
+    Object.defineProperty(esrchChild, "signalCode", { get: () => null });
+    esrchChild.kill = (() => {
+      esrchExitCode = 0;
+      queueMicrotask(() => esrchChild.emit("exit", 0, null));
+      throw makeErrno("ESRCH", "No such process");
+    }) as ChildProcess["kill"];
+    const esrchAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 100,
+      killWaitMs: 100,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          esrchStderr.write("INF https://esrch-ok-44.trycloudflare.com\n");
+        }, 10);
+        return esrchChild;
+      }) as unknown as typeof spawn,
+    });
+    const esrchHandle = await esrchAdapter.start({ localPort: 4173, streamId: "esrch-ok" });
+    await expect(esrchHandle.close()).resolves.toBeUndefined();
+  });
 });
 
 describe("SubagentTracker.getTree() cycle safety", () => {

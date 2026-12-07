@@ -225,7 +225,7 @@ export interface WindowsTrustedAncestorOptions {
   isDriveRoot?: boolean;
 }
 
-interface WindowsAceRecord {
+export interface WindowsAceRecord {
   sid: string;
   type: "Allow" | "Deny";
   rights: number;
@@ -234,7 +234,7 @@ interface WindowsAceRecord {
   propagationFlags: number;
 }
 
-interface WindowsSecurityDescriptor {
+export interface WindowsSecurityDescriptor {
   ownerSid: string;
   protected: boolean;
   aces: WindowsAceRecord[];
@@ -345,6 +345,8 @@ function parseWindowsSecurityDescriptor(raw: string, targetPath: string): Window
       (type !== "Allow" && type !== "Deny") ||
       typeof rights !== "number" ||
       !Number.isInteger(rights) ||
+      rights < -0x80000000 ||
+      rights > 0xffffffff ||
       typeof inherited !== "boolean" ||
       typeof inheritanceFlags !== "number" ||
       !Number.isInteger(inheritanceFlags) ||
@@ -360,7 +362,7 @@ function parseWindowsSecurityDescriptor(raw: string, targetPath: string): Window
   return { ownerSid, protected: obj.protected, aces };
 }
 
-function inspectWindowsSecurityDescriptor(
+export function inspectWindowsSecurityDescriptor(
   targetPath: string,
   execFile: typeof execFileSync = execFileSync,
 ): WindowsSecurityDescriptor {
