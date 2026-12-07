@@ -1093,6 +1093,46 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
         forbidden: ["dummycomment", "dummy", "marker"],
         preserve: ["password: | # token=[REDACTED:SECRET]", "next_key: visible"],
       },
+      {
+        label: "explicit key inline header comment credential beginning with brace",
+        input: "? password # api_key={DUMMY}\n: dummyvalue\nnext_key: visible",
+        forbidden: ["{DUMMY}", "DUMMY", "dummyvalue"],
+        preserve: ["# api_key=[REDACTED:SECRET]", ": [REDACTED:SECRET]", "next_key: visible"],
+      },
+      {
+        label: "header comment credentials with brace, bracket, and paren tokens",
+        input: [
+          "? password # api_key={DUMMY VAL} safe_after=1",
+          "# token={DUMMY_A,DUMMY_B}, keep_note",
+          "# secret={DUMMY_UNCLOSED keep_tail",
+          "# auth_token=pre{DUMMY_MID}post [ok]",
+          "# {passwd: DUMMY_INSIDE_BRACE}",
+          "# client_secret=[DUMMY_BRACKET] access_token=(DUMMY_PAREN)",
+          ": dummyvalue",
+          "next_key: visible",
+        ].join("\n"),
+        forbidden: [
+          "DUMMY VAL",
+          "DUMMY_A",
+          "DUMMY_B",
+          "DUMMY_UNCLOSED",
+          "DUMMY_MID",
+          "DUMMY_INSIDE_BRACE",
+          "DUMMY_BRACKET",
+          "DUMMY_PAREN",
+          "dummyvalue",
+        ],
+        preserve: [
+          "# api_key=[REDACTED:SECRET] safe_after=1",
+          "# token=[REDACTED:SECRET], keep_note",
+          "# secret=[REDACTED:SECRET] keep_tail",
+          "# auth_token=[REDACTED:SECRET] [ok]",
+          "# {passwd: [REDACTED:SECRET]}",
+          "# client_secret=[REDACTED:SECRET] access_token=[REDACTED:SECRET]",
+          ": [REDACTED:SECRET]",
+          "next_key: visible",
+        ],
+      },
     ];
 
     for (const c of commentCases) {
@@ -1161,5 +1201,89 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
       expect(res.text).toBe(input);
       expect(res.count).toBe(0);
     }
+  });
+
+  test("redacts same-indent and indented YAML block sequences under secret keys without swallowing sibling keys", () => {
+    const seqCases: Array<{
+      label: string;
+      input: string;
+      forbidden: string[];
+      preserve: string[];
+    }> = [
+      {
+        label: "explicit YAML key with same-indent sequence value",
+        input: "? password\n:\n- dummy marker\nnext_key: visible",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        preserve: ["? password", "next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "explicit YAML key with multiple same-indent sequence items",
+        input: "? password\n:\n- dummy marker\n- second secret\n  continuation secret\nnext_key: visible",
+        forbidden: ["dummy marker", "second secret", "continuation secret"],
+        preserve: ["? password", "next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "regular YAML key with same-indent sequence value",
+        input: "password:\n- dummy marker\n- second secret\nsafe: visible",
+        forbidden: ["dummy marker", "second secret"],
+        preserve: ["password:", "safe: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "nested mapping with same-indent sequence under explicit key",
+        input: "config:\n  ? password\n  :\n  - dummy marker\n  - second secret\n  safe: visible",
+        forbidden: ["dummy marker", "second secret"],
+        preserve: ["config:", "safe: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "sequence-nested secret key redacts child sequence without swallowing outer sibling item",
+        input: "items:\n- password:\n  - dummy marker\n- safe: visible",
+        forbidden: ["dummy marker"],
+        preserve: ["items:", "- safe: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "same-indent sequence containing block scalar item under explicit secret key",
+        input: "? password\n:\n- dummy marker\n- |\n  block item secret\nnext_key: visible",
+        forbidden: ["dummy marker", "block item secret"],
+        preserve: ["next_key: visible", "[REDACTED:SECRET]"],
+      },
+    ];
+
+    for (const c of seqCases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      for (const bad of c.forbidden) {
+        expect(res.text, `${c.label} forbid ${bad}`).not.toContain(bad);
+      }
+      for (const keep of c.preserve) {
+        expect(res.text, `${c.label} preserve ${keep}`).toContain(keep);
+      }
+      const res2 = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(res2.count, `${c.label} idempotent`).toBe(0);
+      expect(res2.text, `${c.label} idempotent text`).toBe(res.text);
+    }
+  });
+
+  test("scans many uncommented YAML secret block-scalar headers in linear time (no O(N^2) # lookup)", () => {
+    const regularMany = "password: |\n  dummy_val\n".repeat(10_000);
+    const t0 = performance.now();
+    const regularRes = scrubSecretsAndPii(regularMany, { redactHighEntropy: false });
+    const regularElapsedMs = performance.now() - t0;
+    expect(regularElapsedMs).toBeLessThan(1_000);
+    expect(regularRes.text).not.toContain("dummy_val");
+    expect(regularRes.count).toBeGreaterThanOrEqual(10_000);
+
+    const explicitMany = "? |\n  password\n: dummy_val\n".repeat(10_000);
+    const t1 = performance.now();
+    const explicitRes = scrubSecretsAndPii(explicitMany, { redactHighEntropy: false });
+    const explicitElapsedMs = performance.now() - t1;
+    expect(explicitElapsedMs).toBeLessThan(1_000);
+    expect(explicitRes.text).not.toContain("dummy_val");
+    expect(explicitRes.count).toBeGreaterThanOrEqual(10_000);
+
+    const explicitNonSecretMany = "? |\n  notsecret\n".repeat(15_000);
+    const t2 = performance.now();
+    const nonSecretRes = scrubSecretsAndPii(explicitNonSecretMany, { redactHighEntropy: false });
+    const nonSecretElapsedMs = performance.now() - t2;
+    expect(nonSecretElapsedMs).toBeLessThan(1_000);
+    expect(nonSecretRes.count).toBe(0);
   });
 });

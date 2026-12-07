@@ -8,6 +8,9 @@ import { spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_pr
 import { createShareCleanup, createShareShutdown, handleShareStartupFailure } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
+  resolveWindowsPowerShellPath,
+  resolveWindowsSystemExecutable,
+  runTaskkill,
   signalGroup,
   terminate,
   type ProcessKillFn,
@@ -1834,6 +1837,99 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       // Retained pending handle retries cleanly.
       await pendingClose!();
       expect(killAttempts).toBe(2);
+    }
+  });
+
+  test("Windows tunnel startup resolves PowerShell supervisor and taskkill to absolute SystemRoot paths instead of bare executable names", async () => {
+    expect(resolveWindowsPowerShellPath({ SystemRoot: "D:\\WinSys" })).toBe(
+      "D:\\WinSys\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
+    expect(resolveWindowsPowerShellPath({ WINDIR: "E:/Windows/" })).toBe(
+      "E:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
+    expect(resolveWindowsPowerShellPath({})).toBe(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
+    expect(resolveWindowsPowerShellPath({ SystemRoot: "..\\evil" })).toBe(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
+    expect(resolveWindowsPowerShellPath({ SystemRoot: "C:\\Windows\\..\\Temp" })).toBe(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
+    expect(resolveWindowsSystemExecutable("System32\\taskkill.exe", { SystemRoot: "D:\\WinSys" })).toBe(
+      "D:\\WinSys\\System32\\taskkill.exe",
+    );
+
+    const prevSystemRoot = process.env.SystemRoot;
+    const prevSYSTEMROOT = process.env.SYSTEMROOT;
+    const prevWindir = process.env.WINDIR;
+    const prevLowerWindir = process.env.windir;
+    process.env.SystemRoot = "D:\\WinTest";
+    delete process.env.SYSTEMROOT;
+    delete process.env.WINDIR;
+    delete process.env.windir;
+
+    try {
+      const spawnedCommands: Array<{ command: string; args: readonly string[] }> = [];
+      const fake = createFakeChild();
+      const stdin = new PassThrough();
+      Object.defineProperty(fake.proc, "stdin", { value: stdin });
+
+      const spawnSpy = ((command: string, args?: readonly string[]) => {
+        spawnedCommands.push({ command, args: args ?? [] });
+        queueMicrotask(() => {
+          fake.stderr.write("https://win-supervisor.example.test/share\n");
+        });
+        return fake.proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: true,
+        useWindowsJobSupervisor: true,
+        spawnImpl: spawnSpy,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-win-ps-path" });
+      expect(handle.publicUrl).toBe("https://win-supervisor.example.test/share");
+      expect(spawnedCommands).toHaveLength(1);
+      expect(spawnedCommands[0]!.command).toBe(
+        "D:\\WinTest\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      );
+      expect(spawnedCommands[0]!.command).not.toBe("powershell.exe");
+      expect(spawnedCommands[0]!.args.slice(0, 5)).toEqual([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+      ]);
+
+      // Close cleanly by simulating supervisor exiting on TERMINATE stdin write.
+      stdin.on("data", () => {
+        fake.proc.kill("SIGTERM");
+      });
+      await handle.close();
+
+      // Verify runTaskkill also spawns absolute System32\taskkill.exe, never bare "taskkill".
+      const taskkillCalls: string[] = [];
+      const tkRes = await runTaskkill(4242, ((cmd: string) => {
+        taskkillCalls.push(cmd);
+        const proc = new EventEmitter() as ChildProcess;
+        queueMicrotask(() => proc.emit("exit", 0));
+        return proc;
+      }) as unknown as typeof spawn);
+      expect(tkRes.code).toBe(0);
+      expect(taskkillCalls).toEqual(["D:\\WinTest\\System32\\taskkill.exe"]);
+    } finally {
+      if (prevSystemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = prevSystemRoot;
+      if (prevSYSTEMROOT === undefined) delete process.env.SYSTEMROOT;
+      else process.env.SYSTEMROOT = prevSYSTEMROOT;
+      if (prevWindir === undefined) delete process.env.WINDIR;
+      else process.env.WINDIR = prevWindir;
+      if (prevLowerWindir === undefined) delete process.env.windir;
+      else process.env.windir = prevLowerWindir;
     }
   });
 });

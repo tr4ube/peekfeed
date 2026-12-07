@@ -749,6 +749,7 @@ function scrubYamlCommentKvSecrets(comment: string): { text: string; count: numb
   let out = "";
   let copyFrom = 0;
   let count = 0;
+  const lastCloseBrace = comment.lastIndexOf("}");
 
   const advanceTo = (pos: number) => {
     if (kvMatch !== null && kvMatch.index < pos) {
@@ -885,7 +886,35 @@ function scrubYamlCommentKvSecrets(comment: string): { text: string; count: numb
       }
     } else {
       let i = valueStart;
-      while (i < comment.length && !isBareKvStopChar(comment[i]!)) {
+      let braceDepth = 0;
+      while (i < comment.length) {
+        const ch = comment[i]!;
+        if (ch === "{") {
+          if (i < lastCloseBrace) {
+            braceDepth += 1;
+          }
+          i += 1;
+          continue;
+        }
+        if (ch === "}") {
+          if (braceDepth > 0) {
+            braceDepth -= 1;
+            i += 1;
+            continue;
+          }
+          break;
+        }
+        if (braceDepth > 0) {
+          const code = comment.charCodeAt(i);
+          if (code < 0x20 || code === 0x7f) {
+            break;
+          }
+          i += 1;
+          continue;
+        }
+        if (isBareKvStopChar(ch)) {
+          break;
+        }
         i += 1;
       }
       valueEnd = i;
@@ -1159,12 +1188,13 @@ function parseYamlExplicitSecretKeyAndColon(
   } else if (!isFlowContext && (keyStartCode === 124 || keyStartCode === 62)) {
     // Block-scalar explicit key (e.g. `? |-\n  password\n: dummy marker`).
     const headerEnd = getLineEndFrom(pos);
-    if (!YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(input.slice(pos, headerEnd))) {
+    const headerSlice = input.slice(pos, headerEnd);
+    if (!YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(headerSlice)) {
       return null;
     }
-    const headerHashIdx = input.indexOf("#", pos);
-    if (headerHashIdx !== -1 && headerHashIdx < headerEnd) {
-      headerSpans.push({ kind: "comment", start: headerHashIdx, end: headerEnd });
+    const relHashIdx = headerSlice.indexOf("#");
+    if (relHashIdx !== -1) {
+      headerSpans.push({ kind: "comment", start: pos + relHashIdx, end: headerEnd });
     }
     if (headerEnd >= input.length) {
       return null;
@@ -2183,9 +2213,65 @@ function findYamlQuotedContinuation(
   return -1;
 }
 
+function isYamlSequenceIndicatorAt(input: string, pos: number): boolean {
+  if (pos >= input.length || input.charCodeAt(pos) !== 45) {
+    return false;
+  }
+  const next = pos + 1;
+  if (next >= input.length) {
+    return true;
+  }
+  const nextCode = input.charCodeAt(next);
+  return isHorizontalSpaceCode(nextCode) || isEolCode(nextCode);
+}
+
+/**
+ * Scans a YAML block sequence (`- item ...`) used as the value of a secret mapping key
+ * (either same-indent or indented) through the last item/continuation before the next
+ * sibling mapping key, dedent, or document marker. Strictly O(n) total work.
+ */
+function scanYamlSecretBlockSequenceEnd(input: string, seqStart: number): number {
+  let lineStart = seqStart;
+  while (lineStart > 0 && isHorizontalSpaceCode(input.charCodeAt(lineStart - 1))) {
+    lineStart -= 1;
+  }
+  const seqIndent = seqStart - lineStart;
+  let seqEnd = seqStart;
+  let linePos = lineStart;
+
+  while (linePos < input.length) {
+    const lineEnd = findLineEnd(input, linePos);
+    const indent = leadingIndentLengthAt(input, linePos);
+    const contentStart = linePos + indent;
+    if (contentStart >= lineEnd) {
+      linePos = advancePastEol(input, lineEnd);
+      continue;
+    }
+    if (input.charCodeAt(contentStart) === 35) {
+      linePos = advancePastEol(input, lineEnd);
+      continue;
+    }
+    if (indent === 0 && isYamlDocumentMarkerAt(input, contentStart)) {
+      break;
+    }
+    if (
+      indent > seqIndent ||
+      (indent === seqIndent && isYamlSequenceIndicatorAt(input, contentStart))
+    ) {
+      seqEnd = lineEnd;
+      linePos = advancePastEol(input, lineEnd);
+      continue;
+    }
+    break;
+  }
+
+  return seqEnd;
+}
+
 /**
  * Finds the start of the next indented YAML node (property, block indicator, or scalar) after
  * an EOL, skipping arbitrary blank lines and comment-only lines (`# ...`).
+ * Also accepts a same-indent YAML block sequence (`- ...`) in block mapping value position.
  * Because skipped blank/comment lines can never themselves be YAML mapping key headers, every
  * line in a document is visited at most O(1) times across all matches — strictly O(n) total.
  */
@@ -2215,6 +2301,13 @@ function findNextYamlIndentedNode(
       return -1;
     }
     if (indentLen > baseIndent) {
+      return contentStart;
+    }
+    if (
+      !isFlowContext &&
+      indentLen === baseIndent &&
+      isYamlSequenceIndicatorAt(input, contentStart)
+    ) {
       return contentStart;
     }
     if (
@@ -3255,7 +3348,16 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     let valueEnd = valueStart;
     let matchEnd = valueStart;
 
-    if (firstChar === "'") {
+    if (
+      isNextLineIndented &&
+      isYamlBlockMappingLine &&
+      !isYamlFlowMappingEntry &&
+      isYamlSequenceIndicatorAt(input, valueStart)
+    ) {
+      const seqEnd = scanYamlSecretBlockSequenceEnd(input, valueStart);
+      valueEnd = seqEnd;
+      matchEnd = seqEnd;
+    } else if (firstChar === "'") {
       openQuote = "'";
       let i = valueStart + 1;
       let closed = false;
@@ -3431,10 +3533,11 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       // starting with `|` or `>`, avoiding O(n^2) end-of-line scanning on long single-line inputs.
       if (isYamlBlockMappingLine && (firstChar === "|" || firstChar === ">")) {
         const lineEnd = getLineEndFrom(valueStart);
-        if (YAML_BLOCK_SCALAR_REST_RE.test(input.slice(valueStart, lineEnd))) {
-          const hashIdx = input.indexOf("#", valueStart);
-          if (hashIdx !== -1 && hashIdx < lineEnd) {
-            flushHeaderSpans([{ kind: "comment", start: hashIdx, end: lineEnd }]);
+        const headerSlice = input.slice(valueStart, lineEnd);
+        if (YAML_BLOCK_SCALAR_REST_RE.test(headerSlice)) {
+          const relHashIdx = headerSlice.indexOf("#");
+          if (relHashIdx !== -1) {
+            flushHeaderSpans([{ kind: "comment", start: valueStart + relHashIdx, end: lineEnd }]);
           }
           advanceCursorsTo(lineEnd);
           advanceScannerTo(lineEnd, false);

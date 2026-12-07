@@ -32,17 +32,15 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
 const INLINE_STRIPPED_CHARS_RE =
   /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 const URL_STRIPPED_CHARS_RE = /[\x00-\x1f\x7f-\x9f\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
-const DISCORD_URL_ENCODE_MAP: Record<string, string> = {
-  "@": "%40",
+// Only percent-encode characters that are invalid in RFC 3986 URLs and unsafe for Discord
+// `<url>` framing or inline code spans (`...`). Valid URL bytes like `@`, `(`, `)`, `[`, `]`
+// are preserved verbatim so signed/query-routed URLs remain byte-for-byte intact.
+const DISCORD_URL_UNSAFE_ENCODE_MAP: Record<string, string> = {
   "<": "%3C",
   ">": "%3E",
   "`": "%60",
-  "[": "%5B",
-  "]": "%5D",
-  "(": "%28",
-  ")": "%29",
 };
-const DISCORD_URL_ENCODE_RE = /[@<>`[\]()\s]/g;
+const DISCORD_URL_UNSAFE_ENCODE_RE = /[<>`\s]/g;
 
 const VALID_DNS_HOSTNAME_RE =
   /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?$/;
@@ -81,10 +79,10 @@ function parseSafeHttpUrl(raw: string): URL {
   return parsed;
 }
 
-function encodeDiscordUrlSegment(segment: string): string {
+function encodeUnsafeDiscordUrlChars(segment: string): string {
   return segment.replace(
-    DISCORD_URL_ENCODE_RE,
-    (ch) => DISCORD_URL_ENCODE_MAP[ch] ?? "%20",
+    DISCORD_URL_UNSAFE_ENCODE_RE,
+    (ch) => DISCORD_URL_UNSAFE_ENCODE_MAP[ch] ?? "%20",
   );
 }
 
@@ -96,9 +94,9 @@ function formatValidatedDiscordUrl(
   const rawPath = options?.stripTrailingSlash
     ? parsed.pathname.replace(/\/+$/, "")
     : parsed.pathname;
-  const pathname = encodeDiscordUrlSegment(rawPath);
-  const search = encodeDiscordUrlSegment(parsed.search);
-  const hash = encodeDiscordUrlSegment(parsed.hash);
+  const pathname = encodeUnsafeDiscordUrlChars(rawPath);
+  const search = encodeUnsafeDiscordUrlChars(parsed.search);
+  const hash = encodeUnsafeDiscordUrlChars(parsed.hash);
   const pathPart = pathname || (search || hash ? "/" : "");
   return `${parsed.origin}${pathPart}${search}${hash}`;
 }
@@ -106,9 +104,16 @@ function formatValidatedDiscordUrl(
 export function deriveDefaultContextUrl(shareUrl: string): string {
   const parsed = parseSafeHttpUrl(shareUrl);
   const basePath = parsed.pathname.replace(/\/+$/, "");
-  const pathname = encodeDiscordUrlSegment(`${basePath}/context.md`);
-  const search = encodeDiscordUrlSegment(parsed.search);
+  const pathname = encodeUnsafeDiscordUrlChars(`${basePath}/context.md`);
+  const search = encodeUnsafeDiscordUrlChars(parsed.search);
   return `${parsed.origin}${pathname}${search}`;
+}
+
+function formatDiscordViewUrl(url: string): string {
+  // Wrap in inline code if the URL literally contains a Discord @everyone/@here mention so it
+  // cannot ping a channel without mutating signed URL bytes; otherwise frame with <url> so
+  // Discord parses the full URL verbatim without markdown link injection or trailing ')' truncation.
+  return /@(everyone|here)\b/i.test(url) ? `\`${url}\`` : `<${url}>`;
 }
 
 export function shellQuotePosix(arg: string): string {
@@ -208,7 +213,7 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
   if (options.admissionMode === "manual") {
     return [
       "**peekfeed** — ライブ共有（Read-Only・手動ノック）",
-      `閲覧 / ノック: ${cleanShareUrl}`,
+      `閲覧 / ノック: ${formatDiscordViewUrl(cleanShareUrl)}`,
       `MCP接続: \`bun run src/cli.ts mcp ${shellQuotePosix(cleanShareUrl)}\``,
     ].join("\n");
   }
@@ -227,7 +232,7 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
   if (safeGoal) {
     lines.push(`> ${safeGoal}`);
   }
-  lines.push(`閲覧: ${cleanShareUrl}`);
+  lines.push(`閲覧: ${formatDiscordViewUrl(cleanShareUrl)}`);
   lines.push(`Agent用: \`この共有セッションを読んで今の作業状況を教えて: ${contextUrl}\``);
 
   return lines.join("\n");

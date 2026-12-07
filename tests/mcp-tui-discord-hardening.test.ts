@@ -43,7 +43,7 @@ import {
 import { DEFAULT_HOST_FILE } from "../src/server/host-meta.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
-import { CommandTunnelAdapter } from "../src/transport/command.ts";
+import { CommandTunnelAdapter, createDiagnosticLogBuffer } from "../src/transport/command.ts";
 import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
   deriveDefaultContextUrl,
@@ -1404,7 +1404,8 @@ describe("CLI admission and watch hardening", () => {
         expect(rpcResp.id).toBe("cli-mcp-status");
         expect(rpcResp.result?.isError).toBe(false);
         expect(rpcResp.result?.structuredContent?.streamId).toBe("s-1");
-        expect(stderr).toContain(`Read-only MCP stdio server ready for ${baseUrl}/share?redacted`);
+        expect(stderr).toContain(`Read-only MCP stdio server ready for ${baseUrl}\n`);
+        expect(stderr).not.toContain("/share");
         expect(stderr).not.toContain("route=eu1");
         expect(stderr).not.toContain("#frag");
         expect(seenRequests).toEqual([
@@ -2178,7 +2179,47 @@ describe("formatDiscordShareMessage hardening", () => {
       ).toThrow();
     }
 
-    // 2. Mention payloads and markdown links inside URLs are percent-encoded so they cannot trigger in Discord.
+    // 2. Signed URLs preserve raw path and query bytes verbatim (including @, (, ), [, ]),
+    // while unsafe framing chars (<, >, `, whitespace) are percent-encoded and view links are
+    // safely framed for Discord without mutating signed bytes.
+    const signedShareUrl = "https://proxy.example.test/u/team@west?route=(a)&sig=a_b-c.d~e";
+    expect(deriveDefaultContextUrl(signedShareUrl)).toBe(
+      "https://proxy.example.test/u/team@west/context.md?route=(a)&sig=a_b-c.d~e",
+    );
+    const signedAutoMsg = formatDiscordShareMessage({
+      shareUrl: signedShareUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(signedAutoMsg).toContain(`閲覧: <${signedShareUrl}>`);
+    expect(signedAutoMsg).toContain(
+      "`この共有セッションを読んで今の作業状況を教えて: https://proxy.example.test/u/team@west/context.md?route=(a)&sig=a_b-c.d~e`",
+    );
+    expect(signedAutoMsg).not.toContain("%40");
+    expect(signedAutoMsg).not.toContain("%28");
+    expect(signedAutoMsg).not.toContain("%29");
+
+    const signedManualMsg = formatDiscordShareMessage({
+      shareUrl: signedShareUrl,
+      admissionMode: "manual",
+      state: "active",
+    });
+    expect(signedManualMsg).toContain(`閲覧 / ノック: <${signedShareUrl}>`);
+    expect(signedManualMsg).toContain(
+      `\`bun run src/cli.ts mcp '${signedShareUrl}'\``,
+    );
+
+    const signedOg = renderOpenGraphMetaTags({
+      shareUrl: signedShareUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(signedOg).toContain(
+      '<meta property="og:url" content="https://proxy.example.test/u/team@west?route=(a)&amp;sig=a_b-c.d~e" />',
+    );
+
+    // Mention/markdown payloads inside URLs cannot break <url> framing or inline code spans,
+    // and URLs containing literal @everyone/@here are wrapped in inline code so they cannot ping.
     const mentionUrl =
       "https://share.example.test/s/@everyone?ping=@here&u=<@12345>&r=<@&999>&md=[click](https://evil.test)#@everyone";
     const autoMentionMsg = formatDiscordShareMessage({
@@ -2186,15 +2227,16 @@ describe("formatDiscordShareMessage hardening", () => {
       admissionMode: "auto",
       state: "active",
     });
-    expect(autoMentionMsg).not.toMatch(/@(everyone|here)\b/i);
     expect(autoMentionMsg).not.toMatch(/<@!?&?\d+>/);
-    expect(autoMentionMsg).not.toContain("[click](");
-    expect(autoMentionMsg).toContain("%40everyone");
-    expect(autoMentionMsg).toContain("%40here");
-    expect(autoMentionMsg).toContain("%3C%4012345%3E");
-    expect(autoMentionMsg).toContain("%5Bclick%5D%28");
+    expect(autoMentionMsg).toContain("%3C@12345%3E");
+    expect(autoMentionMsg).toContain("%3C@&999%3E");
+    const mentionViewLine = autoMentionMsg.split("\n").find((l) => l.startsWith("閲覧: "));
+    expect(mentionViewLine).toBeDefined();
+    expect(mentionViewLine!.startsWith("閲覧: `https://")).toBe(true);
+    expect(mentionViewLine!.endsWith("`")).toBe(true);
+    expect(mentionViewLine!.split("`")).toHaveLength(3);
     // Default derived contextUrl preserves query params cleanly after /context.md.
-    expect(autoMentionMsg).toContain("https://share.example.test/s/%40everyone/context.md?ping=%40here");
+    expect(autoMentionMsg).toContain("https://share.example.test/s/@everyone/context.md?ping=@here");
 
     // 3. Manual mode shell-quotes URLs with &, ;, $, quotes, and spaces as a single verbatim POSIX argument.
     const shellTrickyUrl =
@@ -2231,7 +2273,7 @@ describe("formatDiscordShareMessage hardening", () => {
       admissionMode: "manual",
       state: "active",
     });
-    expect(ipv6Msg).toContain("閲覧 / ノック: http://[::1]:4321");
+    expect(ipv6Msg).toContain("閲覧 / ノック: <http://[::1]:4321>");
     expect(ipv6Msg).toContain("`bun run src/cli.ts mcp 'http://[::1]:4321'`");
   });
 
@@ -6028,17 +6070,17 @@ describe("PR #28 Astra re-review regression tests", () => {
     }
   });
 
-  test("MCP startup banner redacts query credentials, fragments, and userinfo from share URLs", async () => {
+  test("MCP startup banner logs only origin, redacting path credentials, query credentials, fragments, and userinfo", async () => {
     expect(
       formatRedactedShareUrlForLog(
-        "https://user:DUMMY_PASS_1@share.example.test/s/demo?route=eu1&token=DUMMY_QUERY_TOK#DUMMY_FRAG",
+        "https://user:DUMMY_PASS_1@share.example.test/s/DUMMY_CAP_PATH_TOK?route=eu1&token=DUMMY_QUERY_TOK#DUMMY_FRAG",
       ),
-    ).toBe("https://share.example.test/s/demo?redacted");
+    ).toBe("https://share.example.test");
     expect(formatRedactedShareUrlForLog("https://share.example.test/s/demo#DUMMY_FRAG")).toBe(
-      "https://share.example.test/s/demo",
+      "https://share.example.test",
     );
     expect(formatRedactedShareUrlForLog("https://share.example.test/")).toBe(
-      "https://share.example.test/",
+      "https://share.example.test",
     );
     expect(formatRedactedShareUrlForLog("not-a-valid-url?token=DUMMY_TOK")).toBe("[redacted-url]");
     expect(formatRedactedShareUrlForLog("javascript:alert(1)?token=DUMMY_TOK")).toBe(
@@ -6046,12 +6088,13 @@ describe("PR #28 Astra re-review regression tests", () => {
     );
 
     const guestToken = "DUMMY_MCP_BANNER_GUEST_TOKEN";
+    const pathCapToken = "DUMMY_PATH_CAP_TOKEN_42";
     const { baseUrl, close } = await startTempServer((req, res) => {
       const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
       res.setHeader("Content-Type", "application/json");
       if (
         req.method === "GET" &&
-        parsed.pathname === "/share/api/stream/status" &&
+        parsed.pathname === `/s/${pathCapToken}/api/stream/status` &&
         parsed.searchParams.get("token") === "DUMMY_QUERY_CRED_99"
       ) {
         res.end(JSON.stringify(VALID_STATUS_SNAPSHOT));
@@ -6063,7 +6106,7 @@ describe("PR #28 Astra re-review regression tests", () => {
 
     const cliCwd = mkdtempSync(join(tmpdir(), "peekfeed-cli-mcp-banner-"));
     try {
-      const shareUrl = `${baseUrl}/share?route=eu1&token=DUMMY_QUERY_CRED_99&sig=DUMMY_SIG_88#DUMMY_HASH_77`;
+      const shareUrl = `${baseUrl}/s/${pathCapToken}?route=eu1&token=DUMMY_QUERY_CRED_99&sig=DUMMY_SIG_88#DUMMY_HASH_77`;
       const proc = Bun.spawn(
         ["bun", "--no-env-file", "run", CLI_ENTRY_PATH, "mcp", shareUrl, "--token", guestToken],
         {
@@ -6102,7 +6145,9 @@ describe("PR #28 Astra re-review regression tests", () => {
       expect(rpcResp.result?.isError).toBe(false);
       expect(rpcResp.result?.structuredContent?.streamId).toBe("s-1");
 
-      expect(stderr).toContain(`Read-only MCP stdio server ready for ${baseUrl}/share?redacted`);
+      expect(stderr).toContain(`Read-only MCP stdio server ready for ${baseUrl}\n`);
+      expect(stderr).not.toContain(pathCapToken);
+      expect(stderr).not.toContain("/s/");
       expect(stderr).not.toContain("DUMMY_QUERY_CRED_99");
       expect(stderr).not.toContain("DUMMY_SIG_88");
       expect(stderr).not.toContain("DUMMY_HASH_77");
@@ -6648,7 +6693,92 @@ describe("PR #28 Astra re-review regression tests", () => {
         forbidden: ["dummy evicted marker", "dummy"],
         expectedVisible: ["[REDACTED:SECRET]", "INFO after-evicted-explicit"],
       },
+      {
+        label: "folded quoted explicit YAML secret key (? \"pass\\\\\\n  word\"\\n: dummy marker)",
+        chunks: ['? "pass\\\n', '  word"\n', ": dummy marker\n", "INFO after-folded-explicit\n"],
+        mode: "exit",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        expectedVisible: ["[REDACTED:SECRET]", "INFO after-folded-explicit"],
+      },
+      {
+        label: "explicit YAML key following another flow-mapping entry ({safe: yes, ? password\\n : dummy marker})",
+        chunks: ["{safe: yes, ? password\n", " : dummy marker}\n", "INFO after-flow-explicit\n"],
+        mode: "exit",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        expectedVisible: ["safe: yes", "[REDACTED:SECRET]", "INFO after-flow-explicit"],
+      },
+      {
+        label: "escaped double-quoted secret key followed by block-scalar indicator (\"pass\\U00000077ord\": |\\n  dummy marker)",
+        chunks: ['"pass\\U00000077ord": |\n', "  dummy marker\n", "INFO after-escaped-block\n"],
+        mode: "exit",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        expectedVisible: ["[REDACTED:SECRET]", "INFO after-escaped-block"],
+      },
+      {
+        label: "same-indent YAML sequence under explicit secret key (? password\\n:\\n- dummy marker)",
+        chunks: [
+          "? password\n",
+          ":\n",
+          "- dummy marker\n",
+          "- second secret item\n",
+          "  wrapped secret line\n",
+          "INFO after-same-indent-seq\n",
+        ],
+        mode: "exit",
+        forbidden: ["dummy marker", "second secret item", "wrapped secret line"],
+        expectedVisible: ["[REDACTED:SECRET]", "INFO after-same-indent-seq"],
+      },
+      {
+        label: "same-indent YAML sequence under regular secret key (password:\\n- dummy marker)",
+        chunks: [
+          "password:\n",
+          "- dummy marker\n",
+          "INFO after-regular-seq\n",
+        ],
+        mode: "timeout",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        expectedVisible: ["[REDACTED:SECRET]", "INFO after-regular-seq"],
+      },
     ];
+
+    // Direct createDiagnosticLogBuffer().getSanitized() regression checks for multiline YAML edge cases.
+    const directDiagCases: Array<{ label: string; input: string; forbidden: string[]; visible: string[] }> = [
+      {
+        label: "direct buffer: folded quoted explicit key",
+        input: '? "pass\\\n  word"\n: dummy marker\nINFO ok-folded\n',
+        forbidden: ["dummy marker", "dummy", "marker"],
+        visible: ["[REDACTED:SECRET]", "INFO ok-folded"],
+      },
+      {
+        label: "direct buffer: explicit key following flow-mapping entry",
+        input: "{safe: yes, ? password\n : dummy marker}\nINFO ok-flow\n",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        visible: ["safe: yes", "[REDACTED:SECRET]", "INFO ok-flow"],
+      },
+      {
+        label: "direct buffer: escaped key followed by block-scalar indicator",
+        input: '"pass\\U00000077ord": |\n  dummy marker\nINFO ok-esc-block\n',
+        forbidden: ["dummy marker", "dummy", "marker"],
+        visible: ["[REDACTED:SECRET]", "INFO ok-esc-block"],
+      },
+      {
+        label: "direct buffer: same-indent YAML sequence under explicit key",
+        input: "? password\n:\n- dummy marker\n- second secret\nsafe: visible\n",
+        forbidden: ["dummy marker", "second secret"],
+        visible: ["[REDACTED:SECRET]", "safe: visible"],
+      },
+    ];
+    for (const dc of directDiagCases) {
+      const buf = createDiagnosticLogBuffer();
+      buf.append(dc.input);
+      const out = buf.getSanitized();
+      for (const bad of dc.forbidden) {
+        expect(out, dc.label).not.toContain(bad);
+      }
+      for (const ok of dc.visible) {
+        expect(out, dc.label).toContain(ok);
+      }
+    }
 
     for (const [idx, c] of cases.entries()) {
       const { proc, stderr, emitEarlyExit } = createMockProc();

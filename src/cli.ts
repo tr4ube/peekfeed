@@ -98,8 +98,7 @@ export function formatRedactedShareUrlForLog(rawUrl: string): string {
     ) {
       return "[redacted-url]";
     }
-    const querySuffix = parsed.search ? "?redacted" : "";
-    return sanitizeTerminalText(`${parsed.origin}${parsed.pathname}${querySuffix}`);
+    return sanitizeTerminalText(parsed.origin);
   } catch {
     return "[redacted-url]";
   }

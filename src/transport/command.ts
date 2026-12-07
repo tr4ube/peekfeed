@@ -157,25 +157,40 @@ function isDiagnosticSecretKeyCharCode(code: number): boolean {
   );
 }
 
-function decodeDiagnosticDoubleQuotedSecretKey(
+interface PendingFoldedKeyState {
+  decoded: string;
+  mode: "explicit" | "mapping";
+  indent: number;
+  isFlow: boolean;
+}
+
+function isDiagnosticSecretKeyName(decoded: string): boolean {
+  if (!decoded) return false;
+  return isSecretKeyTail(
+    decoded.length > MAX_KEY_TAIL_CHARS ? decoded.slice(-MAX_KEY_TAIL_CHARS) : decoded,
+    decoded.length > MAX_KEY_TAIL_CHARS,
+  );
+}
+
+function scanDiagnosticDoubleQuotedKeyFragment(
   line: string,
-  openQuotePos: number,
-): { decoded: string; afterQuotePos: number } | null {
-  if (openQuotePos >= line.length || line.charCodeAt(openQuotePos) !== 34) {
-    return null;
-  }
-  let i = openQuotePos + 1;
-  let decoded = "";
-  let closed = false;
+  start: number,
+  initialDecoded: string,
+):
+  | { status: "closed"; decoded: string; afterQuotePos: number }
+  | { status: "folded"; decoded: string }
+  | null {
+  let i = start;
+  let decoded = initialDecoded;
   while (i < line.length) {
     const c = line.charCodeAt(i);
     if (c === 34) {
-      closed = true;
-      i += 1;
-      break;
+      return { status: "closed", decoded, afterQuotePos: i + 1 };
     }
     if (c === 92) {
-      if (i + 1 >= line.length) return null;
+      if (i + 1 === line.length) {
+        return { status: "folded", decoded };
+      }
       const nextCode = line.charCodeAt(i + 1);
       if (nextCode === 120 && i + 3 < line.length) {
         const hex = line.slice(i + 2, i + 4);
@@ -221,10 +236,21 @@ function decodeDiagnosticDoubleQuotedSecretKey(
     decoded += line[i]!;
     i += 1;
   }
-  if (!closed || !isSecretKeyTail(decoded.length > MAX_KEY_TAIL_CHARS ? decoded.slice(-MAX_KEY_TAIL_CHARS) : decoded, decoded.length > MAX_KEY_TAIL_CHARS)) {
+  return null;
+}
+
+function decodeDiagnosticDoubleQuotedSecretKey(
+  line: string,
+  openQuotePos: number,
+): { decoded: string; afterQuotePos: number } | null {
+  if (openQuotePos >= line.length || line.charCodeAt(openQuotePos) !== 34) {
     return null;
   }
-  return { decoded, afterQuotePos: i };
+  const res = scanDiagnosticDoubleQuotedKeyFragment(line, openQuotePos + 1, "");
+  if (!res || res.status !== "closed" || !isDiagnosticSecretKeyName(res.decoded)) {
+    return null;
+  }
+  return { decoded: res.decoded, afterQuotePos: res.afterQuotePos };
 }
 
 function skipDiagnosticYamlProperties(line: string, start: number): number {
@@ -287,29 +313,35 @@ function parseDiagnosticYamlSecretKeyAt(line: string, start: number): number {
   return isSecret ? end : -1;
 }
 
-function detectExplicitYamlKeyLine(
+type ExplicitYamlKeyDetection =
+  | { kind: "secret_key" | "question_only"; indent: number; isFlow: boolean }
+  | { kind: "folded_key"; indent: number; isFlow: boolean; decoded: string };
+
+function classifyExplicitYamlKeyTail(
   line: string,
-): { kind: "secret_key" | "question_only"; indent: number } | null {
-  const prefixMatch = YAML_EXPLICIT_Q_PREFIX_RE.exec(line);
-  if (!prefixMatch) {
-    return null;
-  }
-  const prefix = prefixMatch[1]!;
-  const isFlow = prefix.startsWith("{");
-  const qIndent = isFlow ? 0 : measureIndent(prefix);
-  let pos = prefixMatch[0].length;
+  afterQPos: number,
+  qIndent: number,
+  isFlow: boolean,
+): ExplicitYamlKeyDetection | null {
+  let pos = afterQPos;
   while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
     pos += 1;
   }
   if (pos >= line.length || line[pos] === "#") {
-    return { kind: "question_only", indent: qIndent };
+    return { kind: "question_only", indent: qIndent, isFlow };
   }
   const afterProps = skipDiagnosticYamlProperties(line, pos);
   if (afterProps >= line.length || line[afterProps] === "#") {
-    return { kind: "question_only", indent: qIndent };
+    return { kind: "question_only", indent: qIndent, isFlow };
   }
-  if (YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(line.slice(afterProps))) {
-    return { kind: "question_only", indent: qIndent };
+  if (!isFlow && YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(line.slice(afterProps))) {
+    return { kind: "question_only", indent: qIndent, isFlow };
+  }
+  if (line[afterProps] === '"') {
+    const frag = scanDiagnosticDoubleQuotedKeyFragment(line, afterProps + 1, "");
+    if (frag?.status === "folded") {
+      return { kind: "folded_key", indent: qIndent, isFlow, decoded: frag.decoded };
+    }
   }
   const afterKey = parseDiagnosticYamlSecretKeyAt(line, pos);
   if (afterKey === -1) {
@@ -317,22 +349,188 @@ function detectExplicitYamlKeyLine(
   }
   const rest = line.slice(afterKey);
   if (/^[ \t]*(?:#.*)?$/.test(rest)) {
-    return { kind: "secret_key", indent: qIndent };
+    return { kind: "secret_key", indent: qIndent, isFlow };
   }
   return null;
 }
 
-function detectEscapedSecretKeyOnlyLine(line: string): boolean {
-  if (!line.includes('"') || !line.includes("\\")) {
-    return false;
+function advanceDiagnosticYamlFlowDepth(line: string, initialDepth: number): number {
+  let depth = initialDepth;
+  let quote: 0 | 34 | 39 = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const code = line.charCodeAt(i);
+    if (quote === 34) {
+      if (code === 92) {
+        i += 1;
+        continue;
+      }
+      if (code === 34) {
+        quote = 0;
+      }
+      continue;
+    }
+    if (quote === 39) {
+      if (code === 39) {
+        if (line.charCodeAt(i + 1) === 39) {
+          i += 1;
+          continue;
+        }
+        quote = 0;
+      }
+      continue;
+    }
+    if (code === 35 && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
+      break;
+    }
+    if (code === 34 || code === 39) {
+      quote = code;
+      continue;
+    }
+    if (code === 123) {
+      depth += 1;
+    } else if (code === 125 && depth > 0) {
+      depth -= 1;
+    }
   }
+  return depth;
+}
+
+function detectExplicitYamlKeyLine(
+  line: string,
+  initialFlowDepth = 0,
+): ExplicitYamlKeyDetection | null {
+  const prefixMatch = YAML_EXPLICIT_Q_PREFIX_RE.exec(line);
+  if (prefixMatch) {
+    const prefix = prefixMatch[1]!;
+    const isFlow = prefix.startsWith("{") || initialFlowDepth > 0;
+    const qIndent = isFlow ? 0 : measureIndent(prefix);
+    const hit = classifyExplicitYamlKeyTail(line, prefixMatch[0].length, qIndent, isFlow);
+    if (hit) {
+      return hit;
+    }
+  }
+
+  // Also detect an explicit `?` key after another entry inside a YAML flow mapping,
+  // e.g. `{safe: yes, ? password` or `, ? "pass\`.
+  if (initialFlowDepth === 0 && !line.includes("{")) {
+    return null;
+  }
+  let depth = initialFlowDepth;
+  let atEntryStart = initialFlowDepth > 0;
+  let quote: 0 | 34 | 39 = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const code = line.charCodeAt(i);
+    if (quote === 34) {
+      if (code === 92) {
+        i += 1;
+        continue;
+      }
+      if (code === 34) {
+        quote = 0;
+      }
+      continue;
+    }
+    if (quote === 39) {
+      if (code === 39) {
+        if (line.charCodeAt(i + 1) === 39) {
+          i += 1;
+          continue;
+        }
+        quote = 0;
+      }
+      continue;
+    }
+    if (code === 35 && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
+      break;
+    }
+    if (code === 34 || code === 39) {
+      quote = code;
+      atEntryStart = false;
+      continue;
+    }
+    if (code === 123) {
+      depth += 1;
+      atEntryStart = true;
+      continue;
+    }
+    if (code === 125) {
+      if (depth > 0) depth -= 1;
+      atEntryStart = false;
+      continue;
+    }
+    if (code === 44 && depth > 0) {
+      atEntryStart = true;
+      continue;
+    }
+    if (code === 32 || code === 9) {
+      continue;
+    }
+    if (
+      code === 63 &&
+      depth > 0 &&
+      atEntryStart &&
+      (i + 1 >= line.length || line[i + 1] === " " || line[i + 1] === "\t")
+    ) {
+      const hit = classifyExplicitYamlKeyTail(line, i + 1, 0, true);
+      if (hit) {
+        return hit;
+      }
+      atEntryStart = false;
+      continue;
+    }
+    atEntryStart = false;
+  }
+  return null;
+}
+
+type DiagnosticYamlSecretMappingLine =
+  | { kind: "block_scalar"; indent: number; prefixEnd: number }
+  | { kind: "key_only"; indent: number }
+  | { kind: "folded_key"; indent: number; decoded: string }
+  | { kind: "unterminated_quote"; quote: '"' | "'" };
+
+function detectDiagnosticYamlSecretMappingLine(
+  line: string,
+): DiagnosticYamlSecretMappingLine | null {
   const leadingMatch = LEADING_KEY_PREFIX_RE.exec(line);
   const start = leadingMatch ? leadingMatch[0].length : 0;
+  const keyIndent = measureIndent(leadingMatch?.[0] ?? "");
+  const afterProps = skipDiagnosticYamlProperties(line, start);
+  if (afterProps < line.length && line[afterProps] === '"') {
+    const frag = scanDiagnosticDoubleQuotedKeyFragment(line, afterProps + 1, "");
+    if (frag?.status === "folded") {
+      return { kind: "folded_key", indent: keyIndent, decoded: frag.decoded };
+    }
+  }
   const afterKey = parseDiagnosticYamlSecretKeyAt(line, start);
   if (afterKey === -1) {
-    return false;
+    return null;
   }
-  return /^[ \t]*[:=][ \t]*(?:#.*)?$/.test(line.slice(afterKey));
+  const sepMatch = /^([ \t]*[:=])(.*)$/.exec(line.slice(afterKey));
+  if (!sepMatch) {
+    return null;
+  }
+  const sep = sepMatch[1]!.trim();
+  const afterSep = sepMatch[2]!;
+  const prefixEnd = afterKey + sepMatch[1]!.length;
+  if (sep === ":" && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterSep)) {
+    return { kind: "block_scalar", indent: keyIndent, prefixEnd };
+  }
+  if (YAML_PROPERTY_ONLY_AFTER_COLON_RE.test(afterSep)) {
+    return { kind: "key_only", indent: keyIndent };
+  }
+  let valPos = 0;
+  while (valPos < afterSep.length && (afterSep[valPos] === " " || afterSep[valPos] === "\t")) {
+    valPos += 1;
+  }
+  valPos = skipDiagnosticYamlProperties(afterSep, valPos);
+  if (valPos < afterSep.length && (afterSep[valPos] === '"' || afterSep[valPos] === "'")) {
+    const quote = afterSep[valPos] as '"' | "'";
+    if (findUnescapedQuote(afterSep, valPos + 1, quote) === -1) {
+      return { kind: "unterminated_quote", quote };
+    }
+  }
+  return null;
 }
 
 interface DiagnosticMultilineState {
@@ -340,8 +538,14 @@ interface DiagnosticMultilineState {
   openQuotedSecretQuote: '"' | "'" | null;
   yamlSecretBlockIndent: number | null;
   pendingSecretKeyIndent: number | null;
+  pendingSecretKeyIsFlow: boolean;
   pendingExplicitKeyIndent: number | null;
+  pendingExplicitKeyIsFlow: boolean;
   pendingExplicitQuestionIndent: number | null;
+  pendingExplicitQuestionIsFlow: boolean;
+  pendingFoldedKey: PendingFoldedKeyState | null;
+  pendingSecretSeqIndent: number | null;
+  yamlFlowDepth: number;
 }
 
 /**
@@ -781,32 +985,63 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
 
         if (next.inPrivateKeyBlock || next.openQuotedSecretQuote !== null) {
           next.pendingSecretKeyIndent = null;
+          next.pendingSecretKeyIsFlow = false;
           next.pendingExplicitKeyIndent = null;
+          next.pendingExplicitKeyIsFlow = false;
           next.pendingExplicitQuestionIndent = null;
+          next.pendingExplicitQuestionIsFlow = false;
+          next.pendingFoldedKey = null;
+          next.pendingSecretSeqIndent = null;
         } else if (isYamlBlock) {
           next.yamlSecretBlockIndent = keyIndent;
           next.pendingSecretKeyIndent = null;
+          next.pendingSecretKeyIsFlow = false;
           next.pendingExplicitKeyIndent = null;
+          next.pendingExplicitKeyIsFlow = false;
           next.pendingExplicitQuestionIndent = null;
+          next.pendingExplicitQuestionIsFlow = false;
+          next.pendingFoldedKey = null;
+          next.pendingSecretSeqIndent = null;
         } else if (isExplicitSecretKey) {
           next.pendingExplicitKeyIndent = explicitQIndent;
+          next.pendingExplicitKeyIsFlow = false;
           next.pendingExplicitQuestionIndent = null;
+          next.pendingExplicitQuestionIsFlow = false;
           next.pendingSecretKeyIndent = null;
+          next.pendingSecretKeyIsFlow = false;
+          next.pendingFoldedKey = null;
+          next.pendingSecretSeqIndent = null;
         } else if (isSecretKeyOnly) {
           next.pendingSecretKeyIndent = sawListDash ? keyIndent : leadingIndent;
+          next.pendingSecretKeyIsFlow = false;
           next.pendingExplicitKeyIndent = null;
+          next.pendingExplicitKeyIsFlow = false;
           next.pendingExplicitQuestionIndent = null;
+          next.pendingExplicitQuestionIsFlow = false;
+          next.pendingFoldedKey = null;
+          next.pendingSecretSeqIndent = null;
         } else {
+          if (next.pendingSecretSeqIndent !== null && !inLeadingWs) {
+            if (leadingIndent < next.pendingSecretSeqIndent || (leadingIndent === next.pendingSecretSeqIndent && !sawListDash)) {
+              next.pendingSecretSeqIndent = null;
+            }
+          }
           if (next.pendingSecretKeyIndent !== null) {
             if (!inLeadingWs && leadingIndent <= next.pendingSecretKeyIndent) {
               next.pendingSecretKeyIndent = null;
+              next.pendingSecretKeyIsFlow = false;
             }
           }
           if (next.pendingExplicitKeyIndent !== null && !inLeadingWs) {
             next.pendingExplicitKeyIndent = null;
+            next.pendingExplicitKeyIsFlow = false;
           }
           if (next.pendingExplicitQuestionIndent !== null && !inLeadingWs) {
             next.pendingExplicitQuestionIndent = null;
+            next.pendingExplicitQuestionIsFlow = false;
+          }
+          if (next.pendingFoldedKey !== null && !inLeadingWs) {
+            next.pendingFoldedKey = null;
           }
         }
       }
@@ -826,8 +1061,25 @@ export function createDiagnosticLogBuffer() {
   let openQuotedSecretQuote: '"' | "'" | null = null;
   let yamlSecretBlockIndent: number | null = null;
   let pendingSecretKeyIndent: number | null = null;
+  let pendingSecretKeyIsFlow = false;
   let pendingExplicitKeyIndent: number | null = null;
+  let pendingExplicitKeyIsFlow = false;
   let pendingExplicitQuestionIndent: number | null = null;
+  let pendingExplicitQuestionIsFlow = false;
+  let pendingFoldedKey: PendingFoldedKeyState | null = null;
+  let pendingSecretSeqIndent: number | null = null;
+  let yamlFlowDepth = 0;
+
+  const clearPendingYamlKeyStates = () => {
+    pendingSecretKeyIndent = null;
+    pendingSecretKeyIsFlow = false;
+    pendingExplicitKeyIndent = null;
+    pendingExplicitKeyIsFlow = false;
+    pendingExplicitQuestionIndent = null;
+    pendingExplicitQuestionIsFlow = false;
+    pendingFoldedKey = null;
+    pendingSecretSeqIndent = null;
+  };
 
   const pushSanitizedLine = (cleanLine: string) => {
     let entry = cleanLine;
@@ -845,8 +1097,40 @@ export function createDiagnosticLogBuffer() {
     }
   };
 
+  const scrubExplicitColonValue = (
+    leadingPrefix: string,
+    afterColon: string,
+    lineIndent: number,
+    isFlow: boolean,
+  ): string => {
+    if (!isFlow && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterColon)) {
+      yamlSecretBlockIndent = lineIndent;
+      return `${leadingPrefix}${sanitizeDiagnosticLine(afterColon)}`;
+    }
+    if (YAML_PROPERTY_ONLY_AFTER_COLON_RE.test(afterColon)) {
+      pendingSecretKeyIndent = lineIndent;
+      pendingSecretKeyIsFlow = isFlow;
+      return `${leadingPrefix}${afterColon ? sanitizeDiagnosticLine(afterColon) : ""}`;
+    }
+    const synthetic = isFlow ? `{password:${afterColon}` : `password:${afterColon}`;
+    const unterminatedQuote = detectUnterminatedQuotedSecret(synthetic);
+    if (unterminatedQuote !== null) {
+      openQuotedSecretQuote = unterminatedQuote;
+    } else if (!isFlow) {
+      pendingSecretKeyIndent = lineIndent;
+      pendingSecretKeyIsFlow = false;
+    }
+    const scrubbed = sanitizeDiagnosticLine(synthetic);
+    const syntheticPrefix = isFlow ? "{password:" : "password:";
+    if (scrubbed.startsWith(syntheticPrefix)) {
+      return `${leadingPrefix}${scrubbed.slice(syntheticPrefix.length)}`;
+    }
+    return `${leadingPrefix} [REDACTED:SECRET]`;
+  };
+
   const processLine = (rawLine: string): string | null => {
     let line = rawLine;
+    const prevFlowDepth = yamlFlowDepth;
 
     if (inPrivateKeyBlock) {
       const endMatch = PRIVATE_KEY_END_RE.exec(line);
@@ -854,9 +1138,7 @@ export function createDiagnosticLogBuffer() {
         return null;
       }
       inPrivateKeyBlock = false;
-      pendingSecretKeyIndent = null;
-      pendingExplicitKeyIndent = null;
-      pendingExplicitQuestionIndent = null;
+      clearPendingYamlKeyStates();
       line = line.slice(endMatch.index + endMatch[0].length);
       if (!line) {
         return null;
@@ -870,9 +1152,7 @@ export function createDiagnosticLogBuffer() {
       }
       const activeQuote = openQuotedSecretQuote;
       openQuotedSecretQuote = null;
-      pendingSecretKeyIndent = null;
-      pendingExplicitKeyIndent = null;
-      pendingExplicitQuestionIndent = null;
+      clearPendingYamlKeyStates();
       if (activeQuote === '"' && isJsonKeyStartAt(line, closeIdx)) {
         line = line.slice(closeIdx);
       } else {
@@ -895,6 +1175,52 @@ export function createDiagnosticLogBuffer() {
       yamlSecretBlockIndent = null;
     }
 
+    if (pendingFoldedKey !== null) {
+      const saved = pendingFoldedKey;
+      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+      const frag = scanDiagnosticDoubleQuotedKeyFragment(line, leadingWs.length, saved.decoded);
+      if (frag?.status === "folded") {
+        pendingFoldedKey = { ...saved, decoded: frag.decoded };
+        return sanitizeDiagnosticLine(line);
+      }
+      pendingFoldedKey = null;
+      if (frag?.status === "closed") {
+        yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line.slice(frag.afterQuotePos), prevFlowDepth);
+        if (isDiagnosticSecretKeyName(frag.decoded)) {
+          const rest = line.slice(frag.afterQuotePos);
+          if (saved.mode === "explicit") {
+            if (/^[ \t]*(?:#.*)?$/.test(rest)) {
+              pendingExplicitKeyIndent = saved.indent;
+              pendingExplicitKeyIsFlow = saved.isFlow;
+              return sanitizeDiagnosticLine(line);
+            }
+            const inlineColon = /^([ \t]*:)(.*)$/.exec(rest);
+            if (inlineColon) {
+              return scrubExplicitColonValue(
+                sanitizeDiagnosticLine(line.slice(0, frag.afterQuotePos)) + inlineColon[1]!,
+                inlineColon[2]!,
+                saved.indent,
+                saved.isFlow,
+              );
+            }
+          } else {
+            const sepMatch = /^([ \t]*[:=])(.*)$/.exec(rest);
+            if (sepMatch) {
+              const sep = sepMatch[1]!.trim();
+              const afterSep = sepMatch[2]!;
+              const prefixText = sanitizeDiagnosticLine(line.slice(0, frag.afterQuotePos)) + sepMatch[1]!;
+              if (sep === ":" && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterSep)) {
+                yamlSecretBlockIndent = saved.indent;
+                return `${prefixText} [REDACTED:SECRET]`;
+              }
+              return scrubExplicitColonValue(prefixText, afterSep, saved.indent, saved.isFlow);
+            }
+          }
+        }
+        return sanitizeDiagnosticLine(line);
+      }
+    }
+
     const beginMatch = PRIVATE_KEY_BEGIN_RE.exec(line);
     if (beginMatch) {
       const afterBegin = line.slice(beginMatch.index + beginMatch[0].length);
@@ -906,21 +1232,25 @@ export function createDiagnosticLogBuffer() {
         if (unterminatedQuote !== null) {
           openQuotedSecretQuote = unterminatedQuote;
         }
-        pendingSecretKeyIndent = null;
-        pendingExplicitKeyIndent = null;
-        pendingExplicitQuestionIndent = null;
+        clearPendingYamlKeyStates();
         return `${sanitizedPrefix}[REDACTED:PRIVATE_KEY]`;
       }
     }
 
     const yamlBlockMatch = YAML_BLOCK_SCALAR_SECRET_RE.exec(line);
     if (yamlBlockMatch) {
-      pendingSecretKeyIndent = null;
-      pendingExplicitKeyIndent = null;
-      pendingExplicitQuestionIndent = null;
+      clearPendingYamlKeyStates();
       yamlSecretBlockIndent = measureIndent(yamlBlockMatch[2] ?? "");
       const sanitizedPrefix = sanitizeDiagnosticLine(yamlBlockMatch[1]!);
       return `${sanitizedPrefix}[REDACTED:SECRET]`;
+    }
+
+    const mappingLine = detectDiagnosticYamlSecretMappingLine(line);
+    if (mappingLine?.kind === "block_scalar") {
+      clearPendingYamlKeyStates();
+      yamlSecretBlockIndent = mappingLine.indent;
+      const sanitizedPrefix = sanitizeDiagnosticLine(line.slice(0, mappingLine.prefixEnd));
+      return `${sanitizedPrefix} [REDACTED:SECRET]`;
     }
 
     if (pendingExplicitQuestionIndent !== null) {
@@ -933,18 +1263,41 @@ export function createDiagnosticLogBuffer() {
       const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
       const lineIndent = measureIndent(leadingWs);
       const trimmed = line.slice(leadingWs.length);
-      if (lineIndent > pendingExplicitQuestionIndent) {
-        if (YAML_PROPERTY_ONLY_LINE_RE.test(line) || YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(trimmed)) {
+      if (pendingExplicitQuestionIsFlow || lineIndent > pendingExplicitQuestionIndent) {
+        if (
+          YAML_PROPERTY_ONLY_LINE_RE.test(line) ||
+          (!pendingExplicitQuestionIsFlow && YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(trimmed))
+        ) {
+          yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
           return sanitizeDiagnosticLine(line);
+        }
+        const afterProps = skipDiagnosticYamlProperties(line, leadingWs.length);
+        if (afterProps < line.length && line[afterProps] === '"') {
+          const frag = scanDiagnosticDoubleQuotedKeyFragment(line, afterProps + 1, "");
+          if (frag?.status === "folded") {
+            pendingFoldedKey = {
+              decoded: frag.decoded,
+              mode: "explicit",
+              indent: pendingExplicitQuestionIndent,
+              isFlow: pendingExplicitQuestionIsFlow,
+            };
+            pendingExplicitQuestionIndent = null;
+            pendingExplicitQuestionIsFlow = false;
+            return sanitizeDiagnosticLine(line);
+          }
         }
         const afterKey = parseDiagnosticYamlSecretKeyAt(line, leadingWs.length);
         if (afterKey !== -1 && /^[ \t]*(?:#.*)?$/.test(line.slice(afterKey))) {
           pendingExplicitKeyIndent = pendingExplicitQuestionIndent;
+          pendingExplicitKeyIsFlow = pendingExplicitQuestionIsFlow;
           pendingExplicitQuestionIndent = null;
+          pendingExplicitQuestionIsFlow = false;
+          yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
           return sanitizeDiagnosticLine(line);
         }
       }
       pendingExplicitQuestionIndent = null;
+      pendingExplicitQuestionIsFlow = false;
     }
 
     if (pendingExplicitKeyIndent !== null) {
@@ -957,31 +1310,66 @@ export function createDiagnosticLogBuffer() {
       const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
       const lineIndent = measureIndent(leadingWs);
       const trimmed = line.slice(leadingWs.length);
-      if (lineIndent >= pendingExplicitKeyIndent && (trimmed === ":" || /^:[ \t]/.test(trimmed))) {
+      const isFlowExplicit = pendingExplicitKeyIsFlow;
+      const validColon = isFlowExplicit
+        ? trimmed.startsWith(":")
+        : lineIndent >= pendingExplicitKeyIndent && (trimmed === ":" || /^:[ \t]/.test(trimmed));
+      if (validColon) {
         pendingExplicitKeyIndent = null;
+        pendingExplicitKeyIsFlow = false;
         const afterColon = trimmed.slice(1);
-        if (YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterColon)) {
-          yamlSecretBlockIndent = lineIndent;
-          return `${leadingWs}:${sanitizeDiagnosticLine(afterColon)}`;
+        const result = scrubExplicitColonValue(
+          `${leadingWs}:`,
+          afterColon,
+          lineIndent,
+          isFlowExplicit,
+        );
+        yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
+        if (isFlowExplicit && yamlFlowDepth > 0 && openQuotedSecretQuote === null) {
+          const trailingExplicit = detectExplicitYamlKeyLine(afterColon, prevFlowDepth);
+          if (trailingExplicit?.kind === "secret_key") {
+            pendingExplicitKeyIndent = trailingExplicit.indent;
+            pendingExplicitKeyIsFlow = true;
+          } else if (trailingExplicit?.kind === "question_only") {
+            pendingExplicitQuestionIndent = trailingExplicit.indent;
+            pendingExplicitQuestionIsFlow = true;
+          } else if (trailingExplicit?.kind === "folded_key") {
+            pendingFoldedKey = {
+              decoded: trailingExplicit.decoded,
+              mode: "explicit",
+              indent: trailingExplicit.indent,
+              isFlow: true,
+            };
+          }
         }
-        if (YAML_PROPERTY_ONLY_AFTER_COLON_RE.test(afterColon)) {
-          pendingSecretKeyIndent = lineIndent;
-          return `${leadingWs}:${afterColon ? sanitizeDiagnosticLine(afterColon) : ""}`;
-        }
-        const synthetic = `password:${afterColon}`;
-        const unterminatedQuote = detectUnterminatedQuotedSecret(synthetic);
-        if (unterminatedQuote !== null) {
-          openQuotedSecretQuote = unterminatedQuote;
-        } else {
-          pendingSecretKeyIndent = lineIndent;
-        }
-        const scrubbed = sanitizeDiagnosticLine(synthetic);
-        if (scrubbed.startsWith("password:")) {
-          return `${leadingWs}:${scrubbed.slice("password:".length)}`;
-        }
-        return `${leadingWs}: [REDACTED:SECRET]`;
+        return result;
       }
       pendingExplicitKeyIndent = null;
+      pendingExplicitKeyIsFlow = false;
+    }
+
+    if (pendingSecretSeqIndent !== null) {
+      if (BLANK_LINE_RE.test(line)) {
+        return "";
+      }
+      if (COMMENT_ONLY_LINE_RE.test(line)) {
+        return sanitizeDiagnosticLine(line);
+      }
+      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+      const lineIndent = measureIndent(leadingWs);
+      const trimmed = line.slice(leadingWs.length);
+      if (lineIndent === 0 && /^(?:---|\.\.\.)(?:[ \t]|$)/.test(trimmed)) {
+        pendingSecretSeqIndent = null;
+      } else if (lineIndent > pendingSecretSeqIndent) {
+        return null;
+      } else if (
+        lineIndent === pendingSecretSeqIndent &&
+        (trimmed === "-" || /^-[ \t]/.test(trimmed))
+      ) {
+        return `${leadingWs}- [REDACTED:SECRET]`;
+      } else {
+        pendingSecretSeqIndent = null;
+      }
     }
 
     if (pendingSecretKeyIndent !== null) {
@@ -992,11 +1380,33 @@ export function createDiagnosticLogBuffer() {
         return sanitizeDiagnosticLine(line);
       }
       const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-      if (measureIndent(leadingWs) > pendingSecretKeyIndent) {
-        const trimmed = line.slice(leadingWs.length);
+      const lineIndent = measureIndent(leadingWs);
+      const trimmed = line.slice(leadingWs.length);
+      if (pendingSecretKeyIsFlow) {
+        pendingSecretKeyIndent = null;
+        pendingSecretKeyIsFlow = false;
+        yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
+        if (!/^[},\]]/.test(trimmed)) {
+          const synthetic = `{password: ${trimmed}`;
+          const scrubbed = sanitizeDiagnosticLine(synthetic);
+          if (scrubbed.startsWith("{password: ")) {
+            return `${leadingWs}${scrubbed.slice("{password: ".length)}`;
+          }
+          return `${leadingWs}[REDACTED:SECRET]`;
+        }
+      } else if (
+        lineIndent >= pendingSecretKeyIndent &&
+        (trimmed === "-" || /^-[ \t]/.test(trimmed))
+      ) {
+        pendingSecretSeqIndent = lineIndent;
+        pendingSecretKeyIndent = null;
+        pendingSecretKeyIsFlow = false;
+        return `${leadingWs}- [REDACTED:SECRET]`;
+      } else if (lineIndent > pendingSecretKeyIndent) {
         if (YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(trimmed)) {
           yamlSecretBlockIndent = pendingSecretKeyIndent;
           pendingSecretKeyIndent = null;
+          pendingSecretKeyIsFlow = false;
           return `${leadingWs}${sanitizeDiagnosticLine(trimmed)}`;
         }
         if (YAML_PROPERTY_ONLY_LINE_RE.test(line)) {
@@ -1008,35 +1418,58 @@ export function createDiagnosticLogBuffer() {
         ) {
           openQuotedSecretQuote = trimmed[0];
           pendingSecretKeyIndent = null;
+          pendingSecretKeyIsFlow = false;
         }
         return `${leadingWs}[REDACTED:SECRET]`;
+      } else {
+        pendingSecretKeyIndent = null;
+        pendingSecretKeyIsFlow = false;
       }
-      pendingSecretKeyIndent = null;
     }
 
     const sanitized = sanitizeDiagnosticLine(line);
     const unterminatedQuote = detectUnterminatedQuotedSecret(line);
     if (unterminatedQuote !== null) {
+      clearPendingYamlKeyStates();
       openQuotedSecretQuote = unterminatedQuote;
-      pendingSecretKeyIndent = null;
-      pendingExplicitKeyIndent = null;
-      pendingExplicitQuestionIndent = null;
-    } else if (SECRET_KEY_ONLY_LINE_RE.test(line) || detectEscapedSecretKeyOnlyLine(line)) {
-      pendingSecretKeyIndent = measureIndent(LEADING_KEY_PREFIX_RE.exec(line)?.[1] ?? "");
-      pendingExplicitKeyIndent = null;
-      pendingExplicitQuestionIndent = null;
+    } else if (mappingLine?.kind === "unterminated_quote") {
+      clearPendingYamlKeyStates();
+      openQuotedSecretQuote = mappingLine.quote;
+    } else if (mappingLine?.kind === "folded_key") {
+      clearPendingYamlKeyStates();
+      pendingFoldedKey = {
+        decoded: mappingLine.decoded,
+        mode: "mapping",
+        indent: mappingLine.indent,
+        isFlow: false,
+      };
+    } else if (SECRET_KEY_ONLY_LINE_RE.test(line) || mappingLine?.kind === "key_only") {
+      clearPendingYamlKeyStates();
+      pendingSecretKeyIndent =
+        mappingLine?.kind === "key_only"
+          ? mappingLine.indent
+          : measureIndent(LEADING_KEY_PREFIX_RE.exec(line)?.[1] ?? "");
     } else {
-      const explicitKey = detectExplicitYamlKeyLine(line);
+      const explicitKey = detectExplicitYamlKeyLine(line, prevFlowDepth);
       if (explicitKey?.kind === "secret_key") {
+        clearPendingYamlKeyStates();
         pendingExplicitKeyIndent = explicitKey.indent;
-        pendingExplicitQuestionIndent = null;
-        pendingSecretKeyIndent = null;
+        pendingExplicitKeyIsFlow = explicitKey.isFlow;
       } else if (explicitKey?.kind === "question_only") {
+        clearPendingYamlKeyStates();
         pendingExplicitQuestionIndent = explicitKey.indent;
-        pendingExplicitKeyIndent = null;
-        pendingSecretKeyIndent = null;
+        pendingExplicitQuestionIsFlow = explicitKey.isFlow;
+      } else if (explicitKey?.kind === "folded_key") {
+        clearPendingYamlKeyStates();
+        pendingFoldedKey = {
+          decoded: explicitKey.decoded,
+          mode: "explicit",
+          indent: explicitKey.indent,
+          isFlow: explicitKey.isFlow,
+        };
       }
     }
+    yamlFlowDepth = advanceDiagnosticYamlFlowDepth(line, prevFlowDepth);
     return sanitized;
   };
 
@@ -1047,8 +1480,14 @@ export function createDiagnosticLogBuffer() {
       openQuotedSecretQuote = nextState.openQuotedSecretQuote;
       yamlSecretBlockIndent = nextState.yamlSecretBlockIndent;
       pendingSecretKeyIndent = nextState.pendingSecretKeyIndent;
+      pendingSecretKeyIsFlow = nextState.pendingSecretKeyIsFlow;
       pendingExplicitKeyIndent = nextState.pendingExplicitKeyIndent;
+      pendingExplicitKeyIsFlow = nextState.pendingExplicitKeyIsFlow;
       pendingExplicitQuestionIndent = nextState.pendingExplicitQuestionIndent;
+      pendingExplicitQuestionIsFlow = nextState.pendingExplicitQuestionIsFlow;
+      pendingFoldedKey = nextState.pendingFoldedKey;
+      pendingSecretSeqIndent = nextState.pendingSecretSeqIndent;
+      yamlFlowDepth = nextState.yamlFlowDepth;
       overflowTracker = null;
       pendingLine = "";
       return;
@@ -1069,8 +1508,14 @@ export function createDiagnosticLogBuffer() {
       openQuotedSecretQuote,
       yamlSecretBlockIndent,
       pendingSecretKeyIndent,
+      pendingSecretKeyIsFlow,
       pendingExplicitKeyIndent,
+      pendingExplicitKeyIsFlow,
       pendingExplicitQuestionIndent,
+      pendingExplicitQuestionIsFlow,
+      pendingFoldedKey,
+      pendingSecretSeqIndent,
+      yamlFlowDepth,
     });
     overflowTracker.feed(line);
   };
@@ -1246,6 +1691,8 @@ export interface CommandTunnelOptions {
    * On Windows with the default spawner, CommandTunnelAdapter automatically uses a Job Object supervisor.
    */
   createWindowsTreeHandle?: (child: ChildProcess) => WindowsProcessTreeHandle;
+  /** Override whether to launch the Windows Job Object PowerShell supervisor (for deterministic spawn tests). */
+  useWindowsJobSupervisor?: boolean;
   /** Override SIGTERM grace window in ms for teardown (defaults to 2000ms). */
   termGraceMs?: number;
   /** Override post-SIGKILL reap/probe window in ms for teardown (defaults to 1000ms). */
@@ -1599,11 +2046,42 @@ export interface TaskkillResult {
   error?: Error;
 }
 
+function parseTrustedWindowsSystemRoot(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || /[\r\n]/.test(trimmed)) return undefined;
+  if (!/^[A-Za-z]:[\\/]/.test(trimmed)) return undefined;
+  const drive = trimmed.slice(0, 2);
+  const rest = trimmed.slice(2);
+  const segments = rest.split(/[\\/]+/).filter((seg) => seg.length > 0);
+  if (segments.length === 0) return undefined;
+  if (segments.some((seg) => seg === "." || seg === "..")) return undefined;
+  return `${drive}\\${segments.join("\\")}`;
+}
+
+export function resolveWindowsSystemExecutable(
+  relativePath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const rawRoot =
+    env.SystemRoot?.trim() ||
+    env.SYSTEMROOT?.trim() ||
+    env.WINDIR?.trim() ||
+    env.windir?.trim();
+  const systemRoot = parseTrustedWindowsSystemRoot(rawRoot) ?? "C:\\Windows";
+  return `${systemRoot}\\${relativePath}`;
+}
+
+export function resolveWindowsPowerShellPath(env: NodeJS.ProcessEnv = process.env): string {
+  return resolveWindowsSystemExecutable("System32\\WindowsPowerShell\\v1.0\\powershell.exe", env);
+}
+
 /** Run `taskkill /PID <pid> /T /F`. Never throws; reports exit code or spawn error. */
 export function runTaskkill(pid: number, spawnImpl: typeof spawn = spawn): Promise<TaskkillResult> {
   return new Promise((resolveDone) => {
     try {
-      const killer = spawnImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      const taskkillPath = resolveWindowsSystemExecutable("System32\\taskkill.exe");
+      const killer = spawnImpl(taskkillPath, ["/PID", String(pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
       });
@@ -1927,7 +2405,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const effectiveIsWindows = this.options.isWindows ?? IS_WINDOWS;
     const usePosixSupervisor = !effectiveIsWindows && !this.options.spawnImpl;
     const useWindowsJobSupervisor =
-      effectiveIsWindows && !this.options.spawnImpl && !this.options.createWindowsTreeHandle;
+      this.options.useWindowsJobSupervisor ??
+      (effectiveIsWindows && !this.options.spawnImpl && !this.options.createWindowsTreeHandle);
 
     const child = usePosixSupervisor
       ? spawnFn("/bin/sh", ["-c", POSIX_SUPERVISOR_SCRIPT, "_", command], {
@@ -1937,7 +2416,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         })
       : useWindowsJobSupervisor
         ? spawnFn(
-            "powershell.exe",
+            resolveWindowsPowerShellPath(),
             ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", WINDOWS_JOB_SUPERVISOR_SCRIPT],
             {
               detached: false,
