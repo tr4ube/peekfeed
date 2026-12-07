@@ -21,13 +21,15 @@ import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
-import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
+import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
   JsonlFileTailer,
   SourceLostError,
   streamCompleteJsonlLinesFromFd,
 } from "../src/adapters/jsonl-tailer.ts";
 import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
+import { evaluateScope, sliceEventsForScope } from "../src/core/scope.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
 import { PeekfeedPublisherMcpServer } from "../src/mcp/publisher-server.ts";
 import {
   PeekfeedLauncherServer,
@@ -2649,5 +2651,507 @@ describe("Launcher L1 GET /api/host/state and malformed URL/URI hardening", () =
     });
     expect(badUrl.status).toBe(400);
     expect(JSON.parse(badUrl.body)).toEqual({ error: "Invalid request URL" });
+  });
+
+  test("GET /api/host/state and /api/host/shares/:shareId/state surface launcher pause state and reason on workspace_drift and source_lost while ingest is rejected", async () => {
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+
+    // 1. workspace_drift pause via local host ingest
+    const demoStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "demo" },
+        admissionMode: "auto",
+      }),
+    });
+    expect(demoStartRes.status).toBe(200);
+    const demoShare = (await demoStartRes.json()) as ActiveShareSummary;
+
+    const demoMeta = JSON.parse(readFileSync(join(workspaceDir, ".peekfeed", "host.json"), "utf8")) as {
+      hostToken: string;
+    };
+
+    // Unpaused baseline: GET /api/host/state and /api/host/shares/:shareId/state report paused: false
+    const unpausedHostState = (await (
+      await fetch(`${started.localUrl}/api/host/state`, {
+        headers: { Authorization: `Bearer ${demoMeta.hostToken}` },
+      })
+    ).json()) as {
+      shareUrl: string;
+      paused: boolean;
+      pauseReason: string | null;
+      status: { state: string; paused: boolean; pauseReason: string | null };
+    };
+    expect(unpausedHostState.paused).toBe(false);
+    expect(unpausedHostState.pauseReason).toBeNull();
+    expect(unpausedHostState.status.state).toBe("active");
+    expect(unpausedHostState.status.paused).toBe(false);
+    expect(unpausedHostState.status.pauseReason).toBeNull();
+
+    // Trigger workspace_drift via ingest
+    const outsideFile = join(otherWorkspaceDir, "outside-drift.ts");
+    writeFileSync(outsideFile, "export const outside = true;\n", "utf8");
+    const driftRes = await fetch(`${started.localUrl}/api/host/ingest`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${demoMeta.hostToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        id: "drift-1",
+        ts: Date.now(),
+        kind: "file_change",
+        filePath: outsideFile,
+        changeType: "modify",
+      }),
+    });
+    expect(driftRes.status).toBe(409);
+    expect(await driftRes.json()).toEqual({ error: "workspace_drift", code: "workspace_drift" });
+
+    // Subsequent in-workspace ingest is rejected as share_paused
+    const pausedIngestRes = await fetch(`${started.localUrl}/api/host/ingest`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${demoMeta.hostToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        id: "ok-after-pause",
+        ts: Date.now(),
+        kind: "message",
+        role: "assistant",
+        text: "Should be rejected while paused",
+      }),
+    });
+    expect(pausedIngestRes.status).toBe(409);
+    expect(await pausedIngestRes.json()).toEqual({ error: "share_paused", code: "workspace_drift" });
+
+    // GET /api/host/state clearly surfaces the pause state & reason (and never leaks hostToken)
+    const pausedHostStateRes = await fetch(`${started.localUrl}/api/host/state`, {
+      headers: { Authorization: `Bearer ${demoMeta.hostToken}` },
+    });
+    expect(pausedHostStateRes.status).toBe(200);
+    const pausedHostState = (await pausedHostStateRes.json()) as {
+      shareUrl: string;
+      paused: boolean;
+      pauseReason: string | null;
+      status: { state: string; paused: boolean; pauseReason: string | null };
+    };
+    expect(pausedHostState.shareUrl).toBe(demoShare.shareUrl);
+    expect(pausedHostState.paused).toBe(true);
+    expect(pausedHostState.pauseReason).toBe("workspace_drift");
+    expect(pausedHostState.status.state).toBe("paused");
+    expect(pausedHostState.status.paused).toBe(true);
+    expect(pausedHostState.status.pauseReason).toBe("workspace_drift");
+    expect(JSON.stringify(pausedHostState)).not.toContain(demoMeta.hostToken);
+
+    // GET /api/host/shares/:shareId/state also surfaces the pause state & reason
+    const pausedShareStateRes = await fetch(
+      `${started.localUrl}/api/host/shares/${demoShare.shareId}/state`,
+      { headers: getHeaders },
+    );
+    expect(pausedShareStateRes.status).toBe(200);
+    const pausedShareState = (await pausedShareStateRes.json()) as {
+      paused: boolean;
+      pauseReason: string | null;
+      status: { state: string; paused: boolean; pauseReason: string | null };
+    };
+    expect(pausedShareState.paused).toBe(true);
+    expect(pausedShareState.pauseReason).toBe("workspace_drift");
+    expect(pausedShareState.status.state).toBe("paused");
+    expect(pausedShareState.status.paused).toBe(true);
+    expect(pausedShareState.status.pauseReason).toBe("workspace_drift");
+
+    // PeekfeedPublisherMcpServer also sees paused state rather than claiming active: true
+    const pubMcp = new PeekfeedPublisherMcpServer({ workspaceDir, env: {} });
+    const pausedRpc = await pubMcp.handle({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "peek_publish_status", arguments: {} },
+    });
+    const pausedMcpResult = pausedRpc!.result as {
+      isError: boolean;
+      structuredContent: { active: boolean; state: string };
+    };
+    expect(pausedMcpResult.isError).toBe(false);
+    expect(pausedMcpResult.structuredContent.active).toBe(false);
+    expect(pausedMcpResult.structuredContent.state).toBe("paused");
+
+    // 2. source_lost pause via unlinked discovered transcript
+    const now = Date.now();
+    const codexPath = writeJsonl(
+      join(codexDir, "2026", "12", "07", "rollout-source-lost-host-state.jsonl"),
+      now,
+      {
+        timestamp: new Date(now - 2000).toISOString(),
+        type: "session_meta",
+        payload: { id: "codex-src-lost", cwd: workspaceDir },
+      },
+      {
+        timestamp: new Date(now - 1000).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Initial message" },
+      },
+    );
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string }> };
+    const startCodexRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessions[0]!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startCodexRes.status).toBe(200);
+
+    const codexMeta = JSON.parse(readFileSync(join(workspaceDir, ".peekfeed", "host.json"), "utf8")) as {
+      hostToken: string;
+    };
+
+    // Remove the transcript so JsonlFileTailer raises SourceLostError and pauses the share
+    rmSync(codexPath);
+
+    await waitFor(async () => {
+      const res = await fetch(`${started.localUrl}/api/host/state`, {
+        headers: { Authorization: `Bearer ${codexMeta.hostToken}` },
+      });
+      if (res.status !== 200) return false;
+      const body = (await res.json()) as { paused?: boolean };
+      return body.paused === true;
+    });
+
+    const lostState = (await (
+      await fetch(`${started.localUrl}/api/host/state`, {
+        headers: { Authorization: `Bearer ${codexMeta.hostToken}` },
+      })
+    ).json()) as {
+      paused: boolean;
+      pauseReason: string | null;
+      status: { state: string; paused: boolean; pauseReason: string | null };
+    };
+    expect(lostState.paused).toBe(true);
+    expect(lostState.pauseReason).toBe("source_lost");
+    expect(lostState.status.state).toBe("paused");
+    expect(lostState.status.paused).toBe(true);
+    expect(lostState.status.pauseReason).toBe("source_lost");
+
+    const lostIngest = await fetch(`${started.localUrl}/api/host/ingest`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${codexMeta.hostToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        id: "after-source-lost",
+        ts: Date.now(),
+        kind: "message",
+        role: "assistant",
+        text: "Rejected after source loss",
+      }),
+    });
+    expect(lostIngest.status).toBe(409);
+    expect(await lostIngest.json()).toEqual({ error: "share_paused", code: "source_lost" });
+  });
+});
+
+describe("shareAll split record at preview boundary", () => {
+  test("Codex shareAll=true reassembles a half-written turn_context split at the preview boundary and enforces workspace_drift", async () => {
+    const now = Date.now();
+    const sessPath = join(codexDir, "2026", "12", "07", "rollout-shareall-split-drift.jsonl");
+    mkdirSync(dirname(sessPath), { recursive: true });
+
+    const metaLine =
+      JSON.stringify({
+        timestamp: new Date(now - 3000).toISOString(),
+        type: "session_meta",
+        payload: { id: "codex-split-drift", cwd: workspaceDir },
+      }) + "\n";
+    const previewMsgLine =
+      JSON.stringify({
+        timestamp: new Date(now - 2000).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Safe message before split turn_context" },
+      }) + "\n";
+    const fullTurnContextLine =
+      JSON.stringify({
+        timestamp: new Date(now - 1000).toISOString(),
+        type: "turn_context",
+        payload: { cwd: otherWorkspaceDir },
+      }) + "\n";
+
+    // Split turn_context right in the middle before its closing brace and newline
+    const splitAt = Math.floor(fullTurnContextLine.length / 2);
+    const turnContextFirstHalf = fullTurnContextLine.slice(0, splitAt);
+    const turnContextSecondHalf = fullTurnContextLine.slice(splitAt);
+    expect(turnContextFirstHalf).not.toContain("\n");
+
+    writeFileSync(sessPath, metaLine + previewMsgLine + turnContextFirstHalf, "utf8");
+    utimesSync(sessPath, now / 1000, now / 1000);
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string }> };
+    expect(sessions.length).toBe(1);
+    const pin = sessions[0]!.pin;
+
+    const previewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({ pin, disclosure: "activity_plus_chat" }),
+    });
+    expect(previewRes.status).toBe(200);
+    const preview = (await previewRes.json()) as {
+      previewId: string;
+      maxByteOffset: number;
+      maxEventCount: number;
+    };
+    expect(preview.maxByteOffset).toBe(Buffer.byteLength(metaLine + previewMsgLine + turnContextFirstHalf, "utf8"));
+    expect(preview.maxEventCount).toBe(1);
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: preview.previewId,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    expect(share.paused).toBe(false);
+
+    const guestToken = await knockGuest(share.localUrl);
+    const initialEvents = await fetchGuestEvents(share.localUrl, guestToken);
+    expect(initialEvents.map((e) => e.payload.text)).toContain("Safe message before split turn_context");
+
+    // Finish the split turn_context line (switching cwd outside workspaceDir) and append an event
+    const outsideMsgLine =
+      JSON.stringify({
+        timestamp: new Date(Date.now() + 2000).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Secret outside message after split turn_context" },
+      }) + "\n";
+    appendFileSync(sessPath, turnContextSecondHalf + outsideMsgLine, "utf8");
+
+    // Reassembled turn_context must update cwd so the subsequent event triggers workspace_drift!
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true;
+    });
+
+    const active = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(active.share.pauseReason).toBe("workspace_drift");
+
+    const finalEvents = await fetchGuestEvents(share.localUrl, guestToken);
+    expect(JSON.stringify(finalEvents)).not.toContain("Secret outside message after split turn_context");
+  });
+
+  test("Codex shareAll=true reassembles a half-written in-workspace event at the preview boundary and emits it exactly once", async () => {
+    const now = Date.now();
+    const sessPath = join(codexDir, "2026", "12", "07", "rollout-shareall-split-event.jsonl");
+    mkdirSync(dirname(sessPath), { recursive: true });
+
+    const metaLine =
+      JSON.stringify({
+        timestamp: new Date(now - 3000).toISOString(),
+        type: "session_meta",
+        payload: { id: "codex-split-event", cwd: workspaceDir },
+      }) + "\n";
+    const firstMsgLine =
+      JSON.stringify({
+        timestamp: new Date(now - 2000).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "History message before split" },
+      }) + "\n";
+    const crossingMsgLine =
+      JSON.stringify({
+        timestamp: new Date(now - 1000).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Reassembled crossing record 日本語" },
+      }) + "\n";
+
+    // Split mid-UTF-8 multibyte character across the preview boundary
+    const crossingBuf = Buffer.from(crossingMsgLine, "utf8");
+    const jpOffset = crossingBuf.indexOf(Buffer.from("日本語", "utf8"));
+    const firstHalfBuf = crossingBuf.subarray(0, jpOffset + 2);
+    const secondHalfBuf = crossingBuf.subarray(jpOffset + 2);
+
+    writeFileSync(
+      sessPath,
+      Buffer.concat([Buffer.from(metaLine + firstMsgLine, "utf8"), firstHalfBuf]),
+    );
+    utimesSync(sessPath, now / 1000, now / 1000);
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string }> };
+    const pin = sessions[0]!.pin;
+
+    const preview = (await (
+      await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ pin, disclosure: "activity_plus_chat" }),
+      })
+    ).json()) as { previewId: string; maxEventCount: number };
+    expect(preview.maxEventCount).toBe(1);
+
+    const share = (await (
+      await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin },
+          admissionMode: "auto",
+          shareAll: true,
+          previewId: preview.previewId,
+        }),
+      })
+    ).json()) as ActiveShareSummary;
+    expect(share.paused).toBe(false);
+
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Complete the split record and append a follow-up event
+    const followUpLine =
+      JSON.stringify({
+        timestamp: new Date(Date.now() + 2000).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Follow-up after split" },
+      }) + "\n";
+    appendFileSync(sessPath, Buffer.concat([secondHalfBuf, Buffer.from(followUpLine, "utf8")]));
+
+    await waitFor(async () => {
+      const events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.payload.text === "Follow-up after split");
+    });
+
+    const events = await fetchGuestEvents(share.localUrl, guestToken);
+    const texts = events.map((e) => e.payload.text);
+    expect(texts.filter((t) => t === "History message before split")).toHaveLength(1);
+    expect(texts.filter((t) => t === "Reassembled crossing record 日本語")).toHaveLength(1);
+    expect(texts.filter((t) => t === "Follow-up after split")).toHaveLength(1);
+  });
+});
+
+describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff", () => {
+  test("rejects explicitly invalid, non-finite, and out-of-range timestamps so historical lines cannot bypass from_now cutoff", async () => {
+    const cutoffTs = Date.now() + 60_000;
+    const fromNowScope = {
+      kind: "session" as const,
+      cutoff: { mode: "from_now" as const, sinceTs: cutoffTs },
+    };
+
+    // Direct parser checks
+    expect(
+      parseGenericEventLine('{"id":"inf","ts":1e400,"kind":"message","role":"assistant","text":"overflow"}', 1),
+    ).toBeNull();
+    expect(
+      parseGenericEventLine('{"id":"ninf","ts":-1e400,"kind":"message","role":"assistant","text":"neg-overflow"}', 2),
+    ).toBeNull();
+    expect(
+      parseGenericEventLine('{"id":"str","ts":"invalid","kind":"message","role":"assistant","text":"bad-str"}', 3),
+    ).toBeNull();
+    expect(
+      parseGenericEventLine('{"id":"null-ts","ts":null,"kind":"message","role":"assistant","text":"null-ts"}', 4),
+    ).toBeNull();
+    expect(
+      parseGenericEventLine('{"id":"oob","ts":9000000000000000,"kind":"message","role":"assistant","text":"oob"}', 5),
+    ).toBeNull();
+    expect(
+      parseGenericEventLine('{"id":"noob","ts":-9000000000000000,"kind":"message","role":"assistant","text":"noob"}', 6),
+    ).toBeNull();
+
+    // End-to-end GenericJsonlAdapter + from_now scope cutoff
+    const logPath = join(root, "generic-invalid-ts.jsonl");
+    const historicalTs = cutoffTs - 120_000;
+    const validLiveTs = cutoffTs + 1000;
+    writeFileSync(
+      logPath,
+      [
+        '{"id":"bad-inf","ts":1e400,"kind":"message","role":"assistant","text":"Historical overflow attempt"}',
+        '{"id":"bad-str","ts":"invalid","kind":"message","role":"assistant","text":"Historical invalid string ts"}',
+        '{"id":"bad-oob","ts":8640000000000001,"kind":"message","role":"assistant","text":"Out-of-range Date ts"}',
+        JSON.stringify({ id: "hist-valid", ts: historicalTs, kind: "message", role: "assistant", text: "Valid historical" }),
+        JSON.stringify({ id: "live-valid", ts: validLiveTs, kind: "message", role: "assistant", text: "Valid live" }),
+        JSON.stringify({ id: "omitted-ts", kind: "message", role: "assistant", text: "Omitted ts fallback" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const adapter = new GenericJsonlAdapter({ filePath: logPath, pollIntervalMs: 25 });
+    const desc = GenericJsonlAdapter.descriptorForFile(logPath);
+    const parsed = await adapter.readHistory(desc);
+
+    // Invalid timestamp lines are dropped cleanly; valid & omitted-ts lines remain
+    expect(parsed.map((e) => e.id)).toEqual(["hist-valid", "live-valid", "omitted-ts"]);
+    expect(parsed[0]!.ts).toBe(historicalTs);
+    expect(parsed[1]!.ts).toBe(validLiveTs);
+    expect(Number.isFinite(parsed[2]!.ts)).toBe(true);
+
+    // None of the invalid-ts or historical records can pass a from_now cutoff at cutoffTs
+    const scopedAtFuture = sliceEventsForScope(parsed, fromNowScope);
+    expect(scopedAtFuture.map((e) => e.id)).toEqual(["live-valid"]);
+
+    // When cutoff is in the past (before Date.now()), omitted-ts and live-valid pass while historical is still blocked
+    const nowCutoffScope = {
+      kind: "session" as const,
+      cutoff: { mode: "from_now" as const, sinceTs: historicalTs + 1000 },
+    };
+    expect(evaluateScope(parsed[0]!, nowCutoffScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+    expect(evaluateScope(parsed[1]!, nowCutoffScope)).toEqual({ allowed: true });
+    expect(evaluateScope(parsed[2]!, nowCutoffScope)).toEqual({ allowed: true });
+
+    // Also verify SharedStreamSession with from_now cutoff during live watch rejects 1e400 and "invalid"
+    const session = new SharedStreamSession({
+      title: "Generic from_now test",
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs: Date.now() - 5000 } },
+      disclosure: { level: "activity_plus_chat" },
+      admissionMode: "auto",
+      workspaceRoot: workspaceDir,
+    });
+    const receivedLive: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc, (ev) => {
+      receivedLive.push(ev);
+      session.ingest(ev);
+    });
+    try {
+      appendFileSync(
+        logPath,
+        [
+          '{"id":"live-inf","ts":1e400,"kind":"message","role":"assistant","text":"Live overflow"}',
+          '{"id":"live-str","ts":"not-a-timestamp","kind":"message","role":"assistant","text":"Live bad str"}',
+          '{"id":"live-omitted","kind":"message","role":"assistant","text":"Live omitted ts"}',
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await waitFor(() => receivedLive.some((e) => e.id === "live-omitted"));
+      expect(receivedLive.map((e) => e.id)).toEqual(["live-omitted"]);
+      const emitted = session.getHostPreviewEvents();
+      expect(emitted.map((e) => e.payload.text)).toEqual(["Live omitted ts"]);
+    } finally {
+      stop();
+    }
   });
 });

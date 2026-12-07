@@ -785,9 +785,13 @@ function checkRecordBatchContainment(
 function readBoundedFromOpenFd(
   fd: number,
   maxBytes: number,
-): { raw: string; bytesRead: number; sha256: string } {
+): { buffer: Buffer; bytesRead: number; sha256: string } {
   if (maxBytes <= 0) {
-    return { raw: "", bytesRead: 0, sha256: createHash("sha256").update(Buffer.alloc(0)).digest("hex") };
+    return {
+      buffer: Buffer.alloc(0),
+      bytesRead: 0,
+      sha256: createHash("sha256").update(Buffer.alloc(0)).digest("hex"),
+    };
   }
   const chunks: Buffer[] = [];
   let total = 0;
@@ -802,9 +806,79 @@ function readBoundedFromOpenFd(
   }
   const all = Buffer.concat(chunks, total);
   return {
-    raw: all.toString("utf8"),
+    buffer: all,
     bytesRead: total,
     sha256: createHash("sha256").update(all).digest("hex"),
+  };
+}
+
+/**
+ * Extracts complete `0x0a`-delimited JSONL lines from a bounded raw buffer and tracks the exact
+ * byte offset (`consumedOffset`) immediately after the last consumed record.
+ * Any trailing non-newline-terminated bytes are consumed ONLY when they decode strictly as UTF-8
+ * and parse as a complete JSON object; incomplete trailing records remain unconsumed so live
+ * tailing starting at `consumedOffset` reassembles, parses, and containment-checks them once.
+ */
+function extractCompleteJsonlLinesFromBuffer(buffer: Buffer): {
+  lines: string[];
+  consumedOffset: number;
+  hasTrailingIncomplete: boolean;
+} {
+  const lines: string[] = [];
+  let cursor = 0;
+  let consumedOffset = 0;
+  let nlIdx = buffer.indexOf(0x0a, cursor);
+  while (nlIdx !== -1) {
+    let lineEnd = nlIdx;
+    if (lineEnd > cursor && buffer[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    const trimmed = buffer.subarray(cursor, lineEnd).toString("utf8").trim();
+    consumedOffset = nlIdx + 1;
+    if (trimmed) {
+      lines.push(trimmed);
+    }
+    cursor = nlIdx + 1;
+    nlIdx = buffer.indexOf(0x0a, cursor);
+  }
+
+  let hasTrailingIncomplete = false;
+  if (cursor < buffer.length) {
+    let lineEnd = buffer.length;
+    if (lineEnd > cursor && buffer[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    let validFinalLine: string | undefined;
+    try {
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(cursor, lineEnd));
+      const trimmed = decoded.trim();
+      if (trimmed) {
+        const parsed = JSON.parse(trimmed);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          validFinalLine = trimmed;
+        }
+      }
+    } catch {
+      validFinalLine = undefined;
+    }
+    if (validFinalLine !== undefined) {
+      consumedOffset = buffer.length;
+      lines.push(validFinalLine);
+    } else {
+      hasTrailingIncomplete = true;
+    }
+  }
+
+  return { lines, consumedOffset, hasTrailingIncomplete };
+}
+
+function buildLauncherHostStatus(share: RunningShare) {
+  const baseStatus = share.sidecar.session.getHostPreviewStatus();
+  return {
+    ...baseStatus,
+    state: share.paused ? ("paused" as const) : baseStatus.state,
+    paused: share.paused,
+    pauseReason: share.pauseReason,
   };
 }
 
@@ -1558,17 +1632,19 @@ export class PeekfeedLauncherServer {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
               throw new HttpError(409, "stale_selection", "source_shrunk");
             }
-            const { raw, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
+            const { buffer, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
             // Bind to previewed CONTENT, not just offset/inode: same-length in-place rewrites must fail
             // BEFORE any event is ingested.
             if (bytesRead !== boundPreview.maxByteOffset || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
-            initialOffset = bytesRead;
+            const { lines: historyLines, consumedOffset } = extractCompleteJsonlLinesFromBuffer(buffer);
+            // Start live tailing at the last complete-record boundary (NOT raw bytesRead past a
+            // partial trailing line) so a record split at the preview boundary is reassembled,
+            // parsed once, and containment-checked when completed.
+            initialOffset = consumedOffset;
             let ingested = 0;
-            for (const rawLine of raw.split(/\r?\n/)) {
-              const trimmed = rawLine.trim();
-              if (!trimmed) continue;
+            for (const trimmed of historyLines) {
               const recordEvents = recordParser(trimmed);
               if (recordEvents.length === 0) continue;
               // Record-level drift guard BEFORE emitting any event from this record (H3).
@@ -1811,7 +1887,7 @@ export class PeekfeedLauncherServer {
 
     const candidate = this.lookupPin(pin);
     const opened = this.openVerifiedPinnedCandidate(candidate);
-    let raw: string;
+    let buffer: Buffer;
     let bytesRead: number;
     let contentSha256: string;
     try {
@@ -1823,7 +1899,7 @@ export class PeekfeedLauncherServer {
           "preview_too_large",
         );
       }
-      ({ raw, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
+      ({ buffer, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
     } finally {
       try {
         closeSync(opened.fd);
@@ -1856,10 +1932,9 @@ export class PeekfeedLauncherServer {
     });
 
     const parseLine = createRecordParser(candidate.session.agent);
+    const { lines: previewLines } = extractCompleteJsonlLinesFromBuffer(buffer);
     let safeEventCount = 0;
-    for (const rawLine of raw.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
+    for (const trimmed of previewLines) {
       const recordEvents = parseLine(trimmed);
       if (recordEvents.length === 0) continue;
       const batchCheck = checkRecordBatchContainment(recordEvents, opened.canonicalWorkspaceRoot);
@@ -2124,7 +2199,9 @@ export class PeekfeedLauncherServer {
         }
         sendJson(res, 200, {
           shareUrl: active.sidecar.shareUrl,
-          status: active.sidecar.session.getHostPreviewStatus(),
+          paused: active.paused,
+          pauseReason: active.pauseReason,
+          status: buildLauncherHostStatus(active),
         });
         return;
       }
@@ -2233,6 +2310,44 @@ export class PeekfeedLauncherServer {
       if (pathname.startsWith("/api/host/shares/")) {
         await this.runExclusive(() => this.stopInactiveShare());
         const current = this.active;
+        const shareStateMatch = method === "GET" ? pathname.match(/^\/api\/host\/shares\/([^/]+)\/state$/) : null;
+        if (shareStateMatch) {
+          const shareId = safeDecodeParam(shareStateMatch[1]!);
+          if (!current || shareId !== current.shareId) {
+            sendJson(res, 409, { error: "share_mismatch" });
+            return;
+          }
+          const session = current.sidecar.session;
+          const baseStatus = session.getHostPreviewStatus();
+          const status = buildLauncherHostStatus(current);
+          const redactionCount = session
+            .getHostPreviewEvents()
+            .reduce((sum, event) => sum + (event.redactions?.count ?? 0), 0);
+          const shareUrl = current.sidecar.shareUrl;
+          const isOnline = Boolean(current.sidecar.hasPublicBaseUrl && shareUrl);
+          sendJson(res, 200, {
+            shareId,
+            status,
+            paused: current.paused,
+            pauseReason: current.pauseReason,
+            pendingKnocks: session.listPendingKnocks(),
+            guests: session.listAllGuests(),
+            redactionCount,
+            events: session.getHostPreviewEvents({ limit: 100 }),
+            diffs: session.getHostPreviewDiffSummary(),
+            shareUrl,
+            discordShareText: isOnline && shareUrl
+              ? formatDiscordShareMessage({
+                  shareUrl,
+                  contextUrl: `${shareUrl}/context.md`,
+                  goal: baseStatus.currentGoal,
+                  admissionMode: baseStatus.admissionMode,
+                  state: baseStatus.state,
+                })
+              : null,
+          });
+          return;
+        }
         const handled = await handleHostControlRoute(req, res, {
           activeShareId: current?.shareId,
           session: current?.sidecar.session,

@@ -17,6 +17,9 @@ const VALID_KINDS = new Set([
   "subagent_event",
 ]);
 
+/** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
 /**
  * Parses a harness-independent `RawAgentEvent` JSON line.
  * Any agent (Cursor, OpenCode, Gemini CLI, custom bot, or shell wrapper) can emit
@@ -29,11 +32,30 @@ export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgen
   } catch {
     return null;
   }
-  if (!obj || typeof obj !== "object" || typeof obj.kind !== "string" || !VALID_KINDS.has(obj.kind)) {
+  if (
+    !obj ||
+    typeof obj !== "object" ||
+    Array.isArray(obj) ||
+    typeof obj.kind !== "string" ||
+    !VALID_KINDS.has(obj.kind)
+  ) {
     return null;
   }
   const id = typeof obj.id === "string" && obj.id ? obj.id : `generic-${fallbackSeq}`;
-  const ts = typeof obj.ts === "number" && Number.isFinite(obj.ts) ? obj.ts : Date.now();
+  let ts: number;
+  if (!Object.hasOwn(obj, "ts") || obj.ts === undefined) {
+    ts = Date.now();
+  } else if (
+    typeof obj.ts === "number" &&
+    Number.isFinite(obj.ts) &&
+    Math.abs(obj.ts) <= MAX_VALID_DATE_MS
+  ) {
+    ts = obj.ts;
+  } else {
+    // Reject explicitly present invalid/non-finite/out-of-range timestamps rather than
+    // silently rewriting them to Date.now() (which would bypass from_now scope cutoffs).
+    return null;
+  }
   return { ...obj, id, ts } as unknown as RawAgentEvent;
 }
 
