@@ -6,7 +6,7 @@ import {
   ATTACHMENTS_OVERFLOW_OFFENDING_PATH,
   verifyEventWorkspaceContainment,
 } from "../src/adapters/drift-guard.ts";
-import { parseGenericEventLine } from "../src/adapters/generic.ts";
+import { GenericJsonlAdapter, parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
   DEFAULT_DISCLOSURE_CONFIG,
   type ProjectedAttachment,
@@ -3560,5 +3560,413 @@ describe("Astra security & correctness regression hardening", () => {
         }),
       ).toEqual({ status: "dropped", reason: "repo_mismatch" });
     }
+  });
+
+  test("21. POSIX relative filenames matching Windows drive/backslash spellings (C:alias, \\alias) undergo canonical blocklist checks", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const ws = createFixtureDir();
+    const envFile = join(ws, ".env");
+    const privateDir = join(ws, "private");
+    const cDir = join(ws, "C:");
+    const cSubDir = join(ws, "C:subdir");
+    mkdirSync(privateDir, { recursive: true });
+    mkdirSync(cDir, { recursive: true });
+    mkdirSync(cSubDir, { recursive: true });
+
+    const privateSecret = join(privateDir, "secret.txt");
+    const benignFile = join(ws, "C:benign.txt");
+    writeFileSync(envFile, "SYNTH_POSIX_ALIAS_SECRET=1\n");
+    writeFileSync(privateSecret, "private secret\n");
+    writeFileSync(benignFile, "benign content\n");
+
+    symlinkSync(envFile, join(ws, "C:alias"));
+    symlinkSync(envFile, join(ws, "\\alias"));
+    symlinkSync(envFile, join(cDir, "alias"));
+    symlinkSync(privateSecret, join(ws, "C:priv-alias"));
+    symlinkSync(envFile, join(cSubDir, "env-alias"));
+
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns: ["private/**"],
+    });
+    const baseOnlyBlocklist = new PathSourceBlocklist({
+      extraDenyPatterns: ["private/**"],
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns: ["private/**"] },
+    });
+
+    // Direct blocklist checks (with workspaceRoot and with explicit basePath only).
+    for (const candidate of [
+      "C:alias",
+      "  C:alias  ",
+      "\\alias",
+      "C:/alias",
+      "C:missing/../C:alias",
+      "C:priv-alias",
+    ]) {
+      expect(blocklist.isBlockedPath(candidate)).toBe(true);
+      expect(baseOnlyBlocklist.isBlockedPath(candidate, ws)).toBe(true);
+    }
+    expect(blocklist.isBlockedPath("env-alias", "C:subdir")).toBe(true);
+    expect(blocklist.containsBlockedPathReference("cat C:alias")).toBe(true);
+    expect(blocklist.containsBlockedPathReference('cat "\\alias"')).toBe(true);
+
+    // Benign POSIX filename with drive-like prefix stays allowed.
+    expect(blocklist.isBlockedPath("C:benign.txt")).toBe(false);
+    expect(baseOnlyBlocklist.isBlockedPath("C:benign.txt", ws)).toBe(false);
+
+    // RedactionPipeline blocks independently of drift guard.
+    expect(
+      pipeline.project(
+        { id: "posix-c-alias-fc", ts: 1, kind: "file_change", filePath: "C:alias", changeType: "modify" },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      pipeline.project(
+        { id: "posix-bs-alias-fc", ts: 2, kind: "file_change", filePath: "\\alias", changeType: "modify" },
+        2,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      pipeline.project(
+        {
+          id: "posix-c-sub-fc",
+          ts: 3,
+          kind: "file_change",
+          filePath: "env-alias",
+          changeType: "modify",
+          context: { repoPath: "C:subdir" },
+        },
+        3,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      pipeline.project(
+        {
+          id: "posix-c-alias-cmd",
+          ts: 4,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Inspect alias",
+          command: "cat C:alias",
+        },
+        4,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    const attRes = pipeline.project(
+      {
+        id: "posix-c-alias-msg",
+        ts: 5,
+        kind: "message",
+        role: "assistant",
+        text: "Shared files",
+        attachments: [
+          { id: "a1", name: "alias.txt", mimeType: "text/plain", kind: "file", sourcePath: "C:alias" },
+          { id: "a2", name: "benign.txt", mimeType: "text/plain", kind: "file", sourcePath: "C:benign.txt" },
+        ],
+      },
+      5,
+      DEFAULT_DISCLOSURE_CONFIG,
+    );
+    expect(attRes.status).toBe("emitted");
+    if (attRes.status !== "emitted" || attRes.event.kind !== "chat") {
+      throw new Error("Expected emitted chat event");
+    }
+    expect(attRes.event.payload.attachments?.map((a) => a.name)).toEqual(["benign.txt"]);
+    expect(attRes.event.redactions.categories).toContain("blocked_path");
+
+    expect(
+      pipeline.project(
+        { id: "posix-c-benign-fc", ts: 6, kind: "file_change", filePath: "C:benign.txt", changeType: "modify" },
+        6,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ).status,
+    ).toBe("emitted");
+  });
+
+  test("22. parseGenericEventLine and GenericJsonlAdapter preserve invalid timestamps so from_now/time_window cutoffs reject them", async () => {
+    const now = Date.now();
+    const fromNowScope: StreamScope = {
+      kind: "session",
+      cutoff: { mode: "from_now", sinceTs: now },
+    };
+    const windowScope: StreamScope = {
+      kind: "session",
+      cutoff: { mode: "time_window", sinceTs: now - 5_000, untilTs: now + 5_000 },
+    };
+
+    // Defined invalid ts values must NOT receive Date.now(); they preserve NaN and fail cutoff checks.
+    const invalidTsValues: unknown[] = ["unknown", "", null, true, {}, [], "9999999999999"];
+    for (const [idx, badTs] of invalidTsValues.entries()) {
+      const parsed = parseGenericEventLine(
+        JSON.stringify({
+          id: `bad-ts-${idx}`,
+          ts: badTs,
+          kind: "message",
+          role: "assistant",
+          text: "Historical secret",
+        }),
+        idx + 1,
+      );
+      expect(parsed).not.toBeNull();
+      expect(Number.isNaN(parsed!.ts)).toBe(true);
+      expect(evaluateScope(parsed!, fromNowScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+      expect(evaluateScope(parsed!, windowScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+
+      // Direct evaluateScope with raw non-number ts also fails closed.
+      const directRaw = {
+        id: `direct-bad-ts-${idx}`,
+        ts: badTs as number,
+        kind: "goal_update" as const,
+        goal: "Old goal",
+      };
+      expect(evaluateScope(directRaw, fromNowScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+      expect(evaluateScope(directRaw, windowScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+    }
+
+    // Omitted ts (undefined) in direct parseGenericEventLine still defaults to finite Date.now().
+    const omittedParsed = parseGenericEventLine(
+      JSON.stringify({ id: "omitted-ts", kind: "goal_update", goal: "Live goal" }),
+      1,
+    );
+    expect(omittedParsed).not.toBeNull();
+    expect(Number.isFinite(omittedParsed!.ts)).toBe(true);
+
+    // End-to-end: parseGenericEventLine -> SharedStreamSession (preview, ingest, ingestBatch).
+    const invalidHistorical = parseGenericEventLine(
+      JSON.stringify({ id: "hist-unknown", ts: "unknown", kind: "message", role: "assistant", text: "Pre-share" }),
+      1,
+    )!;
+    const validLive = parseGenericEventLine(
+      JSON.stringify({ id: "live-ok", ts: now + 100, kind: "message", role: "assistant", text: "In-scope" }),
+      2,
+    )!;
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "generic-ts-cutoff" },
+      scope: fromNowScope,
+      clock: () => now,
+    });
+    expect(session.previewEvent(invalidHistorical)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(session.ingest(invalidHistorical)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    const batchResults = session.ingestBatch([invalidHistorical, validLive]);
+    expect(batchResults).toHaveLength(1);
+    expect(batchResults[0]!.status).toBe("emitted");
+    expect(session.getHostPreviewEvents().map((e) => e.id)).toEqual(["live-ok"]);
+
+    // GenericJsonlAdapter.readHistory -> ingestBatch with from_now rejects invalid AND omitted historical ts.
+    const dir = createFixtureDir();
+    const jsonlPath = join(dir, "history.jsonl");
+    writeFileSync(
+      jsonlPath,
+      [
+        JSON.stringify({ id: "h-unknown", ts: "unknown", kind: "message", role: "assistant", text: "bad1" }),
+        JSON.stringify({ id: "h-null", ts: null, kind: "message", role: "assistant", text: "bad2" }),
+        JSON.stringify({ id: "h-omitted", kind: "message", role: "assistant", text: "bad3" }),
+        JSON.stringify({ id: "h-old", ts: now - 10_000, kind: "message", role: "assistant", text: "old" }),
+        JSON.stringify({ id: "h-fresh", ts: now + 200, kind: "message", role: "assistant", text: "fresh" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const adapter = new GenericJsonlAdapter({ filePath: jsonlPath });
+    const [desc] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(desc!);
+    expect(history).toHaveLength(5);
+
+    const historySession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "generic-history-cutoff" },
+      scope: fromNowScope,
+      clock: () => now,
+    });
+    historySession.ingestBatch(history);
+    expect(historySession.getHostPreviewEvents().map((e) => e.id)).toEqual(["h-fresh"]);
+
+    // Under mode: "all", invalid-ts events do not throw when rendering Markdown or summaries.
+    const allSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "generic-all" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => now,
+    });
+    allSession.ingest(invalidHistorical);
+    allSession.ingest({
+      id: "fc-nan",
+      ts: Number.NaN,
+      kind: "file_change",
+      filePath: "src/app.ts",
+      changeType: "modify",
+    });
+    expect(allSession.renderMarkdownContext()).toContain("[--:--:--]");
+    expect(allSession.getHostPreviewDiffSummary()).toHaveLength(1);
+  });
+
+  test("23. toggling disclosure.redactPii keeps subagent track IDs, nesting, and active expansion stable", () => {
+    const synthEmailChild = "worker-alice@example.test";
+    const synthEmailParentEvent = "evt-parent-carol@example.test";
+    const synthEmailNested = "nested-dave@example.test";
+
+    // Direct RedactionPipeline projection produces identical opaque IDs under redactPii true and false.
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/work/demo-repo" });
+    const rawSubEvent: RawAgentEvent = {
+      id: `sub-${synthEmailChild}`,
+      ts: 100,
+      kind: "subagent_event",
+      parentEventId: synthEmailParentEvent,
+      childId: synthEmailChild,
+      title: "Researcher",
+      status: "running",
+    };
+    const projPiiOn = pipeline.project(rawSubEvent, 1, { ...DEFAULT_DISCLOSURE_CONFIG, redactPii: true });
+    const projPiiOff = pipeline.project(rawSubEvent, 2, { ...DEFAULT_DISCLOSURE_CONFIG, redactPii: false });
+    expect(projPiiOn.status).toBe("emitted");
+    expect(projPiiOff.status).toBe("emitted");
+    if (
+      projPiiOn.status !== "emitted" ||
+      projPiiOn.event.kind !== "subagent_summary" ||
+      projPiiOff.status !== "emitted" ||
+      projPiiOff.event.kind !== "subagent_summary"
+    ) {
+      throw new Error("Expected subagent_summary events");
+    }
+    expect(projPiiOn.event.id).toBe(projPiiOff.event.id);
+    expect(projPiiOn.event.payload.childId).toBe(projPiiOff.event.payload.childId);
+    expect(projPiiOn.event.payload.parentEventId).toBe(projPiiOff.event.payload.parentEventId);
+    expect(projPiiOn.event.payload.childId).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(JSON.stringify(projPiiOff.event)).not.toContain(synthEmailChild);
+    expect(JSON.stringify(projPiiOff.event)).not.toContain(synthEmailParentEvent);
+
+    // Session transition: redactPii true -> expandSubagent -> setDisclosure({ redactPii: false }) -> done.
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "pii-toggle-subagent" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { redactPii: true, includeSubagentLogs: false },
+      clock: () => 1_000,
+    });
+
+    const runningRes = session.ingest({
+      id: "sub-run-1",
+      ts: 1_000,
+      kind: "subagent_event",
+      parentEventId: synthEmailParentEvent,
+      childId: synthEmailChild,
+      title: "Email Worker",
+      status: "running",
+      touchedFiles: ["src/a.ts"],
+      rawTranscript: "starting work",
+    });
+    expect(runningRes.status).toBe("emitted");
+    if (runningRes.status !== "emitted" || runningRes.event.kind !== "subagent_summary") {
+      throw new Error("Expected running subagent_summary");
+    }
+    const projectedChildId = runningRes.event.payload.childId;
+    expect(projectedChildId).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(runningRes.event.payload.logsHidden).toBe(true);
+
+    // Host expands the subagent using its projected ID, then toggles redactPii off.
+    session.expandSubagent(projectedChildId);
+    session.setDisclosure({ redactPii: false });
+
+    const doneRes = session.ingest({
+      id: "sub-done-1",
+      ts: 1_100,
+      kind: "subagent_event",
+      parentEventId: synthEmailParentEvent,
+      childId: synthEmailChild,
+      title: "Email Worker",
+      status: "done",
+      touchedFiles: ["src/b.ts"],
+      summary: "Completed task",
+      rawTranscript: "contact bob@example.test",
+      rawToolLog: "bun test",
+    });
+    expect(doneRes.status).toBe("emitted");
+    if (doneRes.status !== "emitted" || doneRes.event.kind !== "subagent_summary") {
+      throw new Error("Expected done subagent_summary");
+    }
+    expect(doneRes.event.payload.childId).toBe(projectedChildId);
+    expect(doneRes.event.payload.parentEventId).toBe(runningRes.event.payload.parentEventId);
+    expect(doneRes.event.payload.logsHidden).toBe(false);
+    expect(doneRes.event.payload.transcript).toBe("contact bob@example.test");
+    expect(doneRes.event.payload.toolLog).toBe("bun test");
+
+    // Nested child ingested while redactPii is false attaches cleanly under the original parent track.
+    const nestedRes = session.ingest({
+      id: "sub-nested-1",
+      ts: 1_150,
+      kind: "subagent_event",
+      parentEventId: synthEmailParentEvent,
+      parentChildId: synthEmailChild,
+      childId: synthEmailNested,
+      title: "Nested Helper",
+      status: "done",
+    });
+    expect(nestedRes.status).toBe("emitted");
+
+    const tracks = session.getHostPreviewStatus().subagents;
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0]!.childId).toBe(projectedChildId);
+    expect(tracks[0]!.status).toBe("done");
+    expect(tracks[0]!.finalSummary).toBe("Completed task");
+    expect(tracks[0]!.touchedFiles).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(tracks[0]!.children).toHaveLength(1);
+    expect(tracks[0]!.children[0]!.parentChildId).toBe(projectedChildId);
+
+    // Reverse transition: redactPii false -> expandSubagent -> setDisclosure({ redactPii: true }) -> done.
+    const reverseSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "pii-toggle-reverse" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { redactPii: false, includeSubagentLogs: false },
+      clock: () => 2_000,
+    });
+    const revRun = reverseSession.ingest({
+      id: "rev-run",
+      ts: 2_000,
+      kind: "subagent_event",
+      parentEventId: synthEmailParentEvent,
+      childId: synthEmailChild,
+      title: "Reverse Worker",
+      status: "running",
+    });
+    expect(revRun.status).toBe("emitted");
+    if (revRun.status !== "emitted" || revRun.event.kind !== "subagent_summary") {
+      throw new Error("Expected reverse running subagent_summary");
+    }
+    const revChildId = revRun.event.payload.childId;
+    expect(revChildId).toMatch(/^id_[0-9a-f]{12}$/);
+    reverseSession.expandSubagent(revChildId);
+    reverseSession.setDisclosure({ redactPii: true });
+
+    const revDone = reverseSession.ingest({
+      id: "rev-done",
+      ts: 2_100,
+      kind: "subagent_event",
+      parentEventId: synthEmailParentEvent,
+      childId: synthEmailChild,
+      title: "Reverse Worker",
+      status: "done",
+      summary: "All done",
+      rawTranscript: "contact bob@example.test",
+    });
+    expect(revDone.status).toBe("emitted");
+    if (revDone.status !== "emitted" || revDone.event.kind !== "subagent_summary") {
+      throw new Error("Expected reverse done subagent_summary");
+    }
+    expect(revDone.event.payload.childId).toBe(revChildId);
+    expect(revDone.event.payload.logsHidden).toBe(false);
+    expect(revDone.event.payload.transcript).toBe("contact [REDACTED:EMAIL]");
+    expect(JSON.stringify(revDone.event)).not.toContain(synthEmailChild);
+
+    const revTracks = reverseSession.getHostPreviewStatus().subagents;
+    expect(revTracks).toHaveLength(1);
+    expect(revTracks[0]!.childId).toBe(revChildId);
+    expect(revTracks[0]!.status).toBe("done");
   });
 });

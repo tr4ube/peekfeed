@@ -60,7 +60,9 @@ export class SubagentTracker {
 
     existing.title = payload.title || existing.title;
     existing.status = payload.status;
-    existing.updatedAt = Math.max(existing.updatedAt, ts);
+    if (Number.isFinite(ts)) {
+      existing.updatedAt = Number.isFinite(existing.updatedAt) ? Math.max(existing.updatedAt, ts) : ts;
+    }
     for (const filePath of payload.touchedFiles) {
       existing.touchedFiles.add(filePath);
     }

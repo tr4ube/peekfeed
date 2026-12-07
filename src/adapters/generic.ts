@@ -16,19 +16,41 @@ const VALID_KINDS = new Set([
  * Parses a harness-independent `RawAgentEvent` JSON line.
  * Any agent (Cursor, OpenCode, Gemini CLI, custom bot, or shell wrapper) can emit
  * standard JSONL lines matching `RawAgentEvent` and plug straight into peekfeed.
+ *
+ * When `ts` is omitted (`undefined`), `fallbackTs` (default `Date.now()`) is used.
+ * When `ts` is explicitly defined but not a finite number (e.g. `"unknown"` or `null`),
+ * `NaN` is preserved so cutoff checks (`from_now`, `time_window`) fail closed instead of
+ * fabricating a fresh timestamp.
  */
-export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgentEvent | null {
+export function parseGenericEventLine(
+  rawLine: string,
+  fallbackSeq = 0,
+  fallbackTs: number = Date.now(),
+): RawAgentEvent | null {
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(rawLine) as Record<string, unknown>;
   } catch {
     return null;
   }
-  if (!obj || typeof obj !== "object" || typeof obj.kind !== "string" || !VALID_KINDS.has(obj.kind)) {
+  if (
+    !obj ||
+    typeof obj !== "object" ||
+    Array.isArray(obj) ||
+    typeof obj.kind !== "string" ||
+    !VALID_KINDS.has(obj.kind)
+  ) {
     return null;
   }
   const id = typeof obj.id === "string" && obj.id ? obj.id : `generic-${fallbackSeq}`;
-  const ts = typeof obj.ts === "number" && Number.isFinite(obj.ts) ? obj.ts : Date.now();
+  let ts: number;
+  if (obj.ts === undefined) {
+    ts = fallbackTs;
+  } else if (typeof obj.ts === "number" && Number.isFinite(obj.ts)) {
+    ts = obj.ts;
+  } else {
+    ts = Number.NaN;
+  }
   return { ...obj, id, ts } as unknown as RawAgentEvent;
 }
 
@@ -76,7 +98,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         continue;
       }
       seq += 1;
-      const ev = parseGenericEventLine(trimmed, seq);
+      const ev = parseGenericEventLine(trimmed, seq, Number.NaN);
       if (ev) {
         events.push(ev);
       }

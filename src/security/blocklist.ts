@@ -1,5 +1,5 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
   isWithin,
@@ -411,6 +411,18 @@ export class PathSourceBlocklist {
           : basePath
         : this.workspaceRoot;
     const hasBase = typeof effectiveBasePath === "string" && effectiveBasePath.length > 0;
+    const localBasePath =
+      typeof basePath === "string" && basePath.length > 0
+        ? isLocalAbsoluteFsPath(basePath)
+          ? basePath
+          : this.workspaceRoot &&
+              isLocalAbsoluteFsPath(this.workspaceRoot) &&
+              (process.platform !== "win32" || !isAbsolutePathSpelling(basePath))
+            ? joinPreservingSegments(this.workspaceRoot, basePath)
+            : undefined
+        : this.workspaceRoot && isLocalAbsoluteFsPath(this.workspaceRoot)
+          ? this.workspaceRoot
+          : undefined;
     const isAbs = isAbsolutePathSpelling(filePath);
     let lexicalCandidate: string | null = null;
     if (!isAbs && hasBase) {
@@ -444,17 +456,21 @@ export class PathSourceBlocklist {
         fsTargets.push(normalized);
       }
     };
-    if (isLocalAbsoluteFsPath(filePath)) {
-      addFsTarget(filePath);
-    } else if (!isAbs && hasBase && isLocalAbsoluteFsPath(effectiveBasePath)) {
-      addFsTarget(joinPreservingSegments(effectiveBasePath, filePath));
-    }
-    if (trimmed.length > 0 && trimmed !== filePath) {
-      if (isLocalAbsoluteFsPath(trimmed)) {
-        addFsTarget(trimmed);
-      } else if (!isAbsolutePathSpelling(trimmed) && hasBase && isLocalAbsoluteFsPath(effectiveBasePath)) {
-        addFsTarget(joinPreservingSegments(effectiveBasePath, trimmed));
+    const addLocalCandidate = (candidate: string): void => {
+      if (isLocalAbsoluteFsPath(candidate)) {
+        addFsTarget(candidate);
+        return;
       }
+      if (localBasePath && (process.platform !== "win32" || !isAbsolutePathSpelling(candidate))) {
+        addFsTarget(joinPreservingSegments(localBasePath, candidate));
+        if (process.platform !== "win32") {
+          addFsTarget(resolve(normalizeLocalFsPath(localBasePath), candidate));
+        }
+      }
+    };
+    addLocalCandidate(filePath);
+    if (trimmed.length > 0 && trimmed !== filePath) {
+      addLocalCandidate(trimmed);
     }
     if (lexicalCandidate && isLocalAbsoluteFsPath(lexicalCandidate)) {
       addFsTarget(lexicalCandidate);
@@ -464,8 +480,8 @@ export class PathSourceBlocklist {
     if (this.workspaceRoot && isLocalAbsoluteFsPath(this.workspaceRoot)) {
       anchorCandidates.push(normalizeLocalFsPath(this.workspaceRoot));
     }
-    if (hasBase && isLocalAbsoluteFsPath(effectiveBasePath)) {
-      const normalizedBase = normalizeLocalFsPath(effectiveBasePath);
+    if (localBasePath) {
+      const normalizedBase = normalizeLocalFsPath(localBasePath);
       if (!anchorCandidates.includes(normalizedBase)) {
         anchorCandidates.push(normalizedBase);
       }

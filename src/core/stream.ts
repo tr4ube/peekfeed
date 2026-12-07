@@ -898,7 +898,11 @@ export class SharedStreamSession {
       return [];
     }
     return Array.from(this.fileSummaries.values())
-      .sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt)
+      .sort((a, b) => {
+        const aTs = Number.isFinite(a.lastUpdatedAt) ? a.lastUpdatedAt : Number.NEGATIVE_INFINITY;
+        const bTs = Number.isFinite(b.lastUpdatedAt) ? b.lastUpdatedAt : Number.NEGATIVE_INFINITY;
+        return bTs - aTs;
+      })
       .map((s) => ({ ...s }));
   }
 
@@ -1357,7 +1361,11 @@ export class SharedStreamSession {
     }
     existing.lastChangeType = changeType;
     existing.touchCount += 1;
-    existing.lastUpdatedAt = Math.max(existing.lastUpdatedAt, ts);
+    if (Number.isFinite(ts)) {
+      existing.lastUpdatedAt = Number.isFinite(existing.lastUpdatedAt)
+        ? Math.max(existing.lastUpdatedAt, ts)
+        : ts;
+    }
     if (diffSummary !== undefined) {
       existing.lastDiffSummary = diffSummary;
     }
