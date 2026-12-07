@@ -1066,7 +1066,7 @@ const SHARED_VIEWER_JS = String.raw`
         );
       }
       if (ev.kind === "goal_update") {
-        return isNonEmptyString(p.goal);
+        return typeof p.goal === "string";
       }
       return false;
     }
@@ -3284,9 +3284,9 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    function abortActivePoll() {
+    function abortActivePoll(preserveController) {
       clearPollRearmTimer();
-      if (activePollAbortController) {
+      if (activePollAbortController && activePollAbortController !== preserveController) {
         const ctrl = activePollAbortController;
         activePollAbortController = null;
         try { ctrl.abort(); } catch {}
@@ -3619,12 +3619,16 @@ ${SHARED_VIEWER_JS}
       }
       return false;
     }
-    function stopLiveBackgroundTasks() {
+    function stopLiveBackgroundTasks(opts) {
+      const preservePollController =
+        opts && typeof opts === "object" && opts.preservePollController
+          ? opts.preservePollController
+          : null;
       clearDisclosureResyncRetry();
       clearSseReconnectTimer();
       abortActiveResync();
       abortActiveTerminalInfoLookups(true);
-      abortActivePoll();
+      abortActivePoll(preservePollController);
       if (fallbackPollTimer !== null) {
         clearInterval(fallbackPollTimer);
         fallbackPollTimer = null;
@@ -3644,8 +3648,8 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    window.addEventListener("pagehide", stopLiveBackgroundTasks);
-    window.addEventListener("beforeunload", stopLiveBackgroundTasks);
+    window.addEventListener("pagehide", () => { stopLiveBackgroundTasks(); });
+    window.addEventListener("beforeunload", () => { stopLiveBackgroundTasks(); });
     window.addEventListener("pageshow", (event) => {
       const isPersisted = Boolean(event && event.persisted);
       if (!liveStarted || streamState !== "active" || !guestToken) return;
@@ -3659,7 +3663,7 @@ ${SHARED_VIEWER_JS}
       void resyncAfterDisclosureChange(nextEpoch, 0);
     });
 
-    function setHeaderState(state) {
+    function setHeaderState(state, opts) {
       streamState = state || "stopped";
       const isActive = streamState === "active";
       document.getElementById("g-dot").className = isActive ? "dot pulse" : "dot stopped";
@@ -3670,7 +3674,7 @@ ${SHARED_VIEWER_JS}
       if (copyAgentBtn) copyAgentBtn.disabled = !isActive;
       if (!isActive) {
         syncEpoch += 1;
-        stopLiveBackgroundTasks();
+        stopLiveBackgroundTasks(opts);
       }
     }
 
@@ -4071,10 +4075,17 @@ ${SHARED_VIEWER_JS}
 
       const options = opts && typeof opts === "object" ? opts : {};
       const externalSignal = options.signal;
+      const preservePollController = options.preservePollController || null;
       const timeoutMs =
         typeof options.timeoutMs === "number" && options.timeoutMs > 0
           ? options.timeoutMs
           : DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS;
+
+      setHeaderState("stopped", preservePollController ? { preservePollController } : undefined);
+      const waitEl = document.getElementById("g-wait");
+      if (waitEl) waitEl.textContent = "切断されました";
+      const stoppedEpoch = syncEpoch;
+
       let abortedByTeardown = false;
 
       if (!externalSignal || !externalSignal.aborted) {
@@ -4100,13 +4111,14 @@ ${SHARED_VIEWER_JS}
         try {
           const infoFetchOpts = infoTimeout.signal ? { signal: infoTimeout.signal } : {};
           const infoRes = await infoTimeout.race(fetch("/api/info", infoFetchOpts));
-          if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
-          if (streamState !== "active") return;
+          if (abortedByTeardown || syncEpoch !== stoppedEpoch || streamState !== "stopped") return;
           if (infoRes && infoRes.ok) {
             const info = await infoTimeout.race(infoRes.json());
-            if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
-            if (streamState !== "active") return;
-            if (info && info.state && info.state !== "active") {
+            if (abortedByTeardown || syncEpoch !== stoppedEpoch || streamState !== "stopped") return;
+            if (info && (info.state === "expired" || info.state === "stopped")) {
+              if (infoController) {
+                activeTerminalInfoAbortControllers.delete(infoController);
+              }
               applyLifetimeSnapshot({ state: info.state, remainingMs: 0 });
               return;
             }
@@ -4121,12 +4133,6 @@ ${SHARED_VIEWER_JS}
           }
         }
       }
-      if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
-      if (streamState !== "active") return;
-      if (abortedByTeardown) return;
-      setHeaderState("stopped");
-      const waitEl = document.getElementById("g-wait");
-      if (waitEl) waitEl.textContent = "切断されました";
     }
 
     function sanitizeEventForClientDisclosure(ev, level, opts) {
@@ -6037,6 +6043,7 @@ ${SHARED_VIEWER_JS}
           await applyTerminalStreamStatus(res.status, errBody, activeEpoch, {
             signal: pollTimeout.signal,
             timeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+            preservePollController: pollController,
           });
           return;
         }

@@ -9781,4 +9781,406 @@ describe("Web UI Hardening regressions", () => {
     expect(h.api.getState().previewData).not.toBeNull();
     expect(h.getEl("banner").textContent).toBe("");
   });
+
+  test("Astra R17-1: valid empty goal_update ('') does not block polling advancement or disclosure resync and renders following chat messages", async () => {
+    // Project a real two-event page via SharedStreamSession: empty goal_update + valid chat message
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat", attachmentPolicy: "summary_only" },
+    });
+    const guest = session.knock({ guestName: "EmptyGoalGuest" });
+    const now = Date.now();
+    session.ingest({ id: "g_empty", ts: now, kind: "goal_update", goal: "" });
+    session.ingest({
+      id: "m_after_empty",
+      ts: now + 1,
+      kind: "message",
+      role: "assistant",
+      text: "Visible after empty goal",
+    });
+    session.ingest({
+      id: "m_next_page",
+      ts: now + 2,
+      kind: "message",
+      role: "assistant",
+      text: "Second page chat",
+    });
+
+    const page1Events = session.getRecentEventsForGuest(guest.guestId, {
+      afterSeq: 0,
+      limit: 2,
+      direction: "forward",
+    });
+    const page2Events = session.getRecentEventsForGuest(guest.guestId, {
+      afterSeq: 2,
+      limit: 10,
+      direction: "forward",
+    });
+    expect(page1Events.map((e) => e.kind)).toEqual(["goal_update", "chat"]);
+    expect((page1Events[0]!.payload as { goal: string }).goal).toBe("");
+    expect(page2Events.map((e) => e.kind)).toEqual(["chat"]);
+
+    // Part A: Polling advances past the two-event page with empty goal and renders both chat messages
+    const pollRequestedCursors: number[] = [];
+    const hPoll = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              currentGoal: "",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          const m = /afterSeq=(\d+)/.exec(url);
+          const afterSeq = m ? Number(m[1]) : 0;
+          pollRequestedCursors.push(afterSeq);
+          if (afterSeq === 0) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page1Events,
+                nextCursor: 2,
+                hasMore: true,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          if (afterSeq === 2) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page2Events,
+                nextCursor: 3,
+                hasMore: false,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: afterSeq,
+              hasMore: false,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    // Direct schema checks: empty string goal passes; missing/non-string goal still fails
+    expect(hPoll.api.isValidWireEventPayload(page1Events[0])).toBe(true);
+    expect(hPoll.api.isValidStreamEventsPage({ events: page1Events, nextCursor: 2 }, 0)).toBe(true);
+    expect(
+      hPoll.api.isValidWireEventPayload({
+        id: "g_bad",
+        seq: 1,
+        ts: now,
+        kind: "goal_update",
+        payload: { goal: 123 },
+      }),
+    ).toBe(false);
+    expect(
+      hPoll.api.isValidWireEventPayload({
+        id: "g_missing",
+        seq: 1,
+        ts: now,
+        kind: "goal_update",
+        payload: {},
+      }),
+    ).toBe(false);
+
+    hPoll.api.setGuestAuth("g_empty_poll", "tok_empty_poll");
+    hPoll.api.setDisclosureLevel("activity_plus_chat");
+    hPoll.api.setSseErrored(true);
+
+    await hPoll.api.pollIncrementalEvents();
+    expect(hPoll.api.getState().maxSeenSeq).toBe(2);
+    expect(hPoll.getEl("g-feed").innerHTML).toContain("Visible after empty goal");
+
+    await hPoll.api.pollIncrementalEvents();
+    expect(pollRequestedCursors).toEqual([0, 2]);
+    expect(hPoll.api.getState().maxSeenSeq).toBe(3);
+    expect(hPoll.getEl("g-feed").innerHTML).toContain("Visible after empty goal");
+    expect(hPoll.getEl("g-feed").innerHTML).toContain("Second page chat");
+
+    // Part B: Disclosure resync rebuilds cleanly over the two-event page with empty goal
+    const hResync = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              currentGoal: "",
+              latestSeq: 2,
+              disclosure: { level: "chat_only", includeRawStdout: false },
+              disclosureRevision: 2,
+              allowedGuestViews: ["chat_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url.startsWith("/api/stream/events")) {
+          const m = /afterSeq=(\d+)/.exec(url);
+          const afterSeq = m ? Number(m[1]) : 0;
+          if (afterSeq === 0) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page1Events,
+                nextCursor: 2,
+                hasMore: false,
+                disclosureLevel: "chat_only",
+                disclosure: { level: "chat_only", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["chat_only"],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: afterSeq,
+              hasMore: false,
+              disclosureLevel: "chat_only",
+              disclosure: { level: "chat_only", includeRawStdout: false },
+              disclosureRevision: 2,
+              allowedGuestViews: ["chat_only"],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    hResync.api.setGuestAuth("g_empty_resync", "tok_empty_resync");
+    hResync.api.setDisclosureLevel("activity_plus_chat");
+
+    await hResync.api.resyncAfterDisclosureChange();
+    expect(hResync.api.getState().disclosureResyncPending).toBe(false);
+    expect(hResync.api.getState().maxSeenSeq).toBe(2);
+    expect(hResync.getEl("g-feed").innerHTML).toContain("Visible after empty goal");
+    expect(hResync.getEl("g-goal").innerHTML).toContain("セッションを待機中");
+  });
+
+  test("Astra R17-2: unclassified 403 immediately stops the viewer (not LIVE) while /api/info is still pending/stalled, and refines cleanly to expired when /api/info responds", async () => {
+    // Part A: Unclassified 403 on poll immediately marks viewer STOPPED (closes SSE & timers) before /api/info resolves,
+    // and then refines cleanly to EXPIRED once /api/info responds with { state: "expired" }.
+    let resolveInfo!: (res: unknown) => void;
+    let infoCalls = 0;
+    let infoSignal: AbortSignal | undefined;
+
+    const h = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url === "/api/info") {
+          infoCalls += 1;
+          infoSignal = init?.signal ?? undefined;
+          return await new Promise((resolve) => {
+            resolveInfo = resolve;
+          });
+        }
+        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ error: "Approved guest token required" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: [],
+            nextCursor: 0,
+            disclosureLevel: "activity_plus_chat",
+            disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+            disclosureRevision: 1,
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      },
+    });
+
+    h.api.setGuestAuth("g_r17_imm", "tok_r17_imm");
+    h.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.api.getState().streamState).toBe("active");
+    expect(h.getEl("g-status-text").textContent).toBe("LIVE");
+    expect(h.createdEventSources.length).toBeGreaterThanOrEqual(1);
+    const liveEs = h.createdEventSources[h.createdEventSources.length - 1]!;
+    expect(liveEs.closed).toBe(false);
+
+    h.api.setSseErrored(true);
+    const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
+    expect(pollInterval).toBeDefined();
+    pollInterval!.fn();
+
+    for (let i = 0; i < 20 && infoCalls < 1; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(infoCalls).toBe(1);
+    expect(infoSignal).toBeDefined();
+    expect(infoSignal!.aborted).toBe(false);
+
+    // CRITICAL: BEFORE /api/info resolves or times out, viewer is ALREADY stopped (not LIVE)
+    expect(h.api.getState().streamState).toBe("stopped");
+    expect(h.getEl("g-status-text").textContent).toBe("STOPPED");
+    expect(h.getEl("g-dot").className).toBe("dot stopped");
+    expect(h.getEl("g-status-pill").className).toBe("status-pill stopped");
+    expect(h.getEl("btn-copy-agent").disabled).toBe(true);
+    expect(h.getEl("g-wait").textContent).toBe("切断されました");
+    expect(h.api.getState().fallbackPollTimer).toBeNull();
+    expect(liveEs.closed).toBe(true);
+    expect(h.scheduledIntervals.filter((iv) => !iv.cleared)).toHaveLength(0);
+
+    // Now /api/info responds within the timeout with { state: "expired" } -> refines cleanly to EXPIRED
+    const esCountBeforeInfo = h.createdEventSources.length;
+    resolveInfo({
+      ok: true,
+      status: 200,
+      json: async () => ({ state: "expired", remainingMs: 0 }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(h.api.getState().streamState).toBe("expired");
+    expect(h.getEl("g-status-text").textContent).toBe("EXPIRED");
+    expect(h.getEl("g-wait").textContent).toBe("共有期限が終了しました");
+    expect(h.api.getState().pollInFlight).toBe(false);
+    expect(h.createdEventSources.length).toBe(esCountBeforeInfo);
+    expect(h.scheduledIntervals.filter((iv) => !iv.cleared)).toHaveLength(0);
+
+    // Part B: Unclassified 403 from refreshStatus() while an unrelated long-poll is in flight and /api/info stalls
+    // immediately stops the viewer AND aborts the in-flight long-poll (releasing pollInFlight) before /api/info settles.
+    let statusCallCount = 0;
+    let resolveInfoB!: (res: unknown) => void;
+    let infoCallsB = 0;
+    let longPollSignal: AbortSignal | undefined;
+
+    const hB = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/stream/status") {
+          statusCallCount += 1;
+          if (statusCallCount === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ error: "Approved guest token required" }),
+          };
+        }
+        if (url === "/api/info") {
+          infoCallsB += 1;
+          return await new Promise((resolve) => {
+            resolveInfoB = resolve;
+          });
+        }
+        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          longPollSignal = init?.signal ?? undefined;
+          return await new Promise(() => {});
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: [],
+            nextCursor: 0,
+            disclosureLevel: "activity_plus_chat",
+            disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+            disclosureRevision: 1,
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      },
+    });
+
+    hB.api.setGuestAuth("g_r17_stat", "tok_r17_stat");
+    hB.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    hB.api.setSseErrored(true);
+
+    const pollPromiseB = hB.api.pollIncrementalEvents({ waitMs: 20000 });
+    for (let i = 0; i < 20 && !longPollSignal; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(hB.api.getState().pollInFlight).toBe(true);
+    expect(longPollSignal!.aborted).toBe(false);
+
+    const statusPromiseB = hB.api.refreshStatus();
+    for (let i = 0; i < 20 && infoCallsB < 1; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await pollPromiseB;
+
+    // Before /api/info resolves: viewer is ALREADY stopped, SSE closed, and unrelated poll aborted + released
+    expect(infoCallsB).toBe(1);
+    expect(hB.api.getState().streamState).toBe("stopped");
+    expect(hB.getEl("g-status-text").textContent).toBe("STOPPED");
+    expect(longPollSignal!.aborted).toBe(true);
+    expect(hB.api.getState().pollInFlight).toBe(false);
+    expect(hB.createdEventSources[hB.createdEventSources.length - 1]!.closed).toBe(true);
+
+    // Resolving /api/info with expired still refines cleanly
+    resolveInfoB({
+      ok: true,
+      status: 200,
+      json: async () => ({ state: "expired", remainingMs: 0 }),
+    });
+    await statusPromiseB;
+    expect(hB.api.getState().streamState).toBe("expired");
+    expect(hB.getEl("g-status-text").textContent).toBe("EXPIRED");
+    expect(hB.getEl("g-wait").textContent).toBe("共有期限が終了しました");
+  });
 });
