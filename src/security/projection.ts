@@ -14,7 +14,6 @@ import { MAX_ATTACHMENTS_PER_EVENT } from "../core/scope.ts";
 import { PathSourceBlocklist, type BlocklistOptions } from "./blocklist.ts";
 import { EnvLiteralMasker } from "./env-masker.ts";
 import { scrubSecretsAndPii } from "./scrubber.ts";
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -535,7 +534,6 @@ export class RedactionPipeline {
           typeof rawEvent.parentEventId === "string"
             ? this.redactIdentifier(rawEvent.parentEventId, disclosure, acc)
             : "";
-
         const isTrackExpanded =
           disclosure.includeSubagentLogs ||
           (safeChildId !== "" && (ctx.expandedSubagentIds?.has(safeChildId) ?? false));

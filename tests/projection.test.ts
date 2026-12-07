@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent } from "../src/core/model.ts";
-import { SubagentTracker } from "../src/core/subagent.ts";
+import {
+  DEFAULT_DISCLOSURE_CONFIG,
+  type ProjectedStreamEvent,
+  type RawAgentEvent,
+  type SubagentTrack,
+} from "../src/core/model.ts";
+import { MAX_SUBAGENT_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
+import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 
 describe("Stage 4: Projection Gate & Subagent Collapse", () => {
@@ -285,5 +292,267 @@ describe("Stage 4: Projection Gate & Subagent Collapse", () => {
     expect(tree[0]!.children).toHaveLength(1);
     expect(tree[0]!.children[0]!.childId).toBe("sub-1a");
     expect(tree[0]!.children[0]!.finalSummary).toBe("Verified expiry handling");
+  });
+
+  test("Astra R6-2: SubagentTracker.getTree() builds deep linear chains in O(n) time with bounded nesting depth and JSON serializability", () => {
+    const tracker = new SubagentTracker();
+    const depth = 4000;
+
+    for (let i = 0; i < depth; i += 1) {
+      const ev: ProjectedStreamEvent = {
+        id: `ev-chain-${i}`,
+        seq: i + 1,
+        ts: 1000 + i,
+        kind: "subagent_summary",
+        payload: {
+          childId: `chain-${i}`,
+          parentEventId: i === 0 ? "root-ev" : `ev-chain-${i - 1}`,
+          parentChildId: i === 0 ? undefined : `chain-${i - 1}`,
+          title: `Chain step ${i}`,
+          status: "done",
+          touchedFiles: [],
+          logsHidden: true,
+        },
+        redactions: { count: 0, categories: [] },
+      };
+      tracker.applyProjectedEvent(ev);
+    }
+
+    const startedMs = performance.now();
+    const tree = tracker.getTree();
+    const elapsedMs = performance.now() - startedMs;
+
+    expect(tree).toHaveLength(1);
+    expect(elapsedMs).toBeLessThan(1000);
+
+    const serialized = JSON.stringify({ subagents: tree });
+    expect(serialized.length).toBeGreaterThan(0);
+
+    let maxObservedDepth = 0;
+    const flat: SubagentTrack[] = [];
+    const stack: Array<{ node: SubagentTrack; level: number }> = [{ node: tree[0]!, level: 1 }];
+    while (stack.length > 0) {
+      const { node, level } = stack.pop()!;
+      if (level > maxObservedDepth) maxObservedDepth = level;
+      flat.push(node);
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: node.children[i]!, level: level + 1 });
+      }
+    }
+
+    expect(maxObservedDepth).toBeLessThanOrEqual(MAX_SUBAGENT_TREE_DEPTH);
+    expect(flat).toHaveLength(depth);
+    for (let i = 0; i < depth; i += 1) {
+      expect(flat[i]!.childId).toBe(`chain-${i}`);
+      expect(flat[i]!.parentChildId).toBe(i === 0 ? undefined : `chain-${i - 1}`);
+    }
+  });
+
+  test("Astra R13-2: 40,000-node subagent parent chain stays depth-bounded, JSON-serializable, and serves HTTP 200 on /api/stream/status", async () => {
+    const chainLength = 40_000;
+    const measureAndFlatten = (tracks: SubagentTrack[]) => {
+      let maxObservedDepth = 0;
+      const flat: SubagentTrack[] = [];
+      const stack: Array<{ node: SubagentTrack; level: number }> = [];
+      for (let i = tracks.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: tracks[i]!, level: 1 });
+      }
+      while (stack.length > 0) {
+        const { node, level } = stack.pop()!;
+        if (level > maxObservedDepth) maxObservedDepth = level;
+        flat.push(node);
+        for (let i = node.children.length - 1; i >= 0; i -= 1) {
+          stack.push({ node: node.children[i]!, level: level + 1 });
+        }
+      }
+      return { maxObservedDepth, flat };
+    };
+
+    // Part A: Direct SubagentTracker.getTree() + JSON.stringify on 40,000-node parent chain
+    const tracker = new SubagentTracker();
+    for (let i = 0; i < chainLength; i += 1) {
+      const ev: ProjectedStreamEvent = {
+        id: `ev-deep-${i}`,
+        seq: i + 1,
+        ts: 10_000 + i,
+        kind: "subagent_summary",
+        payload: {
+          childId: `deep-${i}`,
+          parentEventId: i === 0 ? "root-ev" : `ev-deep-${i - 1}`,
+          parentChildId: i === 0 ? undefined : `deep-${i - 1}`,
+          title: `Deep step ${i}`,
+          status: "done",
+          touchedFiles: [],
+          logsHidden: true,
+        },
+        redactions: { count: 0, categories: [] },
+      };
+      tracker.applyProjectedEvent(ev);
+    }
+
+    const tree = tracker.getTree();
+    expect(tree).toHaveLength(1);
+    const jsonText = JSON.stringify({ subagents: tree });
+    const parsedDirect = JSON.parse(jsonText) as { subagents: SubagentTrack[] };
+    const directStats = measureAndFlatten(parsedDirect.subagents);
+    expect(directStats.maxObservedDepth).toBeLessThanOrEqual(MAX_SUBAGENT_TREE_DEPTH);
+    expect(directStats.flat).toHaveLength(chainLength);
+    let directMismatch = -1;
+    for (let i = 0; i < chainLength; i += 1) {
+      const track = directStats.flat[i]!;
+      const expectedParent = i === 0 ? undefined : `deep-${i - 1}`;
+      if (track.childId !== `deep-${i}` || track.parentChildId !== expectedParent) {
+        directMismatch = i;
+        break;
+      }
+    }
+    expect(directMismatch).toBe(-1);
+
+    // Part B: Real HTTP /api/stream/status endpoint with 40,000-node parent chain returns HTTP 200 + valid JSON
+    const baseTs = 1_700_000_000_000;
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: "synthetic-deep-subagent-session" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      clock: () => baseTs,
+    });
+    for (let i = 0; i < chainLength; i += 1) {
+      session.ingest({
+        id: `raw-deep-${i}`,
+        ts: baseTs + i,
+        kind: "subagent_event",
+        parentEventId: i === 0 ? "root-ev" : `raw-deep-${i - 1}`,
+        parentChildId: i === 0 ? undefined : `deep-${i - 1}`,
+        childId: `deep-${i}`,
+        title: `Deep task ${i}`,
+        status: "done",
+      });
+    }
+
+    const sidecar = new PeekfeedSidecarServer({ session, hostToken: "synthetic-host-token" });
+    const { localUrl } = await sidecar.start();
+    try {
+      const knockRes = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "Guest", agentName: "Test" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const knockData = (await knockRes.json()) as { guestToken: string; state: string };
+      expect(knockData.state).toBe("approved");
+
+      const res = await fetch(`${localUrl}/api/stream/status`, {
+        headers: { Authorization: `Bearer ${knockData.guestToken}` },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { subagents: SubagentTrack[] };
+      expect(Array.isArray(body.subagents)).toBe(true);
+      expect(body.subagents).toHaveLength(1);
+
+      const httpStats = measureAndFlatten(body.subagents);
+      expect(httpStats.maxObservedDepth).toBeLessThanOrEqual(MAX_SUBAGENT_TREE_DEPTH);
+      expect(httpStats.flat).toHaveLength(chainLength);
+      let httpMismatch = -1;
+      for (let i = 0; i < chainLength; i += 1) {
+        const track = httpStats.flat[i]!;
+        const expectedParent = i === 0 ? undefined : `deep-${i - 1}`;
+        if (track.childId !== `deep-${i}` || track.parentChildId !== expectedParent) {
+          httpMismatch = i;
+          break;
+        }
+      }
+      expect(httpMismatch).toBe(-1);
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("Astra R6-3: SubagentTracker.getTree() preserves disconnected 2-node and 3-node parent cycles and their descendants deterministically", () => {
+    const makeSubagentEvent = (opts: {
+      seq: number;
+      ts: number;
+      childId: string;
+      parentChildId?: string;
+      title?: string;
+    }): ProjectedStreamEvent => ({
+      id: `ev-${opts.childId}`,
+      seq: opts.seq,
+      ts: opts.ts,
+      kind: "subagent_summary",
+      payload: {
+        childId: opts.childId,
+        parentEventId: opts.parentChildId ? `ev-${opts.parentChildId}` : "root-ev",
+        parentChildId: opts.parentChildId,
+        title: opts.title ?? `Task ${opts.childId}`,
+        status: "running",
+        touchedFiles: [],
+        logsHidden: true,
+      },
+      redactions: { count: 0, categories: [] },
+    });
+
+    const flattenIds = (tracks: SubagentTrack[]): string[] => {
+      const out: string[] = [];
+      const stack = [...tracks].reverse();
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        out.push(cur.childId);
+        for (let i = cur.children.length - 1; i >= 0; i -= 1) {
+          stack.push(cur.children[i]!);
+        }
+      }
+      return out;
+    };
+
+    // Case A: 2-node cycle A <-> B with descendant C under B (even when C.startedAt < A.startedAt),
+    // alongside a normal rooted tree R -> R1.
+    {
+      const tracker = new SubagentTracker();
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 1, ts: 50, childId: "R" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 2, ts: 60, childId: "R1", parentChildId: "R" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 3, ts: 200, childId: "A", parentChildId: "B" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 4, ts: 300, childId: "B", parentChildId: "A" }));
+      // C has earlier timestamp than cycle members A/B, yet MUST remain nested under its real parent B
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 5, ts: 100, childId: "C", parentChildId: "B" }));
+
+      const tree = tracker.getTree();
+      expect(tree.map((t) => t.childId)).toEqual(["R", "A"]);
+      expect(tree[0]!.children.map((t) => t.childId)).toEqual(["R1"]);
+      expect(tree[1]!.children.map((t) => t.childId)).toEqual(["B"]);
+      expect(tree[1]!.children[0]!.children.map((t) => t.childId)).toEqual(["C"]);
+      expect(tree[1]!.children[0]!.children[0]!.children).toEqual([]);
+      expect(flattenIds(tree)).toEqual(["R", "R1", "A", "B", "C"]);
+    }
+
+    // Case B: 3-node cycle X -> Y -> Z -> X with descendants D (under Y) and E (under Z),
+    // plus a second disconnected 2-node cycle P <-> Q.
+    {
+      const tracker = new SubagentTracker();
+      // Cycle 1: X (ts=200, parent=Z) -> Y (ts=210, parent=X) -> Z (ts=220, parent=Y) -> X
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 1, ts: 220, childId: "Z", parentChildId: "Y" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 2, ts: 200, childId: "X", parentChildId: "Z" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 3, ts: 210, childId: "Y", parentChildId: "X" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 4, ts: 230, childId: "D", parentChildId: "Y" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 5, ts: 240, childId: "E", parentChildId: "Z" }));
+      // Cycle 2: P (ts=100, parent=Q) <-> Q (ts=100, parent=P) (tie-broken deterministically by childId)
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 6, ts: 100, childId: "Q", parentChildId: "P" }));
+      tracker.applyProjectedEvent(makeSubagentEvent({ seq: 7, ts: 100, childId: "P", parentChildId: "Q" }));
+
+      const tree = tracker.getTree();
+      expect(tree.map((t) => t.childId)).toEqual(["P", "X"]);
+      // Cycle 2: P -> Q
+      expect(tree[0]!.children.map((t) => t.childId)).toEqual(["Q"]);
+      expect(tree[0]!.children[0]!.children).toEqual([]);
+      // Cycle 1: X -> Y -> [Z -> [E], D]
+      expect(tree[1]!.children.map((t) => t.childId)).toEqual(["Y"]);
+      const nodeY = tree[1]!.children[0]!;
+      expect(nodeY.children.map((t) => t.childId)).toEqual(["Z", "D"]);
+      expect(nodeY.children[0]!.children.map((t) => t.childId)).toEqual(["E"]);
+      expect(nodeY.children[1]!.children).toEqual([]);
+      // Every node appears exactly once
+      const allIds = flattenIds(tree);
+      expect(allIds).toHaveLength(7);
+      expect(new Set(allIds).size).toBe(7);
+    }
   });
 });
