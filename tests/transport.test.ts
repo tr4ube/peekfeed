@@ -4216,4 +4216,126 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       expect(out.length).toBeLessThanOrEqual(4000);
     }
   });
+
+  test("Astra PR #21 YAML password and block-scalar headers survive buffer compaction and discard-line transitions", () => {
+    // Case 1a: Exact Astra reproduction — `  password:` + 4000 spaces triggers discard-line before `\n`,
+    // then next indented line carries the secret (single-chunk, two-chunk, and small-chunk streaming).
+    {
+      const payload = `  password:${" ".repeat(4000)}\n    SyntheticYamlSecret_Case1\n  safe_sibling: ok\n`;
+
+      const single = createTunnelDiagnosticBuffer(4000);
+      single.append(payload);
+      const singleOut = single.toRedactedString();
+      expect(singleOut).not.toContain("SyntheticYamlSecret_Case1");
+      expect(singleOut).toContain("safe_sibling: ok");
+
+      const twoChunk = createTunnelDiagnosticBuffer(4000);
+      twoChunk.append(`  password:${" ".repeat(4000)}`);
+      twoChunk.append("\n    SyntheticYamlSecret_Case1\n  safe_sibling: ok\n");
+      const twoChunkOut = twoChunk.toRedactedString();
+      expect(twoChunkOut).not.toContain("SyntheticYamlSecret_Case1");
+      expect(twoChunkOut).toContain("safe_sibling: ok");
+
+      const noTrailingSafe = createTunnelDiagnosticBuffer(4000);
+      noTrailingSafe.append(`  password:${" ".repeat(4000)}`);
+      noTrailingSafe.append("\n    SyntheticYamlSecret_Case1\n");
+      const noTrailingOut = noTrailingSafe.toRedactedString();
+      expect(noTrailingOut).not.toContain("SyntheticYamlSecret_Case1");
+      expect(noTrailingOut).toBe("[REDACTED:TRUNCATED_OUTPUT]");
+
+      const chunked = createTunnelDiagnosticBuffer(4000);
+      for (let i = 0; i < payload.length; i += 17) {
+        chunked.append(payload.slice(i, i + 17));
+      }
+      const chunkedOut = chunked.toRedactedString();
+      expect(chunkedOut).not.toContain("SyntheticYamlSecret_Case1");
+      expect(chunkedOut).toContain("safe_sibling: ok");
+    }
+
+    // Case 2a: Full buffer ending with `  password: |` compacted before `\n`, followed by indented secret lines.
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`${"a".repeat(3995)}\n  password: |`);
+      buf.append("\n    SyntheticYamlSecret_Case2\n    SyntheticYamlSecret_Case2_Line2\n  safe_sibling: ok\n");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("SyntheticYamlSecret_Case2");
+      expect(out).not.toContain("SyntheticYamlSecret_Case2_Line2");
+      expect(out).toContain("safe_sibling: ok");
+    }
+
+    // Case 2b: Full buffer ending with `  password: |\n` (newline included at compaction boundary).
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`${"a".repeat(3990)}\n  password: |\n`);
+      buf.append("    SyntheticYamlSecret_Case2\n    SyntheticYamlSecret_Case2_Line2\n  safe_sibling: ok\n");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("SyntheticYamlSecret_Case2");
+      expect(out).not.toContain("SyntheticYamlSecret_Case2_Line2");
+      expect(out).toContain("safe_sibling: ok");
+    }
+
+    // Case 2c: Oversized single line ending with `  password: |` (no prior newline) compacted before `\n`.
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`${".".repeat(3995)}  password: |`);
+      buf.append("\n    SyntheticYamlSecret_Case2\nready_case2c\n");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("SyntheticYamlSecret_Case2");
+      expect(out).toContain("ready_case2c");
+    }
+
+    // Case 2d: `  password: |` + 4000 trailing spaces (or long `# comment`) compacted before `\n`.
+    {
+      const bufSpaces = createTunnelDiagnosticBuffer(4000);
+      bufSpaces.append(`  password: |${" ".repeat(4000)}`);
+      bufSpaces.append("\n    SyntheticYamlSecret_Case2\n  safe_sibling: ok\n");
+      const outSpaces = bufSpaces.toRedactedString();
+      expect(outSpaces).not.toContain("SyntheticYamlSecret_Case2");
+      expect(outSpaces).toContain("safe_sibling: ok");
+
+      const bufComment = createTunnelDiagnosticBuffer(4000);
+      bufComment.append(`  password: |2 # ${"c".repeat(4000)}`);
+      bufComment.append("\n    SyntheticYamlSecret_Case2\n  safe_sibling: ok\n");
+      const outComment = bufComment.toRedactedString();
+      expect(outComment).not.toContain("SyntheticYamlSecret_Case2");
+      expect(outComment).toContain("safe_sibling: ok");
+    }
+
+    // Case 2e: Chunk-split `>-`, `|-`, `|+`, and `>2` block-scalar variants with blank lines inside the block.
+    for (const [lead, tail] of [
+      ["  password: >", "-"],
+      ["  password: |", "-"],
+      ["  password: |", "+"],
+      ["  password: >", "2"],
+      [`  password:${" ".repeat(4000)}|`, "-"],
+    ] as const) {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`${"ok\n".repeat(1335)}${lead}`);
+      buf.append(`${tail}\n\n    SyntheticYamlSecret_Case2\n    user: SyntheticYamlSecret_NestedColon\n  safe_after_block: ready\n`);
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("SyntheticYamlSecret_Case2");
+      expect(out).not.toContain("SyntheticYamlSecret_NestedColon");
+      expect(out).toContain("safe_after_block: ready");
+    }
+
+    // Case 2f: Mid-block-scalar compaction (secret body exceeds 4000 chars) and chained block scalar at EOF before `\n`.
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`  first_secret: |\n${"    synthetic_body_line\n".repeat(250)}  password: |`);
+      buf.append("\n    SyntheticYamlSecret_Case2\n  safe_after_chain: ready\n");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("synthetic_body_line");
+      expect(out).not.toContain("SyntheticYamlSecret_Case2");
+      expect(out).toContain("safe_after_chain: ready");
+    }
+
+    // Case 2g: Auth header names (`authorization: |`, `cookie: >-`) and stacked empty secret keys never expose block bodies.
+    {
+      const stateless = redactTunnelDiagnosticOutput(
+        "  other_secret:\n  authorization: |\n    SyntheticAuthBlockSecret\n  safe_after_header: ready\n",
+      );
+      expect(stateless).not.toContain("SyntheticAuthBlockSecret");
+      expect(stateless).toContain("safe_after_header: ready");
+    }
+  });
 });

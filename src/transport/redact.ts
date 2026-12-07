@@ -81,8 +81,30 @@ const OPEN_JSON_SECRET_KEY_COLON_LINE_RE = new RegExp(
   `"(?:${AUTH_HEADER_NAME_PATTERN}|${SECRET_FIELD_KEY_PATTERN})"\\s*:\\s*\\n$`,
   "i",
 );
+const YAML_SECRET_KEY_SOURCE = `(?:${AUTH_HEADER_NAME_PATTERN}|${SECRET_FIELD_KEY_PATTERN})`;
+const YAML_BLOCK_SCALAR_IND_SOURCE = String.raw`[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?`;
+const YAML_VERBATIM_TAG_SOURCE = String.raw`!<[^>\s]+>`;
+const YAML_NON_VERBATIM_PROP_SOURCE = String.raw`(?:![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)`;
+const YAML_NODE_PROPS_PREFIX_SOURCE = String.raw`(?:${YAML_VERBATIM_TAG_SOURCE}[ \t]*|${YAML_NON_VERBATIM_PROP_SOURCE}[ \t]+){0,2}`;
+const YAML_NODE_PROP_PAIR_SOURCE = String.raw`(?:${YAML_VERBATIM_TAG_SOURCE}(?:[ \t]*(?:${YAML_VERBATIM_TAG_SOURCE}|${YAML_NON_VERBATIM_PROP_SOURCE}))?|${YAML_NON_VERBATIM_PROP_SOURCE}(?:[ \t]+(?:${YAML_VERBATIM_TAG_SOURCE}|${YAML_NON_VERBATIM_PROP_SOURCE}))?)`;
+const YAML_BLOCK_SCALAR_VALUE_REST_RE = new RegExp(
+  `^${YAML_NODE_PROPS_PREFIX_SOURCE}${YAML_BLOCK_SCALAR_IND_SOURCE}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
+const YAML_NEXT_LINE_BLOCK_SCALAR_RE = new RegExp(
+  `^[ \\t]+${YAML_NODE_PROPS_PREFIX_SOURCE}${YAML_BLOCK_SCALAR_IND_SOURCE}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
+const YAML_NEXT_LINE_PROPERTY_ONLY_RE = new RegExp(
+  `^[ \\t]+${YAML_NODE_PROP_PAIR_SOURCE}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
+);
+const YAML_LINE_PREFIX_RE = /^[ \t]*(?:-[ \t]+)*$/;
+const SECRET_FIELD_KEY_EXACT_RE = new RegExp(`^${SECRET_FIELD_KEY_PATTERN}$`, "i");
+const ALREADY_REDACTED_LINE_RE = /^\[REDACTED:[A-Z0-9_]+\]$/;
+const YAML_SECRET_HEADER_AFTER_INDENT_RE = new RegExp(
+  `^(?:-[ \\t]+)*${YAML_NODE_PROPS_PREFIX_SOURCE}(?:${YAML_SECRET_KEY_SOURCE}|"${YAML_SECRET_KEY_SOURCE}"|'${YAML_SECRET_KEY_SOURCE}')[ \\t]*([:=])`,
+  "i",
+);
 const OPEN_YAML_SECRET_LINE_RE = new RegExp(
-  `(?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}[ \\t]*[:=][ \\t]*\\n$`,
+  `(?:(?<![A-Za-z0-9_-])${YAML_SECRET_KEY_SOURCE}|"${YAML_SECRET_KEY_SOURCE}"|'${YAML_SECRET_KEY_SOURCE}')[ \\t]*(?:=[ \\t]*|:(?:[ \\t]*${YAML_NODE_PROPS_PREFIX_SOURCE}(${YAML_BLOCK_SCALAR_IND_SOURCE})(?:[ \\t]+#[^\\n]*)?[ \\t]*|[ \\t]*${YAML_NODE_PROP_PAIR_SOURCE}(?:[ \\t]+#[^\\n]*)?[ \\t]*|[ \\t]+#[^\\n]*|[ \\t]*))\\n$`,
   "i",
 );
 
@@ -1584,9 +1606,30 @@ function redactCliUserCredentialsWithState(
   return { text: parts.join(""), openState };
 }
 
+type DiscardLineYamlPhase =
+  | "after-colon"
+  | "after-equals"
+  | "prop-bang"
+  | "prop-body"
+  | "verbatim-tag"
+  | "block-ind-start"
+  | "block-ind-chomp"
+  | "block-ind-digit"
+  | "block-ind-done"
+  | "comment";
+
+interface DiscardLineYamlHeader {
+  baseIndent: number;
+  isBlockScalar: boolean;
+  phase: DiscardLineYamlPhase;
+  needSpaceBeforeComment: boolean;
+  propCount: number;
+}
+
 interface DiscardLineContext {
   outerSquare: number;
   outerBrace: number;
+  yamlHeader?: DiscardLineYamlHeader | null;
 }
 
 type StreamActiveState =
@@ -1613,8 +1656,13 @@ type StreamActiveState =
     }
   | {
       kind: "yaml-secret";
-      sawIndent: boolean;
-      emitted?: boolean;
+      baseIndent: number;
+      isBlockScalar: boolean;
+      lineState: "line-start" | "in-secret-line";
+      lineIndent: number;
+      indentBuf: string;
+      emitted: boolean;
+      needEol: boolean;
       suppressEmit?: boolean;
     }
   | {
@@ -1622,7 +1670,323 @@ type StreamActiveState =
       tail: string;
       outerSquare: number;
       outerBrace: number;
+      yamlHeader?: DiscardLineYamlHeader | null;
     };
+
+function createYamlSecretState(
+  baseIndent: number,
+  isBlockScalar: boolean,
+  suppressEmit = false,
+  emitted = false,
+): Extract<StreamActiveState, { kind: "yaml-secret" }> {
+  return {
+    kind: "yaml-secret",
+    baseIndent,
+    isBlockScalar,
+    lineState: "line-start",
+    lineIndent: 0,
+    indentBuf: "",
+    emitted,
+    needEol: false,
+    suppressEmit,
+  };
+}
+
+function leadingIndentLength(line: string): number {
+  let idx = 0;
+  while (idx < line.length && isHorizontalWhitespace(line.charCodeAt(idx))) {
+    idx += 1;
+  }
+  return idx;
+}
+
+function isStartOfYamlMappingLine(src: string, matchOffset: number): boolean {
+  let keyStart = matchOffset;
+  if (keyStart < src.length && src.charCodeAt(keyStart) === 0x0a /* \n */) {
+    return true;
+  }
+  if (keyStart < src.length && isHorizontalWhitespace(src.charCodeAt(keyStart))) {
+    keyStart += 1;
+  }
+  const lineStart = src.lastIndexOf("\n", Math.max(0, keyStart - 1)) + 1;
+  return YAML_LINE_PREFIX_RE.test(src.slice(lineStart, keyStart));
+}
+
+function isNextLineYamlSiblingOrSecretKey(
+  src: string,
+  matchOffset: number,
+  valueStart: number,
+  restOfLine: string,
+): boolean {
+  const nlIdx = src.lastIndexOf("\n", valueStart - 1);
+  if (nlIdx < matchOffset) {
+    return false;
+  }
+  let keyStart = matchOffset;
+  if (keyStart < src.length && src.charCodeAt(keyStart) === 0x0a /* \n */) {
+    keyStart += 1;
+  }
+  while (keyStart < nlIdx && isHorizontalWhitespace(src.charCodeAt(keyStart))) {
+    keyStart += 1;
+  }
+  if (nlIdx < keyStart) {
+    return false;
+  }
+  const keyLineStart = src.lastIndexOf("\n", Math.max(0, keyStart - 1)) + 1;
+  const keyIndent = leadingIndentLength(src.slice(keyLineStart, keyStart));
+  const valIndent = valueStart - (nlIdx + 1);
+  if (valIndent <= keyIndent) {
+    return true;
+  }
+  return YAML_SECRET_HEADER_AFTER_INDENT_RE.test(restOfLine.slice(0, 512));
+}
+
+function advanceDiscardLineYamlHeader(
+  header: DiscardLineYamlHeader | null | undefined,
+  chunk: string,
+): DiscardLineYamlHeader | null {
+  if (!header) {
+    return null;
+  }
+  if (chunk.length === 0 || header.phase === "comment") {
+    return header;
+  }
+  let { baseIndent, isBlockScalar, phase, needSpaceBeforeComment, propCount } = header;
+  for (let i = 0; i < chunk.length; i += 1) {
+    const code = chunk.charCodeAt(i);
+    if (phase === "comment") {
+      break;
+    }
+    if (phase === "verbatim-tag") {
+      if (isHorizontalWhitespace(code)) {
+        return null;
+      }
+      if (code === 0x3e /* > */) {
+        phase = "after-colon";
+        needSpaceBeforeComment = true;
+      }
+      continue;
+    }
+    if (phase === "prop-bang") {
+      if (code === 0x3c /* < */) {
+        phase = "verbatim-tag";
+        continue;
+      }
+      if (isHorizontalWhitespace(code)) {
+        phase = "after-colon";
+        needSpaceBeforeComment = false;
+        continue;
+      }
+      if (
+        code === 0x2c /* , */ ||
+        code === 0x5b /* [ */ ||
+        code === 0x5d /* ] */ ||
+        code === 0x7b /* { */ ||
+        code === 0x7d /* } */ ||
+        code === 0x3e /* > */
+      ) {
+        return null;
+      }
+      phase = "prop-body";
+      continue;
+    }
+    if (phase === "prop-body") {
+      if (isHorizontalWhitespace(code)) {
+        phase = "after-colon";
+        needSpaceBeforeComment = false;
+        continue;
+      }
+      if (
+        code === 0x2c /* , */ ||
+        code === 0x5b /* [ */ ||
+        code === 0x5d /* ] */ ||
+        code === 0x7b /* { */ ||
+        code === 0x7d /* } */ ||
+        code === 0x3c /* < */ ||
+        code === 0x3e /* > */
+      ) {
+        return null;
+      }
+      continue;
+    }
+    if (isHorizontalWhitespace(code)) {
+      if (
+        phase === "block-ind-start" ||
+        phase === "block-ind-chomp" ||
+        phase === "block-ind-digit"
+      ) {
+        phase = "block-ind-done";
+      }
+      needSpaceBeforeComment = false;
+      continue;
+    }
+    if (phase === "after-equals") {
+      return null;
+    }
+    if (code === 0x23 /* # */ && !needSpaceBeforeComment) {
+      phase = "comment";
+      break;
+    }
+    if (phase === "after-colon") {
+      if (code === 0x7c /* | */ || code === 0x3e /* > */) {
+        isBlockScalar = true;
+        phase = "block-ind-start";
+        needSpaceBeforeComment = true;
+        continue;
+      }
+      if (code === 0x21 /* ! */ && propCount < 2) {
+        propCount += 1;
+        phase = "prop-bang";
+        needSpaceBeforeComment = true;
+        continue;
+      }
+      if (code === 0x26 /* & */ && propCount < 2) {
+        propCount += 1;
+        phase = "prop-body";
+        needSpaceBeforeComment = true;
+        continue;
+      }
+      return null;
+    }
+    if (phase === "block-ind-start") {
+      if (code === 0x2b /* + */ || code === 0x2d /* - */) {
+        phase = "block-ind-chomp";
+        needSpaceBeforeComment = true;
+        continue;
+      }
+      if (code >= 0x31 /* 1 */ && code <= 0x39 /* 9 */) {
+        phase = "block-ind-digit";
+        needSpaceBeforeComment = true;
+        continue;
+      }
+      return null;
+    }
+    if (phase === "block-ind-chomp") {
+      if (code >= 0x31 /* 1 */ && code <= 0x39 /* 9 */) {
+        phase = "block-ind-done";
+        needSpaceBeforeComment = true;
+        continue;
+      }
+      return null;
+    }
+    if (phase === "block-ind-digit") {
+      if (code === 0x2b /* + */ || code === 0x2d /* - */) {
+        phase = "block-ind-done";
+        needSpaceBeforeComment = true;
+        continue;
+      }
+      return null;
+    }
+    return null;
+  }
+  return { baseIndent, isBlockScalar, phase, needSpaceBeforeComment, propCount };
+}
+
+function parseDiscardLineYamlHeaderPrefix(line: string): DiscardLineYamlHeader | null {
+  const indentLen = leadingIndentLength(line);
+  if (indentLen >= line.length) {
+    return null;
+  }
+  const head = line.slice(indentLen, indentLen + 512);
+  const match = YAML_SECRET_HEADER_AFTER_INDENT_RE.exec(head);
+  if (!match) {
+    return null;
+  }
+  const sep = match[1]!;
+  const afterSepStart = indentLen + match[0].length;
+  const initial: DiscardLineYamlHeader = {
+    baseIndent: indentLen,
+    isBlockScalar: false,
+    phase: sep === ":" ? "after-colon" : "after-equals",
+    needSpaceBeforeComment: true,
+    propCount: 0,
+  };
+  return advanceDiscardLineYamlHeader(initial, line.slice(afterSepStart));
+}
+
+function isPotentialYamlHeaderLine(line: string): boolean {
+  if (/[:=][ \t]*$/.test(line)) {
+    return true;
+  }
+  const parsed = parseDiscardLineYamlHeaderPrefix(line);
+  return parsed !== null && parsed.phase !== "verbatim-tag";
+}
+
+function detectOpenYamlSecretState(text: string): StreamActiveState | null {
+  if (!text.endsWith("\n") || (!text.includes(":") && !text.includes("="))) {
+    return null;
+  }
+
+  let lineEnd = text.length - 1;
+  const prevNl = text.lastIndexOf("\n", lineEnd - 1);
+  const lastLine = text.slice(prevNl + 1, lineEnd);
+
+  const lastHeader = parseDiscardLineYamlHeaderPrefix(lastLine);
+  if (lastHeader && lastHeader.phase !== "verbatim-tag") {
+    return createYamlSecretState(lastHeader.baseIndent, lastHeader.isBlockScalar, false, false);
+  }
+  const midLineProbe =
+    lastLine.length > DISCARD_TAIL_CHARS ? lastLine.slice(-DISCARD_TAIL_CHARS) : lastLine;
+  const midLineMatch = OPEN_YAML_SECRET_LINE_RE.exec(`${midLineProbe}\n`);
+  if (midLineMatch) {
+    return createYamlSecretState(0, Boolean(midLineMatch[1]), false, false);
+  }
+
+  let minNonBlankIndent = Infinity;
+  let sawRedactedBody = false;
+  let sawNextLineBlockIndicator = false;
+  let steps = 0;
+
+  while (lineEnd >= 0 && steps < 64) {
+    const startNl = lineEnd > 0 ? text.lastIndexOf("\n", lineEnd - 1) : -1;
+    const line = text.slice(startNl + 1, lineEnd);
+    steps += 1;
+
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
+      if (startNl === -1) {
+        break;
+      }
+      lineEnd = startNl;
+      continue;
+    }
+
+    const indent = leadingIndentLength(line);
+    if (indent < minNonBlankIndent) {
+      const header = parseDiscardLineYamlHeaderPrefix(line);
+      if (header && header.phase !== "verbatim-tag") {
+        return createYamlSecretState(
+          header.baseIndent,
+          header.isBlockScalar || sawNextLineBlockIndicator,
+          false,
+          sawRedactedBody,
+        );
+      }
+    }
+
+    if (indent < minNonBlankIndent) {
+      minNonBlankIndent = indent;
+    }
+    if (minNonBlankIndent === 0) {
+      break;
+    }
+
+    if (trimmed === "[REDACTED:SECRET]") {
+      sawRedactedBody = true;
+    } else if (YAML_NEXT_LINE_BLOCK_SCALAR_RE.test(line)) {
+      sawNextLineBlockIndicator = true;
+    } else if (!trimmed.startsWith("#") && !YAML_NEXT_LINE_PROPERTY_ONLY_RE.test(line)) {
+      break;
+    }
+
+    if (startNl === -1) {
+      break;
+    }
+    lineEnd = startNl;
+  }
+
+  return null;
+}
 
 function advanceBracketDepth(text: string, ctx: DiscardLineContext): void {
   for (let i = 0; i < text.length; i += 1) {
@@ -1704,12 +2068,128 @@ function detectDiscardLineOpenState(
     if (OPEN_JSON_SECRET_KEY_COLON_LINE_RE.test(cliResult.text)) {
       return { kind: "awaiting-json-value", suppressEmit: true };
     }
-    if (OPEN_YAML_SECRET_LINE_RE.test(cliResult.text)) {
-      return { kind: "yaml-secret", sawIndent: false, suppressEmit: true };
+    const yamlMatch = OPEN_YAML_SECRET_LINE_RE.exec(cliResult.text);
+    if (yamlMatch) {
+      return createYamlSecretState(0, Boolean(yamlMatch[1]), true, false);
     }
   }
 
   return null;
+}
+
+function redactTransportYamlBlockScalars(input: string): string {
+  if (
+    !input.includes("\n") ||
+    !input.includes(":") ||
+    (!input.includes("|") && !input.includes(">"))
+  ) {
+    return input;
+  }
+
+  const lines = input.split("\n");
+  const out: string[] = [];
+  let changed = false;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    let baseIndent = -1;
+    let headerEndIdx = i;
+
+    const parsedHeader = parseDiscardLineYamlHeaderPrefix(line);
+    if (parsedHeader && parsedHeader.phase !== "verbatim-tag") {
+      if (parsedHeader.isBlockScalar) {
+        baseIndent = parsedHeader.baseIndent;
+      } else {
+        let probe = i + 1;
+        while (probe < lines.length) {
+          const probeLine = lines[probe]!;
+          const trimmed = probeLine.trim();
+          if (trimmed.length === 0 || trimmed.startsWith("#")) {
+            probe += 1;
+            continue;
+          }
+          const probeIndent = leadingIndentLength(probeLine);
+          if (probeIndent <= parsedHeader.baseIndent) {
+            break;
+          }
+          if (YAML_NEXT_LINE_BLOCK_SCALAR_RE.test(probeLine)) {
+            baseIndent = parsedHeader.baseIndent;
+            headerEndIdx = probe;
+            break;
+          }
+          if (YAML_NEXT_LINE_PROPERTY_ONLY_RE.test(probeLine)) {
+            probe += 1;
+            continue;
+          }
+          break;
+        }
+      }
+    } else if (line.includes(":") && (line.includes("|") || line.includes(">"))) {
+      const probeTail = line.length > DISCARD_TAIL_CHARS ? line.slice(-DISCARD_TAIL_CHARS) : line;
+      const midMatch = OPEN_YAML_SECRET_LINE_RE.exec(`${probeTail}\n`);
+      if (midMatch && midMatch[1]) {
+        baseIndent = 0;
+      }
+    }
+
+    if (baseIndent === -1) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    for (let h = i; h <= headerEndIdx; h += 1) {
+      out.push(lines[h]!);
+    }
+
+    let j = headerEndIdx + 1;
+    let firstBodyIndent = "";
+    let lastNonBlankBodyLine = -1;
+
+    while (j < lines.length) {
+      const candidate = lines[j]!;
+      if (candidate.trim().length === 0) {
+        j += 1;
+        continue;
+      }
+      const indentLen = leadingIndentLength(candidate);
+      if (indentLen <= baseIndent) {
+        break;
+      }
+      if (!firstBodyIndent) {
+        firstBodyIndent = candidate.slice(0, indentLen);
+      }
+      lastNonBlankBodyLine = j;
+      j += 1;
+    }
+
+    if (lastNonBlankBodyLine === -1) {
+      i = headerEndIdx + 1;
+      continue;
+    }
+
+    const bodyRaw = lines
+      .slice(headerEndIdx + 1, lastNonBlankBodyLine + 1)
+      .join("\n")
+      .trim();
+
+    if (
+      ALREADY_REDACTED_LINE_RE.test(bodyRaw) ||
+      scanPrivateKeyBlocks(bodyRaw, PEM_TAIL_CHARS).unclosedBeginIdx !== -1
+    ) {
+      for (let k = headerEndIdx + 1; k <= lastNonBlankBodyLine; k += 1) {
+        out.push(lines[k]!);
+      }
+    } else {
+      changed = true;
+      out.push(`${firstBodyIndent}[REDACTED:SECRET]`);
+    }
+
+    i = lastNonBlankBodyLine + 1;
+  }
+
+  return changed ? out.join("\n") : input;
 }
 
 function redactNormalizedTextWithOpenState(normalized: string): {
@@ -1720,20 +2200,73 @@ function redactNormalizedTextWithOpenState(normalized: string): {
   // header scrubbers cannot erase a BEGIN marker on line 1 and expose line 2+.
   let text = scanPrivateKeyBlocks(normalized, PEM_TAIL_CHARS).text;
 
+  // Scrub YAML block scalar bodies before single-line header/KV regexes so `key: |`
+  // headers (including auth header names and mid-line log prefixes) never lose their
+  // block-scalar indicator and expose indented body lines.
+  text = redactTransportYamlBlockScalars(text);
+
   text = text.replace(JSON_AUTH_HEADER_RE, "$1[REDACTED:AUTH]$3");
   text = text.replace(DQ_AUTH_HEADER_RE, "$1$2: [REDACTED:AUTH]$4");
   text = text.replace(SQ_AUTH_HEADER_RE, "$1$2: [REDACTED:AUTH]$4");
-  text = text.replace(UNQUOTED_AUTH_HEADER_RE, (_full, headerName: string, value: string) => {
-    const pemInValue = scanPrivateKeyBlocks(value, PEM_TAIL_CHARS);
-    if (pemInValue.unclosedBeginIdx !== -1) {
-      return `${headerName}: [REDACTED:AUTH] ${pemInValue.text.slice(pemInValue.unclosedBeginIdx)}`;
-    }
-    return `${headerName}: [REDACTED:AUTH]`;
-  });
+  text = text.replace(
+    UNQUOTED_AUTH_HEADER_RE,
+    (full, headerName: string, value: string, offset: number, src: string) => {
+      const valueStart = offset + full.length - value.length;
+      if (isNextLineYamlSiblingOrSecretKey(src, offset, valueStart, value)) {
+        return full;
+      }
+      if (YAML_BLOCK_SCALAR_VALUE_REST_RE.test(value)) {
+        return full;
+      }
+      const colonIdx = full.indexOf(":");
+      if (
+        colonIdx !== -1 &&
+        SECRET_FIELD_KEY_EXACT_RE.test(headerName) &&
+        isStartOfYamlMappingLine(src, offset) &&
+        ((value.startsWith("#") &&
+          full.length > value.length &&
+          isHorizontalWhitespace(full.charCodeAt(full.length - value.length - 1))) ||
+          YAML_NEXT_LINE_PROPERTY_ONLY_RE.test(` ${value}`))
+      ) {
+        return full;
+      }
+      const pemInValue = scanPrivateKeyBlocks(value, PEM_TAIL_CHARS);
+      if (pemInValue.unclosedBeginIdx !== -1) {
+        return `${headerName}: [REDACTED:AUTH] ${pemInValue.text.slice(pemInValue.unclosedBeginIdx)}`;
+      }
+      return `${headerName}: [REDACTED:AUTH]`;
+    },
+  );
 
   text = redactUrlTokens(text);
   text = redactRelativeUrlQueries(text);
-  text = text.replace(SENSITIVE_KV_PARAM_RE, "$1[REDACTED:SECRET]");
+  text = text.replace(
+    SENSITIVE_KV_PARAM_RE,
+    (full, prefix: string, _value: string, offset: number, src: string) => {
+      if (prefix.includes(":")) {
+        const valueStart = offset + prefix.length;
+        const lineEnd = src.indexOf("\n", valueStart);
+        const restOfLine =
+          lineEnd === -1 ? src.slice(valueStart) : src.slice(valueStart, lineEnd);
+        if (isNextLineYamlSiblingOrSecretKey(src, offset, valueStart, restOfLine)) {
+          return full;
+        }
+        if (YAML_BLOCK_SCALAR_VALUE_REST_RE.test(restOfLine)) {
+          return full;
+        }
+        if (
+          isStartOfYamlMappingLine(src, offset) &&
+          ((restOfLine.startsWith("#") &&
+            prefix.length > 0 &&
+            isHorizontalWhitespace(prefix.charCodeAt(prefix.length - 1))) ||
+            YAML_NEXT_LINE_PROPERTY_ONLY_RE.test(` ${restOfLine}`))
+        ) {
+          return full;
+        }
+      }
+      return `${prefix}[REDACTED:SECRET]`;
+    },
+  );
   text = text.replace(SHORT_BEARER_RE, "$1[REDACTED:BEARER]");
 
   const cliResult = redactCliUserCredentialsWithState(text);
@@ -1781,8 +2314,9 @@ function redactNormalizedTextWithOpenState(normalized: string): {
     return { text, openState: { kind: "awaiting-json-value" } };
   }
 
-  if (OPEN_YAML_SECRET_LINE_RE.test(text)) {
-    return { text, openState: { kind: "yaml-secret", sawIndent: false } };
+  const openYamlState = detectOpenYamlSecretState(text);
+  if (openYamlState) {
+    return { text, openState: openYamlState };
   }
 
   return { text, openState: null };
@@ -2279,6 +2813,7 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
             tail: "",
             outerSquare: nextReturnCtx.outerSquare,
             outerBrace: nextReturnCtx.outerBrace,
+            yamlHeader: nextReturnCtx.yamlHeader,
           };
         } else {
           activeState = null;
@@ -2313,6 +2848,7 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
               tail: "",
               outerSquare: nextReturnCtx.outerSquare,
               outerBrace: nextReturnCtx.outerBrace,
+              yamlHeader: nextReturnCtx.yamlHeader,
             }
           : null;
         remaining = remaining.slice(consumedInRemaining);
@@ -2360,6 +2896,7 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
               tail: "",
               outerSquare: nextReturnCtx.outerSquare,
               outerBrace: nextReturnCtx.outerBrace,
+              yamlHeader: nextReturnCtx.yamlHeader,
             }
           : null;
         remaining = remaining.slice(closedAt);
@@ -2398,56 +2935,104 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
       }
 
       if (activeState.kind === "yaml-secret") {
-        let k = 0;
-        if (!activeState.sawIndent) {
-          while (k < remaining.length && isHorizontalWhitespace(remaining.charCodeAt(k))) {
-            k += 1;
-          }
-          if (k === 0) {
-            activeState = null;
-            continue;
-          }
-          if (k === remaining.length) {
-            if (!activeState.suppressEmit) {
-              commitRedacted(remaining);
-            }
-            activeState = {
-              kind: "yaml-secret",
-              sawIndent: true,
-              emitted: false,
-              suppressEmit: activeState.suppressEmit,
-            };
+        if (activeState.lineState === "in-secret-line") {
+          const nlIdx = remaining.indexOf("\n");
+          if (nlIdx === -1) {
             return "";
           }
-        }
-        const nlIdx = remaining.indexOf("\n", k);
-        if (nlIdx === k) {
-          if (!activeState.suppressEmit && k > 0) {
-            commitRedacted(remaining.slice(0, k));
+          if (activeState.needEol && !activeState.suppressEmit) {
+            commitRedacted("\n");
           }
-          activeState = null;
-          remaining = remaining.slice(nlIdx);
+          activeState = {
+            ...activeState,
+            lineState: "line-start",
+            lineIndent: 0,
+            indentBuf: "",
+            needEol: false,
+          };
+          remaining = remaining.slice(nlIdx + 1);
           continue;
         }
-        if (!activeState.suppressEmit && !activeState.emitted) {
-          commitRedacted(`${remaining.slice(0, k)}[REDACTED:SECRET]`);
+
+        const maxIndentBuf = Math.max(activeState.baseIndent, 64);
+        let k = 0;
+        let lineIndent = activeState.lineIndent;
+        let indentBuf = activeState.indentBuf;
+        while (k < remaining.length && isHorizontalWhitespace(remaining.charCodeAt(k))) {
+          lineIndent += 1;
+          if (indentBuf.length < maxIndentBuf) {
+            indentBuf += remaining[k]!;
+          }
+          k += 1;
         }
-        if (nlIdx === -1) {
+        if (k === remaining.length) {
           activeState = {
-            kind: "yaml-secret",
-            sawIndent: true,
-            emitted: true,
-            suppressEmit: activeState.suppressEmit,
+            ...activeState,
+            lineState: "line-start",
+            lineIndent,
+            indentBuf,
           };
           return "";
         }
-        activeState = null;
-        remaining = remaining.slice(nlIdx);
+        if (remaining.charCodeAt(k) === 0x0a /* \n */) {
+          if (!activeState.suppressEmit && !activeState.emitted) {
+            commitRedacted("\n");
+          }
+          activeState = {
+            ...activeState,
+            lineState: "line-start",
+            lineIndent: 0,
+            indentBuf: "",
+          };
+          remaining = remaining.slice(k + 1);
+          continue;
+        }
+        if (lineIndent <= activeState.baseIndent) {
+          const restored = indentBuf + remaining.slice(k);
+          activeState = null;
+          remaining = restored;
+          continue;
+        }
+
+        const nlIdx = remaining.indexOf("\n", k);
+        let emitted = activeState.emitted;
+        let needEol = activeState.needEol;
+        if (!activeState.suppressEmit && !emitted) {
+          commitRedacted(`${indentBuf.slice(0, 64)}[REDACTED:SECRET]`);
+          emitted = true;
+          needEol = true;
+        }
+        if (nlIdx === -1) {
+          activeState = {
+            ...activeState,
+            lineState: "in-secret-line",
+            lineIndent: 0,
+            indentBuf: "",
+            emitted,
+            needEol,
+          };
+          return "";
+        }
+        if (needEol && !activeState.suppressEmit) {
+          commitRedacted("\n");
+          needEol = false;
+        }
+        activeState = {
+          ...activeState,
+          lineState: "line-start",
+          lineIndent: 0,
+          indentBuf: "",
+          emitted,
+          needEol: false,
+        };
+        remaining = remaining.slice(nlIdx + 1);
         continue;
       }
 
       // activeState.kind === "discard-line"
       const nlIdx = remaining.indexOf("\n");
+      const lineFragment = nlIdx === -1 ? remaining : remaining.slice(0, nlIdx);
+      const nextYamlHeader = advanceDiscardLineYamlHeader(activeState.yamlHeader, lineFragment);
       const discardedPart = nlIdx === -1 ? remaining : remaining.slice(0, nlIdx + 1);
       const probe = activeState.tail + discardedPart;
       const detected = detectDiscardLineOpenState(
@@ -2461,12 +3046,26 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
           const nextDiscardCtx: DiscardLineContext = {
             outerSquare: activeState.outerSquare,
             outerBrace: activeState.outerBrace,
+            yamlHeader: nextYamlHeader,
           };
           advanceBracketDepth(probe, nextDiscardCtx);
           activeState = attachDiscardLineContext(detected, nextDiscardCtx);
           return "";
         }
-        activeState = detected;
+        if (
+          detected.kind === "yaml-secret" &&
+          nextYamlHeader &&
+          nextYamlHeader.phase === "comment"
+        ) {
+          activeState = createYamlSecretState(
+            nextYamlHeader.baseIndent,
+            nextYamlHeader.isBlockScalar || detected.isBlockScalar,
+            true,
+            false,
+          );
+        } else {
+          activeState = detected;
+        }
         remaining = remaining.slice(nlIdx + 1);
         continue;
       }
@@ -2490,8 +3089,19 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
           tail: nextTail,
           outerSquare: nextOuterSquare,
           outerBrace: nextOuterBrace,
+          yamlHeader: nextYamlHeader,
         };
         return "";
+      }
+      if (nextYamlHeader && nextYamlHeader.phase !== "verbatim-tag") {
+        activeState = createYamlSecretState(
+          nextYamlHeader.baseIndent,
+          nextYamlHeader.isBlockScalar,
+          true,
+          false,
+        );
+        remaining = remaining.slice(nlIdx + 1);
+        continue;
       }
       activeState = null;
       remaining = remaining.slice(nlIdx + 1);
@@ -2504,22 +3114,30 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
       const lastNl = pending.lastIndexOf("\n");
       if (lastNl !== -1) {
         let safeSplit = lastNl + 1;
-        // If the line ending at `lastNl` looks like a YAML `key:\n` header, keep it with the next line.
+        // If the line ending at `lastNl` looks like a YAML secret/block-scalar header, keep it with the next line.
         const prevNl = pending.lastIndexOf("\n", lastNl - 1);
         const lastCompleteLine = pending.slice(prevNl + 1, lastNl);
-        if (prevNl !== -1 && /[:=][ \t]*$/.test(lastCompleteLine)) {
+        if (prevNl !== -1 && isPotentialYamlHeaderLine(lastCompleteLine)) {
           safeSplit = prevNl + 1;
         }
 
         const prefix = pending.slice(0, safeSplit);
         const prefixRedacted = redactNormalizedTextWithOpenState(prefix);
         if (prefixRedacted.openState) {
-          // A multiline construct is still open across `safeSplit`; process all of `pending`
-          // so its active state is captured without retaining any secret body.
-          const fullRedacted = redactNormalizedTextWithOpenState(pending);
-          commitRedacted(fullRedacted.text);
-          activeState = fullRedacted.openState;
+          // A multiline construct is still open across `safeSplit`; commit `prefix`,
+          // transition into `activeState`, and stream `tail` through `consumeActiveState`
+          // so any trailing incomplete header (e.g. `  password: |` before `\n`) stays in `pending`.
+          commitRedacted(prefixRedacted.text);
+          activeState = prefixRedacted.openState;
+          const tail = pending.slice(safeSplit);
           pending = "";
+          if (tail) {
+            const afterActive = consumeActiveState(tail);
+            if (afterActive) {
+              pending = afterActive;
+              continue;
+            }
+          }
           return;
         }
 
@@ -2538,6 +3156,7 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
       }
 
       droppedContent = true;
+      const yamlHeader = parseDiscardLineYamlHeaderPrefix(pending);
       const dropLen = Math.max(0, pending.length - DISCARD_TAIL_CHARS);
       const ctx: DiscardLineContext = { outerSquare: 0, outerBrace: 0 };
       advanceBracketDepth(pending.slice(0, dropLen), ctx);
@@ -2546,6 +3165,7 @@ export function createTunnelDiagnosticBuffer(maxChars = 4000): TunnelDiagnosticB
         tail: pending.slice(dropLen),
         outerSquare: ctx.outerSquare,
         outerBrace: ctx.outerBrace,
+        yamlHeader,
       };
       pending = "";
       return;
