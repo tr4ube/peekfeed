@@ -331,6 +331,32 @@ describe("T3 thread adapter hardening", () => {
     } finally {
       stop();
     }
+
+    // Confirm reduceT3ThreadPage also clamps afterPosition across partial pages omitting a running item.
+    const r1 = reduceT3ThreadPage(
+      { items: [itemA, itemB], hasMore: false, nextPosition: 11 },
+      undefined,
+      { threadId: "synthetic-reduce-omission" },
+    );
+    expect(r1.nextCursor.afterPosition).toBe(9);
+    const r2 = reduceT3ThreadPage(
+      { items: [itemB], hasMore: false, nextPosition: 11 },
+      r1.nextCursor,
+      { threadId: "synthetic-reduce-omission" },
+    );
+    expect(r2.nextCursor.afterPosition).toBe(9);
+    expect(r2.updates).toEqual([]);
+    const r3 = reduceT3ThreadPage(
+      {
+        items: [{ ...itemA, status: "completed", text: "Final completion of A" }, itemB],
+        hasMore: false,
+        nextPosition: 11,
+      },
+      r2.nextCursor,
+      { threadId: "synthetic-reduce-omission" },
+    );
+    expect(r3.nextCursor.afterPosition).toBe(11);
+    expect(r3.updates).toMatchObject([{ event: { id: "item-A", text: "Final completion of A" } }]);
   });
 
   test("Bug 3: T3IngestState namespaces subagent childId, parentEventId, and parentChildId in unpinned mode", () => {
@@ -591,6 +617,33 @@ describe("T3 thread adapter hardening", () => {
       changeType: "modify",
     });
 
+    // (a2) Legitimate .sql diff deleting a SQL comment "-- .env" (producing "--- .env" inside a hunk)
+    //      must NOT be misclassified as touching ".env".
+    const benignSqlPatch = [
+      "db/migrations/001_init.sql",
+      "diff --git a/db/migrations/001_init.sql b/db/migrations/001_init.sql",
+      "--- a/db/migrations/001_init.sql",
+      "+++ b/db/migrations/001_init.sql",
+      "@@ -1,3 +1,2 @@",
+      " SELECT 1;",
+      "--- .env",
+      " SELECT 2;",
+    ].join("\n");
+
+    const allowedSql = parseT3ThreadItems([
+      threadItem(302, {
+        type: "file_change",
+        title: "SQL migration cleanup",
+        text: benignSqlPatch,
+      }),
+    ]);
+    expect(allowedSql).toHaveLength(1);
+    expect(allowedSql[0]).toMatchObject({
+      kind: "file_change",
+      filePath: "db/migrations/001_init.sql",
+      changeType: "modify",
+    });
+
     // (b1) Genuine blocked --- / +++ file header AFTER a benign hunk (even one with header-like lines) IS blocked.
     const blockedAfterHunkUnified = [
       "docs/guide.md",
@@ -838,9 +891,11 @@ describe("Antigravity transcript adapter hardening", () => {
       JSON.stringify({ type: "USER_INPUT", step_index: 2, content: "Line two before explicit watch" }) + "\n",
     );
 
-    // Explicit startOffset=0 overrides handoff, replays from byte 0, AND consumes the cached handoff.
+    // Explicit startOffset=0 on the same descriptor overrides handoff, replays from byte 0,
+    // AND consumes that descriptor's cached handoff.
     const replayed: RawAgentEvent[] = [];
-    const stopExplicit = await adapter.watch({ ...desc, startOffset: 0 }, (ev) => replayed.push(ev));
+    desc.startOffset = 0;
+    const stopExplicit = await adapter.watch(desc, (ev) => replayed.push(ev));
     try {
       await until(() => replayed.length >= 2);
       expect(replayed.map((e) => e.id)).toEqual(["agy-1-user", "agy-2-user"]);
@@ -848,7 +903,8 @@ describe("Antigravity transcript adapter hardening", () => {
       stopExplicit();
     }
 
-    // A later ordinary watch on the SAME inode must start at EOF (not replay from the consumed handoff).
+    // A later ordinary watch on the SAME descriptor must start at EOF (not replay from the consumed handoff).
+    delete desc.startOffset;
     const ordinaryLive: RawAgentEvent[] = [];
     const stopOrdinary = await adapter.watch(desc, (ev) => ordinaryLive.push(ev));
     try {
@@ -861,6 +917,27 @@ describe("Antigravity transcript adapter hardening", () => {
       expect(ordinaryLive.map((e) => e.id)).toEqual(["agy-3-user"]);
     } finally {
       stopOrdinary();
+    }
+
+    // A fresh descriptor on the same inode does NOT inherit another descriptor's pending handoff.
+    await adapter.readHistory(desc);
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 4, content: "Gap after desc readHistory" }) + "\n",
+    );
+    const freshDesc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    const freshLive: RawAgentEvent[] = [];
+    const stopFresh = await adapter.watch(freshDesc, (ev) => freshLive.push(ev));
+    try {
+      appendFileSync(
+        filePath,
+        JSON.stringify({ type: "USER_INPUT", step_index: 5, content: "Fresh live after watch" }) + "\n",
+      );
+      await until(() => freshLive.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(freshLive.map((e) => e.id)).toEqual(["agy-5-user"]);
+    } finally {
+      stopFresh();
     }
 
     // Repopulate handoff via readHistory, then replace the file with a new inode; stale handoff is ignored.
@@ -880,6 +957,114 @@ describe("Antigravity transcript adapter hardening", () => {
       expect(swappedLive).toEqual([]);
     } finally {
       stopSwapped();
+    }
+  });
+
+  test("Bug 6e: interleaved readHistory and watch consumers on the same inode keep isolated handoffs and parser state", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "interleaved.jsonl");
+    writeFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "Record 1" }) + "\n",
+    );
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+    const consumer1Desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    const consumer2Desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+
+    // Consumer 1 reads history containing only Record 1.
+    const history1 = await adapter.readHistory(consumer1Desc);
+    expect(history1).toHaveLength(1);
+    expect(history1[0]).toMatchObject({ kind: "message", role: "user", text: "Record 1" });
+    const prefix1 = history1[0]!.id.replace(/-1-user$/, "");
+
+    // Record 2 arrives BETWEEN consumer 1's and consumer 2's readHistory() calls.
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "Record 2 between reads" }) + "\n",
+    );
+
+    // Consumer 2 reads history containing Record 1 and Record 2.
+    const history2 = await adapter.readHistory(consumer2Desc);
+    expect(history2).toHaveLength(2);
+    expect(history2.map((e) => e.kind === "message" ? e.text : "")).toEqual([
+      "Record 1",
+      "Record 2 between reads",
+    ]);
+    const prefix2 = history2[0]!.id.replace(/-1-user$/, "");
+    expect(prefix2).not.toBe(prefix1);
+
+    // Consumer 1 starts watching: must receive Record 2 (missed by its readHistory) using its own parser.
+    const live1: RawAgentEvent[] = [];
+    const live2: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop1 = await adapter.watch(
+      consumer1Desc,
+      (ev) => live1.push(ev),
+      (err) => errors.push(err),
+    );
+    const stop2 = await adapter.watch(
+      consumer2Desc,
+      (ev) => live2.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => live1.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(live1).toMatchObject([
+        { id: `${prefix1}-2-user`, kind: "message", role: "user", text: "Record 2 between reads" },
+      ]);
+      // Consumer 2 already saw Record 2 in readHistory and must NOT duplicate it.
+      expect(live2).toEqual([]);
+
+      // Subsequent append is delivered to both consumers with their respective parser sequences.
+      appendFileSync(
+        filePath,
+        JSON.stringify({ type: "USER_INPUT", content: "Record 3 live" }) + "\n",
+      );
+      await until(() => live1.length >= 2 && live2.length >= 1);
+      expect(live1[1]).toMatchObject({
+        id: `${prefix1}-3-user`,
+        kind: "message",
+        role: "user",
+        text: "Record 3 live",
+      });
+      expect(live2).toMatchObject([
+        { id: `${prefix2}-3-user`, kind: "message", role: "user", text: "Record 3 live" },
+      ]);
+      expect(errors).toEqual([]);
+    } finally {
+      stop1();
+      stop2();
+    }
+
+    // Out-of-order watch() (consumer B watches before consumer A) also isolates each consumer's offset.
+    const descA = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    const descB = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    await adapter.readHistory(descA);
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 201, content: "Between A and B" }) + "\n",
+    );
+    const histB = await adapter.readHistory(descB);
+    expect(histB.at(-1)).toMatchObject({ id: "agy-201-user", text: "Between A and B" });
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 202, content: "After B" }) + "\n",
+    );
+
+    const liveA: RawAgentEvent[] = [];
+    const liveB: RawAgentEvent[] = [];
+    const stopB = await adapter.watch(descB, (ev) => liveB.push(ev));
+    const stopA = await adapter.watch(descA, (ev) => liveA.push(ev));
+    try {
+      await until(() => liveA.length >= 2 && liveB.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(liveB.map((e) => e.id)).toEqual(["agy-202-user"]);
+      expect(liveA.map((e) => e.id)).toEqual(["agy-201-user", "agy-202-user"]);
+    } finally {
+      stopA();
+      stopB();
     }
   });
 });

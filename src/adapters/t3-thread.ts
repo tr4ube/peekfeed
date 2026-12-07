@@ -604,18 +604,36 @@ export function reduceT3ThreadPage(
 ) {
   assertShareableThread(page, options);
   const threadId = options?.threadId ?? page.thread?.threadId ?? page.threadId;
-  const { highWaterMark, firstMutablePosition, ...delta } = collectPageDelta(
+  const { highWaterMark, firstMutablePosition: pageFirstMutable, ...delta } = collectPageDelta(
     page, cursor?.baseline, cursor?.afterPosition ?? -1, threadId, 0,
   );
   const baseline = new Map(cursor?.baseline);
+  const mutablePositions = new Map(cursor?.mutablePositions);
+  for (const item of page.items) {
+    if (isMutableItem(item)) {
+      mutablePositions.delete(item.itemId);
+      mutablePositions.set(item.itemId, item.position);
+    } else {
+      mutablePositions.delete(item.itemId);
+    }
+  }
+  trimMapToMax(mutablePositions, MAX_TRACKED_ITEMS_PER_THREAD);
   for (const { event, revision } of delta.updates) {
     baseline.delete(event.id);
     baseline.set(event.id, revision);
   }
   trimMapToMax(baseline, MAX_TRACKED_ITEMS_PER_THREAD);
+  let firstMutablePosition = pageFirstMutable;
+  for (const pos of mutablePositions.values()) {
+    firstMutablePosition = Math.min(firstMutablePosition, pos);
+  }
   return {
     ...delta,
-    nextCursor: { afterPosition: Math.min(highWaterMark, firstMutablePosition - 1), baseline },
+    nextCursor: {
+      afterPosition: Math.min(highWaterMark, firstMutablePosition - 1),
+      baseline,
+      ...(mutablePositions.size > 0 ? { mutablePositions } : {}),
+    },
   };
 }
 

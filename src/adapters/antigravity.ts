@@ -258,8 +258,6 @@ interface AntigravityHistoryHandoff {
   parser: AntigravitySessionParser;
 }
 
-const MAX_HISTORY_HANDOFFS = 64;
-
 function checkedSource(filePath: string, root?: string): { path: string; stat: Stats } {
   const stat = lstatSync(filePath);
   if (!stat.isFile()) throw new Error("Antigravity transcript must be a regular file");
@@ -292,7 +290,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly brainDir?: string;
   private readonly pollIntervalMs: number;
-  private readonly historyHandoffs = new Map<string, AntigravityHistoryHandoff>();
+  private readonly historyHandoffs = new WeakMap<SessionDescriptor, AntigravityHistoryHandoff>();
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
@@ -396,19 +394,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       }
     }
 
-    this.historyHandoffs.delete(path);
-    this.historyHandoffs.set(path, {
+    this.historyHandoffs.set(session, {
       path,
       dev: fdStat.dev,
       ino: fdStat.ino,
       offset: handoffOffset,
       parser,
     });
-    while (this.historyHandoffs.size > MAX_HISTORY_HANDOFFS) {
-      const oldest = this.historyHandoffs.keys().next().value;
-      if (oldest === undefined) break;
-      this.historyHandoffs.delete(oldest);
-    }
 
     return events;
   }
@@ -423,9 +415,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const { path, stat } = checkedSource(source, root);
     assertPinnedIdentity(stat, session);
 
-    const candidate = this.historyHandoffs.get(path);
+    const candidate = this.historyHandoffs.get(session);
     if (candidate) {
-      this.historyHandoffs.delete(path);
+      this.historyHandoffs.delete(session);
     }
     const handoff =
       session.startOffset === undefined &&
