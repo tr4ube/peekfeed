@@ -868,7 +868,7 @@ export class SharedStreamSession {
         if (!this.guestListeners.get(guestId)?.has(listener)) {
           continue;
         }
-        let deliverable: ProjectedStreamEvent | undefined = event;
+        let deliverable: ProjectedStreamEvent | undefined;
         if (this.disclosureRevision !== projectedRevision) {
           const retained = this.findRetainedEventBySeq(event.seq);
           if (
@@ -879,6 +879,8 @@ export class SharedStreamSession {
           } else {
             deliverable = this.sanitizeRetainedEvent(retained);
           }
+        } else {
+          deliverable = cloneProjectedStreamEvent(event);
         }
         if (!deliverable) {
           continue;
@@ -894,7 +896,7 @@ export class SharedStreamSession {
       }
     }
 
-    return { status: "emitted", event, deliveredTo };
+    return { status: "emitted", event: cloneProjectedStreamEvent(event), deliveredTo };
   }
 
   /**
@@ -1475,6 +1477,7 @@ export class SharedStreamSession {
     this.revokedAttachmentIds.delete(id);
     entry.projected.shared = false;
     delete entry.projected.url;
+    this.sanitizedEventCacheRevision = -1;
   }
 
   private syncAttachmentFlags(): void {

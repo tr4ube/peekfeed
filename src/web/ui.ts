@@ -3169,6 +3169,7 @@ ${SHARED_VIEWER_JS}
     const MAX_DISCLOSURE_RESYNC_RETRIES = 5;
     const DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS = 10000;
     const POLL_FETCH_TIMEOUT_BUFFER_MS = 10000;
+    const APPROVAL_POLL_FETCH_TIMEOUT_MS = 10000;
     const MAX_RESYNC_LIVE_BUFFER_EVENTS = 1000;
     const MAX_RESYNC_LIVE_BUFFER_BYTES = 2 * 1024 * 1024;
     const MAX_RESYNC_OVERFLOW_BUCKET_RANGES = 512;
@@ -3184,6 +3185,9 @@ ${SHARED_VIEWER_JS}
     let sseErrored = false;
     let pollInFlight = false;
     let activePollAbortController = null;
+    let approvalPollTimer = null;
+    let approvalPollGeneration = 0;
+    let activeApprovalPollAbortController = null;
     const activeTerminalInfoAbortControllers = new Set();
     let pollRearmTimer = null;
     let fallbackPollTimer = null;
@@ -3269,6 +3273,23 @@ ${SHARED_VIEWER_JS}
       if (pollRearmTimer !== null) {
         clearTimeout(pollRearmTimer);
         pollRearmTimer = null;
+      }
+    }
+
+    function clearApprovalPollTimer() {
+      if (approvalPollTimer !== null) {
+        clearTimeout(approvalPollTimer);
+        approvalPollTimer = null;
+      }
+    }
+
+    function cancelApprovalPoll() {
+      approvalPollGeneration += 1;
+      clearApprovalPollTimer();
+      if (activeApprovalPollAbortController) {
+        const ctrl = activeApprovalPollAbortController;
+        activeApprovalPollAbortController = null;
+        try { ctrl.abort(); } catch {}
       }
     }
 
@@ -3667,6 +3688,7 @@ ${SHARED_VIEWER_JS}
       return false;
     }
     function stopLiveBackgroundTasks() {
+      cancelApprovalPoll();
       clearDisclosureResyncRetry();
       clearSseReconnectTimer();
       abortActiveResync();
@@ -6605,6 +6627,7 @@ ${SHARED_VIEWER_JS}
           return false;
         }
         const data = await res.json();
+        cancelApprovalPoll();
         guestId = data.guestId;
         guestToken = data.guestToken;
         if (data.state === "approved") {
@@ -6628,21 +6651,72 @@ ${SHARED_VIEWER_JS}
       void sendKnock(document.getElementById("inp-name").value.trim());
     });
 
+    function scheduleApprovalPoll(delayMs, expectedGen, expectedGuestId, expectedGuestToken) {
+      if (
+        liveStarted ||
+        streamState !== "active" ||
+        approvalPollGeneration !== expectedGen ||
+        guestId !== expectedGuestId ||
+        guestToken !== expectedGuestToken
+      ) {
+        return;
+      }
+      clearApprovalPollTimer();
+      approvalPollTimer = setTimeout(() => {
+        approvalPollTimer = null;
+        if (
+          liveStarted ||
+          streamState !== "active" ||
+          approvalPollGeneration !== expectedGen ||
+          guestId !== expectedGuestId ||
+          guestToken !== expectedGuestToken
+        ) {
+          return;
+        }
+        void pollApproval();
+      }, delayMs);
+    }
+
     async function pollApproval() {
-      if (liveStarted || !guestId || !guestToken) return;
+      if (liveStarted || streamState !== "active" || !guestId || !guestToken) return;
+      const pollGuestId = guestId;
+      const pollGuestToken = guestToken;
+      cancelApprovalPoll();
+      const pollGen = approvalPollGeneration;
+      const pollController = typeof AbortController === "function" ? new AbortController() : null;
+      activeApprovalPollAbortController = pollController;
+      const pollTimeout = createFetchTimeout(
+        APPROVAL_POLL_FETCH_TIMEOUT_MS,
+        pollController ? pollController.signal : undefined,
+      );
+      const isCurrentPoll = () =>
+        !liveStarted &&
+        streamState === "active" &&
+        approvalPollGeneration === pollGen &&
+        guestId === pollGuestId &&
+        guestToken === pollGuestToken;
+      const releaseApprovalPoll = () => {
+        pollTimeout.cleanup();
+        if (activeApprovalPollAbortController === pollController) {
+          activeApprovalPollAbortController = null;
+        }
+      };
       const btn = document.getElementById("btn-knock");
       const msgEl = document.getElementById("knock-msg");
       try {
-        const res = await fetch("/api/knock/" + encodeURIComponent(guestId) + "/status", {
-          headers: { "Authorization": "Bearer " + guestToken },
-        });
+        const fetchOpts = { headers: { "Authorization": "Bearer " + pollGuestToken } };
+        if (pollTimeout.signal) fetchOpts.signal = pollTimeout.signal;
+        const res = await pollTimeout.race(
+          fetch("/api/knock/" + encodeURIComponent(pollGuestId) + "/status", fetchOpts),
+        );
+        if (!isCurrentPoll()) return;
         if (res.status === 403 || res.status === 404) {
           if (btn) btn.disabled = false;
           if (msgEl) msgEl.textContent = "接続できませんでした (" + res.status + ")";
           return;
         }
         if (res.status >= 500 || res.status === 429) {
-          setTimeout(pollApproval, 2000);
+          scheduleApprovalPoll(2000, pollGen, pollGuestId, pollGuestToken);
           return;
         }
         if (!res.ok) {
@@ -6650,19 +6724,29 @@ ${SHARED_VIEWER_JS}
           if (msgEl) msgEl.textContent = "接続できませんでした (" + res.status + ")";
           return;
         }
-        const st = await res.json();
+        const st = await pollTimeout.race(res.json());
+        if (!isCurrentPoll()) return;
+        if (!st || typeof st !== "object") {
+          scheduleApprovalPoll(2000, pollGen, pollGuestId, pollGuestToken);
+          return;
+        }
         if (st.state === "approved") {
+          releaseApprovalPoll();
           enterLive();
           return;
         }
         if (st.state === "denied" || st.state === "revoked" || st.streamState !== "active") {
+          releaseApprovalPoll();
           setHeaderState(st.streamState === "expired" ? "expired" : "stopped");
           if (msgEl) msgEl.textContent = "接続できませんでした (" + st.state + ")";
           return;
         }
-        setTimeout(pollApproval, 1000);
+        scheduleApprovalPoll(1000, pollGen, pollGuestId, pollGuestToken);
       } catch {
-        setTimeout(pollApproval, 2000);
+        if (!isCurrentPoll()) return;
+        scheduleApprovalPoll(2000, pollGen, pollGuestId, pollGuestToken);
+      } finally {
+        releaseApprovalPoll();
       }
     }
 
@@ -6921,6 +7005,7 @@ ${SHARED_VIEWER_JS}
     function enterLive() {
       if (liveStarted) return;
       liveStarted = true;
+      cancelApprovalPoll();
       document.getElementById("knock-view").classList.add("hidden");
       document.getElementById("live-view").classList.remove("hidden");
       document.getElementById("g-view-tabs").classList.remove("hidden");

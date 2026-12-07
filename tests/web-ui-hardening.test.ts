@@ -2007,16 +2007,18 @@ describe("Web UI Hardening regressions", () => {
     h2.api.setGuestAuth("g_retry", "t_retry");
     h2.getEl("btn-knock").disabled = true;
 
-    // Step 1: 503 -> schedules 2000ms retry
+    // Step 1: 503 -> schedules 2000ms retry (fetch timeout timer cleaned up)
     await h2.api.pollApproval();
-    expect(h2.scheduledTimeouts.length).toBe(1);
-    expect(h2.scheduledTimeouts[0]!.ms).toBe(2000);
+    const activeAfter503 = h2.scheduledTimeouts.filter((t) => !t.cleared);
+    expect(activeAfter503.length).toBe(1);
+    expect(activeAfter503[0]!.ms).toBe(2000);
     expect(h2.api.getState().liveStarted).toBe(false);
 
-    // Step 2: network error -> schedules 2000ms retry
+    // Step 2: network error -> supersedes prior retry and schedules fresh 2000ms retry
     await h2.api.pollApproval();
-    expect(h2.scheduledTimeouts.length).toBe(2);
-    expect(h2.scheduledTimeouts[1]!.ms).toBe(2000);
+    const activeAfterErr = h2.scheduledTimeouts.filter((t) => !t.cleared);
+    expect(activeAfterErr.length).toBe(1);
+    expect(activeAfterErr[0]!.ms).toBe(2000);
     expect(h2.api.getState().liveStarted).toBe(false);
 
     // Step 3: 200 approved -> enters live!
@@ -2033,8 +2035,171 @@ describe("Web UI Hardening regressions", () => {
       await hTerm.api.pollApproval();
       expect(hTerm.getEl("btn-knock").disabled).toBe(false);
       expect(hTerm.getEl("knock-msg").textContent).toContain(String(terminalStatus));
-      expect(hTerm.scheduledTimeouts.length).toBe(0);
+      expect(hTerm.scheduledTimeouts.filter((t) => !t.cleared).length).toBe(0);
     }
+  });
+
+  test("Bug 6D: pollApproval aborts and retries on stalled headers or stalled JSON body, then enters live on approval without stale retries", async () => {
+    // Case 1: Stalled headers (fetch() never resolves even if it ignores AbortSignal)
+    let hdrStep = 0;
+    let firstHdrSignal: AbortSignal | undefined;
+    const hHdr = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/knock/g_hdr/status") {
+          hdrStep += 1;
+          if (hdrStep === 1) {
+            firstHdrSignal = init?.signal ?? undefined;
+            return await new Promise<never>(() => {});
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "approved", streamState: "active" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+      },
+    });
+    hHdr.api.setGuestAuth("g_hdr", "t_hdr");
+    hHdr.getEl("btn-knock").disabled = true;
+
+    const hdrPoll1 = hHdr.api.pollApproval();
+    await Promise.resolve();
+    const hdrTimeout = hHdr.scheduledTimeouts.find((t) => !t.cleared && t.ms === 10000);
+    expect(hdrTimeout).toBeDefined();
+    expect(firstHdrSignal?.aborted).toBe(false);
+
+    // Firing the 10s deadline aborts fetch, cleans up, and schedules a 2000ms retry
+    hdrTimeout!.fn();
+    await hdrPoll1;
+    expect(firstHdrSignal?.aborted).toBe(true);
+    expect(hHdr.api.getState().liveStarted).toBe(false);
+    const hdrRetry = hHdr.scheduledTimeouts.find((t) => !t.cleared && t.ms === 2000);
+    expect(hdrRetry).toBeDefined();
+
+    // Retry observes host approval and transitions guest into live view
+    hdrRetry!.fn();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hdrStep).toBe(2);
+    expect(hHdr.api.getState().liveStarted).toBe(true);
+
+    // Case 2: Stalled body (fetch() sends 200 headers promptly, then res.json() stalls forever)
+    let bodyStep = 0;
+    let firstBodySignal: AbortSignal | undefined;
+    let bodyJsonCalled = false;
+    const hBody = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/knock/g_body/status") {
+          bodyStep += 1;
+          if (bodyStep === 1) {
+            firstBodySignal = init?.signal ?? undefined;
+            return {
+              ok: true,
+              status: 200,
+              json: () => {
+                bodyJsonCalled = true;
+                return new Promise<never>(() => {});
+              },
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "approved", streamState: "active" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+      },
+    });
+    hBody.api.setGuestAuth("g_body", "t_body");
+    hBody.getEl("btn-knock").disabled = true;
+
+    const bodyPoll1 = hBody.api.pollApproval();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(bodyJsonCalled).toBe(true);
+    const bodyTimeout = hBody.scheduledTimeouts.find((t) => !t.cleared && t.ms === 10000);
+    expect(bodyTimeout).toBeDefined();
+    expect(firstBodySignal?.aborted).toBe(false);
+
+    // Firing the 10s deadline aborts the stalled body read and schedules a 2000ms retry
+    bodyTimeout!.fn();
+    await bodyPoll1;
+    expect(firstBodySignal?.aborted).toBe(true);
+    expect(hBody.api.getState().liveStarted).toBe(false);
+    const bodyRetry = hBody.scheduledTimeouts.find((t) => !t.cleared && t.ms === 2000);
+    expect(bodyRetry).toBeDefined();
+
+    bodyRetry!.fn();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bodyStep).toBe(2);
+    expect(hBody.api.getState().liveStarted).toBe(true);
+
+    // Case 3: Stale poll does NOT schedule a retry if guestId changes while body is stalled
+    let oldBodySignal: AbortSignal | undefined;
+    const hGuestChange = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/knock/g_old/status") {
+          oldBodySignal = init?.signal ?? undefined;
+          return { ok: true, status: 200, json: () => new Promise<never>(() => {}) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "pending", streamState: "active" }) };
+      },
+    });
+    hGuestChange.api.setGuestAuth("g_old", "t_old");
+    const stalePoll = hGuestChange.api.pollApproval();
+    await Promise.resolve();
+    await Promise.resolve();
+    const staleTimeout = hGuestChange.scheduledTimeouts.find((t) => !t.cleared && t.ms === 10000);
+    expect(staleTimeout).toBeDefined();
+
+    // Switch guest identity before the old poll times out
+    hGuestChange.api.setGuestAuth("g_new", "t_new");
+    staleTimeout!.fn();
+    await stalePoll;
+    expect(oldBodySignal?.aborted).toBe(true);
+    expect(hGuestChange.scheduledTimeouts.filter((t) => !t.cleared && t !== staleTimeout)).toHaveLength(0);
+    expect(hGuestChange.scheduledTimeouts.filter((t) => t.ms === 1000 || t.ms === 2000)).toHaveLength(0);
+
+    // Case 4: Superseded poll is aborted immediately and does not schedule a stale retry or clobber the newer poll
+    let supStep = 0;
+    let supSignal1: AbortSignal | undefined;
+    let supSignal2: AbortSignal | undefined;
+    const hSup = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/knock/g_sup/status") {
+          supStep += 1;
+          if (supStep === 1) {
+            supSignal1 = init?.signal ?? undefined;
+            return await new Promise<never>(() => {});
+          }
+          supSignal2 = init?.signal ?? undefined;
+          return { ok: true, status: 200, json: async () => ({ state: "approved", streamState: "active" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+      },
+    });
+    hSup.api.setGuestAuth("g_sup", "t_sup");
+    const supPoll1 = hSup.api.pollApproval();
+    await Promise.resolve();
+    expect(supSignal1?.aborted).toBe(false);
+
+    // Starting poll 2 cancels poll 1; poll 2 succeeds and enters live without any dangling retry timers
+    const supPoll2 = hSup.api.pollApproval();
+    await Promise.all([supPoll1, supPoll2]);
+    expect(supSignal1?.aborted).toBe(true);
+    expect(supSignal2?.aborted).toBe(false);
+    expect(hSup.api.getState().liveStarted).toBe(true);
+    expect(hSup.scheduledTimeouts.filter((t) => !t.cleared && (t.ms === 1000 || t.ms === 2000))).toHaveLength(0);
+
+    // Case 5: Cancelling via pagehide aborts an in-flight approval poll and schedules no retry
+    let cancelSignal: AbortSignal | undefined;
+    const hCancel = createGuestHarness({
+      fetchImpl: async (_url, init) => {
+        cancelSignal = init?.signal ?? undefined;
+        return await new Promise<never>(() => {});
+      },
+    });
+    hCancel.api.setGuestAuth("g_cancel", "t_cancel");
+    const cancelPoll = hCancel.api.pollApproval();
+    await Promise.resolve();
+    expect(cancelSignal?.aborted).toBe(false);
+    hCancel.dispatchWinEvent("pagehide");
+    await cancelPoll;
+    expect(cancelSignal?.aborted).toBe(true);
+    expect(hCancel.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
   });
 
   test("Bug 7: markdown isFenceClose and matchHeading run in linear O(n) time without ReDoS on 100KB adversarial inputs", () => {

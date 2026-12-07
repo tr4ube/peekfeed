@@ -25,13 +25,24 @@ function ingestMessage(session: SharedStreamSession, ...attachments: RawAttachme
   return result.event.payload.attachments!;
 }
 
+function getRetainedAttachments(session: SharedStreamSession) {
+  return session
+    .getHostPreviewEvents({ afterSeq: 0 })
+    .flatMap((ev) => (ev.kind === "chat" ? (ev.payload.attachments ?? []) : []));
+}
+
+function getRetainedAttachment(session: SharedStreamSession, attachmentId: string) {
+  return getRetainedAttachments(session).find((a) => a.id === attachmentId);
+}
+
 test("each accepted occurrence keeps its own bytes, URL and approval across source ID collisions", () => {
   const session = sessionWithAttachments();
   const { guestId } = session.knock();
   const sample = (name: string) => attachment(name, Buffer.from(name).toString("base64"));
   const first = ingestMessage(session, sample("one.txt"))[0]!;
   expect(session.approveAttachment(first.id)).toBe(true);
-  const oldUrl = first.url;
+  const oldUrl = getRetainedAttachment(session, first.id)?.url;
+  expect(oldUrl).toBe(`/api/stream/attachments/${first.id}`);
   const later = ingestMessage(session, sample("two.txt"), sample("three.txt"), sample(".env"));
   expect(later.map(a => a.name)).toEqual(["two.txt", "three.txt"]);
   const all = [first, ...later];
@@ -40,7 +51,7 @@ test("each accepted occurrence keeps its own bytes, URL and approval across sour
     expect(a.summary).toBe("Synthetic sample");
     expect(session.getAttachmentForHost(a.id)?.bytes.toString()).toBe(a.name);
   }
-  expect(first.url).toBe(oldUrl);
+  expect(getRetainedAttachment(session, first.id)?.url).toBe(oldUrl);
   expect(session.getAttachmentForGuest(guestId, first.id)?.bytes.toString()).toBe("one.txt");
   for (const a of later) expect(session.getAttachmentForGuest(guestId, a.id)).toBeUndefined();
   expect(session.approveAttachment("reused")).toBe(false);
@@ -71,15 +82,18 @@ test("byte ceilings and event eviction release stored bytes and invalidate shari
   expect(session.getAttachmentForHost(over!.id)).toBeUndefined();
   expect(session.getAttachmentForGuest(guestId, old.id)).toBeUndefined();
   expect(session.approveAttachment(old.id)).toBe(false);
-  expect(old.shared).toBe(false);
-  expect(old.url).toBeUndefined();
+  expect(getRetainedAttachment(session, old.id)?.shared).toBe(false);
+  expect(getRetainedAttachment(session, old.id)?.url).toBeUndefined();
   session.setAttachmentPolicy("auto_share");
   for (const a of [old, over!]) {
-    expect(a.shared).toBe(false);
-    expect(a.url).toBeUndefined();
+    const current = getRetainedAttachment(session, a.id)!;
+    expect(current.shared).toBe(false);
+    expect(current.url).toBeUndefined();
   }
   for (const a of kept) {
-    expect(a.shared).toBe(true);
+    const current = getRetainedAttachment(session, a.id)!;
+    expect(current.shared).toBe(true);
+    expect(current.url).toBe(`/api/stream/attachments/${a.id}`);
     expect(session.getAttachmentForGuest(guestId, a.id)?.bytes.length).toBe(limit);
   }
   session.approveAttachment(kept[0]!.id);
@@ -108,11 +122,13 @@ test("projection limits each message and the store evicts the oldest tiny attach
     expect(items.map(a => a.name)).toEqual(batch.slice(0, 16).map(a => a.name));
     return items;
   }).flat();
+  const currentById = new Map(getRetainedAttachments(session).map((a) => [a.id, a]));
   for (const [index, item] of retained.entries()) {
     const stored = index >= 16;
+    const current = currentById.get(item.id)!;
     expect(session.getAttachmentForHost(item.id)?.bytes.length).toBe(stored ? index % 2 : undefined);
-    expect(item.shared).toBe(stored);
-    expect(Boolean(item.url)).toBe(stored);
+    expect(current.shared).toBe(stored);
+    expect(Boolean(current.url)).toBe(stored);
   }
 });
 
@@ -1681,4 +1697,183 @@ test("Astra R22-3: mutating returned host preview or guest events cannot corrupt
   } finally {
     scrubSpy.mockRestore();
   }
+});
+
+test("mutating ingest() return values or live listener events cannot corrupt retained events, peer listeners, or afterSeq cursor binary search", () => {
+  const baseTs = 1_750_210_000_000;
+  const session = new SharedStreamSession({
+    publisher: { kind: "codex" },
+    admissionMode: "auto",
+    scope: { kind: "session", cutoff: { mode: "all" } },
+    disclosure: {
+      level: "activity_plus_chat",
+      redactPii: true,
+      includeRawStdout: false,
+      includeRawFileContent: false,
+      includeSubagentLogs: false,
+      attachmentPolicy: "per_item_approve",
+    },
+    clock: () => baseTs,
+  });
+
+  const guest1 = session.knock({ displayName: "Live Mutator" });
+  const guest2 = session.knock({ displayName: "Live Observer" });
+
+  const observerSeen: Array<{ seq: number; kind: string; textOrSummary: string; attachmentCount?: number }> = [];
+
+  // Listener 1 mutates every delivered event in place, including resetting seq to 0 to attack binary search.
+  session.subscribeGuest(guest1.guestId, (ev) => {
+    ev.seq = 0;
+    ev.redactions.count = 777;
+    ev.redactions.categories.push("api_key");
+    if (ev.kind === "chat") {
+      ev.payload.text = "LISTENER_MUTATED_CHAT";
+      ev.payload.speaker.name = "LISTENER_MUTATED_SPEAKER";
+      if (ev.payload.attachments?.[0]) {
+        ev.payload.attachments[0].name = "listener-mutated.txt";
+        ev.payload.attachments[0].shared = true;
+        ev.payload.attachments[0].url = "/api/stream/attachments/forged";
+      }
+      ev.payload.attachments?.push({
+        id: "listener-injected",
+        name: "injected.txt",
+        mimeType: "text/plain",
+        kind: "file",
+        shared: true,
+      });
+    } else if (ev.kind === "activity") {
+      ev.payload.summary = "LISTENER_MUTATED_ACTIVITY";
+      ev.payload.suppressedFields.push("rawFileContent");
+    } else if (ev.kind === "goal_update") {
+      ev.payload.goal = "LISTENER_MUTATED_GOAL";
+    }
+  });
+
+  // Listener 2 observes delivered events after Listener 1 has run and must see untouched copies.
+  session.subscribeGuest(guest2.guestId, (ev) => {
+    observerSeen.push({
+      seq: ev.seq,
+      kind: ev.kind,
+      textOrSummary:
+        ev.kind === "chat"
+          ? ev.payload.text
+          : ev.kind === "activity"
+            ? ev.payload.summary
+            : ev.kind === "goal_update"
+              ? ev.payload.goal
+              : ev.id,
+      attachmentCount: ev.kind === "chat" ? ev.payload.attachments?.length : undefined,
+    });
+  });
+
+  // Ingest 3 events: mutate seq=0 on the middle event (and all returned events) to verify
+  // the sorted-seq invariant assumed by binary search in getHostPreviewEvents({ afterSeq: 0 }).
+  const r1 = session.ingest({
+    id: "live-chat-1",
+    ts: baseTs + 1,
+    kind: "message",
+    role: "assistant",
+    speaker: { name: "SynthAgent", kind: "agent", id: "agent-1" },
+    text: "First untouched message",
+  });
+  expect(r1.status).toBe("emitted");
+  if (r1.status === "emitted") {
+    expect(r1.event.seq).toBe(1);
+    expect(r1.event.kind === "chat" && r1.event.payload.text).toBe("First untouched message");
+    r1.event.seq = 999;
+    if (r1.event.kind === "chat") {
+      r1.event.payload.text = "CALLER_MUTATED_1";
+      r1.event.payload.speaker.name = "CALLER_MUTATED_SPEAKER";
+    }
+  }
+
+  const r2 = session.ingest({
+    id: "live-chat-2",
+    ts: baseTs + 2,
+    kind: "message",
+    role: "assistant",
+    speaker: { name: "SynthAgent", kind: "agent", id: "agent-1" },
+    text: "Second untouched message",
+    attachments: [
+      {
+        id: "att-live-2",
+        name: "note.txt",
+        summary: "Synthetic note",
+        mimeType: "text/plain",
+        kind: "file",
+        dataBase64: Buffer.from("synthetic-live-bytes").toString("base64"),
+      },
+    ],
+  });
+  expect(r2.status).toBe("emitted");
+  if (r2.status === "emitted") {
+    expect(r2.event.seq).toBe(2);
+    expect(r2.event.kind === "chat" && r2.event.payload.text).toBe("Second untouched message");
+    // Setting the middle retained event's seq to 0 would make binary search for afterSeq: 0
+    // skip seq 1 and seq 2 if ingest() returned the retained object directly.
+    r2.event.seq = 0;
+    if (r2.event.kind === "chat") {
+      r2.event.payload.text = "CALLER_MUTATED_2";
+      r2.event.payload.attachments![0]!.shared = true;
+      r2.event.payload.attachments![0]!.url = "/api/stream/attachments/forged-caller";
+    }
+  }
+
+  const r3 = session.ingest({
+    id: "live-act-3",
+    ts: baseTs + 3,
+    kind: "tool_call",
+    toolName: "shell",
+    summary: "Third untouched activity",
+    rawStdout: "hidden-live-stdout",
+  });
+  expect(r3.status).toBe("emitted");
+  if (r3.status === "emitted") {
+    expect(r3.event.seq).toBe(3);
+    expect(r3.event.kind === "activity" && r3.event.payload.summary).toBe("Third untouched activity");
+    r3.event.seq = -5;
+    if (r3.event.kind === "activity") {
+      r3.event.payload.summary = "CALLER_MUTATED_3";
+      r3.event.payload.suppressedFields.push("rawFileContent");
+    }
+  }
+
+  // Listener 2 saw every event completely untouched despite Listener 1 mutating in place.
+  expect(observerSeen).toEqual([
+    { seq: 1, kind: "chat", textOrSummary: "First untouched message", attachmentCount: undefined },
+    { seq: 2, kind: "chat", textOrSummary: "Second untouched message", attachmentCount: 1 },
+    { seq: 3, kind: "activity", textOrSummary: "Third untouched activity", attachmentCount: undefined },
+  ]);
+
+  // Cursor binary search ({ afterSeq: 0 }) and guest history reads return ALL 3 untouched events in order.
+  const hostAfterZero = session.getHostPreviewEvents({ afterSeq: 0, limit: 20 });
+  expect(hostAfterZero.map((e) => e.seq)).toEqual([1, 2, 3]);
+  const guestAfterZero = session.getRecentEventsForGuest(guest2.guestId, { afterSeq: 0, limit: 20 });
+  expect(guestAfterZero.map((e) => e.seq)).toEqual([1, 2, 3]);
+  expect(session.getRecentEventsForGuest(guest2.guestId, { afterSeq: 1, limit: 20 }).map((e) => e.seq)).toEqual([2, 3]);
+
+  const ev1 = guestAfterZero[0]!;
+  expect(ev1.kind === "chat" && ev1.payload.text).toBe("First untouched message");
+  expect(ev1.kind === "chat" && ev1.payload.speaker.name).toBe("SynthAgent");
+  expect(ev1.redactions.count).not.toBe(777);
+
+  const ev2 = guestAfterZero[1]!;
+  expect(ev2.kind).toBe("chat");
+  if (ev2.kind === "chat") {
+    expect(ev2.payload.text).toBe("Second untouched message");
+    expect(ev2.payload.attachments).toHaveLength(1);
+    expect(ev2.payload.attachments![0]!.name).toBe("note.txt");
+    expect(ev2.payload.attachments![0]!.shared).toBe(false);
+    expect(ev2.payload.attachments![0]!.url).toBeUndefined();
+  }
+
+  const ev3 = guestAfterZero[2]!;
+  expect(ev3.kind).toBe("activity");
+  if (ev3.kind === "activity") {
+    expect(ev3.payload.summary).toBe("Third untouched activity");
+    expect(ev3.payload.suppressedFields).toEqual(["rawStdout"]);
+  }
+
+  expect(session.searchEventsForGuest(guest2.guestId, "MUTATED")).toHaveLength(0);
+  expect(session.searchEventsForGuest(guest2.guestId, "First untouched message")).toHaveLength(1);
 });
