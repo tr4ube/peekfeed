@@ -11,6 +11,7 @@ import {
   sanitizeProjectedEventForDisclosure,
   SharedStreamSession,
 } from "../src/core/stream.ts";
+import { SubagentTracker } from "../src/core/subagent.ts";
 import { RemoteHttpStreamClient, serveMcpOverStdio } from "../src/mcp/server.ts";
 import {
   isValidRawEvent,
@@ -3274,9 +3275,17 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
         const allowedGuestViews =
           level === "chat_only" ? ["chat_only"] : ["all", "chat_only", "activity_only"];
 
-        if (holdFinalPageForRev !== null && rev === holdFinalPageForRev && afterSeq === 2) {
-          // Snapshot the empty final page BEFORE the live SSE goal_update arrives, then hold it in flight.
+        if (holdFinalPageForRev !== null && rev === holdFinalPageForRev && afterSeq === 0) {
+          // Snapshot the final backlog page (up to statusData.latestSeq=2) BEFORE the live SSE goal_update
+          // arrives, then hold it in flight so the live SSE goal_update must be buffered and merged.
           holdFinalPageForRev = null;
+          const snapshotEvents = session.getRecentEventsForGuest(guestId, {
+            afterSeq,
+            limit,
+            direction: "forward",
+          });
+          const snapshotCursor =
+            snapshotEvents.length > 0 ? snapshotEvents[snapshotEvents.length - 1]!.seq : afterSeq;
           const heldPromise = new Promise<void>((resolve) => {
             releaseFinalPage = resolve;
           });
@@ -3286,8 +3295,8 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
             ok: true,
             status: 200,
             json: async () => ({
-              events: [],
-              nextCursor: 2,
+              events: snapshotEvents,
+              nextCursor: snapshotCursor,
               disclosureLevel: level,
               disclosureRevision: rev,
               allowedGuestViews,
@@ -5330,5 +5339,576 @@ describe("Astra re-review round 4: cross-transport MCP pagination & subagent par
     const serialized = JSON.stringify({ status, freshUpdate });
     expect(serialized).not.toContain(dummyEnv);
     expect(serialized).not.toContain(syntheticEmail);
+  });
+});
+
+describe("Astra re-review round 5: fixed resync latestSeq boundary & O(1) SubagentTracker indexes", () => {
+  test("Finding 1: disclosure resync uses statusData.latestSeq as a fixed boundary when events arrive between every page request and keeps revision-verified newer events", async () => {
+    const piiEmail = "busy.stream.owner@example.test";
+    const initialCount = 1_050; // Requires 3 pages at limit=500 (1..500, 501..1000, 1001..1050+)
+    const session = new SharedStreamSession({
+      title: `Busy Stream for ${piiEmail}`,
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      maxBufferedEvents: 2_500,
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+
+    for (let i = 1; i <= initialCount; i += 1) {
+      const res = session.ingest(
+        i === 1
+          ? {
+              id: "busy-initial-chat",
+              ts: 1_700_000_000_000 + i * 10,
+              kind: "message",
+              role: "assistant",
+              text: `Contact ${piiEmail} for initial details`,
+            }
+          : {
+              id: `busy-init-${i}`,
+              ts: 1_700_000_000_000 + i * 10,
+              kind: "tool_call",
+              toolName: "Read",
+              summary: `Initial step ${i}`,
+            },
+      );
+      expect(res.status).toBe("emitted");
+    }
+
+    let guestId = "";
+    let resyncPageRequests = 0;
+    let appendOnEveryPage = false;
+    let appendedSeqCounter = 0;
+    const appendedEventIds: string[] = [];
+    let emitLiveDuringStatus = false;
+    let liveSseEventDuringStatus: ProjectedStreamEvent | null = null;
+    let liveSseEventDuringFinalPage: ProjectedStreamEvent | null = null;
+    let holdFinalPagePromise: Promise<void> | null = null;
+    let releaseFinalPage: (() => void) | null = null;
+    let finalPageStartedResolve: (() => void) | null = null;
+    const finalPageStarted = new Promise<void>((resolve) => {
+      finalPageStartedResolve = resolve;
+    });
+
+    const { api, getEl, eventSources } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "BusyStreamViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-busy-resync-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        const snapshot = session.getStatusForGuest(guestId);
+        if (emitLiveDuringStatus) {
+          emitLiveDuringStatus = false;
+          // Emit a newer authorized event AFTER status snapshot was taken (seq 1051) and deliver it over SSE
+          // while /api/stream/status is still in flight.
+          const liveRes = session.ingest({
+            id: "live-during-status-fetch",
+            ts: 1_700_100_000_000,
+            kind: "message",
+            role: "assistant",
+            text: `Live during status for ${piiEmail}`,
+          });
+          expect(liveRes.status).toBe("emitted");
+          if (liveRes.status === "emitted") {
+            liveSseEventDuringStatus = liveRes.event;
+            eventSources[0]?.emit("stream_event", liveRes.event);
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => snapshot,
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        if (appendOnEveryPage) {
+          resyncPageRequests += 1;
+          appendedSeqCounter += 1;
+          const appendedId = `between-page-ev-${appendedSeqCounter}`;
+          appendedEventIds.push(appendedId);
+          // Append a new event BEFORE servicing every page request to simulate a continuously busy stream!
+          const extra = session.ingest({
+            id: appendedId,
+            ts: 1_700_200_000_000 + appendedSeqCounter * 100,
+            kind: "message",
+            role: "assistant",
+            text: `Arrived between pages #${appendedSeqCounter} (${piiEmail})`,
+          });
+          expect(extra.status).toBe("emitted");
+        }
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        if (appendOnEveryPage && resyncPageRequests === 3 && holdFinalPagePromise) {
+          finalPageStartedResolve?.();
+          await holdFinalPagePromise;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    // Wait for initial boot to settle cleanly.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(eventSources).toHaveLength(1);
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    expect(api.getReceived().length).toBe(initialCount);
+    expect(getEl("g-feed").innerHTML).toContain(piiEmail);
+
+    // Host enables redactPii: true (rev 0 -> 1). Enable continuous event appends between EVERY page request!
+    session.setDisclosure({ redactPii: true });
+    expect(session.getDisclosureRevision()).toBe(1);
+    appendOnEveryPage = true;
+    emitLiveDuringStatus = true;
+    holdFinalPagePromise = new Promise<void>((resolve) => {
+      releaseFinalPage = resolve;
+    });
+
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Wait until page 3 (reaching statusData.latestSeq=1050) is in flight.
+    await finalPageStarted;
+    expect(getEl("g-feed").innerHTML).toContain("Refreshing view…");
+
+    // While page 3 is in flight, emit an even newer live SSE event (beyond page 3's nextCursor).
+    const postPage3 = session.ingest({
+      id: "live-during-final-page",
+      ts: 1_700_300_000_000,
+      kind: "message",
+      role: "assistant",
+      text: `Live during final page for ${piiEmail}`,
+    });
+    expect(postPage3.status).toBe("emitted");
+    if (postPage3.status === "emitted") {
+      liveSseEventDuringFinalPage = postPage3.event;
+      es.emit("stream_event", postPage3.event);
+    }
+
+    // Release page 3; resync MUST stop at 3 page requests instead of spinning up to 10,000 requests!
+    releaseFinalPage!();
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(resyncPageRequests).toBe(3);
+    expect(getEl("g-feed").innerHTML).not.toContain("Refreshing view…");
+    expect(getEl("g-feed").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-feed").innerHTML).not.toContain(piiEmail);
+
+    // All initial events + all 3 revision-verified newer events returned on page 3 + live SSE events are preserved!
+    const receivedIds = new Set(api.getReceived().map((ev) => ev.id));
+    expect(receivedIds.has("busy-initial-chat")).toBe(true);
+    expect(receivedIds.has("busy-init-1050")).toBe(true);
+    expect(receivedIds.has(liveSseEventDuringStatus!.id)).toBe(true);
+    for (const appendedId of appendedEventIds) {
+      expect(receivedIds.has(appendedId)).toBe(true);
+    }
+    expect(receivedIds.has(liveSseEventDuringFinalPage!.id)).toBe(true);
+    expect(api.getMaxSeq()).toBe(liveSseEventDuringFinalPage!.seq);
+  });
+
+  test("Finding 1b: exact page-boundary latestSeq (500) finishes in 1 page request and merges SSE event delivered during status fetch", async () => {
+    const initialCount = 500;
+    const session = new SharedStreamSession({
+      title: "Exact Boundary Resync",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      maxBufferedEvents: 1_000,
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+
+    for (let i = 1; i <= initialCount; i += 1) {
+      expect(
+        session.ingest({
+          id: `exact-init-${i}`,
+          ts: 1_700_000_000_000 + i * 10,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: `Exact step ${i}`,
+        }).status,
+      ).toBe("emitted");
+    }
+
+    let guestId = "";
+    let resyncPageRequests = 0;
+    let trackResync = false;
+    let sseEventDuringStatus: ProjectedStreamEvent | null = null;
+
+    const { api, getEl, eventSources } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "BoundaryViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-boundary-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        const snapshot = session.getStatusForGuest(guestId);
+        if (trackResync) {
+          // Event 501 arrives on SSE AFTER status snapshot (latestSeq=500), BEFORE /api/stream/status resolves.
+          const liveRes = session.ingest({
+            id: "exact-boundary-sse-501",
+            ts: 1_700_500_000_000,
+            kind: "message",
+            role: "assistant",
+            text: "Arrived via SSE while status fetch was in flight",
+          });
+          expect(liveRes.status).toBe("emitted");
+          if (liveRes.status === "emitted") {
+            sseEventDuringStatus = liveRes.event;
+            eventSources[0]?.emit("stream_event", liveRes.event);
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => snapshot,
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        if (trackResync) resyncPageRequests += 1;
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    session.setDisclosure({ redactPii: true });
+    trackResync = true;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    // Page 0 (afterSeq=0&limit=500) returns seq 1..500 (nextCursor=500 >= latestSeq=500) -> 1 request!
+    expect(resyncPageRequests).toBe(1);
+    expect(getEl("g-feed").innerHTML).not.toContain("Refreshing view…");
+    // Event 501 (delivered over SSE during /api/stream/status) MUST NOT be lost!
+    expect(api.getReceived().some((ev) => ev.id === sseEventDuringStatus!.id)).toBe(true);
+    expect(api.getMaxSeq()).toBe(501);
+  });
+
+  test("Finding 2a: SubagentTracker maintains O(1) parent-event and child ID indexes across insertion, remapping, rescrubbing, and collision pruning", () => {
+    const tracker = new SubagentTracker();
+
+    const makeSubEvent = (
+      seq: number,
+      childId: string,
+      parentEventId: string,
+      parentChildId?: string,
+      ts = 1_700_000_000_000 + seq * 1000,
+    ): ProjectedStreamEvent => ({
+      id: `sub-ev-${seq}`,
+      seq,
+      ts,
+      kind: "subagent_summary",
+      payload: {
+        childId,
+        parentEventId,
+        parentChildId,
+        title: `Worker ${seq}`,
+        status: "running",
+        touchedFiles: [],
+        logsHidden: true,
+      },
+      redactions: { count: 0, categories: [] },
+    });
+
+    // Insert 2,000 background subagents plus specific tracked parent/child nodes.
+    for (let i = 1; i <= 2_000; i += 1) {
+      tracker.applyProjectedEvent(
+        makeSubEvent(i, `proj-bg-child-${i}`, `proj-bg-parent-${i}`),
+        {
+          childId: `raw-bg-child-${i}`,
+          parentEventId: `raw-bg-parent-${i}`,
+        },
+      );
+    }
+
+    tracker.applyProjectedEvent(
+      makeSubEvent(2_001, "proj-alpha-v1", "proj-pe-alpha-v1", "proj-root-v1", 10_000),
+      {
+        childId: "raw-alpha",
+        parentEventId: "raw-pe-alpha",
+        parentChildId: "raw-root",
+      },
+    );
+    tracker.applyProjectedEvent(
+      makeSubEvent(2_002, "proj-beta-v1", "proj-pe-beta-v1", "proj-root-v1", 20_000),
+      {
+        childId: "raw-beta",
+        parentEventId: "raw-pe-beta",
+        parentChildId: "raw-root",
+      },
+    );
+
+    // Spy on the underlying nodes Map.values() iterator to prove lookups are O(1) with zero linear scans!
+    const internalNodes = (tracker as unknown as { nodes: Map<string, unknown> }).nodes;
+    const valuesSpy = spyOn(internalNodes, "values");
+
+    try {
+      // 1. Direct insertion index lookups (hits and misses) perform 0 scans of nodes.values().
+      expect(tracker.getCanonicalRawParentEventId("proj-pe-alpha-v1")).toBe("raw-pe-alpha");
+      expect(tracker.getCanonicalRawParentEventId("raw-pe-alpha")).toBe("raw-pe-alpha");
+      expect(tracker.getCanonicalRawParentEventId("proj-bg-parent-1999")).toBe("raw-bg-parent-1999");
+      expect(tracker.getCanonicalRawParentEventId("unknown-ordinary-event-id")).toBeUndefined();
+
+      expect(tracker.getCanonicalRawChildId("proj-alpha-v1")).toBe("raw-alpha");
+      expect(tracker.getCanonicalRawChildId("raw-alpha")).toBe("raw-alpha");
+      expect(tracker.getCanonicalRawChildId("proj-root-v1")).toBe("raw-root");
+      expect(tracker.getCanonicalRawChildId("raw-root")).toBe("raw-root");
+      expect(tracker.getCanonicalRawChildId("unknown-child-id")).toBeUndefined();
+      expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+      // 2. remapChildIds updates projected child & parentChild indexes and purges stale pre-remap keys.
+      tracker.remapChildIds((rawId) => {
+        if (rawId === "raw-alpha") return "proj-alpha-v2";
+        if (rawId === "raw-beta") return "proj-beta-v2";
+        if (rawId === "raw-root") return "proj-root-v2";
+        return rawId.replace(/^raw-/, "proj-v2-");
+      });
+      valuesSpy.mockClear();
+
+      expect(tracker.getCanonicalRawChildId("proj-alpha-v2")).toBe("raw-alpha");
+      expect(tracker.getCanonicalRawChildId("raw-alpha")).toBe("raw-alpha");
+      expect(tracker.getCanonicalRawChildId("proj-alpha-v1")).toBeUndefined();
+      expect(tracker.getCanonicalRawChildId("proj-root-v2")).toBe("raw-root");
+      expect(tracker.getCanonicalRawChildId("raw-root")).toBe("raw-root");
+      expect(tracker.getCanonicalRawChildId("proj-root-v1")).toBeUndefined();
+      expect(tracker.getCanonicalRawParentEventId("proj-pe-alpha-v1")).toBe("raw-pe-alpha");
+      expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+      // 3. rescrub updates projected child/parentChild/parentEvent indexes AND prunes collapsed/evicted nodes.
+      // Collapse raw-alpha (updatedAt=10_000) and raw-beta (updatedAt=20_000) into a single merged childId!
+      tracker.rescrub(
+        (text) => text,
+        (rawId) => {
+          if (rawId === "raw-alpha" || rawId === "raw-beta") return "proj-merged-v3";
+          if (rawId === "raw-root") return "proj-root-v3";
+          return rawId.replace(/^raw-/, "proj-v3-");
+        },
+        (rawEventId) => {
+          if (rawEventId === "raw-pe-alpha") return "proj-pe-alpha-v3";
+          if (rawEventId === "raw-pe-beta") return "proj-pe-beta-v3";
+          return rawEventId.replace(/^raw-/, "proj-v3-");
+        },
+      );
+      valuesSpy.mockClear();
+
+      // Surviving node is raw-beta (newer updatedAt=20_000).
+      expect(tracker.getCanonicalRawChildId("proj-merged-v3")).toBe("raw-beta");
+      expect(tracker.getCanonicalRawChildId("raw-beta")).toBe("raw-beta");
+      expect(tracker.getCanonicalRawChildId("proj-root-v3")).toBe("raw-root");
+      expect(tracker.getCanonicalRawChildId("raw-root")).toBe("raw-root");
+      expect(tracker.getCanonicalRawParentEventId("proj-pe-beta-v3")).toBe("raw-pe-beta");
+      expect(tracker.getCanonicalRawParentEventId("raw-pe-beta")).toBe("raw-pe-beta");
+
+      // Stale pre-rescrub keys and pruned/collapsed raw-alpha keys MUST be removed from indexes!
+      expect(tracker.getCanonicalRawChildId("proj-alpha-v2")).toBeUndefined();
+      expect(tracker.getCanonicalRawChildId("proj-beta-v2")).toBeUndefined();
+      expect(tracker.getCanonicalRawChildId("raw-alpha")).toBeUndefined();
+      expect(tracker.getCanonicalRawChildId("proj-root-v2")).toBeUndefined();
+      expect(tracker.getCanonicalRawParentEventId("proj-pe-alpha-v1")).toBeUndefined();
+      expect(tracker.getCanonicalRawParentEventId("proj-pe-alpha-v3")).toBeUndefined();
+      expect(tracker.getCanonicalRawParentEventId("raw-pe-alpha")).toBeUndefined();
+      expect(tracker.getCanonicalRawParentEventId("proj-pe-beta-v1")).toBeUndefined();
+      expect(valuesSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      valuesSpy.mockRestore();
+    }
+  });
+
+  test("Finding 2b: SharedStreamSession ingests thousands of distinct subagents and fresh ordinary events without scanning tracked subagents", () => {
+    const dummyEnv = "SYNTH_PERF_ENV_44219";
+    const syntheticEmail = "scale.owner@example.test";
+    const session = new SharedStreamSession({
+      title: "O(1) Subagent Scale Test",
+      publisher: { kind: "custom" },
+      envLiterals: [dummyEnv],
+      admissionMode: "auto",
+      maxBufferedEvents: 64,
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+
+    const internalSubagents = (
+      session as unknown as { subagents: { nodes: Map<string, unknown> } }
+    ).subagents;
+    const valuesSpy = spyOn(internalSubagents.nodes, "values");
+
+    try {
+      const subagentCount = 1_500;
+      const ordinaryEventCount = 1_500;
+
+      // 1. Ingest 1,500 distinct subagent events (previously O(N^2) due to registerEventId scanning subagents).
+      for (let i = 1; i <= subagentCount; i += 1) {
+        const res = session.ingest({
+          id: `sub-scale-${i}`,
+          ts: 1_700_000_000_000 + i * 10,
+          kind: "subagent_event",
+          parentEventId: `parent-${dummyEnv}-${syntheticEmail}-${i}`,
+          childId: `child-${syntheticEmail}-${i}`,
+          title: `Scale Worker ${i}`,
+          status: "running",
+        });
+        expect(res.status).toBe("emitted");
+      }
+
+      // 2. Ingest 1,500 fresh ordinary chat & file_change events whose IDs miss eventIdAliasToRaw.
+      for (let i = 1; i <= ordinaryEventCount; i += 1) {
+        const res = session.ingest(
+          i % 2 === 0
+            ? {
+                id: `ordinary-chat-${i}`,
+                ts: 1_700_100_000_000 + i * 10,
+                kind: "message",
+                role: "assistant",
+                text: `Chat message ${i}`,
+              }
+            : {
+                id: `ordinary-file-${i}`,
+                ts: 1_700_100_000_000 + i * 10,
+                kind: "file_change",
+                filePath: `src/file-${i % 10}.ts`,
+                changeType: "modify",
+                diffSummary: `Update ${i}`,
+              },
+        );
+        expect(res.status).toBe("emitted");
+      }
+
+      // Zero linear scans of tracked subagents across all 3,000 ingests!
+      expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+      // 3. Toggle redactPii ON (rescrub) and OFF (remapChildIds) and verify O(1) ingest + canonical IDs persist!
+      session.setDisclosure({ redactPii: true });
+      valuesSpy.mockClear();
+
+      // Update an old subagent whose parentEventId was evicted from eventIdAliasToRaw (>1,024 entries ago).
+      const updateOn = session.ingest({
+        id: "sub-scale-1-update-on",
+        ts: 1_700_200_000_000,
+        kind: "subagent_event",
+        parentEventId: `parent-${dummyEnv}-${syntheticEmail}-1`,
+        childId: `child-${syntheticEmail}-1`,
+        title: "Scale Worker 1",
+        status: "done",
+        summary: "Finished under redactPii=true",
+      });
+      expect(updateOn.status).toBe("emitted");
+      expect(valuesSpy).toHaveBeenCalledTimes(0);
+
+      const guest = session.knock({ guestName: "ScaleViewer" });
+      const statusOn = session.getStatusForGuest(guest.guestId);
+      const trackOn = statusOn.subagents.find((s) => s.title === "Scale Worker 1");
+      expect(trackOn).toBeDefined();
+      expect(trackOn!.status).toBe("done");
+      if (updateOn.status === "emitted" && updateOn.event.kind === "subagent_summary") {
+        expect(trackOn!.parentEventId).toBe(updateOn.event.payload.parentEventId);
+        expect(trackOn!.childId).toBe(updateOn.event.payload.childId);
+      }
+      expect(trackOn!.parentEventId).not.toContain(dummyEnv);
+      expect(trackOn!.parentEventId).not.toContain(syntheticEmail);
+
+      // Toggle redactPii OFF (remapChildIds) and ingest fresh ordinary events with 0 scans!
+      session.setDisclosure({ redactPii: false });
+      valuesSpy.mockClear();
+      for (let i = 1; i <= 50; i += 1) {
+        expect(
+          session.ingest({
+            id: `post-toggle-ordinary-${i}`,
+            ts: 1_700_300_000_000 + i * 10,
+            kind: "message",
+            role: "assistant",
+            text: `Post-toggle message ${i}`,
+          }).status,
+        ).toBe("emitted");
+      }
+      expect(valuesSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      valuesSpy.mockRestore();
+    }
   });
 });

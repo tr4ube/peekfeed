@@ -2933,6 +2933,7 @@ ${SHARED_VIEWER_JS}
     let lastStatusTitle = null;
     let lastStatusGoal = null;
     let lastStatusGoalSeq = null;
+    let lastStatusLatestSeq = null;
     let sseOpenedAt = 0;
     let lastSseMessageAt = 0;
     let sseErrored = false;
@@ -3392,7 +3393,7 @@ ${SHARED_VIEWER_JS}
         maxSeenSeq = incomingLatest;
       }
       if (activeResyncLiveBuffer && activeResyncEpoch === syncEpoch && !(opts && opts.fromBacklog)) {
-        activeResyncLiveBuffer.push(safeEv);
+        activeResyncLiveBuffer.push({ ev: safeEv, revision: observedDisclosureRevision });
       }
       const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv, opts);
       if (outcome) {
@@ -3511,6 +3512,7 @@ ${SHARED_VIEWER_JS}
         lastStatusTitle = null;
         lastStatusGoal = null;
         lastStatusGoalSeq = null;
+        lastStatusLatestSeq = null;
         activeFilesList = [];
         selectedFileFilter = null;
         filesDrawerOpen = false;
@@ -3572,6 +3574,13 @@ ${SHARED_VIEWER_JS}
       let effectiveLevel = (opts && opts.targetLevel) || disclosureLevel;
       const expectedRevision =
         opts && typeof opts.expectedRevision === "number" ? opts.expectedRevision : null;
+      const targetLatestSeq =
+        opts &&
+        typeof opts.targetLatestSeq === "number" &&
+        Number.isFinite(opts.targetLatestSeq) &&
+        opts.targetLatestSeq >= 0
+          ? Math.floor(opts.targetLatestSeq)
+          : null;
       const maxPages =
         opts && typeof opts.maxPages === "number" && opts.maxPages > 0
           ? Math.floor(opts.maxPages)
@@ -3585,10 +3594,10 @@ ${SHARED_VIEWER_JS}
       const stagedReceived = authoritative ? [] : null;
       const stagedById = authoritative ? new Map() : null;
       const stagedSeenNoIdSeqs = authoritative ? new Set() : null;
-      let liveBuffer = null;
+      const ownsLiveBuffer = authoritative && !(opts && opts.liveBuffer);
+      let liveBuffer = authoritative ? ((opts && opts.liveBuffer) || []) : null;
 
-      if (authoritative) {
-        liveBuffer = [];
+      if (ownsLiveBuffer) {
         activeResyncLiveBuffer = liveBuffer;
         activeResyncEpoch = activeEpoch;
       }
@@ -3651,16 +3660,27 @@ ${SHARED_VIEWER_JS}
             }
           }
           const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
-          if (authoritative) {
-            if (nextCursor > stagedMaxSeq) stagedMaxSeq = nextCursor;
-          } else if (nextCursor > maxSeenSeq) {
-            maxSeenSeq = nextCursor;
+          const prevCursor = cursor;
+          if (nextCursor > cursor) {
+            cursor = nextCursor;
           }
-          if (freshEvents.length === 0 || nextCursor <= cursor) {
+          if (authoritative) {
+            if (cursor > stagedMaxSeq) stagedMaxSeq = cursor;
+          } else if (cursor > maxSeenSeq) {
+            maxSeenSeq = cursor;
+          }
+          const boundarySeq =
+            targetLatestSeq !== null
+              ? targetLatestSeq
+              : (!authoritative && lastStatusLatestSeq !== null ? lastStatusLatestSeq : null);
+          if (
+            freshEvents.length === 0 ||
+            nextCursor <= prevCursor ||
+            (boundarySeq !== null && cursor >= boundarySeq)
+          ) {
             reachedEnd = true;
             break;
           }
-          cursor = nextCursor;
         }
         if (!reachedEnd) {
           return { aborted: true, totalAdded };
@@ -3682,7 +3702,10 @@ ${SHARED_VIEWER_JS}
           }
           if (liveBuffer && liveBuffer.length > 0) {
             for (let i = 0; i < liveBuffer.length; i += 1) {
-              const liveEv = liveBuffer[i];
+              const buffered = liveBuffer[i];
+              const liveEv = buffered && buffered.ev ? buffered.ev : buffered;
+              const liveRev = buffered && typeof buffered.revision === "number" ? buffered.revision : null;
+              if (baselineRev !== null && liveRev !== baselineRev) continue;
               const liveLatest = eventLatestSeq(liveEv);
               if (liveLatest == null || liveLatest <= cursor) continue;
               if (!isEventAllowedByDisclosure(liveEv, effectiveLevel)) continue;
@@ -3694,7 +3717,7 @@ ${SHARED_VIEWER_JS}
           maxSeenSeq = stagedMaxSeq;
         }
       } finally {
-        if (authoritative && activeResyncLiveBuffer === liveBuffer) {
+        if (ownsLiveBuffer && activeResyncLiveBuffer === liveBuffer) {
           activeResyncLiveBuffer = null;
           activeResyncEpoch = -1;
         }
@@ -3767,6 +3790,9 @@ ${SHARED_VIEWER_JS}
       clearDisclosureResyncRetry();
       disclosureResyncInFlight = true;
       pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+      const resyncLiveBuffer = [];
+      activeResyncLiveBuffer = resyncLiveBuffer;
+      activeResyncEpoch = activeEpoch;
 
       let succeeded = false;
       let terminalAuthError = false;
@@ -3802,11 +3828,20 @@ ${SHARED_VIEWER_JS}
             applyAllowedViews(statusData.allowedGuestViews, targetLevel);
             if (targetLevel) lastDisclosureLevel = targetLevel;
 
-            // Reconcile the full retained authorized backlog via forward cursor pagination.
+            const statusLatestSeq =
+              typeof statusData.latestSeq === "number" &&
+              Number.isFinite(statusData.latestSeq) &&
+              statusData.latestSeq >= 0
+                ? Math.floor(statusData.latestSeq)
+                : null;
+            // Reconcile the full retained authorized backlog up to the status snapshot's latestSeq
+            // boundary via forward cursor pagination, keeping any revision-verified newer events.
             backlogResult = await fetchAuthorizedBacklog(activeEpoch, {
               authoritative: true,
               targetLevel,
               expectedRevision: statusRev,
+              targetLatestSeq: statusLatestSeq,
+              liveBuffer: resyncLiveBuffer,
             });
             if (activeEpoch !== syncEpoch) return;
             if (!backlogResult.aborted) {
@@ -3817,6 +3852,10 @@ ${SHARED_VIEWER_JS}
           }
         }
       } catch {} finally {
+        if (activeResyncLiveBuffer === resyncLiveBuffer) {
+          activeResyncLiveBuffer = null;
+          activeResyncEpoch = -1;
+        }
         if (activeEpoch === syncEpoch) {
           disclosureResyncInFlight = false;
         }
@@ -3915,7 +3954,16 @@ ${SHARED_VIEWER_JS}
         st,
       );
       const nextStatusGoal = typeof st.currentGoal === "string" && st.currentGoal ? st.currentGoal : null;
-      const nextStatusSeq = typeof st.latestSeq === "number" ? st.latestSeq : null;
+      const nextStatusSeq =
+        typeof st.latestSeq === "number" && Number.isFinite(st.latestSeq) && st.latestSeq >= 0
+          ? Math.floor(st.latestSeq)
+          : null;
+      if (nextStatusSeq !== null) {
+        lastStatusLatestSeq =
+          fromResync || lastStatusLatestSeq === null
+            ? nextStatusSeq
+            : Math.max(lastStatusLatestSeq, nextStatusSeq);
+      }
       if (
         fromResync ||
         nextStatusSeq === null ||
@@ -4408,9 +4456,9 @@ ${SHARED_VIEWER_JS}
           if (
             activeResyncLiveBuffer &&
             activeResyncEpoch === syncEpoch &&
-            isEventAllowedByDisclosure(ev, disclosureLevel)
+            sseConnectionRevision !== null
           ) {
-            activeResyncLiveBuffer.push(sanitizeEventForClientDisclosure(ev, disclosureLevel));
+            activeResyncLiveBuffer.push({ ev, revision: sseConnectionRevision });
           }
           return;
         }
