@@ -6854,6 +6854,306 @@ describe("Tunnel startup error diagnostic redaction (synthetic)", () => {
     expect(cfMsg).not.toContain("abc,def");
     expect(cfMsg).not.toContain("jkl/mno=");
   });
+
+  test("redacts mixed shell-quoted CLI secret values without leaking trailing segments or breaking outer JSON delimiters", async () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    collector.push("Running tool --password dummy' middle 'tail\n");
+    collector.push("Running tool --password dummy' middle 'tail --region us-west\n");
+    collector.push("Running tool --token=\"a\"'b'c\\ d\n");
+    collector.push("Running tool --token=\"a\"'b'c\\ d --next-flag ok\n");
+    collector.push('"cmd":"tool --password dummy\' middle \'tail"\n');
+    collector.push('{"cmd":"tool --password dummy\' middle \'tail","status":"failed"}\n');
+    collector.push('Running tool --password dummy" double_mid "dtail --region eu\n');
+    collector.push("Running tool --password \"p1\"'p2'\"p3\"p4\\ p5'p6' --after-mix\n");
+    collector.push("WARN: can't connect; tool --password apos_head' apos_mid 'apos_tail --after-apos\n");
+    collector.push(
+      '{"cmd":"tool --password \\"j1\\\\\\"j2\\"\'j3\'j4\\\\ j5 --region ap","code":1}\n',
+    );
+    collector.push('{"cmd":"tool --password bs_end_secret\\\\","status":"ok"}\n');
+
+    const formatted = log.format();
+    const forbidden = [
+      "dummy",
+      "middle",
+      "tail",
+      "double_mid",
+      "dtail",
+      "\"a\"'b'",
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "p5",
+      "p6",
+      "apos_head",
+      "apos_mid",
+      "apos_tail",
+      "j1",
+      "j2",
+      "j3",
+      "j4",
+      "j5",
+      "bs_end_secret",
+    ];
+    for (const secret of forbidden) {
+      expect(formatted).not.toContain(secret);
+    }
+
+    expect(formatted).toContain("Running tool --password [REDACTED:SECRET]");
+    expect(formatted).toContain("Running tool --password [REDACTED:SECRET] --region us-west");
+    expect(formatted).toContain("Running tool --token=[REDACTED:SECRET]");
+    expect(formatted).toContain("Running tool --token=[REDACTED:SECRET] --next-flag ok");
+    expect(formatted).toContain('"cmd":"tool --password [REDACTED:SECRET]"');
+    expect(formatted).toContain('{"cmd":"tool --password [REDACTED:SECRET]","status":"failed"}');
+    expect(formatted).toContain("Running tool --password [REDACTED:SECRET] --region eu");
+    expect(formatted).toContain("Running tool --password [REDACTED:SECRET] --after-mix");
+    expect(formatted).toContain("WARN: can't connect; tool --password [REDACTED:SECRET] --after-apos");
+    expect(formatted).toContain('{"cmd":"tool --password [REDACTED:SECRET] --region ap","code":1}');
+    expect(formatted).toContain('{"cmd":"tool --password [REDACTED:SECRET]","status":"ok"}');
+
+    // Linear-time (no ReDoS / quadratic backtracking) check on long adversarial inputs.
+    const perfLog = new TunnelDiagnosticLog({
+      maxTotalChars: 4000,
+      maxLineChars: 512,
+      maxPendingLineChars: 32_768,
+    });
+    const perfCollector = perfLog.createStreamCollector();
+    const longNonSensitiveFlag = `--${"a-".repeat(4000)}x`;
+    const longMixedSecret = `--password ${"a'b\"c\\ ".repeat(1500)}tail_end_marker --region ok`;
+    const t0 = performance.now();
+    perfCollector.push(`${longNonSensitiveFlag} safe_val\n`);
+    perfCollector.push(`${longMixedSecret}\n`);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(250);
+    const perfOut = perfLog.format();
+    expect(perfOut).not.toContain("tail_end_marker");
+    expect(perfOut).toContain("--password [REDACTED:SECRET] --region ok");
+  });
+
+  test("redacts CLI secret flag values stored as separate elements in JSON, single-quoted, and escaped argument arrays", async () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    collector.push('{"args":["--password","dummy,tail","--region","eu"]}\n');
+    collector.push("['--token', 'sec,ret', '--ok', '1']\n");
+    collector.push('{"args":["--password","esc_head,\\"quoted_inner\\",esc_tail","--region","eu"]}\n');
+    collector.push('{"args":["--password","arr_bs_end\\\\","--region","us"]}\n');
+    collector.push("['--password', 'sq_head,\\'sq_quoted\\',sq_tail', '--region', 'ap']\n");
+    collector.push('{"msg":"exec [\\"--password\\",\\"jesc_arr_pw,jesc_arr_tail\\",\\"--region\\",\\"eu\\"]"}\n');
+    collector.push(
+      '{"msg":"exec [\\"--password\\",\\"jesc_q_head,\\\\\\"jesc_q_inner\\\\\\",jesc_q_tail\\",\\"--region\\",\\"eu\\"]"}\n',
+    );
+    collector.push('args=[\\"--password\\", \\"top_esc_pw,top_esc_tail\\", \\"--region\\", \\"eu\\"]\n');
+    collector.push('{"msg":"exec [\'--password\', \'nested_sq_pw,nested_sq_tail\', \'--region\', \'eu\']"}\n');
+    collector.push("{'msg': 'exec [\"--password\", \"nested_dq_pw,nested_dq_tail\", \"--region\", \"eu\"]'}\n");
+    collector.push('{"args":["-p","short_arr_pw","--api-key","arr_key_val","--port","4173","--pid","999"]}\n');
+    collector.push('{"msg":"exec [\\"--password=eq_esc_pw,eq_esc_tail\\",\\"--region=eu\\"]"}\n');
+
+    const formatted = log.format();
+    const forbidden = [
+      "dummy,tail",
+      "dummy",
+      "sec,ret",
+      "esc_head",
+      "quoted_inner",
+      "esc_tail",
+      "arr_bs_end",
+      "sq_head",
+      "sq_quoted",
+      "sq_tail",
+      "jesc_arr_pw",
+      "jesc_arr_tail",
+      "jesc_q_head",
+      "jesc_q_inner",
+      "jesc_q_tail",
+      "top_esc_pw",
+      "top_esc_tail",
+      "nested_sq_pw",
+      "nested_sq_tail",
+      "nested_dq_pw",
+      "nested_dq_tail",
+      "short_arr_pw",
+      "arr_key_val",
+      "eq_esc_pw",
+      "eq_esc_tail",
+    ];
+    for (const secret of forbidden) {
+      expect(formatted).not.toContain(secret);
+    }
+
+    expect(formatted).toContain('{"args":["--password","[REDACTED:SECRET]","--region","eu"]}');
+    expect(formatted).toContain("['--token', '[REDACTED:SECRET]', '--ok', '1']");
+    expect(formatted).toContain('{"args":["--password","[REDACTED:SECRET]","--region","us"]}');
+    expect(formatted).toContain("['--password', '[REDACTED:SECRET]', '--region', 'ap']");
+    expect(formatted).toContain('{"msg":"exec [\\"--password\\",\\"[REDACTED:SECRET]\\",\\"--region\\",\\"eu\\"]"}');
+    expect(formatted).toContain('args=[\\"--password\\", \\"[REDACTED:SECRET]\\", \\"--region\\", \\"eu\\"]');
+    expect(formatted).toContain('{"msg":"exec [\'--password\', \'[REDACTED:SECRET]\', \'--region\', \'eu\']"}');
+    expect(formatted).toContain("{'msg': 'exec [\"--password\", \"[REDACTED:SECRET]\", \"--region\", \"eu\"]'}");
+    expect(formatted).toContain(
+      '{"args":["-p","[REDACTED:SECRET]","--api-key","[REDACTED:SECRET]","--port","4173","--pid","999"]}',
+    );
+    expect(formatted).toContain('--password=[REDACTED:SECRET]');
+    expect(formatted).toContain(',\\"--region=eu\\"]');
+
+    // End-to-end via CommandTunnelAdapter early exit.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write('{"args":["--password","dummy,tail","--region","eu"]}\n');
+          fake.stderr.write("['--token', 'sec,ret', '--ok', '1']\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-cmd-json-arg-array" });
+    } catch (caught) {
+      err = caught;
+    }
+    expect(err).toBeInstanceOf(Error);
+    const msg = (err as Error).message;
+    expect(msg).toContain('{"args":["--password","[REDACTED:SECRET]","--region","eu"]}');
+    expect(msg).toContain("['--token', '[REDACTED:SECRET]', '--ok', '1']");
+    expect(msg).not.toContain("dummy");
+    expect(msg).not.toContain("tail");
+    expect(msg).not.toContain("sec,ret");
+  });
+
+  test("preserves YAML secret continuation across nested indented PEM blocks and tracks PEM mode independently", async () => {
+    const beforePemSecret = "syn_yaml_before_pem_1111";
+    const indentedPemPrefix = "syn_indented_prefix_before_pem_2222";
+    const pemBody1 = "MIIEpAIBAAKCAQEA7syntheticNestedPemBodyLine1_3333";
+    const afterPemSecret1 = "syn_yaml_after_pem_line1_4444";
+    const afterPemSecret2 = "syn_yaml_after_pem_after_blank_5555";
+    const unindentedBodyInIndentedPem = "MIIEpAIBAAKCAQEA7syntheticUnindentedBodyInPem_6666";
+    const singleLinePemBody = "MIIEpAIBAAKCAQEA7syntheticSingleLinePemBody_7777";
+    const afterSingleLinePemSecret = "syn_yaml_after_single_line_pem_8888";
+    const standalonePemBody = "MIIEpAIBAAKCAQEA7syntheticStandalonePemBody_9999";
+
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 6000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    // 1. Indented PEM block nested inside `password: |` followed by indented secret lines and a blank line.
+    collector.push(
+      [
+        "password: |",
+        `  ${beforePemSecret}`,
+        `  ${indentedPemPrefix} -----BEGIN PRIVATE KEY-----`,
+        `  ${pemBody1}`,
+        "  -----END PRIVATE KEY-----",
+        `  ${afterPemSecret1}`,
+        "",
+        `  ${afterPemSecret2}`,
+        "service_host: visible-after-nested-pem.example.test",
+        "",
+      ].join("\n"),
+    );
+
+    // 2. Indented PEM BEGIN inside `password: |` followed by UNINDENTED key body and UNINDENTED END.
+    collector.push(
+      [
+        "password: |",
+        "  -----BEGIN PRIVATE KEY-----",
+        unindentedBodyInIndentedPem,
+        "-----END PRIVATE KEY-----",
+        "region: visible-after-unindented-pem-body",
+        "",
+      ].join("\n"),
+    );
+
+    // 3. Indented single-line PEM inside `secret: |` followed by more indented secret lines.
+    collector.push(
+      [
+        "secret: |",
+        `  -----BEGIN PRIVATE KEY-----${singleLinePemBody}-----END PRIVATE KEY-----`,
+        `  ${afterSingleLinePemSecret}`,
+        "mode: visible-after-single-line-pem",
+        "",
+      ].join("\n"),
+    );
+
+    // 4. Unindented PEM block immediately after `password: |` (ends continuation, enters normal PEM mode).
+    collector.push(
+      [
+        "password: |",
+        `  ${beforePemSecret}`,
+        "-----BEGIN RSA PRIVATE KEY-----",
+        standalonePemBody,
+        "-----END RSA PRIVATE KEY-----",
+        "status: visible-after-standalone-pem",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    const forbidden = [
+      beforePemSecret,
+      indentedPemPrefix,
+      pemBody1,
+      afterPemSecret1,
+      afterPemSecret2,
+      unindentedBodyInIndentedPem,
+      singleLinePemBody,
+      afterSingleLinePemSecret,
+      standalonePemBody,
+    ];
+    for (const secret of forbidden) {
+      expect(formatted).not.toContain(secret);
+    }
+
+    expect(formatted).toContain("[REDACTED:PRIVATE_KEY]");
+    expect(formatted).toContain("[REDACTED:SECRET]");
+    expect(formatted).toContain("service_host: visible-after-nested-pem.example.test");
+    expect(formatted).toContain("region: visible-after-unindented-pem-body");
+    expect(formatted).toContain("mode: visible-after-single-line-pem");
+    expect(formatted).toContain("status: visible-after-standalone-pem");
+
+    // End-to-end via CommandTunnelAdapter early exit.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write(
+            [
+              "password: |",
+              "  -----BEGIN PRIVATE KEY-----",
+              `  ${pemBody1}`,
+              "  -----END PRIVATE KEY-----",
+              `  ${afterPemSecret1}`,
+              "service_host: visible-e2e-after-nested-pem.example.test",
+              "",
+            ].join("\n"),
+          );
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-cmd-nested-pem-yaml" });
+    } catch (caught) {
+      err = caught;
+    }
+    expect(err).toBeInstanceOf(Error);
+    const msg = (err as Error).message;
+    expect(msg).not.toContain(pemBody1);
+    expect(msg).not.toContain(afterPemSecret1);
+    expect(msg).toContain("[REDACTED:PRIVATE_KEY]");
+    expect(msg).toContain("[REDACTED:SECRET]");
+    expect(msg).toContain("service_host: visible-e2e-after-nested-pem.example.test");
+  });
 });
 
 describe("CLI startup error shutdown-handler retention across consecutive teardown failures", () => {
