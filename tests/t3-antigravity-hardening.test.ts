@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  closeSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -10,6 +12,7 @@ import {
   symlinkSync,
   truncateSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
@@ -19,6 +22,7 @@ import { CodexCliAdapter } from "../src/adapters/codex.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import {
   computeByteFingerprint,
+  computeHistoryObservedFingerprint,
   JsonlFileTailer,
   SourceLostError,
 } from "../src/adapters/jsonl-tailer.ts";
@@ -11721,5 +11725,829 @@ describe("Antigravity transcript adapter hardening", () => {
       { id: "race-1", kind: "message", text: "Fresh valid item after rollback" },
     ]);
     expect(afterThrow.skipped).toBe(0);
+  });
+
+  test("Astra re-review 1: full-prefix SHA-256 fingerprint rejects same-inode session_meta rewrite past 4 KiB padding across Codex, generic retry checkpoints, and JsonlFileTailer", async () => {
+    const fixture = createFixture();
+    const rewritePrefixInPlace = (filePath: string, offset: number, replacement: string) => {
+      const fd = openSync(filePath, "r+");
+      try {
+        const buf = Buffer.from(replacement, "utf8");
+        writeSync(fd, buf, 0, buf.length, offset);
+      } finally {
+        closeSync(fd);
+      }
+    };
+
+    // 1. CodexCliAdapter: session_meta for /project/A followed by >5,000 bytes (and >70 KiB)
+    //    of unchanged padding, then /project/A is rewritten in-place to /project/B on the same
+    //    inode and a live tool call is appended. watch() must fail closed with SourceLostError
+    //    instead of emitting an event attached to /project/A.
+    for (const paddingBytes of [5_500, 70_000]) {
+      const codexFile = join(fixture, `codex-prefix-rewrite-${paddingBytes}.jsonl`);
+      const metaA = JSON.stringify({
+        timestamp: "2026-01-03T00:00:00.000Z",
+        type: "session_meta",
+        payload: { id: `codex-meta-${paddingBytes}`, cwd: "/project/A" },
+      });
+      const metaB = JSON.stringify({
+        timestamp: "2026-01-03T00:00:00.000Z",
+        type: "session_meta",
+        payload: { id: `codex-meta-${paddingBytes}`, cwd: "/project/B" },
+      });
+      expect(Buffer.byteLength(metaA, "utf8")).toBe(Buffer.byteLength(metaB, "utf8"));
+
+      const paddingLine = JSON.stringify({
+        timestamp: "2026-01-03T00:00:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "P".repeat(paddingBytes) }],
+        },
+      });
+      writeFileSync(codexFile, `${metaA}\n${paddingLine}\n`, "utf8");
+      const beforeStat = statSync(codexFile);
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: POLL_MS });
+      const desc = CodexCliAdapter.descriptorForFile(codexFile);
+      const history = await adapter.readHistory(desc);
+      expect(history).toHaveLength(1);
+      expect(history[0]?.context?.repoPath).toBe("/project/A");
+
+      // Rewrite /project/A -> /project/B at byte 0 on the exact same inode and append a tool call.
+      rewritePrefixInPlace(codexFile, 0, metaB);
+      const appendedToolCall = JSON.stringify({
+        timestamp: "2026-01-03T00:00:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "call-after-rewrite",
+          arguments: JSON.stringify({ cmd: "echo synthetic-check" }),
+        },
+      });
+      appendFileSync(codexFile, `${appendedToolCall}\n`, "utf8");
+      const afterStat = statSync(codexFile);
+      expect(afterStat.ino).toBe(beforeStat.ino);
+      expect(afterStat.dev).toBe(beforeStat.dev);
+
+      const live: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      await expect(
+        adapter.watch(
+          desc,
+          (ev) => live.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+      expect(live).toEqual([]);
+      expect(errors).toEqual([]);
+    }
+
+    // 2. CodexCliAdapter with incomplete trailing line: byte-0 rewrite must still fail closed
+    //    even when history ended on an incomplete trailing record.
+    {
+      const partialFile = join(fixture, "codex-partial-prefix-rewrite.jsonl");
+      const metaA = JSON.stringify({
+        timestamp: "2026-01-03T00:00:00.000Z",
+        type: "session_meta",
+        payload: { id: "codex-partial-meta", cwd: "/project/A" },
+      });
+      const metaB = JSON.stringify({
+        timestamp: "2026-01-03T00:00:00.000Z",
+        type: "session_meta",
+        payload: { id: "codex-partial-meta", cwd: "/project/B" },
+      });
+      const paddingLine = JSON.stringify({
+        timestamp: "2026-01-03T00:00:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Q".repeat(5_500) }],
+        },
+      });
+      const fullTrailing = JSON.stringify({
+        timestamp: "2026-01-03T00:00:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "call-partial",
+          arguments: JSON.stringify({ cmd: "pwd" }),
+        },
+      });
+      const splitAt = Math.floor(fullTrailing.length / 2);
+      writeFileSync(partialFile, `${metaA}\n${paddingLine}\n${fullTrailing.slice(0, splitAt)}`, "utf8");
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: POLL_MS });
+      const desc = CodexCliAdapter.descriptorForFile(partialFile);
+      const history = await adapter.readHistory(desc);
+      expect(history).toHaveLength(1);
+
+      rewritePrefixInPlace(partialFile, 0, metaB);
+      appendFileSync(partialFile, `${fullTrailing.slice(splitAt)}\n`, "utf8");
+
+      const live: RawAgentEvent[] = [];
+      await expect(adapter.watch(desc, (ev) => live.push(ev))).rejects.toThrow(SourceLostError);
+      expect(live).toEqual([]);
+    }
+
+    // 3. GenericJsonlAdapter retry checkpoint: carry full-prefix digest through retry checkpoints
+    //    so a byte-0 rewrite past >5,000 bytes of unchanged trailing content before retry fails closed.
+    {
+      const genericFile = join(fixture, "generic-retry-prefix-rewrite.jsonl");
+      const firstLineA = JSON.stringify({
+        id: "gen-1",
+        ts: 1_700_000_000_001,
+        kind: "message",
+        role: "assistant",
+        text: "Workspace /project/A initial record",
+      });
+      const firstLineB = JSON.stringify({
+        id: "gen-1",
+        ts: 1_700_000_000_001,
+        kind: "message",
+        role: "assistant",
+        text: "Workspace /project/B initial record",
+      });
+      expect(Buffer.byteLength(firstLineA, "utf8")).toBe(Buffer.byteLength(firstLineB, "utf8"));
+      const paddingLine = JSON.stringify({
+        id: "gen-pad",
+        ts: 1_700_000_000_002,
+        kind: "message",
+        role: "assistant",
+        text: "R".repeat(5_500),
+      });
+      writeFileSync(genericFile, `${firstLineA}\n${paddingLine}\n`, "utf8");
+
+      const adapter = new GenericJsonlAdapter({ filePath: genericFile, pollIntervalMs: POLL_MS });
+      const desc = GenericJsonlAdapter.descriptorForFile(genericFile);
+      expect(await adapter.readHistory(desc)).toHaveLength(2);
+
+      // Append a live line, fail during startup delivery so a retry checkpoint is captured.
+      appendFileSync(
+        genericFile,
+        `${JSON.stringify({ id: "gen-live-1", ts: 1_700_000_000_003, kind: "message", role: "assistant", text: "Live 1" })}\n`,
+        "utf8",
+      );
+      await expect(
+        adapter.watch(desc, () => {
+          throw new Error("Transient startup delivery failure");
+        }),
+      ).rejects.toThrow("Transient startup delivery failure");
+
+      // Rewrite byte 0 on the same inode before retrying watch() while trailing >5,000 bytes stay identical.
+      rewritePrefixInPlace(genericFile, 0, firstLineB);
+      appendFileSync(
+        genericFile,
+        `${JSON.stringify({ id: "gen-live-2", ts: 1_700_000_000_004, kind: "message", role: "assistant", text: "Live 2" })}\n`,
+        "utf8",
+      );
+
+      const retried: RawAgentEvent[] = [];
+      await expect(adapter.watch(desc, (ev) => retried.push(ev))).rejects.toThrow(SourceLostError);
+      expect(retried).toEqual([]);
+    }
+
+    // 4. Direct JsonlFileTailer + computeHistoryObservedFingerprint: hashes [0, raw.length) and
+    //    rejects byte-0 rewrite between construction and start() initial drain.
+    {
+      const tailerFile = join(fixture, "tailer-full-prefix-drain.jsonl");
+      const headerA = JSON.stringify({ cwd: "/project/A" });
+      const headerB = JSON.stringify({ cwd: "/project/B" });
+      const body = `${headerA}\n${JSON.stringify({ pad: "S".repeat(5_500) })}\n`;
+      const raw = Buffer.from(body, "utf8");
+      writeFileSync(tailerFile, raw);
+      const st = statSync(tailerFile);
+      const fp = computeHistoryObservedFingerprint(raw, raw.length);
+      expect(fp).toBeDefined();
+      expect(fp!.offset).toBe(0);
+      expect(fp!.length).toBe(raw.length);
+
+      const tailer = new JsonlFileTailer(tailerFile, {
+        startFrom: "end",
+        pollIntervalMs: POLL_MS,
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: raw.length,
+        observedByteLength: raw.length,
+        observedFingerprint: fp,
+      });
+
+      // Rewrite byte 0 in place and append a new live record before start() drains.
+      rewritePrefixInPlace(tailerFile, 0, headerB);
+      appendFileSync(tailerFile, `${JSON.stringify({ live: "after-byte0-rewrite" })}\n`, "utf8");
+
+      const lines: string[] = [];
+      const errors: Error[] = [];
+      const stop = tailer.start(
+        (line) => lines.push(line),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(lines).toEqual([]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toBeInstanceOf(SourceLostError);
+      } finally {
+        stop();
+      }
+    }
+  });
+
+  test("Astra re-review 2: T3ThreadAdapter.readHistory/readDelta and reduceT3ThreadPage never replace a completed answer with an older running or completed revision", async () => {
+    const t1 = "2026-01-01T00:00:00.000Z";
+    const t2 = "2026-01-02T00:00:00.000Z";
+    const thread = { threadId: "synthetic-pull-completed-then-older-running" };
+
+    // 1. T3ThreadAdapter.readHistory() receives one page with a completed message followed by
+    //    an older running revision of the same ID and position (plus undated and older-completed cases).
+    const seenAfterPositions: number[] = [];
+    let poll = 0;
+    const fetcher: T3ThreadFetcher = async (req) => {
+      poll += 1;
+      seenAfterPositions.push(req.afterPosition ?? -1);
+      if (poll === 1) {
+        return {
+          thread,
+          items: [
+            threadItem(5, {
+              itemId: "pull-race-1",
+              type: "assistant_message",
+              status: "completed",
+              text: "Final completed answer",
+              updatedAt: t2,
+            }),
+            threadItem(5, {
+              itemId: "pull-race-1",
+              type: "assistant_message",
+              status: "running",
+              text: "Older running draft",
+              updatedAt: t1,
+            }),
+            threadItem(6, {
+              itemId: "pull-race-undated",
+              type: "assistant_message",
+              status: "completed",
+              text: "Undated final answer",
+              updatedAt: undefined,
+            }),
+            threadItem(6, {
+              itemId: "pull-race-undated",
+              type: "assistant_message",
+              status: "running",
+              text: "Undated older draft",
+              updatedAt: undefined,
+            }),
+            threadItem(7, {
+              itemId: "pull-race-completed-order",
+              type: "assistant_message",
+              status: "completed",
+              text: "Newer completed answer",
+              updatedAt: t2,
+            }),
+            threadItem(7, {
+              itemId: "pull-race-completed-order",
+              type: "assistant_message",
+              status: "completed",
+              text: "Older completed answer",
+              updatedAt: t1,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 7,
+        };
+      }
+      if (poll === 2) {
+        // Subsequent poll tries to replay an older running revision for pos 5 plus a brand-new item at pos 8.
+        return {
+          thread,
+          items: [
+            threadItem(5, {
+              itemId: "pull-race-1",
+              type: "assistant_message",
+              status: "running",
+              text: "Late stale running replay",
+              updatedAt: t1,
+            }),
+            threadItem(8, {
+              itemId: "pull-next-8",
+              type: "assistant_message",
+              status: "completed",
+              text: "Follow-up message",
+              updatedAt: t2,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 8,
+        };
+      }
+      return {
+        thread,
+        items: [],
+        hasMore: false,
+        nextPosition: null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: thread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toMatchObject([
+      { id: "pull-race-1", kind: "message", text: "Final completed answer" },
+      { id: "pull-race-undated", kind: "message", text: "Undated final answer" },
+      { id: "pull-race-completed-order", kind: "message", text: "Newer completed answer" },
+    ]);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => poll >= 3 && live.some((ev) => ev.id === "pull-next-8"), 2000);
+      expect(errors).toEqual([]);
+      // Poll 1: -1 -> Poll 2: 7 (advanced past pos 5..7!) -> Poll 3: 8 (never rewound by late stale replay!)
+      expect(seenAfterPositions.slice(0, 3)).toEqual([-1, 7, 8]);
+      expect(live).toMatchObject([
+        { id: "pull-next-8", kind: "message", text: "Follow-up message" },
+      ]);
+    } finally {
+      stop();
+    }
+
+    // 2. reduceT3ThreadPage: same single-page completed followed by older running revision.
+    const reduced = reduceT3ThreadPage(
+      {
+        thread,
+        items: [
+          threadItem(5, {
+            itemId: "reduce-race-1",
+            type: "assistant_message",
+            status: "completed",
+            text: "Final completed answer",
+            updatedAt: t2,
+          }),
+          threadItem(5, {
+            itemId: "reduce-race-1",
+            type: "assistant_message",
+            status: "running",
+            text: "Older running draft",
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 5,
+      },
+      undefined,
+      { threadId: thread.threadId },
+    );
+    expect(reduced.updates.map((u) => u.event)).toMatchObject([
+      { id: "reduce-race-1", kind: "message", text: "Final completed answer" },
+    ]);
+    expect(reduced.skipped).toBe(1);
+    expect(reduced.nextCursor.afterPosition).toBe(5);
+    expect(reduced.nextCursor.mutablePositions).toBeUndefined();
+  });
+
+  test("Astra re-review 3: undated completion preserves highest known revision timestamp across push ingest and pull mode", async () => {
+    const jan1 = "2026-01-01T00:00:00.000Z";
+    const jan3 = "2026-01-03T00:00:00.000Z";
+    const jan4 = "2026-01-04T00:00:00.000Z";
+
+    // 1. T3IngestState multi-page: running Jan 3 -> undated completion -> stale Jan 1 completion.
+    const ingest = new T3IngestState();
+    const thread = { threadId: "synthetic-undated-completion-preserves-ts" };
+    const p1 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(10, {
+            itemId: "msg-ts-preserve",
+            type: "assistant_message",
+            status: "running",
+            text: "Running draft Jan 3",
+            updatedAt: jan3,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p1.updates).toMatchObject([{ id: "msg-ts-preserve", text: "Running draft Jan 3" }]);
+    expect(p1.nextAfterPosition).toBe(9);
+
+    const p2 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(10, {
+            itemId: "msg-ts-preserve",
+            type: "assistant_message",
+            status: "completed",
+            text: "Undated completion",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p2.updates).toMatchObject([{ id: "msg-ts-preserve", text: "Undated completion" }]);
+    expect(p2.nextAfterPosition).toBe(10);
+
+    const p3 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(10, {
+            itemId: "msg-ts-preserve",
+            type: "assistant_message",
+            status: "completed",
+            text: "Stale completion Jan 1",
+            updatedAt: jan1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p3.updates).toEqual([]);
+    expect(p3.skipped).toBe(1);
+    expect(p3.nextAfterPosition).toBe(10);
+
+    // Control: a strictly newer Jan 4 completion is still accepted.
+    const p4 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(10, {
+            itemId: "msg-ts-preserve",
+            type: "assistant_message",
+            status: "completed",
+            text: "Newer completion Jan 4",
+            updatedAt: jan4,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p4.updates).toMatchObject([{ id: "msg-ts-preserve", text: "Newer completion Jan 4" }]);
+    expect(p4.skipped).toBe(0);
+
+    // 2. Same 3-item sequence in a SINGLE push page: Jan 1 stale completion is rejected in-page
+    //    AND a follow-up page with another stale Jan 1 completion is also rejected.
+    const singleThread = { threadId: "synthetic-undated-completion-single-page" };
+    const single = ingest.ingestPage(
+      {
+        thread: singleThread,
+        items: [
+          threadItem(10, {
+            itemId: "msg-single",
+            type: "assistant_message",
+            status: "running",
+            text: "Running Jan 3",
+            updatedAt: jan3,
+          }),
+          threadItem(10, {
+            itemId: "msg-single",
+            type: "assistant_message",
+            status: "completed",
+            text: "Undated final",
+            createdAt: undefined,
+            updatedAt: undefined,
+          }),
+          threadItem(10, {
+            itemId: "msg-single",
+            type: "assistant_message",
+            status: "completed",
+            text: "Stale Jan 1 final",
+            updatedAt: jan1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: singleThread.threadId },
+    );
+    expect(single.updates).toMatchObject([
+      { id: "msg-single", text: "Running Jan 3" },
+      { id: "msg-single", text: "Undated final" },
+    ]);
+    expect(single.skipped).toBe(1);
+
+    const singleFollowUpStale = ingest.ingestPage(
+      {
+        thread: singleThread,
+        items: [
+          threadItem(10, {
+            itemId: "msg-single",
+            type: "assistant_message",
+            status: "completed",
+            text: "Another stale Jan 1 final",
+            updatedAt: jan1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 10,
+      },
+      { threadId: singleThread.threadId },
+    );
+    expect(singleFollowUpStale.updates).toEqual([]);
+    expect(singleFollowUpStale.skipped).toBe(1);
+
+    // 3. Pull mode (T3ThreadAdapter): same sequence rejects stale Jan 1 completion.
+    const pullThread = { threadId: "synthetic-pull-undated-ts-preserve" };
+    let pollCount = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: pullThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return {
+            thread: pullThread,
+            items: [
+              threadItem(10, {
+                itemId: "pull-msg-ts",
+                type: "assistant_message",
+                status: "running",
+                text: "Pull running Jan 3",
+                updatedAt: jan3,
+              }),
+              threadItem(10, {
+                itemId: "pull-msg-ts",
+                type: "assistant_message",
+                status: "completed",
+                text: "Pull undated completion",
+                createdAt: undefined,
+                updatedAt: undefined,
+              }),
+              threadItem(10, {
+                itemId: "pull-msg-ts",
+                type: "assistant_message",
+                status: "completed",
+                text: "Pull stale Jan 1",
+                updatedAt: jan1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 10,
+          };
+        }
+        if (pollCount === 2) {
+          return {
+            thread: pullThread,
+            items: [
+              threadItem(10, {
+                itemId: "pull-msg-ts",
+                type: "assistant_message",
+                status: "completed",
+                text: "Pull later stale Jan 1",
+                updatedAt: jan1,
+              }),
+              threadItem(11, {
+                itemId: "pull-done-11",
+                type: "assistant_message",
+                status: "completed",
+                text: "Sentinel after stale",
+                updatedAt: jan4,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 11,
+          };
+        }
+        return { thread: pullThread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const pullHist = await adapter.readHistory(session!);
+    expect(pullHist).toMatchObject([{ id: "pull-msg-ts", text: "Pull undated completion" }]);
+
+    const pullLive: RawAgentEvent[] = [];
+    const stop = await adapter.watch(session!, (ev) => pullLive.push(ev));
+    try {
+      await until(() => pollCount >= 3 && pullLive.some((ev) => ev.id === "pull-done-11"), 2000);
+      expect(pullLive).toMatchObject([{ id: "pull-done-11", text: "Sentinel after stale" }]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra re-review 4: 5,001st running item retains stale-revision protection across push ingest and reducer, and budget exhaustion rejects atomically", () => {
+    const jan1 = "2026-01-01T00:00:00.000Z";
+    const jan3 = "2026-01-03T00:00:00.000Z";
+    const jan4 = "2026-01-04T00:00:00.000Z";
+    const totalRunning = MAX_TRACKED_ITEMS_PER_THREAD + 1; // 5,001 items at positions 0..5000
+
+    const runningItems: T3ThreadItem[] = Array.from({ length: totalRunning }, (_, pos) =>
+      threadItem(pos, {
+        itemId: `overflow-ts-${pos}`,
+        type: "assistant_message",
+        status: "running",
+        text: `Running Jan 3 #${pos}`,
+        updatedAt: jan3,
+      }),
+    );
+    const completedFirst5000 = runningItems
+      .slice(0, MAX_TRACKED_ITEMS_PER_THREAD)
+      .map((item) => ({
+        ...item,
+        status: "completed",
+        text: `Completed Jan 4 #${item.position}`,
+        updatedAt: jan4,
+      }));
+    const stale5000 = {
+      ...runningItems[MAX_TRACKED_ITEMS_PER_THREAD]!,
+      status: "completed",
+      text: "Stale Jan 1 completion for 5000",
+      updatedAt: jan1,
+    };
+    const valid5000 = {
+      ...runningItems[MAX_TRACKED_ITEMS_PER_THREAD]!,
+      status: "completed",
+      text: "Valid Jan 4 completion for 5000",
+      updatedAt: jan4,
+    };
+
+    // 1. T3IngestState: position 5000's stale Jan 1 completion is rejected and cursor stays pinned at 4999.
+    const ingest = new T3IngestState();
+    const thread = { threadId: "synthetic-5001-stale-protection" };
+    const page1 = ingest.ingestPage(
+      {
+        thread,
+        items: runningItems,
+        hasMore: false,
+        nextPosition: MAX_TRACKED_ITEMS_PER_THREAD,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page1.updates).toHaveLength(totalRunning);
+    expect(page1.nextAfterPosition).toBe(-1);
+
+    const page2 = ingest.ingestPage(
+      {
+        thread,
+        items: [...completedFirst5000, stale5000],
+        hasMore: false,
+        nextPosition: MAX_TRACKED_ITEMS_PER_THREAD,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page2.updates).toHaveLength(MAX_TRACKED_ITEMS_PER_THREAD);
+    expect(page2.updates.some((ev) => ev.id === `overflow-ts-${MAX_TRACKED_ITEMS_PER_THREAD}`)).toBe(false);
+    expect(page2.skipped).toBe(1);
+    expect(page2.nextAfterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD - 1);
+
+    // Valid Jan 4 completion for position 5000 succeeds and advances cursor to 5000.
+    const page3 = ingest.ingestPage(
+      {
+        thread,
+        items: [valid5000],
+        hasMore: false,
+        nextPosition: MAX_TRACKED_ITEMS_PER_THREAD,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(page3.updates).toMatchObject([
+      { id: `overflow-ts-${MAX_TRACKED_ITEMS_PER_THREAD}`, text: "Valid Jan 4 completion for 5000" },
+    ]);
+    expect(page3.skipped).toBe(0);
+    expect(page3.nextAfterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD);
+
+    // 2. reduceT3ThreadPage: same 5,001-item stale protection.
+    const r1 = reduceT3ThreadPage(
+      { items: runningItems, hasMore: false, nextPosition: MAX_TRACKED_ITEMS_PER_THREAD },
+      undefined,
+      { threadId: "synthetic-5001-reduce-stale" },
+    );
+    expect(r1.nextCursor.afterPosition).toBe(-1);
+    const r2 = reduceT3ThreadPage(
+      {
+        items: [...completedFirst5000, stale5000],
+        hasMore: false,
+        nextPosition: MAX_TRACKED_ITEMS_PER_THREAD,
+      },
+      r1.nextCursor,
+      { threadId: "synthetic-5001-reduce-stale" },
+    );
+    expect(r2.updates).toHaveLength(MAX_TRACKED_ITEMS_PER_THREAD);
+    expect(r2.updates.some((u) => u.event.id === `overflow-ts-${MAX_TRACKED_ITEMS_PER_THREAD}`)).toBe(false);
+    expect(r2.skipped).toBe(1);
+    expect(r2.nextCursor.afterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD - 1);
+    const r3 = reduceT3ThreadPage(
+      { items: [valid5000], hasMore: false, nextPosition: MAX_TRACKED_ITEMS_PER_THREAD },
+      r2.nextCursor,
+      { threadId: "synthetic-5001-reduce-stale" },
+    );
+    expect(r3.updates.map((u) => u.event)).toMatchObject([
+      { id: `overflow-ts-${MAX_TRACKED_ITEMS_PER_THREAD}`, text: "Valid Jan 4 completion for 5000" },
+    ]);
+    expect(r3.nextCursor.afterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD);
+
+    // 3. Budget exhaustion (> MAX_REPLAY_WINDOW_REVISIONS unresolved items) rejects atomically
+    //    without mutating committed thread state or advancing the cursor.
+    const capIngest = new T3IngestState();
+    const capThread = { threadId: "synthetic-unresolved-budget-atomic" };
+    const init = capIngest.ingestPage(
+      {
+        thread: capThread,
+        items: [
+          threadItem(0, {
+            itemId: "cap-0",
+            type: "assistant_message",
+            status: "running",
+            text: "Initial running Jan 3",
+            updatedAt: jan3,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 0,
+      },
+      { threadId: capThread.threadId },
+    );
+    expect(init.nextAfterPosition).toBe(-1);
+
+    const tooManyRunning: T3ThreadItem[] = Array.from(
+      { length: MAX_REPLAY_WINDOW_REVISIONS },
+      (_, idx) =>
+        threadItem(idx + 1, {
+          itemId: `cap-over-${idx + 1}`,
+          type: "assistant_message",
+          status: "running",
+          text: `Over budget #${idx + 1}`,
+          updatedAt: jan3,
+        }),
+    );
+    expect(() =>
+      capIngest.ingestPage(
+        {
+          thread: capThread,
+          items: tooManyRunning,
+          hasMore: false,
+          nextPosition: MAX_REPLAY_WINDOW_REVISIONS,
+        },
+        { threadId: capThread.threadId },
+      ),
+    ).toThrow(/exceeded maximum tracked revisions/);
+
+    // Committed state from init is completely intact: stale Jan 1 completion for cap-0 is still rejected,
+    // and valid Jan 4 completion advances cursor cleanly to 0 (not polluted by rejected page).
+    const afterRejectStale = capIngest.ingestPage(
+      {
+        thread: capThread,
+        items: [
+          threadItem(0, {
+            itemId: "cap-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "Stale Jan 1 after reject",
+            updatedAt: jan1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 0,
+      },
+      { threadId: capThread.threadId },
+    );
+    expect(afterRejectStale.updates).toEqual([]);
+    expect(afterRejectStale.skipped).toBe(1);
+    expect(afterRejectStale.nextAfterPosition).toBe(-1);
+
+    const afterRejectValid = capIngest.ingestPage(
+      {
+        thread: capThread,
+        items: [
+          threadItem(0, {
+            itemId: "cap-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "Valid Jan 4 after reject",
+            updatedAt: jan4,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 0,
+      },
+      { threadId: capThread.threadId },
+    );
+    expect(afterRejectValid.updates).toMatchObject([
+      { id: "cap-0", text: "Valid Jan 4 after reject" },
+    ]);
+    expect(afterRejectValid.nextAfterPosition).toBe(0);
   });
 });

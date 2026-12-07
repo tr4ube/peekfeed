@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -130,10 +130,11 @@ export interface ObservedByteFingerprint {
   sha256: string;
 }
 
-const COMPLETE_TAIL_FINGERPRINT_BYTES = 4096;
+const HASH_CHUNK_BYTES = 64 * 1024;
 
 /**
  * Computes a SHA-256 fingerprint for the exact byte range `[offset, offset + length)`.
+ * Updates the hash in bounded 64 KiB chunks.
  */
 export function computeByteFingerprint(
   raw: Buffer,
@@ -143,39 +144,45 @@ export function computeByteFingerprint(
   if (offset < 0 || length <= 0 || offset + length > raw.length) {
     return undefined;
   }
+  const hash = createHash("sha256");
+  let pos = offset;
+  const end = offset + length;
+  while (pos < end) {
+    const chunkEnd = Math.min(end, pos + HASH_CHUNK_BYTES);
+    hash.update(raw.subarray(pos, chunkEnd));
+    pos = chunkEnd;
+  }
   return {
     offset,
     length,
-    sha256: createHash("sha256").update(raw.subarray(offset, offset + length)).digest("hex"),
+    sha256: hash.digest("hex"),
   };
 }
 
 /**
  * Computes an observed byte fingerprint for a history-to-live handoff.
- * When `handoffOffset < raw.length` (incomplete trailing bytes), fingerprints the exact
- * trailing byte range `[handoffOffset, raw.length)`. Otherwise fingerprints up to the
- * last 4 KiB of the observed history so an in-place same-inode rewrite fails closed.
+ * Fingerprints the full consumed prefix `[0, raw.length)` — including any observed
+ * incomplete trailing record bytes — so an in-place same-inode rewrite anywhere in
+ * the prefix (such as rewriting initial session metadata) fails closed.
  */
 export function computeHistoryObservedFingerprint(
   raw: Buffer,
-  handoffOffset: number,
+  _handoffOffset = raw.length,
 ): ObservedByteFingerprint | undefined {
   if (raw.length === 0) {
     return undefined;
   }
-  if (handoffOffset >= 0 && handoffOffset < raw.length) {
-    return computeByteFingerprint(raw, handoffOffset, raw.length - handoffOffset);
-  }
-  const tailLength = Math.min(raw.length, COMPLETE_TAIL_FINGERPRINT_BYTES);
-  return computeByteFingerprint(raw, raw.length - tailLength, tailLength);
+  return computeByteFingerprint(raw, 0, raw.length);
 }
 
-function hashFdRange(fd: number, offset: number, length: number): string | null {
-  if (offset < 0 || length <= 0) {
-    return null;
+function feedFdRangeToHash(fd: number, hash: Hash, offset: number, length: number): boolean {
+  if (offset < 0 || length < 0) {
+    return false;
   }
-  const hash = createHash("sha256");
-  const chunkSize = Math.min(length, 64 * 1024);
+  if (length === 0) {
+    return true;
+  }
+  const chunkSize = Math.min(length, HASH_CHUNK_BYTES);
   const buf = Buffer.allocUnsafe(chunkSize);
   let remaining = length;
   let pos = offset;
@@ -183,11 +190,22 @@ function hashFdRange(fd: number, offset: number, length: number): string | null 
     const toRead = Math.min(remaining, chunkSize);
     const n = readSync(fd, buf, 0, toRead, pos);
     if (n <= 0) {
-      return null;
+      return false;
     }
     hash.update(buf.subarray(0, n));
     pos += n;
     remaining -= n;
+  }
+  return true;
+}
+
+function hashFdRange(fd: number, offset: number, length: number): string | null {
+  if (offset < 0 || length <= 0) {
+    return null;
+  }
+  const hash = createHash("sha256");
+  if (!feedFdRangeToHash(fd, hash, offset, length)) {
+    return null;
   }
   return hash.digest("hex");
 }
@@ -227,6 +245,8 @@ export class JsonlFileTailer {
   private offset = 0;
   private observedSize: number;
   private pendingFingerprintCheck: boolean;
+  private prefixHash?: Hash;
+  private prefixHashedBytes = 0;
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private fd?: number;
@@ -301,30 +321,33 @@ export class JsonlFileTailer {
   }
 
   /**
-   * Returns a cryptographic fingerprint for the currently buffered incomplete trailing bytes,
-   * or (when no incomplete bytes are buffered) up to the last 4 KiB read from the open fd.
+   * Returns a cryptographic fingerprint for the full observed prefix `[0, offset)`
+   * (including any buffered incomplete trailing bytes).
    * Call before `stop()` when capturing a retry checkpoint.
    */
   getTrailingFingerprint(): ObservedByteFingerprint | undefined {
-    if (this.pendingBytes > 0) {
-      const offset = Math.max(0, this.offset - this.pendingBytes);
-      const hash = createHash("sha256");
-      for (const chunk of this.pendingChunks) {
-        hash.update(chunk);
-      }
+    if (this.prefixHash !== undefined && this.prefixHashedBytes > 0) {
       return {
-        offset,
-        length: this.pendingBytes,
-        sha256: hash.digest("hex"),
+        offset: 0,
+        length: this.prefixHashedBytes,
+        sha256: this.prefixHash.copy().digest("hex"),
       };
     }
     if (this.fd !== undefined && this.offset > 0) {
-      const tailLength = Math.min(this.offset, COMPLETE_TAIL_FINGERPRINT_BYTES);
-      const offset = this.offset - tailLength;
+      const committedLen = Math.max(0, this.offset - this.pendingBytes);
       try {
-        const sha256 = hashFdRange(this.fd, offset, tailLength);
-        if (sha256 !== null) {
-          return { offset, length: tailLength, sha256 };
+        const hash = createHash("sha256");
+        if (committedLen === 0 || feedFdRangeToHash(this.fd, hash, 0, committedLen)) {
+          for (const chunk of this.pendingChunks) {
+            hash.update(chunk);
+          }
+          this.prefixHash = hash;
+          this.prefixHashedBytes = this.offset;
+          return {
+            offset: 0,
+            length: this.offset,
+            sha256: hash.copy().digest("hex"),
+          };
         }
       } catch {
         // Fall through to any previously verified fingerprint.
@@ -333,7 +356,7 @@ export class JsonlFileTailer {
     return this.observedFingerprint;
   }
 
-  private verifyObservedFingerprintOnFd(fd: number, fdSize: number): void {
+  private verifyObservedFingerprintOnFd(fd: number, fdSize: number, upToOffset?: number): void {
     const fp = this.observedFingerprint;
     if (fp === undefined) {
       return;
@@ -343,6 +366,26 @@ export class JsonlFileTailer {
     }
     if (fdSize < fp.offset + fp.length) {
       throw new SourceLostError("Source file shrunk before live tailing started");
+    }
+    if (fp.offset === 0) {
+      const hash = createHash("sha256");
+      if (!feedFdRangeToHash(fd, hash, 0, fp.length)) {
+        throw new SourceLostError("Source file content changed before live tailing started");
+      }
+      if (hash.copy().digest("hex") !== fp.sha256) {
+        throw new SourceLostError("Source file content changed before live tailing started");
+      }
+      if (upToOffset !== undefined && upToOffset > fp.length) {
+        if (!feedFdRangeToHash(fd, hash, fp.length, upToOffset - fp.length)) {
+          throw new SourceLostError("Source file shrunk before live tailing started");
+        }
+        this.prefixHash = hash;
+        this.prefixHashedBytes = upToOffset;
+      } else {
+        this.prefixHash = hash;
+        this.prefixHashedBytes = fp.length;
+      }
+      return;
     }
     const actualHash = hashFdRange(fd, fp.offset, fp.length);
     if (actualHash !== fp.sha256) {
@@ -385,7 +428,11 @@ export class JsonlFileTailer {
       if (this.failOnShrink && fdStat.size < this.observedSize) {
         throw new SourceLostError("Source file shrunk before live tailing started");
       }
-      this.verifyObservedFingerprintOnFd(fd, fdStat.size);
+      this.verifyObservedFingerprintOnFd(fd, fdStat.size, nextOffset);
+      if (this.observedFingerprint === undefined && nextOffset === 0) {
+        this.prefixHash = createHash("sha256");
+        this.prefixHashedBytes = 0;
+      }
       this.pinnedDev = fdStat.dev;
       this.pinnedIno = fdStat.ino;
       this.fd = fd;
@@ -471,16 +518,18 @@ export class JsonlFileTailer {
           this.observedSize = fdStat.size;
           this.pendingChunks = [];
           this.pendingBytes = 0;
+          this.prefixHash = createHash("sha256");
+          this.prefixHashedBytes = 0;
         } else if (fdStat.size > this.observedSize) {
           this.observedSize = fdStat.size;
         }
         if (
           this.pendingFingerprintCheck &&
           this.observedFingerprint !== undefined &&
-          (fdStat.size === this.offset || this.observedFingerprint.offset < this.offset)
+          fdStat.size === this.offset
         ) {
           try {
-            this.verifyObservedFingerprintOnFd(this.fd!, fdStat.size);
+            this.verifyObservedFingerprintOnFd(this.fd!, fdStat.size, this.offset);
           } catch (err) {
             if (err instanceof SourceLostError) {
               failLost(err.message);
@@ -509,13 +558,18 @@ export class JsonlFileTailer {
         }
         if (this.pendingFingerprintCheck && this.observedFingerprint !== undefined) {
           const fp = this.observedFingerprint;
-          const relStart = fp.offset - this.offset;
-          const relEnd = relStart + fp.length;
-          if (relStart < 0) {
+          if (fp.offset < 0 || fp.length <= 0) {
+            failLost("Source file observed fingerprint is invalid");
+            return;
+          }
+          const fpStart = fp.offset;
+          const fpEnd = fp.offset + fp.length;
+          if (fpEnd <= this.offset) {
             try {
               this.verifyObservedFingerprintOnFd(
                 this.fd!,
                 Math.max(fdStat.size, this.offset + bytesRead),
+                this.offset,
               );
             } catch (err) {
               if (err instanceof SourceLostError) {
@@ -524,10 +578,13 @@ export class JsonlFileTailer {
               }
               throw err;
             }
-          } else if (relEnd > bytesRead) {
-            failLost("Source file shrunk or changed before live tailing started");
-            return;
-          } else {
+          } else if (fpStart >= this.offset) {
+            const relStart = fpStart - this.offset;
+            const relEnd = fpEnd - this.offset;
+            if (relEnd > bytesRead) {
+              failLost("Source file shrunk or changed before live tailing started");
+              return;
+            }
             const actualHash = createHash("sha256")
               .update(buffer.subarray(relStart, relEnd))
               .digest("hex");
@@ -535,8 +592,39 @@ export class JsonlFileTailer {
               failLost("Source file content changed before live tailing started");
               return;
             }
+            if (this.offset === 0) {
+              this.prefixHash = createHash("sha256");
+              this.prefixHashedBytes = 0;
+            }
+          } else {
+            const overlapBytes = fpEnd - this.offset;
+            if (overlapBytes > bytesRead) {
+              failLost("Source file shrunk or changed before live tailing started");
+              return;
+            }
+            const hash = createHash("sha256");
+            if (!feedFdRangeToHash(this.fd!, hash, fpStart, this.offset - fpStart)) {
+              failLost("Source file shrunk or changed before live tailing started");
+              return;
+            }
+            hash.update(buffer.subarray(0, overlapBytes));
+            if (hash.copy().digest("hex") !== fp.sha256) {
+              failLost("Source file content changed before live tailing started");
+              return;
+            }
+            if (fpStart === 0) {
+              if (bytesRead > overlapBytes) {
+                hash.update(buffer.subarray(overlapBytes, bytesRead));
+              }
+              this.prefixHash = hash;
+              this.prefixHashedBytes = this.offset + bytesRead;
+            }
           }
           this.pendingFingerprintCheck = false;
+        }
+        if (this.prefixHash !== undefined && this.prefixHashedBytes === this.offset) {
+          this.prefixHash.update(buffer.subarray(0, bytesRead));
+          this.prefixHashedBytes += bytesRead;
         }
         this.offset += bytesRead;
         if (this.offset > this.observedSize) {
@@ -627,6 +715,8 @@ export class JsonlFileTailer {
     this.stopped = true;
     this.pendingChunks = [];
     this.pendingBytes = 0;
+    this.prefixHash = undefined;
+    this.prefixHashedBytes = 0;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;
