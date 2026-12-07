@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
   fchmodSync,
@@ -40,12 +39,12 @@ function currentUid(): number | undefined {
   return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
-function assertNoSymlinkAncestors(dirPath: string): void {
+function assertNoSymlinkAncestors(dirPath: string, lstatFn: typeof lstatSync = lstatSync): void {
   let current = resolve(dirPath);
   while (true) {
     let st: Stats | undefined;
     try {
-      st = lstatSync(current);
+      st = lstatFn(current);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "ENOENT") {
@@ -65,19 +64,35 @@ function assertNoSymlinkAncestors(dirPath: string): void {
   }
 }
 
-function ensurePrivateDirNoSymlink(dirPath: string): Stats {
+export interface PrivateDirFsOps {
+  lstatSync?: typeof lstatSync;
+  mkdirSync?: typeof mkdirSync;
+  openSync?: typeof openSync;
+  fstatSync?: typeof fstatSync;
+  fchmodSync?: typeof fchmodSync;
+  closeSync?: typeof closeSync;
+}
+
+export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps): Stats {
+  const fsLstat = ops?.lstatSync ?? lstatSync;
+  const fsMkdir = ops?.mkdirSync ?? mkdirSync;
+  const fsOpen = ops?.openSync ?? openSync;
+  const fsFstat = ops?.fstatSync ?? fstatSync;
+  const fsFchmod = ops?.fchmodSync ?? fchmodSync;
+  const fsClose = ops?.closeSync ?? closeSync;
+
   const abs = resolve(dirPath);
-  assertNoSymlinkAncestors(abs);
+  assertNoSymlinkAncestors(abs, fsLstat);
   const parent = dirname(abs);
   if (parent !== abs) {
     let parentStat: Stats | undefined;
     try {
-      parentStat = lstatSync(parent);
+      parentStat = fsLstat(parent);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
     }
     if (!parentStat) {
-      ensurePrivateDirNoSymlink(parent);
+      ensurePrivateDirNoSymlink(parent, ops);
     } else if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
       throw new Error(`Refusing symlinked or non-directory control parent: ${parent}`);
     }
@@ -85,17 +100,17 @@ function ensurePrivateDirNoSymlink(dirPath: string): Stats {
 
   let stat: Stats | undefined;
   try {
-    stat = lstatSync(abs);
+    stat = fsLstat(abs);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
   if (!stat) {
     try {
-      mkdirSync(abs, { mode: 0o700 });
+      fsMkdir(abs, { mode: 0o700 });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
     }
-    stat = lstatSync(abs);
+    stat = fsLstat(abs);
   }
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error(`Control directory must be a non-symlink directory: ${abs}`);
@@ -104,14 +119,61 @@ function ensurePrivateDirNoSymlink(dirPath: string): Stats {
   if (uid !== undefined && stat.uid !== uid) {
     throw new Error(`Control directory owner mismatch: ${abs}`);
   }
-  if ((stat.mode & 0o777) !== 0o700) {
-    chmodSync(abs, 0o700);
-    stat = lstatSync(abs);
-    if (stat.isSymbolicLink() || !stat.isDirectory() || (stat.mode & 0o777) !== 0o700) {
-      throw new Error(`Control directory requires mode 0700: ${abs}`);
-    }
+
+  if (process.platform === "win32") {
+    // Windows does not support POSIX O_DIRECTORY/O_NOFOLLOW directory fds or fchmodSync.
+    return stat;
   }
-  return stat;
+
+  const openFlags =
+    constants.O_RDONLY |
+    (constants.O_NONBLOCK ?? 0) |
+    (constants.O_DIRECTORY ?? 0) |
+    (constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = fsOpen(abs, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "ENOTDIR" || code === "EMLINK") {
+      throw new Error(`Control directory must be a non-symlink directory: ${abs}`);
+    }
+    throw err;
+  }
+
+  try {
+    let fdStat = fsFstat(fd);
+    if (!fdStat.isDirectory()) {
+      throw new Error(`Control directory must be a non-symlink directory: ${abs}`);
+    }
+    if (uid !== undefined && fdStat.uid !== uid) {
+      throw new Error(`Control directory owner mismatch: ${abs}`);
+    }
+    if (fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) {
+      throw new Error(`Control directory changed during verification: ${abs}`);
+    }
+    if ((fdStat.mode & 0o777) !== 0o700) {
+      fsFchmod(fd, 0o700);
+      fdStat = fsFstat(fd);
+      if (!fdStat.isDirectory() || (fdStat.mode & 0o777) !== 0o700) {
+        throw new Error(`Control directory requires mode 0700: ${abs}`);
+      }
+    }
+    assertNoSymlinkAncestors(abs, fsLstat);
+    const postStat = fsLstat(abs);
+    if (
+      postStat.isSymbolicLink() ||
+      !postStat.isDirectory() ||
+      postStat.dev !== fdStat.dev ||
+      postStat.ino !== fdStat.ino ||
+      (postStat.mode & 0o777) !== 0o700
+    ) {
+      throw new Error(`Control directory changed during verification: ${abs}`);
+    }
+    return fdStat;
+  } finally {
+    fsClose(fd);
+  }
 }
 
 function isValidRecord(value: unknown): value is LauncherControlRecord {

@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fchmodSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -15,6 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isStructuredBindExecutionLine } from "../src/adapters/bind.ts";
 import {
+  ensurePrivateDirNoSymlink,
   readLauncherControlFile,
   removeLauncherControlFile,
   writeLauncherControlFile,
@@ -326,5 +332,189 @@ describe("control-file.ts hardening", () => {
     } finally {
       release();
     }
+  });
+
+  test("ensurePrivateDirNoSymlink and writeLauncherControlFile refuse symlinked directory without altering target mode", () => {
+    const targetDir = join(root, "victim-dir");
+    mkdirSync(targetDir, { mode: 0o755 });
+    chmodSync(targetDir, 0o755);
+    const linkDir = join(root, "symlinked-ctl-dir");
+    symlinkSync(targetDir, linkDir);
+
+    expect(() => ensurePrivateDirNoSymlink(linkDir)).toThrow(/symlink|non-directory/i);
+    expect(statSync(targetDir).mode & 0o777).toBe(0o755);
+
+    expect(() => writeLauncherControlFile(join(linkDir, "launcher.json"), makeRecord())).toThrow(
+      /symlink|non-directory/i,
+    );
+    expect(statSync(targetDir).mode & 0o777).toBe(0o755);
+    expect(existsSync(join(targetDir, "launcher.json"))).toBe(false);
+
+    // Also verify symlink pointing to a regular file at 0644 is refused without touching target permissions.
+    const targetFile = join(root, "victim-file");
+    writeFileSync(targetFile, "untouched\n", { mode: 0o644 });
+    chmodSync(targetFile, 0o644);
+    const linkToFile = join(root, "symlinked-ctl-file");
+    symlinkSync(targetFile, linkToFile);
+
+    expect(() => ensurePrivateDirNoSymlink(linkToFile)).toThrow(/symlink|non-directory/i);
+    expect(statSync(targetFile).mode & 0o777).toBe(0o644);
+  });
+
+  test("ensurePrivateDirNoSymlink enforces 0700 via fchmodSync on an O_DIRECTORY | O_NOFOLLOW fd", () => {
+    const ctlDir = join(root, "fd-chmod-dir");
+    mkdirSync(ctlDir, { mode: 0o755 });
+    chmodSync(ctlDir, 0o755);
+
+    const openCalls: Array<{ path: unknown; flags: unknown; fd: number }> = [];
+    const fchmodCalls: Array<{ fd: number; mode: number }> = [];
+    const closeCalls: number[] = [];
+
+    const st = ensurePrivateDirNoSymlink(ctlDir, {
+      openSync: ((p, flags, mode) => {
+        const fd = openSync(p, flags, mode);
+        openCalls.push({ path: p, flags, fd });
+        return fd;
+      }) as typeof openSync,
+      fchmodSync: ((fd, mode) => {
+        fchmodCalls.push({ fd, mode: Number(mode) });
+        return fchmodSync(fd, mode);
+      }) as typeof fchmodSync,
+      closeSync: ((fd) => {
+        closeCalls.push(fd);
+        return closeSync(fd);
+      }) as typeof closeSync,
+    });
+
+    expect(st.isDirectory()).toBe(true);
+    expect(statSync(ctlDir).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") {
+      expect(openCalls).toHaveLength(1);
+      const flags = Number(openCalls[0]!.flags);
+      if (constants.O_DIRECTORY) {
+        expect((flags & constants.O_DIRECTORY) !== 0).toBe(true);
+      }
+      if (constants.O_NOFOLLOW) {
+        expect((flags & constants.O_NOFOLLOW) !== 0).toBe(true);
+      }
+      expect(fchmodCalls).toEqual([{ fd: openCalls[0]!.fd, mode: 0o700 }]);
+      expect(closeCalls).toEqual([openCalls[0]!.fd]);
+
+      // A second invocation on the already-0700 directory verifies via fd without re-chmodding.
+      fchmodCalls.length = 0;
+      ensurePrivateDirNoSymlink(ctlDir, {
+        fchmodSync: ((fd, mode) => {
+          fchmodCalls.push({ fd, mode: Number(mode) });
+          return fchmodSync(fd, mode);
+        }) as typeof fchmodSync,
+      });
+      expect(fchmodCalls).toHaveLength(0);
+    }
+  });
+
+  test("ensurePrivateDirNoSymlink blocks TOCTOU symlink or file swap between lstatSync and openSync", () => {
+    if (process.platform === "win32") return;
+
+    // 1. Directory replaced by symlink to victim dir (0755) right after lstatSync passes.
+    const ctlDir = join(root, "toctou-dir");
+    const movedDir = join(root, "toctou-moved");
+    const victimDir = join(root, "toctou-victim-dir");
+    mkdirSync(ctlDir, { mode: 0o755 });
+    chmodSync(ctlDir, 0o755);
+    mkdirSync(victimDir, { mode: 0o755 });
+    chmodSync(victimDir, 0o755);
+
+    let fchmodCalled = false;
+    let swapped = false;
+    expect(() =>
+      ensurePrivateDirNoSymlink(ctlDir, {
+        openSync: ((p, flags, mode) => {
+          if (!swapped && p === ctlDir) {
+            swapped = true;
+            renameSync(ctlDir, movedDir);
+            symlinkSync(victimDir, ctlDir);
+          }
+          return openSync(p, flags, mode);
+        }) as typeof openSync,
+        fchmodSync: ((fd, mode) => {
+          fchmodCalled = true;
+          return fchmodSync(fd, mode);
+        }) as typeof fchmodSync,
+      }),
+    ).toThrow(/non-symlink directory/i);
+
+    expect(swapped).toBe(true);
+    expect(fchmodCalled).toBe(false);
+    expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+    expect(statSync(movedDir).mode & 0o777).toBe(0o755);
+
+    // 2. Directory replaced by regular file (0644) right after lstatSync passes.
+    const ctlDir2 = join(root, "toctou-dir-2");
+    const movedDir2 = join(root, "toctou-moved-2");
+    mkdirSync(ctlDir2, { mode: 0o755 });
+    chmodSync(ctlDir2, 0o755);
+
+    let fchmodCalled2 = false;
+    let swapped2 = false;
+    expect(() =>
+      ensurePrivateDirNoSymlink(ctlDir2, {
+        openSync: ((p, flags, mode) => {
+          if (!swapped2 && p === ctlDir2) {
+            swapped2 = true;
+            renameSync(ctlDir2, movedDir2);
+            writeFileSync(ctlDir2, "not-a-dir\n", { mode: 0o644 });
+            chmodSync(ctlDir2, 0o644);
+          }
+          return openSync(p, flags, mode);
+        }) as typeof openSync,
+        fchmodSync: ((fd, mode) => {
+          fchmodCalled2 = true;
+          return fchmodSync(fd, mode);
+        }) as typeof fchmodSync,
+      }),
+    ).toThrow(/non-symlink directory/i);
+
+    expect(swapped2).toBe(true);
+    expect(fchmodCalled2).toBe(false);
+    expect(statSync(ctlDir2).mode & 0o777).toBe(0o644);
+  });
+
+  test("ensurePrivateDirNoSymlink blocks symlink swap between openSync and fchmodSync without touching target or leaking fd", () => {
+    if (process.platform === "win32") return;
+
+    const ctlDir = join(root, "toctou-post-open");
+    const movedDir = join(root, "toctou-post-open-moved");
+    const victimDir = join(root, "toctou-post-open-victim");
+    mkdirSync(ctlDir, { mode: 0o755 });
+    chmodSync(ctlDir, 0o755);
+    mkdirSync(victimDir, { mode: 0o755 });
+    chmodSync(victimDir, 0o755);
+
+    let openedFd: number | undefined;
+    const closedFds: number[] = [];
+
+    expect(() =>
+      ensurePrivateDirNoSymlink(ctlDir, {
+        openSync: ((p, flags, mode) => {
+          openedFd = openSync(p, flags, mode);
+          return openedFd;
+        }) as typeof openSync,
+        fchmodSync: ((fd, mode) => {
+          renameSync(ctlDir, movedDir);
+          symlinkSync(victimDir, ctlDir);
+          return fchmodSync(fd, mode);
+        }) as typeof fchmodSync,
+        closeSync: ((fd) => {
+          closedFds.push(fd);
+          return closeSync(fd);
+        }) as typeof closeSync,
+      }),
+    ).toThrow(/symlink|changed during verification/i);
+
+    // fchmodSync only affected the original directory fd (movedDir), never the symlink target (victimDir).
+    expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+    expect(statSync(movedDir).mode & 0o777).toBe(0o700);
+    expect(openedFd).toBeDefined();
+    expect(closedFds).toEqual([openedFd!]);
   });
 });
