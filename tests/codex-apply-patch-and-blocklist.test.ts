@@ -304,7 +304,7 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
       expect(verifyEventWorkspaceContainment(moveDirEv!, ws)).toEqual({
         allowed: false,
         reason: "workspace_drift",
-        offendingPath: join(sub, "escape-dir/moved.ts"),
+        offendingPath: "escape-dir/moved.ts",
       });
 
       const symlinkMoveFilePatch = [
@@ -326,7 +326,7 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
       expect(verifyEventWorkspaceContainment(moveFileEv!, ws)).toEqual({
         allowed: false,
         reason: "workspace_drift",
-        offendingPath: join(sub, "link.ts"),
+        offendingPath: "link.ts",
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
