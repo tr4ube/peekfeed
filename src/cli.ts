@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
@@ -320,6 +321,27 @@ export interface ShareTranscriptSourceOptions {
   pinnedDev?: number;
   pinnedIno?: number;
   antigravityBrainDir?: string;
+  antigravityPinnedBrainDir?: string;
+  antigravityPinnedBrainDirDev?: number;
+  antigravityPinnedBrainDirIno?: number;
+}
+
+function captureCanonicalDirPin(
+  dir: string | undefined,
+): { path: string; dev: number; ino: number } | undefined {
+  if (dir === undefined) return undefined;
+  try {
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory()) return undefined;
+    const canonical = realpathSync.native(dir);
+    const canonicalStat = lstatSync(canonical);
+    if (!canonicalStat.isDirectory() || canonicalStat.dev !== stat.dev || canonicalStat.ino !== stat.ino) {
+      return undefined;
+    }
+    return { path: canonical, dev: canonicalStat.dev, ino: canonicalStat.ino };
+  } catch {
+    return undefined;
+  }
 }
 
 export interface RunShareHooks {
@@ -334,7 +356,17 @@ export interface RunShareHooks {
 export function createTranscriptAdapterForShare(
   options: ShareTranscriptSourceOptions,
 ): { adapter: PublisherAdapter; descriptor: SessionDescriptor } {
-  const { agent, sessionPath, title, pinnedDev, pinnedIno, antigravityBrainDir } = options;
+  const {
+    agent,
+    sessionPath,
+    title,
+    pinnedDev,
+    pinnedIno,
+    antigravityBrainDir,
+    antigravityPinnedBrainDir,
+    antigravityPinnedBrainDirDev,
+    antigravityPinnedBrainDirIno,
+  } = options;
   let adapter: PublisherAdapter;
   let descriptor: SessionDescriptor;
   if (agent === "claude") {
@@ -346,6 +378,9 @@ export function createTranscriptAdapterForShare(
   } else if (agent === "antigravity") {
     adapter = new AntigravityTranscriptAdapter({
       ...(antigravityBrainDir !== undefined ? { brainDir: antigravityBrainDir } : {}),
+      ...(antigravityPinnedBrainDir !== undefined ? { pinnedBrainDir: antigravityPinnedBrainDir } : {}),
+      ...(antigravityPinnedBrainDirDev !== undefined ? { pinnedBrainDirDev: antigravityPinnedBrainDirDev } : {}),
+      ...(antigravityPinnedBrainDirIno !== undefined ? { pinnedBrainDirIno: antigravityPinnedBrainDirIno } : {}),
     });
     descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath, title);
   } else {
@@ -404,13 +439,17 @@ export async function runShare(
   const disableTui = flags["no-tui"] === true || jsonOutput;
   const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
   const antigravityBrainDir = antigravityDirFlag?.trim() ? resolve(antigravityDirFlag.trim()) : undefined;
+  const initialAntigravityRootPin = captureCanonicalDirPin(antigravityBrainDir);
   const sessionFlag = getStringFlag(flags, "session");
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
   let boundWorkspaceDir: string | undefined;
   let pinnedSourceDev: number | undefined;
   let pinnedSourceIno: number | undefined;
-  let antigravityAuthorizedRoot: string | undefined = antigravityBrainDir;
+  let antigravityAuthorizedRoot: string | undefined = initialAntigravityRootPin?.path ?? antigravityBrainDir;
+  let antigravityPinnedBrainDir: string | undefined = initialAntigravityRootPin?.path;
+  let antigravityAuthorizedRootDev: number | undefined = initialAntigravityRootPin?.dev;
+  let antigravityAuthorizedRootIno: number | undefined = initialAntigravityRootPin?.ino;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");
@@ -464,7 +503,17 @@ export async function runShare(
     pinnedSourceDev = bound.dev;
     pinnedSourceIno = bound.ino;
     if (bound.agent === "antigravity") {
-      antigravityAuthorizedRoot = bound.authorizedRoot ?? antigravityBrainDir;
+      if (bound.authorizedRoot !== undefined) {
+        antigravityAuthorizedRoot = bound.authorizedRoot;
+        antigravityPinnedBrainDir = bound.authorizedRoot;
+        antigravityAuthorizedRootDev = bound.authorizedRootDev;
+        antigravityAuthorizedRootIno = bound.authorizedRootIno;
+      } else {
+        antigravityAuthorizedRoot = initialAntigravityRootPin?.path ?? antigravityBrainDir;
+        antigravityPinnedBrainDir = initialAntigravityRootPin?.path;
+        antigravityAuthorizedRootDev = initialAntigravityRootPin?.dev;
+        antigravityAuthorizedRootIno = initialAntigravityRootPin?.ino;
+      }
     }
     await hooks?.onSessionSelected?.(bound);
     console.error(formatBindAnnouncement(bound));
@@ -489,7 +538,17 @@ export async function runShare(
       pinnedSourceDev = best.dev;
       pinnedSourceIno = best.ino;
       if (best.agent === "antigravity") {
-        antigravityAuthorizedRoot = best.authorizedRoot ?? antigravityBrainDir;
+        if (best.authorizedRoot !== undefined) {
+          antigravityAuthorizedRoot = best.authorizedRoot;
+          antigravityPinnedBrainDir = best.authorizedRoot;
+          antigravityAuthorizedRootDev = best.authorizedRootDev;
+          antigravityAuthorizedRootIno = best.authorizedRootIno;
+        } else {
+          antigravityAuthorizedRoot = initialAntigravityRootPin?.path ?? antigravityBrainDir;
+          antigravityPinnedBrainDir = initialAntigravityRootPin?.path;
+          antigravityAuthorizedRootDev = initialAntigravityRootPin?.dev;
+          antigravityAuthorizedRootIno = initialAntigravityRootPin?.ino;
+        }
       }
       await hooks?.onSessionSelected?.(best);
     } else if (!explicitAgent) {
@@ -681,6 +740,9 @@ export async function runShare(
         pinnedDev: pinnedSourceDev,
         pinnedIno: pinnedSourceIno,
         antigravityBrainDir: antigravityAuthorizedRoot,
+        antigravityPinnedBrainDir,
+        antigravityPinnedBrainDirDev: antigravityAuthorizedRootDev,
+        antigravityPinnedBrainDirIno: antigravityAuthorizedRootIno,
       });
 
       if (shareAll) {

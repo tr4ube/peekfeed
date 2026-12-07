@@ -12,6 +12,15 @@ import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 export interface AntigravityAdapterOptions {
   /** Opt-in directory of conversation folders and/or direct JSONL transcript files. */
   brainDir?: string;
+  /**
+   * Pinned canonical path of `brainDir` captured at discovery/selection time.
+   * When set, `brainDir` must freshly resolve to this exact canonical path before reads and watches.
+   */
+  pinnedBrainDir?: string;
+  /** Pinned device ID of `brainDir` captured at discovery/selection time. */
+  pinnedBrainDirDev?: number;
+  /** Pinned inode ID of `brainDir` captured at discovery/selection time. */
+  pinnedBrainDirIno?: number;
   pollIntervalMs?: number;
   /**
    * Test seam: invoked after pre-watch identity checks pass and right before `new JsonlFileTailer`
@@ -282,7 +291,7 @@ interface AntigravityHistoryHandoff {
 function checkedSource(filePath: string, root?: string): { path: string; stat: Stats } {
   const stat = lstatSync(filePath);
   if (!stat.isFile()) throw new Error("Antigravity transcript must be a regular file");
-  const path = realpathSync(filePath);
+  const path = realpathSync.native(filePath);
   if (root !== undefined && !isWithin(root, path)) {
     throw new Error("Antigravity transcript is outside brainDir");
   }
@@ -310,6 +319,9 @@ function describeFile(filePath: string, title?: string, updatedAt?: number): Ses
 export class AntigravityTranscriptAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly brainDir?: string;
+  private readonly pinnedBrainDir?: string;
+  private readonly pinnedBrainDirDev?: number;
+  private readonly pinnedBrainDirIno?: number;
   private readonly pollIntervalMs: number;
   private readonly beforeTailerStart?: () => void;
   private readonly beforeTailerDrain?: () => void;
@@ -317,6 +329,28 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
+    let pinnedBrainDir = options.pinnedBrainDir ? resolve(options.pinnedBrainDir) : undefined;
+    let pinnedBrainDirDev = options.pinnedBrainDirDev;
+    let pinnedBrainDirIno = options.pinnedBrainDirIno;
+    if (this.brainDir !== undefined && pinnedBrainDir === undefined) {
+      try {
+        const stat = lstatSync(this.brainDir);
+        if (stat.isDirectory()) {
+          const canonical = realpathSync.native(this.brainDir);
+          const canonicalStat = lstatSync(canonical);
+          if (canonicalStat.isDirectory() && canonicalStat.dev === stat.dev && canonicalStat.ino === stat.ino) {
+            pinnedBrainDir = canonical;
+            pinnedBrainDirDev ??= canonicalStat.dev;
+            pinnedBrainDirIno ??= canonicalStat.ino;
+          }
+        }
+      } catch {
+        // Directory may not exist yet (e.g. discoverSessions() on a missing root).
+      }
+    }
+    this.pinnedBrainDir = pinnedBrainDir;
+    this.pinnedBrainDirDev = pinnedBrainDirDev;
+    this.pinnedBrainDirIno = pinnedBrainDirIno;
     this.pollIntervalMs = options.pollIntervalMs ?? 200;
     this.beforeTailerStart = options.beforeTailerStart;
     this.beforeTailerDrain = options.beforeTailerDrain;
@@ -333,19 +367,63 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     return describeFile(filePath, title, updatedAt);
   }
 
-  private canonicalBrainDir(): string | undefined {
-    if (this.brainDir === undefined) return undefined;
-    if (!lstatSync(this.brainDir).isDirectory()) {
+  private canonicalBrainDir(): { path: string; stat: Stats } | undefined {
+    const configuredDir = this.brainDir ?? this.pinnedBrainDir;
+    if (configuredDir === undefined) return undefined;
+    let stat: Stats;
+    try {
+      stat = lstatSync(configuredDir);
+    } catch (err) {
+      if (this.pinnedBrainDir !== undefined && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Antigravity brainDir disappeared");
+      }
+      throw err;
+    }
+    if (!stat.isDirectory()) {
+      if (this.pinnedBrainDir !== undefined) {
+        throw new SourceLostError("Antigravity brainDir must be a directory");
+      }
       throw new Error("Antigravity brainDir must be a directory");
     }
-    return realpathSync(this.brainDir);
+    const resolvedPath = realpathSync.native(configuredDir);
+    const canonicalStat = lstatSync(resolvedPath);
+    if (!canonicalStat.isDirectory() || canonicalStat.dev !== stat.dev || canonicalStat.ino !== stat.ino) {
+      throw new SourceLostError("Antigravity brainDir changed during path validation");
+    }
+    if (this.pinnedBrainDir !== undefined && resolvedPath !== this.pinnedBrainDir) {
+      throw new SourceLostError("Antigravity brainDir canonical path does not match authorized root");
+    }
+    if (this.pinnedBrainDirDev !== undefined && canonicalStat.dev !== this.pinnedBrainDirDev) {
+      throw new SourceLostError("Antigravity brainDir device does not match authorized root");
+    }
+    if (this.pinnedBrainDirIno !== undefined && canonicalStat.ino !== this.pinnedBrainDirIno) {
+      throw new SourceLostError("Antigravity brainDir inode does not match authorized root");
+    }
+    return { path: resolvedPath, stat: canonicalStat };
+  }
+
+  private assertBrainRootUnchanged(
+    expected: { path: string; stat: Stats } | undefined,
+    context: string,
+  ): void {
+    if (expected === undefined) return;
+    const current = this.canonicalBrainDir();
+    if (
+      !current ||
+      current.path !== expected.path ||
+      current.stat.dev !== expected.stat.dev ||
+      current.stat.ino !== expected.stat.ino
+    ) {
+      throw new SourceLostError(`Antigravity brainDir changed ${context}`);
+    }
   }
 
   async discoverSessions(): Promise<SessionDescriptor[]> {
     const sessions: SessionDescriptor[] = [];
     try {
-      const root = this.canonicalBrainDir();
-      if (root === undefined) return [];
+      const brainRoot = this.canonicalBrainDir();
+      if (brainRoot === undefined) return [];
+      const root = brainRoot.path;
       for (const entry of readdirSync(root, { withFileTypes: true })) {
         try {
           let filePath = join(root, entry.name);
@@ -370,7 +448,8 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const { path, stat } = checkedSource(session.sourceLocation, this.canonicalBrainDir());
+    const brainRoot = this.canonicalBrainDir();
+    const { path, stat } = checkedSource(session.sourceLocation, brainRoot?.path);
     assertPinnedIdentity(stat, session);
     const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     let raw: Buffer;
@@ -379,6 +458,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       fdStat = fstatSync(fd);
       if (!sameFile(fdStat, stat)) throw new Error("Antigravity transcript changed before history read");
       assertPinnedIdentity(fdStat, session);
+      this.assertBrainRootUnchanged(brainRoot, "before history read");
       raw = readFileSync(fd);
     } finally {
       closeSync(fd);
@@ -436,7 +516,8 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     onError?: (error: Error) => void,
   ): Promise<() => void> {
     const candidate = this.historyHandoffs.get(session);
-    const root = this.canonicalBrainDir();
+    const brainRoot = this.canonicalBrainDir();
+    const root = brainRoot?.path;
     const source = resolve(session.sourceLocation);
     const { path, stat } = checkedSource(source, root);
     assertPinnedIdentity(stat, session);
@@ -469,6 +550,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     // the preserved handoff sequence state before a caller retries watch().
     const parser = handoff ? handoff.parser.clone() : new AntigravitySessionParser();
     try {
+      this.assertBrainRootUnchanged(brainRoot, "before live tailing");
       if (!sameFile(lstatSync(path), stat)) {
         throw new SourceLostError("Antigravity transcript changed before live tailing");
       }
@@ -515,6 +597,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       stop = tailer.start((line) => {
         if (stopped) return;
         try {
+          this.assertBrainRootUnchanged(brainRoot, "during live tailing");
           const current = checkedSource(source, root);
           if (current.path !== path || !sameFile(current.stat, stat)) {
             throw new SourceLostError("Antigravity transcript changed during live tailing");
@@ -544,6 +627,18 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       stopped = true;
       stop();
       throw startupError ?? new SourceLostError("Antigravity transcript failed to open during startup");
+    }
+
+    try {
+      this.assertBrainRootUnchanged(brainRoot, "during startup");
+      const current = checkedSource(source, root);
+      if (current.path !== path || !sameFile(current.stat, stat)) {
+        throw new SourceLostError("Antigravity transcript changed during startup");
+      }
+    } catch (err) {
+      stopped = true;
+      stop();
+      throw err instanceof Error ? err : new Error(String(err));
     }
 
     const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);

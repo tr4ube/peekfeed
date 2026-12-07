@@ -7152,4 +7152,334 @@ describe("Antigravity transcript adapter hardening", () => {
       { kind: "file_change", filePath: "src/not-in-patch.ts", changeType: "modify" },
     ]);
   });
+
+  test("CLI runShare rejects Antigravity ancestor symlink redirect and brainDir inode swap between selection and startup (same transcript inode)", async () => {
+    for (const shareAll of [true, false]) {
+      const fixture = createFixture();
+      const workspaceDir = join(fixture, "repo");
+      const parentDir = join(fixture, "parent");
+      const outsideParentDir = join(fixture, "outside-parent");
+      const brainDir = join(parentDir, "brain");
+      const transcriptPath = join(brainDir, "conv-ancestor", ".system_generated", "logs", "transcript.jsonl");
+      mkdirSync(workspaceDir, { recursive: true });
+      mkdirSync(dirname(transcriptPath), { recursive: true });
+
+      writeFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            step_index: 1,
+            tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "app.ts") } }],
+          }),
+          JSON.stringify({
+            type: "USER_INPUT",
+            step_index: 2,
+            content: "<USER_REQUEST>Ancestor redirect synthetic prompt</USER_REQUEST>",
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const originalBrainStat = statSync(brainDir);
+      const originalTxStat = statSync(transcriptPath);
+      const canonicalBrain = realpathSync(brainDir);
+      const ingested: RawAgentEvent[] = [];
+      let selectedObserved = false;
+
+      await expect(
+        runShare(
+          {
+            workspace: workspaceDir,
+            "antigravity-dir": brainDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+            ...(shareAll ? { all: true } : {}),
+          },
+          {
+            onSessionSelected: (selected) => {
+              selectedObserved = true;
+              expect(selected.agent).toBe("antigravity");
+              expect(selected.authorizedRoot).toBe(canonicalBrain);
+              expect(selected.authorizedRootDev).toBe(originalBrainStat.dev);
+              expect(selected.authorizedRootIno).toBe(originalBrainStat.ino);
+
+              // Swap an ancestor directory of brainDir to a symlink pointing outside, moving
+              // brainDir and transcript.jsonl along with their exact same (dev, ino) identities.
+              renameSync(parentDir, outsideParentDir);
+              symlinkSync(outsideParentDir, parentDir, "dir");
+
+              const movedBrainStat = statSync(brainDir);
+              const movedTxStat = statSync(transcriptPath);
+              expect(movedBrainStat.dev).toBe(originalBrainStat.dev);
+              expect(movedBrainStat.ino).toBe(originalBrainStat.ino);
+              expect(movedTxStat.dev).toBe(originalTxStat.dev);
+              expect(movedTxStat.ino).toBe(originalTxStat.ino);
+              expect(realpathSync(brainDir)).not.toBe(canonicalBrain);
+            },
+            onEventIngested: (ev) => ingested.push(ev),
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      expect(selectedObserved).toBe(true);
+      expect(ingested).toEqual([]);
+    }
+
+    // Also verify brainDir replaced in-place with a brand-new directory inode at the exact same
+    // canonical path (moving the transcript with the same inode into the replacement directory).
+    for (const shareAll of [true, false]) {
+      const fixture = createFixture();
+      const workspaceDir = join(fixture, "repo");
+      const brainDir = join(fixture, "brain");
+      const movedBrainDir = join(fixture, "brain-moved");
+      const convDir = join(brainDir, "conv-ino");
+      const transcriptPath = join(convDir, ".system_generated", "logs", "transcript.jsonl");
+      mkdirSync(workspaceDir, { recursive: true });
+      mkdirSync(dirname(transcriptPath), { recursive: true });
+
+      writeFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            step_index: 1,
+            tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "index.ts") } }],
+          }),
+          JSON.stringify({
+            type: "USER_INPUT",
+            step_index: 2,
+            content: "<USER_REQUEST>Brain inode swap synthetic prompt</USER_REQUEST>",
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const originalBrainStat = statSync(brainDir);
+      const originalTxStat = statSync(transcriptPath);
+      const canonicalBrain = realpathSync(brainDir);
+      const ingested: RawAgentEvent[] = [];
+
+      await expect(
+        runShare(
+          {
+            workspace: workspaceDir,
+            "antigravity-dir": brainDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+            ...(shareAll ? { all: true } : {}),
+          },
+          {
+            onSessionSelected: () => {
+              renameSync(brainDir, movedBrainDir);
+              mkdirSync(brainDir, { recursive: true });
+              renameSync(join(movedBrainDir, "conv-ino"), convDir);
+
+              expect(realpathSync(brainDir)).toBe(canonicalBrain);
+              expect(statSync(brainDir).ino).not.toBe(originalBrainStat.ino);
+              expect(statSync(transcriptPath).dev).toBe(originalTxStat.dev);
+              expect(statSync(transcriptPath).ino).toBe(originalTxStat.ino);
+            },
+            onEventIngested: (ev) => ingested.push(ev),
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      expect(ingested).toEqual([]);
+    }
+
+    // Also verify ancestor symlink redirect between readHistory and watch under --all fails closed.
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    const parentDir = join(fixture, "parent-mid");
+    const outsideParentDir = join(fixture, "outside-parent-mid");
+    const brainDir = join(parentDir, "brain");
+    const transcriptPath = join(brainDir, "conv-mid", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(dirname(transcriptPath), { recursive: true });
+    writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "main.ts") } }],
+        }),
+        JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 2,
+          content: "<USER_REQUEST>Mid-startup ancestor redirect</USER_REQUEST>",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    let beforeWatchCalled = false;
+    await expect(
+      runShare(
+        {
+          workspace: workspaceDir,
+          "antigravity-dir": brainDir,
+          "no-default-dirs": true,
+          "no-tui": true,
+          port: "0",
+          all: true,
+        },
+        {
+          beforeWatch: () => {
+            beforeWatchCalled = true;
+            renameSync(parentDir, outsideParentDir);
+            symlinkSync(outsideParentDir, parentDir, "dir");
+          },
+        },
+      ),
+    ).rejects.toThrow(SourceLostError);
+    expect(beforeWatchCalled).toBe(true);
+  });
+
+  test("t3-thread parseItem distinguishes real a/ and b/ directories from Git a/ and b/ diff header prefixes", () => {
+    // 1. Multi-file Git patch creating `a/foo` and modifying `foo`.
+    const gitCreateAFooPatch = [
+      "diff --git a/a/foo b/a/foo",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/a/foo",
+      "@@ -0,0 +1 @@",
+      "+created inside real a/ directory",
+      "diff --git a/foo b/foo",
+      "--- a/foo",
+      "+++ b/foo",
+      "@@ -1 +1 @@",
+      "-old root foo",
+      "+new root foo",
+    ].join("\n");
+
+    const gitAFooEvents = parseT3ThreadItems([
+      threadItem(920, { type: "file_change", filePath: "a/foo", text: gitCreateAFooPatch }),
+      threadItem(921, { type: "file_change", filePath: "foo", text: gitCreateAFooPatch }),
+      threadItem(922, { type: "file_change", filePath: "/synthetic/repo/a/foo", text: gitCreateAFooPatch }),
+      threadItem(923, { type: "file_change", filePath: "/synthetic/repo/foo", text: gitCreateAFooPatch }),
+    ]);
+    expect(gitAFooEvents).toMatchObject([
+      { kind: "file_change", filePath: "a/foo", changeType: "create" },
+      { kind: "file_change", filePath: "foo", changeType: "modify" },
+      { kind: "file_change", filePath: "/synthetic/repo/a/foo", changeType: "create" },
+      { kind: "file_change", filePath: "/synthetic/repo/foo", changeType: "modify" },
+    ]);
+
+    // 2. Unified patch without `diff --git` headers creating `a/foo` and modifying `foo`.
+    const headerOnlyAFooPatch = [
+      "--- /dev/null",
+      "+++ b/a/foo",
+      "@@ -0,0 +1 @@",
+      "+created inside real a/ directory",
+      "--- a/foo",
+      "+++ b/foo",
+      "@@ -1 +1 @@",
+      "-old root foo",
+      "+new root foo",
+    ].join("\n");
+
+    const headerOnlyAFooEvents = parseT3ThreadItems([
+      threadItem(924, { type: "file_change", filePath: "a/foo", text: headerOnlyAFooPatch }),
+      threadItem(925, { type: "file_change", filePath: "foo", text: headerOnlyAFooPatch }),
+    ]);
+    expect(headerOnlyAFooEvents).toMatchObject([
+      { kind: "file_change", filePath: "a/foo", changeType: "create" },
+      { kind: "file_change", filePath: "foo", changeType: "modify" },
+    ]);
+
+    // 3. Mirror test: multi-file Git patch creating `b/bar` and modifying `bar`.
+    const gitCreateBBarPatch = [
+      "diff --git a/b/bar b/b/bar",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/b/bar",
+      "@@ -0,0 +1 @@",
+      "+created inside real b/ directory",
+      "diff --git a/bar b/bar",
+      "--- a/bar",
+      "+++ b/bar",
+      "@@ -1 +1 @@",
+      "-old root bar",
+      "+new root bar",
+    ].join("\n");
+
+    const gitBBarEvents = parseT3ThreadItems([
+      threadItem(926, { type: "file_change", filePath: "b/bar", text: gitCreateBBarPatch }),
+      threadItem(927, { type: "file_change", filePath: "bar", text: gitCreateBBarPatch }),
+      threadItem(928, { type: "file_change", filePath: "/synthetic/repo/b/bar", text: gitCreateBBarPatch }),
+      threadItem(929, { type: "file_change", filePath: "/synthetic/repo/bar", text: gitCreateBBarPatch }),
+    ]);
+    expect(gitBBarEvents).toMatchObject([
+      { kind: "file_change", filePath: "b/bar", changeType: "create" },
+      { kind: "file_change", filePath: "bar", changeType: "modify" },
+      { kind: "file_change", filePath: "/synthetic/repo/b/bar", changeType: "create" },
+      { kind: "file_change", filePath: "/synthetic/repo/bar", changeType: "modify" },
+    ]);
+
+    // 4. Mirror unified patch without `diff --git` headers creating `b/bar` and modifying `bar`.
+    const headerOnlyBBarPatch = [
+      "--- /dev/null",
+      "+++ b/b/bar",
+      "@@ -0,0 +1 @@",
+      "+created inside real b/ directory",
+      "--- a/bar",
+      "+++ b/bar",
+      "@@ -1 +1 @@",
+      "-old root bar",
+      "+new root bar",
+    ].join("\n");
+
+    const headerOnlyBBarEvents = parseT3ThreadItems([
+      threadItem(930, { type: "file_change", filePath: "b/bar", text: headerOnlyBBarPatch }),
+      threadItem(931, { type: "file_change", filePath: "bar", text: headerOnlyBBarPatch }),
+    ]);
+    expect(headerOnlyBBarEvents).toMatchObject([
+      { kind: "file_change", filePath: "b/bar", changeType: "create" },
+      { kind: "file_change", filePath: "bar", changeType: "modify" },
+    ]);
+
+    // 5. Deleting `a/foo` alongside modifying `foo`, plus `--no-prefix` patch creating `a/foo` alongside modifying `foo`.
+    const deleteAFooPatch = [
+      "diff --git a/a/foo b/a/foo",
+      "deleted file mode 100644",
+      "--- a/a/foo",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-removed inside real a/ directory",
+      "diff --git a/foo b/foo",
+      "--- a/foo",
+      "+++ b/foo",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+    const noPrefixAFooPatch = [
+      "diff --git a/foo a/foo",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ a/foo",
+      "@@ -0,0 +1 @@",
+      "+created without git prefix",
+      "diff --git foo foo",
+      "--- foo",
+      "+++ foo",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    const extraAFooEvents = parseT3ThreadItems([
+      threadItem(932, { type: "file_change", filePath: "a/foo", text: deleteAFooPatch }),
+      threadItem(933, { type: "file_change", filePath: "foo", text: deleteAFooPatch }),
+      threadItem(934, { type: "file_change", filePath: "a/foo", text: noPrefixAFooPatch }),
+      threadItem(935, { type: "file_change", filePath: "foo", text: noPrefixAFooPatch }),
+    ]);
+    expect(extraAFooEvents).toMatchObject([
+      { kind: "file_change", filePath: "a/foo", changeType: "delete" },
+      { kind: "file_change", filePath: "foo", changeType: "modify" },
+      { kind: "file_change", filePath: "a/foo", changeType: "create" },
+      { kind: "file_change", filePath: "foo", changeType: "modify" },
+    ]);
+  });
 });

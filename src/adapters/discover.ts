@@ -27,6 +27,10 @@ export interface DiscoveredSession {
   resolvedWorkspaceDir?: string;
   /** Canonical authorized root directory for opt-in sources such as Antigravity brainDir (never sent to guests). */
   authorizedRoot?: string;
+  /** Device ID of `authorizedRoot` captured at discovery/selection time (never sent to guests). */
+  authorizedRootDev?: number;
+  /** Inode ID of `authorizedRoot` captured at discovery/selection time (never sent to guests). */
+  authorizedRootIno?: number;
   resolvable?: boolean;
   dev?: number;
   ino?: number;
@@ -219,7 +223,7 @@ function describeSession(
   workspace?: VerifiedPath,
   branch?: string,
   workspaceHint = workspace ? basename(workspace.path) : undefined,
-  authorizedRoot?: string,
+  authorizedRoot?: { path: string; dev: number; ino: number },
 ): DiscoveredSession {
   const id = createHash("sha256").update(`${agent}:${source.path}`).digest("hex").slice(0, 32);
   return {
@@ -232,7 +236,13 @@ function describeSession(
     branch,
     workspaceHint,
     resolvedWorkspaceDir: workspace?.path,
-    ...(authorizedRoot !== undefined ? { authorizedRoot } : {}),
+    ...(authorizedRoot !== undefined
+      ? {
+          authorizedRoot: authorizedRoot.path,
+          authorizedRootDev: authorizedRoot.dev,
+          authorizedRootIno: authorizedRoot.ino,
+        }
+      : {}),
     sourceLocation: source.path,
     resolvable: workspace !== undefined,
     dev: source.stat.dev,
@@ -284,7 +294,12 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
   const discoverAntigravity = async (dir: string) => {
     const root = canonicalDirectory(dir);
     if (!root || (options.consentStore && !options.consentStore.hasValidConsent("antigravity", dir))) return;
-    const adapter = new AntigravityTranscriptAdapter({ brainDir: root.path });
+    const adapter = new AntigravityTranscriptAdapter({
+      brainDir: root.path,
+      pinnedBrainDir: root.path,
+      pinnedBrainDirDev: root.stat.dev,
+      pinnedBrainDirIno: root.stat.ino,
+    });
     for (const descriptor of await adapter.discoverSessions()) {
       if (!isWithin(root.path, descriptor.sourceLocation)) continue;
       if (options.consentStore && !options.consentStore.hasValidConsent("antigravity", root.path)) return;
@@ -300,7 +315,7 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
             project,
             undefined,
             undefined,
-            root.path,
+            { path: root.path, dev: root.stat.dev, ino: root.stat.ino },
           );
         }));
       } catch {
@@ -407,7 +422,7 @@ export async function resolveExplicitSourcePath(
         root,
         undefined,
         undefined,
-        consent.realpath,
+        { path: consent.realpath, dev: consent.dev, ino: consent.ino },
       );
     }
     return describeSession(GenericJsonlAdapter.descriptorForFile(path), "generic", source, true, workspace);
