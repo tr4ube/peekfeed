@@ -95,6 +95,9 @@ function expandQuotedEscapes(
 
 function addSingleQuotedVariants(values: Set<string>, raw: string): void {
   values.add(raw);
+  if (!raw.includes("\\")) {
+    return;
+  }
   // Unescape `\'` only while keeping `\\` intact.
   values.add(raw.replace(/\\(\\|')/g, (match, ch: string) => (ch === "'" ? "'" : match)));
   // Naive `\'` -> `'` replacement without consuming a preceding backslash (python-dotenv style).
@@ -105,6 +108,9 @@ function addSingleQuotedVariants(values: Set<string>, raw: string): void {
 
 function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
   values.add(raw);
+  if (!raw.includes("\\")) {
+    return;
+  }
   // `\n`-only expansion (older dotenv / parsers that decode `\n` while keeping `\r` literal).
   values.add(raw.replace(/\\(\\|n)/g, (match, ch: string) => (ch === "n" ? "\n" : match)));
   values.add(raw.replace(/\\n/g, "\n"));
@@ -189,7 +195,7 @@ function nextLineOffset(src: string, from: number): number {
  * Over-reporting candidate values is safe for a masker; under-reporting leaks.
  */
 function parseEnvAssignments(content: string): Array<{ key: string; values: string[] }> {
-  const src = content.replace(/\r\n?/g, "\n");
+  const src = content.includes("\r") ? content.replace(/\r\n?/g, "\n") : content;
   const out: Array<{ key: string; values: string[] }> = [];
   const visited = new Set<number>();
   const worklist: number[] = [0];
@@ -392,14 +398,49 @@ export function loadEnvLiteralsFromDirectory(workspaceDir: string): string[] {
   return Array.from(allValues).sort((a, b) => b.length - a.length);
 }
 
+const TRIE_LEAF_EDGE = -1;
+const TRIE_MULTI_EDGE = -2;
+const MAX_TRIE_LITERAL_LENGTH = 512;
+const MAX_TRIE_NODES = 32_768;
+
+function renderRedactedSpans(
+  input: string,
+  starts: readonly number[],
+  ends: readonly number[],
+  count: number,
+): EnvMaskResult {
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let k = 0; k < count; k += 1) {
+    const start = starts[k]!;
+    const end = ends[k]!;
+    if (start > cursor) {
+      parts.push(input.slice(cursor, start));
+    }
+    parts.push("[REDACTED:ENV]");
+    cursor = end;
+  }
+  if (cursor < input.length) {
+    parts.push(input.slice(cursor));
+  }
+  return { text: parts.join(""), count };
+}
+
 export class EnvLiteralMasker {
-  private readonly literals: string[];
-  // Aho-Corasick automaton over UTF-16 code units: finds the longest literal ending at every
-  // index in O(input.length) time so overlapping literals starting at different positions
-  // (e.g. `ABCD` + `CDdummyCredential` on `ABCDdummyCredential`) are merged without leaking tails.
-  private readonly children: Array<Map<number, number>>;
-  private readonly fail: number[];
-  private readonly maxLen: number[];
+  private readonly totalLiterals: number;
+  // Compact Aho-Corasick automaton over UTF-16 code units for short/medium literals up to
+  // MAX_TRIE_NODES total states: leaf and single-child nodes store their transition inline in
+  // flat Int32Arrays without allocating a Map; only branching nodes (>= 2 children) allocate a Map.
+  // Long or overflow literals bypass trie expansion and are matched directly via O(n) substring
+  // scanning so huge dotenv values never cause startup memory blowup while remaining fully masked.
+  private readonly hasTrie: boolean;
+  private readonly singleCode: Int32Array;
+  private readonly singleChild: Int32Array;
+  private readonly multiChildren: Array<Map<number, number> | undefined>;
+  private readonly fail: Int32Array;
+  private readonly maxLen: Int32Array;
+  private readonly directLiterals: string[];
+  private readonly minDirectLiteralLength: number;
 
   constructor(literals: readonly string[] = []) {
     const unique = new Set<string>();
@@ -408,119 +449,283 @@ export class EnvLiteralMasker {
         unique.add(val);
       }
     }
-    this.literals = Array.from(unique).sort((a, b) => b.length - a.length);
-    this.children = [new Map<number, number>()];
-    this.fail = [0];
-    this.maxLen = [0];
+    // Sort ascending by length so short/medium literals pack tightly into the bounded trie and
+    // directLiterals stay length-ordered for O(1) short-input early exits.
+    const sortedAsc = Array.from(unique).sort((a, b) => a.length - b.length);
+    this.totalLiterals = sortedAsc.length;
 
-    for (const literal of this.literals) {
+    const directLiterals: string[] = [];
+    const singleCode: number[] = [TRIE_LEAF_EDGE];
+    const singleChild: number[] = [0];
+    const multiChildren: Array<Map<number, number> | undefined> = [undefined];
+    const maxLen: number[] = [0];
+    let trieLiteralCount = 0;
+
+    const getBuildChild = (node: number, code: number): number => {
+      const sc = singleCode[node]!;
+      if (sc === code) {
+        return singleChild[node]!;
+      }
+      if (sc === TRIE_MULTI_EDGE) {
+        return multiChildren[node]!.get(code) ?? -1;
+      }
+      return -1;
+    };
+
+    const addBuildChild = (node: number, code: number, next: number): void => {
+      const sc = singleCode[node]!;
+      if (sc === TRIE_LEAF_EDGE) {
+        singleCode[node] = code;
+        singleChild[node] = next;
+      } else if (sc === TRIE_MULTI_EDGE) {
+        multiChildren[node]!.set(code, next);
+      } else {
+        const map = new Map<number, number>();
+        map.set(sc, singleChild[node]!);
+        map.set(code, next);
+        singleCode[node] = TRIE_MULTI_EDGE;
+        singleChild[node] = 0;
+        multiChildren[node] = map;
+      }
+    };
+
+    for (const literal of sortedAsc) {
+      if (
+        literal.length > MAX_TRIE_LITERAL_LENGTH ||
+        singleCode.length + literal.length > MAX_TRIE_NODES
+      ) {
+        directLiterals.push(literal);
+        continue;
+      }
+      trieLiteralCount += 1;
       let node = 0;
       for (let i = 0; i < literal.length; i += 1) {
         const code = literal.charCodeAt(i);
-        let next = this.children[node]!.get(code);
-        if (next === undefined) {
-          next = this.children.length;
-          this.children[node]!.set(code, next);
-          this.children.push(new Map<number, number>());
-          this.fail.push(0);
-          this.maxLen.push(0);
+        let next = getBuildChild(node, code);
+        if (next === -1) {
+          next = singleCode.length;
+          addBuildChild(node, code, next);
+          singleCode.push(TRIE_LEAF_EDGE);
+          singleChild.push(0);
+          multiChildren.push(undefined);
+          maxLen.push(0);
         }
         node = next;
       }
-      if (literal.length > this.maxLen[node]!) {
-        this.maxLen[node] = literal.length;
+      if (literal.length > maxLen[node]!) {
+        maxLen[node] = literal.length;
       }
     }
 
-    const queue: number[] = [];
-    for (const next of this.children[0]!.values()) {
-      queue.push(next);
+    this.directLiterals = directLiterals;
+    this.minDirectLiteralLength =
+      directLiterals.length > 0 ? directLiterals[0]!.length : Number.POSITIVE_INFINITY;
+
+    if (trieLiteralCount === 0) {
+      this.hasTrie = false;
+      this.singleCode = new Int32Array(0);
+      this.singleChild = new Int32Array(0);
+      this.multiChildren = [];
+      this.fail = new Int32Array(0);
+      this.maxLen = new Int32Array(0);
+      return;
     }
-    for (let head = 0; head < queue.length; head += 1) {
-      const u = queue[head]!;
-      for (const [code, v] of this.children[u]!) {
-        let f = this.fail[u]!;
-        while (f !== 0 && !this.children[f]!.has(code)) {
-          f = this.fail[f]!;
+
+    const fail = new Int32Array(singleCode.length);
+    const queue: number[] = [];
+
+    const visitChildren = (u: number, isRoot: boolean): void => {
+      const sc = singleCode[u]!;
+      if (sc === TRIE_LEAF_EDGE) {
+        return;
+      }
+      if (sc === TRIE_MULTI_EDGE) {
+        for (const [code, v] of multiChildren[u]!) {
+          if (!isRoot) {
+            let f = fail[u]!;
+            let next = getBuildChild(f, code);
+            while (next === -1 && f !== 0) {
+              f = fail[f]!;
+              next = getBuildChild(f, code);
+            }
+            const resolved = next === -1 ? 0 : next;
+            fail[v] = resolved;
+            if (maxLen[resolved]! > maxLen[v]!) {
+              maxLen[v] = maxLen[resolved]!;
+            }
+          }
+          queue.push(v);
         }
-        const failNode = this.children[f]!.get(code) ?? 0;
-        this.fail[v] = failNode;
-        if (this.maxLen[failNode]! > this.maxLen[v]!) {
-          this.maxLen[v] = this.maxLen[failNode]!;
+      } else {
+        const v = singleChild[u]!;
+        if (!isRoot) {
+          let f = fail[u]!;
+          let next = getBuildChild(f, sc);
+          while (next === -1 && f !== 0) {
+            f = fail[f]!;
+            next = getBuildChild(f, sc);
+          }
+          const resolved = next === -1 ? 0 : next;
+          fail[v] = resolved;
+          if (maxLen[resolved]! > maxLen[v]!) {
+            maxLen[v] = maxLen[resolved]!;
+          }
         }
         queue.push(v);
       }
+    };
+
+    visitChildren(0, true);
+    for (let head = 0; head < queue.length; head += 1) {
+      visitChildren(queue[head]!, false);
     }
+
+    this.hasTrie = true;
+    this.singleCode = new Int32Array(singleCode);
+    this.singleChild = new Int32Array(singleChild);
+    this.multiChildren = multiChildren;
+    this.fail = fail;
+    this.maxLen = new Int32Array(maxLen);
   }
 
   get size(): number {
-    return this.literals.length;
+    return this.totalLiterals;
+  }
+
+  private getChild(node: number, code: number): number {
+    const sc = this.singleCode[node]!;
+    if (sc === code) {
+      return this.singleChild[node]!;
+    }
+    if (sc === TRIE_MULTI_EDGE) {
+      return this.multiChildren[node]!.get(code) ?? -1;
+    }
+    return -1;
   }
 
   mask(input: string): EnvMaskResult {
-    if (!input || this.literals.length === 0) {
+    if (!input || this.totalLiterals === 0) {
       return { text: input, count: 0 };
     }
 
-    const root = this.children[0]!;
-    const children = this.children;
-    const fail = this.fail;
-    const maxLen = this.maxLen;
-
-    // Monotonic stack of non-overlapping covered spans [start, end). Because `end = i + 1`
-    // strictly increases, popping spans with `start < stackEnds[top]` merges all overlapping
-    // matches (including enclosing super-matches) in O(input.length) total time without sorting.
+    // Monotonic stack of non-overlapping covered spans [start, end) from the Aho-Corasick pass.
+    // Because `end = i + 1` strictly increases, popping spans with `start < stackEnds[top]`
+    // merges all overlapping matches (including enclosing super-matches) in O(input.length) time.
     const stackStarts: number[] = [];
     const stackEnds: number[] = [];
     let top = -1;
-    let state = 0;
 
-    for (let i = 0; i < input.length; i += 1) {
-      const code = input.charCodeAt(i);
-      if (state === 0) {
-        state = root.get(code) ?? 0;
-      } else {
-        while (state !== 0 && !children[state]!.has(code)) {
-          state = fail[state]!;
-        }
-        state = children[state]!.get(code) ?? 0;
-      }
+    if (this.hasTrie) {
+      const fail = this.fail;
+      const maxLen = this.maxLen;
+      let state = 0;
 
-      const matchLen = maxLen[state]!;
-      if (matchLen > 0) {
-        let start = i + 1 - matchLen;
-        const end = i + 1;
-        while (top >= 0 && start < stackEnds[top]!) {
-          if (stackStarts[top]! < start) {
-            start = stackStarts[top]!;
+      for (let i = 0; i < input.length; i += 1) {
+        const code = input.charCodeAt(i);
+        if (state === 0) {
+          const next = this.getChild(0, code);
+          state = next === -1 ? 0 : next;
+        } else {
+          let next = this.getChild(state, code);
+          while (next === -1 && state !== 0) {
+            state = fail[state]!;
+            next = this.getChild(state, code);
           }
-          top -= 1;
+          state = next === -1 ? 0 : next;
         }
-        top += 1;
-        stackStarts[top] = start;
-        stackEnds[top] = end;
+
+        const matchLen = maxLen[state]!;
+        if (matchLen > 0) {
+          let start = i + 1 - matchLen;
+          const end = i + 1;
+          while (top >= 0 && start < stackEnds[top]!) {
+            if (stackStarts[top]! < start) {
+              start = stackStarts[top]!;
+            }
+            top -= 1;
+          }
+          top += 1;
+          stackStarts[top] = start;
+          stackEnds[top] = end;
+        }
       }
     }
 
-    if (top === -1) {
-      return { text: input, count: 0 };
-    }
+    const trieSpanCount = top + 1;
+    let directSpans: Array<[number, number]> | undefined;
 
-    const parts: string[] = [];
-    let cursor = 0;
-    for (let k = 0; k <= top; k += 1) {
-      const start = stackStarts[k]!;
-      const end = stackEnds[k]!;
-      if (start > cursor) {
-        parts.push(input.slice(cursor, start));
+    if (this.directLiterals.length > 0 && input.length >= this.minDirectLiteralLength) {
+      for (const literal of this.directLiterals) {
+        const len = literal.length;
+        if (len > input.length) {
+          break;
+        }
+        let idx = input.indexOf(literal, 0);
+        while (idx !== -1) {
+          const runStart = idx;
+          let lastPos = idx;
+          let runEnd = idx + len;
+          let nextIdx = input.indexOf(literal, idx + 1);
+          if (nextIdx !== -1 && nextIdx < runEnd) {
+            // Self-overlapping periodic run: extend in O(run length) time rather than repeated
+            // indexOf calls so pathological inputs like "a".repeat(200_000) stay strictly O(n).
+            const step = nextIdx - idx;
+            lastPos = nextIdx;
+            runEnd = lastPos + len;
+            while (runEnd + step <= input.length) {
+              let matchedStep = true;
+              for (let j = 0; j < step; j += 1) {
+                if (input.charCodeAt(runEnd + j) !== input.charCodeAt(runEnd + j - step)) {
+                  matchedStep = false;
+                  break;
+                }
+              }
+              if (!matchedStep) {
+                break;
+              }
+              lastPos += step;
+              runEnd += step;
+            }
+            const searchFrom = step <= (len >> 1) ? lastPos + len - step + 1 : lastPos + 1;
+            nextIdx = input.indexOf(literal, searchFrom);
+          }
+          directSpans ??= [];
+          directSpans.push([runStart, runEnd]);
+          idx = nextIdx;
+        }
       }
-      parts.push("[REDACTED:ENV]");
-      cursor = end;
-    }
-    if (cursor < input.length) {
-      parts.push(input.slice(cursor));
     }
 
-    return { text: parts.join(""), count: top + 1 };
+    if (directSpans === undefined) {
+      if (trieSpanCount === 0) {
+        return { text: input, count: 0 };
+      }
+      return renderRedactedSpans(input, stackStarts, stackEnds, trieSpanCount);
+    }
+
+    const combined: Array<[number, number]> = [];
+    for (let k = 0; k < trieSpanCount; k += 1) {
+      combined.push([stackStarts[k]!, stackEnds[k]!]);
+    }
+    for (const span of directSpans) {
+      combined.push(span);
+    }
+    combined.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+
+    const mergedStarts: number[] = [];
+    const mergedEnds: number[] = [];
+    for (const [start, end] of combined) {
+      const last = mergedEnds.length - 1;
+      if (last >= 0 && start < mergedEnds[last]!) {
+        if (end > mergedEnds[last]!) {
+          mergedEnds[last] = end;
+        }
+      } else {
+        mergedStarts.push(start);
+        mergedEnds.push(end);
+      }
+    }
+
+    return renderRedactedSpans(input, mergedStarts, mergedEnds, mergedStarts.length);
   }
 }

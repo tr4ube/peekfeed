@@ -887,6 +887,25 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: String.raw`C:\Users\alice smith was here`, expected: "[REDACTED:HOME] was here" },
       { input: String.raw`C:\Users\alice smith wrote code`, expected: "[REDACTED:HOME] wrote code" },
       { input: String.raw`C:\Users\alice o'neil has finished`, expected: "[REDACTED:HOME] has finished" },
+      // Account names ending in a prose/uppercase stopword at end-of-input, newline, delimiter, or punctuation
+      { input: String.raw`C:\Users\alice may`, expected: "[REDACTED:HOME]" },
+      { input: "C:/Users/alice may", expected: "[REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\alice may`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: "Home dir is C:/Users/alice may", expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\alice will`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\alice do`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\alice AS`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\ALICE AS`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\Alice may`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\Carol Smith may`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\Carol Smith AS`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Home dir is C:\Users\alice marie may`, expected: "Home dir is [REDACTED:HOME]" },
+      { input: String.raw`Check C:\Users\alice may.`, expected: "Check [REDACTED:HOME]." },
+      { input: String.raw`Check C:\Users\alice may, then continue`, expected: "Check [REDACTED:HOME], then continue" },
+      { input: String.raw`Path (C:\Users\alice may) exists`, expected: "Path ([REDACTED:HOME]) exists" },
+      { input: String.raw`"Home dir is C:\Users\alice may"`, expected: '"Home dir is [REDACTED:HOME]"' },
+      { input: String.raw`C:\Users\alice may` + "\nnext line", expected: "[REDACTED:HOME]\nnext line" },
+      { input: String.raw`C:\Users\alice may: permission denied`, expected: "[REDACTED:HOME]: permission denied" },
     ];
     for (const { input, expected } of bareMultiWordCases) {
       const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
@@ -963,6 +982,11 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: "C:/Users/Carol Smith the docs/readme", expected: "[REDACTED:HOME] the docs/readme", count: 1 },
       { input: "C:/Users/alice smith and docs/readme", expected: "[REDACTED:HOME] and docs/readme", count: 1 },
       { input: "C:/Users/Alice AND docs/readme", expected: "[REDACTED:HOME] AND docs/readme", count: 1 },
+      { input: String.raw`C:\Users\alice may fail to build`, expected: "[REDACTED:HOME] may fail to build", count: 1 },
+      { input: String.raw`C:\Users\alice smith may fail to build`, expected: "[REDACTED:HOME] may fail to build", count: 1 },
+      { input: String.raw`C:\Users\alice will run tests`, expected: "[REDACTED:HOME] will run tests", count: 1 },
+      { input: String.raw`C:\Users\Carol Smith may need updates`, expected: "[REDACTED:HOME] may need updates", count: 1 },
+      { input: String.raw`C:\Users\alice -f`, expected: "[REDACTED:HOME] -f", count: 1 },
     ];
     for (const { input, expected, count } of proseCases) {
       const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
@@ -3253,5 +3277,75 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
     const adjRes = adjacent.mask("ABCDABCD");
     expect(adjRes.text).toBe("[REDACTED:ENV][REDACTED:ENV]");
     expect(adjRes.count).toBe(2);
+  });
+
+  test("EnvLiteralMasker bounds trie memory on huge dotenv values while still masking them accurately", () => {
+    // 1,000,000-character synthetic dotenv value must construct quickly without allocating
+    // per-character Maps, yet still redact the full secret reliably.
+    const hugeSecret = "DUMMY_HUGE_SECRET_" + "0123456789abcdef".repeat(62_500);
+    expect(hugeSecret.length).toBeGreaterThan(1_000_000);
+    const shortSecret = "DUMMY_SHORT_SECRET_42";
+
+    const envBody = `HUGE_TOKEN="${hugeSecret}"\nSHORT_TOKEN=${shortSecret}\n`;
+    const start = performance.now();
+    const parsed = parseEnvLiterals(envBody);
+    const masker = new EnvLiteralMasker(parsed);
+    const buildMs = performance.now() - start;
+
+    expect(masker.size).toBe(2);
+    expect(buildMs).toBeLessThan(1000);
+
+    // Short unrelated messages skip direct large-literal scans in O(1)
+    const benign = masker.mask("ordinary chat message without secrets");
+    expect(benign).toEqual({ text: "ordinary chat message without secrets", count: 0 });
+
+    // Both huge direct-scanned and short trie-indexed literals mask reliably
+    const maskedHuge = masker.mask(`before ${hugeSecret} middle ${shortSecret} after`);
+    expect(maskedHuge.text).toBe("before [REDACTED:ENV] middle [REDACTED:ENV] after");
+    expect(maskedHuge.count).toBe(2);
+    expect(maskedHuge.text).not.toContain("DUMMY_HUGE_SECRET_");
+    expect(maskedHuge.text).not.toContain(shortSecret);
+
+    // Overlapping short trie literal + huge direct literal merge cleanly without leaking tails
+    const hugeOverlapSecret = "CD" + "z".repeat(200_000);
+    const hybridMasker = new EnvLiteralMasker(["ABCD", hugeOverlapSecret]);
+    const hybridRes = hybridMasker.mask(`token=ABCD${"z".repeat(200_000)} done`);
+    expect(hybridRes.text).toBe("token=[REDACTED:ENV] done");
+    expect(hybridRes.count).toBe(1);
+    expect(hybridRes.text).not.toContain("zzzz");
+
+    // Periodic self-overlapping huge direct literal stays strictly O(n) and leaves no tail
+    const periodicHuge = "ab".repeat(50_000);
+    const periodicMasker = new EnvLiteralMasker([periodicHuge]);
+    const periodicStart = performance.now();
+    const periodicRes = periodicMasker.mask("ab".repeat(75_000));
+    const periodicMs = performance.now() - periodicStart;
+    expect(periodicRes.text).toBe("[REDACTED:ENV]");
+    expect(periodicRes.count).toBe(1);
+    expect(periodicMs).toBeLessThan(500);
+
+    // Adjacent non-overlapping huge literals count independently
+    const adjHuge = "XY" + "q".repeat(1_000) + "ZW";
+    const adjHugeMasker = new EnvLiteralMasker([adjHuge]);
+    const adjHugeRes = adjHugeMasker.mask(adjHuge + adjHuge);
+    expect(adjHugeRes.text).toBe("[REDACTED:ENV][REDACTED:ENV]");
+    expect(adjHugeRes.count).toBe(2);
+
+    // Many medium literals exceeding the trie node cap still construct quickly and mask every literal
+    const manyLiterals: string[] = [];
+    for (let i = 0; i < 250; i += 1) {
+      manyLiterals.push(`DUMMY_OVERFLOW_${String(i).padStart(4, "0")}_${"k".repeat(180)}`);
+    }
+    const overflowStart = performance.now();
+    const overflowMasker = new EnvLiteralMasker(manyLiterals);
+    const overflowBuildMs = performance.now() - overflowStart;
+    expect(overflowMasker.size).toBe(250);
+    expect(overflowBuildMs).toBeLessThan(500);
+
+    const first = manyLiterals[0]!;
+    const last = manyLiterals[manyLiterals.length - 1]!;
+    const overflowMasked = overflowMasker.mask(`a=${first} b=${last}`);
+    expect(overflowMasked.text).toBe("a=[REDACTED:ENV] b=[REDACTED:ENV]");
+    expect(overflowMasked.count).toBe(2);
   });
 });

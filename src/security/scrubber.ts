@@ -2343,24 +2343,28 @@ const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|${APOSTROPHE_IN_NAME})+`
 //    connectors so trailing prose like `C:\Users\Alice wrote code` or `C:\Users\Alice AND C:\Users\Bob`
 //    is never swallowed; or
 // 2. Multi-word account names of any capitalization (e.g. `C:\Users\alice smith`,
-//    `C:\Users\alice o'neil`) when the path ends at line/string end, a closing delimiter,
-//    another drive path, or a recognized English prose stopword/verb (so
-//    `C:\Users\alice smith is ready` becomes `[REDACTED:HOME] is ready`, while
-//    `C:\Users\alice in workspace`, `C:\Users\Alice wrote code`, and
-//    `C:\Users\Alice and C:\Users\Bob` keep their trailing prose intact).
+//    `C:\Users\alice o'neil`, `C:\Users\alice may`) when the path ends at line/string end,
+//    a closing delimiter, punctuation, another drive path, or a recognized English prose
+//    stopword/verb (so `C:\Users\alice smith is ready` becomes `[REDACTED:HOME] is ready`
+//    and a bare path ending in a stopword word like `C:\Users\alice may` at end-of-input or
+//    before punctuation/delimiters is still fully redacted, while `C:\Users\alice in workspace`,
+//    `C:\Users\Alice wrote code`, and `C:\Users\Alice and C:\Users\Bob` keep their trailing
+//    prose intact).
 // Also prevent the slash-terminated multi-word Windows username matcher from crossing prose
 // stopwords (e.g. `C:/Users/Carol Smith and docs/readme` -> `[REDACTED:HOME] and docs/readme`).
 const WINDOWS_BARE_UPPER_STOPWORDS = String.raw`(?:AND|OR|TO|IN|ON|AT|BY|FOR|OF|IS|WAS|ARE|HAS|HAVE|HAD|THE|WITH|FROM|BUT|NOT|NOR|YET|SO|AS)`;
 const WINDOWS_BARE_UPPER_PART = String.raw`(?!${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'\u2019-]))\p{Lu}(?:${APOSTROPHE_IN_NAME}|[\p{Lu}-])+(?<![-])`;
 const WINDOWS_BARE_NAME_PART = String.raw`(?:\p{Lu}\.|\p{Lu}(?:${APOSTROPHE_IN_NAME}|[\p{Lu}\p{N}_-])*\p{Ll}(?:${APOSTROPHE_IN_NAME}|[\p{L}\p{N}_-])*|${WINDOWS_BARE_UPPER_PART})`;
-const WINDOWS_BARE_NAME_BOUNDARY = String.raw`(?=$|[\s'"\u2019\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|]))`;
+const WINDOWS_BARE_NAME_BOUNDARY = String.raw`(?=$|[\s"\x60<>()\[\]{},;|]|['\u2019](?![\p{L}\p{N}])|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|]))`;
 const WINDOWS_BARE_PROSE_STOPWORDS = String.raw`(?:and|or|to|in|on|at|by|for|of|is|was|are|were|be|been|being|the|a|an|with|from|but|not|nor|yet|so|as|if|then|else|when|where|while|into|onto|over|under|about|after|before|between|through|during|without|within|that|this|these|those|which|who|whom|whose|has|have|had|do|does|did|can|could|will|would|shall|should|may|might|must|wrote|read|reads|edited|ran|run|runs|exited|exit|failed|fail|fails|passed|pass|exists|exist|missing|found|opened|closed|created|deleted|removed|updated|changed|fixed|built|started|stopped|returned|printed|logged|contains|uses|used|needs|wants|says|said|told|asked|checked|tested|pushed|pulled|merged|committed|cloned|installed|configured|worked|works|working|ready|done|here|there|now|today|already|still|also|only|just|true|false)`;
 const WINDOWS_BARE_LOWER_PART = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'\u2019-]))(?:\p{Ll}\.|[\p{Ll}\p{Lo}](?:${APOSTROPHE_IN_NAME}|[\p{L}\p{N}_-])*)`;
 const WINDOWS_BARE_ISOLATED_FIRST = String.raw`(?:\p{L}\.|${USER_SEGMENT}(?<![.!?]))`;
 const WINDOWS_BARE_ISOLATED_PART = String.raw`(?:${WINDOWS_BARE_NAME_PART}|${WINDOWS_BARE_LOWER_PART})`;
-const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|['"\u2019\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|])| +(?:[A-Za-z]:[/\\]|(?:${WINDOWS_BARE_PROSE_STOPWORDS}|${WINDOWS_BARE_UPPER_STOPWORDS})(?![\p{L}\p{N}_'\u2019-])))`;
+const WINDOWS_BARE_HARD_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|["\x60<>()\[\]{},;|]|['\u2019](?![\p{L}\p{N}])|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|]))`;
+const WINDOWS_BARE_HARD_END_PART = String.raw`(?:\p{L}\.|[\p{L}\p{N}_](?:${APOSTROPHE_IN_NAME}|[\p{L}\p{N}_-])*(?<![-]))`;
+const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|["\x60<>()\[\]{},;|]|['\u2019](?![\p{L}\p{N}])|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|])| +(?:[A-Za-z]:[/\\]|(?:${WINDOWS_BARE_PROSE_STOPWORDS}|${WINDOWS_BARE_UPPER_STOPWORDS})(?![\p{L}\p{N}_'\u2019-])))`;
 const WINDOWS_SLASH_CONT_SEGMENT = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'\u2019/\\-])|${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'\u2019/\\-]))${USER_SEGMENT}`;
-const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${WINDOWS_SLASH_CONT_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+${WINDOWS_BARE_NAME_BOUNDARY}|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){1,3}${WINDOWS_BARE_ISOLATED_END}|${USER_SEGMENT}`;
+const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${WINDOWS_SLASH_CONT_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+(?: +${WINDOWS_BARE_HARD_END_PART}${WINDOWS_BARE_HARD_END}|${WINDOWS_BARE_NAME_BOUNDARY})|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){0,2} +${WINDOWS_BARE_HARD_END_PART}${WINDOWS_BARE_HARD_END}|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){1,3}${WINDOWS_BARE_ISOLATED_END}|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
   `${PATH_START}(?:[A-Za-z]:${PATH_SEPARATOR}[Uu][Ss][Ee][Rr][Ss]${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:[Hh][Oo][Mm][Ee]|[Uu][Ss][Ee][Rr][Ss])${PATH_SEPARATOR}${USER_SEGMENT})` +
     `(${PATH_SEPARATOR}${PATH_TAIL})?`,
