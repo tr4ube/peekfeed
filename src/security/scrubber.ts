@@ -38,15 +38,38 @@ function isOuterSingleQuoteClose(input: string, quoteIdx: number): boolean {
   if (isControlOrWhitespace(nextCode)) {
     return true;
   }
-  if (next === ")" || next === "]" || next === "}" || next === ";" || next === ">") {
+  if (next === "]" || next === "}" || next === ">") {
     return true;
   }
-  if (next === ",") {
-    const afterComma = input[quoteIdx + 2];
+  if (next === ")" ) {
+    const afterParen = input[quoteIdx + 2];
     return (
-      afterComma === undefined ||
-      isControlOrWhitespace(afterComma.charCodeAt(0)) ||
-      isQuoteChar(afterComma)
+      afterParen === undefined ||
+      isControlOrWhitespace(afterParen.charCodeAt(0)) ||
+      isQuoteChar(afterParen) ||
+      afterParen === ")" ||
+      afterParen === "]" ||
+      afterParen === "}" ||
+      afterParen === "," ||
+      afterParen === ";" ||
+      afterParen === ":" ||
+      afterParen === "." ||
+      afterParen === "+" ||
+      afterParen === "|" ||
+      afterParen === ">" ||
+      afterParen === "?" ||
+      afterParen === "!"
+    );
+  }
+  if (next === "," || next === ";") {
+    const afterSep = input[quoteIdx + 2];
+    return (
+      afterSep === undefined ||
+      isControlOrWhitespace(afterSep.charCodeAt(0)) ||
+      isQuoteChar(afterSep) ||
+      afterSep === ")" ||
+      afterSep === "]" ||
+      afterSep === "}"
     );
   }
   if (next === ":" || next === "+" || next === "|") {
@@ -63,6 +86,7 @@ function isPrevTokenSeparator(ch: string | undefined): boolean {
   return (
     ch === "," ||
     ch === ";" ||
+    ch === "=" ||
     ch === "(" ||
     ch === "[" ||
     ch === "{" ||
@@ -106,6 +130,7 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
 
     let authorityEnd = authorityStart;
     let pendingSepQuoteStart = -1;
+    let sawCandidateOuterCloseSep = false;
     let sepQuoteSpans: Array<[number, number]> | undefined;
 
     while (authorityEnd < input.length) {
@@ -137,8 +162,24 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
         const isEscaped = backslashes % 2 === 1;
         if (!isEscaped) {
           if (outerQuote === "'") {
+            if (pendingSepQuoteStart !== -1 && isClosingSingleQuoteAfterSep(input, authorityEnd)) {
+              sepQuoteSpans ??= [];
+              sepQuoteSpans.push([pendingSepQuoteStart, authorityEnd]);
+              pendingSepQuoteStart = -1;
+            }
             if (isOuterSingleQuoteClose(input, authorityEnd)) {
               break;
+            }
+            const nextAfterQuote = input[authorityEnd + 1];
+            if (nextAfterQuote === ";" || nextAfterQuote === ",") {
+              sawCandidateOuterCloseSep = true;
+            } else if (
+              sawCandidateOuterCloseSep &&
+              pendingSepQuoteStart === -1 &&
+              authorityEnd > authorityStart &&
+              isPrevTokenSeparator(input[authorityEnd - 1])
+            ) {
+              pendingSepQuoteStart = authorityEnd;
             }
           } else if (pendingSepQuoteStart !== -1) {
             if (isClosingSingleQuoteAfterSep(input, authorityEnd)) {
@@ -251,9 +292,6 @@ const YAML_NEXT_LINE_PROPERTY_ONLY_RE = new RegExp(
 const YAML_BLOCK_SCALAR_REST_RE = new RegExp(
   `^${YAML_NODE_PROPERTIES_PREFIX}${YAML_BLOCK_SCALAR_INDICATOR}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
 );
-const YAML_NODE_PROPERTIES_ONLY_RE = new RegExp(
-  `^${YAML_NODE_PROPERTY}(?:[ \\t]+${YAML_NODE_PROPERTY})?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
-);
 const YAML_NODE_PROPERTY_AT_RE = new RegExp(YAML_NODE_PROPERTY, "y");
 const KV_SECRET_KEY_SEP_RE = new RegExp(`(${KV_SECRET_KEY_PATTERN})([ \\t]*([:=])[ \\t]*)`, "gi");
 
@@ -333,28 +371,6 @@ function isHorizontalSpaceCode(code: number): boolean {
   return code === 32 || code === 9;
 }
 
-/**
- * Checks whether `input[lineStart..matchStart)` matches `/^[ \t]*(?:-[ \t]+)*$/` without
- * allocating a slice, returning false at the very first non-matching character (O(1) on
- * long single-line inputs with many KV pairs).
- */
-function isYamlMappingPrefix(input: string, lineStart: number, matchStart: number): boolean {
-  let i = lineStart;
-  while (i < matchStart) {
-    const code = input.charCodeAt(i);
-    if (isHorizontalSpaceCode(code)) {
-      i += 1;
-      continue;
-    }
-    if (code === 45 && i + 1 < matchStart && isHorizontalSpaceCode(input.charCodeAt(i + 1))) {
-      i += 2;
-      continue;
-    }
-    return false;
-  }
-  return true;
-}
-
 function isBareKvStopChar(ch: string): boolean {
   const code = ch.charCodeAt(0);
   if (code <= 0x20 || code === 0x7f) {
@@ -372,45 +388,208 @@ function isBareKvStopChar(ch: string): boolean {
 }
 
 /**
- * Scans forward line-by-line from `afterLineEnd` without slicing the remaining document,
- * skipping blank lines, full-line comments, and indented YAML node property lines (`&anchor`,
- * `!!str`, `!tag`, `!<...>`) to detect an indented YAML block scalar indicator (`|` / `>`).
- * Because skipped lines can never themselves be YAML mapping key headers, every line in a
- * document is visited at most once across all key matches — strictly O(n) total.
+ * Checks whether the line content starting at `contentStart` looks like a nested YAML mapping
+ * entry (`key: value`, `key:`, `"key": value`, `'key': value`) so an indented block mapping
+ * under a secret key (e.g. `password:\n\n  later_key: ok` or `password:\n  api_key: secret`)
+ * is not swallowed as a single scalar value.
  */
-function hasIndentedBlockScalarAhead(
-  input: string,
-  headerLineEnd: number,
-  keyIndent: number,
-): boolean {
-  let pos = advancePastEol(input, headerLineEnd);
-  while (pos < input.length) {
-    const lineEnd = findLineEnd(input, pos);
-    const indentLen = leadingIndentLengthAt(input, pos);
-    const contentStart = pos + indentLen;
-    pos = advancePastEol(input, lineEnd);
-
-    if (contentStart >= lineEnd) {
-      // Blank line
-      continue;
-    }
-    if (input.charCodeAt(contentStart) === 35) {
-      // Full-line YAML comment (`# ...`)
-      continue;
-    }
-    if (indentLen <= keyIndent) {
-      return false;
-    }
-    const line = input.slice(contentStart - indentLen, lineEnd);
-    if (YAML_NEXT_LINE_BLOCK_SCALAR_RE.test(line)) {
-      return true;
-    }
-    if (YAML_NEXT_LINE_PROPERTY_ONLY_RE.test(line)) {
-      continue;
-    }
+function isYamlNestedMappingEntryAt(input: string, contentStart: number): boolean {
+  if (contentStart >= input.length) {
     return false;
   }
-  return false;
+  const firstCode = input.charCodeAt(contentStart);
+  let i = contentStart;
+  if (firstCode === 34 || firstCode === 39) {
+    const quoteCode = firstCode;
+    i += 1;
+    while (i < input.length) {
+      const c = input.charCodeAt(i);
+      if (isEolCode(c)) {
+        return false;
+      }
+      if (c === quoteCode) {
+        if (quoteCode === 39 && input.charCodeAt(i + 1) === 39) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        break;
+      }
+      if (c === 92 && quoteCode === 34) {
+        i += i + 1 < input.length && !isEolCode(input.charCodeAt(i + 1)) ? 2 : 1;
+        continue;
+      }
+      i += 1;
+    }
+    if (i <= contentStart + 1 || input.charCodeAt(i - 1) !== quoteCode) {
+      return false;
+    }
+  } else {
+    while (i < input.length) {
+      const c = input.charCodeAt(i);
+      const isKeyChar =
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 95 ||
+        c === 45 ||
+        c === 46;
+      if (!isKeyChar) {
+        break;
+      }
+      i += 1;
+    }
+    if (i === contentStart) {
+      return false;
+    }
+  }
+
+  while (i < input.length && isHorizontalSpaceCode(input.charCodeAt(i))) {
+    i += 1;
+  }
+  if (i >= input.length || input.charCodeAt(i) !== 58) {
+    return false;
+  }
+  const afterColon = i + 1;
+  if (afterColon >= input.length) {
+    return true;
+  }
+  const nextCode = input.charCodeAt(afterColon);
+  return isHorizontalSpaceCode(nextCode) || isEolCode(nextCode);
+}
+
+function isYamlFlowPlainStopCode(code: number): boolean {
+  // Flow indicators: `,` (44), `[` (91), `]` (93), `{` (123), `}` (125)
+  return code === 44 || code === 91 || code === 93 || code === 123 || code === 125;
+}
+
+/**
+ * Scans a single line of a YAML plain scalar starting at `start` without slicing the remaining
+ * line. Stops at EOL, a YAML inline comment (`[ \t]#`), or (in flow context) flow indicators
+ * and mapping separators, while preserving `[REDACTED:...]` placeholders atomically.
+ */
+function scanYamlPlainScalarLine(
+  input: string,
+  start: number,
+  isFlowContext: boolean,
+): { contentEnd: number; lineEnd: number; stoppedEarly: boolean } {
+  let i = start;
+  let lastNonWs = start;
+  let stoppedEarly = false;
+
+  while (i < input.length) {
+    const code = input.charCodeAt(i);
+    if (isEolCode(code)) {
+      break;
+    }
+
+    if (code === 91 && input.startsWith(ALREADY_REDACTED_PREFIX, i)) {
+      let j = i + ALREADY_REDACTED_PREFIX.length;
+      while (j < input.length) {
+        const c = input.charCodeAt(j);
+        if ((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95) {
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      if (j > i + ALREADY_REDACTED_PREFIX.length && input.charCodeAt(j) === 93) {
+        i = j + 1;
+        lastNonWs = i;
+        continue;
+      }
+    }
+
+    // YAML inline comment: `#` preceded by horizontal whitespace.
+    if (code === 35 && i > start && isHorizontalSpaceCode(input.charCodeAt(i - 1))) {
+      stoppedEarly = true;
+      break;
+    }
+
+    if (isFlowContext && isYamlFlowPlainStopCode(code)) {
+      stoppedEarly = true;
+      break;
+    }
+
+    if (isFlowContext && code === 58) {
+      const nextCode = i + 1 < input.length ? input.charCodeAt(i + 1) : -1;
+      if (
+        nextCode === -1 ||
+        isHorizontalSpaceCode(nextCode) ||
+        isEolCode(nextCode) ||
+        isYamlFlowPlainStopCode(nextCode)
+      ) {
+        stoppedEarly = true;
+        break;
+      }
+    }
+
+    if (!isHorizontalSpaceCode(code)) {
+      lastNonWs = i + 1;
+    }
+    i += 1;
+  }
+
+  return { contentEnd: lastNonWs, lineEnd: i, stoppedEarly };
+}
+
+/**
+ * Scans a full YAML plain scalar (multi-word and indented multiline continuations up to any
+ * comment, flow terminator, nested mapping entry, or dedent) in strictly O(n) total work.
+ */
+function scanYamlPlainScalarEnd(
+  input: string,
+  valueStart: number,
+  baseIndent: number,
+  isFlowContext: boolean,
+): number {
+  const firstLine = scanYamlPlainScalarLine(input, valueStart, isFlowContext);
+  let scalarEnd = firstLine.contentEnd;
+  if (firstLine.stoppedEarly || firstLine.lineEnd >= input.length) {
+    return scalarEnd;
+  }
+
+  let pos = advancePastEol(input, firstLine.lineEnd);
+  while (pos < input.length) {
+    let probe = pos;
+    let contContentStart = -1;
+    while (probe < input.length) {
+      const probeIndent = leadingIndentLengthAt(input, probe);
+      const probeContent = probe + probeIndent;
+      if (probeContent >= input.length) {
+        break;
+      }
+      const c = input.charCodeAt(probeContent);
+      if (isEolCode(c)) {
+        probe = advancePastEol(input, probeContent);
+        continue;
+      }
+      if (c === 35) {
+        // Comment-only line terminates a YAML plain scalar.
+        break;
+      }
+      if (probeIndent > baseIndent && !isYamlNestedMappingEntryAt(input, probeContent)) {
+        contContentStart = probeContent;
+      }
+      break;
+    }
+
+    if (contContentStart === -1) {
+      break;
+    }
+
+    const contLine = scanYamlPlainScalarLine(input, contContentStart, isFlowContext);
+    if (contLine.contentEnd === contContentStart) {
+      break;
+    }
+    scalarEnd = contLine.contentEnd;
+    if (contLine.stoppedEarly || contLine.lineEnd >= input.length) {
+      break;
+    }
+    pos = advancePastEol(input, contLine.lineEnd);
+  }
+
+  return scalarEnd;
 }
 
 function scrubYamlBlockScalars(input: string): { text: string; count: number } {
@@ -522,12 +701,56 @@ function scrubYamlBlockScalars(input: string): { text: string; count: number } {
   return { text: out.join(""), count };
 }
 
+function hasClosingQuoteOnLine(input: string, start: number, quoteChar: "'" | '"'): boolean {
+  let i = start;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === "\r" || ch === "\n") {
+      return false;
+    }
+    if (ch === quoteChar) {
+      if (quoteChar === "'" && input[i + 1] === "'") {
+        i += 2;
+        continue;
+      }
+      return true;
+    }
+    if (ch === "\\") {
+      if (quoteChar === '"') {
+        i += i + 1 < input.length && !isEolCode(input.charCodeAt(i + 1)) ? 2 : 1;
+        continue;
+      }
+      const next = input[i + 1];
+      if (next === "\\") {
+        i += 2;
+        continue;
+      }
+      if (next === "'") {
+        if (input[i + 2] === "'") {
+          i += 1;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return false;
+}
+
 /**
  * Finds the next non-blank indented continuation line for a YAML multiline quoted scalar.
  * Returns the position of the first non-whitespace char on that line if its indentation exceeds
- * `keyIndent`, or -1 if the scalar cannot validly continue past `eolPos`.
+ * `keyIndent` (or if it is a closed zero-indent continuation inside a top-level flow mapping),
+ * or -1 if the scalar cannot validly continue past `eolPos`.
  */
-function findYamlQuotedContinuation(input: string, eolPos: number, keyIndent: number): number {
+function findYamlQuotedContinuation(
+  input: string,
+  eolPos: number,
+  keyIndent: number,
+  allowZeroIndentClosedQuote?: "'" | '"',
+): number {
   let pos = advancePastEol(input, eolPos);
   while (pos < input.length) {
     const lineEnd = findLineEnd(input, pos);
@@ -538,38 +761,16 @@ function findYamlQuotedContinuation(input: string, eolPos: number, keyIndent: nu
       pos = advancePastEol(input, lineEnd);
       continue;
     }
-    return indentLen > keyIndent ? contentStart : -1;
-  }
-  return -1;
-}
-
-/**
- * Finds the start of the next indented YAML property/scalar after an EOL following a YAML node
- * property. Skips full-line comments when inside a YAML mapping line so split properties with
- * intervening comments (`password: &a\n  # comment\n  !!str\n  secret`) resolve cleanly.
- */
-function findNextIndentedAfterYamlProperty(
-  input: string,
-  eolPos: number,
-  keyIndent: number,
-  isYamlMappingLine: boolean,
-): number {
-  let pos = advancePastEol(input, eolPos);
-  while (pos < input.length) {
-    const lineEnd = findLineEnd(input, pos);
-    const indentLen = leadingIndentLengthAt(input, pos);
-    const contentStart = pos + indentLen;
-    if (contentStart >= lineEnd) {
-      return -1;
+    if (indentLen > keyIndent) {
+      return contentStart;
     }
-    if (isYamlMappingLine && input.charCodeAt(contentStart) === 35) {
-      pos = advancePastEol(input, lineEnd);
-      continue;
-    }
-    if (input.charCodeAt(contentStart) === 35) {
-      return -1;
-    }
-    if (isYamlMappingLine ? indentLen > keyIndent : indentLen > 0) {
+    if (
+      allowZeroIndentClosedQuote !== undefined &&
+      keyIndent === 0 &&
+      indentLen === 0 &&
+      !isYamlNestedMappingEntryAt(input, contentStart) &&
+      hasClosingQuoteOnLine(input, contentStart, allowZeroIndentClosedQuote)
+    ) {
       return contentStart;
     }
     return -1;
@@ -578,15 +779,43 @@ function findNextIndentedAfterYamlProperty(
 }
 
 /**
+ * Finds the start of the next indented YAML node (property, block indicator, or scalar) after
+ * an EOL, skipping arbitrary blank lines and comment-only lines (`# ...`).
+ * Because skipped blank/comment lines can never themselves be YAML mapping key headers, every
+ * line in a document is visited at most O(1) times across all matches — strictly O(n) total.
+ */
+function findNextYamlIndentedNode(input: string, eolPos: number, baseIndent: number): number {
+  let pos = advancePastEol(input, eolPos);
+  while (pos < input.length) {
+    const lineEnd = findLineEnd(input, pos);
+    const indentLen = leadingIndentLengthAt(input, pos);
+    const contentStart = pos + indentLen;
+    if (contentStart >= lineEnd) {
+      pos = advancePastEol(input, lineEnd);
+      continue;
+    }
+    if (input.charCodeAt(contentStart) === 35) {
+      pos = advancePastEol(input, lineEnd);
+      continue;
+    }
+    return indentLen > baseIndent ? contentStart : -1;
+  }
+  return -1;
+}
+
+/**
  * Linear-time O(n) key/value secret scrubber supporting:
  * - Unquoted, single-quoted, and double-quoted keys with `:` or `=` separators
- * - Optional YAML node properties (`&anchor`, `!!str`, `!custom`, `!<...>`) after `:` (same-line
- *   or indented next-line), preserving tags/anchors while masking the actual scalar value
- * - YAML single-quoted strings with `''` doubled-apostrophe escapes recognized before backslash
- *   escapes (so `'demo\''tail'` masks the entire value) and indented multiline continuation lines
- * - Double-quoted strings with backslash escapes and YAML indented multiline continuation lines
- * - Backtick-quoted strings, unterminated quotes (redacted through end of line / last indented
- *   continuation without swallowing unindented sibling keys), and bare values
+ * - Optional YAML node properties (`&anchor`, `!!str`, `!custom`, `!<...>`) strictly in YAML
+ *   block or flow mapping context (never mid-line prose), skipping arbitrary blank and comment-only
+ *   lines between key / properties and the indented value, and never falsely redacting tags with
+ *   no following scalar value
+ * - Full tagged / next-line indented YAML plain scalars (including multi-word values and indented
+ *   multiline continuations up to any comment, flow terminator, nested mapping, or dedent)
+ * - YAML single-quoted (`''` doubled-apostrophe escapes before backslash) and double-quoted
+ *   multiline continuations in both block mappings and flow mappings (`{...}`, `,`)
+ * - Backtick-quoted strings, unterminated quotes, and O(n) single-line bare values without
+ *   repeated end-of-line scanning
  * - O(n) YAML block-scalar header guard so `|` / `>` headers already handled by
  *   `scrubYamlBlockScalars` are preserved verbatim
  */
@@ -599,8 +828,112 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   let out = "";
   let copyFrom = 0;
   let count = 0;
-  let scannedLinePos = 0;
+
+  // Incremental O(n) line & YAML flow-mapping state tracker.
+  let scannedPos = 0;
   let currentLineStart = 0;
+  let currentLineIndent = 0;
+  let inLeadingIndent = true;
+  let lineIsBlockPrefix = true;
+  let pendingBlockDash = false;
+  let prevNonWsCode = -1;
+  let prevNonWsWasDashSpace = false;
+  let inLineComment = false;
+  const yamlFlowIndentStack: number[] = [];
+
+  // O(1)-amortized line-end cache so repeated lookups on a single physical line never rescan.
+  let cachedLineEndStart = -1;
+  let cachedLineEnd = -1;
+  const getLineEndFrom = (pos: number): number => {
+    if (pos >= cachedLineEndStart && pos <= cachedLineEnd) {
+      return cachedLineEnd;
+    }
+    const end = findLineEnd(input, pos);
+    cachedLineEndStart = pos;
+    cachedLineEnd = end;
+    return end;
+  };
+
+  const advanceScannerTo = (targetPos: number, trackFlowBraces: boolean) => {
+    while (scannedPos < targetPos) {
+      const code = input.charCodeAt(scannedPos);
+      if (code === 10 || code === 13) {
+        if (code === 13 && input.charCodeAt(scannedPos + 1) === 10) {
+          scannedPos += 2;
+        } else {
+          scannedPos += 1;
+        }
+        currentLineStart = scannedPos;
+        currentLineIndent = 0;
+        inLeadingIndent = true;
+        lineIsBlockPrefix = true;
+        pendingBlockDash = false;
+        prevNonWsCode = -1;
+        prevNonWsWasDashSpace = false;
+        inLineComment = false;
+        continue;
+      }
+
+      if (isHorizontalSpaceCode(code)) {
+        if (inLeadingIndent) {
+          currentLineIndent += 1;
+        }
+        if (pendingBlockDash) {
+          pendingBlockDash = false;
+        }
+        if (prevNonWsCode === 45) {
+          prevNonWsWasDashSpace = true;
+        }
+        scannedPos += 1;
+        continue;
+      }
+
+      const wasInLeadingIndent = inLeadingIndent;
+      inLeadingIndent = false;
+
+      if (lineIsBlockPrefix) {
+        if (pendingBlockDash) {
+          lineIsBlockPrefix = false;
+          pendingBlockDash = false;
+        } else if (code === 45) {
+          pendingBlockDash = true;
+        } else {
+          lineIsBlockPrefix = false;
+        }
+      }
+
+      if (trackFlowBraces && !inLineComment) {
+        if (
+          code === 35 &&
+          (wasInLeadingIndent ||
+            (scannedPos > currentLineStart && isHorizontalSpaceCode(input.charCodeAt(scannedPos - 1))))
+        ) {
+          inLineComment = true;
+        } else if (code === 123) {
+          if (
+            wasInLeadingIndent ||
+            prevNonWsCode === 58 ||
+            prevNonWsCode === 91 ||
+            prevNonWsCode === 44 ||
+            prevNonWsCode === 61 ||
+            prevNonWsWasDashSpace
+          ) {
+            if (yamlFlowIndentStack.length < 1024) {
+              yamlFlowIndentStack.push(currentLineIndent);
+            }
+          }
+        } else if (code === 125) {
+          if (yamlFlowIndentStack.length > 0) {
+            yamlFlowIndentStack.pop();
+          }
+        }
+      }
+
+      prevNonWsCode = code;
+      prevNonWsWasDashSpace = false;
+      scannedPos += 1;
+    }
+  };
 
   let match: RegExpExecArray | null;
   while ((match = KV_SECRET_KEY_SEP_RE.exec(input)) !== null) {
@@ -608,21 +941,22 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     const afterSep = matchStart + match[0].length;
     const sep = match[3]!;
 
-    // Incrementally track line start in O(n) total across the whole input.
-    while (scannedLinePos < matchStart) {
-      const code = input.charCodeAt(scannedLinePos);
-      if (code === 10) {
-        currentLineStart = scannedLinePos + 1;
-      } else if (code === 13) {
-        currentLineStart =
-          input.charCodeAt(scannedLinePos + 1) === 10 ? scannedLinePos + 2 : scannedLinePos + 1;
-      }
-      scannedLinePos += 1;
-    }
+    advanceScannerTo(matchStart, true);
 
-    const isYamlMappingLine =
-      sep === ":" && isYamlMappingPrefix(input, currentLineStart, matchStart);
-    const keyIndent = isYamlMappingLine ? matchStart - currentLineStart : -1;
+    const hasValidBlockPrefix = lineIsBlockPrefix && !pendingBlockDash;
+    const isYamlBlockMappingLine = sep === ":" && hasValidBlockPrefix;
+    const isYamlFlowMappingEntry =
+      sep === ":" &&
+      yamlFlowIndentStack.length > 0 &&
+      (hasValidBlockPrefix || prevNonWsCode === 123 || prevNonWsCode === 44);
+    const isYamlContext = isYamlBlockMappingLine || isYamlFlowMappingEntry;
+    const continuationBaseIndent = isYamlFlowMappingEntry
+      ? yamlFlowIndentStack[yamlFlowIndentStack.length - 1]!
+      : isYamlBlockMappingLine
+        ? matchStart - currentLineStart
+        : -1;
+    const hasSpaceAfterSep =
+      afterSep > matchStart && isHorizontalSpaceCode(input.charCodeAt(afterSep - 1));
 
     let valueStart = afterSep;
     let isNextLineIndented = false;
@@ -631,8 +965,40 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       continue;
     }
 
-    if (isEolCode(input.charCodeAt(valueStart))) {
-      // Allow YAML-style `password:\n  value` on the immediate next indented line (never across a blank line).
+    if (isYamlContext) {
+      const startCode = input.charCodeAt(valueStart);
+      if (isEolCode(startCode)) {
+        const nextNode = findNextYamlIndentedNode(input, valueStart, continuationBaseIndent);
+        if (nextNode === -1) {
+          continue;
+        }
+        valueStart = nextNode;
+        isNextLineIndented = true;
+      } else if (startCode === 35 && hasSpaceAfterSep) {
+        // Inline YAML comment directly after key (`password: # comment\n  'dummyvalue'`).
+        const commentLineEnd = getLineEndFrom(valueStart);
+        const nextNode =
+          commentLineEnd < input.length
+            ? findNextYamlIndentedNode(input, commentLineEnd, continuationBaseIndent)
+            : -1;
+        if (nextNode === -1) {
+          KV_SECRET_KEY_SEP_RE.lastIndex = commentLineEnd;
+          advanceScannerTo(commentLineEnd, true);
+          continue;
+        }
+        valueStart = nextNode;
+        isNextLineIndented = true;
+      } else if (
+        isYamlFlowMappingEntry &&
+        (startCode === 44 || startCode === 125 || startCode === 93)
+      ) {
+        continue;
+      }
+    } else if (isEolCode(input.charCodeAt(valueStart))) {
+      // Non-YAML `key:\n  value`: only match immediate next indented non-blank line.
+      if (sep !== ":") {
+        continue;
+      }
       const nextLineStart = advancePastEol(input, valueStart);
       if (nextLineStart >= input.length) {
         continue;
@@ -642,7 +1008,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       if (
         nextContentStart >= input.length ||
         isEolCode(input.charCodeAt(nextContentStart)) ||
-        (isYamlMappingLine ? nextIndent <= keyIndent : nextIndent === 0)
+        nextIndent === 0
       ) {
         continue;
       }
@@ -650,12 +1016,17 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       isNextLineIndented = true;
     }
 
-    // For YAML (`:`) entries, allow up to 2 optional YAML node properties (`&anchor`, `!!str`,
-    // `!custom`, `!<...>`) before the scalar value so tags/anchors are preserved and the actual
-    // secret value is masked. Roll back if no scalar value follows the property.
-    if (sep === ":") {
+    // Only in actual YAML block or flow mapping context (never mid-line prose), allow up to 2
+    // optional YAML node properties (`&anchor`, `!!str`, `!custom`, `!<...>`) before the scalar
+    // value, skipping arbitrary blank lines and comment-only lines between properties and value.
+    // If no scalar value follows the properties (e.g. `password: !!str`), preserve verbatim with 0 redactions.
+    let hasYamlNodeProperty = false;
+    if (isYamlContext) {
       let propPos = valueStart;
       let propNextLine = isNextLineIndented;
+      let propExhaustedWithoutValue = false;
+      let propEndPos = valueStart;
+
       for (let p = 0; p < 2 && propPos < input.length; p += 1) {
         YAML_NODE_PROPERTY_AT_RE.lastIndex = propPos;
         const propMatch = YAML_NODE_PROPERTY_AT_RE.exec(input);
@@ -663,47 +1034,96 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           break;
         }
         const propEnd = propMatch.index + propMatch[0].length;
-        if (propEnd >= input.length) {
-          break;
+        if (propEnd < input.length) {
+          const afterPropCode = input.charCodeAt(propEnd);
+          const isFlowEnd =
+            isYamlFlowMappingEntry &&
+            (afterPropCode === 44 || afterPropCode === 125 || afterPropCode === 93);
+          if (!isHorizontalSpaceCode(afterPropCode) && !isEolCode(afterPropCode) && !isFlowEnd) {
+            break;
+          }
         }
+
+        hasYamlNodeProperty = true;
+        propEndPos = propEnd;
+
         let wsEnd = propEnd;
         while (wsEnd < input.length && isHorizontalSpaceCode(input.charCodeAt(wsEnd))) {
           wsEnd += 1;
         }
-        if (wsEnd > propEnd && wsEnd < input.length && !isEolCode(input.charCodeAt(wsEnd))) {
-          if (input.charCodeAt(wsEnd) === 35) {
-            const commentLineEnd = findLineEnd(input, wsEnd);
-            const nextNode =
-              commentLineEnd < input.length
-                ? findNextIndentedAfterYamlProperty(input, commentLineEnd, keyIndent, isYamlMappingLine)
-                : -1;
-            if (nextNode !== -1) {
-              propPos = nextNode;
-              propNextLine = true;
-              continue;
-            }
-            break;
-          }
-          propPos = wsEnd;
-          continue;
+
+        if (wsEnd >= input.length) {
+          propExhaustedWithoutValue = true;
+          propEndPos = wsEnd;
+          break;
         }
-        if (wsEnd < input.length && isEolCode(input.charCodeAt(wsEnd))) {
-          const nextNode = findNextIndentedAfterYamlProperty(
-            input,
-            wsEnd,
-            keyIndent,
-            isYamlMappingLine,
-          );
+
+        const nextCode = input.charCodeAt(wsEnd);
+        if (
+          isYamlFlowMappingEntry &&
+          (nextCode === 44 || nextCode === 125 || nextCode === 93)
+        ) {
+          propExhaustedWithoutValue = true;
+          propEndPos = wsEnd;
+          break;
+        }
+
+        if (wsEnd > propEnd && nextCode === 35) {
+          const commentLineEnd = getLineEndFrom(wsEnd);
+          propEndPos = commentLineEnd;
+          const nextNode =
+            commentLineEnd < input.length
+              ? findNextYamlIndentedNode(input, commentLineEnd, continuationBaseIndent)
+              : -1;
           if (nextNode !== -1) {
             propPos = nextNode;
             propNextLine = true;
             continue;
           }
+          propExhaustedWithoutValue = true;
+          break;
         }
+
+        if (isEolCode(nextCode)) {
+          propEndPos = wsEnd;
+          const nextNode = findNextYamlIndentedNode(input, wsEnd, continuationBaseIndent);
+          if (nextNode !== -1) {
+            propPos = nextNode;
+            propNextLine = true;
+            continue;
+          }
+          propExhaustedWithoutValue = true;
+          break;
+        }
+
+        if (wsEnd > propEnd) {
+          propPos = wsEnd;
+          continue;
+        }
+
         break;
       }
+
+      if (propExhaustedWithoutValue) {
+        KV_SECRET_KEY_SEP_RE.lastIndex = propEndPos;
+        advanceScannerTo(propEndPos, true);
+        continue;
+      }
+
       valueStart = propPos;
       isNextLineIndented = propNextLine;
+    }
+
+    // If an indented next line under a YAML key starts a nested mapping (`later_key: ok`,
+    // `api_key: nested_secret`, or `{...}`), do not swallow it as a scalar value — let the loop
+    // advance naturally to inspect any nested secret keys.
+    if (
+      isNextLineIndented &&
+      isYamlContext &&
+      (input[valueStart] === "{" || isYamlNestedMappingEntryAt(input, valueStart))
+    ) {
+      KV_SECRET_KEY_SEP_RE.lastIndex = valueStart;
+      continue;
     }
 
     const firstChar = input[valueStart]!;
@@ -716,6 +1136,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       openQuote = "'";
       let i = valueStart + 1;
       let closed = false;
+      const allowZeroIndentQuote = isYamlFlowMappingEntry ? ("'" as const) : undefined;
       while (i < input.length) {
         const ch = input[i]!;
         if (ch === "'") {
@@ -753,8 +1174,13 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           continue;
         }
         if (ch === "\r" || ch === "\n") {
-          if (isYamlMappingLine) {
-            const contPos = findYamlQuotedContinuation(input, i, keyIndent);
+          if (isYamlContext) {
+            const contPos = findYamlQuotedContinuation(
+              input,
+              i,
+              continuationBaseIndent,
+              allowZeroIndentQuote,
+            );
             if (contPos !== -1) {
               i = contPos;
               continue;
@@ -774,6 +1200,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       openQuote = '"';
       let i = valueStart + 1;
       let closed = false;
+      const allowZeroIndentQuote = isYamlFlowMappingEntry ? ('"' as const) : undefined;
       while (i < input.length) {
         const ch = input[i]!;
         if (ch === '"') {
@@ -786,8 +1213,13 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         if (ch === "\\") {
           const next = input[i + 1];
           if (next === "\r" || next === "\n") {
-            if (isYamlMappingLine) {
-              const contPos = findYamlQuotedContinuation(input, i + 1, keyIndent);
+            if (isYamlContext) {
+              const contPos = findYamlQuotedContinuation(
+                input,
+                i + 1,
+                continuationBaseIndent,
+                allowZeroIndentQuote,
+              );
               if (contPos !== -1) {
                 i = contPos;
                 continue;
@@ -801,8 +1233,13 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           continue;
         }
         if (ch === "\r" || ch === "\n") {
-          if (isYamlMappingLine) {
-            const contPos = findYamlQuotedContinuation(input, i, keyIndent);
+          if (isYamlContext) {
+            const contPos = findYamlQuotedContinuation(
+              input,
+              i,
+              continuationBaseIndent,
+              allowZeroIndentQuote,
+            );
             if (contPos !== -1) {
               i = contPos;
               continue;
@@ -854,29 +1291,34 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       }
     } else {
       // Unquoted / bare scalar value.
-      const lineEnd = findLineEnd(input, valueStart);
-      if (sep === ":") {
-        const restOfLine = input.slice(valueStart, lineEnd);
-        if (YAML_BLOCK_SCALAR_REST_RE.test(restOfLine)) {
+      // Only check YAML block-scalar indicators when actually on a YAML block mapping line and
+      // starting with `|` or `>`, avoiding O(n^2) end-of-line scanning on long single-line inputs.
+      if (isYamlBlockMappingLine && (firstChar === "|" || firstChar === ">")) {
+        const lineEnd = getLineEndFrom(valueStart);
+        if (YAML_BLOCK_SCALAR_REST_RE.test(input.slice(valueStart, lineEnd))) {
           KV_SECRET_KEY_SEP_RE.lastIndex = lineEnd;
-          continue;
-        }
-        if (
-          isYamlMappingLine &&
-          lineEnd < input.length &&
-          (YAML_NODE_PROPERTIES_ONLY_RE.test(restOfLine) || restOfLine.startsWith("#")) &&
-          hasIndentedBlockScalarAhead(input, lineEnd, keyIndent)
-        ) {
-          KV_SECRET_KEY_SEP_RE.lastIndex = lineEnd;
+          advanceScannerTo(lineEnd, false);
           continue;
         }
       }
-      if (isNextLineIndented) {
+
+      if (isYamlContext && (hasYamlNodeProperty || isNextLineIndented)) {
+        const scalarEnd = scanYamlPlainScalarEnd(
+          input,
+          valueStart,
+          continuationBaseIndent,
+          isYamlFlowMappingEntry,
+        );
+        valueEnd = scalarEnd;
+        matchEnd = scalarEnd;
+      } else if (isNextLineIndented) {
+        const lineEnd = getLineEndFrom(valueStart);
         valueEnd = lineEnd;
         matchEnd = lineEnd;
       } else {
+        // Strictly O(value_length) scan without scanning to end of line.
         let i = valueStart;
-        while (i < lineEnd && !isBareKvStopChar(input[i]!)) {
+        while (i < input.length && !isBareKvStopChar(input[i]!)) {
           i += 1;
         }
         valueEnd = i;
@@ -887,6 +1329,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     const rawValue = input.slice(valueStart + openQuote.length, valueEnd);
     if (!rawValue || ALREADY_REDACTED_EXACT_RE.test(rawValue)) {
       KV_SECRET_KEY_SEP_RE.lastIndex = matchEnd;
+      advanceScannerTo(matchEnd, false);
       continue;
     }
 
@@ -895,6 +1338,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     copyFrom = matchEnd;
     count += 1;
     KV_SECRET_KEY_SEP_RE.lastIndex = matchEnd;
+    advanceScannerTo(matchEnd, false);
   }
 
   if (count === 0) {
@@ -947,7 +1391,7 @@ const WINDOWS_BARE_LOWER_PART = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?!
 const WINDOWS_BARE_ISOLATED_FIRST = String.raw`(?:\p{L}\.|(?:${PATH_SEGMENT_CHAR}|${APOSTROPHE_IN_NAME})+(?<![.!?]))`;
 const WINDOWS_BARE_ISOLATED_PART = String.raw`(?:${WINDOWS_BARE_NAME_PART}|${WINDOWS_BARE_LOWER_PART})`;
 const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|['"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|])| +(?:[A-Za-z]:[/\\]|(?:${WINDOWS_BARE_PROSE_STOPWORDS}|${WINDOWS_BARE_UPPER_STOPWORDS})(?![\p{L}\p{N}_'\u2019-])))`;
-const WINDOWS_SLASH_CONT_SEGMENT = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'\u2019-])|${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'\u2019-]))${USER_SEGMENT}`;
+const WINDOWS_SLASH_CONT_SEGMENT = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'\u2019/\\-])|${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'\u2019/\\-]))${USER_SEGMENT}`;
 const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${WINDOWS_SLASH_CONT_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+${WINDOWS_BARE_NAME_BOUNDARY}|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){1,3}${WINDOWS_BARE_ISOLATED_END}|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
   `${PATH_START}(?:[A-Za-z]:${PATH_SEPARATOR}[Uu][Ss][Ee][Rr][Ss]${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:[Hh][Oo][Mm][Ee]|[Uu][Ss][Ee][Rr][Ss])${PATH_SEPARATOR}${USER_SEGMENT})` +

@@ -61,6 +61,31 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
         leaks: ["demo',pass", "demo", "pass"],
       },
       {
+        input: "'postgres://user:demo';more@localhost/db'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost/db'",
+        leaks: ["demo';more", "demo", "more"],
+      },
+      {
+        input: "'postgres://user:demo';more@localhost'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost'",
+        leaks: ["demo';more", "demo", "more"],
+      },
+      {
+        input: "postgres://user:demo';more@localhost/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
+        leaks: ["demo';more", "demo", "more"],
+      },
+      {
+        input: "'postgres://user:demo';pass=123@localhost:5432/db'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost:5432/db'",
+        leaks: ["demo';pass=123", "demo", "pass=123"],
+      },
+      {
+        input: "'postgres://user:demo')more@localhost/db'",
+        expected: "'postgres://[REDACTED:CREDENTIALS]@localhost/db'",
+        leaks: ["demo')more", "demo", "more"],
+      },
+      {
         input: "postgres://u:demo,'abc@localhost/db",
         expected: "postgres://[REDACTED:CREDENTIALS]@localhost/db",
         leaks: ["demo,'abc", "demo", "abc"],
@@ -205,6 +230,10 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
       "url=https://example.com:8443,'alice@example.com'",
       "url=https://example.com:8443;'alice@example.com'",
       "url=https://example.com:8443,'alice@example.com',other",
+      "url='https://example.com:8443';email='alice@example.com'",
+      "url='https://example.com:8443',email='alice@example.com'",
+      "'https://example.com:8443';'alice@example.com'",
+      "const u = 'https://example.com:8443';",
       "https://localhost:8443?contact=alice@example.invalid",
       "https://localhost:8443#contact=alice@example.invalid",
     ];
@@ -397,6 +426,12 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: String.raw`C:\Users\will smith`, expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\alice smith\repo\file.ts`, expected: "[REDACTED:HOME]/repo/file.ts" },
       { input: "C:/Users/alice smith/projects/app", expected: "[REDACTED:HOME]/projects/app" },
+      { input: "C:/Users/alice may/docs/readme", expected: "[REDACTED:HOME]/docs/readme" },
+      { input: String.raw`C:\Users\alice may\docs\readme`, expected: "[REDACTED:HOME]/docs/readme" },
+      { input: "C:/Users/alice will/src/index.ts", expected: "[REDACTED:HOME]/src/index.ts" },
+      { input: "C:/Users/alice do/docs/readme", expected: "[REDACTED:HOME]/docs/readme" },
+      { input: "C:/Users/alice AS/docs/readme", expected: "[REDACTED:HOME]/docs/readme" },
+      { input: "C:/Users/alice marie may/docs/readme", expected: "[REDACTED:HOME]/docs/readme" },
       { input: "C:/Users/Carol Smith\nnext line", expected: "[REDACTED:HOME]\nnext line" },
       { input: String.raw`C:\Users\alice smith` + "\nnext line", expected: "[REDACTED:HOME]\nnext line" },
       { input: String.raw`Path (C:\Users\Carol Smith) exists`, expected: "Path ([REDACTED:HOME]) exists" },
@@ -418,7 +453,10 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       expect(res.text).not.toContain("CAROL");
       expect(res.text).not.toContain("alice");
       expect(res.text).not.toContain("marie");
+      expect(res.text).not.toContain("may");
       expect(res.text).not.toContain("will");
+      expect(res.text).not.toContain(" do/");
+      expect(res.text).not.toContain(" AS/");
       expect(res.text).not.toContain("smith");
       expect(res.text).not.toContain("Smith");
       expect(res.text).not.toContain("SMITH");
@@ -1032,6 +1070,160 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         expected: "password:\n  &a\n  !!str\n  '[REDACTED:SECRET]'\nnext_key: safe",
         leaks: ["demo", "tail"],
       },
+      // Finding 2: arbitrary blank lines and comment-only lines between key / YAML tag / anchor and value
+      {
+        input: "password: !!str\n\n  dummyvalue",
+        expected: "password: !!str\n\n  [REDACTED:SECRET]",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "password: !!str\n\n\n  # comment between tag and scalar\n\n  dummyvalue\nnext_key: safe",
+        expected: "password: !!str\n\n\n  # comment between tag and scalar\n\n  [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "password: # comment\n  'dummyvalue'",
+        expected: "password: # comment\n  '[REDACTED:SECRET]'",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "password: # comment\n\n  # second comment\n  \"dummyvalue\"\nnext_key: safe",
+        expected: "password: # comment\n\n  # second comment\n  \"[REDACTED:SECRET]\"\nnext_key: safe",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "password: &a\n\n  # c1\n  !!str # c2\n\n  # c3\n  dummyvalue\nnext_key: safe",
+        expected: "password: &a\n\n  # c1\n  !!str # c2\n\n  # c3\n  [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "password:\n  # comment before scalar\n  'dummyvalue'\nnext_key: safe",
+        expected: "password:\n  # comment before scalar\n  '[REDACTED:SECRET]'\nnext_key: safe",
+        leaks: ["dummyvalue"],
+      },
+      {
+        input: "password: !!str\r\n\r\n  dummyvalue\r\nnext_key: safe",
+        expected: "password: !!str\r\n\r\n  [REDACTED:SECRET]\r\nnext_key: safe",
+        leaks: ["dummyvalue"],
+      },
+      // Finding 3: tagged YAML plain scalars (multi-word and indented multiline continuations)
+      {
+        input: "password: !!str demo phrase",
+        expected: "password: !!str [REDACTED:SECRET]",
+        leaks: ["demo", "phrase"],
+      },
+      {
+        input: "password: !!str demo phrase # trailing note",
+        expected: "password: !!str [REDACTED:SECRET] # trailing note",
+        leaks: ["demo", "phrase"],
+      },
+      {
+        input: "password: !!str demo#notcomment phrase # real comment",
+        expected: "password: !!str [REDACTED:SECRET] # real comment",
+        leaks: ["demo", "notcomment", "phrase"],
+      },
+      {
+        input: "password: !!str demo phrase\n  indented continuation\n  third line\nnext_key: safe",
+        expected: "password: !!str [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["demo", "phrase", "indented", "continuation", "third line"],
+      },
+      {
+        input: "password: !!str demo phrase\n\n  after blank line\n\nnext_key: safe",
+        expected: "password: !!str [REDACTED:SECRET]\n\nnext_key: safe",
+        leaks: ["demo", "phrase", "after blank line"],
+      },
+      {
+        input: "auth:\n  password: &a !custom demo phrase\n    line two\n    line three\n  next_key: safe",
+        expected: "auth:\n  password: &a !custom [REDACTED:SECRET]\n  next_key: safe",
+        leaks: ["demo", "phrase", "line two", "line three"],
+      },
+      {
+        input: "password: !!str\n  demo phrase\n  second line\nnext_key: safe",
+        expected: "password: !!str\n  [REDACTED:SECRET]\nnext_key: safe",
+        leaks: ["demo", "phrase", "second line"],
+      },
+      {
+        input: "{password: !!str demo phrase, other: safe}",
+        expected: "{password: !!str [REDACTED:SECRET], other: safe}",
+        leaks: ["demo", "phrase"],
+      },
+      {
+        input: "{password: !!str demo\n  phrase, other: safe}",
+        expected: "{password: !!str [REDACTED:SECRET], other: safe}",
+        leaks: ["demo", "phrase"],
+      },
+      // Finding 4: multiline quoted scalars in YAML flow mappings
+      {
+        input: "{password: 'dummy first\n  dummy second'}",
+        expected: "{password: '[REDACTED:SECRET]'}",
+        leaks: ["dummy", "first", "second"],
+      },
+      {
+        input: "{user: alice, password: 'dummy first\n  dummy second'}",
+        expected: "{user: alice, password: '[REDACTED:SECRET]'}",
+        leaks: ["dummy", "first", "second"],
+      },
+      {
+        input: '{password: "dummy first\n  dummy second"}',
+        expected: '{password: "[REDACTED:SECRET]"}',
+        leaks: ["dummy", "first", "second"],
+      },
+      {
+        input: '{password: "dummy first\\\n  dummy second"}',
+        expected: '{password: "[REDACTED:SECRET]"}',
+        leaks: ["dummy", "first", "second"],
+      },
+      {
+        input: "  config: {user: alice, password: 'dummy first\n    dummy second'}",
+        expected: "  config: {user: alice, password: '[REDACTED:SECRET]'}",
+        leaks: ["dummy", "first", "second"],
+      },
+      {
+        input: "{\n  password: 'dummy first\n  dummy second'\n}",
+        expected: "{\n  password: '[REDACTED:SECRET]'\n}",
+        leaks: ["dummy", "first", "second"],
+      },
+      {
+        input: "{password: 'dummy first\n\n  dummy second', next: 'ok'}",
+        expected: "{password: '[REDACTED:SECRET]', next: 'ok'}",
+        leaks: ["dummy", "first", "second"],
+      },
+      {
+        input: "{password: 'dummy first\ndummy second'}",
+        expected: "{password: '[REDACTED:SECRET]'}",
+        leaks: ["dummy", "first", "second"],
+      },
+      // Finding 5: mid-line prose with `!` or `&` values must redact the value, not treat it as a YAML tag
+      {
+        input: "status: ok; password: !DummyValue expires today",
+        expected: "status: ok; password: [REDACTED:SECRET] expires today",
+        leaks: ["!DummyValue", "DummyValue"],
+      },
+      {
+        input: "status: ok; password: !!DummyValue expires today",
+        expected: "status: ok; password: [REDACTED:SECRET] expires today",
+        leaks: ["!!DummyValue", "DummyValue"],
+      },
+      {
+        input: "status: ok; api_key: &DummyAnchor expires today",
+        expected: "status: ok; api_key: [REDACTED:SECRET] expires today",
+        leaks: ["&DummyAnchor", "DummyAnchor"],
+      },
+      {
+        input: "status: ok, password: !DummyValue expires today",
+        expected: "status: ok, password: [REDACTED:SECRET] expires today",
+        leaks: ["!DummyValue", "DummyValue"],
+      },
+      {
+        input: "password=!DummyValue expires today",
+        expected: "password=[REDACTED:SECRET] expires today",
+        leaks: ["!DummyValue", "DummyValue"],
+      },
+      {
+        input: "password:#not_a_comment",
+        expected: "password:[REDACTED:SECRET]",
+        leaks: ["not_a_comment"],
+      },
     ];
 
     for (const { input, expected, leaks } of cases) {
@@ -1047,71 +1239,152 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
       expect(again.text).toBe(expected);
       expect(again.count).toBe(0);
     }
+
+    // YAML node properties / comments with no scalar value produce 0 redactions and stay intact
+    const emptyTaggedCases = [
+      "password: !!str",
+      "password: !!str # comment only",
+      "password: &a !!str\nnext_key: safe",
+      "password: # comment only\nnext_key: safe",
+      "{password: !!str, next: safe}",
+      "password: &cfg\n  min_length: 12",
+    ];
+    for (const input of emptyTaggedCases) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(input);
+      expect(res.count).toBe(0);
+      expect(res.categories).toEqual([]);
+    }
+
+    // Unterminated quote inside a YAML flow mapping must not swallow unindented sibling keys
+    const unterminatedFlow = scrubSecretsAndPii("{password: 'unclosed_secret\nnext_key: safe", {
+      redactHighEntropy: false,
+    });
+    expect(unterminatedFlow.text).toBe("{password: '[REDACTED:SECRET]\nnext_key: safe");
+    expect(unterminatedFlow.count).toBe(1);
   });
 
-  test("handles hundreds of tagged YAML secret headers in linear O(n) time", () => {
-    const entryCount = 600;
-    const blocks: string[] = [];
-    for (let i = 0; i < entryCount; i += 1) {
-      blocks.push(`svc_${i}_secret: !!str\n  # note ${i}\n  |\n    dummy_body_${i}\n`);
+  test("scales linearly O(n) across tagged YAML headers, property-only headers, and single-line bare assignments", () => {
+    const scrubOpts = {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    };
+
+    const measureMedianPerCallMs = (fn: () => void, batchSize: number, runs = 5): number => {
+      // Warm up JIT before measuring
+      fn();
+      const samples: number[] = [];
+      for (let r = 0; r < runs; r += 1) {
+        const start = performance.now();
+        for (let b = 0; b < batchSize; b += 1) {
+          fn();
+        }
+        samples.push((performance.now() - start) / batchSize);
+      }
+      samples.sort((a, b) => a - b);
+      return samples[Math.floor(samples.length / 2)]!;
+    };
+
+    const smallN = 500;
+    const scaleFactor = 10;
+    const largeN = smallN * scaleFactor; // 10x input -> ~10x for O(n) vs ~100x for O(n^2)
+
+    const workloads: Array<{
+      name: string;
+      build: (n: number) => string;
+      expectedCount: (n: number) => number;
+      verify: (text: string, n: number) => void;
+    }> = [
+      {
+        name: "tagged YAML block scalars",
+        build: (n) =>
+          Array.from(
+            { length: n },
+            (_, i) => `svc_${i}_secret: !!str\n  # note ${i}\n  |\n    dummy_body_${i}\n`,
+          ).join(""),
+        expectedCount: (n) => n,
+        verify: (text, n) => {
+          expect(text).not.toContain("dummy_body_0");
+          expect(text).not.toContain(`dummy_body_${n - 1}`);
+          expect(text).toContain("svc_0_secret: !!str\n  # note 0\n  |\n    [REDACTED:SECRET]\n");
+        },
+      },
+      {
+        name: "inline tagged YAML plain scalars",
+        build: (n) =>
+          Array.from(
+            { length: n },
+            (_, i) => `svc_${i}_api_key: &a${i} !!str dummy val ${i}`,
+          ).join("\n"),
+        expectedCount: (n) => n,
+        verify: (text, n) => {
+          expect(text).not.toContain("dummy val 0");
+          expect(text).not.toContain(`dummy val ${n - 1}`);
+          expect(text).toContain("svc_0_api_key: &a0 !!str [REDACTED:SECRET]");
+        },
+      },
+      {
+        name: "property-only YAML headers with no secret values",
+        build: (n) => Array.from({ length: n }, (_, i) => `svc_${i}_password: !!str`).join("\n"),
+        expectedCount: () => 0,
+        verify: (text, n) => {
+          expect(text).toContain("svc_0_password: !!str");
+          expect(text).toContain(`svc_${n - 1}_password: !!str`);
+        },
+      },
+      {
+        name: "single-line bare '=' assignments",
+        build: (n) => Array.from({ length: n }, (_, i) => `password=v${i}`).join(" "),
+        expectedCount: (n) => n,
+        verify: (text, n) => {
+          expect(text).not.toContain("=v0");
+          expect(text).not.toContain(`=v${n - 1}`);
+          expect(text.startsWith("password=[REDACTED:SECRET] ")).toBe(true);
+        },
+      },
+      {
+        name: "single-line bare ':' assignments",
+        build: (n) => Array.from({ length: n }, (_, i) => `password: v${i}`).join(" "),
+        expectedCount: (n) => n,
+        verify: (text, n) => {
+          expect(text).not.toContain(": v0");
+          expect(text).not.toContain(`: v${n - 1}`);
+          expect(text.startsWith("password: [REDACTED:SECRET] ")).toBe(true);
+        },
+      },
+      {
+        name: "single-line YAML flow mapping entries",
+        build: (n) => `{${Array.from({ length: n }, (_, i) => `password: v${i}`).join(", ")}}`,
+        expectedCount: (n) => n,
+        verify: (text, n) => {
+          expect(text).not.toContain(": v0");
+          expect(text).not.toContain(`: v${n - 1}`);
+          expect(text.startsWith("{password: [REDACTED:SECRET], ")).toBe(true);
+        },
+      },
+    ];
+
+    for (const workload of workloads) {
+      const smallDoc = workload.build(smallN);
+      const largeDoc = workload.build(largeN);
+
+      const smallRes = scrubSecretsAndPii(smallDoc, scrubOpts);
+      const largeRes = scrubSecretsAndPii(largeDoc, scrubOpts);
+
+      expect(smallRes.count).toBe(workload.expectedCount(smallN));
+      expect(largeRes.count).toBe(workload.expectedCount(largeN));
+      workload.verify(smallRes.text, smallN);
+      workload.verify(largeRes.text, largeN);
+
+      const smallMs = measureMedianPerCallMs(() => scrubSecretsAndPii(smallDoc, scrubOpts), 8);
+      const largeMs = measureMedianPerCallMs(() => scrubSecretsAndPii(largeDoc, scrubOpts), 2);
+      const ratio = largeMs / Math.max(smallMs, 0.05);
+
+      // For 10x input growth, O(n) scales ~10x while O(n^2) scales ~100x.
+      expect(ratio).toBeLessThan(35);
+      expect(largeMs).toBeLessThan(500);
     }
-    const largeTaggedDoc = blocks.join("");
-
-    // Warm up JIT before timing
-    scrubSecretsAndPii("svc_0_secret: !!str\n  |\n    dummy_body_0\n", {
-      redactPii: false,
-      redactHighEntropy: false,
-      redactLocalPaths: false,
-    });
-
-    const start = performance.now();
-    const res = scrubSecretsAndPii(largeTaggedDoc, {
-      redactPii: false,
-      redactHighEntropy: false,
-      redactLocalPaths: false,
-    });
-    const elapsedMs = performance.now() - start;
-
-    expect(res.count).toBe(entryCount);
-    expect(res.categories).toEqual(["secret_field"]);
-    expect(res.text).not.toContain("dummy_body_0");
-    expect(res.text).not.toContain(`dummy_body_${entryCount - 1}`);
-    expect(res.text).toContain("svc_0_secret: !!str\n  # note 0\n  |\n    [REDACTED:SECRET]\n");
-    expect(elapsedMs).toBeLessThan(250);
-
-    // Also test hundreds of inline tagged scalar headers and property-only headers without blocks
-    const inlineLines: string[] = [];
-    for (let i = 0; i < entryCount; i += 1) {
-      inlineLines.push(`svc_${i}_api_key: &a${i} !!str dummy_val_${i}`);
-    }
-    const inlineStart = performance.now();
-    const inlineRes = scrubSecretsAndPii(inlineLines.join("\n"), {
-      redactPii: false,
-      redactHighEntropy: false,
-      redactLocalPaths: false,
-    });
-    const inlineElapsedMs = performance.now() - inlineStart;
-
-    expect(inlineRes.count).toBe(entryCount);
-    expect(inlineRes.text).not.toContain("dummy_val_0");
-    expect(inlineRes.text).not.toContain(`dummy_val_${entryCount - 1}`);
-    expect(inlineRes.text).toContain("svc_0_api_key: &a0 !!str [REDACTED:SECRET]");
-    expect(inlineElapsedMs).toBeLessThan(250);
-
-    // Also test hundreds of property-only secret headers without a following block scalar
-    const propOnlyLines: string[] = [];
-    for (let i = 0; i < entryCount; i += 1) {
-      propOnlyLines.push(`svc_${i}_password: !!str`);
-    }
-    const propOnlyStart = performance.now();
-    const propOnlyRes = scrubSecretsAndPii(propOnlyLines.join("\n"), {
-      redactPii: false,
-      redactHighEntropy: false,
-      redactLocalPaths: false,
-    });
-    const propOnlyElapsedMs = performance.now() - propOnlyStart;
-    expect(propOnlyRes.count).toBe(entryCount);
-    expect(propOnlyElapsedMs).toBeLessThan(250);
   });
 });
 
