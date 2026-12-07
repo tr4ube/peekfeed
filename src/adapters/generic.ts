@@ -38,6 +38,7 @@ interface GenericHistoryHandoff {
   dev: number;
   ino: number;
   seq: number;
+  pendingEvents?: RawAgentEvent[];
 }
 
 export class GenericJsonlAdapter implements PublisherAdapter {
@@ -190,19 +191,29 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       startOffset: session.startOffset ?? handoff?.offset,
     });
     let starting = true;
+    let stopped = false;
     let startupError: Error | undefined;
+    const initialEvents: RawAgentEvent[] = handoff?.pendingEvents ? [...handoff.pendingEvents] : [];
     let stop: () => void;
     try {
       stop = tailer.start(
         (line) => {
+          if (stopped) return;
           seq += 1;
           const ev = parseGenericEventLine(line, seq);
           if (ev) {
-            onEvent(ev);
+            if (starting) {
+              initialEvents.push(ev);
+            } else {
+              onEvent(ev);
+            }
           }
         },
         (err) => {
+          if (stopped) return;
           if (starting && strictPin) {
+            stopped = true;
+            tailer.stop();
             startupError = err;
             return;
           }
@@ -210,19 +221,56 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         },
       );
     } catch (err) {
+      stopped = true;
       tailer.stop();
       throw err;
     }
-    starting = false;
-    if (startupError || (strictPin && !tailer.isOpen)) {
+    if (startupError || stopped || (strictPin && !tailer.isOpen)) {
+      stopped = true;
       stop();
       throw startupError ?? new SourceLostError("Generic transcript failed to open during startup");
     }
-    // Only consume the one-shot offset/sequence handoff AFTER the pinned tailer has opened and
-    // validated the file identity; failed watch() attempts keep the pin and handoff intact.
+
+    const drainedOffset = Math.max(0, tailer.byteOffset - tailer.pendingByteLength);
+    const saveRetryCheckpoint = (fromIndex: number) => {
+      if (session.startOffset !== undefined || pinnedDev === undefined || pinnedIno === undefined) {
+        return;
+      }
+      this.historyHandoffs.set(session, {
+        sourceLocation: session.sourceLocation,
+        offset: drainedOffset,
+        dev: pinnedDev,
+        ino: pinnedIno,
+        seq,
+        pendingEvents: initialEvents.slice(fromIndex),
+      });
+    };
+
+    for (let i = 0; i < initialEvents.length; i += 1) {
+      if (stopped) {
+        stop();
+        saveRetryCheckpoint(i);
+        throw startupError ?? new SourceLostError("Generic transcript stopped during startup delivery");
+      }
+      try {
+        onEvent(initialEvents[i]!);
+      } catch (error) {
+        stopped = true;
+        stop();
+        saveRetryCheckpoint(i);
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+    }
+
+    starting = false;
+    // Only consume the one-shot offset/sequence handoff AFTER the pinned tailer has opened,
+    // validated the file identity, and delivered all buffered startup events.
     if (pendingHandoff !== undefined) {
       this.historyHandoffs.delete(session);
     }
-    return stop;
+    return () => {
+      stopped = true;
+      stop();
+    };
   }
 }

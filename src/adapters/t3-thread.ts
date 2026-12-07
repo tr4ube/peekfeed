@@ -473,6 +473,17 @@ function inspectDiffGitHeader(
     return false;
   }
 
+  let symmetricHalf: string | undefined;
+  if (trimmed.length >= 3 && trimmed.length % 2 === 1) {
+    const mid = (trimmed.length - 1) / 2;
+    if (trimmed[mid] === " ") {
+      const half = trimmed.slice(0, mid);
+      if (half.includes(" ") && half === trimmed.slice(mid + 1)) {
+        symmetricHalf = half;
+      }
+    }
+  }
+
   if (trimmed.startsWith("a/")) {
     const firstIdx = trimmed.indexOf(" b/", 2);
     if (firstIdx !== -1) {
@@ -504,38 +515,34 @@ function inspectDiffGitHeader(
         sectionPairs.length > 1
           ? sectionPairs.filter(([oldPath, newPath]) => oldPath !== undefined && oldPath === newPath)
           : sectionPairs;
-      const chosenPairs = equalPairs.length > 0 ? equalPairs : sectionPairs;
-      for (const [oldPath, newPath] of chosenPairs) {
-        addSectionPath(section, oldPath);
-        addSectionPath(section, newPath);
+      if (equalPairs.length > 0 || symmetricHalf === undefined) {
+        const chosenPairs = equalPairs.length > 0 ? equalPairs : sectionPairs;
+        for (const [oldPath, newPath] of chosenPairs) {
+          addSectionPath(section, oldPath);
+          addSectionPath(section, newPath);
+        }
+        if (chosenPairs.length === 1) {
+          section.gitOldPath = chosenPairs[0]![0];
+          section.gitNewPath = chosenPairs[0]![1];
+        } else {
+          section.gitAmbiguous = true;
+        }
+        return false;
       }
-      if (chosenPairs.length === 1) {
-        section.gitOldPath = chosenPairs[0]![0];
-        section.gitNewPath = chosenPairs[0]![1];
-      } else {
-        section.gitAmbiguous = true;
-      }
-      return false;
     }
   }
 
   let recordedSymmetricSectionPath = false;
-  if (trimmed.length >= 3 && trimmed.length % 2 === 1) {
-    const mid = (trimmed.length - 1) / 2;
-    if (trimmed[mid] === " ") {
-      const half = trimmed.slice(0, mid);
-      if (half.includes(" ") && half === trimmed.slice(mid + 1)) {
-        if (recordDiffPaths(normalizeDiffHeaderPaths(half), observedPaths, state)) {
-          return true;
-        }
-        section.noPrefix = true;
-        const symPath = normalizeSectionHeaderPath(half, "none");
-        addSectionPath(section, symPath);
-        section.gitOldPath = symPath;
-        section.gitNewPath = symPath;
-        recordedSymmetricSectionPath = true;
-      }
+  if (symmetricHalf !== undefined) {
+    if (recordDiffPaths(normalizeDiffHeaderPaths(symmetricHalf), observedPaths, state)) {
+      return true;
     }
+    section.noPrefix = true;
+    const symPath = normalizeSectionHeaderPath(symmetricHalf, "none");
+    addSectionPath(section, symPath);
+    section.gitOldPath = symPath;
+    section.gitNewPath = symPath;
+    recordedSymmetricSectionPath = true;
   }
 
   section.noPrefix = true;

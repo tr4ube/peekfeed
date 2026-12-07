@@ -9233,4 +9233,407 @@ describe("Antigravity transcript adapter hardening", () => {
       stop();
     }
   });
+
+  test("retrying watch() after partial startup delivery does not duplicate accepted events across Codex, Claude, and GenericJsonl adapters", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    mkdirSync(workspaceDir, { recursive: true });
+
+    // 1. CodexCliAdapter
+    {
+      const rolloutPath = join(fixture, "codex-partial-startup-retry.jsonl");
+      writeFileSync(
+        rolloutPath,
+        [
+          JSON.stringify({
+            timestamp: "2026-12-07T07:00:00.000Z",
+            type: "session_meta",
+            payload: { cwd: workspaceDir, git: { branch: "main" } },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T07:00:01.000Z",
+            type: "event_msg",
+            payload: { type: "user_message", message: "Initial codex history prompt" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const adapter = new CodexCliAdapter({ pollIntervalMs: POLL_MS });
+      const desc = CodexCliAdapter.descriptorForFile(rolloutPath);
+      const history = await adapter.readHistory(desc);
+      expect(history).toHaveLength(1);
+
+      // Append two events after readHistory() before watch() starts:
+      // event #1 opens a tool call (testing parser state preservation), event #2 is a message.
+      appendFileSync(
+        rolloutPath,
+        [
+          JSON.stringify({
+            timestamp: "2026-12-07T07:00:02.000Z",
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              call_id: "call_partial_1",
+              name: "exec_command",
+              arguments: JSON.stringify({ cmd: "echo codex-partial", workdir: workspaceDir }),
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T07:00:03.000Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "Second codex startup event" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const firstAccepted: RawAgentEvent[] = [];
+      let callCount = 0;
+      await expect(
+        adapter.watch(desc, (ev) => {
+          callCount += 1;
+          if (callCount === 2) {
+            throw new Error("Transient codex failure on event #2");
+          }
+          firstAccepted.push(ev);
+        }),
+      ).rejects.toThrow("Transient codex failure on event #2");
+      expect(firstAccepted).toHaveLength(1);
+      expect(firstAccepted[0]).toMatchObject({
+        id: "codex-3:call",
+        kind: "tool_call",
+        command: "echo codex-partial",
+      });
+
+      const retryDelivered: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        desc,
+        (ev) => retryDelivered.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        // Retry must deliver ONLY event #2 (never duplicating event #1).
+        expect(retryDelivered).toHaveLength(1);
+        expect(retryDelivered[0]).toMatchObject({
+          id: "codex-4:agent",
+          kind: "message",
+          text: "Second codex startup event",
+        });
+
+        // Continue streaming subsequent event #3, verifying preserved parser state links call_partial_1.
+        appendFileSync(
+          rolloutPath,
+          `${JSON.stringify({
+            timestamp: "2026-12-07T07:00:04.000Z",
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: "call_partial_1",
+              output: "codex-partial-ok",
+            },
+          })}\n`,
+          "utf8",
+        );
+
+        await until(() => retryDelivered.length >= 2);
+        expect(errors).toEqual([]);
+        expect(retryDelivered).toHaveLength(2);
+        expect(retryDelivered[1]).toMatchObject({
+          id: "codex-5:out",
+          kind: "tool_call",
+          toolName: "exec_command",
+          summary: "exec_command: echo codex-partial (completed)",
+          command: "echo codex-partial",
+          rawStdout: "codex-partial-ok",
+          context: { repoPath: workspaceDir, branch: "main" },
+        });
+      } finally {
+        stop();
+      }
+    }
+
+    // 2. ClaudeCodeAdapter
+    {
+      const transcriptPath = join(fixture, "claude-partial-startup-retry.jsonl");
+      writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          type: "user",
+          uuid: "claude-hist-1",
+          timestamp: "2026-12-07T07:10:00.000Z",
+          cwd: workspaceDir,
+          message: { role: "user", content: "Initial claude history prompt" },
+        })}\n`,
+        "utf8",
+      );
+
+      const adapter = new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS });
+      const desc = ClaudeCodeAdapter.descriptorForFile(transcriptPath);
+      const history = await adapter.readHistory(desc);
+      expect(history).toHaveLength(1);
+
+      appendFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({
+            type: "assistant",
+            uuid: "claude-start-1",
+            timestamp: "2026-12-07T07:10:01.000Z",
+            cwd: workspaceDir,
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu_partial_1",
+                  name: "Bash",
+                  input: { command: "echo claude-partial" },
+                },
+              ],
+            },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: "claude-start-2",
+            timestamp: "2026-12-07T07:10:02.000Z",
+            cwd: workspaceDir,
+            message: { role: "assistant", content: "Second claude startup event" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const firstAccepted: RawAgentEvent[] = [];
+      let callCount = 0;
+      await expect(
+        adapter.watch(desc, (ev) => {
+          callCount += 1;
+          if (callCount === 2) {
+            throw new Error("Transient claude failure on event #2");
+          }
+          firstAccepted.push(ev);
+        }),
+      ).rejects.toThrow("Transient claude failure on event #2");
+      expect(firstAccepted).toHaveLength(1);
+      expect(firstAccepted[0]).toMatchObject({
+        id: "claude-start-1:tool:1",
+        kind: "tool_call",
+        toolName: "Bash",
+        command: "echo claude-partial",
+      });
+
+      const retryDelivered: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        desc,
+        (ev) => retryDelivered.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(retryDelivered).toHaveLength(1);
+        expect(retryDelivered[0]).toMatchObject({
+          id: "claude-start-2:asst",
+          kind: "message",
+          text: "Second claude startup event",
+        });
+
+        // Continue streaming subsequent event #3, verifying preserved parser state correlates toolu_partial_1.
+        appendFileSync(
+          transcriptPath,
+          `${JSON.stringify({
+            type: "user",
+            uuid: "claude-live-3",
+            timestamp: "2026-12-07T07:10:03.000Z",
+            cwd: workspaceDir,
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "toolu_partial_1",
+                  content: "claude-partial-ok",
+                },
+              ],
+            },
+          })}\n`,
+          "utf8",
+        );
+
+        await until(() => retryDelivered.length >= 2);
+        expect(errors).toEqual([]);
+        expect(retryDelivered).toHaveLength(2);
+        expect(retryDelivered[1]).toMatchObject({
+          id: "claude-live-3:res:1",
+          kind: "tool_call",
+          toolName: "Bash",
+          command: "echo claude-partial",
+          rawStdout: "claude-partial-ok",
+        });
+      } finally {
+        stop();
+      }
+    }
+
+    // 3. GenericJsonlAdapter
+    {
+      const genericPath = join(fixture, "generic-partial-startup-retry.jsonl");
+      writeFileSync(
+        genericPath,
+        `${JSON.stringify({
+          ts: 1_700_000_010_000,
+          kind: "message",
+          role: "user",
+          text: "Initial generic history prompt",
+        })}\n`,
+        "utf8",
+      );
+
+      const adapter = new GenericJsonlAdapter({ filePath: genericPath, pollIntervalMs: POLL_MS });
+      const desc = GenericJsonlAdapter.descriptorForFile(genericPath);
+      const history = await adapter.readHistory(desc);
+      expect(history).toMatchObject([{ id: "generic-1", text: "Initial generic history prompt" }]);
+
+      // Omit explicit id so fallback sequence continuity across retry is verified too.
+      appendFileSync(
+        genericPath,
+        [
+          JSON.stringify({
+            ts: 1_700_000_011_000,
+            kind: "message",
+            role: "assistant",
+            text: "First generic startup event",
+          }),
+          JSON.stringify({
+            ts: 1_700_000_012_000,
+            kind: "message",
+            role: "assistant",
+            text: "Second generic startup event",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const firstAccepted: RawAgentEvent[] = [];
+      let callCount = 0;
+      await expect(
+        adapter.watch(desc, (ev) => {
+          callCount += 1;
+          if (callCount === 2) {
+            throw new Error("Transient generic failure on event #2");
+          }
+          firstAccepted.push(ev);
+        }),
+      ).rejects.toThrow("Transient generic failure on event #2");
+      expect(firstAccepted).toHaveLength(1);
+      expect(firstAccepted[0]).toMatchObject({
+        id: "generic-2",
+        text: "First generic startup event",
+      });
+
+      const retryDelivered: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        desc,
+        (ev) => retryDelivered.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        expect(retryDelivered).toHaveLength(1);
+        expect(retryDelivered[0]).toMatchObject({
+          id: "generic-3",
+          text: "Second generic startup event",
+        });
+
+        appendFileSync(
+          genericPath,
+          `${JSON.stringify({
+            ts: 1_700_000_013_000,
+            kind: "message",
+            role: "assistant",
+            text: "Third generic live event",
+          })}\n`,
+          "utf8",
+        );
+
+        await until(() => retryDelivered.length >= 2);
+        expect(errors).toEqual([]);
+        expect(retryDelivered).toHaveLength(2);
+        expect(retryDelivered[1]).toMatchObject({
+          id: "generic-4",
+          text: "Third generic live event",
+        });
+      } finally {
+        stop();
+      }
+    }
+  });
+
+  test("mode-only git diff --no-prefix preserves literal path a/sub b/file.ts while enforcing blocklist on blocked mode-only paths", () => {
+    const modeOnlyNoPrefix = [
+      "diff --git a/sub b/file.ts a/sub b/file.ts",
+      "old mode 100644",
+      "new mode 100755",
+    ].join("\n");
+
+    const modeOnlyNoPrefixCreate = [
+      "diff --git a/sub b/new-empty.ts a/sub b/new-empty.ts",
+      "new file mode 100644",
+    ].join("\n");
+
+    const hunkNoPrefixWithInternalBSlash = [
+      "diff --git a/sub b/file.ts a/sub b/file.ts",
+      "--- a/sub b/file.ts",
+      "+++ a/sub b/file.ts",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    const modeOnlyStandardPrefixWithInternalBSlash = [
+      "diff --git a/sub b/file.ts b/sub b/file.ts",
+      "old mode 100644",
+      "new mode 100755",
+    ].join("\n");
+
+    const allowed = parseT3ThreadItems([
+      threadItem(970, { type: "file_change", text: modeOnlyNoPrefix }),
+      threadItem(971, { type: "file_change", text: modeOnlyNoPrefixCreate }),
+      threadItem(972, { type: "file_change", text: hunkNoPrefixWithInternalBSlash }),
+      threadItem(973, { type: "file_change", text: modeOnlyStandardPrefixWithInternalBSlash }),
+    ]);
+
+    expect(allowed).toMatchObject([
+      { kind: "file_change", filePath: "a/sub b/file.ts", changeType: "modify" },
+      { kind: "file_change", filePath: "a/sub b/new-empty.ts", changeType: "create" },
+      { kind: "file_change", filePath: "a/sub b/file.ts", changeType: "modify" },
+      { kind: "file_change", filePath: "sub b/file.ts", changeType: "modify" },
+    ]);
+
+    const blockedModeOnlyTail = [
+      "diff --git a/sub b/.env a/sub b/.env",
+      "old mode 100644",
+      "new mode 100755",
+    ].join("\n");
+
+    const blockedModeOnlyHead = [
+      "diff --git a/.env b/file.ts a/.env b/file.ts",
+      "old mode 100644",
+      "new mode 100755",
+    ].join("\n");
+
+    const blockedModeOnlyMiddle = [
+      "diff --git a/sub .env b/file.ts a/sub .env b/file.ts",
+      "old mode 100644",
+      "new mode 100755",
+    ].join("\n");
+
+    const rejected = parseT3ThreadItems([
+      threadItem(974, { type: "file_change", text: blockedModeOnlyTail }),
+      threadItem(975, { type: "file_change", text: blockedModeOnlyHead }),
+      threadItem(976, { type: "file_change", text: blockedModeOnlyMiddle }),
+    ]);
+    expect(rejected).toEqual([]);
+  });
 });
