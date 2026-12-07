@@ -731,6 +731,158 @@ describe("Host UX v3 Shutter -> Live Pill Browser UI (picker-ui.ts)", () => {
     expect(startCalls).toBe(1);
   });
 
+  test("Truncated 1-match discovery suppresses auto-focus, hides nonce-bind, and allows explicit selection", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: true,
+    });
+
+    let bindCalls = 0;
+    let startCalls = 0;
+    const h = createPickerHarness({
+      html,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") {
+          return { ok: true, status: 200, json: async () => ({ active: false }) };
+        }
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              snapshotId: "snap_trunc_1",
+              ambiguous: false,
+              ambiguousPins: [],
+              focus: null,
+              truncated: true,
+              sessions: [
+                { id: "sess_only", pin: "pin_only", agent: "claude", title: "Only Visible", updatedAt: Date.now() - 4000, matchesWorkspace: true, branch: "main" },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          bindCalls += 1;
+          return { ok: false, status: 409, json: async () => ({ error: "not_ambiguous" }) };
+        }
+        if (url === "/api/launcher/start") {
+          startCalls += 1;
+          return { ok: true, status: 200, json: async () => ({ share: { shareId: "sh_trunc", shareUrl: "https://ex.test" } }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Auto-focus is suppressed: chooser is shown, nonce-box is hidden, and Enter does not start.
+    expect(h.getEl("state-ambiguous").classList.contains("hidden")).toBe(false);
+    expect(h.getEl("state-shutter").classList.contains("hidden")).toBe(true);
+    expect(h.getEl("nonce-box").classList.contains("hidden")).toBe(true);
+    expect(h.getEl("btn-ambiguous-start").disabled).toBe(true);
+
+    h.getEl("btn-nonce-bind").click();
+    h.dispatchDocKeydown("Enter");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bindCalls).toBe(0);
+    expect(startCalls).toBe(0);
+
+    // Explicitly selecting the 1 visible candidate transitions cleanly to Ready Shutter and allows starting.
+    const candButtons = findDescendants(
+      h.getEl("ambiguous-candidates-list"),
+      (node) => node.getAttribute("data-select-candidate") === "pin_only",
+    );
+    expect(candButtons).toHaveLength(1);
+    h.dispatchDocClick(candButtons[0]!);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.getEl("state-shutter").classList.contains("hidden")).toBe(false);
+    expect(h.api.getState().explicitlySelectedKey).toBe("pin_only");
+
+    h.dispatchDocKeydown("Enter");
+    await new Promise((r) => setTimeout(r, 25));
+    expect(startCalls).toBe(1);
+    expect(bindCalls).toBe(0);
+  });
+
+  test("Truncated 2+ ambiguous discovery hides and disables nonce-bind while preserving manual selection", async () => {
+    const html = renderLauncherPickerHtml({
+      launcherToken: "legacy-tok",
+      workspaceName: "peekfeed",
+      tunnelAvailable: true,
+    });
+
+    let bindCalls = 0;
+    let startCalls = 0;
+    const h = createPickerHarness({
+      html,
+      fetchImpl: async (url) => {
+        if (url === "/api/launcher/active") {
+          return { ok: true, status: 200, json: async () => ({ active: false }) };
+        }
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              snapshotId: "snap_trunc_2",
+              ambiguous: true,
+              ambiguousPins: ["pin_a", "pin_b"],
+              focus: null,
+              truncated: true,
+              sessions: [
+                { id: "sess_a", pin: "pin_a", agent: "claude", title: "Visible A", updatedAt: Date.now() - 4000, matchesWorkspace: true, branch: "feat/a" },
+                { id: "sess_b", pin: "pin_b", agent: "claude", title: "Visible B", updatedAt: Date.now() - 8000, matchesWorkspace: true, branch: "feat/b" },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind") {
+          bindCalls += 1;
+          return { ok: false, status: 409, json: async () => ({ error: "discovery_truncated" }) };
+        }
+        if (url === "/api/launcher/start") {
+          startCalls += 1;
+          return { ok: true, status: 200, json: async () => ({ share: { shareId: "sh_trunc_2", shareUrl: "https://ex.test" } }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Even with 2 visible ambiguous pins, truncated discovery MUST hide & disable nonce-bind and lock auto-focus.
+    expect(h.getEl("state-ambiguous").classList.contains("hidden")).toBe(false);
+    expect(h.getEl("state-shutter").classList.contains("hidden")).toBe(true);
+    expect(h.getEl("nonce-box").classList.contains("hidden")).toBe(true);
+    expect(h.getEl("btn-nonce-bind").disabled).toBe(true);
+    expect(h.getEl("btn-ambiguous-start").disabled).toBe(true);
+
+    h.getEl("btn-nonce-bind").click();
+    h.dispatchDocKeydown("Enter");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bindCalls).toBe(0);
+    expect(startCalls).toBe(0);
+
+    // Manual selection of a visible candidate enables the start CTA while keeping nonce-bind hidden & disabled.
+    const candButtons = findDescendants(
+      h.getEl("ambiguous-candidates-list"),
+      (node) => node.getAttribute("data-select-candidate") === "pin_b",
+    );
+    expect(candButtons).toHaveLength(1);
+    h.dispatchDocClick(candButtons[0]!);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.api.getState().explicitlySelectedKey).toBe("pin_b");
+    expect(h.getEl("btn-ambiguous-start").disabled).toBe(false);
+    expect(h.getEl("nonce-box").classList.contains("hidden")).toBe(true);
+    expect(h.getEl("btn-nonce-bind").disabled).toBe(true);
+
+    h.dispatchDocKeydown("Enter");
+    await new Promise((r) => setTimeout(r, 25));
+    expect(startCalls).toBe(1);
+    expect(bindCalls).toBe(0);
+  });
+
   test("State 3 & 4A/4B: Clipboard-denied keeps LIVE without re-calling start, Inline Knock uses strict textContent + share-scoped routes, Drift Guard & Retry reuse clientRequestId", async () => {
     const html = renderLauncherPickerHtml({
       launcherToken: "legacy-tok",

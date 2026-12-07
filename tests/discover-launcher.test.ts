@@ -23,6 +23,7 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
   discoverSessions,
   pickBestWorkspaceSession,
@@ -87,7 +88,7 @@ function fixture(root: string) {
   writeFileSync(join(workspaceDir, ".env"), `DUMMY_SECRET=${SECRET}\n`);
   return {
     workspaceDir, foreignWorkspace, claudePath, codexPath, foreignPath, encodedPath, genericPath,
-    discoverOptions: { workspaceDir, claudeProjectsDir, codexSessionsDir, genericDirs, includeDefaultAgentDirs: false },
+    discoverOptions: { workspaceDir, homeDir: root, claudeProjectsDir, codexSessionsDir, genericDirs, includeDefaultAgentDirs: false },
   };
 }
 
@@ -183,10 +184,16 @@ afterEach(async () => {
 });
 
 async function startLauncher(options: Partial<LauncherServerOptions> = {}) {
+  const consentHomeDir = join(root, "home");
+  mkdirSync(consentHomeDir, { recursive: true });
+  const consentConfigDir = options.consentConfigDir ?? join(root, "consents-config");
+  const consentStore =
+    options.consentStore ??
+    new DirectoryConsentStore({ configDir: consentConfigDir, homeDir: consentHomeDir });
   launcher = new PeekfeedLauncherServer({
     workspaceDir: data.workspaceDir,
     discoverOptions: data.discoverOptions,
-    consentConfigDir: join(root, "consents-config"),
+    consentStore,
     controlFilePath: join(root, "runtime", "launcher.json"),
     renderHtml: ({ workspaceName, tunnelAvailable, bootstrapMode }) =>
       `<title>${workspaceName}</title><p>${Boolean(bootstrapMode)} ${tunnelAvailable}</p>`,
@@ -642,10 +649,15 @@ describe("launcher HTTP server", () => {
     const fakeBinDir = join(data.workspaceDir, ".peekfeed", "bin");
     mkdirSync(fakeBinDir, { recursive: true });
     writeFileSync(join(fakeBinDir, "cloudflared"), "#!/bin/sh\necho pwned\n", { mode: 0o755 });
+    const isoConsentHomeDir = join(root, "iso-home");
+    mkdirSync(isoConsentHomeDir, { recursive: true });
     const isolatedLauncher = new PeekfeedLauncherServer({
       workspaceDir: data.workspaceDir,
       discoverOptions: data.discoverOptions,
-      consentConfigDir: join(root, "iso-consents"),
+      consentStore: new DirectoryConsentStore({
+        configDir: join(root, "iso-consents"),
+        homeDir: isoConsentHomeDir,
+      }),
       controlFilePath: join(root, "iso-runtime", "launcher.json"),
       renderHtml: ({ tunnelAvailable }) => String(tunnelAvailable),
       tunnelBinaryPath: undefined,
@@ -910,7 +922,7 @@ describe("launcher HTTP server", () => {
     rmSync(aliasParent, { force: true });
     symlinkSync(evilParent, aliasParent, "dir");
 
-    // Attempting to start workspace_live must fail closed (HTTP 409 workspace_drift) and NEVER
+    // Attempting to start workspace_live must fail closed (HTTP 409 source_lost) and NEVER
     // watch or publish metadata into the repointed directory.
     const rejectedRes = await post(
       `${localUrl}${api}/start`,
@@ -924,7 +936,7 @@ describe("launcher HTTP server", () => {
     );
     expect(rejectedRes.status).toBe(409);
     const rejectedBody = (await rejectedRes.json()) as { code?: string; error?: string };
-    expect(rejectedBody.code).toBe("workspace_drift");
+    expect(rejectedBody.code).toBe("source_lost");
 
     // Confirm no active share was started and no host metadata was written into evilRepo.
     const activeAfterReject = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
@@ -1022,6 +1034,13 @@ describe("launcher HTTP server", () => {
   });
 
   test("preserves Codex turn_context workspace cwd across shareAll history-to-live handoff and pauses on out-of-scope live messages", async () => {
+    const codexDriftedPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-shareall-turn-context-drifted.jsonl",
+    );
     const codexLivePath = join(
       data.discoverOptions.codexSessionsDir,
       "2026",
@@ -1029,14 +1048,26 @@ describe("launcher HTTP server", () => {
       "07",
       "rollout-shareall-turn-context.jsonl",
     );
+    const subDir = join(data.workspaceDir, "sub");
+    mkdirSync(subDir, { recursive: true });
     const nowTs = Date.now();
+    // 1. A transcript whose historical turn_context already drifted outside the workspace is
+    //    rejected fail-closed at preview time (HTTP 422 workspace_drift).
+    writeJsonl(
+      codexDriftedPath,
+      nowTs - 100,
+      { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir, git: { branch: "main" } } },
+      { type: "event_msg", timestamp: nowTs - 2000, payload: { type: "agent_message", message: "Safe in-scope history message" } },
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.foreignWorkspace } },
+    );
+    // 2. A transcript ending with an in-scope subdirectory turn_context preserves that cwd across
+    //    shareAll history-to-live handoff so a live out-of-scope transition/escape pauses cleanly.
     writeJsonl(
       codexLivePath,
       nowTs,
       { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir, git: { branch: "main" } } },
       { type: "event_msg", timestamp: nowTs - 2000, payload: { type: "agent_message", message: "Safe in-scope history message" } },
-      // History ends with an out-of-scope turn_context (emits zero events during history replay).
-      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.foreignWorkspace } },
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: subDir } },
     );
 
     const started = await startLauncher();
@@ -1047,6 +1078,15 @@ describe("launcher HTTP server", () => {
     const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
       sessions: Array<{ id: string; pin: string }>;
     };
+    const driftedId = rawSessions.find((s) => s.sourceLocation === codexDriftedPath)!.id;
+    const driftedPin = listRes.sessions.find((s) => s.id === driftedId)!.pin;
+    const driftedPreviewRes = await post(
+      `${localUrl}${api}/preview`,
+      { pin: driftedPin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(driftedPreviewRes.status).toBe(422);
+
     const codexId = rawSessions.find((s) => s.sourceLocation === codexLivePath)!.id;
     const pin = listRes.sessions.find((s) => s.id === codexId)!.pin;
 
@@ -1075,14 +1115,27 @@ describe("launcher HTTP server", () => {
     const beforeEvents = (await getEvents(share, guest)) as Array<{ kind: string; payload: Record<string, unknown> }>;
     expect(beforeEvents.some((e) => e.kind === "chat" && e.payload.text === "Safe in-scope history message")).toBe(true);
 
-    // Append a live message without explicit cwd — it inherits the historical out-of-scope turn_context!
+    // Append a live relative tool call anchored against the handed-off `sub` turn_context cwd
+    // that escapes workspace via `../../foreign.txt`, followed by a live message.
     appendFileSync(
       codexLivePath,
-      `${JSON.stringify({
-        type: "event_msg",
-        timestamp: Date.now() + 1000,
-        payload: { type: "agent_message", message: "SYNTHETIC_OUT_OF_SCOPE_LIVE_AFTER_SHAREALL" },
-      })}\n`,
+      [
+        JSON.stringify({
+          type: "response_item",
+          timestamp: Date.now() + 1000,
+          payload: {
+            type: "function_call",
+            call_id: "handoff-escape-call",
+            name: "read_file",
+            arguments: JSON.stringify({ file_path: "../../outside-secret.txt" }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: Date.now() + 1100,
+          payload: { type: "agent_message", message: "SYNTHETIC_OUT_OF_SCOPE_LIVE_AFTER_SHAREALL" },
+        }),
+      ].join("\n") + "\n",
       "utf8",
     );
 
@@ -1142,7 +1195,9 @@ describe("launcher HTTP server", () => {
       },
       client.postHeaders,
     );
-    expect(share.paused).toBe(false);
+    // Primed parser already saw the out-of-scope historical turn_context and fails closed immediately.
+    expect(share.paused).toBe(true);
+    expect(share.pauseReason).toBe("workspace_drift");
 
     const guest = await knock(share);
     const initialEvents = await getEvents(share, guest);

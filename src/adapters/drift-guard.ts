@@ -1,6 +1,15 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readlinkSync, realpathSync } from "node:fs";
-import { posix, win32 } from "node:path";
-import type { RawAgentEvent } from "../core/model.ts";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { posix, resolve, win32 } from "node:path";
+import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import {
   canonicalizePath,
   hasUnpairedUtf16Surrogate,
@@ -69,6 +78,20 @@ export type DriftCheckResult =
   | { allowed: true }
   | { allowed: false; reason: "workspace_drift"; offendingPath: string };
 
+export class WorkspaceDriftError extends Error {
+  readonly code = "workspace_drift" as const;
+  readonly offendingPath: string;
+
+  constructor(
+    offendingPath: string,
+    message = "Workspace drift detected: transcript referenced a path outside the verified workspace",
+  ) {
+    super(message);
+    this.name = "WorkspaceDriftError";
+    this.offendingPath = offendingPath;
+  }
+}
+
 export interface PosixWorkspaceIdentity {
   dev: number | bigint;
   ino: number | bigint;
@@ -121,6 +144,15 @@ export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
 
 /** Placeholder offending path reported when a message's attachment list exceeds the bound. */
 export const ATTACHMENTS_OVERFLOW_OFFENDING_PATH = "(attachments overflow)";
+
+export function canonicalizeWorkspaceRoot(workspaceRoot: string): string {
+  const realRoot = realpathSync.native(resolve(workspaceRoot));
+  const stat = statSync(realRoot, { bigint: true });
+  if (!stat.isDirectory()) {
+    throw new Error("Workspace root must be a directory");
+  }
+  return realRoot;
+}
 
 function getRelativeBaseDepth(
   canonicalWorkspaceRoot: string,
@@ -620,6 +652,7 @@ function walkPosixSegmentsContained(
   platform: NodeJS.Platform,
   bounds: WalkBounds,
   allowMissing: boolean,
+  allowPopMissingDotDot = false,
 ): { canonical: string; exists: boolean; state: WalkState } | null {
   if (platform === "win32") {
     return null;
@@ -661,7 +694,14 @@ function walkPosixSegmentsContained(
     }
     if (segment === "..") {
       if (missingParts.length > 0) {
-        return null;
+        if (!allowPopMissingDotDot) {
+          return null;
+        }
+        missingParts.pop();
+        if (!checkCurrentPosition()) {
+          return null;
+        }
+        continue;
       }
       if (pathApi.dirname(currentCanonical) === currentCanonical) {
         return null;
@@ -704,7 +744,8 @@ function walkPosixSegmentsContained(
     try {
       stat = fsOps.lstatSync(nextCandidate);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || (allowPopMissingDotDot && code === "ENOTDIR")) {
         stat = undefined;
       } else {
         return null;
@@ -1386,6 +1427,7 @@ function walkWin32SegmentsContained(
   bounds: WalkBounds,
   allowMissing: boolean,
   expectedWin32WorkspaceIdentity?: Win32FileIdentity,
+  allowPopMissingDotDot = false,
 ): { canonical: string; exists: boolean; state: Win32WalkState } | null {
   let stack = [...initial.stack];
   let currentCanonical = initial.currentCanonical;
@@ -1444,7 +1486,17 @@ function walkWin32SegmentsContained(
       continue;
     }
     if (segment === "..") {
-      if (missingParts.length > 0 || currentIsFile || stack.length <= 1) {
+      if (missingParts.length > 0) {
+        if (!allowPopMissingDotDot) {
+          return null;
+        }
+        missingParts.pop();
+        if (!checkCurrentPosition()) {
+          return null;
+        }
+        continue;
+      }
+      if (currentIsFile || stack.length <= 1) {
         return null;
       }
       stack.pop();
@@ -1630,6 +1682,7 @@ function resolveWin32ContainedPath(
   handleOps: Win32HandleTraversalOps | undefined,
   expectedWin32WorkspaceIdentity?: Win32FileIdentity,
   verifiedAliases: readonly VerifiedWin32Alias[] = [],
+  allowPopMissingDotDot = false,
 ): string | null {
   if (!handleOps) {
     // Handle-relative no-reparse traversal is unavailable on Win32: fail closed without
@@ -1710,6 +1763,7 @@ function resolveWin32ContainedPath(
         bounds,
         true,
         expectedWin32WorkspaceIdentity,
+        allowPopMissingDotDot,
       );
       if (!walked || !isWithin(normalizedWorkspaceRoot, walked.canonical, "win32")) {
         return null;
@@ -1757,6 +1811,7 @@ function resolveContainedPath(
     verifiedAliases: VerifiedWin32Alias[];
     liveIdentity?: Win32FileIdentity;
   },
+  allowPopMissingDotDot = false,
 ): string | null {
   const platform = options?.platform ?? process.platform;
   if (
@@ -1792,6 +1847,7 @@ function resolveContainedPath(
         fsOps.win32HandleOps,
         options?.win32WorkspaceIdentity ?? win32Workspace.liveIdentity,
         win32Workspace.verifiedAliases,
+        allowPopMissingDotDot,
       );
     }
 
@@ -1876,6 +1932,7 @@ function resolveContainedPath(
         platform,
         bounds,
         true,
+        allowPopMissingDotDot,
       );
       if (!walked || !isWithin(effectiveWorkspaceRoot, walked.canonical, platform)) {
         return null;
@@ -1904,6 +1961,242 @@ function resolveContainedPath(
     // Unverifiable paths fail closed.
     return null;
   }
+}
+
+export function verifyPathsWorkspaceContainment(
+  paths: readonly (string | undefined)[],
+  canonicalWorkspaceRoot: string,
+  options?: DriftGuardOptions,
+): DriftCheckResult {
+  const nonEmpty: unknown[] = [];
+  for (let i = 0; i < paths.length; i += 1) {
+    const path = paths[i];
+    if (path !== undefined) {
+      nonEmpty.push(path);
+    }
+  }
+  if (nonEmpty.length === 0) {
+    return { allowed: true };
+  }
+
+  const platform = options?.platform ?? process.platform;
+  let verifiedPosixWorkspace: { canonicalRoot: string; verifiedAliases: VerifiedPosixAlias[] } | undefined;
+  let verifiedWin32Workspace:
+    | {
+        canonicalRoot: string;
+        verifiedAliases: VerifiedWin32Alias[];
+        liveIdentity?: Win32FileIdentity;
+      }
+    | undefined;
+  let effectiveCanonicalWorkspaceRoot = canonicalWorkspaceRoot;
+  if (platform === "win32") {
+    if (
+      options?.win32WorkspaceIdentity !== undefined ||
+      options?.workspaceIdentity !== undefined ||
+      options?.requireExistingWorkspace === true ||
+      options?.requirePinnedAliases === true ||
+      (options?.workspaceAliases !== undefined && options.workspaceAliases.length > 0)
+    ) {
+      if (
+        typeof canonicalWorkspaceRoot !== "string" ||
+        isUnsafeOrCrossPlatformPath(canonicalWorkspaceRoot, "win32")
+      ) {
+        return driftResult(canonicalWorkspaceRoot);
+      }
+      const normalizedWorkspaceRoot = normalizeWorkspaceRootForCheck(canonicalWorkspaceRoot, "win32");
+      if (!normalizedWorkspaceRoot) {
+        return driftResult(canonicalWorkspaceRoot);
+      }
+      const fsOps = resolveDriftFsOps(options?.fsOps, "win32");
+      const win32Ctx = resolveWin32WorkspaceContext(normalizedWorkspaceRoot, fsOps.win32HandleOps, options);
+      if (!win32Ctx.ok) {
+        return driftResult(win32Ctx.offendingPath);
+      }
+      verifiedWin32Workspace = win32Ctx;
+      effectiveCanonicalWorkspaceRoot = win32Ctx.canonicalRoot;
+    }
+  } else {
+    if (
+      typeof canonicalWorkspaceRoot !== "string" ||
+      isUnsafeOrCrossPlatformPath(canonicalWorkspaceRoot, platform)
+    ) {
+      return driftResult(canonicalWorkspaceRoot);
+    }
+    const normalizedWorkspaceRoot = normalizeWorkspaceRootForCheck(canonicalWorkspaceRoot, platform);
+    if (!normalizedWorkspaceRoot) {
+      return driftResult(canonicalWorkspaceRoot);
+    }
+    const fsOps = resolveDriftFsOps(options?.fsOps, platform);
+    const posixCtx = resolvePosixWorkspaceContext(normalizedWorkspaceRoot, fsOps, options);
+    if (!posixCtx.ok) {
+      return driftResult(posixCtx.offendingPath);
+    }
+    verifiedPosixWorkspace = posixCtx;
+    effectiveCanonicalWorkspaceRoot = posixCtx.canonicalRoot;
+  }
+
+  for (const path of nonEmpty) {
+    if (
+      resolveContainedPath(
+        path,
+        effectiveCanonicalWorkspaceRoot,
+        effectiveCanonicalWorkspaceRoot,
+        options,
+        verifiedPosixWorkspace,
+        verifiedWin32Workspace,
+      ) === null
+    ) {
+      return driftResult(path);
+    }
+  }
+  return { allowed: true };
+}
+
+export function verifyContextWorkspaceContainment(
+  context: EventContext | undefined,
+  canonicalWorkspaceRoot: string,
+  options?: DriftGuardOptions,
+): DriftCheckResult {
+  if (context === undefined) return { allowed: true };
+  if (context === null || typeof context !== "object" || Array.isArray(context)) {
+    return driftResult(context);
+  }
+  if (context.observedPathsOverflowed) {
+    // The retained observed-path list is incomplete, so containment cannot be proven.
+    return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
+  }
+  if (context.extraPaths !== undefined && !Array.isArray(context.extraPaths)) {
+    return driftResult(context.extraPaths);
+  }
+  const hasAnyPath =
+    context.repoPath !== undefined ||
+    context.sourcePath !== undefined ||
+    (context.extraPaths !== undefined && context.extraPaths.length > 0);
+  if (!hasAnyPath) {
+    return { allowed: true };
+  }
+
+  const platform = options?.platform ?? process.platform;
+  let verifiedPosixWorkspace: { canonicalRoot: string; verifiedAliases: VerifiedPosixAlias[] } | undefined;
+  let verifiedWin32Workspace:
+    | {
+        canonicalRoot: string;
+        verifiedAliases: VerifiedWin32Alias[];
+        liveIdentity?: Win32FileIdentity;
+      }
+    | undefined;
+  let effectiveCanonicalWorkspaceRoot = canonicalWorkspaceRoot;
+  if (platform === "win32") {
+    if (
+      options?.win32WorkspaceIdentity !== undefined ||
+      options?.workspaceIdentity !== undefined ||
+      options?.requireExistingWorkspace === true ||
+      options?.requirePinnedAliases === true ||
+      (options?.workspaceAliases !== undefined && options.workspaceAliases.length > 0)
+    ) {
+      if (
+        typeof canonicalWorkspaceRoot !== "string" ||
+        isUnsafeOrCrossPlatformPath(canonicalWorkspaceRoot, "win32")
+      ) {
+        return driftResult(canonicalWorkspaceRoot);
+      }
+      const normalizedWorkspaceRoot = normalizeWorkspaceRootForCheck(canonicalWorkspaceRoot, "win32");
+      if (!normalizedWorkspaceRoot) {
+        return driftResult(canonicalWorkspaceRoot);
+      }
+      const fsOps = resolveDriftFsOps(options?.fsOps, "win32");
+      const win32Ctx = resolveWin32WorkspaceContext(normalizedWorkspaceRoot, fsOps.win32HandleOps, options);
+      if (!win32Ctx.ok) {
+        return driftResult(win32Ctx.offendingPath);
+      }
+      verifiedWin32Workspace = win32Ctx;
+      effectiveCanonicalWorkspaceRoot = win32Ctx.canonicalRoot;
+    }
+  } else {
+    if (
+      typeof canonicalWorkspaceRoot !== "string" ||
+      isUnsafeOrCrossPlatformPath(canonicalWorkspaceRoot, platform)
+    ) {
+      return driftResult(canonicalWorkspaceRoot);
+    }
+    const normalizedWorkspaceRoot = normalizeWorkspaceRootForCheck(canonicalWorkspaceRoot, platform);
+    if (!normalizedWorkspaceRoot) {
+      return driftResult(canonicalWorkspaceRoot);
+    }
+    const fsOps = resolveDriftFsOps(options?.fsOps, platform);
+    const posixCtx = resolvePosixWorkspaceContext(normalizedWorkspaceRoot, fsOps, options);
+    if (!posixCtx.ok) {
+      return driftResult(posixCtx.offendingPath);
+    }
+    verifiedPosixWorkspace = posixCtx;
+    effectiveCanonicalWorkspaceRoot = posixCtx.canonicalRoot;
+  }
+
+  let relativeBase = effectiveCanonicalWorkspaceRoot;
+  if (context.repoPath !== undefined) {
+    const canonicalRepoPath = resolveContainedPath(
+      context.repoPath,
+      effectiveCanonicalWorkspaceRoot,
+      effectiveCanonicalWorkspaceRoot,
+      options,
+      verifiedPosixWorkspace,
+      verifiedWin32Workspace,
+    );
+    if (canonicalRepoPath === null) {
+      return driftResult(context.repoPath);
+    }
+    relativeBase = canonicalRepoPath;
+  }
+
+  if (context.sourcePath !== undefined) {
+    if (
+      resolveContainedPath(
+        context.sourcePath,
+        relativeBase,
+        effectiveCanonicalWorkspaceRoot,
+        options,
+        verifiedPosixWorkspace,
+        verifiedWin32Workspace,
+      ) === null
+    ) {
+      return driftResult(context.sourcePath);
+    }
+  }
+  if (context.extraPaths !== undefined) {
+    const pathApi = platform === "win32" ? win32 : posix;
+    for (let i = 0; i < context.extraPaths.length; i += 1) {
+      const path = context.extraPaths[i];
+      if (
+        resolveContainedPath(
+          path,
+          effectiveCanonicalWorkspaceRoot,
+          effectiveCanonicalWorkspaceRoot,
+          options,
+          verifiedPosixWorkspace,
+          verifiedWin32Workspace,
+        ) === null
+      ) {
+        return driftResult(path);
+      }
+      if (
+        relativeBase !== effectiveCanonicalWorkspaceRoot &&
+        typeof path === "string" &&
+        !pathApi.isAbsolute(path) &&
+        resolveContainedPath(
+          path,
+          relativeBase,
+          effectiveCanonicalWorkspaceRoot,
+          options,
+          verifiedPosixWorkspace,
+          verifiedWin32Workspace,
+          true,
+        ) === null
+      ) {
+        return driftResult(path);
+      }
+    }
+  }
+  return { allowed: true };
 }
 
 export function verifyEventWorkspaceContainment(
@@ -2020,17 +2313,47 @@ function verifyEventWorkspaceContainmentInternal(
     relativeBase = canonicalRepoPath;
   }
 
-  const paths: unknown[] = [];
-  if (eventContext && eventContext.sourcePath !== undefined) {
-    paths.push(eventContext.sourcePath);
-  }
   if (eventContext && eventContext.extraPaths !== undefined) {
     if (!Array.isArray(eventContext.extraPaths)) {
       return driftResult(eventContext.extraPaths);
     }
+    const pathApi = platform === "win32" ? win32 : posix;
     for (let i = 0; i < eventContext.extraPaths.length; i += 1) {
-      paths.push(eventContext.extraPaths[i]);
+      const path = eventContext.extraPaths[i];
+      if (
+        resolveContainedPath(
+          path,
+          effectiveCanonicalWorkspaceRoot,
+          effectiveCanonicalWorkspaceRoot,
+          options,
+          verifiedPosixWorkspace,
+          verifiedWin32Workspace,
+        ) === null
+      ) {
+        return driftResult(path);
+      }
+      if (
+        relativeBase !== effectiveCanonicalWorkspaceRoot &&
+        typeof path === "string" &&
+        !pathApi.isAbsolute(path) &&
+        resolveContainedPath(
+          path,
+          relativeBase,
+          effectiveCanonicalWorkspaceRoot,
+          options,
+          verifiedPosixWorkspace,
+          verifiedWin32Workspace,
+          true,
+        ) === null
+      ) {
+        return driftResult(path);
+      }
     }
+  }
+
+  const paths: unknown[] = [];
+  if (eventContext && eventContext.sourcePath !== undefined) {
+    paths.push(eventContext.sourcePath);
   }
   if (event.kind === "file_change") {
     paths.push(event.filePath);
@@ -2057,7 +2380,6 @@ function verifyEventWorkspaceContainmentInternal(
       }
     }
   }
-
   for (const path of paths) {
     if (
       resolveContainedPath(
@@ -2595,4 +2917,18 @@ export function createWorkspaceDriftGuard(
       closePinnedPosixFd();
     }
   }
+}
+
+export function checkRecordBatchContainment(
+  events: readonly RawAgentEvent[],
+  canonicalWorkspaceRoot: string,
+  options?: DriftGuardOptions,
+): DriftCheckResult {
+  for (const ev of events) {
+    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot, options);
+    if (!check.allowed) {
+      return check;
+    }
+  }
+  return { allowed: true };
 }

@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/launcher.ts";
 import { renderLauncherPickerHtml } from "../src/web/picker-ui.ts";
 
@@ -52,16 +53,22 @@ afterEach(async () => {
 
 async function setup(sessPath: string) {
   void sessPath;
+  const consentHomeDir = join(root, "home");
+  mkdirSync(consentHomeDir, { recursive: true });
   launcher = new PeekfeedLauncherServer({
     workspaceDir,
     discoverOptions: {
       workspaceDir,
+      homeDir: consentHomeDir,
       claudeProjectsDir: claudeDir,
       codexSessionsDir: join(root, "codex-absent"),
       genericDirs: [],
       includeDefaultAgentDirs: false,
     },
-    consentConfigDir: join(root, "config", "peekfeed"),
+    consentStore: new DirectoryConsentStore({
+      configDir: join(root, "config", "peekfeed"),
+      homeDir: consentHomeDir,
+    }),
     controlFilePath: join(root, "runtime", "peekfeed", "launcher.json"),
     renderHtml: renderLauncherPickerHtml,
     tunnelBinaryPath: join(root, "absent-cloudflared"),

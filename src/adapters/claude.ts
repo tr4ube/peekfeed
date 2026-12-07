@@ -1,8 +1,23 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import {
+  canonicalizeWorkspaceRoot,
+  checkRecordBatchContainment,
+  verifyPathsWorkspaceContainment,
+  WorkspaceDriftError,
+} from "./drift-guard.ts";
+import {
+  DEFAULT_MAX_HISTORY_BYTES,
+  DEFAULT_MAX_HISTORY_EVENTS,
+  DEFAULT_MAX_HISTORY_LINES,
+  HistoryLimitError,
+  JsonlFileTailer,
+  SourceLostError,
+  streamPinnedJsonlPrefixForHandoff,
+} from "./jsonl-tailer.ts";
+import { sameStatId } from "./stat-id.ts";
 import {
   parseRecordTimestamp,
   stampParsedTimestamp,
@@ -18,6 +33,9 @@ export interface ClaudeAdapterOptions {
   projectsDir?: string;
   /** Poll interval for JSONL tailer fallback (ms). */
   pollIntervalMs?: number;
+  maxHistoryBytes?: number;
+  maxHistoryLines?: number;
+  maxHistoryEvents?: number;
 }
 
 interface ClaudeContentBlock {
@@ -39,6 +57,7 @@ interface ClaudeRawLine {
   sessionId?: string;
   timestamp?: string | number;
   cwd?: string;
+  projectPath?: string;
   gitBranch?: string;
   isSidechain?: boolean;
   agentId?: string;
@@ -50,10 +69,109 @@ interface ClaudeRawLine {
   };
 }
 
+const CLAUDE_TOOL_PATH_KEYS = ["file_path", "path", "notebook_path"] as const;
+
+function anchorRelativePath(path: string, baseDir: string | undefined): string {
+  if (isAbsolute(path) || !baseDir) return path;
+  return `${baseDir}${baseDir.endsWith(sep) || baseDir.endsWith("/") ? "" : sep}${path}`;
+}
+
+/**
+ * Anchor a relative tool path against an absolute working directory so the emitted
+ * `filePath` is self-contained (and never double-prefixed by downstream containment checks).
+ * When the working directory itself is relative, keep `filePath` unprefixed and return the
+ * workspace-relative composed path separately for `extraPaths` / raw-line checking.
+ */
+function resolveClaudeToolFilePath(
+  rawFilePath: string | undefined,
+  baseDir: string | undefined,
+): { filePath?: string; composedRelativePath?: string } {
+  if (rawFilePath === undefined) return {};
+  if (isAbsolute(rawFilePath) || !baseDir) {
+    return { filePath: rawFilePath };
+  }
+  const composed = anchorRelativePath(rawFilePath, baseDir);
+  if (isAbsolute(baseDir)) {
+    return { filePath: composed };
+  }
+  return { filePath: rawFilePath, composedRelativePath: composed };
+}
+
+function collectToolInputPaths(input: Record<string, unknown> | undefined): string[] {
+  if (!input) return [];
+  const paths: string[] = [];
+  for (const key of CLAUDE_TOOL_PATH_KEYS) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim() && !paths.includes(val)) {
+      paths.push(val);
+    }
+  }
+  return paths;
+}
+
+function extractClaudeWorkspacePaths(parsed: Record<string, unknown>): {
+  repoPath?: string;
+  extraPaths?: string[];
+  allPaths: string[];
+} {
+  const cwd = typeof parsed.cwd === "string" && parsed.cwd.trim() ? parsed.cwd : undefined;
+  const projectPath =
+    typeof parsed.projectPath === "string" && parsed.projectPath.trim()
+      ? parsed.projectPath
+      : undefined;
+  const repoPath = cwd ?? projectPath;
+  const extraPaths =
+    cwd !== undefined && projectPath !== undefined && projectPath !== cwd
+      ? [projectPath]
+      : undefined;
+  const allPaths: string[] = [];
+  const addAll = (candidate: string | undefined) => {
+    if (candidate !== undefined && !allPaths.includes(candidate)) {
+      allPaths.push(candidate);
+    }
+  };
+  addAll(cwd);
+  if (projectPath !== cwd) addAll(projectPath);
+
+  const message =
+    parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message)
+      ? (parsed.message as Record<string, unknown>)
+      : undefined;
+  if (Array.isArray(message?.content)) {
+    for (const block of message.content) {
+      if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+      const rec = block as Record<string, unknown>;
+      if (rec.type !== "tool_use") continue;
+      const input =
+        rec.input && typeof rec.input === "object" && !Array.isArray(rec.input)
+          ? (rec.input as Record<string, unknown>)
+          : undefined;
+      for (const rawToolPath of collectToolInputPaths(input)) {
+        addAll(anchorRelativePath(rawToolPath, repoPath));
+      }
+    }
+  }
+  return { repoPath, extraPaths, allPaths };
+}
+
+export function extractClaudeRawLineWorkspacePaths(rawLine: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawLine);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return [];
+  }
+  return extractClaudeWorkspacePaths(parsed as Record<string, unknown>).allPaths;
+}
+
 interface PendingSubagentCall {
   parentEventId: string;
   childId: string;
   title: string;
+  extraPaths?: string[];
 }
 
 const FILE_MODIFY_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "edit", "write"]);
@@ -257,7 +375,13 @@ export class ClaudeSessionParser {
   private readonly pendingSubagents = new Map<string, PendingSubagentCall>();
   private readonly pendingTools = new Map<
     string,
-    { toolName: string; filePath?: string; command?: string; summary: string }
+    {
+      toolName: string;
+      filePath?: string;
+      command?: string;
+      summary: string;
+      extraPaths?: string[];
+    }
   >();
   private lineSeq = 0;
 
@@ -279,9 +403,23 @@ export class ClaudeSessionParser {
   private parseRecord(parsed: ClaudeRawLine, ts: number): RawAgentEvent[] {
     this.lineSeq += 1;
     const baseId = parsed.uuid ?? `claude-${this.lineSeq}`;
-    const context: EventContext = {
-      repoPath: parsed.cwd,
-      branch: parsed.gitBranch,
+    const { repoPath, extraPaths } = extractClaudeWorkspacePaths(
+      parsed as Record<string, unknown>,
+    );
+    const makeContext = (additionalExtraPaths?: readonly string[]): EventContext => {
+      const mergedExtra: string[] = extraPaths ? [...extraPaths] : [];
+      if (additionalExtraPaths) {
+        for (const p of additionalExtraPaths) {
+          if (p !== repoPath && !mergedExtra.includes(p)) {
+            mergedExtra.push(p);
+          }
+        }
+      }
+      return {
+        repoPath,
+        branch: parsed.gitBranch,
+        ...(mergedExtra.length > 0 ? { extraPaths: mergedExtra } : {}),
+      };
     };
 
     const events: RawAgentEvent[] = [];
@@ -317,7 +455,7 @@ export class ClaudeSessionParser {
               ? "developer"
               : "system",
           text,
-          context,
+          context: makeContext(),
         });
       }
       return events;
@@ -331,7 +469,7 @@ export class ClaudeSessionParser {
           ts,
           kind: "goal_update",
           goal,
-          context,
+          context: makeContext(),
         });
       }
       return events;
@@ -342,12 +480,21 @@ export class ClaudeSessionParser {
       const childId = parsed.agentId ?? parsed.parentUuid ?? `sidechain-${this.lineSeq}`;
       const text = extractTextFromContent(parsed.message?.content);
       const touchedFiles: string[] = [];
+      const sidechainExtraPaths: string[] = [];
       if (Array.isArray(parsed.message?.content)) {
         for (const block of parsed.message.content) {
           if (block?.type === "tool_use") {
-            const fp = pickString(block.input, ["file_path", "path"]);
-            if (fp) {
-              touchedFiles.push(fp);
+            for (const rawPath of collectToolInputPaths(block.input)) {
+              const resolved = resolveClaudeToolFilePath(rawPath, repoPath);
+              if (resolved.filePath && !touchedFiles.includes(resolved.filePath)) {
+                touchedFiles.push(resolved.filePath);
+              }
+              if (
+                resolved.composedRelativePath &&
+                !sidechainExtraPaths.includes(resolved.composedRelativePath)
+              ) {
+                sidechainExtraPaths.push(resolved.composedRelativePath);
+              }
             }
           }
         }
@@ -362,7 +509,7 @@ export class ClaudeSessionParser {
         status: "running",
         touchedFiles,
         rawTranscript: text || undefined,
-        context,
+        context: makeContext(sidechainExtraPaths),
       });
       return events;
     }
@@ -379,7 +526,7 @@ export class ClaudeSessionParser {
             kind: "message",
             role: "user",
             text,
-            context,
+            context: makeContext(),
           });
         }
         return events;
@@ -403,7 +550,7 @@ export class ClaudeSessionParser {
                 kind: "message",
                 role: "user",
                 text,
-                context,
+                context: makeContext(),
               });
             }
           } else if (block.type === "tool_result" && block.tool_use_id) {
@@ -423,7 +570,7 @@ export class ClaudeSessionParser {
                 status,
                 summary: shortSummary || (block.is_error ? "Subagent failed" : "Subagent completed"),
                 rawTranscript: resultText || undefined,
-                context,
+                context: makeContext(sub.extraPaths),
               });
               this.pendingSubagents.delete(block.tool_use_id);
               continue;
@@ -442,7 +589,7 @@ export class ClaudeSessionParser {
                 command: pendingTool.command,
                 rawStdout: isReadTool ? undefined : resultText || undefined,
                 rawFileContent: isReadTool ? resultText || undefined : undefined,
-                context,
+                context: makeContext(pendingTool.extraPaths),
               });
               this.pendingTools.delete(block.tool_use_id);
             }
@@ -462,7 +609,7 @@ export class ClaudeSessionParser {
             kind: "message",
             role: "assistant",
             text,
-            context,
+            context: makeContext(),
           });
         }
         return events;
@@ -486,7 +633,7 @@ export class ClaudeSessionParser {
                 kind: "message",
                 role: "assistant",
                 text,
-                context,
+                context: makeContext(),
               });
             }
           } else if (block.type === "tool_use" && block.name) {
@@ -500,10 +647,14 @@ export class ClaudeSessionParser {
                 pickScrubbedString(input, ["description", "role", "subagent_type", "prompt"]) ??
                 "Subagent task";
               const shortTitle = title.length > 80 ? `${title.slice(0, 77)}...` : title;
+              const subExtraPaths = collectToolInputPaths(input).map((p) =>
+                anchorRelativePath(p, repoPath),
+              );
               this.pendingSubagents.set(toolUseId, {
                 parentEventId: baseId,
                 childId: toolUseId,
                 title: shortTitle,
+                ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
               });
               events.push({
                 id: `${baseId}:substart:${blockIdx}`,
@@ -514,12 +665,25 @@ export class ClaudeSessionParser {
                 title: shortTitle,
                 status: "running",
                 rawToolLog: pickScrubbedString(input, ["prompt"]),
-                context,
+                context: makeContext(subExtraPaths),
               });
               continue;
             }
 
-            const filePath = pickString(input, ["file_path", "path", "notebook_path"]);
+            const rawFilePath = pickString(input, ["file_path", "path", "notebook_path"]);
+            const resolvedPrimary = resolveClaudeToolFilePath(rawFilePath, repoPath);
+            const filePath = resolvedPrimary.filePath;
+            const toolExtraPaths: string[] = [];
+            if (resolvedPrimary.composedRelativePath) {
+              toolExtraPaths.push(resolvedPrimary.composedRelativePath);
+            }
+            for (const rawPath of collectToolInputPaths(input)) {
+              if (rawPath === rawFilePath) continue;
+              const anchored = anchorRelativePath(rawPath, repoPath);
+              if (anchored !== filePath && !toolExtraPaths.includes(anchored)) {
+                toolExtraPaths.push(anchored);
+              }
+            }
             const command = pickString(input, ["command", "cmd"]);
             const summary = buildToolSummary(toolName, input);
 
@@ -535,10 +699,16 @@ export class ClaudeSessionParser {
                 changeType,
                 diffSummary: summary,
                 rawFileContent: newContent,
-                context,
+                context: makeContext(toolExtraPaths),
               });
             } else {
-              this.pendingTools.set(toolUseId, { toolName, filePath, command, summary });
+              this.pendingTools.set(toolUseId, {
+                toolName,
+                filePath,
+                command,
+                summary,
+                ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
+              });
               events.push({
                 id: `${baseId}:tool:${blockIdx}`,
                 ts,
@@ -547,7 +717,7 @@ export class ClaudeSessionParser {
                 summary,
                 filePath,
                 command,
-                context,
+                context: makeContext(toolExtraPaths),
               });
             }
           }
@@ -591,10 +761,28 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   readonly kind = "claude" as const;
   private readonly projectsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxHistoryLines: number;
+  private readonly maxHistoryEvents: number;
+  private readonly historyHandoffs = new WeakMap<
+    SessionDescriptor,
+    {
+      sourceLocation: string;
+      offset: number;
+      dev: bigint;
+      ino: bigint;
+      prefixSha256: string;
+      parser: ClaudeSessionParser;
+      invalidated?: boolean;
+    }
+  >();
 
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+    this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
+    this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -641,16 +829,60 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const raw = readFileSync(session.sourceLocation, "utf8");
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
     const parser = new ClaudeSessionParser();
     const events: RawAgentEvent[] = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
-      }
-      events.push(...parser.parseLine(trimmed, { timestampPolicy: "history" }));
-    }
+    const { handoffOffset, prefixSha256, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+      session.sourceLocation,
+      {
+        pinnedDev: session.pinnedDev,
+        pinnedIno: session.pinnedIno,
+        maxFileBytes: this.maxHistoryBytes,
+        maxLines: this.maxHistoryLines,
+      },
+      (trimmed) => {
+        if (canonicalWorkspaceRoot !== undefined) {
+          const rawPaths = extractClaudeRawLineWorkspacePaths(trimmed);
+          if (rawPaths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+            if (!rawCheck.allowed) {
+              throw new WorkspaceDriftError(rawCheck.offendingPath);
+            }
+          }
+        }
+        const recordEvents = parser.parseLine(trimmed, { timestampPolicy: "history" });
+        if (recordEvents.length === 0) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            throw new WorkspaceDriftError(check.offendingPath);
+          }
+        }
+        if (events.length + recordEvents.length > this.maxHistoryEvents) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+          );
+        }
+        events.push(...recordEvents);
+      },
+    );
+    this.historyHandoffs.set(session, {
+      sourceLocation: session.sourceLocation,
+      offset: handoffOffset,
+      dev,
+      ino,
+      prefixSha256,
+      parser,
+    });
     return events;
   }
 
@@ -659,18 +891,111 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    const parser = new ClaudeSessionParser();
+    const pendingHandoff = this.historyHandoffs.get(session);
+
+    const canonicalWorkspaceRoot =
+      session.workspaceRoot !== undefined
+        ? (() => {
+            try {
+              return canonicalizeWorkspaceRoot(session.workspaceRoot);
+            } catch {
+              throw new SourceLostError("Selected workspace directory is no longer accessible");
+            }
+          })()
+        : undefined;
+
+    const handoff =
+      session.startOffset === undefined &&
+      pendingHandoff !== undefined &&
+      pendingHandoff.sourceLocation === session.sourceLocation &&
+      (session.pinnedDev === undefined || sameStatId(session.pinnedDev, pendingHandoff.dev)) &&
+      (session.pinnedIno === undefined || sameStatId(session.pinnedIno, pendingHandoff.ino))
+        ? pendingHandoff
+        : undefined;
+
+    if (handoff?.invalidated) {
+      throw new SourceLostError(
+        "History handoff was invalidated by a previous failed watch; re-read history before retrying",
+      );
+    }
+
+    const parser = handoff?.parser ?? new ClaudeSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-      startOffset: session.startOffset,
+      pinnedDev: session.pinnedDev ?? handoff?.dev,
+      pinnedIno: session.pinnedIno ?? handoff?.ino,
+      startOffset: session.startOffset ?? handoff?.offset,
+      expectedPrefixSha256: handoff?.prefixSha256,
+      verifyPrefixContinuity: true,
+      continuityMode: handoff ? "full" : "anchor",
     });
-    return tailer.start((line) => {
-      for (const ev of parser.parseLine(line)) {
-        onEvent(ev);
+    let stopped = false;
+    let starting = true;
+    let parserMutated = false;
+    let startupError: Error | undefined;
+    let stop: (() => void) | undefined;
+    try {
+      const fail = (error: Error) => {
+        if (stopped) return;
+        stopped = true;
+        tailer.stop();
+        if (starting) {
+          startupError ??= error;
+          return;
+        }
+        onError?.(error);
+      };
+      stop = tailer.start((line) => {
+        if (stopped) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const rawPaths = extractClaudeRawLineWorkspacePaths(line);
+          if (rawPaths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+            if (!rawCheck.allowed) {
+              fail(new WorkspaceDriftError(rawCheck.offendingPath));
+              return;
+            }
+          }
+        }
+        parserMutated = true;
+        const recordEvents = parser.parseLine(line);
+        if (recordEvents.length === 0) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            fail(new WorkspaceDriftError(check.offendingPath));
+            return;
+          }
+        }
+        for (const ev of recordEvents) {
+          if (stopped) break;
+          onEvent(ev);
+        }
+      }, fail);
+      starting = false;
+      if (startupError) {
+        throw startupError;
       }
-    }, onError);
+      if (stopped) stop();
+    } catch (err) {
+      stopped = true;
+      if (handoff && parserMutated) {
+        handoff.invalidated = true;
+      }
+      if (stop) {
+        stop();
+      } else {
+        tailer.stop();
+      }
+      throw err;
+    }
+    if (this.historyHandoffs.get(session) === pendingHandoff) {
+      this.historyHandoffs.delete(session);
+    }
+    return () => {
+      stopped = true;
+      stop?.();
+    };
   }
 }
