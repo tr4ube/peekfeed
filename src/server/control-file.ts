@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile as execFileCallback, execFileSync, type ExecFileOptions } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -40,13 +40,90 @@ function currentUid(): number | undefined {
   return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
-function createWindowsUserSidResolver(execFile?: typeof execFileSync): () => string {
+export type WindowsExecFileAsync = (
+  file: string,
+  args: readonly string[],
+  options: ExecFileOptions & { encoding: "utf8" },
+) => Promise<string | Buffer | { stdout: string | Buffer; stderr?: string | Buffer }>;
+
+const WINDOWS_ACL_EXEC_TIMEOUT_MS = 15_000;
+const WINDOWS_ACL_EXEC_MAX_BUFFER = 1024 * 1024;
+
+function defaultWindowsExecFileAsync(
+  file: string,
+  args: readonly string[],
+  options: ExecFileOptions & { encoding: "utf8" },
+): Promise<string> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFileCallback(
+      file,
+      [...args],
+      {
+        timeout: WINDOWS_ACL_EXEC_TIMEOUT_MS,
+        maxBuffer: WINDOWS_ACL_EXEC_MAX_BUFFER,
+        ...options,
+      },
+      (err, stdout) => {
+        if (err) {
+          rejectPromise(err);
+          return;
+        }
+        resolvePromise(typeof stdout === "string" ? stdout : String(stdout));
+      },
+    );
+  });
+}
+
+async function execWindowsToolStdoutAsync(
+  execImpl: WindowsExecFileAsync,
+  file: string,
+  args: readonly string[],
+  options: ExecFileOptions & { encoding: "utf8" },
+): Promise<string> {
+  const result = await execImpl(file, args, options);
+  if (typeof result === "string") {
+    return result;
+  }
+  if (Buffer.isBuffer(result)) {
+    return result.toString("utf8");
+  }
+  const stdout = result.stdout;
+  return typeof stdout === "string" ? stdout : stdout.toString("utf8");
+}
+
+export function createWindowsUserSidResolver(execFile?: typeof execFileSync): () => string {
   let cached: string | undefined;
   return () => {
     if (cached === undefined) {
       cached = resolveWindowsCurrentUserSid(execFile);
     }
     return cached;
+  };
+}
+
+export function createWindowsUserSidResolverAsync(
+  execFileImpl?: WindowsExecFileAsync,
+): () => Promise<string> {
+  let cached: string | undefined;
+  let inflight: Promise<string> | undefined;
+  return () => {
+    if (cached !== undefined) {
+      return Promise.resolve(cached);
+    }
+    if (!inflight) {
+      inflight = resolveWindowsCurrentUserSidAsync(execFileImpl).then(
+        (sid) => {
+          cached = sid;
+          inflight = undefined;
+          return sid;
+        },
+        (err) => {
+          inflight = undefined;
+          throw err;
+        },
+      );
+    }
+    return inflight;
   };
 }
 
@@ -225,7 +302,7 @@ export interface WindowsTrustedAncestorOptions {
   isDriveRoot?: boolean;
 }
 
-interface WindowsAceRecord {
+export interface WindowsAceRecord {
   sid: string;
   type: "Allow" | "Deny";
   rights: number;
@@ -234,7 +311,7 @@ interface WindowsAceRecord {
   propagationFlags: number;
 }
 
-interface WindowsSecurityDescriptor {
+export interface WindowsSecurityDescriptor {
   ownerSid: string;
   protected: boolean;
   aces: WindowsAceRecord[];
@@ -268,20 +345,7 @@ function windowsSystemToolPath(tool: WindowsSystemTool, env: NodeJS.ProcessEnv =
   return `${trustedRoot}\\${WINDOWS_SYSTEM_TOOL_REL_PATHS[tool]}`;
 }
 
-function resolveWindowsCurrentUserSid(execFile: typeof execFileSync = execFileSync): string {
-  const whoamiPath = windowsSystemToolPath("whoami");
-  let raw: string | Buffer;
-  try {
-    raw = execFile(whoamiPath, ["/user", "/fo", "csv", "/nh"], {
-      encoding: "utf8",
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (err) {
-    throw new Error(
-      `Failed to resolve current Windows user SID via whoami: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+function parseWindowsCurrentUserSid(raw: string | Buffer): string {
   const text = String(raw).replace(/^\uFEFF/, "");
   const firstLine = text
     .split(/\r?\n/)
@@ -300,6 +364,41 @@ function resolveWindowsCurrentUserSid(execFile: typeof execFileSync = execFileSy
     throw new Error("Failed to resolve current Windows user SID: invalid account or SID");
   }
   return sid;
+}
+
+function resolveWindowsCurrentUserSid(execFile: typeof execFileSync = execFileSync): string {
+  const whoamiPath = windowsSystemToolPath("whoami");
+  let raw: string | Buffer;
+  try {
+    raw = execFile(whoamiPath, ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    throw new Error(
+      `Failed to resolve current Windows user SID via whoami: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return parseWindowsCurrentUserSid(raw);
+}
+
+async function resolveWindowsCurrentUserSidAsync(
+  execFileImpl: WindowsExecFileAsync = defaultWindowsExecFileAsync,
+): Promise<string> {
+  const whoamiPath = windowsSystemToolPath("whoami");
+  let raw: string;
+  try {
+    raw = await execWindowsToolStdoutAsync(execFileImpl, whoamiPath, ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+  } catch (err) {
+    throw new Error(
+      `Failed to resolve current Windows user SID via whoami: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return parseWindowsCurrentUserSid(raw);
 }
 
 function parseWindowsSecurityDescriptor(raw: string, targetPath: string): WindowsSecurityDescriptor {
@@ -345,6 +444,8 @@ function parseWindowsSecurityDescriptor(raw: string, targetPath: string): Window
       (type !== "Allow" && type !== "Deny") ||
       typeof rights !== "number" ||
       !Number.isInteger(rights) ||
+      rights < -0x80000000 ||
+      rights > 0xffffffff ||
       typeof inherited !== "boolean" ||
       typeof inheritanceFlags !== "number" ||
       !Number.isInteger(inheritanceFlags) ||
@@ -360,7 +461,7 @@ function parseWindowsSecurityDescriptor(raw: string, targetPath: string): Window
   return { ownerSid, protected: obj.protected, aces };
 }
 
-function inspectWindowsSecurityDescriptor(
+export function inspectWindowsSecurityDescriptor(
   targetPath: string,
   execFile: typeof execFileSync = execFileSync,
 ): WindowsSecurityDescriptor {
@@ -391,17 +492,43 @@ function inspectWindowsSecurityDescriptor(
   return parseWindowsSecurityDescriptor(String(raw), targetPath);
 }
 
-function verifyWindowsTrustedAncestorDefault(
+export async function inspectWindowsSecurityDescriptorAsync(
+  targetPath: string,
+  execFileImpl: WindowsExecFileAsync = defaultWindowsExecFileAsync,
+): Promise<WindowsSecurityDescriptor> {
+  if (!targetPath || targetPath.includes("\0")) {
+    throw new Error("Invalid Windows control path for security descriptor inspection");
+  }
+  const powershellPath = windowsSystemToolPath("powershell");
+  let raw: string;
+  try {
+    raw = await execWindowsToolStdoutAsync(
+      execFileImpl,
+      powershellPath,
+      ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SD_INSPECT_PS_SCRIPT],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        env: {
+          ...process.env,
+          [WINDOWS_ACL_PATH_ENV_VAR]: targetPath,
+        },
+      },
+    );
+  } catch (err) {
+    throw new Error(
+      `Failed to verify Windows security descriptor on ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return parseWindowsSecurityDescriptor(raw, targetPath);
+}
+
+function assertWindowsTrustedAncestorDescriptor(
   ancestorPath: string,
   options: WindowsTrustedAncestorOptions,
-  execFile: typeof execFileSync = execFileSync,
-  resolvedUserSid?: string,
+  userSid: string,
+  sd: WindowsSecurityDescriptor,
 ): void {
-  if (!ancestorPath || ancestorPath.includes("\0")) {
-    throw new Error("Invalid Windows ancestor path for security descriptor verification");
-  }
-  const userSid = resolvedUserSid ?? resolveWindowsCurrentUserSid(execFile);
-  const sd = inspectWindowsSecurityDescriptor(ancestorPath, execFile);
   const userSidLower = userSid.toLowerCase();
   const ownerSidLower = sd.ownerSid.toLowerCase();
   const isDriveRoot =
@@ -456,25 +583,49 @@ function verifyWindowsTrustedAncestorDefault(
   }
 }
 
+function verifyWindowsTrustedAncestorDefault(
+  ancestorPath: string,
+  options: WindowsTrustedAncestorOptions,
+  execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
+): void {
+  if (!ancestorPath || ancestorPath.includes("\0")) {
+    throw new Error("Invalid Windows ancestor path for security descriptor verification");
+  }
+  const userSid = resolvedUserSid ?? resolveWindowsCurrentUserSid(execFile);
+  const sd = inspectWindowsSecurityDescriptor(ancestorPath, execFile);
+  assertWindowsTrustedAncestorDescriptor(ancestorPath, options, userSid, sd);
+}
+
 export function verifyWindowsTrustedAncestor(
   ancestorPath: string,
   options: WindowsTrustedAncestorOptions = { isTargetDir: false },
   execFile: typeof execFileSync = execFileSync,
-): void {
-  verifyWindowsTrustedAncestorDefault(ancestorPath, options, execFile);
-}
-
-function verifyWindowsPrivateAclDefault(
-  targetPath: string,
-  options: WindowsPrivateAclOptions,
-  execFile: typeof execFileSync = execFileSync,
   resolvedUserSid?: string,
 ): void {
-  if (!targetPath || targetPath.includes("\0")) {
-    throw new Error("Invalid Windows control path for ACL verification");
+  verifyWindowsTrustedAncestorDefault(ancestorPath, options, execFile, resolvedUserSid);
+}
+
+export async function verifyWindowsTrustedAncestorAsync(
+  ancestorPath: string,
+  options: WindowsTrustedAncestorOptions = { isTargetDir: false },
+  execFileImpl: WindowsExecFileAsync = defaultWindowsExecFileAsync,
+  resolvedUserSid?: string,
+): Promise<void> {
+  if (!ancestorPath || ancestorPath.includes("\0")) {
+    throw new Error("Invalid Windows ancestor path for security descriptor verification");
   }
-  const userSid = resolvedUserSid ?? resolveWindowsCurrentUserSid(execFile);
-  const sd = inspectWindowsSecurityDescriptor(targetPath, execFile);
+  const userSid = resolvedUserSid ?? (await resolveWindowsCurrentUserSidAsync(execFileImpl));
+  const sd = await inspectWindowsSecurityDescriptorAsync(ancestorPath, execFileImpl);
+  assertWindowsTrustedAncestorDescriptor(ancestorPath, options, userSid, sd);
+}
+
+function assertWindowsPrivateAclDescriptor(
+  targetPath: string,
+  options: WindowsPrivateAclOptions,
+  userSid: string,
+  sd: WindowsSecurityDescriptor,
+): void {
   const userSidLower = userSid.toLowerCase();
 
   if (sd.ownerSid.toLowerCase() !== userSidLower) {
@@ -521,12 +672,41 @@ function verifyWindowsPrivateAclDefault(
   }
 }
 
+function verifyWindowsPrivateAclDefault(
+  targetPath: string,
+  options: WindowsPrivateAclOptions,
+  execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
+): void {
+  if (!targetPath || targetPath.includes("\0")) {
+    throw new Error("Invalid Windows control path for ACL verification");
+  }
+  const userSid = resolvedUserSid ?? resolveWindowsCurrentUserSid(execFile);
+  const sd = inspectWindowsSecurityDescriptor(targetPath, execFile);
+  assertWindowsPrivateAclDescriptor(targetPath, options, userSid, sd);
+}
+
 export function verifyWindowsPrivateAcl(
   targetPath: string,
   options: WindowsPrivateAclOptions,
   execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
 ): void {
-  verifyWindowsPrivateAclDefault(targetPath, options, execFile);
+  verifyWindowsPrivateAclDefault(targetPath, options, execFile, resolvedUserSid);
+}
+
+export async function verifyWindowsPrivateAclAsync(
+  targetPath: string,
+  options: WindowsPrivateAclOptions,
+  execFileImpl: WindowsExecFileAsync = defaultWindowsExecFileAsync,
+  resolvedUserSid?: string,
+): Promise<void> {
+  if (!targetPath || targetPath.includes("\0")) {
+    throw new Error("Invalid Windows control path for ACL verification");
+  }
+  const userSid = resolvedUserSid ?? (await resolveWindowsCurrentUserSidAsync(execFileImpl));
+  const sd = await inspectWindowsSecurityDescriptorAsync(targetPath, execFileImpl);
+  assertWindowsPrivateAclDescriptor(targetPath, options, userSid, sd);
 }
 
 function enforceWindowsPrivateAclDefault(
@@ -561,6 +741,53 @@ function enforceWindowsPrivateAclDefault(
     );
   }
   verifyWindowsPrivateAclDefault(targetPath, options, execFile, userSid);
+}
+
+export function enforceWindowsPrivateAcl(
+  targetPath: string,
+  options: WindowsPrivateAclOptions,
+  execFile: typeof execFileSync = execFileSync,
+  resolvedUserSid?: string,
+): void {
+  enforceWindowsPrivateAclDefault(targetPath, options, execFile, resolvedUserSid);
+}
+
+export async function enforceWindowsPrivateAclAsync(
+  targetPath: string,
+  options: WindowsPrivateAclOptions,
+  execFileImpl: WindowsExecFileAsync = defaultWindowsExecFileAsync,
+  resolvedUserSid?: string,
+): Promise<void> {
+  if (!targetPath || targetPath.includes("\0")) {
+    throw new Error("Invalid Windows control path for ACL enforcement");
+  }
+  const userSid = resolvedUserSid ?? (await resolveWindowsCurrentUserSidAsync(execFileImpl));
+  // Verify ownership (and non-reparse-point status) BEFORE invoking mutating icacls
+  // so an owner-mismatch or reparse-point error never leaves an existing path's DACL modified.
+  const preSd = await inspectWindowsSecurityDescriptorAsync(targetPath, execFileImpl);
+  if (preSd.ownerSid.toLowerCase() !== userSid.toLowerCase()) {
+    throw new Error(
+      `Refusing control path owned by non-current Windows SID "${preSd.ownerSid}" (expected "${userSid}"): ${targetPath}`,
+    );
+  }
+  const icaclsPath = windowsSystemToolPath("icacls");
+  const grantSpec = options.isDirectory ? `*${userSid}:(OI)(CI)F` : `*${userSid}:F`;
+  try {
+    await execWindowsToolStdoutAsync(
+      execFileImpl,
+      icaclsPath,
+      [targetPath, "/L", "/inheritance:r", "/grant:r", grantSpec],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+      },
+    );
+  } catch (err) {
+    throw new Error(
+      `Failed to enforce private Windows ACL on ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  await verifyWindowsPrivateAclAsync(targetPath, options, execFileImpl, userSid);
 }
 
 export interface PrivateDirFsOps {
@@ -752,9 +979,11 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
+  let createdByUs = false;
   if (!stat) {
     try {
       fsMkdir(abs, { mode: 0o700 });
+      createdByUs = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
     }
@@ -842,10 +1071,13 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
     if (fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) {
       throw new Error(`Control directory changed during verification: ${abs}`);
     }
-    if ((fdStat.mode & 0o777) !== 0o700) {
+    // Strip inherited special bits (e.g., parent setgid) on directories we newly created
+    // so subsequent strict 0700 checks succeed, while leaving pre-existing 02700 dirs intact.
+    const modeMask = createdByUs ? 0o7777 : 0o777;
+    if ((fdStat.mode & modeMask) !== 0o700) {
       fsFchmod(fd, 0o700);
       fdStat = fsFstat(fd);
-      if (!fdStat.isDirectory() || (fdStat.mode & 0o777) !== 0o700) {
+      if (!fdStat.isDirectory() || (fdStat.mode & modeMask) !== 0o700) {
         throw new Error(`Control directory requires mode 0700: ${abs}`);
       }
     }
@@ -856,7 +1088,7 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
       !postStat.isDirectory() ||
       postStat.dev !== fdStat.dev ||
       postStat.ino !== fdStat.ino ||
-      (postStat.mode & 0o777) !== 0o700
+      (postStat.mode & modeMask) !== 0o700
     ) {
       throw new Error(`Control directory changed during verification: ${abs}`);
     }

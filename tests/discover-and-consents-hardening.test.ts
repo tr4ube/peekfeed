@@ -661,7 +661,7 @@ describe("discover.ts hardening", () => {
     const workspaceDir = join(root, "repo-alpha");
     const foreignDir = join(root, "repo-beta");
     const claudeProjectsDir = join(root, "claude-projects");
-    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true, mode: 0o755 });
     mkdirSync(join(foreignDir, ".git"), { recursive: true });
 
     const baseTime = Date.now() - 10_000;
@@ -3112,7 +3112,7 @@ describe("consents.ts hardening", () => {
     const workspaceDir = join(root, "repo-three-trunc");
     const foreignDir = join(root, "repo-three-foreign");
     const claudeProjectsDir = join(root, "claude-three-trunc");
-    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true, mode: 0o755 });
     mkdirSync(join(foreignDir, ".git"), { recursive: true });
     mkdirSync(claudeProjectsDir, { recursive: true });
 
@@ -5823,7 +5823,7 @@ describe("consents.ts hardening", () => {
     const workspaceDir = join(root, "repo-ext-revoke");
     const brainDir = join(root, "ag-brain-explicit");
     const configDir = join(root, "config", "peekfeed");
-    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true, mode: 0o755 });
     mkdirSync(brainDir, { recursive: true });
 
     const wsFile = join(workspaceDir, "src", "index.ts");
@@ -7315,7 +7315,7 @@ describe("consents.ts hardening", () => {
     const brainDir = join(root, "ag-brain-mixed-prefix");
     const foreignOnlyBrainDir = join(root, "ag-brain-foreign-tail");
     const configDir = join(root, "config", "peekfeed");
-    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true, mode: 0o755 });
     mkdirSync(join(foreignDir, ".git"), { recursive: true });
     mkdirSync(brainDir, { recursive: true });
     mkdirSync(foreignOnlyBrainDir, { recursive: true });

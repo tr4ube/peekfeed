@@ -1,5 +1,8 @@
 import type { ProjectedStreamEvent, SubagentStatus, SubagentTrack } from "./model.ts";
 
+export const MAX_SUBAGENT_TREE_DEPTH = 64;
+export const MAX_TREE_DEPTH = MAX_SUBAGENT_TREE_DEPTH;
+
 export interface SubagentRawIdentifiers {
   childId?: string;
   parentEventId?: string;
@@ -20,8 +23,6 @@ interface MutableSubagentNode {
   startedAt: number;
   updatedAt: number;
 }
-
-export const MAX_SUBAGENT_TREE_DEPTH = 64;
 
 export class SubagentTracker {
   private readonly nodes = new Map<string, MutableSubagentNode>();
@@ -388,7 +389,10 @@ export class SubagentTracker {
           }
           pathIndex.set(cur.childId, path.length);
           path.push(cur);
-          cur = cur.parentChildId ? this.nodes.get(cur.parentChildId) : undefined;
+          cur =
+            cur.parentChildId && cur.parentChildId !== cur.childId
+              ? this.nodes.get(cur.parentChildId)
+              : undefined;
         }
 
         if (!visited.has(cycleRoot.childId)) {

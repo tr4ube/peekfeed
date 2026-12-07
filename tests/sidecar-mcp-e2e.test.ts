@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DisclosureLevel, GuestViewMode } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
@@ -385,7 +386,7 @@ describe("Host push ingest", () => {
   });
 
   test("CLI starts without ACP, pushes via metadata and env, and cleans up only its own metadata", async () => {
-    const cwd = mkdtempSync(fileURLToPath(new URL("../.peekfeed-cli-test-", import.meta.url)));
+    const cwd = mkdtempSync(join(tmpdir(), "peekfeed-cli-test-"));
     const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
     const hostFile = resolve(cwd, ".peekfeed/host.json");
     const alternateHostFile = resolve(cwd, "connection.json");
