@@ -278,7 +278,7 @@ function extractCompletionProvenance(payload?: Record<string, unknown>): Complet
     return { dirs, commands, files, touchedFiles, invalid };
   }
 
-  for (const key of ["workdir", "cwd", "working_directory"] as const) {
+  for (const key of CODEX_DIR_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
     const value = payload[key];
     if (typeof value === "string" && value.trim() !== "") {
@@ -298,7 +298,7 @@ function extractCompletionProvenance(payload?: Record<string, unknown>): Complet
     }
   }
 
-  for (const key of ["path", "file_path", "filePath"] as const) {
+  for (const key of CODEX_FILE_PATH_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
     const value = payload[key];
     if (typeof value === "string" && value.trim() !== "") {
@@ -480,6 +480,7 @@ interface PendingSubagent {
   parentEventId: string;
   context: EventContext;
   explicitDir: boolean;
+  observedDirs: string[];
   overflowed: boolean;
   /** True when the subagent call opened before a `from_now` sharing cutoff. */
   preShare?: boolean;
@@ -1351,31 +1352,33 @@ export class CodexSessionParser {
       track.overflowed = true;
     }
 
+    const retainedStartDirs = [...track.observedDirs];
     const retainedStartDir =
-      track.firstExplicitDir ?? call.context.repoPath ?? track.primaryDir ?? track.observedDirs[0];
+      track.firstExplicitDir ?? call.context.repoPath ?? track.primaryDir ?? retainedStartDirs[0];
+    if (retainedStartDir !== undefined && !retainedStartDirs.includes(retainedStartDir)) {
+      retainedStartDirs.push(retainedStartDir);
+    }
+    const currentSessionDirs = this.activeSessionDirs;
     let firstEndDir: string | undefined;
-    let firstEndDirAlt: string | undefined;
     for (const rawDir of endProv.dirs) {
       const dirBase = retainedStartDir ?? this.context.repoPath;
       if (!isAbsolute(rawDir) && (!dirBase || !isAbsolute(dirBase))) {
         track.overflowed = true;
       }
       const resolvedDir = resolveCallDir(rawDir, dirBase) ?? rawDir;
-      const isFirstEndDir = firstEndDir === undefined;
-      if (isFirstEndDir) {
+      if (firstEndDir === undefined) {
         firstEndDir = resolvedDir;
       }
       recordObserved(track, track.observedDirs, resolvedDir);
-      if (
-        !isAbsolute(rawDir) &&
-        this.context.repoPath !== undefined &&
-        this.context.repoPath !== dirBase
-      ) {
-        const sessionResolvedDir = resolveCallDir(rawDir, this.context.repoPath);
-        if (sessionResolvedDir) {
-          recordObserved(track, track.observedDirs, sessionResolvedDir);
-          if (isFirstEndDir && sessionResolvedDir !== resolvedDir) {
-            firstEndDirAlt = sessionResolvedDir;
+      if (!isAbsolute(rawDir)) {
+        for (const altDirBase of [...retainedStartDirs, ...currentSessionDirs]) {
+          if (altDirBase === dirBase) continue;
+          if (!isAbsolute(altDirBase)) {
+            track.overflowed = true;
+          }
+          const altResolvedDir = resolveCallDir(rawDir, altDirBase);
+          if (altResolvedDir) {
+            recordObserved(track, track.observedDirs, altResolvedDir);
           }
         }
       }
@@ -1397,21 +1400,16 @@ export class CodexSessionParser {
 
     const endFileBase = firstEndDir ?? retainedStartDir ?? this.context.repoPath;
     const altEndFileBases: string[] = [];
-    if (firstEndDir === undefined) {
-      for (const observedDir of track.observedDirs) {
-        if (observedDir !== endFileBase && !altEndFileBases.includes(observedDir)) {
-          altEndFileBases.push(observedDir);
-        }
+    const addAltFileBase = (candidate: string | undefined): void => {
+      if (candidate !== undefined && candidate !== endFileBase && !altEndFileBases.includes(candidate)) {
+        altEndFileBases.push(candidate);
       }
-      if (
-        this.context.repoPath !== undefined &&
-        this.context.repoPath !== endFileBase &&
-        !altEndFileBases.includes(this.context.repoPath)
-      ) {
-        altEndFileBases.push(this.context.repoPath);
-      }
-    } else if (firstEndDirAlt !== undefined && firstEndDirAlt !== endFileBase) {
-      altEndFileBases.push(firstEndDirAlt);
+    };
+    for (const observedDir of track.observedDirs) {
+      addAltFileBase(observedDir);
+    }
+    for (const sessionDir of currentSessionDirs) {
+      addAltFileBase(sessionDir);
     }
 
     const recordCompletionPath = (rawPath: string, setPrimaryFile: boolean): void => {
@@ -1513,35 +1511,39 @@ export class CodexSessionParser {
       list.push(path);
     };
 
-    const retainedStartDir = sub.context.repoPath;
+    const retainedStartDirs: string[] = [];
+    for (const startDir of sub.observedDirs) {
+      if (!retainedStartDirs.includes(startDir)) retainedStartDirs.push(startDir);
+      recordPath(observedDirs, startDir);
+    }
+    const retainedStartDir = sub.context.repoPath ?? retainedStartDirs[0];
     if (retainedStartDir !== undefined) {
+      if (!retainedStartDirs.includes(retainedStartDir)) retainedStartDirs.push(retainedStartDir);
       recordPath(observedDirs, retainedStartDir);
     }
 
+    const currentSessionDirs = this.activeSessionDirs;
     let firstExplicitDir = sub.explicitDir ? retainedStartDir : undefined;
     let firstEndDir: string | undefined;
-    let firstEndDirAlt: string | undefined;
     for (const rawDir of endProv.dirs) {
       const dirBase = firstExplicitDir ?? retainedStartDir ?? this.context.repoPath;
       if (!isAbsolute(rawDir) && (!dirBase || !isAbsolute(dirBase))) {
         overflowed = true;
       }
       const resolvedDir = resolveCallDir(rawDir, dirBase) ?? rawDir;
-      const isFirstEndDir = firstEndDir === undefined;
-      if (isFirstEndDir) {
+      if (firstEndDir === undefined) {
         firstEndDir = resolvedDir;
       }
       recordPath(observedDirs, resolvedDir);
-      if (
-        !isAbsolute(rawDir) &&
-        this.context.repoPath !== undefined &&
-        this.context.repoPath !== dirBase
-      ) {
-        const sessionResolvedDir = resolveCallDir(rawDir, this.context.repoPath);
-        if (sessionResolvedDir) {
-          recordPath(observedDirs, sessionResolvedDir);
-          if (isFirstEndDir && sessionResolvedDir !== resolvedDir) {
-            firstEndDirAlt = sessionResolvedDir;
+      if (!isAbsolute(rawDir)) {
+        for (const altDirBase of [...retainedStartDirs, ...currentSessionDirs]) {
+          if (altDirBase === dirBase) continue;
+          if (!isAbsolute(altDirBase)) {
+            overflowed = true;
+          }
+          const altResolvedDir = resolveCallDir(rawDir, altDirBase);
+          if (altResolvedDir) {
+            recordPath(observedDirs, altResolvedDir);
           }
         }
       }
@@ -1571,21 +1573,16 @@ export class CodexSessionParser {
 
     const endFileBase = firstEndDir ?? firstExplicitDir ?? retainedStartDir ?? this.context.repoPath;
     const altEndFileBases: string[] = [];
-    if (firstEndDir === undefined) {
-      for (const observedDir of observedDirs) {
-        if (observedDir !== endFileBase && !altEndFileBases.includes(observedDir)) {
-          altEndFileBases.push(observedDir);
-        }
+    const addAltFileBase = (candidate: string | undefined): void => {
+      if (candidate !== undefined && candidate !== endFileBase && !altEndFileBases.includes(candidate)) {
+        altEndFileBases.push(candidate);
       }
-      if (
-        this.context.repoPath !== undefined &&
-        this.context.repoPath !== endFileBase &&
-        !altEndFileBases.includes(this.context.repoPath)
-      ) {
-        altEndFileBases.push(this.context.repoPath);
-      }
-    } else if (firstEndDirAlt !== undefined && firstEndDirAlt !== endFileBase) {
-      altEndFileBases.push(firstEndDirAlt);
+    };
+    for (const observedDir of observedDirs) {
+      addAltFileBase(observedDir);
+    }
+    for (const sessionDir of currentSessionDirs) {
+      addAltFileBase(sessionDir);
     }
 
     const touchedFiles: string[] = [];
@@ -1890,7 +1887,8 @@ export class CodexSessionParser {
             (typeof args?.title === "string" && args.title) ||
             "Codex subagent";
           const subContext = cloneContext(context);
-          let startOverflowed = this.provenanceTruncated || Boolean(subContext.observedPathsOverflowed);
+          let startOverflowed =
+            this.provenanceTruncated || call.overflowed || Boolean(subContext.observedPathsOverflowed);
           if (rawFiles.length > 0) {
             const { files: resolvedSubFiles, overflowed: subFilesOverflowed } = resolveCallFilePaths(
               rawFiles,
@@ -1901,12 +1899,20 @@ export class CodexSessionParser {
               startOverflowed = true;
             }
           }
+          const startObservedDirs: string[] = [];
+          for (const observedDir of call.observedDirs) {
+            if (!startObservedDirs.includes(observedDir)) startObservedDirs.push(observedDir);
+          }
+          if (subContext.repoPath !== undefined && !startObservedDirs.includes(subContext.repoPath)) {
+            startObservedDirs.push(subContext.repoPath);
+          }
           if (startOverflowed) subContext.observedPathsOverflowed = true;
           this.setPendingSubagent(callId, {
             title,
             parentEventId: id,
             context: cloneContext(subContext),
             explicitDir: call.explicitDir,
+            observedDirs: startObservedDirs,
             overflowed: startOverflowed,
           });
           return [

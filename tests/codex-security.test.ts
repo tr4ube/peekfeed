@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CodexSessionParser, scrubCodexMessageText } from "../src/adapters/codex.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import { DEFAULT_DISCLOSURE_CONFIG, type RawAgentEvent } from "../src/core/model.ts";
@@ -1977,6 +1977,431 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
     if (projectedOk.status === "emitted" && projectedOk.event.kind === "subagent_summary") {
       expect(projectedOk.event.payload.summary).toBe("All checks passed cleanly");
       expect(projectedOk.event.payload.transcript).toBe("All checks passed cleanly");
+    }
+  });
+
+  test("completion records enforce full shared directory and file-path alias lists (target_path, directory, invalid dir)", () => {
+    const t1 = "2026-12-07T11:10:01.000Z";
+    const t2 = "2026-12-07T11:10:02.000Z";
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/fixture" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/fixture" });
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const subagentLogsDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: true,
+    };
+    const subagentDoneOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "done");
+
+    const assertSessionNoLeak = (
+      events: RawAgentEvent[],
+      secret: string,
+      sessionScope: Parameters<typeof evaluateScope>[1],
+      disclosures: (typeof DEFAULT_DISCLOSURE_CONFIG)[],
+    ) => {
+      for (const disclosure of disclosures) {
+        const session = new SharedStreamSession({
+          publisher: { kind: "codex", sessionId: "alias-prov-test" },
+          scope: sessionScope,
+          disclosure,
+          workspaceRoot: "/fixture",
+        });
+        session.ingestBatch(events);
+        expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(secret);
+      }
+    };
+
+    // 1. In-scope tool call completing with out-of-scope target_path or directory alias.
+    for (const [label, extraFields, expectedOffending, secret] of [
+      [
+        "tool target_path outside workspace",
+        { target_path: "/outside/secret.txt" },
+        "/outside/secret.txt",
+        "SYNTHETIC_TOOL_TARGET_PATH_SECRET",
+      ],
+      [
+        "tool directory outside workspace",
+        { directory: "/outside" },
+        "/outside",
+        "SYNTHETIC_TOOL_DIRECTORY_SECRET",
+      ],
+    ] as const) {
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: `alias-${label}`,
+            arguments: JSON.stringify({ cmd: "echo ok" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: `alias-${label}`,
+            stdout: secret,
+            ...extraFields,
+          },
+        },
+      );
+      const comp = completionsOf(events)[0]!;
+      expect(verifyEventWorkspaceContainment(comp, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: expectedOffending,
+      });
+      expect(evaluateScope(comp, scope("/fixture"))).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      assertSessionNoLeak(events, secret, scope("/fixture"), [DEFAULT_DISCLOSURE_CONFIG, rawDisclosure]);
+    }
+
+    // 2. In-scope tool call completing with invalid alias values (dir: null, directory: "", target_path: 123).
+    for (const extraFields of [{ dir: null }, { directory: "" }, { target_path: 123 }, { dest_path: "   " }] as const) {
+      const secret = "SYNTHETIC_TOOL_INVALID_ALIAS_SECRET";
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "alias-tool-invalid",
+            arguments: JSON.stringify({ cmd: "echo ok", workdir: "/fixture" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "alias-tool-invalid",
+            stdout: secret,
+            ...extraFields,
+          },
+        },
+      );
+      const comp = completionsOf(events)[0]!;
+      expect(comp.context?.observedPathsOverflowed).toBe(true);
+      expect(verifyEventWorkspaceContainment(comp, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(comp, { kind: "session", cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(comp)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(comp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      assertSessionNoLeak(events, secret, { kind: "session", cutoff: { mode: "all" } }, [
+        DEFAULT_DISCLOSURE_CONFIG,
+        rawDisclosure,
+      ]);
+    }
+
+    // 3. In-scope spawn_agent completing with out-of-scope target_path or directory alias.
+    for (const [label, extraFields, expectedOffending, secret] of [
+      [
+        "subagent target_path outside workspace",
+        { target_path: "/outside/secret.txt" },
+        "/outside/secret.txt",
+        "SYNTHETIC_SUBAGENT_TARGET_PATH_SECRET",
+      ],
+      [
+        "subagent directory outside workspace",
+        { directory: "/outside" },
+        "/outside",
+        "SYNTHETIC_SUBAGENT_DIRECTORY_SECRET",
+      ],
+    ] as const) {
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: `sub-alias-${label}`,
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check repo" }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: `sub-alias-${label}`,
+            output: secret,
+            ...extraFields,
+          },
+        },
+      );
+      const done = subagentDoneOf(events)[0]!;
+      expect(verifyEventWorkspaceContainment(done, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: expectedOffending,
+      });
+      expect(evaluateScope(done, scope("/fixture"))).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      assertSessionNoLeak(events, secret, scope("/fixture"), [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]);
+    }
+
+    // 4. In-scope spawn_agent completing with invalid alias values (dir: null, directory: "", target_path: null).
+    for (const extraFields of [{ dir: null }, { directory: "" }, { target_path: null }] as const) {
+      const secret = "SYNTHETIC_SUBAGENT_INVALID_ALIAS_SECRET";
+      const events = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alias-invalid",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check repo" }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alias-invalid",
+            output: secret,
+            ...extraFields,
+          },
+        },
+      );
+      const done = subagentDoneOf(events)[0]!;
+      expect(done.context?.observedPathsOverflowed).toBe(true);
+      expect(verifyEventWorkspaceContainment(done, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(done, { kind: "session", cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(done)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(done, 1, subagentLogsDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      assertSessionNoLeak(events, secret, { kind: "session", cutoff: { mode: "all" } }, [
+        DEFAULT_DISCLOSURE_CONFIG,
+        subagentLogsDisclosure,
+      ]);
+    }
+  });
+
+  test("spawn_agent completions retain all start observedDirs when resolving relative completion paths", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-subalt-"));
+    const repoDir = join(rootDir, "repo");
+    const subDir = join(repoDir, "sub");
+    const nestedDir = join(repoDir, "nested");
+    const outsideReport = join(rootDir, "report");
+    const t1 = "2026-12-07T11:20:01.000Z";
+    const t2 = "2026-12-07T11:20:02.000Z";
+    const t3 = "2026-12-07T11:20:03.000Z";
+    const subagentLogsDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: true,
+    };
+    const subagentDoneOf = (events: RawAgentEvent[]) =>
+      events.filter((ev) => ev.kind === "subagent_event" && ev.status === "done");
+
+    try {
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(nestedDir, { recursive: true });
+      writeFileSync(join(repoDir, "report"), "in-workspace report", "utf8");
+      writeFileSync(outsideReport, "SYNTHETIC_OUTSIDE_REPORT", "utf8");
+
+      const assertNoLeakInRepo = (events: RawAgentEvent[], secret: string) => {
+        for (const disclosure of [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]) {
+          const session = new SharedStreamSession({
+            publisher: { kind: "codex", sessionId: "subagent-alt-dir-test" },
+            scope: scope(repoDir),
+            disclosure,
+            workspaceRoot: repoDir,
+          });
+          session.ingestBatch(events);
+          expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(secret);
+        }
+      };
+
+      // 1. Primary start dir <repo>/sub + alternate start dir <repo> (session cwd is <repo>/sub so <repo> is ONLY in start observedDirs).
+      // Completion names touchedFiles: ["../report"] -> primary <repo>/sub/../report stays in-workspace,
+      // while alternate <repo>/../report resolves to <root>/report and fails with workspace_drift.
+      const altDirSecret = "SYNTHETIC_SUBAGENT_ALT_DIR_REPORT_SECRET";
+      const altDirEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alt-1",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report",
+              workdir: subDir,
+              dir: repoDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alt-1",
+            touchedFiles: ["../report"],
+            output: altDirSecret,
+          },
+        },
+      );
+      const altDirDone = subagentDoneOf(altDirEvents)[0]!;
+      expect(altDirDone.context?.extraPaths).toContain(`${repoDir}/../report`);
+      const altDrift = verifyEventWorkspaceContainment(altDirDone, repoDir);
+      expect(altDrift.allowed).toBe(false);
+      if (!altDrift.allowed) {
+        expect(altDrift.reason).toBe("workspace_drift");
+        expect(resolve(altDrift.offendingPath)).toBe(outsideReport);
+      }
+      expect(evaluateScope(altDirDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakInRepo(altDirEvents, altDirSecret);
+
+      // 2. Same escape when start inherits multiple session dirs (<repo>/sub + <repo>) and turn_context moves to <repo>/sub,
+      // even if completion explicitly repeats cwd: <repo>/sub.
+      const inheritedSecret = "SYNTHETIC_SUBAGENT_INHERITED_ALT_DIR_SECRET";
+      const inheritedEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir, projectPath: repoDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alt-2",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Inspect report" }),
+          },
+        },
+        { type: "turn_context", timestamp: t2, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alt-2",
+            cwd: subDir,
+            touchedFiles: ["../report"],
+            output: inheritedSecret,
+          },
+        },
+      );
+      const inheritedDone = subagentDoneOf(inheritedEvents)[0]!;
+      expect(inheritedDone.context?.extraPaths).toContain(`${repoDir}/../report`);
+      const inheritedDrift = verifyEventWorkspaceContainment(inheritedDone, repoDir);
+      expect(inheritedDrift.allowed).toBe(false);
+      if (!inheritedDrift.allowed) {
+        expect(inheritedDrift.reason).toBe("workspace_drift");
+        expect(resolve(inheritedDrift.offendingPath)).toBe(outsideReport);
+      }
+      expect(evaluateScope(inheritedDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakInRepo(inheritedEvents, inheritedSecret);
+
+      // 3. Relative completion dir (`dir: ".."`) also resolves against alternate start dir <repo> -> escapes to <root>.
+      const relDirSecret = "SYNTHETIC_SUBAGENT_REL_END_DIR_SECRET";
+      const relDirEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir, projectPath: repoDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alt-3",
+            arguments: JSON.stringify({ role: "Reviewer", task: "Check dir" }),
+          },
+        },
+        { type: "turn_context", timestamp: t2, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t3,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alt-3",
+            dir: "..",
+            output: relDirSecret,
+          },
+        },
+      );
+      const relDirDone = subagentDoneOf(relDirEvents)[0]!;
+      expect(relDirDone.context?.extraPaths).toContain(`${repoDir}/..`);
+      const relDirDrift = verifyEventWorkspaceContainment(relDirDone, repoDir);
+      expect(relDirDrift.allowed).toBe(false);
+      if (!relDirDrift.allowed) {
+        expect(relDirDrift.reason).toBe("workspace_drift");
+        expect(resolve(relDirDrift.offendingPath)).toBe(rootDir);
+      }
+      expect(evaluateScope(relDirDone, scope(repoDir))).toEqual({ allowed: false, reason: "repo_mismatch" });
+      assertNoLeakInRepo(relDirEvents, relDirSecret);
+
+      // 4. Positive control: both retained start dirs stay inside <repo> after resolving ../report.
+      const safeEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: subDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-alt-ok",
+            arguments: JSON.stringify({
+              role: "Reviewer",
+              task: "Inspect report",
+              workdir: subDir,
+              dir: nestedDir,
+            }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call_output",
+            call_id: "sub-alt-ok",
+            touchedFiles: ["../report"],
+            output: "Report verified cleanly",
+          },
+        },
+      );
+      const safeDone = subagentDoneOf(safeEvents)[0]!;
+      expect(safeDone.context?.extraPaths).toContain(`${nestedDir}/../report`);
+      expect(verifyEventWorkspaceContainment(safeDone, repoDir)).toEqual({ allowed: true });
+      expect(evaluateScope(safeDone, scope(repoDir))).toEqual({ allowed: true });
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
     }
   });
 });
