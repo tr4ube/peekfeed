@@ -28,6 +28,8 @@ const SINGLE_QUOTE_PREFIX_BOUNDARY_RE = /[=:(\[{,]$/;
 const MAX_PENDING_TOKEN_CHARS = 8_192;
 const MAX_DIAGNOSTIC_LOG_CHARS = 4_000;
 const MAX_PENDING_LOG_LINE_CHARS = 16_384;
+const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_STREAM_ID_LENGTH = 128;
 const WRAPPING_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["(", ")"],
   ["[", "]"],
@@ -350,6 +352,8 @@ export interface CommandTunnelOptions {
   /** Timeout in ms waiting for public URL. Defaults to 20000ms. */
   startupTimeoutMs?: number;
   spawnImpl?: typeof spawn;
+  /** Optional custom teardown implementation (for deterministic unit tests). */
+  terminateImpl?: (child: ChildProcess, groupKnownGone: () => boolean) => Promise<void>;
 }
 
 const IS_WINDOWS = process.platform === "win32";
@@ -431,9 +435,10 @@ export interface TerminateOptions {
   taskkill?: (pid: number) => Promise<TaskkillResult>;
   /**
    * True (default) when `child` is a shell wrapper (`shell: true`) that may have spawned
-   * descendant processes. On Windows, `taskkill /T /F` returning 128 (process not found) only
-   * proves the shell PID is absent — not that its descendants terminated — so teardown fails
-   * closed unless `shellWrapped` is explicitly `false`.
+   * descendant processes. On Windows, if the shell leader has already exited before tree kill
+   * starts (or exits before `taskkill /T /F` finds it), descendant termination cannot be
+   * confirmed without risking a recycled PID — so teardown fails closed unless `shellWrapped`
+   * is explicitly `false`.
    */
   shellWrapped?: boolean;
 }
@@ -452,7 +457,16 @@ export async function terminate(
 
   try {
     if (isWindows && pid !== undefined) {
-      // Always attempt the tree kill: the leader may have exited while descendants survive.
+      if (leaderGoneAtStart) {
+        // Windows can reuse a PID immediately after the leader exits, so never call taskkill
+        // on an already-exited PID (it could terminate an unrelated process tree).
+        if (shellWrapped) {
+          throw new Error(
+            "Failed to confirm tunnel process tree termination (shell leader already exited before tree kill; refusing to run taskkill on a potentially recycled PID)",
+          );
+        }
+        return;
+      }
       const res = await taskkill(pid);
       if (res.code !== 0) {
         const taskkillDetail = res.error ? `error: ${res.error.message}` : `exit code ${res.code}`;
@@ -522,12 +536,32 @@ export async function terminate(
 
 const stopping = new WeakMap<ChildProcess, Promise<void>>();
 
-/** Idempotent teardown; every caller gets the exact same promise (rejects if teardown fails). */
-function stopProcess(child: ChildProcess, groupKnownGone: () => boolean): Promise<void> {
+/**
+ * Shared teardown: concurrent callers get the exact same in-flight promise, and once teardown
+ * succeeds every subsequent caller receives that resolved promise. If an attempt rejects, the
+ * cache entry is cleared before rejecting so a later caller can retry cleanup.
+ */
+function stopProcess(
+  child: ChildProcess,
+  groupKnownGone: () => boolean,
+  terminateImpl: (child: ChildProcess, groupKnownGone: () => boolean) => Promise<void> = terminate,
+): Promise<void> {
   let p = stopping.get(child);
   if (!p) {
-    p = terminate(child, groupKnownGone);
-    stopping.set(child, p);
+    let raw: Promise<void>;
+    try {
+      raw = terminateImpl(child, groupKnownGone);
+    } catch (err) {
+      raw = Promise.reject(err);
+    }
+    const attempt: Promise<void> = raw.catch((err) => {
+      if (stopping.get(child) === attempt) {
+        stopping.delete(child);
+      }
+      throw err;
+    });
+    stopping.set(child, attempt);
+    p = attempt;
   }
   return p;
 }
@@ -548,12 +582,31 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
   }
 
   async start(params: { localPort: number; streamId: string }): Promise<TransportHandle> {
+    if (
+      !Number.isInteger(params.localPort) ||
+      params.localPort < 1 ||
+      params.localPort > 65535
+    ) {
+      throw new Error("Invalid localPort for command tunnel: expected an integer in 1..65535");
+    }
+    if (
+      typeof params.streamId !== "string" ||
+      params.streamId.length === 0 ||
+      params.streamId.length > MAX_STREAM_ID_LENGTH ||
+      !SAFE_STREAM_ID_RE.test(params.streamId)
+    ) {
+      throw new Error(
+        `Invalid streamId for command tunnel: must be 1..${MAX_STREAM_ID_LENGTH} characters matching /^[A-Za-z0-9._-]+$/`,
+      );
+    }
+
     const command = this.options.commandTemplate
       .replaceAll("{port}", String(params.localPort))
       .replaceAll("{streamId}", params.streamId);
     const urlPattern = this.options.urlPattern ?? GENERIC_HTTPS_URL_RE;
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
+    const terminateImpl = this.options.terminateImpl ?? terminate;
 
     const child = spawnFn(command, {
       shell: true,
@@ -677,7 +730,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         child.stderr?.off("end", stderrScanner.onEnd);
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
-          void stopProcess(child, groupKnownGone).then(
+          void stopProcess(child, groupKnownGone, terminateImpl).then(
             () => rejectUrl(err),
             (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
           );
@@ -711,12 +764,12 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       });
     });
 
-    let closePromise: Promise<void> | undefined;
     return {
       mode: "local_tunnel",
       publicUrl,
-      // Not `async`: every caller must receive the exact same promise.
-      close: () => (closePromise ??= stopProcess(child, groupKnownGone)),
+      // Not `async`: concurrent callers share the in-flight promise, succeeded teardowns stay cached,
+      // and failed attempts clear the cache in stopProcess() so subsequent close() calls can retry.
+      close: () => stopProcess(child, groupKnownGone, terminateImpl),
     };
   }
 }

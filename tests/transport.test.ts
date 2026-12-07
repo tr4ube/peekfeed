@@ -92,6 +92,126 @@ describe("Pluggable online tunnel transports & remote host-admin lockdown", () =
     expect(fake.getKilledSignal()).toBe("SIGTERM");
   });
 
+  test("CommandTunnelAdapter validates streamId and localPort before invoking spawn", async () => {
+    let spawnCalls = 0;
+    let seenCommand = "";
+    const spawnStub = ((cmd: string) => {
+      spawnCalls += 1;
+      seenCommand = cmd;
+      const fake = createFakeChild();
+      setTimeout(() => {
+        fake.stdout.write("Forwarding https://demo-valid.example.dev\n");
+      }, 10);
+      return fake.proc;
+    }) as unknown as typeof spawn;
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "my-tunnel --port {port} --stream {streamId}",
+      startupTimeoutMs: 2000,
+      spawnImpl: spawnStub,
+    });
+
+    const invalidStreamIds: unknown[] = [
+      "",
+      "foo; echo pwn",
+      "$(id)",
+      "a`whoami`b",
+      "bad space",
+      "line1\nline2",
+      "a|b",
+      "a&b",
+      "x".repeat(129),
+      123,
+      null,
+      undefined,
+    ];
+    for (const badId of invalidStreamIds) {
+      await expect(
+        adapter.start({ localPort: 4173, streamId: badId as string }),
+      ).rejects.toThrow(/Invalid streamId/i);
+    }
+
+    const invalidPorts: unknown[] = [
+      0,
+      -1,
+      65536,
+      70000,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      4173.5,
+      "8080; id",
+      null,
+      undefined,
+    ];
+    for (const badPort of invalidPorts) {
+      await expect(
+        adapter.start({ localPort: badPort as number, streamId: "valid-stream_1.0" }),
+      ).rejects.toThrow(/Invalid localPort/i);
+    }
+
+    expect(spawnCalls).toBe(0);
+
+    // Valid values pass validation and invoke spawn once.
+    const handle = await adapter.start({ localPort: 4173, streamId: "valid-stream_1.0" });
+    expect(spawnCalls).toBe(1);
+    expect(seenCommand).toBe("my-tunnel --port 4173 --stream valid-stream_1.0");
+    expect(handle.publicUrl).toBe("https://demo-valid.example.dev");
+    await handle.close();
+  });
+
+  test("CommandTunnelAdapter shares an in-flight failed close() attempt and retries cleanly on a subsequent close()", async () => {
+    const fake = createFakeChild();
+    const spawnStub = (() => {
+      setTimeout(() => {
+        fake.stdout.write("https://retry-demo.example.dev\n");
+      }, 10);
+      return fake.proc;
+    }) as unknown as typeof spawn;
+
+    let attempts = 0;
+    let releaseFirstAttempt!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve;
+    });
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "my-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: spawnStub,
+      terminateImpl: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          await firstGate;
+          throw new Error("transient teardown failure");
+        }
+      },
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "s-retry" });
+
+    // Two concurrent close() calls share the exact same in-flight attempt.
+    const first = handle.close();
+    const second = handle.close();
+    expect(second).toBe(first);
+    expect(attempts).toBe(1);
+
+    releaseFirstAttempt();
+    await expect(first).rejects.toThrow(/transient teardown failure/);
+    await expect(second).rejects.toThrow(/transient teardown failure/);
+
+    // Subsequent close() retries teardown and succeeds.
+    const third = handle.close();
+    expect(third).not.toBe(first);
+    await third;
+    expect(attempts).toBe(2);
+
+    // Once teardown succeeds, subsequent close() calls reuse the resolved promise.
+    const fourth = handle.close();
+    expect(fourth).toBe(third);
+    await fourth;
+    expect(attempts).toBe(2);
+  });
+
   test("Sidecar blocks /host and /api/host/* when request comes through external tunnel proxy headers even with valid hostToken", async () => {
     const session = new SharedStreamSession({
       publisher: { kind: "claude" },
@@ -329,17 +449,40 @@ describe("terminate() Windows branch (injected taskkill)", () => {
   };
   const win = (taskkill: any) => ({ isWindows: true, taskkill });
 
-  test("shell-wrapped leader already gone + taskkill not-found (128) rejects because descendant teardown is unconfirmed", async () => {
+  test("shell-wrapped leader already gone at start rejects without calling taskkill (avoids recycled PID)", async () => {
     const { child, killed } = fakeChild(true);
-    await expect(terminate(child, () => false, win(async () => ({ code: 128 })))).rejects.toThrow(
-      /Failed to confirm tunnel process tree termination.*taskkill exit code 128/i,
+    let taskkillCalls = 0;
+    const taskkill = async () => {
+      taskkillCalls += 1;
+      return { code: 0 };
+    };
+    await expect(terminate(child, () => false, win(taskkill))).rejects.toThrow(
+      /Failed to confirm tunnel process tree termination.*already exited/i,
     );
+    expect(taskkillCalls).toBe(0);
+    expect(killed).toEqual([]);
+  });
+
+  test("non-shell direct child already gone at start resolves cleanly without calling taskkill", async () => {
+    const { child, killed } = fakeChild(true);
+    let taskkillCalls = 0;
+    await terminate(child, () => false, {
+      isWindows: true,
+      shellWrapped: false,
+      taskkill: async () => {
+        taskkillCalls += 1;
+        return { code: 0 };
+      },
+    });
+    expect(taskkillCalls).toBe(0);
     expect(killed).toEqual([]);
   });
 
   test("shell-wrapped leader exits while taskkill is starting (exit code 128): rejects because descendants may still be alive", async () => {
     const { child, killed } = fakeChild(false);
+    let taskkillCalls = 0;
     const taskkill = async () => {
+      taskkillCalls += 1;
       // Simulate the shell wrapper exiting right as `taskkill /T /F` starts, so taskkill reports PID not found (128).
       (child as any).exitCode = 0;
       return { code: 128 };
@@ -347,21 +490,24 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     await expect(terminate(child, () => false, win(taskkill))).rejects.toThrow(
       /Failed to confirm tunnel process tree termination.*taskkill exit code 128/i,
     );
+    expect(taskkillCalls).toBe(1);
     expect(killed).toEqual([]);
   });
 
-  test("non-shell direct child gone + taskkill not-found (128) resolves", async () => {
-    const { child } = fakeChild(true);
+  test("non-shell direct child exits while taskkill is starting (exit code 128): resolves cleanly", async () => {
+    const { child, killed } = fakeChild(false);
+    let taskkillCalls = 0;
     await terminate(child, () => false, {
       isWindows: true,
       shellWrapped: false,
-      taskkill: async () => ({ code: 128 }),
+      taskkill: async () => {
+        taskkillCalls += 1;
+        (child as any).exitCode = 0;
+        return { code: 128 };
+      },
     });
-  });
-
-  test("leader gone + other taskkill failure rejects", async () => {
-    const { child } = fakeChild(true);
-    await expect(terminate(child, () => false, win(async () => ({ code: 1 })))).rejects.toThrow(/taskkill/);
+    expect(taskkillCalls).toBe(1);
+    expect(killed).toEqual([]);
   });
 
   test("leader exits DURING a failing taskkill: tree-kill failure still rejects", async () => {

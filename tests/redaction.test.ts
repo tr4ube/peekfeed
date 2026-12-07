@@ -581,6 +581,45 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(closed.text).toBe('password="[REDACTED:SECRET]" mode=fast');
   });
 
+  test("redacts multiline quoted JSON secret values completely while still handling unterminated single-line truncation", () => {
+    const twoLineLf = '{"username": "alice", "password": "synthetic-line-one\nsynthetic-line-two", "role": "guest"}';
+    const resLf = scrubSecretsAndPii(twoLineLf, { redactHighEntropy: false });
+    expect(resLf.text).toBe('{"username": "alice", "password": "[REDACTED:SECRET]", "role": "guest"}');
+    expect(resLf.text).not.toContain("synthetic-line-one");
+    expect(resLf.text).not.toContain("synthetic-line-two");
+    expect(resLf.categories).toContain("secret_field");
+
+    const twoLineCrlf = '{"api_key": "line-one-secret\r\nline-two-secret"}';
+    const resCrlf = scrubSecretsAndPii(twoLineCrlf, { redactHighEntropy: false });
+    expect(resCrlf.text).toBe('{"api_key": "[REDACTED:SECRET]"}');
+    expect(resCrlf.text).not.toContain("line-one-secret");
+    expect(resCrlf.text).not.toContain("line-two-secret");
+
+    const escapedMultiline = '{"client_secret": "part \\"quoted\\"\\\npart-two-secret"}';
+    const resEscaped = scrubSecretsAndPii(escapedMultiline, { redactHighEntropy: false });
+    expect(resEscaped.text).toBe('{"client_secret": "[REDACTED:SECRET]"}');
+    expect(resEscaped.text).not.toContain("part-two-secret");
+
+    // Unterminated truncated single-line JSON secret still redacts cleanly without leaking.
+    const truncated = scrubSecretsAndPii('{"token":"synthetic-truncated-secret', { redactHighEntropy: false });
+    expect(truncated.text).toBe('{"token":"[REDACTED:SECRET]');
+    expect(truncated.text).not.toContain("synthetic-truncated-secret");
+
+    // Unterminated JSON secret with a trailing non-quoted line does not consume the following line.
+    const truncatedFollowed = scrubSecretsAndPii(
+      '{"token":"synthetic-truncated-secret\nnext_key: visible',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedFollowed.text).toBe('{"token":"[REDACTED:SECRET]\nnext_key: visible');
+
+    // Linear-time guard on large unterminated input containing many escape sequences.
+    const largeUnterminated = '{"password": "' + "\\a".repeat(25_000);
+    const start = performance.now();
+    const resLarge = scrubSecretsAndPii(largeUnterminated, { redactHighEntropy: false });
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(resLarge.text).toBe('{"password": "[REDACTED:SECRET]');
+  });
+
   test("redacts every credential URL in comma- and semicolon-separated lists", () => {
     const input =
       "https://user:dummy-pass-1@a.example,redis://default:dummy-secret-2@b.example;postgres://svc:dummy-pass-3@c.example:5432/db";

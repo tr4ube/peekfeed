@@ -41,8 +41,10 @@ const API_KEY_PATTERNS: readonly RegExp[] = [
 const SECRET_FIELD_KEY_PATTERN =
   "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
 
+// Match closed JSON string values across multiple lines (including escaped newlines/quotes),
+// and fall back to single-line redaction only when no closing quote exists (truncated input).
 const JSON_SECRET_FIELD_RE = new RegExp(
-  `("${SECRET_FIELD_KEY_PATTERN}"\\s*:\\s*")(?:([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|([^\\r\\n]*))`,
+  `("${SECRET_FIELD_KEY_PATTERN}"\\s*:\\s*")(?:([^"\\\\]*(?:\\\\[\\s\\S][^"\\\\]*)*)(")|([^\\r\\n]*))`,
   "gi",
 );
 
