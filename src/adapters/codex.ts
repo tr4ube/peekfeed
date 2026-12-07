@@ -542,7 +542,15 @@ function parseApplyPatch(
     changeType = "modify";
   }
 
-  const extraPaths = observedPaths.filter((p) => p !== filePath);
+  // Only omit `filePath` from `extraPaths` when drift-guard evaluates `filePath` with the same
+  // base as `extraPaths` (absolute `filePath` or no active cwd). When a cwd is active and
+  // `filePath` is relative, drift-guard anchors `filePath` against the cwd, so a cwd-qualified
+  // secondary target that lexically matches `filePath` (e.g. cwd `sub`, primary `sub/item.ts`,
+  // secondary `item.ts` -> `sub/item.ts`) must remain in `extraPaths` to be checked directly.
+  const extraPaths =
+    isAbsolute(filePath) || effectiveBaseDirs.length === 0
+      ? observedPaths.filter((p) => p !== filePath)
+      : observedPaths;
   return { filePath, changeType, extraPaths, overflowed };
 }
 
@@ -1144,7 +1152,14 @@ export class CodexSessionParser {
             if (argFilesOverflowed) eventContext.observedPathsOverflowed = true;
           }
           if (extraPatchCandidates.length > 0) {
-            appendExtraPaths(eventContext, extraPatchCandidates, [parsed.filePath]);
+            const hasActiveCwd =
+              (eventContext.repoPath !== undefined && eventContext.repoPath.trim() !== "") ||
+              call.observedDirs.some((dir) => dir.trim() !== "");
+            appendExtraPaths(
+              eventContext,
+              extraPatchCandidates,
+              isAbsolute(parsed.filePath) || !hasActiveCwd ? [parsed.filePath] : [],
+            );
           }
           if (parsed.overflowed) eventContext.observedPathsOverflowed = true;
           return [

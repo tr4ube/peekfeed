@@ -696,6 +696,76 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("retains cwd-qualified secondary patch target even when it lexically matches relative primary filePath", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-codex-secondary-cwd-")));
+    try {
+      const ws = join(root, "ws");
+      const subSubDir = join(ws, "sub", "sub");
+      const outside = join(root, "outside");
+      mkdirSync(subSubDir, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(subSubDir, "item.ts"), "export const nested = true;\n", "utf8");
+      writeFileSync(join(outside, "secret.ts"), "export const secret = true;\n", "utf8");
+      symlinkSync(join(outside, "secret.ts"), join(ws, "sub", "item.ts"));
+
+      const multiPatch = [
+        "*** Begin Patch",
+        "*** Update File: sub/item.ts",
+        "@@",
+        "+export const nested = false;",
+        "*** Update File: item.ts",
+        "@@",
+        "+export const leaked = true;",
+        "*** End Patch",
+      ].join("\n");
+
+      const [ev] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: "sub" } },
+        customApplyPatch(multiPatch),
+      );
+      expect(ev?.kind).toBe("file_change");
+      if (ev?.kind === "file_change") {
+        expect(ev.filePath).toBe("sub/item.ts");
+      }
+      expect(ev!.context?.repoPath).toBe("sub");
+      expect(ev!.context?.extraPaths).toEqual(["sub/sub/item.ts", "sub/item.ts"]);
+      expect(verifyEventWorkspaceContainment(ev!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "sub/item.ts",
+      });
+
+      // Same collision via `Move to: item.ts` and explicit relative `workdir: "sub"` must also be caught.
+      const movePatch = [
+        "*** Begin Patch",
+        "*** Update File: sub/item.ts",
+        "*** Move to: item.ts",
+        "@@",
+        "+export const moved = true;",
+        "*** End Patch",
+      ].join("\n");
+      const [moveEv] = feed(
+        new CodexSessionParser(),
+        fnApplyPatch({ patch: movePatch, workdir: "sub" }),
+      );
+      expect(moveEv?.kind).toBe("file_change");
+      expect(moveEv!.context?.extraPaths).toEqual(["sub/sub/item.ts", "sub/item.ts"]);
+      expect(verifyEventWorkspaceContainment(moveEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "sub/item.ts",
+      });
+
+      // Positive control: replacing the outward symlink with a regular in-workspace file allows the patch.
+      rmSync(join(ws, "sub", "item.ts"));
+      writeFileSync(join(ws, "sub", "item.ts"), "export const safe = true;\n", "utf8");
+      expect(verifyEventWorkspaceContainment(ev!, ws)).toEqual({ allowed: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("CodexCliAdapter readHistory() -> watch() parser & byte-offset handoff", () => {
