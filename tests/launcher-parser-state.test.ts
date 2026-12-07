@@ -42,7 +42,11 @@ import {
   SourceLostError,
   streamCompleteJsonlLinesFromFd,
 } from "../src/adapters/jsonl-tailer.ts";
-import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
+import {
+  DEFAULT_DISCLOSURE_CONFIG,
+  type ProjectedStreamEvent,
+  type RawAgentEvent,
+} from "../src/core/model.ts";
 import { evaluateScope, sliceEventsForScope } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
@@ -12263,5 +12267,520 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       }),
     ).toHaveLength(0);
     expect(parser.getStats().evictedCallIdsSize).toBe(1);
+  });
+
+  test("CodexSessionParser merges missing command on deduplicated mirrors before projection drops blocked stdout (both orders)", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: workspaceDir });
+    const stdoutDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+
+    // --- Order A (exact 3-record reproduction): empty function_call -> exec_command_begin (blocked) -> exec_command_end ---
+    const parserA = new CodexSessionParser();
+    const sessionA = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { includeRawStdout: true },
+      redaction: { workspaceRoot: workspaceDir },
+    });
+    const guestA = sessionA.knock({ guestName: "Viewer A" });
+    sessionA.approveGuest(guestA.guestId);
+    const deliveredA: ProjectedStreamEvent[] = [];
+    const unsubscribeA = sessionA.subscribeGuest(guestA.guestId, (ev) => deliveredA.push(ev));
+
+    try {
+      const feedA = (record: unknown): RawAgentEvent[] => {
+        const events = parserA.parseLine(JSON.stringify(record));
+        for (const ev of events) sessionA.ingest(ev);
+        return events;
+      };
+
+      feedA({
+        timestamp: 8000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+
+      // 1) function_call with empty arguments creates pending call (`command: undefined`).
+      const startEnv = feedA({
+        timestamp: 8001,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "merge-env-1",
+          name: "shell",
+          arguments: "{}",
+        },
+      });
+      expect(startEnv).toHaveLength(1);
+      expect(startEnv[0]!.kind).toBe("tool_call");
+      expect(startEnv[0]!.kind === "tool_call" && startEnv[0]!.command).toBeUndefined();
+
+      // 2) exec_command_begin mirror supplies blocked command with same cwd & no filePath.
+      const mirrorEnv = feedA({
+        timestamp: 8002,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "merge-env-1",
+          command: ["cat", ".env"],
+          cwd: workspaceDir,
+        },
+      });
+      expect(mirrorEnv).toHaveLength(0);
+
+      // 3) exec_command_end emits synthetic stdout: parser MUST attach merged command so projection drops it!
+      const endEnv = feedA({
+        timestamp: 8003,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "merge-env-1",
+          stdout: "SYNTHETIC_DUMMY_ENV_STDOUT_LEAK_GUARD",
+        },
+      });
+      expect(endEnv).toHaveLength(1);
+      expect(endEnv[0]!.kind).toBe("tool_call");
+      expect(endEnv[0]!.kind === "tool_call" && endEnv[0]!.command).toBe("cat .env");
+      expect(pipeline.project(endEnv[0]!, 1, stdoutDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+
+      // Same 3-record pattern with `cat fake.key` and omitted `cwd` (inherits session cwd).
+      expect(
+        feedA({
+          timestamp: 8004,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "merge-key-1",
+            arguments: "",
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedA({
+          timestamp: 8005,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "merge-key-1",
+            command: ["cat", "fake.key"],
+          },
+        }),
+      ).toHaveLength(0);
+      const endKey = feedA({
+        timestamp: 8006,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "merge-key-1",
+          stdout: "SYNTHETIC_DUMMY_KEY_STDOUT_LEAK_GUARD",
+        },
+      });
+      expect(endKey).toHaveLength(1);
+      expect(endKey[0]!.kind === "tool_call" && endKey[0]!.toolName).toBe("exec_command");
+      expect(endKey[0]!.kind === "tool_call" && endKey[0]!.command).toBe("cat fake.key");
+      expect(pipeline.project(endKey[0]!, 2, stdoutDisclosure)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+
+      // Benign merged mirror still completes and exposes its stdout when stdout sharing is enabled.
+      expect(
+        feedA({
+          timestamp: 8007,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "merge-benign-1",
+            name: "shell",
+            arguments: "{}",
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedA({
+          timestamp: 8008,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "merge-benign-1",
+            command: ["echo", "hello"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(0);
+      const endBenign = feedA({
+        timestamp: 8009,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "merge-benign-1",
+          stdout: "SYNTHETIC_BENIGN_MERGED_OUT",
+        },
+      });
+      expect(endBenign).toHaveLength(1);
+      expect(endBenign[0]!.kind === "tool_call" && endBenign[0]!.command).toBe("echo hello");
+      const benignProjected = pipeline.project(endBenign[0]!, 3, stdoutDisclosure);
+      expect(benignProjected.status).toBe("emitted");
+
+      const serializedA = JSON.stringify({
+        delivered: deliveredA,
+        history: sessionA.getRecentEventsForGuest(guestA.guestId),
+      });
+      expect(serializedA).not.toContain("SYNTHETIC_DUMMY_ENV_STDOUT_LEAK_GUARD");
+      expect(serializedA).not.toContain("SYNTHETIC_DUMMY_KEY_STDOUT_LEAK_GUARD");
+      expect(serializedA).not.toContain("cat .env");
+      expect(serializedA).not.toContain("cat fake.key");
+      expect(serializedA).toContain("SYNTHETIC_BENIGN_MERGED_OUT");
+    } finally {
+      unsubscribeA();
+      sessionA.stop();
+    }
+
+    // --- Order B (reverse): empty exec_command_begin -> function_call / local_shell_call (blocked) -> completion ---
+    const parserB = new CodexSessionParser();
+    const parseB = (record: unknown): RawAgentEvent[] => parserB.parseLine(JSON.stringify(record));
+    parseB({
+      timestamp: 8100,
+      type: "session_meta",
+      payload: { cwd: workspaceDir, git: { branch: "main" } },
+    });
+
+    // Empty argv array on exec_command_begin -> function_call supplies `cat fake.key`
+    expect(
+      parseB({
+        timestamp: 8101,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "rev-fn-1",
+          command: [],
+          cwd: workspaceDir,
+        },
+      }),
+    ).toHaveLength(1);
+    expect(
+      parseB({
+        timestamp: 8102,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "rev-fn-1",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: "cat fake.key" }),
+        },
+      }),
+    ).toHaveLength(0);
+    const revFnOut = parseB({
+      timestamp: 8103,
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "rev-fn-1",
+        output: "SYNTHETIC_REV_FN_SECRET_STDOUT",
+      },
+    });
+    expect(revFnOut).toHaveLength(1);
+    expect(revFnOut[0]!.kind === "tool_call" && revFnOut[0]!.command).toBe("cat fake.key");
+    expect(pipeline.project(revFnOut[0]!, 4, stdoutDisclosure)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    // Whitespace-only command on exec_command_begin -> local_shell_call supplies `cat .env`
+    expect(
+      parseB({
+        timestamp: 8104,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "rev-local-1",
+          command: "   ",
+          cwd: workspaceDir,
+        },
+      }),
+    ).toHaveLength(1);
+    expect(
+      parseB({
+        timestamp: 8105,
+        type: "response_item",
+        payload: {
+          type: "local_shell_call",
+          call_id: "rev-local-1",
+          action: { type: "exec", command: ["cat", ".env"], working_directory: workspaceDir },
+        },
+      }),
+    ).toHaveLength(0);
+    const revLocalOut = parseB({
+      timestamp: 8106,
+      type: "event_msg",
+      payload: {
+        type: "exec_command_end",
+        call_id: "rev-local-1",
+        stdout: "SYNTHETIC_REV_LOCAL_SECRET_STDOUT",
+      },
+    });
+    expect(revLocalOut).toHaveLength(1);
+    expect(revLocalOut[0]!.kind === "tool_call" && revLocalOut[0]!.command).toBe("cat .env");
+    expect(pipeline.project(revLocalOut[0]!, 5, stdoutDisclosure)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+  });
+
+  test("CodexSessionParser fails closed when mirrored starts supply conflicting non-empty commands or conflicting dual fields", () => {
+    const parser = new CodexSessionParser({ maxTrackedCallIds: 2 });
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { includeRawStdout: true },
+      redaction: { workspaceRoot: workspaceDir },
+    });
+    const guest = session.knock({ guestName: "Conflict Viewer" });
+    session.approveGuest(guest.guestId);
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      const feedLine = (record: unknown): RawAgentEvent[] => {
+        const events = parser.parseLine(JSON.stringify(record));
+        for (const ev of events) session.ingest(ev);
+        return events;
+      };
+
+      feedLine({
+        timestamp: 9000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+
+      // 1) Benign function_call followed by conflicting blocked exec_command_begin -> fail closed (suppress completion).
+      expect(
+        feedLine({
+          timestamp: 9001,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "conflict-1",
+            name: "shell",
+            arguments: JSON.stringify({ command: "echo benign" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9002,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "conflict-1",
+            command: ["cat", ".env"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(0);
+      // Even a 3rd start with a new subdir or completion in either form MUST be suppressed.
+      expect(
+        feedLine({
+          timestamp: 9003,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "conflict-1",
+            command: ["echo", "benign"],
+            cwd: join(workspaceDir, "sub"),
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9004,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "conflict-1",
+            stdout: "SYNTHETIC_CONFLICT_1_EXEC_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9005,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "conflict-1",
+            output: "SYNTHETIC_CONFLICT_1_FN_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // 2) Reverse conflict: blocked exec_command_begin followed by benign local_shell_call -> fail closed.
+      expect(
+        feedLine({
+          timestamp: 9006,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "conflict-2",
+            command: ["cat", "fake.key"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9007,
+          type: "response_item",
+          payload: {
+            type: "local_shell_call",
+            call_id: "conflict-2",
+            action: { type: "exec", command: ["echo", "safe"], working_directory: workspaceDir },
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9008,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "conflict-2",
+            stdout: "SYNTHETIC_CONFLICT_2_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // 3) Single-record internal conflict (`cmd` vs `command` and `path` vs `file_path`) -> fail closed.
+      expect(
+        feedLine({
+          timestamp: 9009,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "conflict-dual-cmd",
+            name: "shell",
+            arguments: JSON.stringify({ cmd: "echo ok", command: ["cat", ".env"] }),
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9010,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "conflict-dual-cmd",
+            output: "SYNTHETIC_DUAL_CMD_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+
+      expect(
+        feedLine({
+          timestamp: 9011,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "conflict-dual-path",
+            name: "read_file",
+            arguments: JSON.stringify({ path: "README.md", file_path: ".env" }),
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9012,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "conflict-dual-path",
+            output: "SYNTHETIC_DUAL_PATH_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // 4) Matching commands across string vs argv representations still succeed cleanly, AND rollover
+      //    evicting `conflict-1` from `startedCalls` tombstones it so a late mirror cannot reopen it.
+      expect(
+        feedLine({
+          timestamp: 9013,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "identical-cmd-1",
+            name: "shell",
+            arguments: JSON.stringify({ cmd: "echo identical" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 9014,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "identical-cmd-1",
+            command: ["echo", "identical"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9015,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "identical-cmd-1",
+            stdout: "SYNTHETIC_IDENTICAL_OK_OUT",
+          },
+        }),
+      ).toHaveLength(1);
+
+      // Late mirror for evicted compromised `conflict-1` MUST stay suppressed.
+      expect(
+        feedLine({
+          timestamp: 9016,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "conflict-1",
+            command: ["echo", "reopen"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 9017,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "conflict-1",
+            stdout: "SYNTHETIC_CONFLICT_1_REOPEN_SECRET",
+          },
+        }),
+      ).toHaveLength(0);
+
+      const serialized = JSON.stringify({
+        delivered,
+        history: session.getRecentEventsForGuest(guest.guestId),
+      });
+      expect(serialized).not.toContain("SYNTHETIC_CONFLICT_1_EXEC_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_CONFLICT_1_FN_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_CONFLICT_1_REOPEN_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_CONFLICT_2_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_DUAL_CMD_SECRET");
+      expect(serialized).not.toContain("SYNTHETIC_DUAL_PATH_SECRET");
+      expect(serialized).toContain("SYNTHETIC_IDENTICAL_OK_OUT");
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
   });
 });

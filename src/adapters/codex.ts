@@ -162,10 +162,28 @@ function pickString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function normalizeCommand(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
 function commandToString(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(String).join(" ");
+  if (typeof value === "string") return normalizeCommand(value);
+  if (Array.isArray(value)) return normalizeCommand(value.map(String).join(" "));
   return undefined;
+}
+
+function formatToolCallSummary(
+  name: string,
+  command: string | undefined,
+  filePath: string | undefined,
+): string {
+  return command
+    ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
+    : filePath
+      ? `${name} ${filePath}`
+      : `${name} call`;
 }
 
 /**
@@ -184,10 +202,18 @@ interface CallTrack {
   observedDirs: string[];
   /** Distinct file paths any start named, each resolved against its own start's directory. */
   observedFiles: string[];
+  /** Non-empty normalized command observed for this call_id (merged across mirrored starts). */
+  command?: string;
   /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
   overflowed: boolean;
   /** True once `finishToolCall` completed this call cleanly (distinguishes ordinary rollover from incomplete eviction). */
   completed: boolean;
+  /**
+   * Fail-closed latch set when mirrored starts (or dual command/path fields) for the same call_id
+   * conflict. Once compromised, all subsequent starts and completions for this call_id are
+   * suppressed so output can never leak.
+   */
+  compromised: boolean;
 }
 
 interface PendingCall {
@@ -586,6 +612,23 @@ export class CodexSessionParser {
     return [{ id, ts, kind: "message", role, text, context: { ...this.context } }];
   }
 
+  private compromiseCall(callId: string, track: CallTrack): void {
+    track.compromised = true;
+    this.pendingCalls.delete(callId);
+    this.pendingSubagents.delete(callId);
+    if (this.startedCalls.has(callId)) {
+      this.startedCalls.delete(callId);
+      this.startedCalls.set(callId, track);
+    } else {
+      this.markCallStarted(callId, track);
+    }
+    if (!this.startedCalls.has(callId)) {
+      // If `maxTrackedCallIds <= 0`, `startedCalls` cannot retain the compromised track;
+      // tombstone `callId` so no future start or completion can reopen it.
+      this.recordEvictedCallId(callId);
+    }
+  }
+
   private startToolCall(
     id: string,
     ts: number,
@@ -594,6 +637,7 @@ export class CodexSessionParser {
     command: string | undefined,
     filePath: string | undefined,
     call: { context: EventContext; explicitDir: boolean },
+    hasInternalConflict = false,
   ): RawAgentEvent[] {
     if (this.evictedCallIds.has(callId)) {
       // Fail closed symmetrically for all start forms (`exec_command_begin`, `function_call`,
@@ -602,12 +646,17 @@ export class CodexSessionParser {
     }
     const { context, explicitDir } = call;
     const dir = context.repoPath;
+    const normalizedCommand = normalizeCommand(command);
+    const normalizedName = pickString(name) ?? "tool";
     // A relative file belongs to THIS start's directory: resolve it there (keeping dot segments and
     // symlinks for the drift guard) before it is retained next to other starts' paths. Without an
     // absolute directory it stays relative and fails closed downstream.
     const absFile = filePath !== undefined ? (resolveCallDir(filePath, dir) ?? filePath) : undefined;
     const pending = this.pendingCalls.get(callId);
     const prior = pending?.track ?? this.startedCalls.get(callId);
+    if (prior?.compromised) {
+      return [];
+    }
     if (!prior && this.hasEvictedCallIdOverflow) {
       // Once the bounded evicted-ID set itself overflows, any untracked start of any form could
       // belong to a forgotten evicted call whose blocked command/path was dropped. Fail closed.
@@ -618,30 +667,87 @@ export class CodexSessionParser {
       primaryFile: absFile,
       observedDirs: [],
       observedFiles: [],
+      command: normalizedCommand,
       overflowed: false,
       completed: false,
+      compromised: false,
     };
+
+    // Fail closed if this start supplies conflicting command/path fields or disagrees with an
+    // already-observed non-empty command for the same call_id.
+    const hasCommandConflict =
+      hasInternalConflict ||
+      (prior !== undefined &&
+        track.command !== undefined &&
+        normalizedCommand !== undefined &&
+        track.command !== normalizedCommand);
+    if (hasCommandConflict) {
+      this.compromiseCall(callId, track);
+      return [];
+    }
+
+    // Merge missing command and security-relevant metadata into the track and pending call BEFORE
+    // deduplicating a mirrored start, so a mirror supplying a blocked command (or missing
+    // file/cwd/toolName) is never dropped before the completion inherits it.
+    if (normalizedCommand !== undefined && track.command === undefined) {
+      track.command = normalizedCommand;
+    }
 
     // A mirrored start (function_call vs. exec_command_begin) is dropped only when its effective
     // directory (implicit session cwd or explicit workdir) and file were already observed for this
     // call. A changed session cwd between two implicit starts is therefore a new, emitted directory.
     const dirSeen = dir === undefined || track.observedDirs.includes(dir);
     const fileSeen = absFile === undefined || track.observedFiles.includes(absFile);
-    if (dir !== undefined) recordObserved(track, track.observedDirs, dir);
+    if (dir !== undefined) {
+      recordObserved(track, track.observedDirs, dir);
+      if (track.primaryDir === undefined) track.primaryDir = dir;
+    }
     if (explicitDir && track.firstExplicitDir === undefined) track.firstExplicitDir = dir;
-    if (absFile !== undefined) recordObserved(track, track.observedFiles, absFile);
+    if (absFile !== undefined) {
+      recordObserved(track, track.observedFiles, absFile);
+      if (track.primaryFile === undefined) track.primaryFile = absFile;
+    }
+
+    if (pending) {
+      let metadataUpdated = false;
+      if (pending.name === "tool" && normalizedName !== "tool") {
+        pending.name = normalizedName;
+        metadataUpdated = true;
+      }
+      if (track.command !== undefined && pending.command === undefined) {
+        pending.command = track.command;
+        metadataUpdated = true;
+      }
+      if (absFile !== undefined && pending.filePath === undefined) {
+        pending.filePath = absFile;
+        metadataUpdated = true;
+      }
+      if (dir !== undefined && pending.context.repoPath === undefined) {
+        pending.context.repoPath = dir;
+      }
+      if (context.branch !== undefined && pending.context.branch === undefined) {
+        pending.context.branch = context.branch;
+      }
+      if (metadataUpdated) {
+        pending.summary = formatToolCallSummary(pending.name, pending.command, filePath ?? pending.filePath);
+      }
+    }
+
     if (prior && dirSeen && fileSeen) return [];
 
-    name = pending?.name ?? name;
-    command = command ?? pending?.command;
-    const summary = command
-      ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
-      : filePath
-        ? `${name} ${filePath}`
-        : `${name} call`;
+    const effectiveName = pending?.name ?? normalizedName;
+    const effectiveCommand = normalizedCommand ?? track.command ?? pending?.command;
+    const summary = formatToolCallSummary(effectiveName, effectiveCommand, filePath);
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
-      this.setPendingCall(callId, { name, command, filePath: absFile, summary, context: { ...context }, track });
+      this.setPendingCall(callId, {
+        name: effectiveName,
+        command: effectiveCommand,
+        filePath: absFile,
+        summary,
+        context: { ...context },
+        track,
+      });
       if (this.pendingCalls.has(callId)) {
         this.markCallStarted(callId, track);
       }
@@ -649,14 +755,6 @@ export class CodexSessionParser {
       if (pending) {
         this.pendingCalls.delete(callId);
         this.pendingCalls.set(callId, pending);
-        if (command && !pending.command) {
-          pending.command = command;
-          pending.summary = summary;
-        }
-        if (absFile !== undefined && track.primaryFile === undefined) {
-          track.primaryFile = absFile;
-          pending.filePath = absFile;
-        }
       }
       this.markCallStarted(callId, track);
     }
@@ -669,10 +767,10 @@ export class CodexSessionParser {
         id: `${id}:call`,
         ts,
         kind: "tool_call",
-        toolName: name,
+        toolName: effectiveName,
         summary,
         filePath: absFile,
-        command,
+        command: effectiveCommand,
         context: eventContext,
       },
     ];
@@ -683,6 +781,7 @@ export class CodexSessionParser {
     const call = this.pendingCalls.get(callId);
     if (!call) return [];
     this.pendingCalls.delete(callId);
+    if (call.track.compromised) return [];
     call.track.completed = true;
     if (!this.startedCalls.has(callId)) {
       // If this call was previously evicted from `startedCalls` while still pending (e.g.
@@ -703,6 +802,7 @@ export class CodexSessionParser {
     if (repoPath !== undefined) context.repoPath = repoPath;
     // The primary file was anchored to its own start's directory when that start was parsed.
     const filePath = call.filePath ?? track.primaryFile;
+    const command = call.command ?? track.command;
     const extraPaths = [
       ...[...dirs].filter((observed) => observed !== repoPath),
       ...track.observedFiles.filter((observed) => observed !== track.primaryFile),
@@ -717,7 +817,7 @@ export class CodexSessionParser {
         toolName: call.name,
         summary: `${call.summary} (completed)`,
         filePath,
-        command: call.command,
+        command,
         rawStdout: output || undefined,
         context,
       },
@@ -825,7 +925,7 @@ export class CodexSessionParser {
       }
 
       if (itemType === "function_call" || itemType === "custom_tool_call") {
-        const name = typeof payload.name === "string" ? payload.name : "tool";
+        const name = pickString(payload.name) ?? "tool";
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
         const args = parseJsonSafe(payload.arguments ?? payload.input);
         const call = this.callContext(args?.workdir, args?.cwd, payload.workdir, payload.cwd);
@@ -834,6 +934,8 @@ export class CodexSessionParser {
         if (name === "spawn_agent" || name === "subagent") {
           if (
             this.evictedCallIds.has(callId) ||
+            this.pendingCalls.get(callId)?.track.compromised ||
+            this.startedCalls.get(callId)?.compromised ||
             (this.hasEvictedCallIdOverflow && !this.pendingSubagents.has(callId))
           ) {
             return [];
@@ -883,14 +985,16 @@ export class CodexSessionParser {
           ];
         }
 
-        const command = typeof args?.cmd === "string" ? args.cmd : commandToString(args?.command);
-        const filePath =
-          typeof args?.path === "string"
-            ? args.path
-            : typeof args?.file_path === "string"
-              ? args.file_path
-              : undefined;
-        return this.startToolCall(id, ts, callId, name, command, filePath, call);
+        const cmdArg = typeof args?.cmd === "string" ? normalizeCommand(args.cmd) : undefined;
+        const commandArg = commandToString(args?.command);
+        const pathArg = typeof args?.path === "string" ? args.path : undefined;
+        const filePathArg = typeof args?.file_path === "string" ? args.file_path : undefined;
+        const hasInternalConflict =
+          (cmdArg !== undefined && commandArg !== undefined && cmdArg !== commandArg) ||
+          (pathArg !== undefined && filePathArg !== undefined && pathArg !== filePathArg);
+        const command = cmdArg ?? commandArg;
+        const filePath = pathArg ?? filePathArg;
+        return this.startToolCall(id, ts, callId, name, command, filePath, call, hasInternalConflict);
       }
 
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
