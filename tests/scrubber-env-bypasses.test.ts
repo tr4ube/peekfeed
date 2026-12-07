@@ -174,6 +174,12 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
     const bareMultiWordCases = [
       { input: "C:/Users/Carol Smith", expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Carol Smith`, expected: "[REDACTED:HOME]" },
+      { input: "C:/Users/Carol SMITH", expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\Carol SMITH`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\CAROL SMITH`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\Carol O'BRIEN`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\Carol SMITH-JONES`, expected: "[REDACTED:HOME]" },
+      { input: String.raw`C:\Users\Carol ANDERSON`, expected: "[REDACTED:HOME]" },
       { input: String.raw`C:\Users\Mary O'Brien`, expected: "[REDACTED:HOME]" },
       { input: "C:/Users/Carol Smith\nnext line", expected: "[REDACTED:HOME]\nnext line" },
       { input: String.raw`Path (C:\Users\Carol Smith) exists`, expected: "Path ([REDACTED:HOME]) exists" },
@@ -184,18 +190,25 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
       expect(res.text).toBe(expected);
       expect(res.text).not.toContain("Carol");
+      expect(res.text).not.toContain("CAROL");
       expect(res.text).not.toContain("Smith");
+      expect(res.text).not.toContain("SMITH");
+      expect(res.text).not.toContain("JONES");
+      expect(res.text).not.toContain("ANDERSON");
       expect(res.text).not.toContain("Mary");
       expect(res.text).not.toContain("O'Brien");
+      expect(res.text).not.toContain("O'BRIEN");
       expect(res.count).toBe(1);
     }
 
-    // Trailing lowercase prose and adjacent paths after bare Windows usernames stay intact.
+    // Trailing lowercase prose, uppercase connectors, and adjacent paths after bare Windows usernames stay intact.
     const proseCases = [
       { input: String.raw`C:\Users\Alice wrote code`, expected: "[REDACTED:HOME] wrote code", count: 1 },
       { input: String.raw`C:\Users\Alice is ready`, expected: "[REDACTED:HOME] is ready", count: 1 },
       { input: "C:/Users/Alice wrote code", expected: "[REDACTED:HOME] wrote code", count: 1 },
       { input: String.raw`C:\Users\Alice AND C:\Users\Bob`, expected: "[REDACTED:HOME] AND [REDACTED:HOME]", count: 2 },
+      { input: String.raw`C:\Users\Alice OR C:\Users\Bob`, expected: "[REDACTED:HOME] OR [REDACTED:HOME]", count: 2 },
+      { input: String.raw`C:\Users\Carol SMITH AND C:\Users\Bob JONES`, expected: "[REDACTED:HOME] AND [REDACTED:HOME]", count: 2 },
       { input: String.raw`C:\Users\Alice C:\Users\Bob`, expected: "[REDACTED:HOME] [REDACTED:HOME]", count: 2 },
     ];
     for (const { input, expected, count } of proseCases) {
@@ -249,16 +262,26 @@ describe("Scrubber regression: high-entropy webhook URL segments and Base64 toke
     expect(res2.count).toBe(1);
 
     // Unpadded Base64 secrets with >= 2 slashes, NO `+`, NO `=`, and every segment < 28 chars,
-    // including 32-char digit-free high-entropy tokens (~4.94 bits/char).
+    // including 32-char digit-free high-entropy tokens (~4.94 bits/char) and tokens whose leading
+    // segments look like short path components before a random Base64 tail.
     const digitFree32 = "AbCdEfGhIj/KlMnOpQrStUv/WxYzBDFa";
     expect(digitFree32.length).toBe(32);
     expect(/\d/.test(digitFree32)).toBe(false);
     expect(shannonEntropy(digitFree32)).toBeGreaterThan(4.9);
 
+    const shortPrefixDigitFree32 = "abc/def/GhIjKlMnOpQrStUvWxYzABCD";
+    expect(shortPrefixDigitFree32.length).toBe(32);
+    expect(/\d/.test(shortPrefixDigitFree32)).toBe(false);
+    expect(shannonEntropy(shortPrefixDigitFree32)).toBeGreaterThan(4.9);
+
     const unpaddedSlashSecrets = [
       "aB3cD5eF7gH9/jK1lM3nO5pQ7/rS9tU1vW2xY4z6",
       "8xK2mP9qR4/vW7yZ1nB5c/D0fG3hJ6kL8m",
       digitFree32,
+      shortPrefixDigitFree32,
+      "abc/def/aB3cD5eF7gH9jK1lM3nO",
+      "abc/GhIjKlMnOpQrStUvWxYzABCD/def",
+      "abc/def/GhIjKlMnOpQr/StUvWxYzABCD",
       "AbCdEfGhIjKl/MnOpQrStUvWx/YzAbCdEf",
       "CVaSohjqyeUCFCYz/MQGeZZgnjrkwhI/",
     ];
@@ -283,6 +306,8 @@ describe("Scrubber regression: high-entropy webhook URL segments and Base64 toke
 
   test("does not false-positive normal source file paths or benign URLs", () => {
     const safeInputs = [
+      "a/b/c",
+      "src/components/Button.tsx",
       "src/security/scrubber.ts",
       "src/components/SomethingLong/index.ts",
       "src/c++/v2/MyComponent123/index.ts",

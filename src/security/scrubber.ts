@@ -84,9 +84,13 @@ const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\x60<>()\[\]{},;:|]`;
 const PATH_TAIL = String.raw`[^\s'"\x60<>()\[\]{},;:|]*`;
 const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|(?<=\p{L})\\?'(?=\p{L}))+`;
 // For bare Windows home paths without a trailing separator, only consume space-separated
-// Title Case / initial name tokens (e.g. `Carol Smith`, `Mary O'Brien`, `Carol J. Smith`)
-// so lowercase trailing prose like `C:\Users\Alice wrote code` is never swallowed.
-const WINDOWS_BARE_NAME_PART = String.raw`(?:\p{Lu}\.|\p{Lu}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{Lu}\p{N}_-])*\p{Ll}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{L}\p{N}_-])*)`;
+// Title Case, initial, or all-uppercase surname tokens (e.g. `Carol Smith`, `Carol SMITH`,
+// `Mary O'Brien`, `Carol J. Smith`) while excluding short uppercase English connectors
+// so trailing prose like `C:\Users\Alice wrote code` or `C:\Users\Alice AND C:\Users\Bob`
+// is never swallowed.
+const WINDOWS_BARE_UPPER_STOPWORDS = String.raw`(?:AND|OR|TO|IN|ON|AT|BY|FOR|OF|IS|WAS|ARE|THE|WITH|FROM|BUT|NOT|NOR|YET|SO|AS)`;
+const WINDOWS_BARE_UPPER_PART = String.raw`(?!${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'-]))\p{Lu}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{Lu}-])+(?<![-])`;
+const WINDOWS_BARE_NAME_PART = String.raw`(?:\p{Lu}\.|\p{Lu}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{Lu}\p{N}_-])*\p{Ll}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{L}\p{N}_-])*|${WINDOWS_BARE_UPPER_PART})`;
 const WINDOWS_BARE_NAME_BOUNDARY = String.raw`(?=$|[\s'"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|]))`;
 const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+${WINDOWS_BARE_NAME_BOUNDARY}|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
@@ -343,13 +347,23 @@ function isLikelyPathWithSlashes(token: string, trailingText: string, precededBy
 
   let pathLikeCount = 0;
   let allWordLike = true;
+  let nonWordLikeCombined = "";
   for (const segment of segments) {
     if (PATH_LIKE_SEGMENT_RE.test(segment)) {
       pathLikeCount += 1;
     }
     if (!isWordLikePathSegment(segment)) {
       allWordLike = false;
+      if (!PURE_HEX_RE.test(segment)) {
+        if (segment.length >= 16 && shannonEntropy(segment) >= 3.8) {
+          return false;
+        }
+        nonWordLikeCombined += segment;
+      }
     }
+  }
+  if (nonWordLikeCombined.length >= 16 && shannonEntropy(nonWordLikeCombined) >= 3.8) {
+    return false;
   }
   return pathLikeCount >= 2 || allWordLike;
 }
