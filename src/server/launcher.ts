@@ -2411,11 +2411,18 @@ export class PeekfeedLauncherServer {
             const { lines: historyLines, consumedOffset } = extractCompleteJsonlLinesFromBuffer(buffer);
             // Seed the tailer with the exact already-verified trailing partial bytes and advance
             // initialOffset to `boundPreview.maxByteOffset` so the tailer never re-reads those
-            // verified prefix bytes from disk (preventing same-length in-place rewrites during handoff).
+            // verified trailing bytes from disk, while cryptographically verifying the consumed
+            // complete-record prefix `[0, consumedOffset)` on live reopen (preventing same-length
+            // in-place rewrites of consumed context records like `session_meta` during handoff).
             initialOffset = boundPreview.maxByteOffset;
             if (consumedOffset < buffer.length) {
               initialPendingBytes = Buffer.from(buffer.subarray(consumedOffset));
             }
+            expectedPrefixBytes = consumedOffset;
+            expectedPrefixSha256 =
+              consumedOffset === buffer.length
+                ? sha256
+                : createHash("sha256").update(buffer.subarray(0, consumedOffset)).digest("hex");
             minObservedSize = Math.max(verifiedInfo.size, bytesRead);
             let ingested = 0;
             for (const trimmed of historyLines) {

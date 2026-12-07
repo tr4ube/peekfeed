@@ -418,6 +418,7 @@ export class JsonlFileTailer {
       if (this.failOnShrink && fdStat.size < pathStat.size) {
         throw new SourceLostError("Source file shrunk before live tailing started");
       }
+      let maxObservedSize = Math.max(minRequiredSize, pathStat.size, fdStat.size);
       if (this.expectedPrefixSha256 !== undefined) {
         const prefixBytes = this.expectedPrefixBytes ?? this.explicitStartOffset ?? 0;
         if (
@@ -428,6 +429,7 @@ export class JsonlFileTailer {
         ) {
           throw new SourceLostError("Source file prefix length mismatch before live tailing started");
         }
+        maxObservedSize = Math.max(maxObservedSize, prefixBytes);
         const hash = createHash("sha256");
         if (prefixBytes > 0) {
           const verifyBuf = Buffer.allocUnsafe(Math.min(this.chunkSize, prefixBytes));
@@ -447,15 +449,19 @@ export class JsonlFileTailer {
             verifiedPos += n;
           }
           const postVerifyStat = this.fstatFn(fd);
+          const requiredPostVerifySize = this.failOnShrink
+            ? maxObservedSize
+            : Math.max(minRequiredSize, prefixBytes);
           if (
             !postVerifyStat.isFile() ||
             postVerifyStat.nlink === 0 ||
             postVerifyStat.dev !== fdStat.dev ||
             postVerifyStat.ino !== fdStat.ino ||
-            postVerifyStat.size < Math.max(minRequiredSize, prefixBytes)
+            postVerifyStat.size < requiredPostVerifySize
           ) {
             throw new SourceLostError("Source file changed while verifying handoff prefix");
           }
+          maxObservedSize = Math.max(maxObservedSize, postVerifyStat.size);
         }
         const actualDigest = hash.digest("hex");
         if (!sha256HexEqual(actualDigest, this.expectedPrefixSha256)) {
@@ -470,7 +476,7 @@ export class JsonlFileTailer {
       } else {
         this.offset = this.startFrom === "start" ? 0 : fdStat.size;
       }
-      this.minObservedSize = Math.max(this.minObservedSize, this.offset, fdStat.size, pathStat.size);
+      this.minObservedSize = Math.max(this.minObservedSize, this.offset, maxObservedSize);
       this.pendingLineStartOffset =
         this.pendingBytes > 0 ? Math.max(0, this.offset - this.pendingBytes) : undefined;
     } catch (err) {

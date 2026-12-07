@@ -14977,4 +14977,355 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(activeState.active).toBe(true);
     expect(activeState.share?.paused).toBe(false);
   });
+
+  test("Astra re-review Finding 1: shareAll launcher handoff verifies consumed prefix SHA-256 and fails closed on same-length session_meta rewrite", async () => {
+    const now = Date.now();
+    const privateWorkspaceDir = join(root, "repo-gamma");
+    mkdirSync(join(privateWorkspaceDir, ".git"), { recursive: true });
+    expect(Buffer.byteLength(privateWorkspaceDir, "utf8")).toBe(Buffer.byteLength(workspaceDir, "utf8"));
+
+    const makeCodexMeta = (cwd: string) =>
+      JSON.stringify({
+        timestamp: new Date(now - 5_000).toISOString(),
+        type: "session_meta",
+        payload: { cwd, git: { branch: "feat/public" } },
+      }) + "\n";
+
+    const publicMeta = makeCodexMeta(workspaceDir);
+    const privateMeta = makeCodexMeta(privateWorkspaceDir);
+    expect(Buffer.byteLength(privateMeta, "utf8")).toBe(Buffer.byteLength(publicMeta, "utf8"));
+
+    const historyMsg =
+      JSON.stringify({
+        timestamp: new Date(now - 4_000).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Initial public Codex message" },
+      }) + "\n";
+    const privateLiveMsg =
+      JSON.stringify({
+        timestamp: new Date(now + 1_000).toISOString(),
+        type: "event_msg",
+        payload: { type: "agent_message", message: "SYNTHETIC_PRIVATE_LIVE_MSG_STALE_WORKSPACE" },
+      }) + "\n";
+
+    // Case A: Complete consumed prefix (`consumedOffset === buffer.length`), same-length in-place
+    // rewrite of consumed `session_meta` between preview-verified read and live tailer reopen.
+    const transcriptA = join(codexDir, "2026", "12", "07", "codex-shareall-prefix-rewrite-a.jsonl");
+    mkdirSync(dirname(transcriptA), { recursive: true });
+    const previewContentA = publicMeta + historyMsg;
+    const previewBytesA = Buffer.byteLength(previewContentA, "utf8");
+    writeFileSync(transcriptA, previewContentA, "utf8");
+    utimesSync(transcriptA, now / 1000, now / 1000);
+    const beforeStatA = lstatSync(transcriptA);
+
+    let rewroteA = false;
+    const startedA = await createLauncher({
+      previewReadChunk: (fd, buffer, offset, length, position) => {
+        const n = readSync(fd, buffer, offset, length, position);
+        if (!rewroteA && position + n >= previewBytesA) {
+          rewroteA = true;
+          const rwFd = openSync(transcriptA, "r+");
+          try {
+            const privateBuf = Buffer.from(privateMeta, "utf8");
+            writeSync(rwFd, privateBuf, 0, privateBuf.length, 0);
+          } finally {
+            closeSync(rwFd);
+          }
+          appendFileSync(transcriptA, privateLiveMsg, "utf8");
+        }
+        return n;
+      },
+    }).start();
+
+    const { getHeaders: getA, postHeaders: postA } = await bootstrapLauncher(startedA);
+    const { sessions: sessionsA } = (await (
+      await fetch(`${startedA.localUrl}/api/launcher/sessions`, { headers: getA })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+    const sessA = sessionsA.find((s) => s.agent === "codex" && s.title.includes("codex-shareall-prefix-rewrite-a"));
+    expect(sessA).toBeDefined();
+
+    const previewResA = await fetch(`${startedA.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postA,
+      body: JSON.stringify({ pin: sessA!.pin, disclosure: "activity_plus_chat" }),
+    });
+    expect(previewResA.status).toBe(200);
+    const { previewId: previewIdA } = (await previewResA.json()) as { previewId: string };
+
+    const startResA = await fetch(`${startedA.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postA,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessA!.pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: previewIdA,
+      }),
+    });
+    expect(rewroteA).toBe(true);
+    const afterStatA = lstatSync(transcriptA);
+    expect(afterStatA.dev).toBe(beforeStatA.dev);
+    expect(afterStatA.ino).toBe(beforeStatA.ino);
+    expect(afterStatA.size).toBeGreaterThan(beforeStatA.size);
+    expect(startResA.status).toBe(409);
+    const startBodyA = (await startResA.json()) as { error?: string; code?: string };
+    expect(startBodyA.code).toBe("source_lost");
+
+    const activeA = (await (
+      await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getA })
+    ).json()) as { active: boolean };
+    expect(activeA.active).toBe(false);
+    await closeLauncher(launcher);
+
+    // Case B: Transcript with BOTH a complete consumed `session_meta` prefix AND a trailing
+    // incomplete partial record (`consumedOffset < buffer.length`). Rewriting the consumed
+    // `session_meta` in-place must still fail closed with `source_lost` while keeping the
+    // trailing partial record seeded separately.
+    const transcriptB = join(codexDir, "2026", "12", "07", "codex-shareall-prefix-rewrite-b.jsonl");
+    mkdirSync(dirname(transcriptB), { recursive: true });
+    const partialPrefixB =
+      '{"timestamp":"' +
+      new Date(now - 3_000).toISOString() +
+      '","type":"event_msg","payload":{"type":"agent_message","message":"PARTIAL_PREFIX_B_';
+    const partialSuffixB = 'COMPLETED_SUFFIX_B"}}\n';
+    const previewContentB = publicMeta + partialPrefixB;
+    const previewBytesB = Buffer.byteLength(previewContentB, "utf8");
+    writeFileSync(transcriptB, previewContentB, "utf8");
+    utimesSync(transcriptB, now / 1000, now / 1000);
+
+    let rewroteB = false;
+    const startedB = await createLauncher({
+      previewReadChunk: (fd, buffer, offset, length, position) => {
+        const n = readSync(fd, buffer, offset, length, position);
+        if (!rewroteB && position + n >= previewBytesB) {
+          rewroteB = true;
+          const rwFd = openSync(transcriptB, "r+");
+          try {
+            const privateBuf = Buffer.from(privateMeta, "utf8");
+            writeSync(rwFd, privateBuf, 0, privateBuf.length, 0);
+          } finally {
+            closeSync(rwFd);
+          }
+          appendFileSync(transcriptB, partialSuffixB, "utf8");
+        }
+        return n;
+      },
+    }).start();
+
+    const { getHeaders: getB, postHeaders: postB } = await bootstrapLauncher(startedB);
+    const { sessions: sessionsB } = (await (
+      await fetch(`${startedB.localUrl}/api/launcher/sessions`, { headers: getB })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+    const sessB = sessionsB.find((s) => s.agent === "codex" && s.title.includes("codex-shareall-prefix-rewrite-b"));
+    expect(sessB).toBeDefined();
+
+    const previewResB = await fetch(`${startedB.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postB,
+      body: JSON.stringify({ pin: sessB!.pin, disclosure: "activity_plus_chat" }),
+    });
+    expect(previewResB.status).toBe(200);
+    const { previewId: previewIdB } = (await previewResB.json()) as { previewId: string };
+
+    const startResB = await fetch(`${startedB.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postB,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessB!.pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: previewIdB,
+      }),
+    });
+    expect(rewroteB).toBe(true);
+    expect(startResB.status).toBe(409);
+    const startBodyB = (await startResB.json()) as { error?: string; code?: string };
+    expect(startBodyB.code).toBe("source_lost");
+
+    const activeB = (await (
+      await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getB })
+    ).json()) as { active: boolean };
+    expect(activeB.active).toBe(false);
+    await closeLauncher(launcher);
+
+    // Positive control: untouched consumed `session_meta` prefix + trailing partial record starts
+    // cleanly under `shareAll` and delivers both the completed partial line and subsequent live lines.
+    const transcriptOk = join(codexDir, "2026", "12", "07", "codex-shareall-prefix-ok.jsonl");
+    mkdirSync(dirname(transcriptOk), { recursive: true });
+    writeFileSync(transcriptOk, previewContentB, "utf8");
+    utimesSync(transcriptOk, now / 1000, now / 1000);
+
+    const startedOk = await createLauncher().start();
+    const { getHeaders: getOk, postHeaders: postOk } = await bootstrapLauncher(startedOk);
+    const { sessions: sessionsOk } = (await (
+      await fetch(`${startedOk.localUrl}/api/launcher/sessions`, { headers: getOk })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+    const sessOk = sessionsOk.find((s) => s.agent === "codex" && s.title.includes("codex-shareall-prefix-ok"));
+    expect(sessOk).toBeDefined();
+
+    const previewResOk = await fetch(`${startedOk.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postOk,
+      body: JSON.stringify({ pin: sessOk!.pin, disclosure: "activity_plus_chat" }),
+    });
+    expect(previewResOk.status).toBe(200);
+    const { previewId: previewIdOk } = (await previewResOk.json()) as { previewId: string };
+
+    const startResOk = await fetch(`${startedOk.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postOk,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessOk!.pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: previewIdOk,
+      }),
+    });
+    expect(startResOk.status).toBe(200);
+    const shareOk = (await startResOk.json()) as ActiveShareSummary;
+    const guestOk = await knockGuest(shareOk.localUrl);
+
+    appendFileSync(transcriptOk, partialSuffixB, "utf8");
+    let eventsOk: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      eventsOk = await fetchGuestEvents(shareOk.localUrl, guestOk);
+      return eventsOk.some(
+        (e) => e.kind === "chat" && e.payload.text === "PARTIAL_PREFIX_B_COMPLETED_SUFFIX_B",
+      );
+    });
+    expect(JSON.stringify(eventsOk)).toContain("PARTIAL_PREFIX_B_COMPLETED_SUFFIX_B");
+  });
+
+  test("Astra re-review Finding 2: JsonlFileTailer.openPinnedFd enforces monotonic size across prefix verification (shrink during verification and growth-then-shrink before first drain)", async () => {
+    // (a) Shrink during prefix verification (`postVerifyStat.size < fdStat.size` while still
+    //     `>= expectedPrefixBytes` and `>= minObservedSize`) must fail closed with SourceLostError.
+    const shrinkVerifyPath = join(root, "tailer-shrink-during-prefix-verify.jsonl");
+    const prefixLineA = JSON.stringify({ step: 1, tag: "verified-prefix-a" }) + "\n";
+    const extraLineA = JSON.stringify({ step: 2, tag: "extra-bytes-present-at-open-fstat" }) + "\n";
+    writeFileSync(shrinkVerifyPath, prefixLineA + extraLineA, "utf8");
+    const statA = lstatSync(shrinkVerifyPath);
+    const prefixLenA = Buffer.byteLength(prefixLineA, "utf8");
+    const prefixShaA = createHash("sha256").update(prefixLineA, "utf8").digest("hex");
+    const shrunkSizeA = prefixLenA + 5;
+    expect(shrunkSizeA).toBeGreaterThan(prefixLenA);
+    expect(shrunkSizeA).toBeLessThan(statA.size);
+
+    let shrankDuringVerify = false;
+    expect(
+      () =>
+        new JsonlFileTailer(shrinkVerifyPath, {
+          pollIntervalMs: 25,
+          pinnedDev: statA.dev,
+          pinnedIno: statA.ino,
+          startOffset: prefixLenA,
+          minObservedSize: prefixLenA,
+          expectedPrefixSha256: prefixShaA,
+          expectedPrefixBytes: prefixLenA,
+          readSync: (fd, buf, off, len, pos) => {
+            const n = readSync(fd, buf, off, len, pos);
+            if (!shrankDuringVerify) {
+              shrankDuringVerify = true;
+              truncateSync(shrinkVerifyPath, shrunkSizeA);
+            }
+            return n;
+          },
+        }),
+    ).toThrow(SourceLostError);
+    expect(shrankDuringVerify).toBe(true);
+
+    // (b) Growth during prefix verification (`postVerifyStat.size > fdStat.size`) followed by
+    //     truncation back to opening `fdStat.size` before `start()` / first live drain must fail
+    //     closed with SourceLostError and emit zero lines.
+    const growThenShrinkPath = join(root, "tailer-grow-verify-then-shrink.jsonl");
+    const prefixLineB = JSON.stringify({ step: 1, tag: "verified-prefix-b" }) + "\n";
+    const line2B = JSON.stringify({ step: 2, tag: "present-at-open-fstat-b" }) + "\n";
+    const line3B = JSON.stringify({ step: 3, tag: "appended-during-prefix-verify-b" }) + "\n";
+    writeFileSync(growThenShrinkPath, prefixLineB + line2B, "utf8");
+    const openStatB = lstatSync(growThenShrinkPath);
+    const prefixLenB = Buffer.byteLength(prefixLineB, "utf8");
+    const prefixShaB = createHash("sha256").update(prefixLineB, "utf8").digest("hex");
+
+    let grewDuringVerify = false;
+    const tailerB = new JsonlFileTailer(growThenShrinkPath, {
+      pollIntervalMs: 25,
+      pinnedDev: openStatB.dev,
+      pinnedIno: openStatB.ino,
+      startOffset: prefixLenB,
+      minObservedSize: prefixLenB,
+      expectedPrefixSha256: prefixShaB,
+      expectedPrefixBytes: prefixLenB,
+      readSync: (fd, buf, off, len, pos) => {
+        const n = readSync(fd, buf, off, len, pos);
+        if (!grewDuringVerify) {
+          grewDuringVerify = true;
+          appendFileSync(growThenShrinkPath, line3B, "utf8");
+        }
+        return n;
+      },
+    });
+    expect(grewDuringVerify).toBe(true);
+    const grownSizeB = lstatSync(growThenShrinkPath).size;
+    expect(grownSizeB).toBeGreaterThan(openStatB.size);
+
+    // Truncate back to opening `fdStat.size` (still >= prefixLenB) before `start()` runs its
+    // synchronous initial drain.
+    truncateSync(growThenShrinkPath, openStatB.size);
+    expect(lstatSync(growThenShrinkPath).size).toBe(openStatB.size);
+
+    const emittedB: string[] = [];
+    const errorsB: Error[] = [];
+    const stopB = tailerB.start(
+      (line) => emittedB.push(line),
+      (err) => errorsB.push(err),
+    );
+    try {
+      expect(emittedB).toEqual([]);
+      expect(errorsB).toHaveLength(1);
+      expect(errorsB[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopB();
+    }
+
+    // Positive control: growth during verification WITHOUT subsequent shrink delivers both
+    // pre-open and verification-window lines, and preserves the watermark on later polls.
+    const growOkPath = join(root, "tailer-grow-verify-ok.jsonl");
+    writeFileSync(growOkPath, prefixLineB + line2B, "utf8");
+    const openStatOk = lstatSync(growOkPath);
+    let grewOk = false;
+    const tailerOk = new JsonlFileTailer(growOkPath, {
+      pollIntervalMs: 25,
+      pinnedDev: openStatOk.dev,
+      pinnedIno: openStatOk.ino,
+      startOffset: prefixLenB,
+      minObservedSize: prefixLenB,
+      expectedPrefixSha256: prefixShaB,
+      expectedPrefixBytes: prefixLenB,
+      readSync: (fd, buf, off, len, pos) => {
+        const n = readSync(fd, buf, off, len, pos);
+        if (!grewOk) {
+          grewOk = true;
+          appendFileSync(growOkPath, line3B, "utf8");
+        }
+        return n;
+      },
+    });
+    expect(grewOk).toBe(true);
+    const emittedOk: string[] = [];
+    const errorsOk: Error[] = [];
+    const stopOk = tailerOk.start(
+      (line) => emittedOk.push(line),
+      (err) => errorsOk.push(err),
+    );
+    try {
+      expect(errorsOk).toEqual([]);
+      expect(emittedOk).toHaveLength(2);
+      expect(emittedOk[0]).toContain("present-at-open-fstat-b");
+      expect(emittedOk[1]).toContain("appended-during-prefix-verify-b");
+    } finally {
+      stopOk();
+    }
+  });
 });
