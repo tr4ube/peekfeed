@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import {
+  accessSync,
   closeSync,
   constants,
   existsSync,
@@ -37,12 +38,30 @@ const MAX_LOG_CHARS = 4000;
 const TERM_GRACE_MS = 2500;
 const KILL_GRACE_MS = 1000;
 
-function isRegularFile(filePath: string): boolean {
+function isExecutableFile(filePath: string): boolean {
   try {
-    return statSync(filePath).isFile();
+    if (!statSync(filePath).isFile()) {
+      return false;
+    }
+    if (process.platform !== "win32") {
+      accessSync(filePath, constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
+}
+
+function createAbortError(reason?: unknown): Error {
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === "string" && reason.length > 0
+        ? reason
+        : "Tunnel startup aborted";
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
 }
 
 function assertValidLocalPort(port: number): void {
@@ -83,7 +102,7 @@ export function resolveCloudflaredBinary(options: {
   }
 
   const localBin = getLocalCloudflaredPath(options.workspaceDir);
-  if (isRegularFile(localBin)) {
+  if (isExecutableFile(localBin)) {
     return localBin;
   }
 
@@ -93,7 +112,7 @@ export function resolveCloudflaredBinary(options: {
   for (const dir of pathEnv.split(sep)) {
     if (!dir) continue;
     const candidate = join(dir, binName);
-    if (isRegularFile(candidate)) {
+    if (isExecutableFile(candidate)) {
       return candidate;
     }
   }
@@ -129,7 +148,11 @@ export function getCloudflaredDownloadUrl(
 export async function ensureCloudflaredBinary(options: {
   workspaceDir?: string;
   onLog?: (msg: string) => void;
+  signal?: AbortSignal;
 } = {}): Promise<string> {
+  if (options.signal?.aborted) {
+    throw createAbortError(options.signal.reason);
+  }
   const existing = resolveCloudflaredBinary({ workspaceDir: options.workspaceDir });
   if (existing) {
     return existing;
@@ -147,7 +170,7 @@ export async function ensureCloudflaredBinary(options: {
   mkdirSync(destDir, { recursive: true });
 
   options.onLog?.(`[peekfeed] Downloading cloudflared to ${dest}...`);
-  const res = await fetch(url, { redirect: "follow" });
+  const res = await fetch(url, { redirect: "follow", signal: options.signal });
   if (!res.ok) {
     throw new Error(`Failed to download cloudflared (${res.status} ${res.statusText})`);
   }
@@ -467,13 +490,21 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     this.options = options;
   }
 
-  async start(params: { localPort: number; streamId: string; expectedLocalPort?: number }): Promise<TransportHandle> {
+  async start(params: {
+    localPort: number;
+    streamId: string;
+    expectedLocalPort?: number;
+    signal?: AbortSignal;
+  }): Promise<TransportHandle> {
     assertValidLocalPort(params.localPort);
     const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
     if (expectedPort !== undefined && params.localPort !== expectedPort) {
       throw new Error(
         `Refusing to tunnel port ${params.localPort}: only the guest-only listener port ${expectedPort} may be exposed.`,
       );
+    }
+    if (params.signal?.aborted) {
+      throw createAbortError(params.signal.reason);
     }
     const bin =
       this.options.binaryPath ??
@@ -511,6 +542,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         for (const cleanup of streamCleanups) {
           cleanup();
         }
+        params.signal?.removeEventListener("abort", onAbort);
         child.off("error", onError);
         child.off("exit", onExit);
       };
@@ -523,18 +555,23 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         if (err) {
           void terminateChild(child).then(
             () => rejectUrl(err),
-            (teardownErr) =>
-              rejectUrl(
-                new Error(
-                  `${err.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-                ),
-              ),
+            (teardownErr) => {
+              const combined = new Error(
+                `${err.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
+              );
+              (combined as Error & { teardownFailed?: boolean }).teardownFailed = true;
+              rejectUrl(combined);
+            },
           );
         } else {
           child.stdout?.resume();
           child.stderr?.resume();
           resolveUrl(url!);
         }
+      };
+
+      const onAbort = () => {
+        finish(createAbortError(params.signal?.reason));
       };
 
       const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
@@ -620,7 +657,28 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       attachStream(child.stderr);
       child.once("error", onError);
       child.once("exit", onExit);
+      if (params.signal) {
+        if (params.signal.aborted) {
+          onAbort();
+          return;
+        }
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      }
     });
+
+    if (params.signal?.aborted) {
+      const abortErr = createAbortError(params.signal.reason);
+      try {
+        await terminateChild(child);
+      } catch (teardownErr) {
+        const combined = new Error(
+          `${abortErr.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
+        );
+        (combined as Error & { teardownFailed?: boolean }).teardownFailed = true;
+        throw combined;
+      }
+      throw abortErr;
+    }
 
     return {
       mode: "local_tunnel",

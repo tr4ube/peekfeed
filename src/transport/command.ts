@@ -112,6 +112,37 @@ const IS_WINDOWS = process.platform === "win32";
 const TERM_GRACE_MS = 2000;
 const KILL_WAIT_MS = 1000;
 const POLL_MS = 25;
+const SUPERVISOR_EXIT_DRAIN_MS = 50;
+
+/**
+ * POSIX group-leader supervisor script: runs the user's tunnel shell command in our owned
+ * detached process group, closes its own stdout/stderr so stream EOF semantics stay intact,
+ * reports the command's exit status over fd 3, and stays alive reading stdin to keep the
+ * PGID pinned (preventing OS PGID reuse) until teardown terminates the group.
+ */
+const POSIX_GROUP_SUPERVISOR_SCRIPT = [
+  '/bin/sh -c "$1" </dev/null 3>&- &',
+  "pf_cmd=$!",
+  "exec >/dev/null 2>&1",
+  'wait "$pf_cmd"',
+  "pf_rc=$?",
+  'printf "%s\\n" "$pf_rc" >&3',
+  "exec 3>&-",
+  "while IFS= read -r _pf_hold; do :; done",
+  'exit "$pf_rc"',
+].join("\n");
+
+function createAbortError(reason?: unknown): Error {
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === "string" && reason.length > 0
+        ? reason
+        : "Tunnel startup aborted";
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -189,9 +220,13 @@ export function runTaskkill(pid: number, spawnImpl: typeof spawn = spawn): Promi
 }
 
 function destroyStdio(child: ChildProcess): void {
-  for (const stream of [child.stdout, child.stderr, child.stdin]) {
+  const streams = Array.isArray(child.stdio)
+    ? child.stdio
+    : [child.stdin, child.stdout, child.stderr];
+  for (const stream of streams) {
+    if (!stream || typeof (stream as { destroy?: unknown }).destroy !== "function") continue;
     try {
-      stream?.destroy();
+      (stream as { destroy: () => void }).destroy();
     } catch {
       // ignore
     }
@@ -274,10 +309,18 @@ export async function terminate(
         }
       }
     } else if (pid !== undefined) {
-      // Spawned detached: pid is the owned pgid, so signal the whole group even if the
-      // shell leader already exited (descendants may outlive it). The only skip is when the
-      // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
-      if (!groupKnownGone()) {
+      // Spawned detached: pid is the owned pgid ONLY while the group leader has not exited.
+      // If the group was already verified gone at leader exit, teardown is complete with no signal.
+      // Otherwise, if the leader already exited before this call (e.g. surviving descendants or a
+      // delayed retry after a failed close), fail closed without signalling `-pid` because
+      // descendants may have exited and the OS may have reassigned the PGID to an unrelated group.
+      if (groupKnownGone()) {
+        // Group already observed absent at leader exit; nothing to signal.
+      } else if (leaderGoneAtStart) {
+        throw new Error(
+          "Failed to confirm tunnel process group termination: group leader already exited on POSIX, refusing to signal potentially reassigned PGID",
+        );
+      } else {
         signalGroup(pid, "SIGTERM", processKill);
         if (!(await waitForGroupGone(pid, termGraceMs, processKill))) {
           signalGroup(pid, "SIGKILL", processKill);
@@ -383,6 +426,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     localPort: number;
     streamId: string;
     expectedLocalPort?: number;
+    signal?: AbortSignal;
   }): Promise<TransportHandle> {
     assertValidLocalPort(params.localPort);
     const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
@@ -399,6 +443,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         `Invalid streamId for command template substitution: must match ${SAFE_STREAM_ID_RE.source}.`,
       );
     }
+    if (params.signal?.aborted) {
+      throw createAbortError(params.signal.reason);
+    }
 
     const command = this.options.commandTemplate
       .replaceAll("{port}", String(params.localPort))
@@ -408,28 +455,50 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const searchPattern = new RegExp(rawPattern.source, `${baseFlags}g`);
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
+    const isWin = this.options.terminateOptions?.isWindows ?? IS_WINDOWS;
+    const usePosixSupervisor = !isWin && !this.options.spawnImpl;
 
-    const child = spawnFn(command, {
-      shell: true,
-      // POSIX: own process group so close()/failure can signal the shell AND its children.
-      detached: !IS_WINDOWS,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+    const child = usePosixSupervisor
+      ? spawnFn(
+          "/bin/sh",
+          ["-c", POSIX_GROUP_SUPERVISOR_SCRIPT, "peekfeed-tunnel-supervisor", command],
+          {
+            detached: true,
+            windowsHide: true,
+            stdio: ["pipe", "pipe", "pipe", "pipe"],
+          },
+        )
+      : spawnFn(command, {
+          shell: true,
+          // POSIX: own process group so close()/failure can signal the shell AND its children.
+          detached: !IS_WINDOWS,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+    child.stdin?.on("error", () => {
+      // Ignore EPIPE if supervisor exits before stdin is closed.
+    });
+    const statusStream = usePosixSupervisor
+      ? ((child.stdio?.[3] as NodeJS.ReadableStream | null | undefined) ?? undefined)
+      : undefined;
+    statusStream?.on("error", () => {
+      // Ignore pipe teardown errors.
     });
 
-    // POSIX: the group is owned from spawn time (pgid === child.pid). Record whether it was
-    // already fully gone when the leader exited, so a much later close() never signals a
-    // recycled pgid; otherwise close() keeps signalling the group until it is verified gone.
+    // POSIX: the group is owned from spawn time (pgid === child.pid) while the leader stays alive.
+    // Record whether the group was already fully gone at leader exit so a later close() resolves
+    // cleanly without signalling; if descendants survived past leader exit, terminate() fails closed
+    // rather than signalling a potentially reassigned PGID.
     let groupGone = false;
     const groupKnownGone = () => groupGone;
     const probeKill = this.options.terminateOptions?.processKill ?? process.kill;
-    const isWin = this.options.terminateOptions?.isWindows ?? IS_WINDOWS;
     child.once("exit", () => {
       if (!isWin && child.pid !== undefined) {
         try {
           if (!signalGroup(child.pid, 0, probeKill)) groupGone = true;
         } catch {
-          // EPERM or other probe error: do not mark groupGone so close() still attempts teardown and surfaces errors.
+          // EPERM or other probe error: do not mark groupGone so close() fails closed rather than assuming gone.
         }
       }
     });
@@ -437,13 +506,32 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let logs = "";
+      let openOutputStreams = 0;
+      let pendingCommandExitCode: number | null | undefined;
+      let commandExitTimer: ReturnType<typeof setTimeout> | undefined;
+      let commandExitBuf = "";
+      let commandExitReported = false;
       const streamCleanups: Array<() => void> = [];
       const pendingReaders: Array<() => string | undefined> = [];
 
+      const clearCommandExitTimer = () => {
+        if (commandExitTimer !== undefined) {
+          clearTimeout(commandExitTimer);
+          commandExitTimer = undefined;
+        }
+      };
+
       const detachListeners = () => {
+        clearCommandExitTimer();
         for (const cleanup of streamCleanups) {
           cleanup();
         }
+        if (statusStream) {
+          statusStream.off("data", onStatusData);
+          statusStream.off("end", onStatusEnd);
+          statusStream.off("close", onStatusEnd);
+        }
+        params.signal?.removeEventListener("abort", onAbort);
         child.off("error", onError);
         child.off("exit", onExit);
       };
@@ -457,17 +545,74 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
           void stopProcess(child, groupKnownGone, this.options.terminateOptions).then(
             () => rejectUrl(err),
-            (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
+            (teardownErr) => {
+              const combined = new Error(
+                `${err.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
+              );
+              (combined as Error & { teardownFailed?: boolean }).teardownFailed = true;
+              rejectUrl(combined);
+            },
           );
         } else {
           child.stdout?.resume();
           child.stderr?.resume();
+          statusStream?.resume();
           resolveUrl(url!);
         }
       };
 
+      const onError = (err: Error) => {
+        finish(err);
+      };
+
+      const onExit = (code: number | null) => {
+        if (code === 0 && pendingReaders.some((read) => read() !== undefined)) {
+          return;
+        }
+        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
+      };
+
+      const scheduleCommandExit = (code: number | null) => {
+        if (settled || commandExitReported) return;
+        commandExitReported = true;
+        pendingCommandExitCode = code;
+        if (openOutputStreams === 0) {
+          onExit(code);
+          return;
+        }
+        commandExitTimer = setTimeout(() => {
+          commandExitTimer = undefined;
+          onExit(code);
+        }, SUPERVISOR_EXIT_DRAIN_MS);
+      };
+
+      const onStatusData = (chunk: Buffer | Uint8Array | string) => {
+        if (settled || commandExitReported) return;
+        commandExitBuf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        const nl = commandExitBuf.indexOf("\n");
+        if (nl !== -1) {
+          const parsed = Number.parseInt(commandExitBuf.slice(0, nl).trim(), 10);
+          scheduleCommandExit(Number.isFinite(parsed) ? parsed : null);
+        }
+      };
+
+      const onStatusEnd = () => {
+        if (settled || commandExitReported) return;
+        const trimmed = commandExitBuf.trim();
+        if (trimmed.length > 0) {
+          const parsed = Number.parseInt(trimmed, 10);
+          scheduleCommandExit(Number.isFinite(parsed) ? parsed : null);
+        }
+      };
+
+      const onAbort = () => {
+        finish(createAbortError(params.signal?.reason));
+      };
+
       const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
         if (!stream) return;
+        openOutputStreams += 1;
+        let streamClosed = false;
         const decoder = new StringDecoder("utf8");
         let streamLogs = "";
         let pendingUrl: string | undefined;
@@ -514,6 +659,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         };
 
         const onStreamEnd = () => {
+          if (streamClosed) return;
+          streamClosed = true;
+          openOutputStreams = Math.max(0, openOutputStreams - 1);
           if (settled) return;
           const flushed = decoder.end();
           if (flushed.length > 0) {
@@ -522,6 +670,11 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           }
           if (pendingUrl) {
             finish(null, pendingUrl);
+            return;
+          }
+          if (openOutputStreams === 0 && pendingCommandExitCode !== undefined) {
+            clearCommandExitTimer();
+            onExit(pendingCommandExitCode);
           }
         };
 
@@ -537,26 +690,41 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         });
       };
 
-      const onError = (err: Error) => {
-        finish(err);
-      };
-
-      const onExit = (code: number | null) => {
-        if (code === 0 && pendingReaders.some((read) => read() !== undefined)) {
-          return;
-        }
-        finish(new Error(`Tunnel command exited early (code=${code ?? "null"}). Output:\n${logs}`));
-      };
-
       const timer = setTimeout(() => {
         finish(new Error(`Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${logs}`));
       }, timeoutMs);
 
       attachStream(child.stdout);
       attachStream(child.stderr);
+      if (statusStream) {
+        statusStream.on("data", onStatusData);
+        statusStream.once("end", onStatusEnd);
+        statusStream.once("close", onStatusEnd);
+      }
       child.once("error", onError);
       child.once("exit", onExit);
+      if (params.signal) {
+        if (params.signal.aborted) {
+          onAbort();
+          return;
+        }
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      }
     });
+
+    if (params.signal?.aborted) {
+      const abortErr = createAbortError(params.signal.reason);
+      try {
+        await stopProcess(child, groupKnownGone, this.options.terminateOptions);
+      } catch (teardownErr) {
+        const combined = new Error(
+          `${abortErr.message}\n${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
+        );
+        (combined as Error & { teardownFailed?: boolean }).teardownFailed = true;
+        throw combined;
+      }
+      throw abortErr;
+    }
 
     let closePromise: Promise<void> | undefined;
     return {

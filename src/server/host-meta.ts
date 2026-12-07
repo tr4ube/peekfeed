@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { resolve } from "node:path";
@@ -63,15 +64,53 @@ export function publishHostMetadata(
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
   const cleanup = () => {
+    let stat;
     try {
-      const stat = lstatSync(hostMetaPath);
-      if (publishedIno !== undefined && stat.ino !== publishedIno) {
+      stat = lstatSync(hostMetaPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
         return;
       }
-      const current = JSON.parse(readFileSync(hostMetaPath, "utf8"));
-      if (current?.hostToken === metadata.hostToken) rmSync(hostMetaPath, { force: true });
+      throw err;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return;
+    }
+    if (publishedIno !== undefined && stat.ino !== publishedIno) {
+      return;
+    }
+
+    let raw: string;
+    try {
+      raw = readFileSync(hostMetaPath, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return;
+      }
+      throw err;
+    }
+
+    let current: { hostToken?: unknown } | null;
+    try {
+      current = JSON.parse(raw) as { hostToken?: unknown } | null;
     } catch {
-      // A removed, replaced, or unreadable file is no longer managed by this share.
+      // Unparseable content cannot carry our verified hostToken (e.g. replaced in place).
+      return;
+    }
+    if (current?.hostToken !== metadata.hostToken) {
+      return;
+    }
+
+    try {
+      unlinkSync(hostMetaPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
+        return;
+      }
+      throw err;
     }
   };
   return Object.assign(cleanup, { hostMetaPath });
