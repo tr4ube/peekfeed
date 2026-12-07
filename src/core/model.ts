@@ -155,6 +155,8 @@ export type SubagentStatus = "running" | "done" | "failed";
 export interface RawGoalUpdateEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set when a historical record omitted its timestamp; fails closed on time cutoffs. */
+  timestampOmitted?: true;
   kind: "goal_update";
   goal: string;
   context?: EventContext;
@@ -163,6 +165,8 @@ export interface RawGoalUpdateEvent {
 export interface RawToolCallEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set when a historical record omitted its timestamp; fails closed on time cutoffs. */
+  timestampOmitted?: true;
   kind: "tool_call";
   toolName: string;
   summary: string;
@@ -178,6 +182,8 @@ export interface RawToolCallEvent {
 export interface RawFileChangeEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set when a historical record omitted its timestamp; fails closed on time cutoffs. */
+  timestampOmitted?: true;
   kind: "file_change";
   filePath: string;
   changeType: "create" | "modify" | "delete" | "rename";
@@ -192,6 +198,8 @@ export type ChatRole = "user" | "assistant" | "system" | "developer";
 export interface RawMessageEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set when a historical record omitted its timestamp; fails closed on time cutoffs. */
+  timestampOmitted?: true;
   kind: "message";
   role: ChatRole;
   speaker?: EventSpeaker;
@@ -204,6 +212,8 @@ export interface RawMessageEvent {
 export interface RawSubagentEvent {
   id: string;
   ts: number;
+  /** Internal-only marker set when a historical record omitted its timestamp; fails closed on time cutoffs. */
+  timestampOmitted?: true;
   kind: "subagent_event";
   parentEventId: string;
   parentChildId?: string;

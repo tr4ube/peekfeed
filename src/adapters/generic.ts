@@ -20,12 +20,28 @@ const VALID_KINDS = new Set([
 /** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
 const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
 
+export interface ParseGenericEventOptions {
+  /**
+   * When `true` (used during `readHistory()`), an omitted `ts` is NOT assigned `Date.now()`;
+   * instead timestamp omission is preserved (`ts: 0, timestampOmitted: true`) so time-based
+   * cutoffs (`from_now`, `time_window`) fail closed instead of admitting undated historical rows.
+   * Defaults to `false` (live records receive arrival time `fallbackTs ?? Date.now()`).
+   */
+  preserveOmittedTimestamp?: boolean;
+  /** Optional explicit arrival-time fallback when `ts` is omitted in live mode. */
+  fallbackTs?: number;
+}
+
 /**
  * Parses a harness-independent `RawAgentEvent` JSON line.
  * Any agent (Cursor, OpenCode, Gemini CLI, custom bot, or shell wrapper) can emit
  * standard JSONL lines matching `RawAgentEvent` and plug straight into peekfeed.
  */
-export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgentEvent | null {
+export function parseGenericEventLine(
+  rawLine: string,
+  fallbackSeq = 0,
+  options: ParseGenericEventOptions = {},
+): RawAgentEvent | null {
   let obj: Record<string, unknown>;
   try {
     obj = JSON.parse(rawLine) as Record<string, unknown>;
@@ -41,10 +57,20 @@ export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgen
   ) {
     return null;
   }
-  const id = typeof obj.id === "string" && obj.id ? obj.id : `generic-${fallbackSeq}`;
+  // Never allow untrusted JSONL input to spoof or clear the internal omission marker.
+  const cleaned: Record<string, unknown> = { ...obj };
+  delete cleaned.timestampOmitted;
+
+  const id = typeof cleaned.id === "string" && cleaned.id ? cleaned.id : `generic-${fallbackSeq}`;
   let ts: number;
+  let timestampOmitted = false;
   if (!Object.hasOwn(obj, "ts") || obj.ts === undefined) {
-    ts = Date.now();
+    if (options.preserveOmittedTimestamp) {
+      ts = 0;
+      timestampOmitted = true;
+    } else {
+      ts = options.fallbackTs ?? Date.now();
+    }
   } else if (
     typeof obj.ts === "number" &&
     Number.isFinite(obj.ts) &&
@@ -56,7 +82,12 @@ export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgen
     // silently rewriting them to Date.now() (which would bypass from_now scope cutoffs).
     return null;
   }
-  return { ...obj, id, ts } as unknown as RawAgentEvent;
+  return {
+    ...cleaned,
+    id,
+    ts,
+    ...(timestampOmitted ? { timestampOmitted: true as const } : {}),
+  } as unknown as RawAgentEvent;
 }
 
 interface GenericHistoryState {
@@ -157,7 +188,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         fd,
         (trimmed) => {
           seq += 1;
-          const ev = parseGenericEventLine(trimmed, seq);
+          const ev = parseGenericEventLine(trimmed, seq, { preserveOmittedTimestamp: true });
           if (ev) {
             events.push(ev);
           }

@@ -34,8 +34,20 @@ export function canonicalizePath(path: string): string {
   }
 }
 
-function escapesRelativeRoot(path: string): boolean {
+function relativeDepthWithin(canonicalRoot: string, canonicalBase: string): number {
+  const rel = relative(canonicalRoot, canonicalBase);
+  if (rel === "" || rel === ".") return 0;
   let depth = 0;
+  for (const part of rel.split(sep === "/" ? "/" : /[/\\]/)) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") return 0;
+    depth += 1;
+  }
+  return depth;
+}
+
+function escapesRelativeRoot(path: string, initialDepth = 0): boolean {
+  let depth = initialDepth;
   for (const part of path.split(sep === "/" ? "/" : /[/\\]/)) {
     if (part === "" || part === ".") continue;
     depth += part === ".." ? -1 : 1;
@@ -104,6 +116,7 @@ export function verifyEventWorkspaceContainment(
     }
   }
 
+  const relativeBaseDepth = relativeDepthWithin(canonicalWorkspaceRoot, relativeBase);
   const paths: unknown[] = [event.context?.sourcePath];
 
   const rawExtraPaths: unknown = event.context?.extraPaths;
@@ -129,6 +142,43 @@ export function verifyEventWorkspaceContainment(
   }
 
   if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
+
+  if (event.kind === "message") {
+    const rawAttachments: unknown = event.attachments;
+    if (rawAttachments !== undefined) {
+      if (!Array.isArray(rawAttachments)) {
+        return {
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: formatMalformedPath(rawAttachments),
+        };
+      }
+      for (let i = 0; i < rawAttachments.length; i += 1) {
+        const entry: unknown = rawAttachments[i];
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          return {
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: formatMalformedPath(entry),
+          };
+        }
+        const rec = entry as Record<string, unknown>;
+        for (const field of ["sourcePath", "filePath", "path"] as const) {
+          if (Object.prototype.hasOwnProperty.call(rec, field) && rec[field] !== undefined) {
+            const rawAttPath = rec[field];
+            if (typeof rawAttPath !== "string" || rawAttPath.length === 0) {
+              return {
+                allowed: false,
+                reason: "workspace_drift",
+                offendingPath: formatMalformedPath(rawAttPath),
+              };
+            }
+            paths.push(rawAttPath);
+          }
+        }
+      }
+    }
+  }
 
   if (event.kind === "subagent_event") {
     const rawTouchedFiles: unknown = event.touchedFiles;
@@ -169,7 +219,7 @@ export function verifyEventWorkspaceContainment(
       const target = absolute
         ? path
         : `${relativeBase}${relativeBase.endsWith(sep) ? "" : sep}${path}`;
-      if ((absolute || !escapesRelativeRoot(path)) &&
+      if ((absolute || !escapesRelativeRoot(path, relativeBaseDepth)) &&
           isWithin(canonicalWorkspaceRoot, canonicalizePath(target))) continue;
     } catch {
       // Unverifiable paths fail closed.

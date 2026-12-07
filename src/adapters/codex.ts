@@ -28,17 +28,35 @@ interface CodexRolloutLine {
   payload?: Record<string, unknown>;
 }
 
-function parseTs(value: string | number | undefined, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
+/** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function isValidCodexCwd(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "" && !CONTROL_CHAR_RE.test(value);
+}
+
+function parseTs(
+  value: unknown,
+  hasTimestamp: boolean,
+  fallback: number,
+  preserveOmittedTimestamp = false,
+): { ts: number; timestampOmitted?: true } {
+  if (!hasTimestamp || value === undefined) {
+    return preserveOmittedTimestamp ? { ts: 0, timestampOmitted: true } : { ts: fallback };
+  }
+  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_VALID_DATE_MS) {
+    return { ts: value };
   }
   if (typeof value === "string") {
     const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return parsed;
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_VALID_DATE_MS) {
+      return { ts: parsed };
     }
   }
-  return fallback;
+  // Explicitly supplied malformed/unparseable/out-of-range timestamp: fail closed as NaN
+  // instead of substituting parse/arrival time (which would bypass from_now cutoffs).
+  return { ts: Number.NaN };
 }
 
 function extractCodexContentText(content: unknown): string {
@@ -745,6 +763,13 @@ export class CodexSessionParser {
   private readonly maxTrackedCallIds: number;
   private readonly maxEvictedCallIds: number;
   private context: EventContext = {};
+  /**
+   * Set when `session_meta` / `turn_context` provides an explicitly present but malformed `cwd`
+   * (null, non-string, blank/whitespace, or control chars). Cleared once a subsequent valid `cwd`
+   * arrives. While set, `context.repoPath` is tainted (`""`) so downstream drift/scope/blocklist
+   * checks fail closed instead of silently inheriting a stale workspace.
+   */
+  private cwdTainted = false;
   private readonly pendingCalls = new Map<string, PendingCall>();
   private readonly pendingSubagents = new Map<
     string,
@@ -910,7 +935,16 @@ export class CodexSessionParser {
   }
 
   private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
-    const dir = resolveCallDir(pickString(...dirs), this.context.repoPath);
+    const rawDir = pickString(...dirs);
+    if (this.cwdTainted) {
+      // While the tracked session cwd is tainted, a relative call workdir cannot be resolved
+      // safely against the workspace; only an explicit valid absolute workdir can supply one.
+      if (rawDir !== undefined && isValidCodexCwd(rawDir) && isAbsolute(rawDir)) {
+        return { context: { ...this.context, repoPath: rawDir }, explicitDir: true };
+      }
+      return { context: { ...this.context, repoPath: "" }, explicitDir: false };
+    }
+    const dir = resolveCallDir(rawDir, this.context.repoPath);
     return dir
       ? { context: { ...this.context, repoPath: dir }, explicitDir: true }
       : { context: { ...this.context }, explicitDir: false };
@@ -1302,7 +1336,11 @@ export class CodexSessionParser {
     ];
   }
 
-  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+  parseLine(
+    rawLine: string,
+    fallbackTs = Date.now(),
+    options: { preserveOmittedTimestamp?: boolean } = {},
+  ): RawAgentEvent[] {
     let record: CodexRolloutLine;
     try {
       record = JSON.parse(rawLine) as CodexRolloutLine;
@@ -1315,7 +1353,21 @@ export class CodexSessionParser {
 
     this.seq += 1;
     const id = `codex-${this.seq}`;
-    const ts = parseTs(record.timestamp, fallbackTs);
+    const hasTimestamp = Object.prototype.hasOwnProperty.call(record, "timestamp");
+    const { ts, timestampOmitted } = parseTs(
+      record.timestamp,
+      hasTimestamp,
+      fallbackTs,
+      options.preserveOmittedTimestamp ?? false,
+    );
+    const finish = (list: RawAgentEvent[]): RawAgentEvent[] => {
+      if (timestampOmitted) {
+        for (const ev of list) {
+          ev.timestampOmitted = true;
+        }
+      }
+      return list;
+    };
     const payload =
       record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
         ? record.payload
@@ -1330,30 +1382,50 @@ export class CodexSessionParser {
     if (!mirrorNeutral) this.pendingMirror = undefined;
 
     if (record.type === "session_meta" || record.type === "turn_context") {
-      const cwd = pickString(payload.cwd);
+      const hasCwd = Object.prototype.hasOwnProperty.call(payload, "cwd") && payload.cwd !== undefined;
       const git =
         payload.git && typeof payload.git === "object"
           ? (payload.git as Record<string, unknown>)
           : undefined;
       const branch = typeof git?.branch === "string" ? git.branch : undefined;
-      this.context = {
-        ...this.context,
-        repoPath: cwd ?? this.context.repoPath,
-        branch: branch ?? this.context.branch,
-      };
+      if (hasCwd) {
+        if (isValidCodexCwd(payload.cwd)) {
+          this.cwdTainted = false;
+          this.context = {
+            ...this.context,
+            repoPath: payload.cwd,
+            branch: branch ?? this.context.branch,
+          };
+        } else {
+          // Explicitly supplied malformed cwd (null, non-string, blank/whitespace, or control
+          // chars): taint tracked cwd with "" so subsequent events fail closed until a valid cwd
+          // update arrives.
+          this.cwdTainted = true;
+          this.context = {
+            ...this.context,
+            repoPath: "",
+            branch: branch ?? this.context.branch,
+          };
+        }
+      } else {
+        this.context = {
+          ...this.context,
+          branch: branch ?? this.context.branch,
+        };
+      }
       return [];
     }
 
     if (record.type === "event_msg") {
       const msgType = typeof payload.type === "string" ? payload.type : "";
       if (msgType === "user_message" && typeof payload.message === "string") {
-        return this.messageEvent("event_msg", `${id}:user`, ts, "user", payload.message);
+        return finish(this.messageEvent("event_msg", `${id}:user`, ts, "user", payload.message));
       }
       if (msgType === "agent_message" && typeof payload.message === "string") {
-        return this.messageEvent("event_msg", `${id}:agent`, ts, "assistant", payload.message);
+        return finish(this.messageEvent("event_msg", `${id}:agent`, ts, "assistant", payload.message));
       }
       if (msgType === "task_started" && typeof payload.goal === "string" && payload.goal.trim()) {
-        return [
+        return finish([
           {
             id: `${id}:goal`,
             ts,
@@ -1361,14 +1433,16 @@ export class CodexSessionParser {
             goal: payload.goal.trim(),
             context: { ...this.context },
           },
-        ];
+        ]);
       }
       if (msgType === "exec_command_begin") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : id;
         const command = parseCommand(payload.command);
-        return this.startToolCall(
-          id, ts, callId, "exec_command", command, undefined,
-          this.callContext(payload.workdir, payload.cwd),
+        return finish(
+          this.startToolCall(
+            id, ts, callId, "exec_command", command, undefined,
+            this.callContext(payload.workdir, payload.cwd),
+          ),
         );
       }
       if (msgType === "exec_command_end" && typeof payload.call_id === "string") {
@@ -1378,8 +1452,16 @@ export class CodexSessionParser {
             ? parseCommand(payload.cmd)
             : undefined;
         const commandParsed = parseCommand(payload.command);
-        const workdirExplicit = resolveCallDir(pickString(payload.workdir), this.context.repoPath);
-        const cwdExplicit = resolveCallDir(pickString(payload.cwd), this.context.repoPath);
+        const resolveEndDir = (raw: unknown): string | undefined => {
+          const picked = pickString(raw);
+          if (picked === undefined) return undefined;
+          if (this.cwdTainted) {
+            return isValidCodexCwd(picked) && isAbsolute(picked) ? picked : "";
+          }
+          return resolveCallDir(picked, this.context.repoPath);
+        };
+        const workdirExplicit = resolveEndDir(payload.workdir);
+        const cwdExplicit = resolveEndDir(payload.cwd);
         const hasInternalConflict =
           (cmdParsed !== undefined &&
             commandParsed !== undefined &&
@@ -1387,11 +1469,13 @@ export class CodexSessionParser {
           (workdirExplicit !== undefined &&
             cwdExplicit !== undefined &&
             normalizeDirForCompare(workdirExplicit) !== normalizeDirForCompare(cwdExplicit));
-        return this.finishToolCall(id, ts, payload.call_id, output, {
-          command: commandParsed ?? cmdParsed,
-          explicitDir: workdirExplicit ?? cwdExplicit,
-          hasInternalConflict,
-        });
+        return finish(
+          this.finishToolCall(id, ts, payload.call_id, output, {
+            command: commandParsed ?? cmdParsed,
+            explicitDir: workdirExplicit ?? cwdExplicit,
+            hasInternalConflict,
+          }),
+        );
       }
       return [];
     }
@@ -1405,7 +1489,9 @@ export class CodexSessionParser {
           roleRaw === "user" || roleRaw === "assistant" || roleRaw === "system" || roleRaw === "developer"
             ? roleRaw
             : "assistant";
-        return this.messageEvent("response_item", `${id}:msg`, ts, role, extractCodexContentText(payload.content));
+        return finish(
+          this.messageEvent("response_item", `${id}:msg`, ts, role, extractCodexContentText(payload.content)),
+        );
       }
 
       if (itemType === "local_shell_call") {
@@ -1414,9 +1500,11 @@ export class CodexSessionParser {
             ? (payload.action as Record<string, unknown>)
             : {};
         const callId = pickString(payload.call_id, payload.id) ?? id;
-        return this.startToolCall(
-          id, ts, callId, "local_shell", parseCommand(action.command), undefined,
-          this.callContext(action.working_directory, action.workdir, payload.workdir, payload.cwd),
+        return finish(
+          this.startToolCall(
+            id, ts, callId, "local_shell", parseCommand(action.command), undefined,
+            this.callContext(action.working_directory, action.workdir, payload.workdir, payload.cwd),
+          ),
         );
       }
 
@@ -1453,7 +1541,7 @@ export class CodexSessionParser {
           if (this.pendingSubagents.has(callId)) {
             this.markSubagentStarted(callId);
           }
-          return [
+          return finish([
             {
               id: `${id}:substart`,
               ts,
@@ -1465,7 +1553,7 @@ export class CodexSessionParser {
               rawToolLog: typeof args?.task === "string" ? args.task : undefined,
               context: { ...context },
             },
-          ];
+          ]);
         }
 
         if (name === "apply_patch") {
@@ -1483,7 +1571,7 @@ export class CodexSessionParser {
           const eventContext = cloneContext(context);
           if (parsed.extraPaths.length > 0) eventContext.extraPaths = parsed.extraPaths;
           if (parsed.overflowed) eventContext.observedPathsOverflowed = true;
-          return [
+          return finish([
             {
               id: `${id}:patch`,
               ts,
@@ -1494,7 +1582,7 @@ export class CodexSessionParser {
               diffPatch: patchText || undefined,
               context: eventContext,
             },
-          ];
+          ]);
         }
 
         const cmdArg =
@@ -1509,7 +1597,7 @@ export class CodexSessionParser {
           (pathArg !== undefined && filePathArg !== undefined && pathArg !== filePathArg);
         const command = cmdArg ?? commandArg;
         const filePath = pathArg ?? filePathArg;
-        return this.startToolCall(id, ts, callId, name, command, filePath, call, hasInternalConflict);
+        return finish(this.startToolCall(id, ts, callId, name, command, filePath, call, hasInternalConflict));
       }
 
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
@@ -1531,7 +1619,7 @@ export class CodexSessionParser {
           if (!this.startedSubagentIds.has(callId)) {
             this.recordEvictedCallId(callId);
           }
-          return [
+          return finish([
             {
               id: `${id}:subdone`,
               ts,
@@ -1544,10 +1632,10 @@ export class CodexSessionParser {
               rawTranscript: output || undefined,
               context: { ...sub.context },
             },
-          ];
+          ]);
         }
 
-        return this.finishToolCall(id, ts, callId, output);
+        return finish(this.finishToolCall(id, ts, callId, output));
       }
     }
 
@@ -1689,7 +1777,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       const result = streamCompleteJsonlLinesFromFd(
         fd,
         (trimmed) => {
-          events.push(...parser.parseLine(trimmed));
+          events.push(...parser.parseLine(trimmed, Date.now(), { preserveOmittedTimestamp: true }));
         },
         { maxBytes: targetSize, readChunk: this.historyReadChunk, parseCompleteFinalLine: true },
       );

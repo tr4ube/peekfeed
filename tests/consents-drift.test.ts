@@ -324,22 +324,41 @@ describe("workspace drift", () => {
       expect(safeEv).not.toBeNull();
       expect(verifyEventWorkspaceContainment(safeEv!, workspace)).toEqual({ allowed: true });
 
-      // Relative parent-traversal escaping `repoPath` is rejected.
-      const parentEscapeEv = parseGenericEventLine(JSON.stringify({
-        id: "gen-fc-parent",
+      // Valid parent-relative traversal staying inside workspace (`sub` + `../target.txt` -> `workspace/target.txt`) passes.
+      const parentInsideEv = parseGenericEventLine(JSON.stringify({
+        id: "gen-fc-parent-inside",
         ts: 2005,
         kind: "file_change",
         filePath: "../target.txt",
         changeType: "modify",
-        diffSummary: "escape sub",
+        diffSummary: "modify workspace root target from sub",
         context: { repoPath },
       }));
-      expect(parentEscapeEv).not.toBeNull();
-      expect(verifyEventWorkspaceContainment(parentEscapeEv!, workspace)).toEqual({
-        allowed: false,
-        reason: "workspace_drift",
-        offendingPath: "../target.txt",
-      });
+      expect(parentInsideEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(parentInsideEv!, workspace)).toEqual({ allowed: true });
+
+      // Parent-relative traversal escaping workspace root or resolving via an escaping symlink is rejected.
+      for (const escapingPath of [
+        "../../outside/secret.txt",
+        "../../repo/target.txt",
+        "../escape-dir/secret.txt",
+      ]) {
+        const parentEscapeEv = parseGenericEventLine(JSON.stringify({
+          id: "gen-fc-parent-escape",
+          ts: 2005,
+          kind: "file_change",
+          filePath: escapingPath,
+          changeType: "modify",
+          diffSummary: "escape workspace",
+          context: { repoPath },
+        }));
+        expect(parentEscapeEv).not.toBeNull();
+        expect(verifyEventWorkspaceContainment(parentEscapeEv!, workspace)).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: escapingPath,
+        });
+      }
     }
 
     // Absent `context.repoPath` falls back to workspace root (`workspace/target.txt` is safe).
@@ -371,6 +390,138 @@ describe("workspace drift", () => {
         reason: "workspace_drift",
         offendingPath: badRepoPath,
       });
+    }
+  });
+
+  test("validates message attachments[].sourcePath against workspace containment and allows valid parent-relative paths inside workspace", () => {
+    const root = fixture();
+    const workspace = join(root, "project");
+    const sub = join(workspace, "sub");
+    const nested = join(workspace, "a", "b");
+    const otherProject = join(root, "other-project");
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(otherProject, { recursive: true });
+
+    writeFileSync(join(workspace, "README.md"), "# Synthetic Project\n");
+    writeFileSync(join(workspace, "in-workspace.png"), "SYNTHETIC_OK_IMG");
+    writeFileSync(join(otherProject, "outside.txt"), "SYNTHETIC_OUTSIDE_DATA");
+    writeFileSync(join(otherProject, "diagram.png"), "SYNTHETIC_OTHER_PROJECT_IMG");
+    symlinkSync(join(otherProject, "outside.txt"), join(workspace, "symlink-to-outside"), "file");
+    symlinkSync(join(otherProject, "missing.txt"), join(workspace, "dangling-outside"), "file");
+
+    // 1. Valid parent-relative paths staying within workspace pass containment.
+    for (const [repoPath, filePath] of [
+      [sub, "../README.md"],
+      ["sub", "../README.md"],
+      [sub, "../new-prospective.md"],
+      [nested, "../../README.md"],
+    ] as const) {
+      const okEv = parseGenericEventLine(JSON.stringify({
+        id: "parent-ok",
+        ts: 3000,
+        kind: "file_change",
+        filePath,
+        changeType: "modify",
+        diffSummary: "edit inside workspace",
+        context: { repoPath },
+      }));
+      expect(okEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(okEv!, workspace)).toEqual({ allowed: true });
+    }
+
+    // 2. Parent-relative escapes past workspace root or via symlinks fail closed as workspace_drift.
+    for (const [repoPath, filePath] of [
+      [workspace, "../README.md"],
+      [sub, "../../outside.txt"],
+      [sub, "../../project/README.md"],
+      [sub, "../symlink-to-outside"],
+      [sub, "../dangling-outside"],
+      [nested, "../../../outside.txt"],
+    ] as const) {
+      const badEv = parseGenericEventLine(JSON.stringify({
+        id: "parent-bad",
+        ts: 3001,
+        kind: "file_change",
+        filePath,
+        changeType: "modify",
+        diffSummary: "escape attempt",
+        context: { repoPath },
+      }));
+      expect(badEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(badEv!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: filePath,
+      });
+    }
+
+    // 3. Message attachments[].sourcePath outside workspace fails closed even with an in-workspace repoPath
+    //    and ordinary filename.
+    const syntheticB64 = Buffer.from("SYNTHETIC_ATT_BYTES", "utf8").toString("base64");
+    const outsideAttPath = join(otherProject, "diagram.png");
+    for (const badAttSource of [
+      outsideAttPath,
+      "../other-project/diagram.png",
+      join(workspace, "symlink-to-outside"),
+      "",
+      null,
+      42,
+    ]) {
+      const driftMsg = parseGenericEventLine(JSON.stringify({
+        id: "msg-att-drift",
+        ts: 3002,
+        kind: "message",
+        role: "assistant",
+        text: "Sharing diagram",
+        context: { repoPath: workspace },
+        attachments: [
+          {
+            id: "att-1",
+            name: "diagram.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: badAttSource,
+            dataBase64: syntheticB64,
+          },
+        ],
+      }));
+      expect(driftMsg).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(driftMsg!, workspace).allowed).toBe(false);
+    }
+
+    // Malformed non-array attachments or non-object attachment entries fail closed too.
+    for (const badAttachments of ["diagram.png", { sourcePath: outsideAttPath }, [null], ["diagram.png"]]) {
+      const badAttMsg = parseGenericEventLine(JSON.stringify({
+        id: "msg-att-malformed",
+        ts: 3003,
+        kind: "message",
+        role: "assistant",
+        text: "Bad attachments",
+        context: { repoPath: workspace },
+        attachments: badAttachments,
+      }));
+      expect(badAttMsg).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(badAttMsg!, workspace).allowed).toBe(false);
+    }
+
+    // Positive controls: in-workspace attachment sourcePath and attachment without sourcePath pass.
+    for (const att of [
+      { id: "att-in", name: "in-workspace.png", mimeType: "image/png", kind: "image", sourcePath: join(workspace, "in-workspace.png"), dataBase64: syntheticB64 },
+      { id: "att-rel", name: "in-workspace.png", mimeType: "image/png", kind: "image", sourcePath: "../in-workspace.png", dataBase64: syntheticB64 },
+      { id: "att-none", name: "diagram.png", mimeType: "image/png", kind: "image", dataBase64: syntheticB64 },
+    ]) {
+      const okMsg = parseGenericEventLine(JSON.stringify({
+        id: "msg-att-ok",
+        ts: 3004,
+        kind: "message",
+        role: "assistant",
+        text: "Safe attachment",
+        context: { repoPath: sub },
+        attachments: [att],
+      }));
+      expect(okMsg).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(okMsg!, workspace)).toEqual({ allowed: true });
     }
   });
 });

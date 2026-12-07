@@ -261,6 +261,33 @@ function collectExplicitTargets(event: RawAgentEvent): ExplicitTargetsResult {
     }
     return { valid: true, targets };
   }
+  if (event.kind === "message") {
+    const rawAttachments: unknown = event.attachments;
+    if (rawAttachments === undefined) {
+      return { valid: true, targets: [] };
+    }
+    if (!Array.isArray(rawAttachments)) {
+      return { valid: false };
+    }
+    const targets: string[] = [];
+    for (let i = 0; i < rawAttachments.length; i += 1) {
+      const entry: unknown = rawAttachments[i];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return { valid: false };
+      }
+      const rec = entry as Record<string, unknown>;
+      for (const field of ["sourcePath", "filePath", "path"] as const) {
+        if (Object.prototype.hasOwnProperty.call(rec, field) && rec[field] !== undefined) {
+          const val = rec[field];
+          if (typeof val !== "string" || val.length === 0) {
+            return { valid: false };
+          }
+          targets.push(val);
+        }
+      }
+    }
+    return { valid: true, targets };
+  }
   return { valid: true, targets: [] };
 }
 
@@ -276,13 +303,26 @@ function collectContextPaths(event: RawAgentEvent): string[] {
   return paths;
 }
 
+const MAX_VALID_SCOPE_DATE_MS = 8_640_000_000_000_000;
+
+function hasUnusableCutoffTimestamp(event: RawAgentEvent): boolean {
+  return (
+    event.timestampOmitted === true ||
+    typeof event.ts !== "number" ||
+    !Number.isFinite(event.ts) ||
+    Math.abs(event.ts) > MAX_VALID_SCOPE_DATE_MS
+  );
+}
+
 export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEvaluation {
-  if (scope.cutoff.mode === "from_now" && event.ts < scope.cutoff.sinceTs) {
-    return { allowed: false, reason: "before_cutoff" };
+  if (scope.cutoff.mode === "from_now") {
+    if (hasUnusableCutoffTimestamp(event) || event.ts < scope.cutoff.sinceTs) {
+      return { allowed: false, reason: "before_cutoff" };
+    }
   }
 
   if (scope.cutoff.mode === "time_window") {
-    if (event.ts < scope.cutoff.sinceTs) {
+    if (hasUnusableCutoffTimestamp(event) || event.ts < scope.cutoff.sinceTs) {
       return { allowed: false, reason: "before_cutoff" };
     }
     if (scope.cutoff.untilTs !== undefined && event.ts > scope.cutoff.untilTs) {

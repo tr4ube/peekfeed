@@ -784,4 +784,80 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
       reason: "repo_mismatch",
     });
   });
+
+  test("malformed turn_context or session_meta cwd taints tracked workspace until a valid cwd arrives", () => {
+    const workspaceDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-cwd-taint-"));
+    try {
+      const malformedCwds: unknown[] = [
+        null,
+        "",
+        "   ",
+        123,
+        { path: workspaceDir },
+        [workspaceDir],
+        `${workspaceDir}\n/outside`,
+        `${workspaceDir}\0/outside`,
+      ];
+
+      for (const recordType of ["turn_context", "session_meta"] as const) {
+        for (const badCwd of malformedCwds) {
+          const parser = new CodexSessionParser();
+          const before = feed(
+            parser,
+            { type: "turn_context", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+            { type: "event_msg", payload: { type: "agent_message", message: "Valid turn before taint" } },
+          );
+          expect(before).toHaveLength(1);
+          expect(verifyEventWorkspaceContainment(before[0]!, workspaceDir)).toEqual({ allowed: true });
+
+          // Malformed cwd update MUST clear/taint tracked cwd rather than keeping the previous valid cwd.
+          const afterTaint = feed(
+            parser,
+            { type: recordType, payload: { cwd: badCwd } },
+            // A subsequent turn_context that omits `cwd` must preserve the tainted state.
+            { type: "turn_context", payload: { git: { branch: "feature" } } },
+            { type: "event_msg", payload: { type: "agent_message", message: "Message under malformed cwd" } },
+            {
+              type: "response_item",
+              payload: {
+                type: "function_call",
+                name: "shell",
+                call_id: "rel-under-taint",
+                arguments: JSON.stringify({ command: ["ls"], workdir: "sub" }),
+              },
+            },
+          );
+          expect(afterTaint).toHaveLength(2);
+          for (const ev of afterTaint) {
+            expect(ev.context?.repoPath).toBe("");
+            expect(verifyEventWorkspaceContainment(ev, workspaceDir)).toMatchObject({
+              allowed: false,
+              reason: "workspace_drift",
+            });
+            expect(evaluateScope(ev, scope(workspaceDir))).toEqual({
+              allowed: false,
+              reason: "repo_mismatch",
+            });
+            expect(new PathSourceBlocklist().checkEvent(ev)).toEqual({
+              blocked: true,
+              reason: "blocked_path",
+            });
+          }
+
+          // Recover cleanly once a valid in-workspace turn_context arrives.
+          const recovered = feed(
+            parser,
+            { type: "turn_context", payload: { cwd: workspaceDir } },
+            { type: "event_msg", payload: { type: "agent_message", message: "Recovered after valid cwd" } },
+          );
+          expect(recovered).toHaveLength(1);
+          expect(recovered[0]!.context?.repoPath).toBe(workspaceDir);
+          expect(verifyEventWorkspaceContainment(recovered[0]!, workspaceDir)).toEqual({ allowed: true });
+          expect(evaluateScope(recovered[0]!, scope(workspaceDir))).toEqual({ allowed: true });
+        }
+      }
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
 });

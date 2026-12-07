@@ -566,7 +566,10 @@ export class SharedStreamSession {
   previewEvent(
     rawEvent: RawAgentEvent,
     overrideDisclosure?: Partial<DisclosureConfig>,
-  ): ProjectionResult | { status: "dropped"; reason: NonNullable<ScopeEvaluation["reason"]> } {
+  ): ProjectionResult | { status: "dropped"; reason: NonNullable<ScopeEvaluation["reason"]> | "invalid_timestamp" } {
+    if (!isValidTimestampMs(rawEvent.ts)) {
+      return { status: "dropped", reason: "invalid_timestamp" };
+    }
     const scopeResult = evaluateScope(rawEvent, this.stream.scope);
     if (!scopeResult.allowed) {
       return { status: "dropped", reason: scopeResult.reason! };

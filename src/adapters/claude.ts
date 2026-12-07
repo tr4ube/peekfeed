@@ -261,17 +261,30 @@ function pickScrubbedString(obj: Record<string, unknown> | undefined, keys: stri
   return undefined;
 }
 
-function parseTimestamp(value: string | number | undefined, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
+/** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
+function parseTimestamp(
+  value: unknown,
+  hasTimestamp: boolean,
+  fallback: number,
+  preserveOmittedTimestamp = false,
+): { ts: number; timestampOmitted?: true } {
+  if (!hasTimestamp || value === undefined) {
+    return preserveOmittedTimestamp ? { ts: 0, timestampOmitted: true } : { ts: fallback };
+  }
+  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_VALID_DATE_MS) {
+    return { ts: value };
   }
   if (typeof value === "string") {
     const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return parsed;
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_VALID_DATE_MS) {
+      return { ts: parsed };
     }
   }
-  return fallback;
+  // Explicitly supplied malformed/unparseable/out-of-range timestamp: fail closed as NaN
+  // instead of substituting parse/arrival time (which would bypass from_now cutoffs).
+  return { ts: Number.NaN };
 }
 
 function extractTextFromContent(
@@ -551,7 +564,11 @@ export class ClaudeSessionParser {
     };
   }
 
-  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+  parseLine(
+    rawLine: string,
+    fallbackTs = Date.now(),
+    options: { preserveOmittedTimestamp?: boolean } = {},
+  ): RawAgentEvent[] {
     let parsed: ClaudeRawLine;
     try {
       parsed = JSON.parse(rawLine) as ClaudeRawLine;
@@ -564,7 +581,21 @@ export class ClaudeSessionParser {
 
     this.lineSeq += 1;
     const baseId = asNonEmptyString(parsed.uuid) ?? `claude-${this.lineSeq}`;
-    const ts = parseTimestamp(parsed.timestamp, fallbackTs);
+    const hasTimestamp = Object.prototype.hasOwnProperty.call(parsed, "timestamp");
+    const { ts, timestampOmitted } = parseTimestamp(
+      parsed.timestamp,
+      hasTimestamp,
+      fallbackTs,
+      options.preserveOmittedTimestamp ?? false,
+    );
+    const finish = (list: RawAgentEvent[]): RawAgentEvent[] => {
+      if (timestampOmitted) {
+        for (const ev of list) {
+          ev.timestampOmitted = true;
+        }
+      }
+      return list;
+    };
     const rawCwd = parsed.cwd;
     const recordCwd = asNonEmptyPathString(rawCwd);
     const context: EventContext = {
@@ -587,7 +618,7 @@ export class ClaudeSessionParser {
           context,
         });
       }
-      return events;
+      return finish(events);
     }
 
     // Sidechain records belong to a subagent track — collapse into subagent summary events
@@ -624,7 +655,7 @@ export class ClaudeSessionParser {
         rawTranscript: text || undefined,
         context: mergeStartContext(context, rawCwd, sidechainExtraPaths),
       });
-      return events;
+      return finish(events);
     }
 
     if (parsed.type === "system") {
@@ -639,7 +670,7 @@ export class ClaudeSessionParser {
           context,
         });
       }
-      return events;
+      return finish(events);
     }
 
     const content = parsed.message?.content;
@@ -657,7 +688,7 @@ export class ClaudeSessionParser {
             context,
           });
         }
-        return events;
+        return finish(events);
       }
 
       if (Array.isArray(content)) {
@@ -731,7 +762,7 @@ export class ClaudeSessionParser {
           }
         }
       }
-      return events;
+      return finish(events);
     }
 
     if (parsed.type === "assistant") {
@@ -747,7 +778,7 @@ export class ClaudeSessionParser {
             context,
           });
         }
-        return events;
+        return finish(events);
       }
 
       if (Array.isArray(content)) {
@@ -883,7 +914,7 @@ export class ClaudeSessionParser {
       }
     }
 
-    return events;
+    return finish(events);
   }
 }
 
@@ -1023,7 +1054,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       const result = streamCompleteJsonlLinesFromFd(
         fd,
         (trimmed) => {
-          events.push(...parser.parseLine(trimmed));
+          events.push(...parser.parseLine(trimmed, Date.now(), { preserveOmittedTimestamp: true }));
         },
         { maxBytes: targetSize, readChunk: this.historyReadChunk, parseCompleteFinalLine: true },
       );

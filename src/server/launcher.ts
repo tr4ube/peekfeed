@@ -462,16 +462,18 @@ function isRawRecordTimestampExcluded(rawLine: string, sinceTs: number): boolean
   } catch {
     return false;
   }
-  if (!record || record.timestamp === undefined) return false;
+  if (!record || !Object.prototype.hasOwnProperty.call(record, "timestamp") || record.timestamp === undefined) {
+    return false;
+  }
   let ts: number;
   if (typeof record.timestamp === "number" && Number.isFinite(record.timestamp)) {
     ts = record.timestamp;
   } else if (typeof record.timestamp === "string") {
     const parsed = Date.parse(record.timestamp);
-    if (!Number.isFinite(parsed)) return false;
+    if (!Number.isFinite(parsed)) return true;
     ts = parsed;
   } else {
-    return false;
+    return true;
   }
   return !isValidTimestampMs(ts) || ts < sinceTs;
 }
@@ -2575,7 +2577,7 @@ export class PeekfeedLauncherServer {
                 const excludedEvents: RawAgentEvent[] = [];
                 const includedEvents: RawAgentEvent[] = [];
                 for (const ev of recordEvents) {
-                  if (!isValidTimestampMs(ev.ts) || ev.ts < cutoffSinceTs) {
+                  if (!isValidTimestampMs(ev.ts) || ev.timestampOmitted === true || ev.ts < cutoffSinceTs) {
                     excludedEvents.push(ev);
                   } else {
                     includedEvents.push(ev);

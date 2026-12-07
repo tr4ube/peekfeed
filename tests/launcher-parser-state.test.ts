@@ -3132,7 +3132,7 @@ describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff",
         '{"id":"bad-oob","ts":8640000000000001,"kind":"message","role":"assistant","text":"Out-of-range Date ts"}',
         JSON.stringify({ id: "hist-valid", ts: historicalTs, kind: "message", role: "assistant", text: "Valid historical" }),
         JSON.stringify({ id: "live-valid", ts: validLiveTs, kind: "message", role: "assistant", text: "Valid live" }),
-        JSON.stringify({ id: "omitted-ts", kind: "message", role: "assistant", text: "Omitted ts fallback" }),
+        JSON.stringify({ id: "omitted-ts", kind: "message", role: "assistant", text: "Omitted ts historical", timestampOmitted: false }),
       ].join("\n") + "\n",
       "utf8",
     );
@@ -3141,30 +3141,46 @@ describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff",
     const desc = GenericJsonlAdapter.descriptorForFile(logPath);
     const parsed = await adapter.readHistory(desc);
 
-    // Invalid timestamp lines are dropped cleanly; valid & omitted-ts lines remain
+    // Invalid timestamp lines are dropped cleanly; valid & omitted-ts lines remain,
+    // and historical omitted-ts rows preserve timestamp omission instead of synthesizing Date.now().
     expect(parsed.map((e) => e.id)).toEqual(["hist-valid", "live-valid", "omitted-ts"]);
     expect(parsed[0]!.ts).toBe(historicalTs);
     expect(parsed[1]!.ts).toBe(validLiveTs);
-    expect(Number.isFinite(parsed[2]!.ts)).toBe(true);
+    expect(parsed[2]!.timestampOmitted).toBe(true);
+    expect(parsed[2]!.ts).toBe(0);
 
-    // None of the invalid-ts or historical records can pass a from_now cutoff at cutoffTs
+    // None of the invalid-ts, historical, or historical-omitted-ts records can pass a from_now or time_window cutoff
     const scopedAtFuture = sliceEventsForScope(parsed, fromNowScope);
     expect(scopedAtFuture.map((e) => e.id)).toEqual(["live-valid"]);
 
-    // When cutoff is in the past (before Date.now()), omitted-ts and live-valid pass while historical is still blocked
     const nowCutoffScope = {
       kind: "session" as const,
       cutoff: { mode: "from_now" as const, sinceTs: historicalTs + 1000 },
     };
     expect(evaluateScope(parsed[0]!, nowCutoffScope)).toEqual({ allowed: false, reason: "before_cutoff" });
     expect(evaluateScope(parsed[1]!, nowCutoffScope)).toEqual({ allowed: true });
-    expect(evaluateScope(parsed[2]!, nowCutoffScope)).toEqual({ allowed: true });
+    expect(evaluateScope(parsed[2]!, nowCutoffScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+    expect(sliceEventsForScope(parsed, nowCutoffScope).map((e) => e.id)).toEqual(["live-valid"]);
+
+    // Even a zero/negative cutoff or time_window cutoff rejects historical rows with omitted timestamps,
+    // while non-time cutoffs (`all`) still admit them.
+    expect(
+      evaluateScope(parsed[2]!, { kind: "session", cutoff: { mode: "from_now", sinceTs: 0 } }),
+    ).toEqual({ allowed: false, reason: "before_cutoff" });
+    expect(
+      evaluateScope(parsed[2]!, { kind: "session", cutoff: { mode: "time_window", sinceTs: 0, untilTs: validLiveTs } }),
+    ).toEqual({ allowed: false, reason: "before_cutoff" });
+    expect(
+      evaluateScope(parsed[2]!, { kind: "session", cutoff: { mode: "all" } }),
+    ).toEqual({ allowed: true });
 
     // Also verify SharedStreamSession with from_now cutoff during live watch rejects 1e400 and "invalid"
+    // while live records with omitted `ts` still receive arrival time (`Date.now()`) and pass.
+    const watchStart = Date.now();
     const session = new SharedStreamSession({
       title: "Generic from_now test",
       publisher: { kind: "custom" },
-      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs: Date.now() - 5000 } },
+      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs: watchStart - 5000 } },
       disclosure: { level: "activity_plus_chat" },
       admissionMode: "auto",
       workspaceRoot: workspaceDir,
@@ -3186,6 +3202,8 @@ describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff",
       );
       await waitFor(() => receivedLive.some((e) => e.id === "live-omitted"));
       expect(receivedLive.map((e) => e.id)).toEqual(["live-omitted"]);
+      expect(receivedLive[0]!.timestampOmitted).toBeUndefined();
+      expect(receivedLive[0]!.ts).toBeGreaterThanOrEqual(watchStart - 1000);
       const emitted = session.getHostPreviewEvents();
       expect(emitted.map((e) => e.payload.text)).toEqual(["Live omitted ts"]);
     } finally {
@@ -13664,6 +13682,444 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     } finally {
       unsubscribe();
       session.stop();
+    }
+  });
+
+  test("Claude and Codex malformed timestamps fail closed at parser and launcher timestamp gates instead of using Date.now()", async () => {
+    const now = Date.now();
+    // 1. Unit-level parser checks: malformed timestamps produce NaN while omitted timestamps preserve live/history distinction
+    const claudeParser = new ClaudeSessionParser();
+    for (const badTs of ["not-a-timestamp", "", null, 1e400, 9_000_000_000_000_000, {}]) {
+      const evs = claudeParser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "u-bad-ts",
+          cwd: workspaceDir,
+          timestamp: badTs,
+          message: { role: "assistant", content: "Malformed Claude ts" },
+        }),
+        now,
+      );
+      expect(evs).toHaveLength(1);
+      expect(Number.isNaN(evs[0]!.ts)).toBe(true);
+    }
+    const claudeOmittedLive = claudeParser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-omit-live",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: "Omitted Claude ts live" },
+      }),
+      now + 500,
+    );
+    expect(claudeOmittedLive[0]!.ts).toBe(now + 500);
+    expect(claudeOmittedLive[0]!.timestampOmitted).toBeUndefined();
+
+    const claudeOmittedHist = claudeParser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-omit-hist",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: "Omitted Claude ts history" },
+      }),
+      now + 500,
+      { preserveOmittedTimestamp: true },
+    );
+    expect(claudeOmittedHist[0]!.timestampOmitted).toBe(true);
+    expect(
+      evaluateScope(claudeOmittedHist[0]!, { kind: "session", cutoff: { mode: "from_now", sinceTs: 0 } }),
+    ).toEqual({ allowed: false, reason: "before_cutoff" });
+
+    const codexParser = new CodexSessionParser();
+    codexParser.parseLine(JSON.stringify({ type: "session_meta", payload: { cwd: workspaceDir } }), now);
+    for (const badTs of ["not-a-timestamp", "", null, 1e400, 9_000_000_000_000_000, {}]) {
+      const evs = codexParser.parseLine(
+        JSON.stringify({
+          timestamp: badTs,
+          type: "event_msg",
+          payload: { type: "agent_message", message: `Malformed Codex ts ${String(badTs)}` },
+        }),
+        now,
+      );
+      expect(evs).toHaveLength(1);
+      expect(Number.isNaN(evs[0]!.ts)).toBe(true);
+    }
+    const codexOmittedLive = codexParser.parseLine(
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Omitted Codex ts live" },
+      }),
+      now + 500,
+    );
+    expect(codexOmittedLive[0]!.ts).toBe(now + 500);
+    expect(codexOmittedLive[0]!.timestampOmitted).toBeUndefined();
+
+    // 2. End-to-end Launcher `from_now` + `shareAll` tests for Claude
+    const claudeDir = join(root, "claude-bad-ts");
+    const encoded = workspaceDir.replace(/[^a-zA-Z0-9]/g, "-");
+    const claudePath = writeJsonl(
+      join(claudeDir, encoded, "malformed-ts.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "u-hist-bad",
+        cwd: workspaceDir,
+        timestamp: "not-a-timestamp",
+        message: { role: "assistant", content: "CLAUDE_HISTORY_MALFORMED_TS_LEAK" },
+      },
+      {
+        type: "assistant",
+        uuid: "u-hist-ok",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "CLAUDE_HISTORY_VALID_OK" },
+      },
+    );
+
+    const codexDir = join(root, "codex-bad-ts");
+    const codexPath = writeJsonl(
+      join(codexDir, "2026", "12", "06", "rollout-malformed-ts.jsonl"),
+      now,
+      { timestamp: now - 10_000, type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+      {
+        timestamp: "not-a-timestamp",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "CODEX_HISTORY_MALFORMED_TS_LEAK" },
+      },
+      {
+        timestamp: now - 5_000,
+        type: "event_msg",
+        payload: { type: "agent_message", message: "CODEX_HISTORY_VALID_OK" },
+      },
+    );
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: codexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    });
+    const started = await launcher.start();
+    try {
+      const client = await bootstrapLauncher(started);
+      const listed = (await (await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: client.getHeaders })).json()) as {
+        sessions: Array<{ agent: string; pin: string }>;
+      };
+      const claudePin = listed.sessions.find((s) => s.agent === "claude")!.pin;
+      const codexPin = listed.sessions.find((s) => s.agent === "codex")!.pin;
+
+      const startShare = async (body: Record<string, unknown>) => {
+        const res = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: client.postHeaders,
+          body: JSON.stringify({ clientRequestId: randomUUID(), ...body }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as { shareId: string; localUrl: string };
+      };
+
+      // 2a. Claude shareAll=true drops malformed-ts historical message while keeping valid historical message
+      const claudePrevRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: client.postHeaders,
+        body: JSON.stringify({ pin: claudePin, disclosure: "activity_plus_chat" }),
+      });
+      expect(claudePrevRes.status).toBe(200);
+      const claudePrev = (await claudePrevRes.json()) as { previewId: string };
+      const claudeHistShare = await startShare({
+        target: { kind: "discovered", pin: claudePin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: claudePrev.previewId,
+      });
+      const claudeHistToken = await knockGuest(claudeHistShare.localUrl);
+      const claudeHistEvents = JSON.stringify(await fetchGuestEvents(claudeHistShare.localUrl, claudeHistToken));
+      expect(claudeHistEvents).toContain("CLAUDE_HISTORY_VALID_OK");
+      expect(claudeHistEvents).not.toContain("CLAUDE_HISTORY_MALFORMED_TS_LEAK");
+
+      // 2b. Claude shareAll=false (from_now) excludes delayed malformed-ts messages and malformed-ts tool starts
+      const claudeLiveShare = await startShare({
+        target: { kind: "discovered", pin: claudePin },
+        admissionMode: "auto",
+        shareAll: false,
+      });
+      const claudeLiveToken = await knockGuest(claudeLiveShare.localUrl);
+      appendFileSync(
+        claudePath,
+        [
+          JSON.stringify({
+            type: "assistant",
+            uuid: "u-live-bad-str",
+            cwd: workspaceDir,
+            timestamp: "not-a-timestamp",
+            message: { role: "assistant", content: "CLAUDE_LIVE_BAD_STR_LEAK" },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: "u-live-bad-null",
+            cwd: workspaceDir,
+            timestamp: null,
+            message: {
+              role: "assistant",
+              content: [{ type: "tool_use", id: "tu-bad-ts-1", name: "Bash", input: { command: "echo SECRET_BAD_TS_CMD" } }],
+            },
+          }),
+          JSON.stringify({
+            type: "user",
+            uuid: "u-live-bad-res",
+            cwd: workspaceDir,
+            timestamp: Date.now() + 2_000,
+            message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-bad-ts-1", content: "ok" }] },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: "u-live-ok",
+            cwd: workspaceDir,
+            timestamp: Date.now() + 3_000,
+            message: { role: "assistant", content: "CLAUDE_LIVE_VALID_OK" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await waitFor(async () =>
+        JSON.stringify(await fetchGuestEvents(claudeLiveShare.localUrl, claudeLiveToken)).includes("CLAUDE_LIVE_VALID_OK"),
+      );
+      const claudeLiveSerialized = JSON.stringify(await fetchGuestEvents(claudeLiveShare.localUrl, claudeLiveToken));
+      expect(claudeLiveSerialized).toContain("CLAUDE_LIVE_VALID_OK");
+      expect(claudeLiveSerialized).not.toContain("CLAUDE_LIVE_BAD_STR_LEAK");
+      expect(claudeLiveSerialized).not.toContain("SECRET_BAD_TS_CMD");
+
+      // 2c. Codex shareAll=true drops malformed-ts historical message while keeping valid historical message
+      const codexPrevRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: client.postHeaders,
+        body: JSON.stringify({ pin: codexPin, disclosure: "activity_plus_chat" }),
+      });
+      expect(codexPrevRes.status).toBe(200);
+      const codexPrev = (await codexPrevRes.json()) as { previewId: string };
+      const codexHistShare = await startShare({
+        target: { kind: "discovered", pin: codexPin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: codexPrev.previewId,
+      });
+      const codexHistToken = await knockGuest(codexHistShare.localUrl);
+      const codexHistEvents = JSON.stringify(await fetchGuestEvents(codexHistShare.localUrl, codexHistToken));
+      expect(codexHistEvents).toContain("CODEX_HISTORY_VALID_OK");
+      expect(codexHistEvents).not.toContain("CODEX_HISTORY_MALFORMED_TS_LEAK");
+
+      // 2d. Codex shareAll=false (from_now) excludes delayed malformed-ts messages while admitting valid post-cutoff messages
+      const codexLiveShare = await startShare({
+        target: { kind: "discovered", pin: codexPin },
+        admissionMode: "auto",
+        shareAll: false,
+      });
+      const codexLiveToken = await knockGuest(codexLiveShare.localUrl);
+      appendFileSync(
+        codexPath,
+        [
+          JSON.stringify({
+            timestamp: "not-a-timestamp",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "CODEX_LIVE_BAD_STR_LEAK" },
+          }),
+          JSON.stringify({
+            timestamp: null,
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "CODEX_LIVE_BAD_NULL_LEAK" }],
+            },
+          }),
+          JSON.stringify({
+            timestamp: Date.now() + 3_000,
+            type: "event_msg",
+            payload: { type: "agent_message", message: "CODEX_LIVE_VALID_OK" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await waitFor(async () =>
+        JSON.stringify(await fetchGuestEvents(codexLiveShare.localUrl, codexLiveToken)).includes("CODEX_LIVE_VALID_OK"),
+      );
+      const codexLiveSerialized = JSON.stringify(await fetchGuestEvents(codexLiveShare.localUrl, codexLiveToken));
+      expect(codexLiveSerialized).toContain("CODEX_LIVE_VALID_OK");
+      expect(codexLiveSerialized).not.toContain("CODEX_LIVE_BAD_STR_LEAK");
+      expect(codexLiveSerialized).not.toContain("CODEX_LIVE_BAD_NULL_LEAK");
+    } finally {
+      await launcher.close();
+    }
+  });
+
+  test("out-of-workspace attachment sourcePath triggers workspace_drift and never shares attachment under auto_share, and malformed Codex turn_context cwd pauses launcher share", async () => {
+    const now = Date.now();
+    const otherProject = join(root, "other-project-att");
+    mkdirSync(otherProject, { recursive: true });
+    const foreignAttPath = join(otherProject, "diagram.png");
+    writeFileSync(foreignAttPath, "SYNTHETIC_FOREIGN_ATTACHMENT_BYTES", "utf8");
+    const syntheticB64 = Buffer.from("SYNTHETIC_FOREIGN_ATTACHMENT_BYTES", "utf8").toString("base64");
+
+    // 1. Attachment sourcePath workspace_drift blocks event BEFORE SharedStreamSession auto_share ingestion
+    const autoShareSession = new SharedStreamSession({
+      title: "Attachment drift auto_share guard",
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" }, filter: { repoPath: workspaceDir } },
+      disclosure: { level: "activity_plus_chat", attachmentPolicy: "auto_share" },
+      admissionMode: "auto",
+      workspaceRoot: workspaceDir,
+    });
+    const guest = autoShareSession.knock({ guestName: "AttViewer", agentName: "Reviewer" });
+    autoShareSession.approveGuest(guest.guestId);
+    const foreignAttEvent = parseGenericEventLine(
+      JSON.stringify({
+        id: "att-drift-auto",
+        ts: now,
+        kind: "message",
+        role: "assistant",
+        text: "See diagram",
+        context: { repoPath: workspaceDir },
+        attachments: [
+          {
+            id: "att-foreign-1",
+            name: "diagram.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: foreignAttPath,
+            dataBase64: syntheticB64,
+          },
+        ],
+      }),
+      1,
+    );
+    expect(foreignAttEvent).not.toBeNull();
+    expect(verifyEventWorkspaceContainment(foreignAttEvent!, workspaceDir)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: foreignAttPath,
+    });
+    // Even if scope alone were reached, repoPath scope filter also drops it and never shares the attachment.
+    expect(autoShareSession.ingest(foreignAttEvent!)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    expect(autoShareSession.getRecentEventsForGuest(guest.guestId)).toEqual([]);
+    autoShareSession.stop();
+
+    // 2. End-to-end launcher: generic transcript with out-of-workspace attachment sourcePath triggers workspace_drift pause
+    const genericDir = join(workspaceDir, ".peekfeed");
+    const genericPath = writeJsonl(
+      join(genericDir, "stream.jsonl"),
+      now,
+      { id: "g-seed", ts: now - 5_000, kind: "message", role: "assistant", text: "Seed", context: { repoPath: workspaceDir } },
+    );
+
+    // 3. End-to-end launcher: Codex valid turn_context followed by cwd: null pauses share on next agent message
+    const codexDir = join(root, "codex-null-cwd");
+    const codexPath = writeJsonl(
+      join(codexDir, "2026", "12", "06", "rollout-null-cwd.jsonl"),
+      now,
+      { timestamp: now - 12_000, type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+      { timestamp: now - 10_000, type: "turn_context", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+    );
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "empty-claude"),
+        codexSessionsDir: codexDir,
+        genericDirs: [genericDir],
+        includeDefaultAgentDirs: false,
+      },
+    });
+    const started = await launcher.start();
+    try {
+      const client = await bootstrapLauncher(started);
+      const listed = (await (await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: client.getHeaders })).json()) as {
+        sessions: Array<{ agent: string; pin: string }>;
+      };
+      const genericPin = listed.sessions.find((s) => s.agent === "generic")!.pin;
+      const codexPin = listed.sessions.find((s) => s.agent === "codex")!.pin;
+
+      const startShare = async (body: Record<string, unknown>) => {
+        const res = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: client.postHeaders,
+          body: JSON.stringify({ clientRequestId: randomUUID(), ...body }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as { shareId: string; localUrl: string };
+      };
+
+      // 2a. Generic live share pauses on out-of-workspace attachment sourcePath
+      const genericShare = await startShare({
+        target: { kind: "discovered", pin: genericPin },
+        admissionMode: "auto",
+        shareAll: false,
+      });
+      const genericToken = await knockGuest(genericShare.localUrl);
+      appendFileSync(
+        genericPath,
+        JSON.stringify({
+          id: "g-att-drift-live",
+          ts: Date.now() + 2_000,
+          kind: "message",
+          role: "assistant",
+          text: "SHOULD_NOT_PUBLISH_FOREIGN_ATT",
+          context: { repoPath: workspaceDir },
+          attachments: [
+            {
+              id: "att-foreign-live",
+              name: "diagram.png",
+              mimeType: "image/png",
+              kind: "image",
+              sourcePath: foreignAttPath,
+              dataBase64: syntheticB64,
+            },
+          ],
+        }) + "\n",
+        "utf8",
+      );
+      await waitFor(async () => {
+        const st = (await (await fetch(`${started.localUrl}/api/launcher/active`, { headers: client.getHeaders })).json()) as {
+          active: boolean;
+          share?: ActiveShareSummary;
+        };
+        return st.share?.paused === true && st.share?.pauseReason === "workspace_drift";
+      });
+      expect(JSON.stringify(await fetchGuestEvents(genericShare.localUrl, genericToken))).not.toContain("SHOULD_NOT_PUBLISH_FOREIGN_ATT");
+
+      // 3a. Codex live share pauses on turn_context cwd: null followed by agent_message
+      const codexShare = await startShare({
+        target: { kind: "discovered", pin: codexPin },
+        admissionMode: "auto",
+        shareAll: false,
+      });
+      const codexToken = await knockGuest(codexShare.localUrl);
+      appendFileSync(
+        codexPath,
+        [
+          JSON.stringify({ timestamp: Date.now() + 1_000, type: "turn_context", payload: { cwd: null } }),
+          JSON.stringify({
+            timestamp: Date.now() + 2_000,
+            type: "event_msg",
+            payload: { type: "agent_message", message: "SHOULD_NOT_PUBLISH_STALE_CWD" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await waitFor(async () => {
+        const st = (await (await fetch(`${started.localUrl}/api/launcher/active`, { headers: client.getHeaders })).json()) as {
+          active: boolean;
+          share?: ActiveShareSummary;
+        };
+        return st.share?.paused === true && st.share?.pauseReason === "workspace_drift";
+      });
+      expect(JSON.stringify(await fetchGuestEvents(codexShare.localUrl, codexToken))).not.toContain("SHOULD_NOT_PUBLISH_STALE_CWD");
+    } finally {
+      await launcher.close();
     }
   });
 });
