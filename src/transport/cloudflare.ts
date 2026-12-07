@@ -31,6 +31,7 @@ import {
   type StreamTransportAdapter,
   type TransportHandle,
 } from "./types.ts";
+import { redactTunnelDiagnosticOutput } from "./redact.ts";
 
 export { TunnelTerminationError };
 
@@ -2232,6 +2233,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let capturedLogs = "";
+      let capturedLogsTruncated = false;
 
       const onAbort = () => {
         finish(new Error("Cloudflare tunnel startup aborted"));
@@ -2276,6 +2278,9 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
 
       const onChunk = (chunk: Buffer | string) => {
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        if (capturedLogs.length + text.length > 4000) {
+          capturedLogsTruncated = true;
+        }
         capturedLogs = (capturedLogs + text).slice(-4000);
         const found = extractTryCloudflareUrl(text) ?? extractTryCloudflareUrl(capturedLogs);
         if (found) {
@@ -2284,9 +2289,13 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       };
 
       const timer = setTimeout(() => {
+        const redactedLogs = redactTunnelDiagnosticOutput(capturedLogs, {
+          truncated: capturedLogsTruncated,
+        });
+        const outputSuffix = redactedLogs ? ` Output:\n${redactedLogs}` : "";
         finish(
           new Error(
-            `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL. Output:\n${capturedLogs.trim()}`,
+            `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL.${outputSuffix}`,
           ),
         );
       }, timeoutMs);
@@ -2297,9 +2306,13 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         finish(new Error(`Failed to launch cloudflared: ${err.message}`));
       });
       child.once("exit", (code, signal) => {
+        const redactedLogs = redactTunnelDiagnosticOutput(capturedLogs, {
+          truncated: capturedLogsTruncated,
+        });
+        const outputSuffix = redactedLogs ? ` Output:\n${redactedLogs}` : "";
         finish(
           new Error(
-            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}). Output:\n${capturedLogs.trim()}`,
+            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}).${outputSuffix}`,
           ),
         );
       });

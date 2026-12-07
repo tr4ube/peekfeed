@@ -11759,6 +11759,184 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("runShare keeps SIGINT/SIGTERM handlers installed during startup-error cleanup and joins the single-flight cleanup promise", async () => {
+    const runStartupErrorSignalCase = async (signalToEmit: "SIGINT" | "SIGTERM" | null) => {
+      const dir = makeTempDir(`share-startup-cleanup-${signalToEmit ?? "nosig"}`);
+      const baselineSigint = process.listenerCount("SIGINT");
+      const baselineSigterm = process.listenerCount("SIGTERM");
+
+      const tunnelChild = new EventEmitter() as ChildProcess;
+      const tunnelStdout = new PassThrough();
+      const tunnelStderr = new PassThrough();
+      const tunnelPid = 74200 + (signalToEmit === "SIGINT" ? 1 : signalToEmit === "SIGTERM" ? 2 : 3);
+      let tunnelAlive = true;
+      let tunnelExitCode: number | null = null;
+      let termAttempts = 0;
+      let killAttempts = 0;
+
+      let resolveFirstCleanupAttempt!: () => void;
+      const firstCleanupAttemptStarted = new Promise<void>((resolve) => {
+        resolveFirstCleanupAttempt = resolve;
+      });
+      let allowTunnelExit = false;
+
+      Object.defineProperty(tunnelChild, "pid", { value: tunnelPid });
+      Object.defineProperty(tunnelChild, "stdout", { value: tunnelStdout });
+      Object.defineProperty(tunnelChild, "stderr", { value: tunnelStderr });
+      Object.defineProperty(tunnelChild, "exitCode", { get: () => tunnelExitCode });
+      Object.defineProperty(tunnelChild, "signalCode", { get: () => null });
+      tunnelChild.kill = (() => true) as ChildProcess["kill"];
+
+      const exitCodes: number[] = [];
+      let exitCalledWhileTunnelAlive = false;
+      const errorLogs: string[] = [];
+      const savedConsoleError = console.error;
+      const savedConsoleLog = console.log;
+      console.error = (...args: unknown[]) => {
+        errorLogs.push(args.map(String).join(" "));
+      };
+      console.log = () => {};
+
+      let sigintCountDuringCleanup = -1;
+      let sigtermCountDuringCleanup = -1;
+
+      try {
+        const sharePromise = runShare(
+          {
+            demo: true,
+            workspace: dir,
+            "tunnel-cmd": "synthetic-detached-tunnel --port {port}",
+            "no-tui": true,
+            json: true,
+            port: "0",
+          },
+          {
+            commandTunnelOptions: {
+              startupTimeoutMs: 5_000,
+              termGraceMs: 40,
+              killWaitMs: 40,
+              isWindows: false,
+              spawnImpl: (() => {
+                setTimeout(() => {
+                  tunnelStdout.write("https://startup-cleanup-guard.example.test\n");
+                }, 10);
+                return tunnelChild;
+              }) as unknown as typeof spawn,
+              processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+                if (target === -tunnelPid) {
+                  if (!tunnelAlive) {
+                    throw makeErrno("ESRCH", "No such process group");
+                  }
+                  if (signal === 0) {
+                    return true;
+                  }
+                  if (signal === "SIGTERM") {
+                    termAttempts += 1;
+                    if (termAttempts === 1) {
+                      sigintCountDuringCleanup = process.listenerCount("SIGINT");
+                      sigtermCountDuringCleanup = process.listenerCount("SIGTERM");
+                      resolveFirstCleanupAttempt();
+                      // Simulate transient teardown failure so retryTunnelClose must run attempt #2.
+                      throw makeErrno("EPERM", "synthetic transient EPERM during teardown");
+                    }
+                    if (!allowTunnelExit) {
+                      return true;
+                    }
+                  }
+                  if (signal === "SIGKILL") {
+                    killAttempts += 1;
+                  }
+                  if (allowTunnelExit) {
+                    tunnelAlive = false;
+                    tunnelExitCode = 0;
+                    queueMicrotask(() =>
+                      tunnelChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+                    );
+                    return true;
+                  }
+                  return true;
+                }
+                throw makeErrno("ESRCH", "No such process group");
+              }) as typeof process.kill,
+            },
+            publishHostMetadataOptions: {
+              assertCanPublishMetadata: () => {
+                throw new Error("synthetic metadata publication failure after tunnel start");
+              },
+            },
+            tunnelTeardownRetryAttempts: 2,
+            tunnelTeardownRetryDelayMs: 60,
+            exit: (code: number) => {
+              if (tunnelAlive) {
+                exitCalledWhileTunnelAlive = true;
+              }
+              exitCodes.push(code);
+            },
+          },
+        );
+
+        // Wait until startup-error cleanupResources() has actually begun tearing down the tunnel.
+        await firstCleanupAttemptStarted;
+
+        // Signal handlers MUST still be installed while cleanupResources() is in flight!
+        expect(sigintCountDuringCleanup).toBe(baselineSigint + 1);
+        expect(sigtermCountDuringCleanup).toBe(baselineSigterm + 1);
+        expect(process.listenerCount("SIGINT")).toBe(baselineSigint + 1);
+        expect(process.listenerCount("SIGTERM")).toBe(baselineSigterm + 1);
+
+        if (signalToEmit) {
+          // Send the primary signal AND a second signal while cleanup is in flight.
+          process.emit(signalToEmit, signalToEmit);
+          const otherSignal = signalToEmit === "SIGINT" ? "SIGTERM" : "SIGINT";
+          process.emit(otherSignal, otherSignal);
+
+          // Give microtasks/timers a moment: shutdown() must join the active cleanup promise
+          // without exiting early or launching a duplicate concurrent teardown attempt.
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          expect(exitCodes).toEqual([]);
+          expect(termAttempts).toBe(1);
+          expect(tunnelAlive).toBe(true);
+        }
+
+        // Now allow the retry teardown attempt to terminate the detached tunnel cleanly.
+        allowTunnelExit = true;
+
+        if (signalToEmit) {
+          await sharePromise;
+          expect(exitCodes).toEqual([1]);
+          expect(exitCalledWhileTunnelAlive).toBe(false);
+          expect(
+            errorLogs.some((line) =>
+              line.includes("synthetic metadata publication failure after tunnel start"),
+            ),
+          ).toBe(true);
+        } else {
+          await expect(sharePromise).rejects.toThrow(
+            "synthetic metadata publication failure after tunnel start",
+          );
+          expect(exitCodes).toEqual([]);
+        }
+
+        // Detached tunnel must be fully terminated (never orphaned) and cleanup ran once
+        // (1 initial SIGTERM->SIGKILL attempt + 1 retry attempt).
+        expect(tunnelAlive).toBe(false);
+        expect(termAttempts).toBe(2);
+        expect(killAttempts).toBe(1);
+        // Signal handlers MUST be cleaned up only AFTER cleanupResources() settled.
+        expect(process.listenerCount("SIGINT")).toBe(baselineSigint);
+        expect(process.listenerCount("SIGTERM")).toBe(baselineSigterm);
+      } finally {
+        console.error = savedConsoleError;
+        console.log = savedConsoleLog;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    await runStartupErrorSignalCase("SIGINT");
+    await runStartupErrorSignalCase("SIGTERM");
+    await runStartupErrorSignalCase(null);
+  });
 });
 
 describe("SubagentTracker.getTree() cycle safety", () => {

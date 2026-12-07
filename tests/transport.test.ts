@@ -23,6 +23,7 @@ import {
   CloudflareTunnelAdapter,
   CommandTunnelAdapter,
   extractTryCloudflareUrl,
+  redactTunnelDiagnosticOutput,
 } from "../src/transport/index.ts";
 
 function createFakeChild() {
@@ -1723,6 +1724,14 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       "https://relay.example.test?room=abc",
     );
     await runUrlCase(
+      [{ delayMs: 5, text: "Tunnel ready: https://demo.example.test:8443/live\n" }],
+      "https://demo.example.test:8443/live",
+    );
+    await runUrlCase(
+      [{ delayMs: 5, text: "Tunnel ready: https://demo.example.test?route=abc\n" }],
+      "https://demo.example.test?route=abc",
+    );
+    await runUrlCase(
       [{ delayMs: 5, text: "IPv6 ready: [https://[2001:db8::1]:8443/live?v=2]" }],
       "https://[2001:db8::1]:8443/live?v=2",
     );
@@ -1966,5 +1975,265 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
     expect(termMsg).not.toBe(killMsg);
     expect(termMsg).not.toBe(usr1Msg);
     expect(killMsg).not.toBe(usr1Msg);
+  });
+
+  test("tunnel startup failures scrub auth headers, bearer tokens, and signed URL query secrets from thrown errors", async () => {
+    const syntheticBearer = "syn_bearer_tok_9876543210abcdef";
+    const syntheticBasic = "c3luX3VzZXI6c3luX3Bhc3N3b3Jk";
+    const syntheticCookie = "sid=syn_cookie_secret_778899";
+    const syntheticQueryToken = "syn_signed_url_token_abc123xyz";
+    const syntheticAmzSig = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const syntheticAmzCred = "AKIASYNTHETICTEST0001/20261207/us-east-1/s3/aws4_request";
+    const syntheticApiKey = "sk-test-syntheticKeyValue1234567890";
+    const syntheticAnsiBearer = "syn_ansi_bearer_4455667788";
+    const syntheticUserPass = "synUser:synPass999";
+
+    const sensitiveValues = [
+      syntheticBearer,
+      syntheticBasic,
+      "syn_cookie_secret_778899",
+      syntheticQueryToken,
+      syntheticAmzSig,
+      "AKIASYNTHETICTEST0001",
+      syntheticApiKey,
+      syntheticAnsiBearer,
+      "synPass999",
+    ];
+
+    const stdoutLeakPayload = [
+      "provider diagnostic: origin dial refused",
+      `> Authorization: Bearer ${syntheticBearer}`,
+      `> Proxy-Authorization: Basic ${syntheticBasic}`,
+      `> Cookie: ${syntheticCookie}`,
+      `signed download: https://storage.example.test/bundle.tgz?token=${syntheticQueryToken}&X-Amz-Signature=${syntheticAmzSig}&X-Amz-Credential=${syntheticAmzCred}`,
+    ].join("\n") + "\n";
+
+    const stderrLeakPayload = [
+      `\x1b[31mAuthorization:\x1b[0m Bearer ${syntheticAnsiBearer}`,
+      `proxy: https://${syntheticUserPass}@proxy.example.test:8443/connect?token=${syntheticQueryToken}#fragSecret123`,
+      `provider_key=${syntheticApiKey}`,
+    ].join("\n") + "\n";
+
+    const assertRedacted = (message: string) => {
+      for (const secret of sensitiveValues) {
+        expect(message).not.toContain(secret);
+      }
+      expect(message).not.toContain("fragSecret123");
+      expect(message).toContain("provider diagnostic: origin dial refused");
+      expect(message).toContain("[REDACTED:");
+    };
+
+    // 1a. CommandTunnelAdapter (custom urlPattern, so diagnostic signed https:// URLs do not resolve startup): non-zero early exit
+    {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        urlPattern: /https:\/\/[a-z0-9-]+\.live\.example\.test/,
+        startupTimeoutMs: 2_000,
+        isWindows: false,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            stdout.write(stdoutLeakPayload);
+            stderr.write(stderrLeakPayload);
+            exitCode = 1;
+            proc.emit("exit", 1, null);
+          }, 10);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "redact-cmd-exit" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).toContain("Tunnel command exited early (code=1)");
+      assertRedacted(msg);
+    }
+
+    // 1b. CommandTunnelAdapter (default generic URL scanner, no urlPattern): non-zero early exit
+    {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const genericStdout = [
+        "provider diagnostic: origin dial refused",
+        `> Authorization: Bearer ${syntheticBearer}`,
+        `> Proxy-Authorization: Basic ${syntheticBasic}`,
+        `> Cookie: ${syntheticCookie}`,
+        `signed http: http://storage.example.test/bundle.tgz?token=${syntheticQueryToken}&X-Amz-Signature=${syntheticAmzSig}&X-Amz-Credential=${syntheticAmzCred}`,
+      ].join("\n") + "\n";
+      const genericStderr = [
+        `\x1b[31mAuthorization:\x1b[0m Bearer ${syntheticAnsiBearer}`,
+        `proxy: http://${syntheticUserPass}@proxy.example.test:8443/connect?token=${syntheticQueryToken}#fragSecret123`,
+        `provider_key=${syntheticApiKey}`,
+      ].join("\n") + "\n";
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        isWindows: false,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            stdout.write(genericStdout);
+            stderr.write(genericStderr);
+            exitCode = 1;
+            proc.emit("exit", 1, null);
+          }, 10);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "redact-cmd-generic-exit" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).toContain("Tunnel command exited early (code=1)");
+      assertRedacted(msg);
+    }
+
+    // 2. CommandTunnelAdapter: startup timeout
+    {
+      const fake = createFakeChild();
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        urlPattern: /https:\/\/[a-z0-9-]+\.live\.example\.test/,
+        startupTimeoutMs: 80,
+        termGraceMs: 20,
+        killWaitMs: 20,
+        isWindows: false,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            fake.stdout.write(stdoutLeakPayload);
+            fake.stderr.write(stderrLeakPayload);
+          }, 10);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "redact-cmd-timeout" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).toContain("Timed out after 80ms waiting for tunnel URL");
+      assertRedacted(msg);
+    }
+
+    // 3. CloudflareTunnelAdapter: non-zero early exit
+    {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/usr/bin/cloudflared",
+        startupTimeoutMs: 2_000,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            stdout.write(stdoutLeakPayload);
+            stderr.write(stderrLeakPayload);
+            exitCode = 1;
+            proc.emit("exit", 1, null);
+          }, 10);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "redact-cf-exit" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).toContain("cloudflared exited before publishing a URL (code=1");
+      assertRedacted(msg);
+    }
+
+    // 4. CloudflareTunnelAdapter: startup timeout
+    {
+      const fake = createFakeChild();
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/usr/bin/cloudflared",
+        startupTimeoutMs: 80,
+        termGraceMs: 20,
+        killWaitMs: 20,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            fake.stdout.write(stdoutLeakPayload);
+            fake.stderr.write(stderrLeakPayload);
+          }, 10);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "redact-cf-timeout" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).toContain("Timed out after 80ms waiting for Cloudflare Quick Tunnel URL");
+      assertRedacted(msg);
+    }
+
+    // 5. Direct unit assertions for truncated buffers, JSON headers, and relative query strings
+    const truncatedPartial = redactTunnelDiagnosticOutput(
+      "cut_off_secret_tail_only\nERR retry later\n",
+      { truncated: true },
+    );
+    expect(truncatedPartial).not.toContain("cut_off_secret_tail_only");
+    expect(truncatedPartial).toBe("ERR retry later");
+
+    const truncatedSingleLine = redactTunnelDiagnosticOutput("only_a_cut_off_secret_tail", {
+      truncated: true,
+    });
+    expect(truncatedSingleLine).not.toContain("only_a_cut_off_secret_tail");
+    expect(truncatedSingleLine).toBe("[REDACTED:TRUNCATED_OUTPUT]");
+
+    const jsonAndRel = redactTunnelDiagnosticOutput(
+      '{"Authorization":"Bearer syn_json_tok","X-Api-Key":"syn_xkey"}\nGET /upload?X-Amz-Signature=deadbeefcafebabe&token=shorttok HTTP/1.1',
+    );
+    expect(jsonAndRel).not.toContain("syn_json_tok");
+    expect(jsonAndRel).not.toContain("syn_xkey");
+    expect(jsonAndRel).not.toContain("deadbeefcafebabe");
+    expect(jsonAndRel).not.toContain("shorttok");
+    expect(jsonAndRel).toContain("GET /upload?[REDACTED:QUERY] HTTP/1.1");
   });
 });

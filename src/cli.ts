@@ -635,7 +635,9 @@ export async function runShare(
   let stopTui: (() => void) | undefined;
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
   let shuttingDown = false;
+  let startupFailed = false;
   let shutdownPromise: Promise<void> | undefined;
+  let cleanupPromise: Promise<boolean> | undefined;
   let inFlightTunnelStart: Promise<TransportHandle> | undefined;
   let inFlightPublish: Promise<unknown> | undefined;
   const shutdownAbortController = new AbortController();
@@ -658,76 +660,82 @@ export async function runShare(
     }
   };
 
-  const cleanupResources = async (): Promise<boolean> => {
-    let cleanupFailed = false;
-    const reportCleanupError = (label: string, reason: unknown): void => {
-      cleanupFailed = true;
-      const msg = reason instanceof Error ? reason.message : String(reason);
-      console.error(`[peekfeed] ${label} failed: ${sanitizeTerminalText(msg)}`);
-    };
-
-    try {
-      guestSidecar.stopAndTerminate("stream_stopped");
-    } catch (err) {
-      reportCleanupError("guest sidecar stop", err);
+  const cleanupResources = (): Promise<boolean> => {
+    if (cleanupPromise) {
+      return cleanupPromise;
     }
-    try {
-      hostServer.stopAndTerminate("stream_stopped");
-    } catch (err) {
-      reportCleanupError("host server stop", err);
-    }
+    cleanupPromise = (async (): Promise<boolean> => {
+      let cleanupFailed = false;
+      const reportCleanupError = (label: string, reason: unknown): void => {
+        cleanupFailed = true;
+        const msg = reason instanceof Error ? reason.message : String(reason);
+        console.error(`[peekfeed] ${label} failed: ${sanitizeTerminalText(msg)}`);
+      };
 
-    const rawTransportClose = transportHandle
-      ? (() => {
-          const handle = transportHandle!;
-          return () => handle.close();
-        })()
-      : pendingTunnelRetryClose
-        ? (() => {
-            const retryFn = pendingTunnelRetryClose!;
-            pendingTunnelRetryClose = undefined;
-            return retryFn;
-          })()
-        : undefined;
-    const transportCloseFn = rawTransportClose
-      ? () =>
-          retryTunnelClose(rawTransportClose, {
-            maxAttempts: internalDeps?.tunnelTeardownRetryAttempts,
-            retryDelayMs: internalDeps?.tunnelTeardownRetryDelayMs,
-          })
-      : undefined;
-
-    const cleanupTasks: Array<{ label: string; run: () => Promise<unknown> }> = [
-      {
-        label: "host metadata cleanup",
-        run: () => Promise.resolve().then(() => removeHostMetadata?.()),
-      },
-      ...adapterStops.map((stop, idx) => ({
-        label: adapterStops.length === 1 ? "adapter cleanup" : `adapter cleanup #${idx + 1}`,
-        run: () => Promise.resolve().then(() => stop()),
-      })),
-      {
-        label: "tunnel teardown",
-        run: () => Promise.resolve().then(() => transportCloseFn?.()),
-      },
-      {
-        label: "guest sidecar close",
-        run: () => Promise.resolve().then(() => guestSidecar.close()),
-      },
-      {
-        label: "host server close",
-        run: () => Promise.resolve().then(() => hostServer.close()),
-      },
-    ];
-
-    const results = await Promise.allSettled(cleanupTasks.map((task) => task.run()));
-    for (let i = 0; i < results.length; i += 1) {
-      const result = results[i]!;
-      if (result.status === "rejected") {
-        reportCleanupError(cleanupTasks[i]!.label, result.reason);
+      try {
+        guestSidecar.stopAndTerminate("stream_stopped");
+      } catch (err) {
+        reportCleanupError("guest sidecar stop", err);
       }
-    }
-    return cleanupFailed;
+      try {
+        hostServer.stopAndTerminate("stream_stopped");
+      } catch (err) {
+        reportCleanupError("host server stop", err);
+      }
+
+      const rawTransportClose = transportHandle
+        ? (() => {
+            const handle = transportHandle!;
+            return () => handle.close();
+          })()
+        : pendingTunnelRetryClose
+          ? (() => {
+              const retryFn = pendingTunnelRetryClose!;
+              pendingTunnelRetryClose = undefined;
+              return retryFn;
+            })()
+          : undefined;
+      const transportCloseFn = rawTransportClose
+        ? () =>
+            retryTunnelClose(rawTransportClose, {
+              maxAttempts: internalDeps?.tunnelTeardownRetryAttempts,
+              retryDelayMs: internalDeps?.tunnelTeardownRetryDelayMs,
+            })
+        : undefined;
+
+      const cleanupTasks: Array<{ label: string; run: () => Promise<unknown> }> = [
+        {
+          label: "host metadata cleanup",
+          run: () => Promise.resolve().then(() => removeHostMetadata?.()),
+        },
+        ...adapterStops.map((stop, idx) => ({
+          label: adapterStops.length === 1 ? "adapter cleanup" : `adapter cleanup #${idx + 1}`,
+          run: () => Promise.resolve().then(() => stop()),
+        })),
+        {
+          label: "tunnel teardown",
+          run: () => Promise.resolve().then(() => transportCloseFn?.()),
+        },
+        {
+          label: "guest sidecar close",
+          run: () => Promise.resolve().then(() => guestSidecar.close()),
+        },
+        {
+          label: "host server close",
+          run: () => Promise.resolve().then(() => hostServer.close()),
+        },
+      ];
+
+      const results = await Promise.allSettled(cleanupTasks.map((task) => task.run()));
+      for (let i = 0; i < results.length; i += 1) {
+        const result = results[i]!;
+        if (result.status === "rejected") {
+          reportCleanupError(cleanupTasks[i]!.label, result.reason);
+        }
+      }
+      return cleanupFailed;
+    })();
+    return cleanupPromise;
   };
 
   const exitFn = internalDeps?.exit ?? ((code: number) => process.exit(code));
@@ -771,7 +779,7 @@ export async function runShare(
       // or finish post-rename lock release & staging cleanup before removing host.json.
       await inFlightPublish?.catch(() => undefined);
       const cleanupFailed = await cleanupResources();
-      if (cleanupFailed) {
+      if (cleanupFailed || startupFailed) {
         shutdownExitCode = 1;
       }
       process.off("SIGINT", onSignal);
@@ -988,9 +996,25 @@ export async function runShare(
       await shutdownPromise;
       return;
     }
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
-    await cleanupResources();
+    startupFailed = true;
+    // Keep SIGINT/SIGTERM handlers installed until cleanupResources() finishes so a
+    // signal arriving mid-teardown joins the in-flight cleanup instead of terminating
+    // the CLI early and orphaning the detached tunnel process.
+    try {
+      await cleanupResources();
+    } finally {
+      if (!shuttingDown) {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+      }
+    }
+    if (shuttingDown) {
+      console.error(
+        `[peekfeed] Error: ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
+      );
+      await shutdownPromise;
+      return;
+    }
     throw err;
   }
 
