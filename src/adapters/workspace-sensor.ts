@@ -2,18 +2,25 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync,
-  realpathSync, watch as watchFs,
+  realpathSync, statSync, watch as watchFs,
 } from "node:fs";
-import type { FSWatcher, Stats } from "node:fs";
+import type { BigIntStats, FSWatcher, Stats } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { EventContext, RawAgentEvent, RawFileChangeEvent } from "../core/model.ts";
 import { PathSourceBlocklist } from "../security/blocklist.ts";
 import type { BlocklistOptions } from "../security/blocklist.ts";
+import { SourceLostError } from "./jsonl-tailer.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface WorkspaceSensorOptions {
   workspaceDir: string;
+  /** Optional uncanonicalized/configured workspace path (e.g. symlink) that must keep resolving to the pinned root. */
+  configuredWorkspaceDir?: string;
+  /** Optional pinned 64-bit device id of the workspace root directory. */
+  expectedRootDev?: bigint;
+  /** Optional pinned 64-bit inode id of the workspace root directory. */
+  expectedRootIno?: bigint;
   debounceMs?: number;
   reconcileIntervalMs?: number;
   includePaths?: boolean;
@@ -196,6 +203,9 @@ function safeGitConfig(path: string): boolean {
 
 export class WorkspaceSensorAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
+  private readonly configuredRoot: string;
+  private readonly expectedRootDev?: bigint;
+  private readonly expectedRootIno?: bigint;
   private readonly root: string;
   private readonly blocklist: PathSourceBlocklist;
   private readonly debounceMs: number;
@@ -208,6 +218,9 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
   private readonly maxTrackedFiles: number;
 
   constructor(options: WorkspaceSensorOptions) {
+    this.configuredRoot = resolve(options.configuredWorkspaceDir ?? options.workspaceDir);
+    this.expectedRootDev = options.expectedRootDev;
+    this.expectedRootIno = options.expectedRootIno;
     this.root = canonicalDirectory(options.workspaceDir);
     this.blocklist = new PathSourceBlocklist(options.blocklist);
     this.debounceMs = sanitizeNonNegativeInt(options.debounceMs, 250, MAX_TIMER_MS);
@@ -548,6 +561,54 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    let pinnedRootStat: BigIntStats;
+    try {
+      const configuredReal = realpathSync.native(this.configuredRoot);
+      const currentReal = realpathSync.native(this.root);
+      const currentLstat = lstatSync(this.root, { bigint: true });
+      const currentStat = statSync(currentReal, { bigint: true });
+      if (
+        configuredReal !== this.root ||
+        currentReal !== this.root ||
+        currentLstat.isSymbolicLink() ||
+        !currentLstat.isDirectory() ||
+        !currentStat.isDirectory() ||
+        currentLstat.dev !== currentStat.dev ||
+        currentLstat.ino !== currentStat.ino ||
+        (this.expectedRootDev !== undefined && currentStat.dev !== this.expectedRootDev) ||
+        (this.expectedRootIno !== undefined && currentStat.ino !== this.expectedRootIno) ||
+        realpathSync.native(this.configuredRoot) !== this.root
+      ) {
+        throw new SourceLostError("Workspace directory identity changed before live watch started");
+      }
+      pinnedRootStat = currentStat;
+    } catch (error) {
+      if (error instanceof SourceLostError) throw error;
+      throw new SourceLostError("Workspace directory is no longer accessible");
+    }
+
+    const rootMatchesPin = (): boolean => {
+      try {
+        const configuredReal = realpathSync.native(this.configuredRoot);
+        if (configuredReal !== this.root) return false;
+        const currentReal = realpathSync.native(this.root);
+        if (currentReal !== this.root) return false;
+        const currentLstat = lstatSync(this.root, { bigint: true });
+        if (currentLstat.isSymbolicLink() || !currentLstat.isDirectory()) return false;
+        const currentStat = statSync(currentReal, { bigint: true });
+        return (
+          currentStat.isDirectory() &&
+          currentLstat.dev === currentStat.dev &&
+          currentLstat.ino === currentStat.ino &&
+          currentStat.dev === pinnedRootStat.dev &&
+          currentStat.ino === pinnedRootStat.ino &&
+          realpathSync.native(this.configuredRoot) === this.root
+        );
+      } catch {
+        return false;
+      }
+    };
+
     const controller = new AbortController();
     const { signal } = controller;
     const repo = this.gitRepository();
@@ -603,6 +664,37 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     let flushAgain = false;
     let pending: ReturnType<typeof setTimeout> | undefined;
     let watcher: FSWatcher | undefined;
+    let interval: ReturnType<typeof setInterval> | undefined;
+
+    const stopWatch = () => {
+      if (stopped) return;
+      stopped = true;
+      controller.abort();
+      clearTimeout(pending);
+      pending = undefined;
+      if (interval !== undefined) {
+        clearInterval(interval);
+        interval = undefined;
+      }
+      watcher?.close();
+      watcher = undefined;
+    };
+
+    const ensureRootPinned = (): boolean => {
+      if (stopped) return false;
+      if (!rootMatchesPin()) {
+        stopWatch();
+        onError?.(new SourceLostError("Workspace directory identity changed during live watch"));
+        return false;
+      }
+      return true;
+    };
+
+    const emitEvent = (event: RawAgentEvent): boolean => {
+      if (!ensureRootPinned()) return false;
+      onEvent(event);
+      return !stopped;
+    };
 
     const flush = async () => {
       clearTimeout(pending);
@@ -614,17 +706,19 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
       }
       flushing = true;
       try {
+        if (!ensureRootPinned()) return;
         const next = this.scan(files);
+        if (!ensureRootPinned()) return;
         files = next.files;
         if (!this.includePaths) {
-          if (next.changes.size) onEvent(this.activityEvent(next.changes));
+          if (next.changes.size) emitEvent(this.activityEvent(next.changes));
           return;
         }
 
         const currentRepo = this.gitRepository();
         const sameRepo = repo && currentRepo?.gitDir === repo.gitDir && currentRepo.top === repo.top ? repo : undefined;
         const nextGit = sameRepo ? await this.gitState(sameRepo, signal) : {};
-        if (stopped) return;
+        if (!ensureRootPinned()) return;
         const context = nextGit.branch ? { branch: nextGit.branch } : {};
         let milestone: string | undefined;
         if (git.branch && nextGit.branch && git.branch !== nextGit.branch) {
@@ -633,7 +727,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           const subject = (await this.git(sameRepo, [
             "log", "-1", "--format=%s", "--no-show-signature", "--no-notes", nextGit.head, "--",
           ], signal))?.trim();
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           milestone = `Commit ${nextGit.head}${subject ? `: ${subject}` : ""}`;
         }
 
@@ -644,7 +738,7 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           // Check on every flush, even after a path was released: a pop plus a
           // live edit inside one debounce window looks like an ordinary edit.
           const currentStashState = await this.gitStashState(diffRepo, signal);
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           stashChanged = !currentStashState || !lastStashState ||
             currentStashState.stable !== lastStashState.stable;
           if (stashChanged) {
@@ -657,8 +751,9 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
           // Only release a clean path after a stable status check with no new
           // stash that could still restore its pre-existing contents.
           const beforeStatus = await this.gitStashState(diffRepo, signal);
+          if (!ensureRootPinned()) return;
           const status = await this.gitStatus(diffRepo, signal);
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           if (status) {
             let cleanPaths = [...preExistingDirtyPaths].filter((path) =>
               !status.has(path) && preExistingDirtyHashes.has(path)
@@ -669,18 +764,22 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
               const releasable: string[] = [];
               for (const path of cleanPaths) {
                 if (await stashesLeavePathAlone(diffRepo, beforeStatus.entries, [path])) releasable.push(path);
-                if (stopped) return;
+                if (!ensureRootPinned()) return;
               }
               cleanPaths = releasable;
             }
             if (cleanPaths.length && !stashChanged && beforeStatus?.entries.every((entry) => initialStashIds.has(entry)) &&
                 beforeStatus.fingerprint === (await this.gitStashState(diffRepo, signal))?.fingerprint) {
+              if (!ensureRootPinned()) return;
               // A stash round trip can leave identical metadata. Check the
               // worktree and index again before releasing any clean path.
               const hashes = new Map(cleanPaths.map((path) => [path, this.contentHash(path)]));
               const cleanAfterStash = await this.gitStatus(diffRepo, signal);
+              if (!ensureRootPinned()) return;
               const stashAfterCheck = await this.gitStashState(diffRepo, signal);
+              if (!ensureRootPinned()) return;
               const headAfterCheck = (await this.git(diffRepo, ["rev-parse", "--short", "HEAD"], signal))?.trim();
+              if (!ensureRootPinned()) return;
               if (cleanAfterStash && beforeStatus.fingerprint === stashAfterCheck?.fingerprint &&
                   nextGit.head === headAfterCheck) {
                 for (const [path, hash] of hashes) {
@@ -690,25 +789,27 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
                 }
               }
             }
-            if (stopped) return;
+            if (!ensureRootPinned()) return;
           } else {
             diffRepo = undefined;
           }
         }
         if (nextGit.branch || nextGit.head) git = nextGit;
         if (milestone) {
-          onEvent({
+          if (!emitEvent({
             id: randomUUID(),
             ts: Date.now(),
             kind: "tool_call",
             toolName: "git",
             summary: milestone,
             context,
-          });
+          })) {
+            return;
+          }
         }
         const diffQueue: [string, ChangeType][] = [];
         for (const [path, changeType] of next.changes) {
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           let diff: Pick<RawFileChangeEvent, "diffSummary" | "diffPatch"> = {};
           if (preExistingDirtyPaths.has(path) || (diffRepo && protectRestoredContent(path))) {
             diff = { diffSummary: PRE_EXISTING_DIRTY_SUMMARY };
@@ -719,19 +820,19 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
             }
             diff = { diffSummary: "modified (batch diff cap reached)" };
           }
-          onEvent(this.fileEvent(path, changeType, context, diff));
+          if (!emitEvent(this.fileEvent(path, changeType, context, diff))) return;
         }
         if (!diffRepo) return;
         for (const [path, changeType] of diffQueue) {
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           let diff = !protectRestoredContent(path) && this.canDiff(path)
             ? await this.diff(diffRepo, path, signal)
             : {};
-          if (stopped) return;
+          if (!ensureRootPinned()) return;
           if (preExistingDirtyHashes.size) {
             // A stash change while the diff ran may have mixed restored WIP into it.
             const afterDiff = await this.gitStashState(diffRepo, signal);
-            if (stopped) return;
+            if (!ensureRootPinned()) return;
             if (!afterDiff || !lastStashState || afterDiff.stable !== lastStashState.stable) {
               for (const hashed of preExistingDirtyHashes.keys()) preExistingDirtyPaths.add(hashed);
               // A stash change or read failure mid-diff invalidates release candidates.
@@ -740,9 +841,11 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
               diff = { diffSummary: PRE_EXISTING_DIRTY_SUMMARY };
             }
           }
-          onEvent(this.fileEvent(path, changeType, context, preExistingDirtyPaths.has(path) || protectRestoredContent(path)
+          if (!emitEvent(this.fileEvent(path, changeType, context, preExistingDirtyPaths.has(path) || protectRestoredContent(path)
             ? { diffSummary: PRE_EXISTING_DIRTY_SUMMARY }
-            : diff));
+            : diff))) {
+            return;
+          }
         }
         // Keep release candidates protected through this batch.
         for (const [path, hash] of cleanHashes) {
@@ -781,14 +884,12 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
       // Recursive watching is optional on some platforms and filesystems.
     }
 
-    const interval = setInterval(flush, this.reconcileIntervalMs);
-    return () => {
-      if (stopped) return;
-      stopped = true;
-      controller.abort();
-      clearTimeout(pending);
-      clearInterval(interval);
-      watcher?.close();
-    };
+    if (!rootMatchesPin()) {
+      stopWatch();
+      throw new SourceLostError("Workspace directory identity changed during live watch startup");
+    }
+
+    interval = setInterval(flush, this.reconcileIntervalMs);
+    return stopWatch;
   }
 }
