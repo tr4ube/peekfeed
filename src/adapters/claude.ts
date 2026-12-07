@@ -3,6 +3,11 @@ import { basename, join } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import {
+  parseRecordTimestamp,
+  stampParsedTimestamp,
+  type ParseLineOptions,
+} from "./timestamp.ts";
 
 export interface ClaudeAdapterOptions {
   /**
@@ -170,19 +175,6 @@ function pickScrubbedString(obj: Record<string, unknown> | undefined, keys: stri
   return undefined;
 }
 
-function parseTimestamp(value: string | number | undefined, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return fallback;
-}
-
 function extractTextFromContent(
   content: string | ClaudeContentBlock[] | undefined,
 ): string {
@@ -267,7 +259,7 @@ export class ClaudeSessionParser {
   >();
   private lineSeq = 0;
 
-  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+  parseLine(rawLine: string, fallbackOrOptions?: number | ParseLineOptions): RawAgentEvent[] {
     let parsed: ClaudeRawLine;
     try {
       parsed = JSON.parse(rawLine) as ClaudeRawLine;
@@ -278,9 +270,13 @@ export class ClaudeSessionParser {
       return [];
     }
 
+    const parsedTs = parseRecordTimestamp(parsed.timestamp, fallbackOrOptions);
+    return stampParsedTimestamp(this.parseRecord(parsed, parsedTs.ts), parsedTs);
+  }
+
+  private parseRecord(parsed: ClaudeRawLine, ts: number): RawAgentEvent[] {
     this.lineSeq += 1;
     const baseId = parsed.uuid ?? `claude-${this.lineSeq}`;
-    const ts = parseTimestamp(parsed.timestamp, fallbackTs);
     const context: EventContext = {
       repoPath: parsed.cwd,
       branch: parsed.gitBranch,
@@ -629,7 +625,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       if (!trimmed) {
         continue;
       }
-      events.push(...parser.parseLine(trimmed));
+      events.push(...parser.parseLine(trimmed, { timestampPolicy: "history" }));
     }
     return events;
   }

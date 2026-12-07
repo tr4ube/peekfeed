@@ -2,6 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
+import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
+import { CodexCliAdapter } from "../src/adapters/codex.ts";
 import {
   ATTACHMENTS_OVERFLOW_OFFENDING_PATH,
   createWorkspaceDriftGuard,
@@ -13474,6 +13477,403 @@ parentPort.on("message", (m) => {
     } finally {
       psOps!.shutdown();
     }
+  });
+});
+
+describe("scope repoPath/sourcePath mismatch and adapter historical timestamp hardening", () => {
+  test("in-scope sourcePath cannot admit chat from an out-of-scope repoPath (including with workspaceRoot)", () => {
+    const ws = createFixtureDir();
+    const allowedRepo = join(ws, "app");
+    const otherRepo = join(ws, "other-repo");
+    mkdirSync(allowedRepo, { recursive: true });
+    mkdirSync(otherRepo, { recursive: true });
+    const inScopeTranscript = join(allowedRepo, "session.jsonl");
+    writeFileSync(inScopeTranscript, "");
+
+    const absScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: allowedRepo },
+    };
+    const relScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "app" },
+    };
+
+    const outOfScopeAbsEvent: RawAgentEvent = {
+      id: "msg-out-repo-in-source-abs",
+      ts: 1_000,
+      kind: "message",
+      role: "assistant",
+      text: "Synthetic chat from other-repo",
+      context: {
+        repoPath: otherRepo,
+        sourcePath: inScopeTranscript,
+      },
+    };
+    const outOfScopeRelEvent: RawAgentEvent = {
+      id: "msg-out-repo-in-source-rel",
+      ts: 1_001,
+      kind: "message",
+      role: "assistant",
+      text: "Synthetic chat from relative other-repo",
+      context: {
+        repoPath: "other-repo",
+        sourcePath: inScopeTranscript,
+      },
+    };
+    const inScopeBothEvent: RawAgentEvent = {
+      id: "msg-both-in-scope",
+      ts: 1_002,
+      kind: "message",
+      role: "assistant",
+      text: "Synthetic chat inside app",
+      context: {
+        repoPath: allowedRepo,
+        sourcePath: inScopeTranscript,
+      },
+    };
+
+    expect(evaluateScope(outOfScopeAbsEvent, absScope, { workspaceRoot: ws })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+    expect(evaluateScope(outOfScopeRelEvent, relScope, { workspaceRoot: ws })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+    expect(evaluateScope(inScopeBothEvent, absScope, { workspaceRoot: ws })).toEqual({
+      allowed: true,
+    });
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      scope: absScope,
+      workspaceRoot: ws,
+      clock: () => 2_000,
+    });
+    expect(session.ingest(outOfScopeAbsEvent)).toEqual({
+      status: "dropped",
+      reason: "repo_mismatch",
+    });
+    expect(sliceEventsForScope([outOfScopeAbsEvent, inScopeBothEvent], absScope, { workspaceRoot: ws })).toEqual([
+      inScopeBothEvent,
+    ]);
+    expect(session.ingest(inScopeBothEvent).status).toBe("emitted");
+  });
+
+  test("ClaudeCodeAdapter.readHistory never fabricates Date.now() for omitted or malformed timestamps", async () => {
+    const dir = createFixtureDir();
+    const sessionFile = join(dir, "claude-history-ts.jsonl");
+    const sinceTs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const beforeTs = Date.UTC(2026, 5, 1, 11, 0, 0);
+    const afterTs = Date.UTC(2026, 5, 1, 13, 0, 0);
+    const displayClock = Date.UTC(2026, 5, 1, 14, 0, 0);
+
+    const lines = [
+      JSON.stringify({
+        type: "assistant",
+        uuid: "c-before",
+        timestamp: new Date(beforeTs).toISOString(),
+        message: { role: "assistant", content: "before cutoff" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "c-after",
+        timestamp: new Date(afterTs).toISOString(),
+        message: { role: "assistant", content: "after cutoff" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "c-omitted",
+        message: { role: "assistant", content: "omitted timestamp" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "c-bad-str",
+        timestamp: "not-a-timestamp",
+        message: { role: "assistant", content: "bad string timestamp" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "c-bad-empty",
+        timestamp: "",
+        message: { role: "assistant", content: "empty string timestamp" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "c-bad-null",
+        timestamp: null,
+        message: { role: "assistant", content: "null timestamp" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "c-bad-oor",
+        timestamp: 1e20,
+        message: { role: "assistant", content: "out of range timestamp" },
+      }),
+    ];
+    writeFileSync(sessionFile, `${lines.join("\n")}\n`, "utf8");
+
+    const adapter = new ClaudeCodeAdapter({ projectsDir: dir });
+    const desc = ClaudeCodeAdapter.descriptorForFile(sessionFile);
+    const history = await adapter.readHistory(desc);
+    expect(history.map((e) => e.id)).toEqual([
+      "c-before:asst",
+      "c-after:asst",
+      "c-omitted:asst",
+      "c-bad-str:asst",
+      "c-bad-empty:asst",
+      "c-bad-null:asst",
+      "c-bad-oor:asst",
+    ]);
+
+    const omittedEv = history[2]!;
+    expect(Number.isNaN(omittedEv.ts)).toBe(true);
+    expect(omittedEv.tsOmitted).toBe(true);
+    for (const badEv of history.slice(3)) {
+      expect(Number.isNaN(badEv.ts)).toBe(true);
+      expect(badEv.tsOmitted).toBeUndefined();
+    }
+
+    // Time-based cutoff (from_now): only c-after is admitted; omitted and all malformed are rejected.
+    const fromNowSession = new SharedStreamSession({
+      publisher: { kind: "claude", sessionId: desc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+      clock: () => displayClock,
+    });
+    const fromNowResults = history.map((ev) => fromNowSession.ingest(ev));
+    expect(fromNowResults[0]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowResults[1]?.status).toBe("emitted");
+    expect(fromNowResults[2]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    for (const badRes of fromNowResults.slice(3)) {
+      expect(badRes).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    }
+    expect(fromNowSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["c-after:asst"]);
+
+    const fromNowBatchSession = new SharedStreamSession({
+      publisher: { kind: "claude", sessionId: desc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+      clock: () => displayClock,
+    });
+    fromNowBatchSession.ingestBatch(history);
+    expect(fromNowBatchSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["c-after:asst"]);
+
+    // Unrestricted cutoff (all): valid + omitted pass (with clock display ts); explicitly malformed still drop.
+    const allSession = new SharedStreamSession({
+      publisher: { kind: "claude", sessionId: desc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => displayClock,
+    });
+    allSession.ingestBatch(history);
+    const allEvents = allSession.getHostPreviewEvents();
+    expect(allEvents.map((e) => e.id)).toEqual(["c-before:asst", "c-after:asst", "c-omitted:asst"]);
+    expect(allEvents[2]!.ts).toBe(displayClock);
+    expect("tsOmitted" in allEvents[2]!).toBe(false);
+  });
+
+  test("CodexCliAdapter.readHistory never fabricates Date.now() for omitted or malformed timestamps", async () => {
+    const dir = createFixtureDir();
+    const rolloutFile = join(dir, "rollout-history-ts.jsonl");
+    const sinceTs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const beforeTs = Date.UTC(2026, 5, 1, 11, 0, 0);
+    const afterTs = Date.UTC(2026, 5, 1, 13, 0, 0);
+    const displayClock = Date.UTC(2026, 5, 1, 14, 0, 0);
+
+    const lines = [
+      JSON.stringify({
+        type: "session_meta",
+        timestamp: new Date(beforeTs).toISOString(),
+        payload: { cwd: dir },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(beforeTs).toISOString(),
+        payload: { type: "agent_message", message: "before cutoff" },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(afterTs).toISOString(),
+        payload: { type: "agent_message", message: "after cutoff" },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "agent_message", message: "omitted timestamp" },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "not-a-timestamp",
+        payload: { type: "agent_message", message: "bad string timestamp" },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "",
+        payload: { type: "agent_message", message: "empty string timestamp" },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: null,
+        payload: { type: "agent_message", message: "null timestamp" },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: 1e20,
+        payload: { type: "agent_message", message: "out of range timestamp" },
+      }),
+    ];
+    // Omit trailing newline on the final record to exercise both readHistory parseLine branches.
+    writeFileSync(rolloutFile, lines.join("\n"), "utf8");
+
+    const adapter = new CodexCliAdapter({ sessionsDir: dir, pollIntervalMs: 25 });
+    const desc = CodexCliAdapter.descriptorForFile(rolloutFile);
+    const history = await adapter.readHistory(desc);
+    expect(history).toHaveLength(7);
+
+    const omittedEv = history[2]!;
+    expect(Number.isNaN(omittedEv.ts)).toBe(true);
+    expect(omittedEv.tsOmitted).toBe(true);
+    for (const badEv of history.slice(3)) {
+      expect(Number.isNaN(badEv.ts)).toBe(true);
+      expect(badEv.tsOmitted).toBeUndefined();
+    }
+
+    // Time-based cutoff (from_now): only after-cutoff event is admitted.
+    const fromNowSession = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: desc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+      clock: () => displayClock,
+    });
+    const fromNowResults = history.map((ev) => fromNowSession.ingest(ev));
+    expect(fromNowResults[0]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowResults[1]?.status).toBe("emitted");
+    expect(fromNowResults[2]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    for (const badRes of fromNowResults.slice(3)) {
+      expect(badRes).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    }
+    expect(fromNowSession.getHostPreviewEvents().map((e) => e.payload.text)).toEqual(["after cutoff"]);
+
+    // Unrestricted cutoff (all): valid + omitted pass; explicitly malformed still drop.
+    const allSession = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: desc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => displayClock,
+    });
+    allSession.ingestBatch(history);
+    const allEvents = allSession.getHostPreviewEvents();
+    expect(allEvents.map((e) => e.payload.text)).toEqual([
+      "before cutoff",
+      "after cutoff",
+      "omitted timestamp",
+    ]);
+    expect(allEvents[2]!.ts).toBe(displayClock);
+    expect("tsOmitted" in allEvents[2]!).toBe(false);
+  });
+
+  test("AntigravityTranscriptAdapter.readHistory never fabricates Date.now() for omitted or malformed timestamps", async () => {
+    const dir = createFixtureDir();
+    const transcriptFile = join(dir, "agy-history-ts.jsonl");
+    const sinceTs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const beforeTs = Date.UTC(2026, 5, 1, 11, 0, 0);
+    const afterTs = Date.UTC(2026, 5, 1, 13, 0, 0);
+    const displayClock = Date.UTC(2026, 5, 1, 14, 0, 0);
+
+    const lines = [
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: new Date(beforeTs).toISOString(),
+        content: "before cutoff",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        created_at: new Date(afterTs).toISOString(),
+        content: "after cutoff",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 3,
+        content: "omitted timestamp",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 4,
+        created_at: "not-a-timestamp",
+        content: "bad string timestamp",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 5,
+        created_at: "",
+        content: "empty string timestamp",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 6,
+        created_at: null,
+        content: "null timestamp",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 7,
+        created_at: 1e20,
+        content: "out of range timestamp",
+      }),
+    ];
+    writeFileSync(transcriptFile, `${lines.join("\n")}\n`, "utf8");
+
+    const adapter = new AntigravityTranscriptAdapter({ brainDir: dir });
+    const desc = AntigravityTranscriptAdapter.descriptorForFile(transcriptFile);
+    const history = await adapter.readHistory(desc);
+    expect(history.map((e) => e.id)).toEqual([
+      "agy-1-assistant",
+      "agy-2-assistant",
+      "agy-3-assistant",
+      "agy-4-assistant",
+      "agy-5-assistant",
+      "agy-6-assistant",
+      "agy-7-assistant",
+    ]);
+
+    const omittedEv = history[2]!;
+    expect(Number.isNaN(omittedEv.ts)).toBe(true);
+    expect(omittedEv.tsOmitted).toBe(true);
+    for (const badEv of history.slice(3)) {
+      expect(Number.isNaN(badEv.ts)).toBe(true);
+      expect(badEv.tsOmitted).toBeUndefined();
+    }
+
+    // Time-based cutoff (from_now): only agy-2-assistant passes; omitted and all malformed are rejected.
+    const fromNowSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: desc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+      clock: () => displayClock,
+    });
+    const fromNowResults = history.map((ev) => fromNowSession.ingest(ev));
+    expect(fromNowResults[0]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowResults[1]?.status).toBe("emitted");
+    expect(fromNowResults[2]).toEqual({ status: "dropped", reason: "before_cutoff" });
+    for (const badRes of fromNowResults.slice(3)) {
+      expect(badRes).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    }
+    expect(fromNowSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["agy-2-assistant"]);
+
+    // Unrestricted cutoff (all): valid + omitted pass; explicitly malformed still drop.
+    const allSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: desc.sessionId },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => displayClock,
+    });
+    allSession.ingestBatch(history);
+    const allEvents = allSession.getHostPreviewEvents();
+    expect(allEvents.map((e) => e.id)).toEqual([
+      "agy-1-assistant",
+      "agy-2-assistant",
+      "agy-3-assistant",
+    ]);
+    expect(allEvents[2]!.ts).toBe(displayClock);
+    expect("tsOmitted" in allEvents[2]!).toBe(false);
   });
 });
 

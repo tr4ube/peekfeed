@@ -1446,8 +1446,9 @@ interface ContextPathEntry {
 
 /**
  * Session-level context paths, used only for events without explicit file targets.
- * When `sourcePath` is present, its resolved location (anchored against `repoPath` if relative)
- * must pass scope containment; fall back to `repoPath` alone only when no `sourcePath` is supplied.
+ * Every declared `repoPath` and `sourcePath` (anchored against `repoPath` if relative)
+ * must independently pass scope containment so an in-scope `sourcePath` can never admit
+ * an out-of-scope `repoPath` (and vice versa).
  * Returns `null` when `context` or any defined `repoPath` / `sourcePath` is malformed (fail closed).
  */
 function collectContextPaths(event: RawAgentEvent): ContextPathEntry[] | null {
@@ -1458,20 +1459,22 @@ function collectContextPaths(event: RawAgentEvent): ContextPathEntry[] | null {
   if (!isRecord(rawContext)) {
     return null;
   }
+  const entries: ContextPathEntry[] = [];
   let repoPath: string | undefined;
   if (rawContext.repoPath !== undefined) {
     if (typeof rawContext.repoPath !== "string" || rawContext.repoPath === "") {
       return null;
     }
     repoPath = rawContext.repoPath;
+    entries.push({ path: repoPath });
   }
   if (rawContext.sourcePath !== undefined) {
     if (typeof rawContext.sourcePath !== "string" || rawContext.sourcePath === "") {
       return null;
     }
-    return [{ path: rawContext.sourcePath, relativeTo: repoPath }];
+    entries.push({ path: rawContext.sourcePath, relativeTo: repoPath });
   }
-  return repoPath !== undefined ? [{ path: repoPath }] : [];
+  return entries;
 }
 
 export function evaluateScope(

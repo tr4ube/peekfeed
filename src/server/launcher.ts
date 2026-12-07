@@ -414,23 +414,35 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
-function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAgentEvent[] {
+function createRecordParser(
+  agent: DiscoveredAgentKind,
+  options?: { history?: boolean },
+): (line: string) => RawAgentEvent[] {
+  const history = options?.history === true;
   if (agent === "claude") {
     const parser = new ClaudeSessionParser();
-    return (line: string) => parser.parseLine(line);
+    return history
+      ? (line: string) => parser.parseLine(line, { timestampPolicy: "history" })
+      : (line: string) => parser.parseLine(line);
   }
   if (agent === "codex") {
     const parser = new CodexSessionParser();
-    return (line: string) => parser.parseLine(line);
+    return history
+      ? (line: string) => parser.parseLine(line, { timestampPolicy: "history" })
+      : (line: string) => parser.parseLine(line);
   }
   if (agent === "antigravity") {
     const parser = new AntigravitySessionParser();
-    return (line: string) => parser.parseLine(line);
+    return history
+      ? (line: string) => parser.parseLine(line, { timestampPolicy: "history" })
+      : (line: string) => parser.parseLine(line);
   }
   let seq = 0;
   return (line: string) => {
     seq += 1;
-    const ev = parseGenericEventLine(line, seq);
+    const ev = history
+      ? parseGenericEventLine(line, seq, Number.NaN)
+      : parseGenericEventLine(line, seq);
     return ev ? [ev] : [];
   };
 }
@@ -1300,7 +1312,7 @@ export class PeekfeedLauncherServer {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
             initialOffset = bytesRead;
-            const parseLine = createRecordParser(discovered.agent);
+            const parseLine = createRecordParser(discovered.agent, { history: true });
             let ingested = 0;
             for (const rawLine of raw.split(/\r?\n/)) {
               const trimmed = rawLine.trim();
@@ -1550,7 +1562,7 @@ export class PeekfeedLauncherServer {
       workspaceAliases: opened.workspaceAliases,
       workspaceIdentity: { dev: opened.wsDev, ino: opened.wsIno },
     });
-    const parseLine = createRecordParser(candidate.session.agent);
+    const parseLine = createRecordParser(candidate.session.agent, { history: true });
     let safeEventCount = 0;
     try {
       for (const rawLine of raw.split(/\r?\n/)) {

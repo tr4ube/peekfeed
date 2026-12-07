@@ -552,5 +552,105 @@ describe("scope & cutoff evaluation", () => {
         ),
       ).toEqual({ allowed: true });
     });
+
+    test("in-scope context.sourcePath cannot admit an out-of-scope context.repoPath", () => {
+      const absScope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "/work/app" },
+      };
+      const relScope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "app" },
+      };
+      const deny = { allowed: false, reason: "repo_mismatch" };
+
+      // Absolute in-scope sourcePath MUST NOT override an explicitly out-of-scope repoPath.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-out-repo-abs-source",
+            ts: 1,
+            kind: "message",
+            role: "assistant",
+            text: "Chat from out-of-scope repo with in-scope transcript path",
+            context: {
+              repoPath: "/work/other-repo",
+              sourcePath: "/work/app/transcript.jsonl",
+            },
+          },
+          absScope,
+        ),
+      ).toEqual(deny);
+
+      // Relative sourcePath climbing from an out-of-scope repoPath into the allowed dir MUST be rejected.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-out-repo-rel-climb-source",
+            ts: 2,
+            kind: "goal_update",
+            goal: "Goal from out-of-scope repo",
+            context: {
+              repoPath: "/work/other-repo",
+              sourcePath: "../app/transcript.jsonl",
+            },
+          },
+          absScope,
+        ),
+      ).toEqual(deny);
+
+      // Same mismatch direction with relative scope and relative repoPath.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-out-rel-repo-in-rel-source",
+            ts: 3,
+            kind: "message",
+            role: "user",
+            text: "Relative out-of-scope repoPath with relative sourcePath climbing into app",
+            context: {
+              repoPath: "other",
+              sourcePath: "../app/notes.txt",
+            },
+          },
+          relScope,
+        ),
+      ).toEqual(deny);
+
+      // Positive controls: both paths in-scope or sourcePath-only in-scope remain allowed.
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-both-in-scope",
+            ts: 4,
+            kind: "message",
+            role: "assistant",
+            text: "Both repoPath and sourcePath inside /work/app",
+            context: {
+              repoPath: "/work/app",
+              sourcePath: "/work/app/transcript.jsonl",
+            },
+          },
+          absScope,
+        ),
+      ).toEqual({ allowed: true });
+      expect(
+        evaluateScope(
+          {
+            id: "ctx-abs-source-only",
+            ts: 5,
+            kind: "message",
+            role: "assistant",
+            text: "Only in-scope absolute sourcePath",
+            context: {
+              sourcePath: "/work/app/transcript.jsonl",
+            },
+          },
+          absScope,
+        ),
+      ).toEqual({ allowed: true });
+    });
   });
 });

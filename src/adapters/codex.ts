@@ -4,6 +4,11 @@ import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer, SourceLostError } from "./jsonl-tailer.ts";
+import {
+  parseRecordTimestamp,
+  stampParsedTimestamp,
+  type ParseLineOptions,
+} from "./timestamp.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -18,19 +23,6 @@ interface CodexRolloutLine {
   timestamp?: string | number;
   type?: string;
   payload?: Record<string, unknown>;
-}
-
-function parseTs(value: string | number | undefined, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return fallback;
 }
 
 function extractCodexContentText(content: unknown): string {
@@ -504,7 +496,7 @@ export class CodexSessionParser {
     ];
   }
 
-  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+  parseLine(rawLine: string, fallbackOrOptions?: number | ParseLineOptions): RawAgentEvent[] {
     let record: CodexRolloutLine;
     try {
       record = JSON.parse(rawLine) as CodexRolloutLine;
@@ -515,9 +507,13 @@ export class CodexSessionParser {
       return [];
     }
 
+    const parsedTs = parseRecordTimestamp(record.timestamp, fallbackOrOptions);
+    return stampParsedTimestamp(this.parseRecord(record, parsedTs.ts), parsedTs);
+  }
+
+  private parseRecord(record: CodexRolloutLine, ts: number): RawAgentEvent[] {
     this.seq += 1;
     const id = `codex-${this.seq}`;
-    const ts = parseTs(record.timestamp, fallbackTs);
     const payload =
       record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
         ? record.payload
@@ -837,7 +833,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
       const trimmed = fullBuffer.subarray(cursor, lineEnd).toString("utf8").trim();
       if (trimmed) {
-        events.push(...parser.parseLine(trimmed));
+        events.push(...parser.parseLine(trimmed, { timestampPolicy: "history" }));
       }
       cursor = nlIdx + 1;
       nlIdx = fullBuffer.indexOf(0x0a, cursor);
@@ -855,7 +851,7 @@ export class CodexCliAdapter implements PublisherAdapter {
           isValidJson = false;
         }
         if (isValidJson) {
-          events.push(...parser.parseLine(trimmed));
+          events.push(...parser.parseLine(trimmed, { timestampPolicy: "history" }));
         } else {
           // Leave offset at the start of an incomplete trailing line so watch() parses it once finished.
           handoffOffset = cursor;
