@@ -5,6 +5,7 @@ import {
   handleMcpJsonRpcRequest,
   MAX_MCP_STDIO_IN_FLIGHT_REQUESTS,
   MAX_MCP_STDIO_REQUEST_BYTES,
+  MIN_MCP_STDIO_RESPONSE_FRAME_BYTES,
   serveJsonRpcOverStdio,
   serveMcpOverStdio,
   type ReadOnlyStreamClient,
@@ -1009,6 +1010,258 @@ describe("MCP JSON-RPC hardening: async output errors, fallback error IDs, and E
       jsonrpc: "2.0",
       id: null,
       error: { code: -32603, message: "Internal error" },
+    });
+  });
+
+  for (const [label, startServer] of [
+    [
+      "serveMcpOverStdio",
+      (i: PassThrough, o: Writable, opts?: StdioJsonRpcServerOptions) =>
+        serveMcpOverStdio(client, i, o, opts),
+    ],
+    [
+      "servePublisherMcpOverStdio",
+      (i: PassThrough, o: Writable, opts?: StdioJsonRpcServerOptions) =>
+        servePublisherMcpOverStdio({ env: {} }, i, o, opts),
+    ],
+  ] as const) {
+    test(`${label} explicit handle.close() retains output error listener until an in-flight write fails and then detaches cleanly`, async () => {
+      const input = new PassThrough();
+      let writeCalls = 0;
+      const pendingWriteCallbacks: Array<(err?: Error | null) => void> = [];
+
+      const failingOutput = new Writable({
+        highWaterMark: 1,
+        write(_chunk, _enc, cb) {
+          pendingWriteCallbacks.push(cb);
+        },
+      });
+      const origWrite = failingOutput.write.bind(failingOutput);
+      failingOutput.write = ((...args: Parameters<Writable["write"]>) => {
+        writeCalls += 1;
+        return origWrite(...args);
+      }) as Writable["write"];
+
+      const handle = startServer(input, failingOutput);
+      input.write(
+        '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' +
+          '{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
+      );
+      await waitUntil(() => pendingWriteCallbacks.length === 1);
+      // Allow the second response to queue behind backpressure.
+      await waitTick(25);
+      expect(writeCalls).toBe(1);
+      expect(failingOutput.listenerCount("drain")).toBe(1);
+      expect(failingOutput.listenerCount("error")).toBe(1);
+
+      // Explicitly close BEFORE the in-flight write settles.
+      handle.close();
+
+      // Input listeners and drain listener detach immediately, while error listener stays attached
+      // because an in-flight write can still emit 'error'.
+      expect(input.listenerCount("data")).toBe(0);
+      expect(input.listenerCount("end")).toBe(0);
+      expect(failingOutput.listenerCount("drain")).toBe(0);
+      expect(failingOutput.listenerCount("error")).toBe(1);
+
+      // Trigger the delayed write failure; must NOT throw an uncaught 'error' event and must
+      // detach the remaining output listeners cleanly once the error fires.
+      pendingWriteCallbacks.shift()!(new Error("synthetic delayed close-race EPIPE"));
+
+      await waitUntil(
+        () =>
+          failingOutput.listenerCount("error") === 0 &&
+          failingOutput.listenerCount("close") === 0 &&
+          failingOutput.listenerCount("drain") === 0,
+      );
+      expect(writeCalls).toBe(1);
+    });
+
+    test(`${label} explicit handle.close() detaches retained output error listener once an in-flight write succeeds`, async () => {
+      const input = new PassThrough();
+      const pendingWriteCallbacks: Array<(err?: Error | null) => void> = [];
+
+      const slowOutput = new Writable({
+        highWaterMark: 1,
+        write(_chunk, _enc, cb) {
+          pendingWriteCallbacks.push(cb);
+        },
+      });
+
+      const handle = startServer(input, slowOutput);
+      input.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+      await waitUntil(() => pendingWriteCallbacks.length === 1);
+
+      handle.close();
+      expect(input.listenerCount("data")).toBe(0);
+      expect(input.listenerCount("end")).toBe(0);
+      expect(slowOutput.listenerCount("drain")).toBe(0);
+      expect(slowOutput.listenerCount("error")).toBe(1);
+
+      // Once the in-flight write completes successfully, retained lifecycle listeners detach.
+      pendingWriteCallbacks.shift()!(null);
+      await waitUntil(
+        () =>
+          slowOutput.listenerCount("error") === 0 &&
+          slowOutput.listenerCount("close") === 0 &&
+          slowOutput.listenerCount("drain") === 0,
+      );
+    });
+
+    test(`${label} rejects too-small or invalid maxResponseFrameBytes explicitly`, () => {
+      const invalidCaps = [
+        32,
+        0,
+        -1,
+        MIN_MCP_STDIO_RESPONSE_FRAME_BYTES - 1,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        MIN_MCP_STDIO_RESPONSE_FRAME_BYTES + 0.5,
+      ];
+      for (const cap of invalidCaps) {
+        const input = new PassThrough();
+        const output = new PassThrough();
+        expect(() => startServer(input, output, { maxResponseFrameBytes: cap })).toThrow(RangeError);
+        expect(input.listenerCount("data")).toBe(0);
+        expect(output.listenerCount("error")).toBe(0);
+      }
+    });
+
+    test(`${label} enforces maxResponseFrameBytes at minimum cap across parse error, oversized request, fallback, and normal responses`, async () => {
+      const input = new PassThrough();
+      const rawFrames: string[] = [];
+      const output = new Writable({
+        write(chunk, _enc, cb) {
+          rawFrames.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+          cb();
+        },
+      });
+
+      const cap = MIN_MCP_STDIO_RESPONSE_FRAME_BYTES;
+      const handle = startServer(input, output, {
+        maxLineBytes: 256,
+        maxResponseFrameBytes: cap,
+      });
+      try {
+        // 1. Parse error (-32700)
+        input.write("{bad json\n");
+        // 2. Oversized request (-32600)
+        input.write(`${"a".repeat(300)}\n`);
+        // 3. Oversized normal response whose small ID still fits in -32603 fallback
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" })}\n`);
+        // 4. Oversized normal response whose huge ID exceeds cap -> null-ID -32603 fallback
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: "z".repeat(80), method: "tools/list" })}\n`,
+        );
+        // 5. Normal compact response that fits within cap
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 8, method: "ping" })}\n`);
+        input.end();
+
+        await waitUntil(() => rawFrames.join("").split("\n").filter(Boolean).length === 5);
+      } finally {
+        handle.close();
+      }
+
+      const frames = rawFrames
+        .join("")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => `${line}\n`);
+      expect(frames).toHaveLength(5);
+      for (const frame of frames) {
+        expect(Buffer.byteLength(frame, "utf8")).toBeLessThanOrEqual(cap);
+      }
+
+      const parsed = frames.map((frame) => JSON.parse(frame) as Record<string, unknown>);
+      expect(parsed).toContainEqual({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      });
+      expect(parsed).toContainEqual({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Request frame exceeded 256 byte limit" },
+      });
+      expect(parsed).toContainEqual({
+        jsonrpc: "2.0",
+        id: 7,
+        error: { code: -32603, message: "Internal error" },
+      });
+      expect(parsed).toContainEqual({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32603, message: "Internal error" },
+      });
+      expect(parsed).toContainEqual({
+        jsonrpc: "2.0",
+        id: 8,
+        result: {},
+      });
+    });
+  }
+
+  test("serveJsonRpcOverStdio rejects too-small maxResponseFrameBytes and enforces exact frame cap including newline", async () => {
+    expect(() =>
+      serveJsonRpcOverStdio(
+        async () => null,
+        new PassThrough(),
+        new PassThrough(),
+        { maxResponseFrameBytes: 32 },
+      ),
+    ).toThrow(RangeError);
+
+    const input = new PassThrough();
+    const rawFrames: string[] = [];
+    const output = new Writable({
+      write(chunk, _enc, cb) {
+        rawFrames.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+        cb();
+      },
+    });
+
+    const cap = MIN_MCP_STDIO_RESPONSE_FRAME_BYTES;
+    serveJsonRpcOverStdio(
+      async (req) => {
+        if (req.id === "exact") {
+          // Craft a response whose JSON + '\n' is strictly > cap (exact cap + 1 byte) to verify
+          // the newline byte is accounted for in maxResponseFrameBytes.
+          const base = JSON.stringify({ jsonrpc: "2.0", id: "exact", result: { p: "" } });
+          const padLen = cap - Buffer.byteLength(base, "utf8");
+          return { jsonrpc: "2.0", id: "exact", result: { p: "x".repeat(padLen) } };
+        }
+        return { jsonrpc: "2.0", id: req.id ?? null, result: {} };
+      },
+      input,
+      output,
+      { maxResponseFrameBytes: cap, maxLineBytes: Number.MAX_SAFE_INTEGER },
+    );
+
+    input.write('{"jsonrpc":"2.0","id":"exact","method":"ping"}\n');
+    input.write('{"jsonrpc":"2.0","id":"ok","method":"ping"}\n');
+    input.end();
+
+    await waitUntil(() => rawFrames.join("").split("\n").filter(Boolean).length === 2);
+
+    const frames = rawFrames
+      .join("")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => `${line}\n`);
+    expect(frames).toHaveLength(2);
+    for (const frame of frames) {
+      expect(Buffer.byteLength(frame, "utf8")).toBeLessThanOrEqual(cap);
+    }
+    const parsed = frames.map((frame) => JSON.parse(frame) as Record<string, unknown>);
+    expect(parsed).toContainEqual({
+      jsonrpc: "2.0",
+      id: "exact",
+      error: { code: -32603, message: "Internal error" },
+    });
+    expect(parsed).toContainEqual({
+      jsonrpc: "2.0",
+      id: "ok",
+      result: {},
     });
   });
 });

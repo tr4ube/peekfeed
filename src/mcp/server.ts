@@ -110,6 +110,42 @@ export const MAX_MCP_TOOL_OUTPUT_BYTES = 2 * 1024 * 1024;
 export const MAX_MCP_STDIO_REQUEST_BYTES = 256 * 1024;
 export const MAX_MCP_STDIO_IN_FLIGHT_REQUESTS = 16;
 const MAX_MCP_STDIO_FRAME_BYTES = MAX_MCP_TOOL_OUTPUT_BYTES * 3 + 64 * 1024;
+
+const CANONICAL_PARSE_ERROR_RESPONSE: JsonRpcResponse = {
+  jsonrpc: "2.0",
+  id: null,
+  error: { code: -32700, message: "Parse error" },
+};
+
+const CANONICAL_INTERNAL_ERROR_RESPONSE: JsonRpcResponse = {
+  jsonrpc: "2.0",
+  id: null,
+  error: { code: -32603, message: "Internal error" },
+};
+
+function buildOversizedRequestErrorResponse(limit: number): JsonRpcResponse {
+  return {
+    jsonrpc: "2.0",
+    id: null,
+    error: {
+      code: -32600,
+      message: `Request frame exceeded ${limit} byte limit`,
+    },
+  };
+}
+
+/**
+ * Smallest accepted `maxResponseFrameBytes` value: guaranteed to fit every canonical null-ID
+ * protocol error frame (including its trailing newline) for any valid `maxLineBytes`.
+ */
+export const MIN_MCP_STDIO_RESPONSE_FRAME_BYTES = Math.max(
+  Buffer.byteLength(`${JSON.stringify(CANONICAL_PARSE_ERROR_RESPONSE)}\n`, "utf8"),
+  Buffer.byteLength(`${JSON.stringify(CANONICAL_INTERNAL_ERROR_RESPONSE)}\n`, "utf8"),
+  Buffer.byteLength(
+    `${JSON.stringify(buildOversizedRequestErrorResponse(Number.MAX_SAFE_INTEGER))}\n`,
+    "utf8",
+  ),
+);
 const MAX_RECENT_EVENTS_LIMIT = 200;
 const MAX_SEARCH_EVENTS = 200;
 const MAX_DIFF_FILES = 500;
@@ -1729,6 +1765,13 @@ function extractValidatedJsonRpcId(
   return null;
 }
 
+function serializeBoundedResponseFrame(
+  resp: JsonRpcResponse,
+  maxResponseFrameBytes: number,
+): string {
+  return `${serializeBoundedCompactJson(resp, maxResponseFrameBytes - 1)}\n`;
+}
+
 function buildFallbackInternalErrorFrame(
   id: string | number | null,
   maxResponseFrameBytes: number,
@@ -1740,17 +1783,12 @@ function buildFallbackInternalErrorFrame(
       error: { code: -32603, message: "Internal error" },
     };
     try {
-      return `${serializeBoundedCompactJson(withIdResp, maxResponseFrameBytes)}\n`;
+      return serializeBoundedResponseFrame(withIdResp, maxResponseFrameBytes);
     } catch {
       // Fall back to id: null if even the error response with the request id exceeds the frame cap.
     }
   }
-  const fallbackResp: JsonRpcResponse = {
-    jsonrpc: "2.0",
-    id: null,
-    error: { code: -32603, message: "Internal error" },
-  };
-  return `${JSON.stringify(fallbackResp)}\n`;
+  return serializeBoundedResponseFrame(CANONICAL_INTERNAL_ERROR_RESPONSE, maxResponseFrameBytes);
 }
 
 /**
@@ -1769,12 +1807,19 @@ export function serveJsonRpcOverStdio(
     options.maxLineBytes > 0
       ? options.maxLineBytes
       : MAX_MCP_STDIO_REQUEST_BYTES;
-  const maxResponseFrameBytes =
-    typeof options.maxResponseFrameBytes === "number" &&
-    Number.isSafeInteger(options.maxResponseFrameBytes) &&
-    options.maxResponseFrameBytes > 0
-      ? options.maxResponseFrameBytes
-      : MAX_MCP_STDIO_FRAME_BYTES;
+  let maxResponseFrameBytes = MAX_MCP_STDIO_FRAME_BYTES;
+  if (options.maxResponseFrameBytes !== undefined) {
+    if (
+      typeof options.maxResponseFrameBytes !== "number" ||
+      !Number.isSafeInteger(options.maxResponseFrameBytes) ||
+      options.maxResponseFrameBytes < MIN_MCP_STDIO_RESPONSE_FRAME_BYTES
+    ) {
+      throw new RangeError(
+        `maxResponseFrameBytes must be a safe integer >= ${MIN_MCP_STDIO_RESPONSE_FRAME_BYTES}`,
+      );
+    }
+    maxResponseFrameBytes = options.maxResponseFrameBytes;
+  }
   const maxInFlight =
     typeof options.maxInFlightRequests === "number" &&
     Number.isSafeInteger(options.maxInFlightRequests) &&
@@ -1788,6 +1833,7 @@ export function serveJsonRpcOverStdio(
   let inFlight = 0;
   let waitingForDrain = false;
   let unflushedWrites = 0;
+  let awaitingOutputError = false;
   let inWriteCall = false;
   const pendingWrites: string[] = [];
 
@@ -1804,24 +1850,43 @@ export function serveJsonRpcOverStdio(
     }
   };
 
-  const close = () => {
-    if (closed) {
-      return;
-    }
-    closed = true;
+  const detachOutputDrain = () => {
     waitingForDrain = false;
-    unflushedWrites = 0;
-    pendingWrites.length = 0;
     if (typeof output.off === "function") {
       output.off("drain", onDrain);
+    } else if (typeof output.removeListener === "function") {
+      output.removeListener("drain", onDrain);
+    }
+  };
+
+  const detachOutputLifecycleListeners = () => {
+    if (typeof output.off === "function") {
       output.off("close", onOutputClose);
       output.off("error", onOutputError);
     } else if (typeof output.removeListener === "function") {
-      output.removeListener("drain", onDrain);
       output.removeListener("close", onOutputClose);
       output.removeListener("error", onOutputError);
     }
+  };
+
+  const maybeDetachOutputLifecycleListeners = () => {
+    if (closed && unflushedWrites === 0 && !awaitingOutputError) {
+      detachOutputLifecycleListeners();
+    }
+  };
+
+  const close = () => {
+    if (closed) {
+      maybeDetachOutputLifecycleListeners();
+      return;
+    }
+    closed = true;
+    pendingWrites.length = 0;
+    detachOutputDrain();
     reader?.close();
+    // Retain onOutputError/onOutputClose while in-flight writes can still emit an async error;
+    // detach them as soon as unflushedWrites reaches 0 cleanly or onOutputError/onOutputClose fires.
+    maybeDetachOutputLifecycleListeners();
   };
 
   const maybeCloseOnEofComplete = () => {
@@ -1832,18 +1897,23 @@ export function serveJsonRpcOverStdio(
       inFlight === 0 &&
       pendingWrites.length === 0 &&
       !waitingForDrain &&
-      unflushedWrites === 0
+      unflushedWrites === 0 &&
+      !awaitingOutputError
     ) {
       close();
     }
   };
 
   const onOutputClose = () => {
+    awaitingOutputError = false;
     close();
+    detachOutputLifecycleListeners();
   };
 
   const onOutputError = () => {
+    awaitingOutputError = false;
     close();
+    detachOutputLifecycleListeners();
   };
 
   const writeRawFrame = (frame: string) => {
@@ -1864,14 +1934,20 @@ export function serveJsonRpcOverStdio(
           unflushedWrites = Math.max(0, unflushedWrites - 1);
           if (err) {
             // If output was cleanly destroyed before this write, no error event will follow;
-            // otherwise defer close() to onOutputError so removing the error listener never leaves
-            // the stream's error event uncaught.
-            if (
-              (output as { destroyed?: boolean }).destroyed &&
-              !(output as { errored?: unknown }).errored
-            ) {
+            // otherwise retain onOutputError until the stream's error event fires so removing
+            // the error listener never leaves an uncaught error event.
+            const destroyedCleanly =
+              Boolean((output as { destroyed?: boolean }).destroyed) &&
+              !(output as { errored?: unknown }).errored;
+            if (destroyedCleanly) {
               close();
+            } else {
+              awaitingOutputError = true;
             }
+            return;
+          }
+          if (closed) {
+            maybeDetachOutputLifecycleListeners();
             return;
           }
           maybeCloseOnEofComplete();
@@ -1890,7 +1966,7 @@ export function serveJsonRpcOverStdio(
         unflushedWrites = Math.max(0, unflushedWrites - 1);
       }
       pendingWrites.length = 0;
-      waitingForDrain = false;
+      detachOutputDrain();
       if ((output as { destroyed?: boolean }).destroyed) {
         close();
       }
@@ -1945,15 +2021,8 @@ export function serveJsonRpcOverStdio(
       maybeCloseOnEofComplete();
     },
     onOversizedLine: (limit) => {
-      const errResp: JsonRpcResponse = {
-        jsonrpc: "2.0",
-        id: null,
-        error: {
-          code: -32600,
-          message: `Request frame exceeded ${limit} byte limit`,
-        },
-      };
-      enqueueWrite(`${JSON.stringify(errResp)}\n`);
+      const errResp = buildOversizedRequestErrorResponse(limit);
+      enqueueWrite(serializeBoundedResponseFrame(errResp, maxResponseFrameBytes));
     },
     onLine: (line) => {
       const trimmed = line.trim();
@@ -1964,12 +2033,9 @@ export function serveJsonRpcOverStdio(
       try {
         req = JSON.parse(trimmed) as JsonRpcRequest;
       } catch {
-        const errResp: JsonRpcResponse = {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: "Parse error" },
-        };
-        enqueueWrite(`${JSON.stringify(errResp)}\n`);
+        enqueueWrite(
+          serializeBoundedResponseFrame(CANONICAL_PARSE_ERROR_RESPONSE, maxResponseFrameBytes),
+        );
         return;
       }
 
@@ -1981,7 +2047,7 @@ export function serveJsonRpcOverStdio(
         try {
           resp = await handleRequest(req);
           if (resp && !closed) {
-            enqueueWrite(`${serializeBoundedCompactJson(resp, maxResponseFrameBytes)}\n`);
+            enqueueWrite(serializeBoundedResponseFrame(resp, maxResponseFrameBytes));
           }
         } catch {
           const isValidNotification =

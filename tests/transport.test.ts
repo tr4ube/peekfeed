@@ -1003,6 +1003,139 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
     },
   );
 
+  posixTest(
+    "POSIX supervisor monitors parent-control pipe concurrently and terminates long-running tunnel promptly when parent dies via SIGKILL",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "peekfeed-parent-sigkill-"));
+      const wrapperPidFile = join(dir, "wrapper.pid");
+      const childPidFile = join(dir, "child.pid");
+      const pgidFile = join(dir, "pgid.txt");
+      const commandModulePath = resolve(import.meta.dir, "../src/transport/command.ts");
+      let parentProc: ChildProcess | undefined;
+      let wrapperPid = 0;
+      let childPid = 0;
+      let pgid = 0;
+
+      const groupAlive = (targetPgid: number): boolean => {
+        try {
+          process.kill(-targetPgid, 0);
+          return true;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+        }
+      };
+
+      try {
+        // Spawn a separate parent process that starts a long-running tunnel (including a
+        // SIGTERM-ignoring grandchild) and then gets SIGKILL'd abruptly without calling close().
+        const parentScript = `
+          const { CommandTunnelAdapter } = await import(process.argv[1]);
+          const wrapperPidFile = process.argv[2];
+          const childPidFile = process.argv[3];
+          const pgidFile = process.argv[4];
+          const adapter = new CommandTunnelAdapter({
+            commandTemplate: \`trap '' TERM; sleep 30 & echo $! > '\${childPidFile}'; echo $$ > '\${wrapperPidFile}'; ps -o pgid= -p $$ > '\${pgidFile}'; echo https://parent-kill.example.test; wait\`,
+            startupTimeoutMs: 5000,
+          });
+          const handle = await adapter.start({ localPort: 4173, streamId: "s-parent-sigkill" });
+          process.stdout.write("READY:" + handle.publicUrl + "\\n");
+          setInterval(() => {}, 10_000);
+        `;
+
+        parentProc = nodeSpawn(
+          process.execPath,
+          ["--no-env-file", "-e", parentScript, commandModulePath, wrapperPidFile, childPidFile, pgidFile],
+          {
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+
+        let parentOut = "";
+        let parentErr = "";
+        parentProc.stdout?.on("data", (chunk: Buffer | string) => {
+          parentOut += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        });
+        parentProc.stderr?.on("data", (chunk: Buffer | string) => {
+          parentErr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        });
+
+        const ready = await waitFor(
+          () =>
+            parentOut.includes("READY:https://parent-kill.example.test") ||
+            parentProc!.exitCode !== null ||
+            parentProc!.signalCode !== null,
+          5000,
+        );
+        expect(ready).toBe(true);
+        expect(parentOut).toContain("READY:https://parent-kill.example.test");
+        expect(parentErr).toBe("");
+
+        wrapperPid = readPid(wrapperPidFile);
+        childPid = readPid(childPidFile);
+        pgid = readPid(pgidFile);
+        expect(parentProc.pid).toBeGreaterThan(0);
+        expect(wrapperPid).toBeGreaterThan(0);
+        expect(childPid).toBeGreaterThan(0);
+        expect(pgid).toBeGreaterThan(0);
+        expect(pgid).not.toBe(wrapperPid);
+
+        // Confirm the parent, detached supervisor PGID, wrapper, and long-running child are all alive.
+        expect(pidAlive(parentProc.pid!)).toBe(true);
+        expect(pidAlive(wrapperPid)).toBe(true);
+        expect(pidAlive(childPid)).toBe(true);
+        expect(groupAlive(pgid)).toBe(true);
+
+        // Abruptly kill the parent process with SIGKILL (no JS cleanup or close() can run).
+        const parentExited = new Promise<void>((resolveExit) => {
+          if (parentProc!.exitCode !== null || parentProc!.signalCode !== null) {
+            resolveExit();
+            return;
+          }
+          parentProc!.once("exit", () => resolveExit());
+        });
+        process.kill(parentProc.pid!, "SIGKILL");
+        await parentExited;
+
+        // The supervisor must observe parent-control pipe EOF concurrently while the tunnel is
+        // still running and terminate the entire owned process group promptly (no orphan helpers).
+        expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
+        expect(await waitFor(() => !pidAlive(wrapperPid), 3000)).toBe(true);
+        expect(await waitFor(() => !groupAlive(pgid), 3000)).toBe(true);
+        expect(pidAlive(pgid)).toBe(false);
+      } finally {
+        if (parentProc?.pid && pidAlive(parentProc.pid)) {
+          try {
+            process.kill(parentProc.pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        if (childPid && pidAlive(childPid)) {
+          try {
+            process.kill(childPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        if (wrapperPid && pidAlive(wrapperPid)) {
+          try {
+            process.kill(wrapperPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        if (pgid && groupAlive(pgid)) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("POSIX terminate() fails closed without destructive signals when group leader already exited before teardown", async () => {
     const { proc } = createFakePosixChild(4242, true);
     const signals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];

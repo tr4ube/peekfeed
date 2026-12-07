@@ -1804,22 +1804,34 @@ const PINNED_IDLE_GRACE_MS = 50;
  * Spawned with `detached: true` so its PID === PGID === SID. It launches the user shell command
  * inside the same process group, closes its own stdout/stderr and fd 4 (descendant sentinel pipe)
  * so EOF reflects the inner command and its descendants, ignores SIGTERM after forking so PGID
- * remains pinned across graceful shutdown, reports the inner shell's exit code on fd 3, and then
- * blocks on stdin (fd 0) until teardown sends SIGKILL to `-pgid` (or the parent dies and closes
- * stdin). This prevents the kernel from ever reusing the PGID between inner-shell/descendant exit
- * and a delayed `close()`.
+ * remains pinned across graceful shutdown, and spawns a concurrent parent-control pipe watcher
+ * (with stdin duplicated via fd 5 to avoid POSIX non-interactive background `</dev/null`).
+ *
+ * - If the parent dies unexpectedly (`SIGKILL` / crash) while the tunnel is running, fd 0 hits
+ *   EOF immediately and the watcher terminates the owned process group (`SIGTERM`, brief grace,
+ *   then `SIGKILL` to `0`) so the tunnel cannot stay public and no orphan helpers remain.
+ * - While the parent stays alive, the supervisor reports the inner shell's exit code on fd 3 and
+ *   waits on the watcher so the PGID stays pinned until teardown sends `SIGKILL` to `-pgid`.
  */
 const POSIX_SUPERVISOR_SCRIPT = [
   'trap ":" TERM',
   '"/bin/sh" -c "$1" </dev/null 3>&- &',
   "cmd_pid=$!",
-  "exec >/dev/null 2>&1 4>&-",
+  "exec 5<&0 </dev/null >/dev/null 2>&1 4>&-",
   'trap "" TERM',
+  "(",
+  "  while IFS= read -r _; do :; done",
+  "  kill -TERM 0 2>/dev/null || true",
+  "  sleep 0.2 2>/dev/null || sleep 1 2>/dev/null || true",
+  "  kill -KILL 0 2>/dev/null || true",
+  ") <&5 3>&- 5<&- &",
+  "watcher_pid=$!",
+  "exec 5<&-",
   'wait "$cmd_pid"',
   "code=$?",
   'printf "%s\\n" "$code" >&3 2>/dev/null || true',
   "exec 3>&-",
-  "while IFS= read -r _; do :; done",
+  'wait "$watcher_pid" 2>/dev/null || true',
   'exit "$code"',
 ].join("\n");
 
