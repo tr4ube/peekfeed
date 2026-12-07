@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
 import {
-  chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -436,9 +438,40 @@ describe("consents.ts hardening", () => {
       expect(viaReal.message).toMatch(/agent config/i);
     }
 
-    // Outside agent config dirs still works.
+    // Case 3: An agent config directory itself is a symlink to an external target directory.
+    const agentTargetsRoot = join(root, "external-agent-targets");
+    const agentAliasRoot = join(root, "external-agent-aliases");
+    mkdirSync(agentTargetsRoot, { recursive: true });
+    mkdirSync(agentAliasRoot, { recursive: true });
+    for (const agentDir of [".claude", ".codex", ".gemini", ".antigravity", ".t3"]) {
+      const target = join(agentTargetsRoot, agentDir.slice(1));
+      const alias = join(agentAliasRoot, agentDir.slice(1));
+      mkdirSync(target, { recursive: true });
+      symlinkSync(target, join(realHome, agentDir), "dir");
+      symlinkSync(target, alias, "dir");
+
+      for (const homeValue of [realHome, linkHome]) {
+        for (const candidate of [target, join(target, "peekfeed"), join(alias, "peekfeed")]) {
+          const res = probe(homeValue, candidate);
+          expect(res.ok).toBe(false);
+          expect(res.message).toMatch(/agent config/i);
+        }
+      }
+    }
+
+    // Dangling symlinked agent dir target is also rejected before creation.
+    const danglingHome = join(root, "dangling-home");
+    const futureClaude = join(root, "future-claude-target");
+    mkdirSync(danglingHome, { recursive: true });
+    symlinkSync(futureClaude, join(danglingHome, ".claude"), "dir");
+    const viaDanglingTarget = probe(danglingHome, join(futureClaude, "peekfeed"));
+    expect(viaDanglingTarget.ok).toBe(false);
+    expect(viaDanglingTarget.message).toMatch(/agent config/i);
+
+    // Outside agent config dirs (including sibling names near symlink targets) still works.
     expect(probe(realHome, join(realHome, ".config", "peekfeed"))).toEqual({ ok: true, count: 0 });
     expect(probe(linkHome, join(realHome, ".config", "peekfeed"))).toEqual({ ok: true, count: 0 });
+    expect(probe(realHome, join(agentTargetsRoot, "claude-unrelated", "peekfeed"))).toEqual({ ok: true, count: 0 });
   });
 
   test("validates agent at runtime in grant() and cleans up all duplicate entries for a realpath", () => {
@@ -501,6 +534,13 @@ describe("consents.ts hardening", () => {
       { id: "neg-ino", agent: "antigravity", realpath: brain, dev, ino: -1, grantedAt: 1 },
       { id: "unsafe-dev", agent: "antigravity", realpath: brain, dev: Number.MAX_SAFE_INTEGER + 2, ino, grantedAt: 1 },
       { id: "float-ino", agent: "antigravity", realpath: brain, dev, ino: 1.5, grantedAt: 1 },
+      { id: "empty-str-dev", agent: "antigravity", realpath: brain, dev: "", ino, grantedAt: 1 },
+      { id: "leading-zero-ino", agent: "antigravity", realpath: brain, dev, ino: "01", grantedAt: 1 },
+      { id: "neg-str-ino", agent: "antigravity", realpath: brain, dev, ino: "-1", grantedAt: 1 },
+      { id: "padded-str-dev", agent: "antigravity", realpath: brain, dev: " 123", ino, grantedAt: 1 },
+      { id: "hex-str-ino", agent: "antigravity", realpath: brain, dev, ino: "0x10", grantedAt: 1 },
+      { id: "sci-str-ino", agent: "antigravity", realpath: brain, dev, ino: "1e20", grantedAt: 1 },
+      { id: "huge-str-ino", agent: "antigravity", realpath: brain, dev, ino: "9".repeat(40), grantedAt: 1 },
     ];
 
     for (const [index, entry] of invalidEntries.entries()) {
@@ -516,5 +556,125 @@ describe("consents.ts hardening", () => {
     writeConsentStoreFile(oversizedConfigDir, oversizedPayload);
     const oversizedStore = new DirectoryConsentStore({ configDir: oversizedConfigDir });
     expect(() => oversizedStore.list()).toThrow(/exceeds maximum size/i);
+  });
+
+  test("enforces the 1 MiB limit in persist() without corrupting existing grants", () => {
+    const root = fixture();
+    const configDir = join(root, "config", "peekfeed");
+    const brainA = join(root, "brain-a");
+    const brainB = join(root, "brain-b-日本語-overflow");
+    mkdirSync(brainA);
+    mkdirSync(brainB);
+
+    const store = new DirectoryConsentStore({ configDir });
+    const grantA = store.grant("antigravity", brainA);
+
+    // Seed valid grants just under the 1 MiB UTF-8 byte boundary so adding grantB crosses 1 MiB.
+    const seeded: DirectoryConsent[] = [grantA];
+    const maxBytes = 1024 * 1024;
+    const fillerDir = join(root, "p".repeat(180));
+    let currentBytes = Buffer.byteLength(JSON.stringify(seeded) + "\n", "utf8");
+    let index = 0;
+    while (true) {
+      const candidate: DirectoryConsent = {
+        id: `seed-${String(index).padStart(6, "0")}`,
+        agent: "antigravity",
+        realpath: `${fillerDir}-${String(index).padStart(6, "0")}`,
+        dev: 1,
+        ino: index + 1,
+        grantedAt: 1_700_000_000_000 + index,
+      };
+      const entryBytes = 1 + Buffer.byteLength(JSON.stringify(candidate), "utf8");
+      if (currentBytes + entryBytes > maxBytes - 500) break;
+      seeded.push(candidate);
+      currentBytes += entryBytes;
+      index++;
+    }
+
+    // Add one final padded grant so the serialized store sits exactly 20 bytes below 1 MiB
+    // regardless of the host TMPDIR path length.
+    const padBase: DirectoryConsent = {
+      id: "seed-pad",
+      agent: "antigravity",
+      realpath: join(root, "pad-"),
+      dev: 1,
+      ino: index + 1,
+      grantedAt: 1_700_000_000_000 + index,
+    };
+    const padLen = maxBytes - 20 - Buffer.byteLength(JSON.stringify([...seeded, padBase]) + "\n", "utf8");
+    expect(padLen).toBeGreaterThan(0);
+    seeded.push({ ...padBase, realpath: join(root, `pad-${"x".repeat(padLen)}`) });
+
+    const beforeBytes = Buffer.from(JSON.stringify(seeded) + "\n", "utf8");
+    expect(beforeBytes.byteLength).toBe(maxBytes - 20);
+    const storeFile = writeConsentStoreFile(configDir, beforeBytes.toString("utf8"));
+
+    expect(store.list()).toEqual(seeded);
+    expect(store.hasValidConsent("antigravity", brainA)).toBe(true);
+
+    // Adding brainB would cross the 1 MiB limit -> must throw and leave existing store untouched.
+    expect(() => store.grant("antigravity", brainB)).toThrow(/exceeds maximum size/i);
+    expect(readFileSync(storeFile)).toEqual(beforeBytes);
+    expect(store.list()).toEqual(seeded);
+    expect(store.hasValidConsent("antigravity", brainA)).toBe(true);
+    expect(store.hasValidConsent("antigravity", brainB)).toBe(false);
+
+    // Existing grants remain cleanly revocable.
+    expect(store.revoke(grantA.id)).toEqual(grantA);
+    expect(store.hasValidConsent("antigravity", brainA)).toBe(false);
+    expect(store.list()).toEqual(seeded.slice(1));
+  });
+
+  test("persists and validates 64-bit dev/ino identities above Number.MAX_SAFE_INTEGER without precision loss", () => {
+    const root = fixture();
+    const configDir = join(root, "config", "peekfeed");
+    const brain = join(root, "brain-64bit");
+    mkdirSync(brain);
+
+    const largeDev = BigInt(Number.MAX_SAFE_INTEGER) + 10n; // 9007199254741001n
+    const largeInoA = BigInt(Number.MAX_SAFE_INTEGER) + 2n; // 9007199254740993n
+    const largeInoB = BigInt(Number.MAX_SAFE_INTEGER) + 1n; // 9007199254740992n (collides with A in float64)
+    let currentIno = largeInoA;
+
+    const realLstat = fs.lstatSync;
+    const spy = spyOn(fs, "lstatSync").mockImplementation((path, options) => {
+      const stat = realLstat(path, options as Parameters<typeof realLstat>[1]);
+      if (typeof path === "string" && path === brain && options && typeof options === "object" && "bigint" in options && options.bigint && stat) {
+        stat.dev = largeDev;
+        stat.ino = currentIno;
+      }
+      return stat;
+    });
+
+    try {
+      const store = new DirectoryConsentStore({ configDir });
+      const grant = store.grant("antigravity", brain);
+      expect(grant.dev).toBe(largeDev.toString());
+      expect(grant.ino).toBe(largeInoA.toString());
+
+      // Round-tripping through disk passes schema validation and preserves exact 64-bit identity.
+      expect(new DirectoryConsentStore({ configDir }).list()).toEqual([grant]);
+      expect(store.hasValidConsent("antigravity", brain)).toBe(true);
+
+      // Re-granting the same directory deduplicates cleanly.
+      expect(store.grant("antigravity", brain)).toEqual(grant);
+
+      // Adjacent 64-bit inode that would collide as a JS float64 number is detected as drifted.
+      currentIno = largeInoB;
+      expect(store.hasValidConsent("antigravity", brain)).toBe(false);
+
+      // Re-granting under the new 64-bit inode replaces the stale grant cleanly.
+      const replacement = store.grant("antigravity", brain);
+      expect(replacement.id).not.toBe(grant.id);
+      expect(replacement.ino).toBe(largeInoB.toString());
+      expect(store.list()).toEqual([replacement]);
+      expect(store.hasValidConsent("antigravity", brain)).toBe(true);
+
+      // Revocation works normally.
+      expect(store.revoke(replacement.id)).toEqual(replacement);
+      expect(store.list()).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
