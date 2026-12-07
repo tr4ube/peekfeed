@@ -6746,4 +6746,289 @@ describe("Astra security & correctness regression hardening", () => {
       reason: "invalid_timestamp",
     });
   });
+
+  test("44. blocklist command scanner treats POSIX LF and CRLF backslash-newline continuations as token continuations", () => {
+    const ws = createFixtureDir();
+    mkdirSync(join(ws, "private dir"), { recursive: true });
+    mkdirSync(join(ws, "src"), { recursive: true });
+    writeFileSync(join(ws, ".env"), "DUMMY_SECRET=synthetic_cont_token\n", "utf8");
+    writeFileSync(join(ws, "private dir", "note.txt"), "synthetic private note\n", "utf8");
+    writeFileSync(join(ws, "src", "readme.md"), "# readme\n", "utf8");
+
+    const extraDenyPatterns = ["private dir/**"];
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns,
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns },
+    });
+
+    const blockedCommands = [
+      "cat .en\\\nv",
+      "cat .en\\\r\nv",
+      "cat .\\\ne\\\r\nn\\\nv",
+      "cat \\\n.env",
+      'cat "path/.en\\\nv"',
+      'cat "path/.en\\\r\nv"',
+      'cat "private\\\n dir/note.txt"',
+      'cat ".en"\\\n"v"',
+      "cat '.en'\\\n'v'",
+      "cat '.en'\\\r\n'v'",
+      'cat .en\\\n"v"',
+      'cat ".en"\\\nv',
+      "reader --input=.en\\\nv",
+      'reader --input="path/.en\\\r\nv"',
+      "cat private\\\n\\ dir/note.txt",
+      "cat foo\\\\\n.env",
+    ];
+
+    for (const [idx, cmd] of blockedCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd), `continuation blocked: ${JSON.stringify(cmd)}`).toBe(true);
+      const ev: RawAgentEvent = {
+        id: `cmd-cont-blocked-${idx}`,
+        ts: 3_000 + idx,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Read file with line continuation",
+        command: cmd,
+      };
+      expect(
+        pipeline.project(ev, idx + 1, DEFAULT_DISCLOSURE_CONFIG),
+        `pipeline drop: ${JSON.stringify(cmd)}`,
+      ).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    const benignCommands = [
+      "cat src/re\\\nadme.md",
+      'cat "src/re\\\r\nadme.md"',
+      "echo foo\\\\\nbar",
+    ];
+    for (const [idx, cmd] of benignCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd), `continuation allowed: ${JSON.stringify(cmd)}`).toBe(false);
+      const ev: RawAgentEvent = {
+        id: `cmd-cont-ok-${idx}`,
+        ts: 4_000 + idx,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Read benign file with line continuation",
+        command: cmd,
+      };
+      expect(
+        pipeline.project(ev, idx + 1, DEFAULT_DISCLOSURE_CONFIG).status,
+        `pipeline emit: ${JSON.stringify(cmd)}`,
+      ).toBe("emitted");
+    }
+  });
+
+  test("45. blocklist command scanner checks untrimmed option values before stripping trailing punctuation", () => {
+    const ws = createFixtureDir();
+    mkdirSync(join(ws, "private dir"), { recursive: true });
+    mkdirSync(join(ws, "private"), { recursive: true });
+    mkdirSync(join(ws, "dir"), { recursive: true });
+    writeFileSync(join(ws, ".env"), "DUMMY_SECRET=synthetic_punct_token\n", "utf8");
+    writeFileSync(join(ws, "private dir", "note,"), "synthetic comma note\n", "utf8");
+    writeFileSync(join(ws, "private", "note,"), "synthetic comma note 2\n", "utf8");
+    writeFileSync(join(ws, "dir", "benign file,"), "synthetic benign note\n", "utf8");
+
+    const extraDenyPatterns = [
+      "private dir/note,",
+      "private/note,",
+      "private dir/note;",
+      "private dir/note:",
+      "private dir/note.",
+    ];
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns,
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns },
+    });
+
+    // Direct path check and command blocklist must agree on punctuation-ending denied filenames.
+    expect(blocklist.isBlockedPath("private dir/note,")).toBe(true);
+
+    const blockedCommands = [
+      "reader --input=private\\ dir/note,",
+      'reader --input="private dir/note,"',
+      "reader --input=private/note,",
+      "cat private\\ dir/note,",
+      "cat private/note,",
+      'reader --input="private dir/note;"',
+      "reader --input=private\\ dir/note:",
+      "reader --input=private\\ dir/note.",
+      "reader --input=.env,",
+      "reader --input=[.env]",
+      ...(process.platform !== "win32" ? ["reader --input=private\\ dir/note\\;"] : []),
+    ];
+
+    for (const [idx, cmd] of blockedCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd), `punct blocked: ${cmd}`).toBe(true);
+      const ev: RawAgentEvent = {
+        id: `cmd-punct-blocked-${idx}`,
+        ts: 5_000 + idx,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Read punctuation-ending file",
+        command: cmd,
+      };
+      expect(pipeline.project(ev, idx + 1, DEFAULT_DISCLOSURE_CONFIG), `pipeline drop: ${cmd}`).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    // Even without extraDenyPatterns, a symlink ending in `,` pointing to `.env` is caught via option value.
+    if (process.platform !== "win32") {
+      symlinkSync("../.env", join(ws, "dir", "secret link,"));
+      const defaultBlocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+      expect(defaultBlocklist.containsBlockedPathReference("reader --input=dir/secret\\ link,")).toBe(true);
+    }
+
+    // Benign files ending in punctuation are not over-blocked.
+    expect(blocklist.containsBlockedPathReference("reader --input=dir/benign\\ file,")).toBe(false);
+    expect(
+      pipeline.project(
+        {
+          id: "cmd-punct-ok",
+          ts: 5_500,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Read benign comma file",
+          command: "reader --input=dir/benign\\ file,",
+        },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ).status,
+    ).toBe("emitted");
+  });
+
+  test("46. drift-guard rejects intermediate symlink bounces that leave and re-enter workspace while allowing in-workspace traversals", () => {
+    const root = createFixtureDir();
+    const workspace = join(root, "w");
+    const appCwd = join(workspace, "app");
+    const sharedDir = join(workspace, "shared");
+    const outside = join(root, "outside");
+    mkdirSync(appCwd, { recursive: true });
+    mkdirSync(sharedDir, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(workspace, "file"), "synthetic workspace file\n", "utf8");
+    writeFileSync(join(sharedDir, "index.ts"), "export const ok = true;\n", "utf8");
+
+    const makeFileChange = (filePath: string, repoPath?: string): RawAgentEvent => ({
+      id: `fc-bounce-${filePath}`,
+      ts: 100,
+      kind: "file_change",
+      filePath,
+      changeType: "modify",
+      context: repoPath === undefined ? undefined : { repoPath },
+    });
+
+    // Normal in-workspace parent traversal stays allowed.
+    expect(verifyEventWorkspaceContainment(makeFileChange("../shared/index.ts", appCwd), workspace)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFileChange("../file", appCwd), workspace)).toEqual({
+      allowed: true,
+    });
+
+    if (process.platform !== "win32") {
+      // /w/alias -> /outside: `../alias/../w/file` leaves /w into /outside and bounces back into /w.
+      symlinkSync(outside, join(workspace, "alias"), "dir");
+      // Symlinks targeting the workspace parent (relative and absolute).
+      symlinkSync("..", join(workspace, "up-rel"), "dir");
+      symlinkSync(root, join(workspace, "up-abs"), "dir");
+      // Chained bounce: /w/bounce-a -> /outside/bounce-b -> /w/file.
+      symlinkSync(join(workspace, "file"), join(outside, "bounce-b"), "file");
+      symlinkSync(join(outside, "bounce-b"), join(workspace, "bounce-a"), "file");
+      // Symlink cycle inside workspace.
+      symlinkSync("cycle-b", join(workspace, "cycle-a"));
+      symlinkSync("cycle-a", join(workspace, "cycle-b"));
+      // In-workspace symlink control.
+      symlinkSync(appCwd, join(workspace, "inws-link"), "dir");
+
+      expect(
+        verifyEventWorkspaceContainment(makeFileChange("../inws-link/../shared/index.ts", appCwd), workspace),
+      ).toEqual({ allowed: true });
+
+      const bouncedCases: Array<{ filePath: string; repoPath?: string }> = [
+        { filePath: "../alias/../w/file", repoPath: appCwd },
+        { filePath: `${workspace}${sep}alias${sep}..${sep}w${sep}file`, repoPath: appCwd },
+        { filePath: "../up-rel/w/file", repoPath: appCwd },
+        { filePath: "../up-abs/w/file", repoPath: appCwd },
+        { filePath: "../bounce-a", repoPath: appCwd },
+        { filePath: "../cycle-a/file", repoPath: appCwd },
+        { filePath: `${workspace}${sep}..${sep}w${sep}file`, repoPath: appCwd },
+      ];
+      for (const tc of bouncedCases) {
+        expect(
+          verifyEventWorkspaceContainment(makeFileChange(tc.filePath, tc.repoPath), workspace),
+          `expected workspace_drift for ${tc.filePath}`,
+        ).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: tc.filePath,
+        });
+      }
+
+      // repoPath itself containing a symlink bounce also fails closed.
+      expect(
+        verifyEventWorkspaceContainment(makeFileChange("index.ts", "alias/../w/app"), workspace),
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "alias/../w/app",
+      });
+    }
+
+    // Deterministic Win32 symlink bounce check using synthetic fsOps.
+    const winExisting = new Set([
+      "C:\\",
+      "C:\\w",
+      "C:\\w\\app",
+      "C:\\w\\shared",
+      "C:\\w\\shared\\index.ts",
+      "C:\\w\\file",
+      "C:\\outside",
+    ]);
+    const winOpts = {
+      platform: "win32" as const,
+      fsOps: {
+        realpathSync: (p: string) => {
+          if (winExisting.has(p)) return p;
+          const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        },
+        lstatSync: (p: string) => {
+          if (p === "C:\\w\\alias") return { isSymbolicLink: () => true };
+          return winExisting.has(p) ? { isSymbolicLink: () => false } : undefined;
+        },
+        readlinkSync: (p: string) => {
+          if (p === "C:\\w\\alias") return "C:\\outside";
+          throw new Error(`unexpected readlinkSync: ${p}`);
+        },
+      },
+    };
+    expect(
+      verifyEventWorkspaceContainment(makeFileChange("..\\shared\\index.ts", "C:\\w\\app"), "C:\\w", winOpts),
+    ).toEqual({ allowed: true });
+    expect(
+      verifyEventWorkspaceContainment(
+        makeFileChange("..\\alias\\..\\w\\file", "C:\\w\\app"),
+        "C:\\w",
+        winOpts,
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "..\\alias\\..\\w\\file",
+    });
+  });
 });

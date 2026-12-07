@@ -865,6 +865,20 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
       const ch = text[i]!;
       if (ch === "\\" && i + 1 < len) {
         const next = text[i + 1]!;
+        if (next === "\n") {
+          // POSIX line continuation: discard backslash + LF without ending the token.
+          raw += "\\\n";
+          hasEscape = true;
+          i += 2;
+          continue;
+        }
+        if (next === "\r" && i + 2 < len && text[i + 2] === "\n") {
+          // CRLF line continuation: discard backslash + CRLF without ending the token.
+          raw += "\\\r\n";
+          hasEscape = true;
+          i += 3;
+          continue;
+        }
         if (isHorizontalWhitespace(next)) {
           raw += "\\" + next;
           unescaped += next;
@@ -950,6 +964,14 @@ function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): 
           if (inner === "\\") {
             if (j + 1 < len) {
               const escaped = text[j + 1]!;
+              if (escaped === "\n") {
+                j += 2;
+                continue;
+              }
+              if (escaped === "\r" && j + 2 < len && text[j + 2] === "\n") {
+                j += 3;
+                continue;
+              }
               if (
                 escaped === '"' ||
                 (platform !== "win32" && (escaped === "\\" || escaped === "$" || escaped === "`"))
@@ -982,6 +1004,14 @@ function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): 
       }
       if (ch === "\\" && i + 1 < len) {
         const next = text[i + 1]!;
+        if (next === "\n") {
+          i += 2;
+          continue;
+        }
+        if (next === "\r" && i + 2 < len && text[i + 2] === "\n") {
+          i += 3;
+          continue;
+        }
         if (isHorizontalWhitespace(next)) {
           word += next;
           i += 2;
@@ -1415,33 +1445,46 @@ export class PathSourceBlocklist {
       return false;
     }
     const checked = new Set<string>();
-    const checkCandidate = (candidate: string, checkRawLiteral = false): boolean => {
+    const checkOne = (value: string): boolean => {
+      if (!value || checked.has(value)) {
+        return false;
+      }
+      checked.add(value);
+      return this.isBlockedPathInternal(value, basePath, true);
+    };
+    const checkWithKeyValue = (value: string): boolean => {
+      if (!value) {
+        return false;
+      }
+      if (checkOne(value)) {
+        return true;
+      }
+      const eqIdx = value.indexOf("=");
+      if (eqIdx > 0 && eqIdx < value.length - 1) {
+        const rhs = value.slice(eqIdx + 1);
+        if (checkOne(rhs)) {
+          return true;
+        }
+        const cleanedRhs = rhs.replace(/^[([{]+|[)\]},:;]+$/g, "");
+        if (cleanedRhs && cleanedRhs !== rhs && checkOne(cleanedRhs)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const checkCandidate = (candidate: string): boolean => {
       if (!candidate) {
         return false;
       }
-      if (checkRawLiteral && !checked.has(candidate)) {
-        checked.add(candidate);
-        if (this.isBlockedPathInternal(candidate, basePath, true)) {
-          return true;
-        }
+      // Check both the exact/untrimmed candidate (and its KEY=value RHS before stripping
+      // punctuation) and the punctuation-trimmed candidate so denied filenames ending in
+      // punctuation (e.g. `private dir/note,`) cannot bypass the command blocklist.
+      if (checkWithKeyValue(candidate)) {
+        return true;
       }
       const cleaned = candidate.replace(/^[([{]+|[)\]},:;]+$/g, "");
-      if (cleaned && !checked.has(cleaned)) {
-        checked.add(cleaned);
-        if (this.isBlockedPathInternal(cleaned, basePath, true)) {
-          return true;
-        }
-      }
-      const target = cleaned || (checkRawLiteral ? candidate : "");
-      const eqIdx = target.indexOf("=");
-      if (eqIdx > 0 && eqIdx < target.length - 1) {
-        const rhs = target.slice(eqIdx + 1);
-        if (rhs && !checked.has(rhs)) {
-          checked.add(rhs);
-          if (this.isBlockedPathInternal(rhs, basePath, true)) {
-            return true;
-          }
-        }
+      if (cleaned && cleaned !== candidate && checkWithKeyValue(cleaned)) {
+        return true;
       }
       return false;
     };
@@ -1452,14 +1495,14 @@ export class PathSourceBlocklist {
         return true;
       }
     }
-    // Recognize shell-escaped spaces (and POSIX backslash escapes) within command tokens,
-    // checking both raw and unescaped candidates so denied filenames with spaces
-    // (e.g. `cat secret\ file.env` or `cat path/to/my\ .env`) cannot bypass deny rules.
+    // Recognize shell-escaped spaces, POSIX backslash escapes, and backslash-newline line
+    // continuations within command tokens, checking both raw and unescaped candidates so
+    // denied filenames with spaces or continuations cannot bypass deny rules.
     for (const token of extractShellEscapedTokens(text, this.platform)) {
       if (checkCandidate(token.raw)) {
         return true;
       }
-      if (token.hasEscape && checkCandidate(token.unescaped, true)) {
+      if (token.hasEscape && token.unescaped.length > 0 && checkCandidate(token.unescaped)) {
         return true;
       }
     }
@@ -1470,13 +1513,13 @@ export class PathSourceBlocklist {
     let match: RegExpExecArray | null;
     while ((match = quotedRe.exec(text)) !== null) {
       const quoted = match[1] ?? match[2] ?? "";
-      if (quoted.length > 0 && checkCandidate(quoted, true)) {
+      if (quoted.length > 0 && checkCandidate(quoted)) {
         return true;
       }
     }
     if (text.includes('"') || text.includes("'")) {
       for (const composite of extractCompositeQuotedTokens(text, this.platform)) {
-        if (checkCandidate(composite, true)) {
+        if (checkCandidate(composite)) {
           return true;
         }
       }
