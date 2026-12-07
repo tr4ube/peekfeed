@@ -2928,6 +2928,8 @@ ${SHARED_VIEWER_JS}
     let initialBacklogSettled = false;
     let liveStarted = false;
     let maxSeenSeq = 0;
+    let lastStatusGoal = null;
+    let lastStatusGoalSeq = null;
     let sseOpenedAt = 0;
     let lastSseMessageAt = 0;
     let sseErrored = false;
@@ -3392,11 +3394,68 @@ ${SHARED_VIEWER_JS}
       return true;
     }
 
+    function findNewestGoalEvent(list) {
+      let best = null;
+      let bestSeq = -Infinity;
+      for (let i = 0; i < list.length; i += 1) {
+        const ev = list[i];
+        if (
+          !ev ||
+          ev.kind !== "goal_update" ||
+          !ev.payload ||
+          typeof ev.payload.goal !== "string" ||
+          !ev.payload.goal
+        ) {
+          continue;
+        }
+        const seq = eventLatestSeq(ev);
+        const rank = seq != null ? seq : -Infinity;
+        if (best === null || rank >= bestSeq) {
+          best = ev;
+          bestSeq = rank;
+        }
+      }
+      return best;
+    }
+
+    function resolveDisplayedGoal(opts) {
+      const preferReceived = Boolean(opts && opts.preferReceived);
+      const newestGoalEv = findNewestGoalEvent(received);
+      const newestGoal = newestGoalEv ? newestGoalEv.payload.goal : null;
+      const newestGoalSeq = newestGoalEv ? eventLatestSeq(newestGoalEv) : null;
+
+      if (newestGoal) {
+        if (!lastStatusGoal) return newestGoal;
+        if (newestGoalSeq !== null && lastStatusGoalSeq !== null) {
+          if (preferReceived ? newestGoalSeq >= lastStatusGoalSeq : newestGoalSeq > lastStatusGoalSeq) {
+            return newestGoal;
+          }
+          return lastStatusGoal;
+        }
+        if (preferReceived) {
+          return newestGoal;
+        }
+      }
+      return lastStatusGoal;
+    }
+
+    function renderDisplayedGoal(opts) {
+      if (disclosureResyncPending) return;
+      const resolvedGoal = resolveDisplayedGoal(opts);
+      const showPlaceholder = Boolean(opts && opts.showPlaceholder);
+      if (!resolvedGoal && !showPlaceholder) return;
+      const goalEl = document.getElementById("g-goal");
+      goalEl.textContent = "";
+      goalEl.innerHTML = resolvedGoal ? hl(resolvedGoal) : "セッションを待機中...";
+    }
+
     function pruneClientStateForDisclosure(level, opts) {
       const failClosedRevocable = Boolean(opts && opts.failClosedRevocable);
       if (failClosedRevocable) {
         disclosureResyncPending = true;
         disclosureResyncRequired = true;
+        lastStatusGoal = null;
+        lastStatusGoalSeq = null;
         activeFilesList = [];
         selectedFileFilter = null;
         renderActiveFilesChips();
@@ -3452,7 +3511,6 @@ ${SHARED_VIEWER_JS}
           : 10000;
       let cursor = 0;
       const pageLimit = 500;
-      let latestGoal = null;
       let totalAdded = 0;
       let reachedEnd = false;
       let baselineRev = expectedRevision;
@@ -3515,16 +3573,10 @@ ${SHARED_VIEWER_JS}
               );
               if (res.changed) {
                 totalAdded += 1;
-                if (safeEv.kind === "goal_update" && safeEv.payload && safeEv.payload.goal) {
-                  latestGoal = safeEv.payload.goal;
-                }
               }
             } else {
               if (addEventDedup(ev, null, { replaceSameSeq: true, fromBacklog: true })) {
                 totalAdded += 1;
-                if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
-                  latestGoal = ev.payload.goal;
-                }
               }
             }
           }
@@ -3578,10 +3630,10 @@ ${SHARED_VIEWER_JS}
         }
       }
 
+      const newestGoalEv = findNewestGoalEvent(received);
+      const latestGoal = newestGoalEv ? newestGoalEv.payload.goal : null;
       if (!authoritative && latestGoal && !disclosureResyncPending) {
-        const goalEl = document.getElementById("g-goal");
-        goalEl.textContent = "";
-        goalEl.innerHTML = hl(latestGoal);
+        renderDisplayedGoal({ preferReceived: false });
       }
       return { aborted: false, totalAdded, baselineRev, latestGoal };
     }
@@ -3703,11 +3755,6 @@ ${SHARED_VIEWER_JS}
             observedDisclosureRevision === null ? finalRev : Math.max(observedDisclosureRevision, finalRev);
         }
         applyStatusSnapshot(statusData, { fromResync: true });
-        if (backlogResult && backlogResult.latestGoal && !statusData.currentGoal) {
-          const goalEl = document.getElementById("g-goal");
-          goalEl.textContent = "";
-          goalEl.innerHTML = hl(backlogResult.latestGoal);
-        }
         pruneClientStateForDisclosure(disclosureLevel);
         return;
       }
@@ -3779,9 +3826,18 @@ ${SHARED_VIEWER_JS}
         document.getElementById("g-freshness-label"),
         st,
       );
-      const goalEl = document.getElementById("g-goal");
-      goalEl.textContent = "";
-      goalEl.innerHTML = st.currentGoal ? hl(st.currentGoal) : "セッションを待機中...";
+      const nextStatusGoal = typeof st.currentGoal === "string" && st.currentGoal ? st.currentGoal : null;
+      const nextStatusSeq = typeof st.latestSeq === "number" ? st.latestSeq : null;
+      if (
+        fromResync ||
+        nextStatusSeq === null ||
+        lastStatusGoalSeq === null ||
+        nextStatusSeq >= lastStatusGoalSeq
+      ) {
+        lastStatusGoal = nextStatusGoal;
+        lastStatusGoalSeq = nextStatusSeq;
+      }
+      renderDisplayedGoal({ preferReceived: fromResync, showPlaceholder: true });
 
       activeFilesList =
         disclosureLevel === "chat_only"
@@ -3938,9 +3994,7 @@ ${SHARED_VIEWER_JS}
           if (!addEventDedup(ev, outcome)) continue;
           addedAny = true;
           if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
-            const goalEl = document.getElementById("g-goal");
-            goalEl.textContent = "";
-            goalEl.innerHTML = hl(ev.payload.goal);
+            renderDisplayedGoal({ preferReceived: true });
           }
           if (ev.kind === "goal_update" || ev.kind === "file_change" || ev.kind === "subagent_summary") {
             needsStatus = true;
@@ -4211,9 +4265,7 @@ ${SHARED_VIEWER_JS}
         const added = addEventDedup(ev, outcome);
         if (!added) return;
         if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
-          const goalEl = document.getElementById("g-goal");
-          goalEl.textContent = "";
-          goalEl.innerHTML = hl(ev.payload.goal);
+          renderDisplayedGoal({ preferReceived: true });
         }
         syncViewTabs();
         renderFeed();

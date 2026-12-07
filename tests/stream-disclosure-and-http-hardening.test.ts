@@ -3090,4 +3090,239 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
     expect(recoveredAfterPoll!.payload.toolLog).toBe("SYNTHETIC_OUTAGE_REVOKED_LOG");
     expect(getEl("g-feed").innerHTML).toContain("SYNTHETIC_OUTAGE_REVOKED_LOG");
   });
+
+  test("Finding 6: live or newer backlog goal_update arriving during disclosure resync is preserved in #g-goal instead of being overwritten by stale statusData.currentGoal", async () => {
+    const oldEmail = "old.goal@example.test";
+    const liveEmail = "live.goal@example.test";
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+
+    expect(
+      session.ingest({
+        id: "initial-goal",
+        ts: 1_700_000_001_000,
+        kind: "goal_update",
+        goal: `Initial Goal before resync for ${oldEmail}`,
+      }).status,
+    ).toBe("emitted");
+    expect(
+      session.ingest({
+        id: "initial-chat",
+        ts: 1_700_000_002_000,
+        kind: "message",
+        role: "assistant",
+        text: "Initial chat message",
+      }).status,
+    ).toBe("emitted");
+
+    let guestId = "";
+    let holdFinalPageForRev: number | null = null;
+    let releaseFinalPage: (() => void) | null = null;
+    let finalPageInFlightResolve: (() => void) | null = null;
+    const finalPageInFlight = new Promise<void>((resolve) => {
+      finalPageInFlightResolve = resolve;
+    });
+    let injectBacklogGoalAfterStatusRev: number | null = null;
+    let simulateEvictedGoals = false;
+
+    const { api, getEl, eventSources } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "GoalResyncViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-goal-resync-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        const statusSnapshot = session.getStatusForGuest(guestId);
+        if (
+          injectBacklogGoalAfterStatusRev !== null &&
+          statusSnapshot.disclosureRevision === injectBacklogGoalAfterStatusRev
+        ) {
+          injectBacklogGoalAfterStatusRev = null;
+          // Ingest a newer goal_update AFTER statusData was captured, BEFORE backlog pagination starts.
+          expect(
+            session.ingest({
+              id: "backlog-newer-goal",
+              ts: 1_700_000_004_000,
+              kind: "goal_update",
+              goal: "Newer Backlog Goal after status fetch",
+            }).status,
+          ).toBe("emitted");
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => statusSnapshot,
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const rev = session.getDisclosureRevision();
+        const level = session.getStream().disclosure.level;
+        const allowedGuestViews =
+          level === "chat_only" ? ["chat_only"] : ["all", "chat_only", "activity_only"];
+
+        if (holdFinalPageForRev !== null && rev === holdFinalPageForRev && afterSeq === 2) {
+          // Snapshot the empty final page BEFORE the live SSE goal_update arrives, then hold it in flight.
+          holdFinalPageForRev = null;
+          const heldPromise = new Promise<void>((resolve) => {
+            releaseFinalPage = resolve;
+          });
+          finalPageInFlightResolve?.();
+          await heldPromise;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: 2,
+              disclosureLevel: level,
+              disclosureRevision: rev,
+              allowedGuestViews,
+            }),
+          };
+        }
+
+        let events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        if (simulateEvictedGoals) {
+          events = events.filter((ev) => ev.kind !== "goal_update");
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: level,
+            disclosureRevision: rev,
+            allowedGuestViews,
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(eventSources.length).toBe(1);
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Initial boot shows the initial goal.
+    expect(getEl("g-goal").innerHTML).toContain("Initial Goal before resync");
+    expect(getEl("g-goal").innerHTML).toContain(oldEmail);
+
+    // Part A: Host enables redactPii: true (rev 0 -> 1). Hold the final backlog page (afterSeq=2) in flight
+    // while a newer live SSE goal_update (seq 3) arrives.
+    session.setDisclosure({ redactPii: true });
+    expect(session.getDisclosureRevision()).toBe(1);
+    holdFinalPageForRev = 1;
+
+    const liveDelivered: unknown[] = [];
+    const unsubscribe = session.subscribeGuest(guestId, (ev) => liveDelivered.push(ev));
+    try {
+      es.emit("disclosure", {
+        level: "activity_plus_chat",
+        disclosureRevision: 1,
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+      });
+
+      await finalPageInFlight;
+
+      // Fail-closed while resync is still in flight: old PII goal is cleared.
+      expect(getEl("g-goal").textContent).toBe("Refreshing view…");
+      expect(getEl("g-goal").innerHTML).not.toContain(oldEmail);
+
+      // Ingest a newer goal_update (seq 3) while final backlog page is in flight and deliver it over SSE.
+      expect(
+        session.ingest({
+          id: "live-resync-goal",
+          ts: 1_700_000_003_000,
+          kind: "goal_update",
+          goal: `Live Goal during final resync page for ${liveEmail}`,
+        }).status,
+      ).toBe("emitted");
+      expect(liveDelivered).toHaveLength(1);
+
+      es.emit("stream_event", liveDelivered[0]);
+
+      // Still fail-closed until the final backlog page completes!
+      expect(getEl("g-goal").textContent).toBe("Refreshing view…");
+      expect(getEl("g-goal").innerHTML).not.toContain(liveEmail);
+
+      // Release the held final backlog page (nextCursor: 2) and wait for resync to finish.
+      releaseFinalPage!();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Merged received list includes the live goal_update (seq 3) and #g-goal shows the newer redacted live goal!
+      expect(api.getMaxSeq()).toBe(3);
+      expect(api.getReceived().find((e) => e.id === "live-resync-goal")?.seq).toBe(3);
+      expect(getEl("g-goal").innerHTML).toContain("Live Goal during final resync page");
+      expect(getEl("g-goal").innerHTML).toContain("REDACTED:EMAIL");
+      expect(getEl("g-goal").innerHTML).not.toContain(liveEmail);
+      expect(getEl("g-goal").innerHTML).not.toContain(oldEmail);
+      expect(getEl("g-goal").innerHTML).not.toContain("Initial Goal before resync");
+
+      // Part B: Newer goal_update ingested AFTER statusData fetch and BEFORE backlog pagination (rev 1 -> 2).
+      session.setDisclosure({ level: "chat_only" });
+      expect(session.getDisclosureRevision()).toBe(2);
+      injectBacklogGoalAfterStatusRev = 2;
+
+      es.emit("disclosure", {
+        level: "chat_only",
+        disclosureRevision: 2,
+        allowedGuestViews: ["chat_only"],
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(api.getMaxSeq()).toBe(4);
+      expect(getEl("g-goal").innerHTML).toContain("Newer Backlog Goal after status fetch");
+      expect(getEl("g-goal").innerHTML).not.toContain("Live Goal during final resync page");
+
+      // Part C: When retained backlog has no goal_update (evicted), resync falls back to statusData.currentGoal.
+      session.setDisclosure({ level: "activity_plus_chat" });
+      expect(session.getDisclosureRevision()).toBe(3);
+      simulateEvictedGoals = true;
+
+      es.emit("disclosure", {
+        level: "activity_plus_chat",
+        disclosureRevision: 3,
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(api.getReceived().some((e) => e.kind === "goal_update")).toBe(false);
+      expect(getEl("g-goal").innerHTML).toContain("Newer Backlog Goal after status fetch");
+    } finally {
+      unsubscribe();
+    }
+  });
 });
