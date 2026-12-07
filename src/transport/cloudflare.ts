@@ -32,7 +32,7 @@ import {
   type StreamTransportAdapter,
   type TransportHandle,
 } from "./types.ts";
-import { redactTunnelStreamDiagnostics } from "./redact.ts";
+import { createTunnelDiagnosticBuffer, redactTunnelStreamDiagnostics } from "./redact.ts";
 
 export { TunnelTerminationError };
 
@@ -2234,13 +2234,11 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     const URL_SCAN_TAIL_CHARS = 4000;
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      let stdoutLogs = "";
-      let stdoutLogsTruncated = false;
-      let stderrLogs = "";
-      let stderrLogsTruncated = false;
+      const stdoutLogs = createTunnelDiagnosticBuffer(URL_SCAN_TAIL_CHARS);
+      const stderrLogs = createTunnelDiagnosticBuffer(URL_SCAN_TAIL_CHARS);
       const getDiagnostics = () => ({
-        stdout: { text: stdoutLogs, truncated: stdoutLogsTruncated },
-        stderr: { text: stderrLogs, truncated: stderrLogsTruncated },
+        stdout: stdoutLogs,
+        stderr: stderrLogs,
       });
 
       interface StreamScanner {
@@ -2259,15 +2257,9 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         const appendText = (text: string) => {
           if (settled || text.length === 0) return;
           if (kind === "stdout") {
-            if (stdoutLogs.length + text.length > URL_SCAN_TAIL_CHARS) {
-              stdoutLogsTruncated = true;
-            }
-            stdoutLogs = (stdoutLogs + text).slice(-URL_SCAN_TAIL_CHARS);
+            stdoutLogs.append(text);
           } else {
-            if (stderrLogs.length + text.length > URL_SCAN_TAIL_CHARS) {
-              stderrLogsTruncated = true;
-            }
-            stderrLogs = (stderrLogs + text).slice(-URL_SCAN_TAIL_CHARS);
+            stderrLogs.append(text);
           }
           const scanWindow = streamTail + text;
           const found = extractTryCloudflareUrl(scanWindow);
@@ -2311,6 +2303,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         for (const scanner of scanners) {
           scanner.clear();
         }
+        stdoutLogs.clear();
+        stderrLogs.clear();
         params.signal?.removeEventListener("abort", onAbort);
         if (stdoutScanner) {
           child.stdout?.off("data", stdoutScanner.onData);

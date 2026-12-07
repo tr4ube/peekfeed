@@ -22,6 +22,7 @@ import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import {
   CloudflareTunnelAdapter,
   CommandTunnelAdapter,
+  createTunnelDiagnosticBuffer,
   extractTryCloudflareUrl,
   redactTunnelDiagnosticOutput,
 } from "../src/transport/index.ts";
@@ -2749,19 +2750,26 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       assertRedacted(msg);
     }
 
-    // 5. Direct unit assertions for truncated buffers, JSON headers, and relative query strings
+    // 5. Direct unit assertions for stateless truncated buffers (fail-closed), JSON headers, and relative query strings
     const truncatedPartial = redactTunnelDiagnosticOutput(
-      "cut_off_secret_tail_only\nERR retry later\n",
+      'cut_off_secret_tail_only\ndummy_tail"\nERR retry later\n',
       { truncated: true },
     );
     expect(truncatedPartial).not.toContain("cut_off_secret_tail_only");
-    expect(truncatedPartial).toBe("ERR retry later");
+    expect(truncatedPartial).not.toContain("dummy_tail");
+    expect(truncatedPartial).toBe("[REDACTED:TRUNCATED_OUTPUT]");
 
     const truncatedSingleLine = redactTunnelDiagnosticOutput("only_a_cut_off_secret_tail", {
       truncated: true,
     });
     expect(truncatedSingleLine).not.toContain("only_a_cut_off_secret_tail");
     expect(truncatedSingleLine).toBe("[REDACTED:TRUNCATED_OUTPUT]");
+
+    const statefulBuf = createTunnelDiagnosticBuffer(4000);
+    statefulBuf.append(`cut_off_secret_tail_only_${"x".repeat(4200)}\nERR retry later\n`);
+    const statefulRedacted = statefulBuf.toRedactedString();
+    expect(statefulRedacted).not.toContain("cut_off_secret_tail_only");
+    expect(statefulRedacted).toBe("ERR retry later");
 
     const jsonAndRel = redactTunnelDiagnosticOutput(
       '{"Authorization":"Bearer syn_json_tok","X-Api-Key":"syn_xkey"}\nGET /upload?X-Amz-Signature=deadbeefcafebabe&token=shorttok HTTP/1.1',
@@ -3504,5 +3512,460 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       ],
       "https://[::1]:8443/join?item[]=dummy",
     );
+  });
+
+  test("Astra PR #21 Finding 1: 4,000-char buffer truncation preserves redaction state for multiline credentials", async () => {
+    // 1. Stateless truncated output fails closed so an open multiline quote tail can never leak
+    const statelessTruncated = redactTunnelDiagnosticOutput(
+      `${"a".repeat(3980)}\ndummy_tail"\nERR after\n`,
+      { truncated: true },
+    );
+    expect(statelessTruncated).toBe("[REDACTED:TRUNCATED_OUTPUT]");
+    expect(statelessTruncated).not.toContain("dummy_tail");
+
+    // 2. Stateful streaming buffer across >4,000 chars: multiline quoted -u, continuation, PEM, JSON header
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`curl -u "demo:${"a".repeat(4200)}\n`);
+      buf.append('dummy_tail"\nERR after_quote\n');
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("demo:");
+      expect(out).not.toContain("dummy_tail");
+      expect(out).toContain("ERR after_quote");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`curl -u \\\n${" ".repeat(4200)}`);
+      buf.append("demo:dummy_cont_tail\nERR after_cont\n");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("dummy_cont_tail");
+      expect(out).toContain("ERR after_cont");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`-----BEGIN RSA PRIVATE KEY-----\n${"A".repeat(4200)}\n`);
+      buf.append("DUMMY_PEM_BODY_TAIL\n-----END RSA PRIVATE KEY-----\nERR after_pem\n");
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("DUMMY_PEM_BODY_TAIL");
+      expect(out).toContain("[REDACTED:PRIVATE_KEY]");
+      expect(out).toContain("ERR after_pem");
+    }
+
+    {
+      const buf = createTunnelDiagnosticBuffer(4000);
+      buf.append(`{"Authorization":"${"b".repeat(4200)}\n`);
+      buf.append('dummy_json_tail"}\nERR after_json\n');
+      const out = buf.toRedactedString();
+      expect(out).not.toContain("dummy_json_tail");
+      expect(out).toContain("ERR after_json");
+    }
+
+    // 3. Adapter-level regression crossing the actual 4,000-char buffer limit (CommandTunnelAdapter early exit, single & multi-chunk)
+    const runCommandEarlyExit = async (chunks: string[]) => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        isWindows: false,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            for (const c of chunks) {
+              stderr.write(c);
+            }
+            exitCode = 1;
+            proc.emit("exit", 1, null);
+          }, 10);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "multiline-truncation-cmd" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      return (err as Error).message;
+    };
+
+    // Single write > 4,000 chars
+    const singleWriteMsg = await runCommandEarlyExit([
+      `curl -u "demo:${"a".repeat(4200)}\ndummy_tail"\nERR adapter_single\n`,
+    ]);
+    expect(singleWriteMsg).not.toContain("dummy_tail");
+    expect(singleWriteMsg).not.toContain("demo:");
+    expect(singleWriteMsg).toContain("curl -u [REDACTED:CREDENTIALS]");
+    expect(singleWriteMsg).toContain("ERR adapter_single");
+
+    // Multi-chunk write split across the 4,000-char boundary
+    const multiChunkMsg = await runCommandEarlyExit([
+      `curl -u "demo:${"a".repeat(4200)}`,
+      '\ndummy_tail"\nERR adapter_multi\n',
+    ]);
+    expect(multiChunkMsg).not.toContain("dummy_tail");
+    expect(multiChunkMsg).not.toContain("demo:");
+    expect(multiChunkMsg).toContain("ERR adapter_multi");
+
+    // Unterminated multiline credential crossing 4,000 chars at exit
+    const unterminatedMsg = await runCommandEarlyExit([
+      `curl -u "demo:${"a".repeat(4200)}`,
+      "\ndummy_unterminated_tail\nstill_secret",
+    ]);
+    expect(unterminatedMsg).not.toContain("dummy_unterminated_tail");
+    expect(unterminatedMsg).not.toContain("still_secret");
+
+    // 4. Adapter-level regression on CloudflareTunnelAdapter crossing 4,000 chars
+    {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/usr/bin/cloudflared",
+        startupTimeoutMs: 2_000,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            stderr.write(`curl -u "demo:${"a".repeat(4200)}`);
+            stderr.write('\ndummy_cf_tail"\nERR cf_after\n');
+            exitCode = 1;
+            proc.emit("exit", 1, null);
+          }, 10);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let err: unknown;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "multiline-truncation-cf" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const cfMsg = (err as Error).message;
+      expect(cfMsg).not.toContain("dummy_cf_tail");
+      expect(cfMsg).not.toContain("demo:");
+      expect(cfMsg).toContain("ERR cf_after");
+    }
+  });
+
+  test("Astra PR #21 Finding 2: shell line continuations before and inside -u/--user credentials are redacted", () => {
+    const input = [
+      "curl -u \\\n  demo:dummy_sep1 https://example.test/a",
+      "curl --user \\\r\n  demo:dummy_sep2 https://example.test/b",
+      "curl -u \\\n\\\n  demo:dummy_sep3 https://example.test/c",
+      "curl -u\\\n  demo:dummy_sep4 https://example.test/d",
+      "curl -u\\\ndemo:dummy_attached https://example.test/e",
+      'curl "-u" \\\n  demo:dummy_qopt1 https://example.test/f',
+      'curl "--user" \\\n  demo:dummy_qopt2 https://example.test/g',
+      "curl -su \\\n  demo:dummy_grouped https://example.test/h",
+      "curl -u demo:\\\ndummy_mid1 https://example.test/i",
+      "curl --user=demo:\\\ndummy_mid2 https://example.test/j",
+      "curl -u demo:\\\n\\\ndummy_mid3 https://example.test/k",
+      "curl -u demo:\\\n  https://example.test/keep_after_cont",
+    ].join("\n");
+
+    const redacted = redactTunnelDiagnosticOutput(input);
+    for (const secret of [
+      "dummy_sep1",
+      "dummy_sep2",
+      "dummy_sep3",
+      "dummy_sep4",
+      "dummy_attached",
+      "dummy_qopt1",
+      "dummy_qopt2",
+      "dummy_grouped",
+      "dummy_mid1",
+      "dummy_mid2",
+      "dummy_mid3",
+    ]) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    expect(redacted).toContain("curl -u \\\n  [REDACTED:CREDENTIALS] https://example.test/a");
+    expect(redacted).toContain("curl --user \\\n  [REDACTED:CREDENTIALS] https://example.test/b");
+    expect(redacted).toContain("curl -u \\\n\\\n  [REDACTED:CREDENTIALS] https://example.test/c");
+    expect(redacted).toContain("curl -u\\\n  [REDACTED:CREDENTIALS] https://example.test/d");
+    expect(redacted).toContain("curl -u\\\n[REDACTED:CREDENTIALS] https://example.test/e");
+    expect(redacted).toContain('curl "-u" \\\n  [REDACTED:CREDENTIALS] https://example.test/f');
+    expect(redacted).toContain('curl "--user" \\\n  [REDACTED:CREDENTIALS] https://example.test/g');
+    expect(redacted).toContain("curl -su \\\n  [REDACTED:CREDENTIALS] https://example.test/h");
+    expect(redacted).toContain("curl -u [REDACTED:CREDENTIALS] https://example.test/i");
+    expect(redacted).toContain("curl --user=[REDACTED:CREDENTIALS] https://example.test/j");
+    expect(redacted).toContain("curl -u [REDACTED:CREDENTIALS] https://example.test/k");
+    expect(redacted).toContain("curl -u [REDACTED:CREDENTIALS]  https://example.test/keep_after_cont");
+    expect(redactTunnelDiagnosticOutput(redacted)).toBe(redacted);
+  });
+
+  test("Astra PR #21 Finding 3: grouped curl short flags (-su, -sLu, -sSu) redact separate and attached credentials without mis-triggering on arg-taking flags", () => {
+    const input = [
+      "curl -su demo:dummy_su https://example.test/a",
+      "curl -sudemo:dummy_su_att https://example.test/b",
+      "curl -sLu demo:dummy_slu https://example.test/c",
+      "curl -sLudemo:dummy_slu_att https://example.test/d",
+      "curl -sSu demo:dummy_ssu https://example.test/e",
+      "curl -sSudemo:dummy_ssu_att https://example.test/f",
+      'curl -fsSLku "demo:dummy_phrase" https://example.test/g',
+      'curl "-su" demo:dummy_qsu https://example.test/h',
+      'curl "-sudemo:dummy_qsu_att" https://example.test/i',
+      '["curl","-su","demo:dummy_arr_su","https://example.test/j"]',
+      '["curl","-sLu","demo:dummy_arr_slu"]',
+      '["curl","-sudemo:dummy_arr_att"]',
+      // Preceding options that take arguments must NOT trigger -u redaction
+      "curl -o u https://example.test/keep1",
+      "curl -ou https://example.test/keep2",
+      "curl -sou https://example.test/keep3",
+      "curl -H u https://example.test/keep4",
+      "curl -Hu https://example.test/keep5",
+      "curl -sHu https://example.test/keep6",
+      "curl -Xu https://example.test/keep7",
+      "curl -du https://example.test/keep8",
+    ].join("\n");
+
+    const redacted = redactTunnelDiagnosticOutput(input);
+    for (const secret of [
+      "dummy_su",
+      "dummy_su_att",
+      "dummy_slu",
+      "dummy_slu_att",
+      "dummy_ssu",
+      "dummy_ssu_att",
+      "dummy_phrase",
+      "dummy_qsu",
+      "dummy_qsu_att",
+      "dummy_arr_su",
+      "dummy_arr_slu",
+      "dummy_arr_att",
+    ]) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    expect(redacted).toContain("curl -su [REDACTED:CREDENTIALS] https://example.test/a");
+    expect(redacted).toContain("curl -su[REDACTED:CREDENTIALS] https://example.test/b");
+    expect(redacted).toContain("curl -sLu [REDACTED:CREDENTIALS] https://example.test/c");
+    expect(redacted).toContain("curl -sLu[REDACTED:CREDENTIALS] https://example.test/d");
+    expect(redacted).toContain("curl -sSu [REDACTED:CREDENTIALS] https://example.test/e");
+    expect(redacted).toContain("curl -sSu[REDACTED:CREDENTIALS] https://example.test/f");
+    expect(redacted).toContain("curl -fsSLku [REDACTED:CREDENTIALS] https://example.test/g");
+    expect(redacted).toContain('curl "-su" [REDACTED:CREDENTIALS] https://example.test/h');
+    expect(redacted).toContain('curl "-su[REDACTED:CREDENTIALS]" https://example.test/i');
+    expect(redacted).toContain('["curl","-su","[REDACTED:CREDENTIALS]","https://example.test/j"]');
+    expect(redacted).toContain('["curl","-sLu","[REDACTED:CREDENTIALS]"]');
+    expect(redacted).toContain('["curl","-su[REDACTED:CREDENTIALS]"]');
+    expect(redacted).toContain("curl -o u https://example.test/keep1");
+    expect(redacted).toContain("curl -ou https://example.test/keep2");
+    expect(redacted).toContain("curl -sou https://example.test/keep3");
+    expect(redacted).toContain("curl -H u https://example.test/keep4");
+    expect(redacted).toContain("curl -Hu https://example.test/keep5");
+    expect(redacted).toContain("curl -sHu https://example.test/keep6");
+    expect(redacted).toContain("curl -Xu https://example.test/keep7");
+    expect(redacted).toContain("curl -du https://example.test/keep8");
+    expect(redactTunnelDiagnosticOutput(redacted)).toBe(redacted);
+  });
+
+  test("Astra PR #21 Finding 4: shell punctuation after closing quotes is redacted while JSON/array contexts stop cleanly", () => {
+    const input = [
+      // Plain shell punctuation after closing quotes (single argument in shell)
+      'curl "--user=demo:",dummy_comma https://example.test/a',
+      'curl "--user=demo:"]dummy_rbrack https://example.test/b',
+      'curl "--user=demo:"}dummy_rbrace https://example.test/c',
+      "curl '--user=demo:',dummy_sq_comma https://example.test/d",
+      'curl "-udemo:",dummy_short_comma https://example.test/e',
+      'curl "-u",dummy_opt_comma https://example.test/f',
+      '{"cmd":"curl \\"--user=demo:\\",dummy_json_shell https://example.test/g"}',
+      'args: "--user=demo:",dummy_colon_shell https://example.test/h',
+      // Structured JSON/array/object contexts must still stop cleanly at ',', ']', '}'
+      '["curl","--user=demo:dummy_arr1","https://example.test/keep1"]',
+      '["curl","--user=demo:dummy_arr2"]',
+      '["curl","-udemo:dummy_arr3","https://example.test/keep2"]',
+      '["curl","-u","demo:dummy_arr4","https://example.test/keep3"]',
+      '["curl","-u"]',
+      '{"arg":"--user=demo:dummy_obj1","keep":"ok"}',
+      '{"arg":"--user=demo:dummy_obj2"}',
+      '{"argv":"[\\"--user=demo:dummy_nested\\",\\"https://example.test/keep4\\"]"}',
+    ].join("\n");
+
+    const redacted = redactTunnelDiagnosticOutput(input);
+    for (const secret of [
+      "dummy_comma",
+      "dummy_rbrack",
+      "dummy_rbrace",
+      "dummy_sq_comma",
+      "dummy_short_comma",
+      "dummy_opt_comma",
+      "dummy_json_shell",
+      "dummy_colon_shell",
+      "dummy_arr1",
+      "dummy_arr2",
+      "dummy_arr3",
+      "dummy_arr4",
+      "dummy_obj1",
+      "dummy_obj2",
+      "dummy_nested",
+    ]) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    expect(redacted).toContain('curl "--user=[REDACTED:CREDENTIALS]" https://example.test/a');
+    expect(redacted).toContain('curl "--user=[REDACTED:CREDENTIALS]" https://example.test/b');
+    expect(redacted).toContain('curl "--user=[REDACTED:CREDENTIALS]" https://example.test/c');
+    expect(redacted).toContain("curl '--user=[REDACTED:CREDENTIALS]' https://example.test/d");
+    expect(redacted).toContain('curl "-u[REDACTED:CREDENTIALS]" https://example.test/e');
+    expect(redacted).toContain('curl "-u"[REDACTED:CREDENTIALS] https://example.test/f');
+    expect(redacted).toContain(
+      '{"cmd":"curl \\"--user=[REDACTED:CREDENTIALS]\\" https://example.test/g"}',
+    );
+    expect(redacted).toContain('args: "--user=[REDACTED:CREDENTIALS]" https://example.test/h');
+    expect(redacted).toContain(
+      '["curl","--user=[REDACTED:CREDENTIALS]","https://example.test/keep1"]',
+    );
+    expect(redacted).toContain('["curl","--user=[REDACTED:CREDENTIALS]"]');
+    expect(redacted).toContain('["curl","-u[REDACTED:CREDENTIALS]","https://example.test/keep2"]');
+    expect(redacted).toContain(
+      '["curl","-u","[REDACTED:CREDENTIALS]","https://example.test/keep3"]',
+    );
+    expect(redacted).toContain('["curl","-u"]');
+    expect(redacted).toContain('{"arg":"--user=[REDACTED:CREDENTIALS]","keep":"ok"}');
+    expect(redacted).toContain('{"arg":"--user=[REDACTED:CREDENTIALS]"}');
+    expect(redacted).toContain(
+      '{"argv":"[\\"--user=[REDACTED:CREDENTIALS]\\",\\"https://example.test/keep4\\"]"}',
+    );
+    expect(redactTunnelDiagnosticOutput(redacted)).toBe(redacted);
+  });
+
+  test("Astra PR #21 Finding 5: unquoted URL apostrophes and brace-wrapped relative paths are redacted", () => {
+    const input = [
+      "GET https://tunnel.example/join?code=one'two HTTP/1.1",
+      "ready https://tunnel.example/join?code=alpha'beta#frag'gamma",
+      "don't use https://tunnel.example/join?code=one'two",
+      '{"url":"https://tunnel.example/join?code=one\'two"}',
+      "curl 'https://tunnel.example/join?code=dummy_sq' https://other.example/join?code=three'four",
+      "GET {/join?code=dummy_brace}",
+      "GET {/join?code=dummy_brace2#frag_brace}",
+      "GET {/join?code=one'two}",
+      "GET {/join?code=prefix}dummy_brace3}",
+      "GET /join?code=one'two HTTP/1.1",
+      "GET '/join?code=dummy_rel_sq' HTTP/1.1",
+    ].join("\n");
+
+    const redacted = redactTunnelDiagnosticOutput(input);
+    for (const secret of [
+      "one'two",
+      "'two",
+      "alpha'beta",
+      "frag'gamma",
+      "dummy_sq",
+      "three'four",
+      "'four",
+      "dummy_brace",
+      "dummy_brace2",
+      "frag_brace",
+      "dummy_brace3",
+      "dummy_rel_sq",
+    ]) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    expect(redacted).toContain("GET https://tunnel.example/join?[REDACTED:QUERY] HTTP/1.1");
+    expect(redacted).toContain(
+      "ready https://tunnel.example/join?[REDACTED:QUERY]#[REDACTED:FRAGMENT]",
+    );
+    expect(redacted).toContain("don't use https://tunnel.example/join?[REDACTED:QUERY]");
+    expect(redacted).toContain('{"url":"https://tunnel.example/join?[REDACTED:QUERY]"}');
+    expect(redacted).toContain(
+      "curl 'https://tunnel.example/join?[REDACTED:QUERY]' https://other.example/join?[REDACTED:QUERY]",
+    );
+    expect(redacted).toContain("GET {/join?[REDACTED:QUERY]}");
+    expect(redacted).toContain("GET {/join?[REDACTED:QUERY]#[REDACTED:FRAGMENT]}");
+    expect(redacted).toContain("GET /join?[REDACTED:QUERY] HTTP/1.1");
+    expect(redacted).toContain("GET '/join?[REDACTED:QUERY]' HTTP/1.1");
+    expect(redactTunnelDiagnosticOutput(redacted)).toBe(redacted);
+  });
+
+  test("Astra PR #21 Finding 6: extractGenericHttpsUrl and CommandTunnelAdapter only treat closing wrappers as delimiters when opened", async () => {
+    // Complete lines with unbalanced closing chars in query and NO opening wrapper
+    expect(
+      extractGenericHttpsUrl("ready https://tunnel.example/join?code=a)b\n", false),
+    ).toBe("https://tunnel.example/join?code=a)b");
+    expect(
+      extractGenericHttpsUrl("ready https://tunnel.example/join?code=a)b", true),
+    ).toBe("https://tunnel.example/join?code=a)b");
+    expect(
+      extractGenericHttpsUrl("(info) ready https://tunnel.example/join?code=a)b\n", false),
+    ).toBe("https://tunnel.example/join?code=a)b");
+    expect(
+      extractGenericHttpsUrl("ready https://tunnel.example/join?code=a]b\n", false),
+    ).toBe("https://tunnel.example/join?code=a]b");
+    expect(
+      extractGenericHttpsUrl("ready https://tunnel.example/join?code=a}b\n", false),
+    ).toBe("https://tunnel.example/join?code=a}b");
+    expect(
+      extractGenericHttpsUrl("ready https://tunnel.example/join?code=a'b\n", false),
+    ).toBe("https://tunnel.example/join?code=a'b");
+
+    // Chunks ending right at ')' or ']' with no opening wrapper must NOT commit early
+    expect(
+      extractGenericHttpsUrl("ready https://tunnel.example/join?code=a)", false),
+    ).toBeUndefined();
+    expect(
+      extractGenericHttpsUrl("ready https://tunnel.example/join?code=a)", true),
+    ).toBe("https://tunnel.example/join?code=a)");
+    expect(
+      extractGenericHttpsUrl("ready https://tunnel.example/join?code=a]", false),
+    ).toBeUndefined();
+
+    // Explicit opening wrappers still delimit cleanly
+    expect(
+      extractGenericHttpsUrl("ready (https://tunnel.example/join?code=a)", false),
+    ).toBe("https://tunnel.example/join?code=a");
+    expect(
+      extractGenericHttpsUrl("ready [https://tunnel.example/join?code=a]", false),
+    ).toBe("https://tunnel.example/join?code=a");
+    expect(
+      extractGenericHttpsUrl("ready {https://tunnel.example/join?code=a}", false),
+    ).toBe("https://tunnel.example/join?code=a");
+    expect(
+      extractGenericHttpsUrl("ready 'https://tunnel.example/join?code=a'", false),
+    ).toBe("https://tunnel.example/join?code=a");
+
+    // End-to-end CommandTunnelAdapter split right at ')'
+    const fake = createFakeChild();
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-paren-tunnel --port {port}",
+      startupTimeoutMs: 1_500,
+      isWindows: false,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stdout.write("ready https://tunnel.example/join?code=a)");
+        }, 5);
+        setTimeout(() => {
+          fake.stdout.write("b\n");
+        }, 35);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handle = await adapter.start({ localPort: 4173, streamId: "paren-split-case" });
+    try {
+      expect(handle.publicUrl).toBe("https://tunnel.example/join?code=a)b");
+    } finally {
+      await handle.close();
+    }
   });
 });

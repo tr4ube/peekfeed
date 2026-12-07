@@ -11,7 +11,9 @@ import {
   type TransportHandle,
 } from "./types.ts";
 import {
+  createTunnelDiagnosticBuffer,
   redactTunnelStreamDiagnostics,
+  type TunnelDiagnosticBuffer,
   type TunnelDiagnosticStream,
 } from "./redact.ts";
 
@@ -22,7 +24,16 @@ const EMPTY_PORT_AUTHORITY_RE = /^https:\/\/(?:\[[0-9a-f:.]+\]|[^/:?#]+):(?=[/?#
 const VALID_PUBLIC_HOSTNAME_RE =
   /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i;
 
-function isGenericHttpsHardStop(code: number): boolean {
+function isAsciiWordChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f /* _ */
+  );
+}
+
+function isGenericHttpsHardStop(code: number, stopOnSingleQuote: boolean): boolean {
   return (
     code === 0x20 ||
     code === 0x09 ||
@@ -31,30 +42,83 @@ function isGenericHttpsHardStop(code: number): boolean {
     code === 0x0b ||
     code === 0x0c ||
     code === 0x22 /* " */ ||
-    code === 0x27 /* ' */ ||
+    (stopOnSingleQuote && code === 0x27 /* ' */) ||
     code === 0x3c /* < */ ||
     code === 0x3e /* > */ ||
     (code > 0x7f && /\s/.test(String.fromCharCode(code)))
   );
 }
 
+interface OuterHttpsWrapperState {
+  square: number;
+  paren: number;
+  brace: number;
+  doubleQuote: boolean;
+  singleQuote: boolean;
+}
+
+function updateOuterHttpsWrappers(
+  text: string,
+  from: number,
+  to: number,
+  state: OuterHttpsWrapperState,
+): void {
+  for (let i = from; i < to; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x0a /* \n */ || code === 0x0d /* \r */) {
+      state.square = 0;
+      state.paren = 0;
+      state.brace = 0;
+      state.doubleQuote = false;
+      state.singleQuote = false;
+    } else if (state.doubleQuote && code === 0x5c /* \ */ && i + 1 < to) {
+      i += 1;
+    } else if (code === 0x22 /* " */ && !state.singleQuote) {
+      state.doubleQuote = !state.doubleQuote;
+    } else if (code === 0x27 /* ' */) {
+      if (state.singleQuote) {
+        state.singleQuote = false;
+      } else if (i === 0 || !isAsciiWordChar(text.charCodeAt(i - 1))) {
+        state.singleQuote = true;
+      }
+    } else if (code === 0x5b /* [ */) {
+      state.square += 1;
+    } else if (code === 0x5d /* ] */) {
+      if (state.square > 0) state.square -= 1;
+    } else if (code === 0x28 /* ( */) {
+      state.paren += 1;
+    } else if (code === 0x29 /* ) */) {
+      if (state.paren > 0) state.paren -= 1;
+    } else if (code === 0x7b /* { */) {
+      state.brace += 1;
+    } else if (code === 0x7d /* } */) {
+      if (state.brace > 0) state.brace -= 1;
+    }
+  }
+}
+
 /**
  * Linear-time token scanner starting right after `https://` that preserves balanced
- * `[...]` (IPv6 literals like `[::1]` and bracketed query parameters like `item[]=dummy`)
- * and `(...)`, while stopping on hard delimiters (`[\s"'<>]`) or unmatched closing `]` / `)`.
+ * `[...]` (IPv6 literals like `[::1]` and bracketed query parameters like `item[]=dummy`),
+ * `(...)`, and `{...}`, stopping on hard delimiters (`[\s"<>]`), an enclosing `'`, or a
+ * closing `]` / `)` / `}` ONLY when the surrounding log line actually opened a matching
+ * wrapper before the URL.
  */
 function scanGenericHttpsToken(
   scanWindow: string,
   restStart: number,
+  outer: OuterHttpsWrapperState,
+  stopOnSingleQuote: boolean,
 ): { end: number; hasImmediateDelimiter: boolean } {
   const len = scanWindow.length;
   let innerSquare = 0;
   let innerParen = 0;
+  let innerBrace = 0;
   let i = restStart;
 
   while (i < len) {
     const code = scanWindow.charCodeAt(i);
-    if (isGenericHttpsHardStop(code)) {
+    if (isGenericHttpsHardStop(code, stopOnSingleQuote)) {
       return { end: i, hasImmediateDelimiter: true };
     }
     if (code === 0x5b /* [ */) {
@@ -62,7 +126,7 @@ function scanGenericHttpsToken(
     } else if (code === 0x5d /* ] */) {
       if (innerSquare > 0) {
         innerSquare -= 1;
-      } else {
+      } else if (outer.square > 0) {
         return { end: i, hasImmediateDelimiter: true };
       }
     } else if (code === 0x28 /* ( */) {
@@ -70,7 +134,15 @@ function scanGenericHttpsToken(
     } else if (code === 0x29 /* ) */) {
       if (innerParen > 0) {
         innerParen -= 1;
-      } else {
+      } else if (outer.paren > 0) {
+        return { end: i, hasImmediateDelimiter: true };
+      }
+    } else if (code === 0x7b /* { */) {
+      innerBrace += 1;
+    } else if (code === 0x7d /* } */) {
+      if (innerBrace > 0) {
+        innerBrace -= 1;
+      } else if (outer.brace > 0) {
         return { end: i, hasImmediateDelimiter: true };
       }
     }
@@ -119,8 +191,9 @@ function normalizeExtractedHttpsUrl(rawToken: string): string {
 
 /**
  * Scans `scanWindow` for a complete `https://` URL token bounded immediately by a delimiter
- * (`[\s"'<>]` or an unmatched closing `)` / `]`) or stream EOF, validates it with `new URL(...)`,
- * and preserves explicit `:port`, IPv6 literals, path, and bracketed `?query` components.
+ * (`[\s"'<>]` or a closing `)` / `]` / `}` matching an outer wrapper opened on the same line)
+ * or stream EOF, validates it with `new URL(...)`, and preserves explicit `:port`, IPv6
+ * literals, path, and `?query` components.
  *
  * @internal Exported for deterministic unit testing.
  */
@@ -129,11 +202,28 @@ export function extractGenericHttpsUrl(
   streamEnded: boolean,
 ): string | undefined {
   HTTPS_SCHEME_RE.lastIndex = 0;
+  const outer: OuterHttpsWrapperState = {
+    square: 0,
+    paren: 0,
+    brace: 0,
+    doubleQuote: false,
+    singleQuote: false,
+  };
+  let wrapperCursor = 0;
   let match: RegExpExecArray | null;
   while ((match = HTTPS_SCHEME_RE.exec(scanWindow)) !== null) {
     const start = match.index;
+    updateOuterHttpsWrappers(scanWindow, wrapperCursor, start, outer);
+    wrapperCursor = start;
+    const stopOnSingleQuote =
+      outer.singleQuote || (start > 0 && scanWindow.charCodeAt(start - 1) === 0x27 /* ' */);
     const restStart = start + match[0].length;
-    const { end, hasImmediateDelimiter } = scanGenericHttpsToken(scanWindow, restStart);
+    const { end, hasImmediateDelimiter } = scanGenericHttpsToken(
+      scanWindow,
+      restStart,
+      outer,
+      stopOnSingleQuote,
+    );
     HTTPS_SCHEME_RE.lastIndex = Math.max(HTTPS_SCHEME_RE.lastIndex, end);
     if (end === restStart) {
       continue;
@@ -162,8 +252,8 @@ function formatEarlyExitMessage(
   code: number | null,
   signal: NodeJS.Signals | null,
   diagnostics: {
-    stdout: TunnelDiagnosticStream;
-    stderr: TunnelDiagnosticStream;
+    stdout: TunnelDiagnosticStream | TunnelDiagnosticBuffer;
+    stderr: TunnelDiagnosticStream | TunnelDiagnosticBuffer;
   },
   explicitExitCode?: number | null,
 ): string {
@@ -2155,13 +2245,11 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
-      let stdoutLogs = "";
-      let stdoutLogsTruncated = false;
-      let stderrLogs = "";
-      let stderrLogsTruncated = false;
+      const stdoutLogs = createTunnelDiagnosticBuffer(URL_SCAN_TAIL_CHARS);
+      const stderrLogs = createTunnelDiagnosticBuffer(URL_SCAN_TAIL_CHARS);
       const getDiagnostics = () => ({
-        stdout: { text: stdoutLogs, truncated: stdoutLogsTruncated },
-        stderr: { text: stderrLogs, truncated: stderrLogsTruncated },
+        stdout: stdoutLogs,
+        stderr: stderrLogs,
       });
       let stdoutEnded = !childStdout;
       let stderrEnded = !childStderr;
@@ -2228,15 +2316,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           if (text.length === 0 && !streamEnded) return;
           if (text.length > 0) {
             if (kind === "stdout") {
-              if (stdoutLogs.length + text.length > URL_SCAN_TAIL_CHARS) {
-                stdoutLogsTruncated = true;
-              }
-              stdoutLogs = (stdoutLogs + text).slice(-URL_SCAN_TAIL_CHARS);
+              stdoutLogs.append(text);
             } else {
-              if (stderrLogs.length + text.length > URL_SCAN_TAIL_CHARS) {
-                stderrLogsTruncated = true;
-              }
-              stderrLogs = (stderrLogs + text).slice(-URL_SCAN_TAIL_CHARS);
+              stderrLogs.append(text);
             }
           }
           // Scan the full incoming chunk concatenated with the retained boundary suffix
@@ -2316,6 +2398,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         for (const scanner of scanners) {
           scanner.clear();
         }
+        stdoutLogs.clear();
+        stderrLogs.clear();
         params.signal?.removeEventListener("abort", onAbort);
         if (stdoutScanner) {
           childStdout?.off("data", stdoutScanner.onData);
