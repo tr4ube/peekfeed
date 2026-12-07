@@ -68,7 +68,7 @@ interface PendingSubagentCall {
   childId: string;
   title: string;
   cwd?: string;
-  extraPaths?: string[];
+  extraPaths?: unknown[];
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -93,25 +93,37 @@ function anchorPathToCwd(filePath: string | undefined, cwd: string | undefined):
 function mergeStartContext(
   base: EventContext,
   startCwd: string | undefined,
-  anchoredPaths?: readonly string[],
+  anchoredPaths?: readonly unknown[],
 ): EventContext {
   let repoPath = base.repoPath;
-  const extraPaths = base.extraPaths ? [...base.extraPaths] : [];
+  const extraPaths: unknown[] = base.extraPaths ? [...base.extraPaths] : [];
+  const seenExtra = new Set<unknown>(extraPaths);
   let changed = false;
 
   if (startCwd !== undefined) {
     if (repoPath === undefined) {
       repoPath = startCwd;
       changed = true;
-    } else if (repoPath !== startCwd && !extraPaths.includes(startCwd)) {
-      extraPaths.push(startCwd);
-      changed = true;
+    } else {
+      const isInvalidStartCwd = typeof startCwd !== "string" || startCwd.length === 0;
+      if ((isInvalidStartCwd || repoPath !== startCwd) && !seenExtra.has(startCwd)) {
+        seenExtra.add(startCwd);
+        extraPaths.push(startCwd);
+        changed = true;
+      }
     }
   }
 
   if (anchoredPaths) {
     for (const path of anchoredPaths) {
-      if (path && path !== repoPath && !extraPaths.includes(path)) {
+      if (path === undefined) {
+        continue;
+      }
+      // Preserve explicitly supplied malformed/empty path values (e.g. "", null, 0, false, objects)
+      // so downstream containment, scope, and blocklist checks fail closed.
+      const isInvalid = typeof path !== "string" || path.length === 0;
+      if ((isInvalid || path !== repoPath) && !seenExtra.has(path)) {
+        seenExtra.add(path);
         extraPaths.push(path);
         changed = true;
       }
@@ -124,7 +136,7 @@ function mergeStartContext(
   return {
     ...base,
     repoPath,
-    ...(extraPaths.length > 0 ? { extraPaths } : {}),
+    ...(extraPaths.length > 0 ? { extraPaths: extraPaths as string[] } : {}),
   };
 }
 
@@ -234,7 +246,7 @@ export function stripSystemRemindersAcrossBlocks(texts: readonly string[]): stri
 
 /** First non-empty value among `keys` after `<system-reminder>` stripping. */
 function pickScrubbedString(obj: Record<string, unknown> | undefined, keys: string[]): string | undefined {
-  if (!obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     return undefined;
   }
   for (const key of keys) {
@@ -302,7 +314,7 @@ const CLAUDE_DIR_KEYS = ["cwd", "workdir", "working_directory"] as const;
 const CLAUDE_FILE_KEYS = ["file_path", "path", "notebook_path"] as const;
 
 function pickString(obj: Record<string, unknown> | undefined, keys: readonly string[]): string | undefined {
-  if (!obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     return undefined;
   }
   for (const key of keys) {
@@ -314,76 +326,121 @@ function pickString(obj: Record<string, unknown> | undefined, keys: readonly str
   return undefined;
 }
 
-function pickAllStrings(obj: Record<string, unknown> | undefined, keys: readonly string[]): string[] {
-  if (!obj) {
-    return [];
+function collectPathValues(
+  obj: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): { valid: string[]; invalid: unknown[] } {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { valid: [], invalid: [] };
   }
-  const values: string[] = [];
+  const valid: string[] = [];
+  const seenValid = new Set<string>();
+  const invalid: unknown[] = [];
   for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+      continue;
+    }
     const val = obj[key];
+    if (val === undefined) {
+      continue;
+    }
     // Preserve whitespace-only POSIX filenames and directories verbatim (e.g. " " or "  ").
-    if (typeof val === "string" && val.length > 0 && !values.includes(val)) {
-      values.push(val);
+    // Explicitly supplied empty or non-string path values are retained in `invalid` so
+    // callers fail closed instead of treating the tool call as pathless.
+    if (typeof val === "string" && val.length > 0) {
+      if (!seenValid.has(val)) {
+        seenValid.add(val);
+        valid.push(val);
+      }
+    } else {
+      invalid.push(val);
     }
   }
-  return values;
+  return { valid, invalid };
 }
 
 function extractAnchoredInputPaths(
-  input: Record<string, unknown> | undefined,
+  input: unknown,
   recordCwd: string | undefined,
 ): {
   primaryFilePath?: string;
   anchoredFiles: string[];
-  extraPaths: string[];
+  extraPaths: unknown[];
+  hasInvalidPath: boolean;
 } {
+  if (input !== undefined && (input === null || typeof input !== "object" || Array.isArray(input))) {
+    // A non-object tool input (e.g. null, array, primitive) cannot have verified path arguments.
+    const invalidSentinel: unknown = typeof input === "string" && input.length > 0 ? "" : input;
+    return {
+      primaryFilePath: undefined,
+      anchoredFiles: [],
+      extraPaths: [invalidSentinel],
+      hasInvalidPath: true,
+    };
+  }
+
+  const inputObj = input as Record<string, unknown> | undefined;
+  const dirValues = collectPathValues(inputObj, CLAUDE_DIR_KEYS);
+  const fileValues = collectPathValues(inputObj, CLAUDE_FILE_KEYS);
+
   const anchoredDirs: string[] = [];
-  for (const rawDir of pickAllStrings(input, CLAUDE_DIR_KEYS)) {
+  const seenAnchoredDirs = new Set<string>();
+  for (const rawDir of dirValues.valid) {
     const anchoredDir = anchorPathToCwd(rawDir, recordCwd);
-    if (anchoredDir !== undefined && !anchoredDirs.includes(anchoredDir)) {
+    if (anchoredDir !== undefined && !seenAnchoredDirs.has(anchoredDir)) {
+      seenAnchoredDirs.add(anchoredDir);
       anchoredDirs.push(anchoredDir);
     }
   }
 
   const primaryBaseDir = anchoredDirs[0] ?? recordCwd;
-  const rawFiles = pickAllStrings(input, CLAUDE_FILE_KEYS);
   const anchoredFiles: string[] = [];
+  const seenAnchoredFiles = new Set<string>();
   const allAnchoredFiles: string[] = [];
+  const seenAllAnchoredFiles = new Set<string>();
   let primaryFilePath: string | undefined;
 
-  for (const rawFile of rawFiles) {
+  for (const rawFile of fileValues.valid) {
     const primaryAnchored = anchorPathToCwd(rawFile, primaryBaseDir) ?? rawFile;
     if (primaryFilePath === undefined) {
       primaryFilePath = primaryAnchored;
     }
-    if (!anchoredFiles.includes(primaryAnchored)) {
+    if (!seenAnchoredFiles.has(primaryAnchored)) {
+      seenAnchoredFiles.add(primaryAnchored);
       anchoredFiles.push(primaryAnchored);
     }
-    if (!allAnchoredFiles.includes(primaryAnchored)) {
+    if (!seenAllAnchoredFiles.has(primaryAnchored)) {
+      seenAllAnchoredFiles.add(primaryAnchored);
       allAnchoredFiles.push(primaryAnchored);
     }
     if (!isAbsolute(rawFile)) {
       for (const baseDir of anchoredDirs) {
         const altAnchored = anchorPathToCwd(rawFile, baseDir);
-        if (altAnchored !== undefined && !allAnchoredFiles.includes(altAnchored)) {
+        if (altAnchored !== undefined && !seenAllAnchoredFiles.has(altAnchored)) {
+          seenAllAnchoredFiles.add(altAnchored);
           allAnchoredFiles.push(altAnchored);
         }
       }
     }
   }
 
-  const extraPaths: string[] = [];
-  for (const p of [...anchoredDirs, ...allAnchoredFiles]) {
-    if (!extraPaths.includes(p)) {
+  const invalidValues = [...dirValues.invalid, ...fileValues.invalid];
+  const hasInvalidPath = invalidValues.length > 0;
+
+  const extraPaths: unknown[] = [];
+  const seenExtra = new Set<unknown>();
+  for (const p of [...anchoredDirs, ...allAnchoredFiles, ...invalidValues]) {
+    if (!seenExtra.has(p)) {
+      seenExtra.add(p);
       extraPaths.push(p);
     }
   }
 
-  return { primaryFilePath, anchoredFiles, extraPaths };
+  return { primaryFilePath, anchoredFiles, extraPaths, hasInvalidPath };
 }
 
 function buildToolSummary(toolName: string, input: Record<string, unknown> | undefined): string {
-  const filePath = pickAllStrings(input, CLAUDE_FILE_KEYS)[0];
+  const filePath = collectPathValues(input, CLAUDE_FILE_KEYS).valid[0];
   const command = pickString(input, ["command", "cmd"]);
   const pattern = pickString(input, ["pattern", "query"]);
   const description = pickScrubbedString(input, ["description"]);
@@ -419,7 +476,8 @@ export class ClaudeSessionParser {
       command?: string;
       summary: string;
       cwd?: string;
-      extraPaths?: string[];
+      extraPaths?: unknown[];
+      hasInvalidPath?: boolean;
     }
   >();
   private lineSeq = 0;
@@ -468,25 +526,23 @@ export class ClaudeSessionParser {
       const childId = parsed.agentId ?? parsed.parentUuid ?? `sidechain-${this.lineSeq}`;
       const text = extractTextFromContent(parsed.message?.content);
       const sidechainCwd = recordCwd;
-      const touchedFiles: string[] = [];
-      const sidechainExtraPaths: string[] = [];
+      const touchedFilesSet = new Set<string>();
+      const sidechainExtraPathsSet = new Set<unknown>();
       if (Array.isArray(parsed.message?.content)) {
         for (const block of parsed.message.content) {
           if (block?.type === "tool_use") {
             const { anchoredFiles, extraPaths } = extractAnchoredInputPaths(block.input, sidechainCwd);
             for (const f of anchoredFiles) {
-              if (!touchedFiles.includes(f)) {
-                touchedFiles.push(f);
-              }
+              touchedFilesSet.add(f);
             }
             for (const p of extraPaths) {
-              if (!sidechainExtraPaths.includes(p)) {
-                sidechainExtraPaths.push(p);
-              }
+              sidechainExtraPathsSet.add(p);
             }
           }
         }
       }
+      const touchedFiles = Array.from(touchedFilesSet);
+      const sidechainExtraPaths = Array.from(sidechainExtraPathsSet);
       events.push({
         id: `${baseId}:sidechain`,
         ts,
@@ -595,7 +651,10 @@ export class ClaudeSessionParser {
                 filePath: pendingTool.filePath,
                 command: pendingTool.command,
                 rawStdout: isReadTool ? undefined : resultText || undefined,
-                rawFileContent: isReadTool ? resultText || undefined : undefined,
+                rawFileContent:
+                  isReadTool && !pendingTool.hasInvalidPath && pendingTool.filePath !== undefined
+                    ? resultText || undefined
+                    : undefined,
                 context: mergeStartContext(context, pendingTool.cwd, pendingTool.extraPaths),
               });
               this.pendingTools.delete(toolUseId);
@@ -650,10 +709,11 @@ export class ClaudeSessionParser {
             const childId = validToolUseId ?? `${baseId}:tool:${blockIdx}`;
 
             const startCwd = recordCwd;
-            const { primaryFilePath, extraPaths: inputExtraPaths } = extractAnchoredInputPaths(
-              input,
-              startCwd,
-            );
+            const {
+              primaryFilePath,
+              extraPaths: inputExtraPaths,
+              hasInvalidPath,
+            } = extractAnchoredInputPaths(input, startCwd);
 
             if (SUBAGENT_TOOLS.has(toolName)) {
               // Strip reminders BEFORE truncating so a cut can never leave a half-open reminder.
@@ -701,7 +761,7 @@ export class ClaudeSessionParser {
                 filePath,
                 changeType,
                 diffSummary: summary,
-                rawFileContent: newContent,
+                rawFileContent: hasInvalidPath ? undefined : newContent,
                 context: mergeStartContext(context, rawCwd, toolExtraPaths),
               });
             } else {
@@ -713,6 +773,7 @@ export class ClaudeSessionParser {
                   summary,
                   cwd: rawCwd,
                   ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
+                  ...(hasInvalidPath ? { hasInvalidPath: true } : {}),
                 });
               }
               events.push({

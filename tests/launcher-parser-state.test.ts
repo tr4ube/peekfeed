@@ -39,6 +39,7 @@ import { SharedStreamSession } from "../src/core/stream.ts";
 import { PeekfeedPublisherMcpServer } from "../src/mcp/publisher-server.ts";
 import {
   PeekfeedLauncherServer,
+  PreCutoffPendingTracker,
   type ActiveShareSummary,
   type LauncherAddress,
   type LauncherServerOptions,
@@ -9249,6 +9250,625 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       });
       const result = session.ingest(event);
       expect(result.status).toBe("dropped");
+    }
+  });
+
+  test("ClaudeSessionParser fails closed on malformed/non-string/empty tool path inputs and never exposes rawFileContent", async () => {
+    const canonicalRoot = realpathSync(workspaceDir);
+    const parser = new ClaudeSessionParser();
+    const repoScope = {
+      kind: "project" as const,
+      cutoff: { mode: "all" as const },
+      filter: { repoPath: canonicalRoot },
+    };
+
+    // 1. Positive control: valid in-workspace Read passes containment and retains rawFileContent.
+    const validStart = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "valid-read-start",
+        cwd: workspaceDir,
+        timestamp: 1000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-valid-read",
+              name: "Read",
+              input: { file_path: "README.md" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(validStart).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(validStart[0]!, canonicalRoot)).toEqual({ allowed: true });
+    const validDone = parser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "valid-read-done",
+        cwd: workspaceDir,
+        timestamp: 1005,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tu-valid-read",
+              content: "SYNTHETIC_VALID_READ_CONTENT",
+            },
+          ],
+        },
+      }),
+    );
+    expect(validDone).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(validDone[0]!, canonicalRoot)).toEqual({ allowed: true });
+    expect(validDone[0]!.kind === "tool_call" ? validDone[0]!.rawFileContent : undefined).toBe(
+      "SYNTHETIC_VALID_READ_CONTENT",
+    );
+
+    // 2. Malformed/non-string/empty path inputs on Read (plus non-object input) fail closed on
+    //    both start and completion and never attach rawFileContent.
+    const malformedInputs: Array<[string, unknown]> = [
+      ["empty-file_path", { file_path: "" }],
+      ["null-file_path", { file_path: null }],
+      ["number-file_path", { file_path: 42 }],
+      ["boolean-file_path", { file_path: false }],
+      ["object-file_path", { file_path: { target: "/outside/secret.txt" } }],
+      ["array-file_path", { file_path: ["/outside/secret.txt"] }],
+      ["empty-path", { path: "" }],
+      ["number-notebook_path", { notebook_path: 7 }],
+      ["empty-cwd", { cwd: "", file_path: "README.md" }],
+      ["null-workdir", { workdir: null, file_path: "README.md" }],
+      ["object-working_directory", { working_directory: {}, file_path: "README.md" }],
+      ["mixed-valid-and-empty", { file_path: "README.md", path: "" }],
+      ["non-object-null-input", null],
+      ["non-object-string-input", workspaceDir],
+      ["non-object-array-input", ["README.md"]],
+    ];
+
+    for (const [label, badInput] of malformedInputs) {
+      const toolId = `tu-bad-read-${label}`;
+      const startEvents = parser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: `bad-read-start-${label}`,
+          cwd: workspaceDir,
+          timestamp: 1100,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: toolId,
+                name: "Read",
+                input: badInput,
+              },
+            ],
+          },
+        }),
+      );
+      expect(startEvents).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(startEvents[0]!, canonicalRoot)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(startEvents[0]!, repoScope)).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+
+      const doneEvents = parser.parseLine(
+        JSON.stringify({
+          type: "user",
+          uuid: `bad-read-done-${label}`,
+          cwd: workspaceDir,
+          timestamp: 1110,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: toolId,
+                content: `SYNTHETIC_UNVERIFIED_SECRET_${label}`,
+              },
+            ],
+          },
+        }),
+      );
+      expect(doneEvents).toHaveLength(1);
+      const doneEv = doneEvents[0]!;
+      expect(doneEv.kind).toBe("tool_call");
+      if (doneEv.kind === "tool_call") {
+        expect(doneEv.rawFileContent).toBeUndefined();
+      }
+      expect(verifyEventWorkspaceContainment(doneEv, canonicalRoot)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(doneEv, repoScope)).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "claude" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { includeRawFileContent: true },
+      });
+      expect(session.ingest(startEvents[0]!).status).toBe("dropped");
+      expect(session.ingest(doneEv).status).toBe("dropped");
+      expect(JSON.stringify(session.getHostPreviewEvents())).not.toContain(
+        `SYNTHETIC_UNVERIFIED_SECRET_${label}`,
+      );
+    }
+
+    // 3. File-modify tool with mixed valid + invalid path suppresses rawFileContent and fails closed.
+    const badWriteEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "bad-write-mixed",
+        cwd: workspaceDir,
+        timestamp: 1200,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-bad-write",
+              name: "Write",
+              input: { file_path: "README.md", path: "", content: "SYNTHETIC_WRITE_SECRET" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(badWriteEvents).toHaveLength(1);
+    expect(badWriteEvents[0]!.kind).toBe("file_change");
+    if (badWriteEvents[0]!.kind === "file_change") {
+      expect(badWriteEvents[0]!.rawFileContent).toBeUndefined();
+    }
+    expect(verifyEventWorkspaceContainment(badWriteEvents[0]!, canonicalRoot)).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+
+    // 4. Sidechain tool_use with malformed path also fails closed.
+    const badSidechainEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        isSidechain: true,
+        uuid: "bad-sidechain-path",
+        agentId: "agent-bad-path",
+        cwd: workspaceDir,
+        timestamp: 1210,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-bad-sc",
+              name: "Read",
+              input: { file_path: "" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(badSidechainEvents).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(badSidechainEvents[0]!, canonicalRoot)).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+
+    // 5. End-to-end live launcher pauses with workspace_drift on malformed file_path Read
+    //    before publishing either the start or the completion content.
+    const now = Date.now();
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-malformed-tool-path", "claude-malformed-tool-path.jsonl"),
+      now - 10_000,
+      {
+        type: "assistant",
+        uuid: "malformed-tool-path-anchor",
+        cwd: workspaceDir,
+        timestamp: now - 10_000,
+        message: { role: "assistant", content: "Anchor" },
+      },
+    );
+    const currentLauncher = createLauncher();
+    try {
+      const started = await currentLauncher.start();
+      const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+      const { sessions } = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+      ).json()) as { sessions: Array<{ pin: string; title: string }> };
+      const sess = sessions.find((s) => s.title.includes("claude-malformed-tool-path"));
+      expect(sess).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: sess!.pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const share = (await startRes.json()) as ActiveShareSummary;
+      const guestToken = await knockGuest(share.localUrl);
+
+      appendFileSync(
+        claudePath,
+        [
+          {
+            type: "assistant",
+            uuid: "live-malformed-read-start",
+            cwd: workspaceDir,
+            timestamp: Date.now() + 100,
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "tu-live-bad-read",
+                  name: "Read",
+                  input: { file_path: 12345 },
+                },
+              ],
+            },
+          },
+          {
+            type: "user",
+            uuid: "live-malformed-read-done",
+            cwd: workspaceDir,
+            timestamp: Date.now() + 150,
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "tu-live-bad-read",
+                  content: "SYNTHETIC_LIVE_MALFORMED_FILE_SECRET",
+                },
+              ],
+            },
+          },
+        ]
+          .map((r) => JSON.stringify(r) + "\n")
+          .join(""),
+        "utf8",
+      );
+
+      await waitFor(async () => {
+        const active = (await (
+          await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+        ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+        return active.share?.paused === true && active.share.pauseReason === "workspace_drift";
+      });
+
+      const guestEvents = await fetchGuestEvents(share.localUrl, guestToken);
+      expect(guestEvents).toHaveLength(0);
+      expect(JSON.stringify(guestEvents)).not.toContain("SYNTHETIC_LIVE_MALFORMED_FILE_SECRET");
+    } finally {
+      await closeLauncher(currentLauncher);
+    }
+  });
+
+  test("ClaudeSessionParser deduplicates large distinct-path sidechain records in linear time", () => {
+    const parser = new ClaudeSessionParser();
+    const distinctCount = 4_000;
+    const blocks: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < distinctCount; i += 1) {
+      blocks.push({
+        type: "tool_use",
+        id: `sc-tu-${i}`,
+        name: "Read",
+        input: { file_path: `src/file-${i}.ts` },
+      });
+      if (i % 25 === 0) {
+        // Interleave duplicate paths to verify O(1) Set deduplication preserves order.
+        blocks.push({
+          type: "tool_use",
+          id: `sc-tu-dup-${i}`,
+          name: "Read",
+          input: { file_path: "src/file-0.ts" },
+        });
+      }
+    }
+
+    const line = JSON.stringify({
+      type: "assistant",
+      isSidechain: true,
+      uuid: "sc-large-distinct",
+      parentUuid: "sc-parent",
+      agentId: "agent-large",
+      cwd: workspaceDir,
+      timestamp: 2000,
+      message: {
+        role: "assistant",
+        content: blocks,
+      },
+    });
+
+    const startedAt = performance.now();
+    const events = parser.parseLine(line);
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(events).toHaveLength(1);
+    const ev = events[0]!;
+    expect(ev.kind).toBe("subagent_event");
+    if (ev.kind === "subagent_event") {
+      expect(ev.touchedFiles).toHaveLength(distinctCount);
+      expect(ev.touchedFiles![0]).toBe(join(workspaceDir, "src/file-0.ts"));
+      expect(ev.touchedFiles![distinctCount - 1]).toBe(
+        join(workspaceDir, `src/file-${distinctCount - 1}.ts`),
+      );
+      expect(new Set(ev.touchedFiles).size).toBe(distinctCount);
+    }
+    expect(ev.context?.extraPaths).toHaveLength(distinctCount);
+    expect(new Set(ev.context?.extraPaths).size).toBe(distinctCount);
+    // Linear O(n) Set deduplication easily completes well under 1.5s even on slow CI runners.
+    expect(elapsedMs).toBeLessThan(1500);
+  });
+
+  test("PreCutoffPendingTracker bounds preCutoffClaudeRecordIds, pending IDs, and aliases while failing closed after eviction", async () => {
+    // Part A: Direct unit check on strict caps + fail-closed sanitization of evicted pre-cutoff IDs.
+    const cap = 16;
+    const tracker = new PreCutoffPendingTracker("claude", {
+      maxPreCutoffClaudeRecordIds: cap,
+      maxPreCutoffPendingIds: cap,
+      maxPreCutoffAliasEntries: cap,
+    });
+    const parser = new ClaudeSessionParser();
+
+    for (let i = 0; i < 64; i += 1) {
+      const toolLine = JSON.stringify({
+        type: "assistant",
+        uuid: `pre-uuid-${i}`,
+        parentUuid: `pre-parent-${i}`,
+        cwd: workspaceDir,
+        timestamp: 1000 + i,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: `tu-pre-${i}`,
+              name: "Bash",
+              input: { command: `echo SYNTHETIC_PRE_CMD_${i}` },
+            },
+            {
+              type: "tool_use",
+              id: `sub-pre-${i}`,
+              name: "Task",
+              input: { description: `SYNTHETIC_PRE_SUBTITLE_${i}` },
+            },
+          ],
+        },
+      });
+      tracker.observePreCutoffRecord(toolLine, parser.parseLine(toolLine));
+    }
+
+    const statsAfterObserve = tracker.getStats();
+    expect(statsAfterObserve.preCutoffClaudeRecordIdsSize).toBeLessThanOrEqual(cap);
+    expect(statsAfterObserve.preCutoffClaudeRecordIdsOverflowed).toBe(true);
+    expect(statsAfterObserve.pendingToolIdsSize).toBeLessThanOrEqual(cap);
+    expect(statsAfterObserve.pendingToolIdsOverflowed).toBe(true);
+    expect(statsAfterObserve.pendingSubagentIdsSize).toBeLessThanOrEqual(cap);
+    expect(statsAfterObserve.pendingSubagentIdsOverflowed).toBe(true);
+
+    // Live completion referencing the earliest EVICTED pre-cutoff tool_use and Task IDs must
+    // still fail closed and never leak pre-cutoff command, summary, or subagent title/IDs.
+    const liveResultLine = JSON.stringify({
+      type: "user",
+      uuid: "live-res-evicted-0",
+      cwd: workspaceDir,
+      timestamp: 5000,
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "tu-pre-0", content: "live tool output" },
+          { type: "tool_result", tool_use_id: "sub-pre-0", content: "live sub output" },
+        ],
+      },
+    });
+    const sanitizedCompletions = tracker.sanitizeLiveEvents(
+      liveResultLine,
+      parser.parseLine(liveResultLine),
+    );
+    expect(sanitizedCompletions).toHaveLength(2);
+    const serializedCompletions = JSON.stringify(sanitizedCompletions);
+    expect(serializedCompletions).not.toContain("SYNTHETIC_PRE_CMD_0");
+    expect(serializedCompletions).not.toContain("SYNTHETIC_PRE_SUBTITLE_0");
+    expect(serializedCompletions).not.toContain("sub-pre-0");
+    expect(serializedCompletions).not.toContain("pre-uuid-0");
+
+    // Live sidechain records referencing evicted pre-cutoff UUIDs/agentIds must anonymize every
+    // ID while keeping alias maps strictly bounded to `cap`.
+    for (let i = 0; i < 40; i += 1) {
+      const scLine = JSON.stringify({
+        type: "assistant",
+        isSidechain: true,
+        uuid: `live-sc-${i}`,
+        parentUuid: `pre-uuid-${i}`,
+        agentId: `pre-agent-${i}`,
+        cwd: workspaceDir,
+        timestamp: 6000 + i,
+        message: { role: "assistant", content: "sidechain tick" },
+      });
+      const sanitizedSc = tracker.sanitizeLiveEvents(scLine, parser.parseLine(scLine));
+      expect(sanitizedSc).toHaveLength(1);
+      const scSerialized = JSON.stringify(sanitizedSc[0]);
+      expect(scSerialized).not.toContain(`pre-uuid-${i}`);
+      expect(scSerialized).not.toContain(`pre-agent-${i}`);
+    }
+    const statsAfterAliases = tracker.getStats();
+    expect(statsAfterAliases.parentAliasSize).toBeLessThanOrEqual(cap);
+    expect(statsAfterAliases.childAliasSize).toBeLessThanOrEqual(cap);
+
+    // Part B: End-to-end LauncherServer test with small `maxPreCutoffTrackerIds` verifying
+    // delayed pre-cutoff Claude records after startup cannot exhaust the set, cannot bypass
+    // the cutoff via delayed tool_result, and cannot leak evicted pre-cutoff tool/subagent metadata.
+    const now = Date.now();
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-bounded-precutoff", "claude-bounded-precutoff.jsonl"),
+      now - 20_000,
+      {
+        type: "assistant",
+        uuid: "bounded-anchor",
+        cwd: workspaceDir,
+        timestamp: now - 20_000,
+        message: { role: "assistant", content: "Anchor" },
+      },
+    );
+
+    const currentLauncher = createLauncher({ maxPreCutoffTrackerIds: 8 });
+    try {
+      const started = await currentLauncher.start();
+      const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+      const { sessions } = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+      ).json()) as { sessions: Array<{ pin: string; title: string }> };
+      const sess = sessions.find((s) => s.title.includes("claude-bounded-precutoff"));
+      expect(sess).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: sess!.pin },
+          admissionMode: "auto",
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const share = (await startRes.json()) as ActiveShareSummary;
+      const guestToken = await knockGuest(share.localUrl);
+
+      const delayedAndLiveRecords: unknown[] = [];
+      for (let i = 0; i < 32; i += 1) {
+        delayedAndLiveRecords.push({
+          type: "assistant",
+          uuid: `delayed-pre-uuid-${i}`,
+          parentUuid: `delayed-pre-parent-${i}`,
+          cwd: workspaceDir,
+          timestamp: now - 10_000 + i * 10,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: `delayed-tu-${i}`,
+                name: "Bash",
+                input: { command: `echo SYNTHETIC_EVICTED_PRE_CMD_${i}` },
+              },
+              {
+                type: "tool_use",
+                id: `delayed-sub-${i}`,
+                name: "Task",
+                input: { description: `SYNTHETIC_EVICTED_PRE_SUB_${i}` },
+              },
+            ],
+          },
+        });
+      }
+      // Delayed pre-cutoff tool_result referencing an evicted pre-cutoff tool_use (must NOT bypass cutoff).
+      delayedAndLiveRecords.push({
+        type: "user",
+        uuid: "delayed-pre-tool-result",
+        cwd: workspaceDir,
+        timestamp: now - 2_000,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "delayed-tu-1",
+              content: "SYNTHETIC_DELAYED_PRE_RESULT_MUST_STAY_HIDDEN",
+            },
+          ],
+        },
+      });
+      // Live completions & sidechain referencing the earliest EVICTED pre-cutoff IDs (`i = 0`).
+      delayedAndLiveRecords.push(
+        {
+          type: "user",
+          uuid: "live-evicted-completions",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 150,
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "delayed-tu-0", content: "ok" },
+              { type: "tool_result", tool_use_id: "delayed-sub-0", content: "done" },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          isSidechain: true,
+          uuid: "live-sc-evicted",
+          parentUuid: "delayed-pre-uuid-0",
+          agentId: "delayed-sub-0",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: { role: "assistant", content: "live sidechain progress" },
+        },
+        {
+          type: "assistant",
+          uuid: "live-bounded-sentinel",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 250,
+          message: { role: "assistant", content: "BOUNDED_PRECUTOFF_SENTINEL" },
+        },
+      );
+
+      appendFileSync(
+        claudePath,
+        delayedAndLiveRecords.map((r) => JSON.stringify(r) + "\n").join(""),
+        "utf8",
+      );
+
+      await waitFor(async () => {
+        const evs = await fetchGuestEvents(share.localUrl, guestToken);
+        return evs.some(
+          (e) => e.kind === "chat" && e.payload.text === "BOUNDED_PRECUTOFF_SENTINEL",
+        );
+      });
+
+      const events = await fetchGuestEvents(share.localUrl, guestToken);
+      const status = await fetchGuestStatus(share.localUrl, guestToken);
+      const serialized = JSON.stringify({ events, status });
+
+      expect(serialized).not.toContain("SYNTHETIC_EVICTED_PRE_CMD_0");
+      expect(serialized).not.toContain("SYNTHETIC_EVICTED_PRE_SUB_0");
+      expect(serialized).not.toContain("SYNTHETIC_DELAYED_PRE_RESULT_MUST_STAY_HIDDEN");
+      expect(serialized).not.toContain("delayed-pre-uuid-0");
+      expect(serialized).not.toContain("delayed-sub-0");
+
+      const activity = events.find(
+        (e): e is Extract<ProjectedStreamEvent, { kind: "activity" }> => e.kind === "activity",
+      );
+      expect(activity).toBeDefined();
+      expect(activity?.payload.toolName).toBe("Bash");
+      expect(activity?.payload.summary).toBe("Bash (completed)");
+      expect(activity?.payload.command).toBeUndefined();
+
+      const subEvents = events.filter(
+        (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> =>
+          e.kind === "subagent_summary",
+      );
+      expect(subEvents.length).toBeGreaterThanOrEqual(2);
+      for (const sub of subEvents) {
+        expect(sub.payload.childId).toMatch(/^pre-cutoff-(?:child|parent)-\d+$/);
+        expect(sub.payload.parentEventId).toMatch(/^pre-cutoff-parent-\d+$/);
+      }
+    } finally {
+      await closeLauncher(currentLauncher);
     }
   });
 });
