@@ -22,7 +22,13 @@ import {
   type StreamFreshness,
 } from "./core/model.ts";
 import { SharedStreamSession } from "./core/stream.ts";
-import { appendUrlPath, formatSafeUrlForLog, quotePosixShellArg } from "./core/url.ts";
+import {
+  appendUrlPath,
+  buildShellCommands,
+  detectHostShell,
+  formatLabeledShellCommands,
+  formatSafeUrlForLog,
+} from "./core/url.ts";
 import {
   resolveLocalHostConnection,
   servePublisherMcpOverStdio,
@@ -1343,6 +1349,10 @@ export async function runShare(
       state: session.getState(),
     });
 
+    const hostShell = detectHostShell();
+    const mcpCommands = buildShellCommands("bun run src/cli.ts mcp", shareUrl);
+    const watchCommands = buildShellCommands("bun run src/cli.ts watch", shareUrl, "--json");
+
     if (jsonOutput) {
       console.log(
         JSON.stringify({
@@ -1368,8 +1378,11 @@ export async function runShare(
           envLiteralsArmed: envLiterals.length,
           discordShareText,
           guestAgentPrompt,
-          mcpCommand: `bun run src/cli.ts mcp ${quotePosixShellArg(shareUrl)}`,
-          watchCommand: `bun run src/cli.ts watch ${quotePosixShellArg(shareUrl)} --json`,
+          commandShell: hostShell,
+          mcpCommand: mcpCommands[hostShell],
+          watchCommand: watchCommands[hostShell],
+          mcpCommands,
+          watchCommands,
         }),
       );
     } else if (!disableTui && process.stdin.isTTY && process.stdout.isTTY) {
@@ -1396,7 +1409,9 @@ export async function runShare(
       console.log(`\nPass to ANY agent (simplest):`);
       console.log(`  ${safeGuestAgentPrompt}`);
       console.log(`\nOr connect via Read-only MCP:`);
-      console.log(`  bun run src/cli.ts mcp ${quotePosixShellArg(safeShareUrl)}`);
+      for (const cmdLine of formatLabeledShellCommands("bun run src/cli.ts mcp", safeShareUrl)) {
+        console.log(`  ${cmdLine}`);
+      }
     }
   } catch (err) {
     const { rethrow } = await shutdownController.handleStartupError(err);

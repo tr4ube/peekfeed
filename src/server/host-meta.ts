@@ -96,22 +96,159 @@ interface AcquiredLock {
   ino: number;
 }
 
+interface LockAcquisitionContext {
+  linkSyncImpl?: typeof linkSync;
+  hardLinksUnsupported: boolean;
+}
+
+const HARD_LINK_UNSUPPORTED_CODES = new Set([
+  "EOPNOTSUPP",
+  "ENOTSUP",
+  "ENOSYS",
+  "EXDEV",
+  "EPERM",
+]);
+
+const CHMOD_UNSUPPORTED_CODES = new Set(["EOPNOTSUPP", "ENOTSUP", "ENOSYS"]);
+
+function isHardLinkUnsupportedError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && HARD_LINK_UNSUPPORTED_CODES.has(code);
+}
+
+function isChmodUnsupportedError(err: unknown, tolerateEperm: boolean): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code !== "string") {
+    return false;
+  }
+  return CHMOD_UNSUPPORTED_CODES.has(code) || (tolerateEperm && code === "EPERM");
+}
+
+function writeAndFinalizeLockFd(
+  fd: number,
+  lockPath: string,
+  payload: Buffer,
+  tolerateChmodEperm: boolean,
+): { dev: number; ino: number } {
+  let offset = 0;
+  while (offset < payload.byteLength) {
+    const written = writeSync(fd, payload, offset, payload.byteLength - offset);
+    if (written <= 0) {
+      throw new Error(`Short write while creating host metadata lock: ${lockPath}`);
+    }
+    offset += written;
+  }
+  if (process.platform !== "win32") {
+    try {
+      fchmodSync(fd, 0o600);
+    } catch (err) {
+      if (!isChmodUnsupportedError(err, tolerateChmodEperm)) {
+        throw err;
+      }
+    }
+  }
+  fsyncSync(fd);
+  const stat = fstatSync(fd);
+  if (stat.size !== payload.byteLength) {
+    throw new Error(`Incomplete write while creating host metadata lock: ${lockPath}`);
+  }
+  return { dev: stat.dev, ino: stat.ino };
+}
+
+function verifyPublishedLockIdentity(
+  lockPath: string,
+  expectedDev: number,
+  expectedIno: number,
+  expectedSize: number,
+): boolean {
+  let publishedStat;
+  try {
+    publishedStat = lstatSync(lockPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    throw err;
+  }
+  return (
+    !publishedStat.isSymbolicLink() &&
+    publishedStat.isFile() &&
+    publishedStat.dev === expectedDev &&
+    publishedStat.ino === expectedIno &&
+    publishedStat.size === expectedSize
+  );
+}
+
+/**
+ * Fallback atomic lock acquisition for filesystems without hard links (e.g. exFAT/FAT32):
+ * atomically creates `lockPath` exclusively via `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`,
+ * writes the full JSON payload, fsyncs, and verifies the published regular-file identity.
+ */
+function tryAcquireLockFileDirect(
+  lockPath: string,
+  payload: Buffer,
+  openFlags: number,
+): AcquiredLock | undefined {
+  let fd: number | undefined;
+  let createdIdentity: { dev: number; ino: number } | undefined;
+  let acquired = false;
+  try {
+    try {
+      fd = openSync(lockPath, openFlags, 0o600);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST" || code === "ELOOP") {
+        return undefined;
+      }
+      throw err;
+    }
+
+    const initialStat = fstatSync(fd);
+    createdIdentity = { dev: initialStat.dev, ino: initialStat.ino };
+
+    const stat = writeAndFinalizeLockFd(fd, lockPath, payload, true);
+    closeSync(fd);
+    fd = undefined;
+
+    if (!verifyPublishedLockIdentity(lockPath, stat.dev, stat.ino, payload.byteLength)) {
+      return undefined;
+    }
+
+    acquired = true;
+    return { dev: stat.dev, ino: stat.ino };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors during teardown
+      }
+    }
+    if (!acquired && createdIdentity) {
+      safeUnlinkOwnedLock(lockPath, createdIdentity.dev, createdIdentity.ino);
+    }
+  }
+}
+
 /**
  * Atomically publishes a complete lock ownership file at `lockPath` without replacing an
  * existing file: writes the full JSON payload to a unique `0o600` temp file in `directory`,
  * fsyncs and closes it, links it into `lockPath` with `linkSync` (fails with `EEXIST` if
  * already present), and unlinks the temp path. Readers therefore never observe a partial
- * or empty lockfile.
+ * or empty lockfile on POSIX/NTFS filesystems.
+ *
+ * When the underlying filesystem does not support hard links (`EOPNOTSUPP`, `ENOTSUP`,
+ * `ENOSYS`, `EXDEV`, or `EPERM`, such as exFAT/FAT32), cleanly unlinks the temp file and
+ * falls back to atomic `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` creation at `lockPath`,
+ * preserving mutual exclusion and symlink safety.
  */
 function tryAcquireLockFile(
   directory: string,
   lockPath: string,
   payloadObj: LockPayload,
+  ctx?: LockAcquisitionContext,
 ): AcquiredLock | undefined {
-  const tmpPath = resolve(
-    directory,
-    `.host-lock-tmp-${process.pid}-${randomBytes(12).toString("hex")}`,
-  );
   const openFlags =
     constants.O_CREAT |
     constants.O_EXCL |
@@ -119,58 +256,50 @@ function tryAcquireLockFile(
     (constants.O_NOFOLLOW ?? 0);
   const payload = Buffer.from(`${JSON.stringify(payloadObj)}\n`, "utf8");
 
+  if (ctx?.hardLinksUnsupported) {
+    return tryAcquireLockFileDirect(lockPath, payload, openFlags);
+  }
+
+  const tmpPath = resolve(
+    directory,
+    `.host-lock-tmp-${process.pid}-${randomBytes(12).toString("hex")}`,
+  );
+  const linkImpl = ctx?.linkSyncImpl ?? linkSync;
+
   let fd: number | undefined;
   let tmpCreated = false;
   try {
     fd = openSync(tmpPath, openFlags, 0o600);
     tmpCreated = true;
-    let offset = 0;
-    while (offset < payload.byteLength) {
-      const written = writeSync(fd, payload, offset, payload.byteLength - offset);
-      if (written <= 0) {
-        throw new Error(`Short write while creating host metadata lock: ${lockPath}`);
-      }
-      offset += written;
-    }
-    if (process.platform !== "win32") {
-      fchmodSync(fd, 0o600);
-    }
-    fsyncSync(fd);
-    const stat = fstatSync(fd);
-    if (stat.size !== payload.byteLength) {
-      throw new Error(`Incomplete write while creating host metadata lock: ${lockPath}`);
-    }
+    const stat = writeAndFinalizeLockFd(fd, lockPath, payload, false);
     closeSync(fd);
     fd = undefined;
 
     try {
-      linkSync(tmpPath, lockPath);
+      linkImpl(tmpPath, lockPath);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
         return undefined;
+      }
+      if (isHardLinkUnsupportedError(err)) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // ignore ENOENT or cleanup races
+        }
+        tmpCreated = false;
+        if (ctx) {
+          ctx.hardLinksUnsupported = true;
+        }
+        return tryAcquireLockFileDirect(lockPath, payload, openFlags);
       }
       throw err;
     }
 
     // Verify that `lockPath` points to our exact published (dev, ino) regular file
     // before entering any critical section.
-    let publishedStat;
-    try {
-      publishedStat = lstatSync(lockPath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        return undefined;
-      }
-      throw err;
-    }
-    if (
-      publishedStat.isSymbolicLink() ||
-      !publishedStat.isFile() ||
-      publishedStat.dev !== stat.dev ||
-      publishedStat.ino !== stat.ino ||
-      publishedStat.size !== payload.byteLength
-    ) {
+    if (!verifyPublishedLockIdentity(lockPath, stat.dev, stat.ino, payload.byteLength)) {
       return undefined;
     }
 
@@ -465,6 +594,7 @@ function tryReclaimStaleLock(
   target: LockInspection,
   staleLockMs: number,
   onReclaimPhase?: (event: ReclaimPhaseEvent) => void,
+  lockCtx?: LockAcquisitionContext,
 ): boolean {
   if (target.dev === undefined || target.ino === undefined) {
     return false;
@@ -503,12 +633,17 @@ function tryReclaimStaleLock(
     generation: nextGen,
   });
   const reclaimToken = randomBytes(16).toString("hex");
-  const acquiredReclaim = tryAcquireLockFile(directory, reclaimPath, {
-    pid: process.pid,
-    owner: `${process.pid}:${reclaimToken}`,
-    token: reclaimToken,
-    createdAt: Date.now(),
-  });
+  const acquiredReclaim = tryAcquireLockFile(
+    directory,
+    reclaimPath,
+    {
+      pid: process.pid,
+      owner: `${process.pid}:${reclaimToken}`,
+      token: reclaimToken,
+      createdAt: Date.now(),
+    },
+    lockCtx,
+  );
   if (!acquiredReclaim) {
     // Another contender won `nextGen` atomically. Never unlink `reclaimPath` here.
     return false;
@@ -607,7 +742,9 @@ function withHostMetadataLock<T>(
     onLockContended?: () => void;
     onReclaimPhase?: (event: ReclaimPhaseEvent) => void;
     onBeforeLockOpen?: () => void;
+    linkSyncImpl?: typeof linkSync;
   },
+  sharedCtx?: LockAcquisitionContext,
 ): T {
   const lockPath = resolve(directory, HOST_META_LOCK_NAME);
   const lockTimeoutMs = options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
@@ -615,14 +752,23 @@ function withHostMetadataLock<T>(
   const lockToken = randomBytes(16).toString("hex");
   const lockOwner = `${process.pid}:${lockToken}`;
   const deadline = Date.now() + lockTimeoutMs;
+  const lockCtx: LockAcquisitionContext = sharedCtx ?? {
+    linkSyncImpl: options?.linkSyncImpl,
+    hardLinksUnsupported: false,
+  };
 
   while (true) {
-    const acquired = tryAcquireLockFile(directory, lockPath, {
-      pid: process.pid,
-      owner: lockOwner,
-      token: lockToken,
-      createdAt: Date.now(),
-    });
+    const acquired = tryAcquireLockFile(
+      directory,
+      lockPath,
+      {
+        pid: process.pid,
+        owner: lockOwner,
+        token: lockToken,
+        createdAt: Date.now(),
+      },
+      lockCtx,
+    );
     if (acquired) {
       try {
         sweepOrphanedReclaimLocks(directory, Math.min(staleLockMs, RECLAIM_STALE_MS));
@@ -637,7 +783,16 @@ function withHostMetadataLock<T>(
       continue;
     }
     if (info.stale) {
-      if (tryReclaimStaleLock(directory, lockPath, info, staleLockMs, options?.onReclaimPhase)) {
+      if (
+        tryReclaimStaleLock(
+          directory,
+          lockPath,
+          info,
+          staleLockMs,
+          options?.onReclaimPhase,
+          lockCtx,
+        )
+      ) {
         continue;
       }
     } else {
@@ -682,6 +837,8 @@ export interface PublishHostMetadataOptions {
   onLockContended?: () => void;
   /** Optional test hook invoked at deterministic stages during stale-lock reclamation. */
   onReclaimPhase?: (event: ReclaimPhaseEvent) => void;
+  /** Optional test hook overriding `linkSync` (e.g. to simulate filesystems without hard links such as exFAT/FAT32). */
+  linkSyncImpl?: typeof linkSync;
 }
 
 /**
@@ -718,6 +875,11 @@ export function publishHostMetadata(
     Buffer.byteLength(serializedMetadata, "utf8"),
   );
 
+  const lockCtx: LockAcquisitionContext = {
+    linkSyncImpl: options?.linkSyncImpl,
+    hardLinksUnsupported: false,
+  };
+
   ensureValidDirectory();
   const publishedIno = withHostMetadataLock(
     directory,
@@ -727,7 +889,13 @@ export function publishHostMetadata(
       try {
         const temporaryFile = resolve(temporaryDirectory, "host.json");
         writeFileSync(temporaryFile, serializedMetadata, { mode: 0o600 });
-        chmodSync(temporaryFile, 0o600);
+        try {
+          chmodSync(temporaryFile, 0o600);
+        } catch (err) {
+          if (!isChmodUnsupportedError(err, lockCtx.hardLinksUnsupported)) {
+            throw err;
+          }
+        }
         const ino = lstatSync(temporaryFile).ino;
         renameSync(temporaryFile, hostMetaPath);
         return ino;
@@ -736,6 +904,7 @@ export function publishHostMetadata(
       }
     },
     options,
+    lockCtx,
   );
 
   const cleanup = () => {
@@ -834,6 +1003,7 @@ export function publishHostMetadata(
         }
       },
       options,
+      lockCtx,
     );
   };
   return Object.assign(cleanup, { hostMetaPath });

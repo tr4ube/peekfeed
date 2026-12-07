@@ -1,5 +1,5 @@
 import type { AdmissionMode, StreamLifecycleState } from "../core/model.ts";
-import { appendUrlPath, normalizeBaseUrl, quotePosixShellArg } from "../core/url.ts";
+import { appendUrlPath, buildShellCommands, normalizeBaseUrl } from "../core/url.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 
 export interface DiscordShareMessageOptions {
@@ -22,10 +22,22 @@ const MAX_DISCORD_GOAL_CHARS = 100;
 const MAX_OG_TITLE_CHARS = 80;
 const MAX_OG_DESCRIPTION_CHARS = 160;
 
-const SAFE_UNQUOTED_URL_ARG_RE = /^[A-Za-z0-9_.:/@+-]+$/;
-
-function formatShellUrlArg(url: string): string {
-  return SAFE_UNQUOTED_URL_ARG_RE.test(url) ? url : quotePosixShellArg(url);
+function formatDiscordMcpLines(url: string): string[] {
+  const cmds = buildShellCommands("bun run src/cli.ts mcp", url);
+  if (cmds.posix === cmds.powershell && cmds.posix === cmds.cmd) {
+    return [`MCP接続: \`${cmds.posix}\``];
+  }
+  if (cmds.posix === cmds.powershell) {
+    return [
+      `MCP接続 (sh/PowerShell): \`${cmds.posix}\``,
+      `MCP接続 (cmd.exe): \`${cmds.cmd}\``,
+    ];
+  }
+  return [
+    `MCP接続 (sh): \`${cmds.posix}\``,
+    `MCP接続 (PowerShell): \`${cmds.powershell}\``,
+    `MCP接続 (cmd.exe): \`${cmds.cmd}\``,
+  ];
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -71,7 +83,7 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
     return [
       "**peekfeed** — ライブ共有（Read-Only・手動ノック）",
       `閲覧 / ノック: ${cleanShareUrl}`,
-      `MCP接続: \`bun run src/cli.ts mcp ${formatShellUrlArg(cleanShareUrl)}\``,
+      ...formatDiscordMcpLines(cleanShareUrl),
     ].join("\n");
   }
 

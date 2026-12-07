@@ -15,7 +15,7 @@ import {
   type RawAgentEvent,
 } from "../core/model.ts";
 import { AccessDeniedError, isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
-import { appendUrlPath, normalizeBaseUrl, quotePosixShellArg } from "../core/url.ts";
+import { appendUrlPath, formatLabeledShellCommands, normalizeBaseUrl } from "../core/url.ts";
 import {
   handleMcpJsonRpcRequest,
   LocalGuestStreamClient,
@@ -1054,10 +1054,15 @@ export class PeekfeedSidecarServer {
           sendText(res, 200, this.session.renderMarkdownContext());
           return;
         }
+        const mcpCmdLines = formatLabeledShellCommands("peekfeed mcp", this.shareUrl);
+        const connectText =
+          mcpCmdLines.length === 1
+            ? `Open ${this.shareUrl} or connect via: ${mcpCmdLines[0]}\n`
+            : `Open ${this.shareUrl} or connect via:\n${mcpCmdLines.map((line) => `  ${line}`).join("\n")}\n`;
         sendText(
           res,
           403,
-          `This peekfeed session requires host knock approval.\nOpen ${this.shareUrl} or connect via: peekfeed mcp ${quotePosixShellArg(this.shareUrl)}\n`,
+          `This peekfeed session requires host knock approval.\n${connectText}`,
           "text/plain; charset=utf-8",
         );
         return;

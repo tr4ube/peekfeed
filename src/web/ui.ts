@@ -2724,6 +2724,34 @@ export function renderGuestUiHtml(options: {
       color: var(--text);
       border-color: var(--line-strong);
     }
+    .shell-tabs {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .shell-tabs-label {
+      font-size: 11px;
+      color: var(--text-3);
+      margin-right: 2px;
+    }
+    .shell-tabs button {
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--text-2);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 3px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .shell-tabs button.active {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--line-strong);
+    }
     .code-box {
       position: relative;
       background: var(--bg);
@@ -2882,6 +2910,12 @@ export function renderGuestUiHtml(options: {
         <button data-tab="cursor" type="button">HTTP MCP</button>
         <button data-tab="cli" type="button">CLI Watch</button>
       </div>
+      <div class="shell-tabs" id="shell-tabs" aria-label="シェル形式">
+        <span class="shell-tabs-label">Shell:</span>
+        <button class="active" data-shell="posix" type="button">sh / bash / zsh</button>
+        <button data-shell="powershell" type="button">PowerShell</button>
+        <button data-shell="cmd" type="button">Windows cmd.exe</button>
+      </div>
       <div class="code-box">
         <button class="copy-mini" id="copy-cmd" type="button">Copy</button>
         <pre id="mcp-cmd-text"></pre>
@@ -2915,8 +2949,60 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    function quoteShellArg(val) {
+    const SAFE_UNQUOTED_SHELL_ARG_RE = /^[A-Za-z0-9_.:/+][A-Za-z0-9_.:/+-]*$/;
+
+    function quotePosixShellArg(val) {
       return "'" + String(val).replace(/'/g, "'\\\\''") + "'";
+    }
+
+    function quotePowerShellArg(val) {
+      return "'" + String(val).replace(/['\\u2018\\u2019\\u201a\\u201b]/g, "$&$&") + "'";
+    }
+
+    function quoteCmdShellArg(val) {
+      const s = String(val);
+      if (s.length === 0) return '""';
+      let out = "";
+      let chunk = "";
+      const flushChunk = () => {
+        if (!chunk) return;
+        let trailingBackslashes = 0;
+        for (let j = chunk.length - 1; j >= 0 && chunk[j] === "\\\\"; j -= 1) {
+          trailingBackslashes += 1;
+        }
+        out += '"' + chunk + "\\\\".repeat(trailingBackslashes) + '"';
+        chunk = "";
+      };
+      for (let i = 0; i < s.length; i += 1) {
+        const ch = s[i];
+        if (ch === "%") {
+          flushChunk();
+          out += "^%";
+        } else if (ch === '"') {
+          flushChunk();
+          out += '\\\\^"';
+        } else {
+          chunk += ch;
+        }
+      }
+      flushChunk();
+      return out;
+    }
+
+    function formatShellArg(val, shell) {
+      const s = String(val);
+      if (SAFE_UNQUOTED_SHELL_ARG_RE.test(s)) return s;
+      if (shell === "powershell") return quotePowerShellArg(s);
+      if (shell === "cmd") return quoteCmdShellArg(s);
+      return quotePosixShellArg(s);
+    }
+
+    function detectBrowserShell() {
+      try {
+        const platform = (navigator && ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent)) || "";
+        if (/win/i.test(String(platform))) return "cmd";
+      } catch {}
+      return "posix";
     }
 
     const baseUrl = normalizeBaseUrl(document.body.dataset.shareUrl || location.origin);
@@ -2926,6 +3012,7 @@ ${SHARED_VIEWER_JS}
     let streamState = "active";
     let expiresAtMs = null;
     let activeTab = "claude";
+    let activeShell = detectBrowserShell();
     let disclosureLevel = "activity_plus_chat";
     let allowedGuestViews = ["all", "chat_only", "activity_only"];
     let guestView = "all";
@@ -3230,7 +3317,7 @@ ${SHARED_VIEWER_JS}
       if (admissionMode === "auto") {
         return "この共有セッションを読んで今の作業状況を教えて: " + appendSharePath(baseUrl, "/context.md");
       }
-      return "bun run src/cli.ts mcp " + quoteShellArg(baseUrl);
+      return "bun run src/cli.ts mcp " + formatShellArg(baseUrl, activeShell);
     }
 
     function updateAgentSheet() {
@@ -3241,8 +3328,8 @@ ${SHARED_VIEWER_JS}
         "この共有セッションを読んで今の作業状況を教えて: " + ctxUrl;
       document.getElementById("qr-url").textContent = baseUrl;
 
-      const quotedBaseUrl = quoteShellArg(baseUrl);
-      const tokenFlag = guestToken ? " --token " + quoteShellArg(guestToken) : "";
+      const quotedBaseUrl = formatShellArg(baseUrl, activeShell);
+      const tokenFlag = guestToken ? " --token " + formatShellArg(guestToken, activeShell) : "";
       const cmds = {
         claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
         codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
@@ -3252,6 +3339,13 @@ ${SHARED_VIEWER_JS}
       document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];
       document.querySelectorAll(".mcp-tabs button").forEach((b) => {
         b.classList.toggle("active", b.dataset.tab === activeTab);
+      });
+      const shellTabsEl = document.getElementById("shell-tabs");
+      if (shellTabsEl) {
+        shellTabsEl.classList.toggle("hidden", activeTab === "cursor");
+      }
+      document.querySelectorAll(".shell-tabs button").forEach((b) => {
+        b.classList.toggle("active", b.dataset.shell === activeShell);
       });
     }
 
@@ -3270,6 +3364,9 @@ ${SHARED_VIEWER_JS}
 
     document.querySelectorAll(".mcp-tabs button").forEach((b) => {
       b.addEventListener("click", () => { activeTab = b.dataset.tab; updateAgentSheet(); });
+    });
+    document.querySelectorAll(".shell-tabs button").forEach((b) => {
+      b.addEventListener("click", () => { activeShell = b.dataset.shell; updateAgentSheet(); });
     });
     document.getElementById("btn-open-agent").addEventListener("click", () => {
       updateAgentSheet();

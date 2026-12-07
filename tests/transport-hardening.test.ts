@@ -33,7 +33,19 @@ import {
   runShare,
 } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
-import { appendUrlPath, formatSafeUrlForLog, normalizeBaseUrl, quotePosixShellArg } from "../src/core/url.ts";
+import {
+  appendUrlPath,
+  buildShellCommands,
+  detectHostShell,
+  formatLabeledShellCommands,
+  formatSafeUrlForLog,
+  formatShellArg,
+  isCrossShellSafeArg,
+  normalizeBaseUrl,
+  quoteCmdShellArg,
+  quotePosixShellArg,
+  quotePowerShellArg,
+} from "../src/core/url.ts";
 import { RemoteHttpStreamClient } from "../src/mcp/server.ts";
 import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
 import { publishHostMetadata } from "../src/server/host-meta.ts";
@@ -10136,6 +10148,890 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
       ]);
     } finally {
       await new Promise<void>((r) => gatewayServer.close(() => r()));
+    }
+  });
+});
+
+describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-shell CLI quoting, lock acquisition without hard links)", () => {
+  test("Finding 1: TunnelDiagnosticLog and tunnel early-exit errors redact URL userinfo with or without colon while sparing emails and path/query @", async () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    collector.push("proxy: http://dummy-access@localhost:8080/\n");
+    collector.push("upstream: https://dummy-tok-99@proxy.example.test:8443/api?token=synth-q\n");
+    collector.push("socks: socks5://dummy-socks-tok@127.0.0.1:1080\n");
+    collector.push("ipv6: http://dummy-ipv6-tok@[::1]:8080/health\n");
+    collector.push("embedded-at: http://dummy-user:p@ssword99@localhost:8080/v1\n");
+    collector.push("empty-pass: http://dummy-empty-pass:@localhost:8080/\n");
+    collector.push("empty-user: http://:dummy-empty-user@localhost:8080/\n");
+    collector.push("multi: http://dummy-multi-a@host1:8080,socks5://dummy-multi-b@host2:1080\n");
+    // Split across writes to verify line buffering still redacts user-only userinfo.
+    collector.push("split: http://dummy-spl");
+    collector.push("it-access@localhost:8080/\n");
+    // Non-userinfo `@` cases that must NOT be falsely rewritten as URL credentials.
+    collector.push("path-at: https://example.test/@publicuser/post\n");
+    collector.push("query-at: https://example.test/users?email=alice@example.test\n");
+    collector.push("hash-at: https://example.test#section@1\n");
+    collector.push("bare-email: Contact support@example.test for help\n");
+    collector.push("adjacent: (https://example.test)(other@example.test)\n");
+    collector.push("already: http://[REDACTED:CREDENTIALS]@localhost:8080/\n");
+
+    const formatted = log.format();
+    const forbidden = [
+      "dummy-access",
+      "dummy-tok-99",
+      "dummy-socks-tok",
+      "dummy-ipv6-tok",
+      "dummy-user",
+      "p@ssword99",
+      "dummy-empty-pass",
+      "dummy-empty-user",
+      "dummy-multi-a",
+      "dummy-multi-b",
+      "dummy-split-access",
+      "synth-q",
+    ];
+    for (const secret of forbidden) {
+      expect(formatted).not.toContain(secret);
+    }
+
+    expect(formatted).toContain("proxy: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(formatted).toContain(
+      "upstream: https://[REDACTED:CREDENTIALS]@proxy.example.test:8443/api?[REDACTED:QUERY]",
+    );
+    expect(formatted).toContain("socks: socks5://[REDACTED:CREDENTIALS]@127.0.0.1:1080");
+    expect(formatted).toContain("ipv6: http://[REDACTED:CREDENTIALS]@[::1]:8080/health");
+    expect(formatted).toContain("embedded-at: http://[REDACTED:CREDENTIALS]@localhost:8080/v1");
+    expect(formatted).toContain("empty-pass: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(formatted).toContain("empty-user: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(formatted).toContain(
+      "multi: http://[REDACTED:CREDENTIALS]@host1:8080,socks5://[REDACTED:CREDENTIALS]@host2:1080",
+    );
+    expect(formatted).toContain("split: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(formatted).toContain("path-at: https://example.test/@publicuser/post");
+    expect(formatted).toContain("query-at: https://example.test/users?[REDACTED:QUERY]");
+    expect(formatted).toContain("hash-at: https://example.test#[REDACTED:FRAGMENT]");
+    expect(formatted).toContain("bare-email: Contact [REDACTED:EMAIL] for help");
+    expect(formatted).toContain("adjacent: (https://example.test)([REDACTED:EMAIL])");
+    expect(formatted).toContain("already: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+
+    // End-to-end early-exit error test through CommandTunnelAdapter.
+    const fakeCmd = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const cmdAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeCmd.stderr.write("proxy: http://dummy-access@localhost:8080/\n");
+          fakeCmd.stderr.write("fallback: socks5://dummy-useronly@127.0.0.1:1080\n");
+          fakeCmd.emitExit(1, null);
+        }, 10);
+        return fakeCmd.proc;
+      }) as unknown as typeof spawn,
+    });
+    let cmdErr: unknown;
+    try {
+      await cmdAdapter.start({ localPort: 4173, streamId: "s-cmd-userinfo" });
+    } catch (caught) {
+      cmdErr = caught;
+    }
+    expect(cmdErr).toBeInstanceOf(Error);
+    const cmdMsg = (cmdErr as Error).message;
+    expect(cmdMsg).not.toContain("dummy-access");
+    expect(cmdMsg).not.toContain("dummy-useronly");
+    expect(cmdMsg).toContain("proxy: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(cmdMsg).toContain("fallback: socks5://[REDACTED:CREDENTIALS]@127.0.0.1:1080");
+
+    // End-to-end early-exit error test through CloudflareTunnelAdapter.
+    const fakeCf = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const cfAdapter = new CloudflareTunnelAdapter({
+      binaryPath: process.execPath,
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeCf.stderr.write("ERR failed to dial proxy: http://dummy-access@localhost:8080/\n");
+          fakeCf.emitExit(1, null);
+        }, 10);
+        return fakeCf.proc;
+      }) as unknown as typeof spawn,
+    });
+    let cfErr: unknown;
+    try {
+      await cfAdapter.start({ localPort: 4173, streamId: "s-cf-userinfo" });
+    } catch (caught) {
+      cfErr = caught;
+    }
+    expect(cfErr).toBeInstanceOf(Error);
+    const cfMsg = (cfErr as Error).message;
+    expect(cfMsg).not.toContain("dummy-access");
+    expect(cfMsg).toContain("proxy: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+  });
+
+  test("Finding 2: cross-shell CLI command generation works in POSIX sh, PowerShell, and Windows cmd.exe across url.ts, cli.ts, ui.ts, discord.ts, and http.ts", async () => {
+    /**
+     * Simulates interactive Windows `cmd.exe` parsing (Phase 1 `%VAR%` expansion,
+     * Phase 2 quote toggling / unquoted `&|<>` operator splitting / unquoted `^` escapes)
+     * followed by Win32 `CommandLineToArgvW` / MS CRT argv splitting.
+     * Throws if an unquoted command separator (`&`, `|`, `<`, `>`) splits the command.
+     */
+    function simulateCmdExeSingleCommandArgv(
+      commandLine: string,
+      env: Record<string, string>,
+    ): string[] {
+      // Phase 1: Interactive cmd.exe %VAR% expansion (case-insensitive lookup; unmatched left literal).
+      const envUpper = new Map<string, string>();
+      for (const [k, v] of Object.entries(env)) {
+        envUpper.set(k.toUpperCase(), v);
+      }
+      let expanded = "";
+      for (let i = 0; i < commandLine.length; ) {
+        if (commandLine[i] === "%") {
+          const close = commandLine.indexOf("%", i + 1);
+          if (close > i + 1) {
+            const name = commandLine.slice(i + 1, close);
+            const hit = envUpper.get(name.toUpperCase());
+            if (hit !== undefined) {
+              expanded += hit;
+              i = close + 1;
+              continue;
+            }
+          }
+        }
+        expanded += commandLine[i]!;
+        i += 1;
+      }
+
+      // Phase 2: cmd.exe quote toggling, unquoted operator checks, and unquoted `^` escape stripping.
+      let passedToCreateProcess = "";
+      let inQuotes = false;
+      for (let i = 0; i < expanded.length; i += 1) {
+        const ch = expanded[i]!;
+        if (ch === '"') {
+          inQuotes = !inQuotes;
+          passedToCreateProcess += ch;
+        } else if (!inQuotes && ch === "^" && i + 1 < expanded.length) {
+          i += 1;
+          passedToCreateProcess += expanded[i]!;
+        } else if (!inQuotes && (ch === "&" || ch === "|" || ch === "<" || ch === ">")) {
+          throw new Error(`cmd.exe unquoted operator '${ch}' in: ${commandLine}`);
+        } else {
+          passedToCreateProcess += ch;
+        }
+      }
+
+      // Phase 3: Win32 CommandLineToArgvW / MS CRT argv splitting.
+      const argv: string[] = [];
+      let i = 0;
+      const len = passedToCreateProcess.length;
+      while (i < len) {
+        while (i < len && (passedToCreateProcess[i] === " " || passedToCreateProcess[i] === "\t")) {
+          i += 1;
+        }
+        if (i >= len) break;
+        let arg = "";
+        let crtInQuotes = false;
+        while (i < len) {
+          const ch = passedToCreateProcess[i]!;
+          if (!crtInQuotes && (ch === " " || ch === "\t")) {
+            break;
+          }
+          if (ch === "\\") {
+            let bsCount = 0;
+            while (i < len && passedToCreateProcess[i] === "\\") {
+              bsCount += 1;
+              i += 1;
+            }
+            if (i < len && passedToCreateProcess[i] === '"') {
+              arg += "\\".repeat(Math.floor(bsCount / 2));
+              if (bsCount % 2 === 1) {
+                arg += '"';
+                i += 1;
+              }
+            } else {
+              arg += "\\".repeat(bsCount);
+            }
+            continue;
+          }
+          if (ch === '"') {
+            crtInQuotes = !crtInQuotes;
+            i += 1;
+            continue;
+          }
+          arg += ch;
+          i += 1;
+        }
+        argv.push(arg);
+      }
+      return argv;
+    }
+
+    /**
+     * Simulates PowerShell argument tokenization for simple commands with unquoted or single-quoted args.
+     */
+    function simulatePowerShellArgv(commandLine: string): string[] {
+      const argv: string[] = [];
+      let i = 0;
+      const len = commandLine.length;
+      while (i < len) {
+        while (i < len && /\s/.test(commandLine[i]!)) i += 1;
+        if (i >= len) break;
+        if (commandLine[i] === "'") {
+          i += 1;
+          let arg = "";
+          while (i < len) {
+            if (commandLine[i] === "'") {
+              if (i + 1 < len && commandLine[i + 1] === "'") {
+                arg += "'";
+                i += 2;
+                continue;
+              }
+              i += 1;
+              break;
+            }
+            arg += commandLine[i]!;
+            i += 1;
+          }
+          argv.push(arg);
+        } else {
+          let arg = "";
+          while (i < len && !/\s/.test(commandLine[i]!)) {
+            const ch = commandLine[i]!;
+            if (ch === "&" || ch === "|" || ch === ";" || ch === "`" || ch === "$") {
+              throw new Error(`PowerShell unquoted metacharacter '${ch}' in: ${commandLine}`);
+            }
+            arg += ch;
+            i += 1;
+          }
+          argv.push(arg);
+        }
+      }
+      return argv;
+    }
+
+    /**
+     * Executes a real POSIX `/bin/sh -c` to parse the argument token and prove exact argv delivery.
+     */
+    function parseWithRealPosixSh(commandWithBunPrefix: string): string[] {
+      const argSection = commandWithBunPrefix.replace(/^bun run src\/cli\.ts /, "");
+      const out = spawnSync(
+        "/bin/sh",
+        ["-c", `set -- ${argSection}; for a in "$@"; do printf '%s\\0' "$a"; done`],
+        { encoding: "utf8" },
+      );
+      expect(out.status).toBe(0);
+      const raw = out.stdout;
+      return raw.endsWith("\0") ? raw.slice(0, -1).split("\0") : raw ? raw.split("\0") : [];
+    }
+
+    const syntheticWinEnv = {
+      PATH: "C:\\Windows\\System32",
+      TEMP: "C:\\Temp",
+      OS: "Windows_NT",
+      "2F": "SHOULD_NOT_EXPAND",
+    };
+
+    const testValues = [
+      "https://demo.example.test",
+      "https://demo.example.test/prefix/share",
+      "https://demo.example.test/share?r=a&sig=b",
+      "https://demo.example.test/share?r=a%2Fb&sig=c%20d&env=%PATH%",
+      "https://demo.example.test/share?team=o'reilly&r=a&sig=b%2Fc",
+      `tok'special&1%PATH%"x\\`,
+    ];
+
+    // 1. Unit tests on url.ts cross-shell helpers across all shells.
+    expect(isCrossShellSafeArg("https://demo.example.test")).toBe(true);
+    expect(isCrossShellSafeArg("https://demo.example.test/prefix/share")).toBe(true);
+    expect(isCrossShellSafeArg("https://demo.example.test/share?r=a&sig=b")).toBe(false);
+    expect(isCrossShellSafeArg("https://demo.example.test/share?r=a%2Fb")).toBe(false);
+
+    // Plain URLs stay unquoted across all shells so cmd.exe never receives literal single quotes.
+    expect(formatShellArg("https://demo.example.test", "posix")).toBe("https://demo.example.test");
+    expect(formatShellArg("https://demo.example.test", "powershell")).toBe("https://demo.example.test");
+    expect(formatShellArg("https://demo.example.test", "cmd")).toBe("https://demo.example.test");
+    expect(formatLabeledShellCommands("bun run src/cli.ts mcp", "https://demo.example.test")).toEqual([
+      "bun run src/cli.ts mcp https://demo.example.test",
+    ]);
+
+    expect(detectHostShell("linux", {})).toBe("posix");
+    expect(detectHostShell("darwin", {})).toBe("posix");
+    expect(detectHostShell("win32", { PROMPT: "$P$G" })).toBe("cmd");
+    expect(detectHostShell("win32", { POWERSHELL_DISTRIBUTION_CHANNEL: "MSI:Windows 10" })).toBe("powershell");
+    expect(detectHostShell("win32", { MSYSTEM: "MINGW64" })).toBe("posix");
+
+    for (const val of testValues) {
+      const cmds = buildShellCommands("bun run src/cli.ts mcp", val);
+      // Real POSIX sh execution on Linux.
+      const posixArgs = parseWithRealPosixSh(cmds.posix);
+      expect(posixArgs).toEqual(["mcp", val]);
+      // PowerShell parsing simulation.
+      const psArgs = simulatePowerShellArgv(cmds.powershell);
+      expect(psArgs).toEqual(["bun", "run", "src/cli.ts", "mcp", val]);
+      // Windows cmd.exe + CommandLineToArgvW simulation.
+      const cmdArgs = simulateCmdExeSingleCommandArgv(cmds.cmd, syntheticWinEnv);
+      expect(cmdArgs).toEqual(["bun", "run", "src/cli.ts", "mcp", val]);
+    }
+
+    // Explicit edge-case checks for quoteCmdShellArg & quotePowerShellArg.
+    expect(quoteCmdShellArg("https://demo.example.test/share?r=a&sig=b")).toBe(
+      '"https://demo.example.test/share?r=a&sig=b"',
+    );
+    expect(quoteCmdShellArg("https://demo.example.test/share?r=a%2Fb&env=%PATH%")).toBe(
+      '"https://demo.example.test/share?r=a"^%"2Fb&env="^%"PATH"^%',
+    );
+    expect(quotePowerShellArg("tok'special&1")).toBe("'tok''special&1'");
+
+    // 2. CLI integration test (--json AND non-TUI banner) for plain URL + multi-param percent-encoded URL.
+    const repoRoot = resolve(import.meta.dir, "..");
+    const cliPath = resolve(repoRoot, "src", "cli.ts");
+    const fakeHome = mkdtempSync(join(tmpdir(), "peekfeed-cli-shell-home-"));
+    const fakeWorkspace = mkdtempSync(join(tmpdir(), "peekfeed-cli-shell-ws-"));
+    const cleanEnv: Record<string, string> = {
+      HOME: fakeHome,
+      TMPDIR: tmpdir(),
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    };
+
+    try {
+      const plainUrl = "https://demo.example.test";
+      const complexUrl = "https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%";
+
+      for (const tunnelUrl of [plainUrl, complexUrl]) {
+        const proc = realSpawn(
+          process.execPath,
+          [
+            "run",
+            cliPath,
+            "share",
+            "--demo",
+            "--no-tui",
+            "--json",
+            "--auto",
+            "--workspace",
+            fakeWorkspace,
+            "--tunnel-cmd",
+            `printf '%s\\n' ${quotePosixShellArg(tunnelUrl)}; sleep 30`,
+          ],
+          { cwd: fakeWorkspace, env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        try {
+          const firstLine = await new Promise<string>((resolveLine, rejectLine) => {
+            let buf = "";
+            let errBuf = "";
+            const timer = setTimeout(
+              () => rejectLine(new Error(`CLI timed out. stdout=${buf} stderr=${errBuf}`)),
+              10_000,
+            );
+            proc.stdout?.on("data", (chunk: Buffer) => {
+              buf += chunk.toString("utf8");
+              const nl = buf.indexOf("\n");
+              if (nl !== -1) {
+                clearTimeout(timer);
+                resolveLine(buf.slice(0, nl));
+              }
+            });
+            proc.stderr?.on("data", (chunk: Buffer) => {
+              errBuf += chunk.toString("utf8");
+            });
+            proc.once("exit", (code) => {
+              clearTimeout(timer);
+              rejectLine(new Error(`CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
+            });
+          });
+          const payload = JSON.parse(firstLine) as {
+            commandShell: string;
+            mcpCommand: string;
+            watchCommand: string;
+            mcpCommands: { posix: string; powershell: string; cmd: string };
+            watchCommands: { posix: string; powershell: string; cmd: string };
+          };
+          expect(payload.commandShell).toBe(detectHostShell());
+          expect(payload.mcpCommand).toBe(payload.mcpCommands[detectHostShell()]);
+          expect(payload.watchCommand).toBe(payload.watchCommands[detectHostShell()]);
+          if (tunnelUrl === plainUrl) {
+            // Plain URL must NOT be wrapped in single quotes that break cmd.exe.
+            expect(payload.mcpCommand).toBe(`bun run src/cli.ts mcp ${plainUrl}`);
+            expect(payload.watchCommand).toBe(`bun run src/cli.ts watch ${plainUrl} --json`);
+          }
+          expect(parseWithRealPosixSh(payload.mcpCommands.posix)).toEqual(["mcp", tunnelUrl]);
+          expect(simulatePowerShellArgv(payload.mcpCommands.powershell)).toEqual([
+            "bun",
+            "run",
+            "src/cli.ts",
+            "mcp",
+            tunnelUrl,
+          ]);
+          expect(simulateCmdExeSingleCommandArgv(payload.mcpCommands.cmd, syntheticWinEnv)).toEqual([
+            "bun",
+            "run",
+            "src/cli.ts",
+            "mcp",
+            tunnelUrl,
+          ]);
+          expect(parseWithRealPosixSh(payload.watchCommands.posix)).toEqual(["watch", tunnelUrl, "--json"]);
+          expect(simulateCmdExeSingleCommandArgv(payload.watchCommands.cmd, syntheticWinEnv)).toEqual([
+            "bun",
+            "run",
+            "src/cli.ts",
+            "watch",
+            tunnelUrl,
+            "--json",
+          ]);
+        } finally {
+          proc.kill("SIGTERM");
+          await new Promise<void>((r) => {
+            if (proc.exitCode !== null || proc.signalCode !== null) return r();
+            const t = setTimeout(() => {
+              try {
+                proc.kill("SIGKILL");
+              } catch {}
+              r();
+            }, 2000);
+            proc.once("exit", () => {
+              clearTimeout(t);
+              r();
+            });
+          });
+        }
+      }
+
+      // Non-TUI banner prints unquoted plain URL and clearly labeled shell variants for complex URL.
+      const bannerProc = realSpawn(
+        process.execPath,
+        [
+          "run",
+          cliPath,
+          "share",
+          "--demo",
+          "--no-tui",
+          "--auto",
+          "--workspace",
+          fakeWorkspace,
+          "--tunnel-cmd",
+          `printf '%s\\n' ${quotePosixShellArg(complexUrl)}; sleep 30`,
+        ],
+        { cwd: fakeWorkspace, env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      try {
+        const bannerOut = await new Promise<string>((resolveOut, rejectOut) => {
+          let buf = "";
+          let errBuf = "";
+          const timer = setTimeout(
+            () => rejectOut(new Error(`Banner CLI timed out. stdout=${buf} stderr=${errBuf}`)),
+            10_000,
+          );
+          bannerProc.stdout?.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            if (buf.includes("Windows cmd.exe")) {
+              clearTimeout(timer);
+              resolveOut(buf);
+            }
+          });
+          bannerProc.stderr?.on("data", (chunk: Buffer) => {
+            errBuf += chunk.toString("utf8");
+          });
+          bannerProc.once("exit", (code) => {
+            clearTimeout(timer);
+            rejectOut(new Error(`Banner CLI exited early (${code}). stdout=${buf} stderr=${errBuf}`));
+          });
+        });
+        expect(bannerOut).toContain("POSIX / PowerShell : bun run src/cli.ts mcp 'https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%'");
+        expect(bannerOut).toContain(
+          'Windows cmd.exe    : bun run src/cli.ts mcp "https://demo.example.test/share?r=a"^%"2Fb&sig=c&env="^%"PATH"^%',
+        );
+      } finally {
+        bannerProc.kill("SIGTERM");
+        await new Promise<void>((r) => {
+          if (bannerProc.exitCode !== null || bannerProc.signalCode !== null) return r();
+          const t = setTimeout(() => {
+            try {
+              bannerProc.kill("SIGKILL");
+            } catch {}
+            r();
+          }, 2000);
+          bannerProc.once("exit", () => {
+            clearTimeout(t);
+            r();
+          });
+        });
+      }
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+      rmSync(fakeWorkspace, { recursive: true, force: true });
+    }
+
+    // 3. Guest UI (src/web/ui.ts) shell selector & quoting for plain URLs, multi-param URLs, and Windows detection.
+    const evalGuestUiCommands = (opts: {
+      shareUrl: string;
+      guestToken?: string;
+      platform?: string;
+    }) => {
+      const html = renderGuestUiHtml({ shareUrl: opts.shareUrl });
+      expect(html).toContain('id="shell-tabs"');
+      expect(html).toContain('data-shell="posix"');
+      expect(html).toContain('data-shell="powershell"');
+      expect(html).toContain('data-shell="cmd"');
+      const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+      const elements = new Map<string, { textContent: string; classList: { toggle: () => void; add: () => void; remove: () => void }; addEventListener: () => void }>();
+      const getEl = (id: string) => {
+        let el = elements.get(id);
+        if (!el) {
+          el = {
+            textContent: "",
+            classList: { toggle: () => {}, add: () => {}, remove: () => {} },
+            addEventListener: () => {},
+          };
+          elements.set(id, el);
+        }
+        return el;
+      };
+      const locUrl = new URL(opts.shareUrl);
+      const instrumented = `${scriptBody}
+      if (${JSON.stringify(opts.guestToken ?? null)}) guestToken = ${JSON.stringify(opts.guestToken ?? null)};
+      return {
+        getActiveShell: () => activeShell,
+        setActiveShell: (s) => { activeShell = s; },
+        setActiveTab: (t) => { activeTab = t; },
+        updateAgentSheet,
+        buildGuestAgentCopyText,
+        getCmdText: () => document.getElementById("mcp-cmd-text").textContent,
+      };`;
+      return new Function(
+        "window",
+        "document",
+        "location",
+        "navigator",
+        "fetch",
+        "EventSource",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Element",
+        "HTMLDetailsElement",
+        instrumented,
+      )(
+        { location: locUrl, scrollY: 0, innerHeight: 900, addEventListener: () => {}, scrollTo: () => {} },
+        {
+          visibilityState: "visible",
+          body: { dataset: { shareUrl: opts.shareUrl } },
+          documentElement: { scrollHeight: 900 },
+          getElementById: getEl,
+          querySelectorAll: () => [],
+          addEventListener: () => {},
+          createElement: () => getEl("tmp"),
+        },
+        locUrl,
+        { platform: opts.platform ?? "Linux x86_64", clipboard: { writeText: async () => {} } },
+        async () => ({ ok: false, status: 500, json: async () => ({}) }),
+        class {
+          addEventListener() {}
+          close() {}
+        },
+        () => 1,
+        () => {},
+        () => 1,
+        () => {},
+        class {},
+        class {},
+      ) as {
+        getActiveShell: () => string;
+        setActiveShell: (s: string) => void;
+        setActiveTab: (t: string) => void;
+        updateAgentSheet: () => void;
+        buildGuestAgentCopyText: () => string;
+        getCmdText: () => string;
+      };
+    };
+
+    // 3a. Plain URL in Guest UI: no single quotes in any shell!
+    const plainGuest = evalGuestUiCommands({ shareUrl: "https://demo.example.test", platform: "Win32" });
+    expect(plainGuest.getActiveShell()).toBe("cmd");
+    expect(plainGuest.buildGuestAgentCopyText()).toBe("bun run src/cli.ts mcp https://demo.example.test");
+    for (const shell of ["posix", "powershell", "cmd"]) {
+      plainGuest.setActiveShell(shell);
+      plainGuest.setActiveTab("claude");
+      plainGuest.updateAgentSheet();
+      expect(plainGuest.getCmdText()).toBe("claude mcp add peekfeed -- bun run src/cli.ts mcp https://demo.example.test");
+      plainGuest.setActiveTab("cli");
+      plainGuest.updateAgentSheet();
+      expect(plainGuest.getCmdText()).toBe("bun run src/cli.ts watch https://demo.example.test --json");
+    }
+
+    // 3b. Multi-param + percent-encoded URL + special token in Guest UI across all 3 shells.
+    const guestUrl = "https://demo.example.test/share?r=a%2Fb&sig=c&env=%PATH%";
+    const guestTok = "tok'special&1%2F";
+    const complexGuest = evalGuestUiCommands({
+      shareUrl: guestUrl,
+      guestToken: guestTok,
+      platform: "Win32",
+    });
+    expect(complexGuest.getActiveShell()).toBe("cmd");
+    expect(simulateCmdExeSingleCommandArgv(complexGuest.buildGuestAgentCopyText(), syntheticWinEnv)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      guestUrl,
+    ]);
+    complexGuest.setActiveTab("claude");
+    complexGuest.updateAgentSheet();
+    expect(simulateCmdExeSingleCommandArgv(complexGuest.getCmdText(), syntheticWinEnv)).toEqual([
+      "claude",
+      "mcp",
+      "add",
+      "peekfeed",
+      "--",
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      guestUrl,
+      "--token",
+      guestTok,
+    ]);
+
+    complexGuest.setActiveShell("powershell");
+    complexGuest.updateAgentSheet();
+    expect(simulatePowerShellArgv(complexGuest.getCmdText())).toEqual([
+      "claude",
+      "mcp",
+      "add",
+      "peekfeed",
+      "--",
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      guestUrl,
+      "--token",
+      guestTok,
+    ]);
+
+    complexGuest.setActiveShell("posix");
+    complexGuest.setActiveTab("cli");
+    complexGuest.updateAgentSheet();
+    expect(parseWithRealPosixSh(complexGuest.getCmdText())).toEqual(["watch", guestUrl, "--json"]);
+
+    // 4. Discord manual message & HTTP /context.md 403 body.
+    const discordComplex = formatDiscordShareMessage({
+      shareUrl: guestUrl,
+      admissionMode: "manual",
+      state: "active",
+    });
+    expect(discordComplex).toContain(`MCP接続 (sh/PowerShell): \`bun run src/cli.ts mcp '${guestUrl}'\``);
+    expect(discordComplex).toContain(
+      `MCP接続 (cmd.exe): \`bun run src/cli.ts mcp ${quoteCmdShellArg(guestUrl)}\``,
+    );
+
+    const plainSession = new SharedStreamSession({
+      id: "s-http-plain-403",
+      title: "Plain 403",
+      admissionMode: "manual",
+      disclosure: { level: "all" },
+    });
+    const plainSidecar = new PeekfeedSidecarServer({
+      session: plainSession,
+      port: 0,
+      hostToken: "tok-plain-403",
+      publicBaseUrl: "https://demo.example.test",
+    });
+    const startedPlain = await plainSidecar.start();
+    try {
+      const res = await fetch(`${startedPlain.localUrl}/context.md`);
+      expect(res.status).toBe(403);
+      const body = await res.text();
+      expect(body).toContain("peekfeed mcp https://demo.example.test");
+      expect(body).not.toContain("'https://demo.example.test'");
+    } finally {
+      await plainSidecar.close();
+    }
+
+    const routedSession = new SharedStreamSession({
+      id: "s-http-routed-403",
+      title: "Routed 403",
+      admissionMode: "manual",
+      disclosure: { level: "all" },
+    });
+    const routedSidecar = new PeekfeedSidecarServer({
+      session: routedSession,
+      port: 0,
+      hostToken: "tok-routed-403",
+      publicBaseUrl: guestUrl,
+    });
+    const startedRouted = await routedSidecar.start();
+    try {
+      const res = await fetch(`${startedRouted.localUrl}/context.md`);
+      expect(res.status).toBe(403);
+      const body = await res.text();
+      expect(body).toContain(`POSIX / PowerShell : peekfeed mcp '${guestUrl}'`);
+      expect(body).toContain(`Windows cmd.exe    : peekfeed mcp ${quoteCmdShellArg(guestUrl)}`);
+    } finally {
+      await routedSidecar.close();
+    }
+  });
+
+  test("Finding 3: publishHostMetadata succeeds on filesystems without hard links (EOPNOTSUPP/ENOTSUP/ENOSYS/EXDEV/EPERM) while preserving mutual exclusion, symlink safety, stale-lock reclaim, and temp cleanup", () => {
+    const makeHardLinkUnsupported = (code: string) => {
+      let calls = 0;
+      const fn = (() => {
+        calls += 1;
+        const err = new Error(`synthetic ${code} on linkSync`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      }) as unknown as typeof import("node:fs").linkSync;
+      return { fn, getCalls: () => calls };
+    };
+
+    // 1. Uncontended publish + cleanup succeeds across all hard-link-unsupported errno codes,
+    //    and leaves zero leftover `.host-lock-tmp-*` or lock files.
+    for (const code of ["EOPNOTSUPP", "ENOTSUP", "ENOSYS", "EXDEV", "EPERM"]) {
+      const root = mkdtempSync(join(tmpdir(), `peekfeed-nolink-${code.toLowerCase()}-`));
+      try {
+        const mockLink = makeHardLinkUnsupported(code);
+        const meta = {
+          localUrl: "http://127.0.0.1:4173",
+          hostToken: `tok-nolink-${code}`,
+          ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+          t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+          shareUrl: "https://demo.example.test",
+          startedAt: Date.now(),
+        };
+        const cleanup = publishHostMetadata(meta, root, { linkSyncImpl: mockLink.fn });
+        expect(mockLink.getCalls()).toBe(1);
+        expect(existsSync(cleanup.hostMetaPath)).toBe(true);
+        const written = JSON.parse(readFileSync(cleanup.hostMetaPath, "utf8")) as { hostToken: string };
+        expect(written.hostToken).toBe(meta.hostToken);
+        const peekfeedDir = join(root, ".peekfeed");
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+
+        cleanup();
+        expect(existsSync(cleanup.hostMetaPath)).toBe(false);
+        expect(readdirSync(peekfeedDir)).toEqual([]);
+        // Cleanup reuses the remembered hardLinksUnsupported state without redundantly invoking linkSync.
+        expect(mockLink.getCalls()).toBe(1);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 2. Mutual exclusion is preserved under EOPNOTSUPP: an active lock held by a live PID
+    //    blocks a contender until timeout, never overwrites host.json, and leaves no temp files.
+    const contentionRoot = mkdtempSync(join(tmpdir(), "peekfeed-nolink-contention-"));
+    try {
+      const peekfeedDir = join(contentionRoot, ".peekfeed");
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+      const lockPath = join(peekfeedDir, "host.json.lock");
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: process.pid, owner: `${process.pid}:held`, token: "held", createdAt: Date.now() })}\n`,
+        { mode: 0o600 },
+      );
+
+      const mockLink = makeHardLinkUnsupported("EOPNOTSUPP");
+      let contendedCount = 0;
+      expect(() =>
+        publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:4173",
+            hostToken: "tok-contended",
+            ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+            shareUrl: "https://demo.example.test",
+            startedAt: Date.now(),
+          },
+          contentionRoot,
+          {
+            linkSyncImpl: mockLink.fn,
+            lockTimeoutMs: 80,
+            staleLockMs: 10_000,
+            onLockContended: () => {
+              contendedCount += 1;
+            },
+          },
+        ),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(contendedCount).toBeGreaterThanOrEqual(1);
+      expect(existsSync(join(peekfeedDir, "host.json"))).toBe(false);
+      // Only the pre-existing lock remains; temp file was cleaned up immediately.
+      expect(readdirSync(peekfeedDir)).toEqual(["host.json.lock"]);
+    } finally {
+      rmSync(contentionRoot, { recursive: true, force: true });
+    }
+
+    // 3. Symlink safety is preserved under EOPNOTSUPP (both existing target and dangling symlink).
+    for (const dangling of [false, true]) {
+      const symlinkRoot = mkdtempSync(join(tmpdir(), `peekfeed-nolink-sym-${dangling ? "dangling" : "existing"}-`));
+      try {
+        const peekfeedDir = join(symlinkRoot, ".peekfeed");
+        mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+        const targetPath = join(symlinkRoot, "decoy-target.txt");
+        if (!dangling) {
+          writeFileSync(targetPath, "original-sentinel", { mode: 0o600 });
+        }
+        symlinkSync(targetPath, join(peekfeedDir, "host.json.lock"));
+
+        const mockLink = makeHardLinkUnsupported("EOPNOTSUPP");
+        expect(() =>
+          publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:4173",
+              hostToken: "tok-symlink",
+              ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+              shareUrl: "https://demo.example.test",
+              startedAt: Date.now(),
+            },
+            symlinkRoot,
+            { linkSyncImpl: mockLink.fn, lockTimeoutMs: 500 },
+          ),
+        ).toThrow(/Refusing to use symlinked or non-file host metadata lock/);
+
+        if (dangling) {
+          expect(existsSync(targetPath)).toBe(false);
+        } else {
+          expect(readFileSync(targetPath, "utf8")).toBe("original-sentinel");
+        }
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json.lock"]);
+      } finally {
+        rmSync(symlinkRoot, { recursive: true, force: true });
+      }
+    }
+
+    // 4. Stale dead-PID lock reclamation also works end-to-end under ENOTSUP (including reclaim lock acquisition).
+    const reclaimRoot = mkdtempSync(join(tmpdir(), "peekfeed-nolink-reclaim-"));
+    try {
+      const peekfeedDir = join(reclaimRoot, ".peekfeed");
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+      // Spawn and wait for a short-lived child so we have a guaranteed-dead PID.
+      const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = deadChild.pid;
+      expect(typeof deadPid).toBe("number");
+      writeFileSync(
+        join(peekfeedDir, "host.json.lock"),
+        `${JSON.stringify({ pid: deadPid, owner: `${deadPid}:dead`, token: "dead", createdAt: Date.now() - 60_000 })}\n`,
+        { mode: 0o600 },
+      );
+
+      const mockLink = makeHardLinkUnsupported("ENOTSUP");
+      const cleanup = publishHostMetadata(
+        {
+          localUrl: "http://127.0.0.1:4173",
+          hostToken: "tok-reclaimed",
+          ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+          t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+          shareUrl: "https://demo.example.test",
+          startedAt: Date.now(),
+        },
+        reclaimRoot,
+        { linkSyncImpl: mockLink.fn, lockTimeoutMs: 2000, staleLockMs: 5000 },
+      );
+      expect(existsSync(cleanup.hostMetaPath)).toBe(true);
+      expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+      cleanup();
+      expect(readdirSync(peekfeedDir)).toEqual([]);
+    } finally {
+      rmSync(reclaimRoot, { recursive: true, force: true });
     }
   });
 });

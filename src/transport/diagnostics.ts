@@ -12,7 +12,7 @@ const PEM_END_RE = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i;
 const PEM_SINGLE_LINE_RE =
   /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/gi;
 const GENERIC_URI_CREDS_RE =
-  /\b([a-z][a-z0-9+.-]{1,15}):\/\/([^:\s/@"'`]*):([^@\s"'`/]+)@([^\s"'`<>@,;]*)/gi;
+  /\b([a-z][a-z0-9+.-]{1,15}):\/\/([^\s/?#"'`<>(),;\\{}]+)@([^\s/?#"'`<>@,;()\\{}]*)/gi;
 const AUTH_HEADER_RE = /\b((?:Proxy-)?Authorization["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
 const AUTH_SCHEME_PREFIX_RE =
   /^(Basic|Bearer|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM|HOBA|Mutual|SCRAM-SHA-256|SCRAM-SHA-1|VAPID|DPoP)[ \t]+/i;
@@ -863,12 +863,13 @@ function scrubDiagnosticLine(
   cleanLine: string,
   workspaceRoot?: string,
 ): { text: string; pendingArraySecretValue: boolean; inArrayBlockComment: boolean } {
-  // Redact arbitrary scheme://user:pass@host URIs (e.g. socks5://, ssh://) BEFORE
-  // scrubSecretsAndPii so EMAIL_RE cannot eat `pass@host` and leave `user` visible.
+  // Redact arbitrary scheme://userinfo@host URIs (with or without `:password`, e.g.
+  // http://token@localhost:8080/ or socks5://user:pass@host) BEFORE scrubSecretsAndPii
+  // so user-only credentials never leak and EMAIL_RE cannot eat `pass@host` leaving `user`.
   let text = cleanLine.replace(
     GENERIC_URI_CREDS_RE,
-    (full, scheme: string, user: string, pass: string, host: string) => {
-      if (isAlreadyRedactedToken(`${user}:${pass}`) || isAlreadyRedactedToken(user) || isAlreadyRedactedToken(pass)) {
+    (full, scheme: string, userinfo: string, host: string) => {
+      if (isAlreadyRedactedToken(userinfo)) {
         return full;
       }
       return `${scheme}://[REDACTED:CREDENTIALS]@${host}`;
