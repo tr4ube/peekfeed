@@ -535,9 +535,9 @@ class PreCutoffPendingTracker {
   private readonly pendingSubagentIds = new Set<string>();
   private readonly preCutoffClaudeRecordIds = new Set<string>();
   private readonly preCutoffParentIdAliases = new Map<string, string>();
-  private readonly preCutoffParentChildIdAliases = new Map<string, string>();
+  private readonly preCutoffChildIdAliases = new Map<string, string>();
   private nextPreCutoffParentSeq = 0;
-  private nextPreCutoffParentChildSeq = 0;
+  private nextPreCutoffChildSeq = 0;
   private hasMalformedPreCutoffClaudeId = false;
   private readonly blocklist = new PathSourceBlocklist();
 
@@ -623,11 +623,36 @@ class PreCutoffPendingTracker {
     if (typeof record.parentUuid === "string" && record.parentUuid.length > 0) {
       this.preCutoffClaudeRecordIds.add(record.parentUuid);
     }
+    if (typeof record.agentId === "string" && record.agentId.length > 0) {
+      this.preCutoffClaudeRecordIds.add(record.agentId);
+    }
+    for (const ev of events) {
+      if (ev.kind === "subagent_event") {
+        if (typeof ev.parentEventId === "string" && ev.parentEventId.length > 0) {
+          this.preCutoffClaudeRecordIds.add(ev.parentEventId);
+        }
+        if (typeof ev.childId === "string" && ev.childId.length > 0) {
+          this.preCutoffClaudeRecordIds.add(ev.childId);
+        }
+        if (typeof ev.parentChildId === "string" && ev.parentChildId.length > 0) {
+          this.preCutoffClaudeRecordIds.add(ev.parentChildId);
+        }
+      }
+    }
     if (record.isSidechain) return;
     const message = asRecord(record.message);
     if (!Array.isArray(message?.content)) return;
 
     if (record.type === "assistant") {
+      for (const block of message.content) {
+        const rec = asRecord(block);
+        if (rec?.type === "tool_use") {
+          const toolUseId = pickNonEmptyString(rec.id);
+          if (toolUseId !== undefined) {
+            this.preCutoffClaudeRecordIds.add(toolUseId);
+          }
+        }
+      }
       for (const ev of events) {
         if (ev.kind === "tool_call") {
           const blockIdx = parseClaudeBlockSuffix(ev.id, ":tool:");
@@ -660,6 +685,7 @@ class PreCutoffPendingTracker {
         if (rec?.type === "tool_result") {
           const toolUseId = pickNonEmptyString(rec.tool_use_id);
           if (toolUseId !== undefined) {
+            this.preCutoffClaudeRecordIds.add(toolUseId);
             // Retire only the tracker entry matching the completion kind the parser actually emitted.
             if (subdoneBlocks.has(blockIdx)) {
               this.pendingSubagentIds.delete(toolUseId);
@@ -716,6 +742,14 @@ class PreCutoffPendingTracker {
     };
   }
 
+  private isHistoricalClaudeId(rawId: unknown): rawId is string {
+    return (
+      typeof rawId === "string" &&
+      rawId.length > 0 &&
+      (this.preCutoffClaudeRecordIds.has(rawId) || this.pendingSubagentIds.has(rawId))
+    );
+  }
+
   private anonymizePreCutoffParentId(rawId: string): string {
     const existing = this.preCutoffParentIdAliases.get(rawId);
     if (existing !== undefined) {
@@ -727,14 +761,14 @@ class PreCutoffPendingTracker {
     return alias;
   }
 
-  private anonymizePreCutoffParentChildId(rawId: string): string {
-    const existing = this.preCutoffParentChildIdAliases.get(rawId);
+  private anonymizePreCutoffChildId(rawId: string): string {
+    const existing = this.preCutoffChildIdAliases.get(rawId);
     if (existing !== undefined) {
       return existing;
     }
-    this.nextPreCutoffParentChildSeq += 1;
-    const alias = `pre-cutoff-child-${this.nextPreCutoffParentChildSeq}`;
-    this.preCutoffParentChildIdAliases.set(rawId, alias);
+    this.nextPreCutoffChildSeq += 1;
+    const alias = `pre-cutoff-child-${this.nextPreCutoffChildSeq}`;
+    this.preCutoffChildIdAliases.set(rawId, alias);
     return alias;
   }
 
@@ -749,7 +783,7 @@ class PreCutoffPendingTracker {
       ...ev,
       parentEventId: this.anonymizePreCutoffParentId(ev.parentEventId),
       ...(ev.parentChildId !== undefined
-        ? { parentChildId: this.anonymizePreCutoffParentChildId(ev.parentChildId) }
+        ? { parentChildId: this.anonymizePreCutoffChildId(ev.parentChildId) }
         : {}),
       title: "Subagent",
       ...(nextContext ? { context: nextContext } : {}),
@@ -892,36 +926,112 @@ class PreCutoffPendingTracker {
         typeof record.parentUuid === "string" && record.parentUuid.length > 0
           ? record.parentUuid
           : undefined;
-      if (rawParentUuid === undefined || !this.preCutoffClaudeRecordIds.has(rawParentUuid)) {
-        return [...events];
-      }
-      const safeParentId = this.anonymizePreCutoffParentId(rawParentUuid);
       const childDerivedFromParent = record.agentId == null;
-      return events.map((ev) => {
+      let changedAny = false;
+      const sanitized = events.map((ev) => {
         if (ev.kind !== "subagent_event") return ev;
+
+        const rawParentEventId = ev.parentEventId;
+        const nextParentEventId = this.isHistoricalClaudeId(rawParentEventId)
+          ? this.anonymizePreCutoffParentId(rawParentEventId)
+          : rawParentEventId;
+
+        const rawChildId = ev.childId;
+        let nextChildId = rawChildId;
+        if (this.isHistoricalClaudeId(rawChildId)) {
+          nextChildId =
+            childDerivedFromParent &&
+            rawParentUuid !== undefined &&
+            rawChildId === rawParentUuid &&
+            nextParentEventId !== rawParentEventId
+              ? nextParentEventId
+              : this.anonymizePreCutoffChildId(rawChildId);
+        }
+
+        const rawParentChildId = ev.parentChildId;
+        const nextParentChildId =
+          rawParentChildId !== undefined && this.isHistoricalClaudeId(rawParentChildId)
+            ? this.anonymizePreCutoffChildId(rawParentChildId)
+            : rawParentChildId;
+
+        let nextTitle = ev.title;
+        if (nextChildId !== rawChildId) {
+          if (nextTitle === `Subagent ${rawChildId}`) {
+            nextTitle = `Subagent ${nextChildId}`;
+          } else if (nextTitle === rawChildId) {
+            nextTitle = nextChildId;
+          }
+        }
+        if (nextParentEventId !== rawParentEventId) {
+          if (nextTitle === `Subagent ${rawParentEventId}`) {
+            nextTitle = `Subagent ${nextParentEventId}`;
+          } else if (nextTitle === rawParentEventId) {
+            nextTitle = nextParentEventId;
+          }
+        }
+
+        let nextId = ev.id;
+        if (nextId.endsWith(":sidechain")) {
+          const baseId = nextId.slice(0, -":sidechain".length);
+          if (this.isHistoricalClaudeId(baseId)) {
+            const safeBaseId =
+              baseId === rawChildId && nextChildId !== rawChildId
+                ? nextChildId
+                : baseId === rawParentEventId && nextParentEventId !== rawParentEventId
+                  ? nextParentEventId
+                  : this.anonymizePreCutoffParentId(baseId);
+            nextId = `${safeBaseId}:sidechain`;
+          }
+        } else {
+          if (nextChildId !== rawChildId && typeof rawChildId === "string" && rawChildId.length > 0) {
+            if (nextId === rawChildId) {
+              nextId = nextChildId;
+            } else if (nextId.startsWith(`${rawChildId}:`)) {
+              nextId = `${nextChildId}${nextId.slice(rawChildId.length)}`;
+            }
+          }
+          if (
+            nextId === ev.id &&
+            nextParentEventId !== rawParentEventId &&
+            typeof rawParentEventId === "string" &&
+            rawParentEventId.length > 0
+          ) {
+            if (nextId === rawParentEventId) {
+              nextId = nextParentEventId;
+            } else if (nextId.startsWith(`${rawParentEventId}:`)) {
+              nextId = `${nextParentEventId}${nextId.slice(rawParentEventId.length)}`;
+            }
+          }
+        }
+
+        if (
+          nextId === ev.id &&
+          nextParentEventId === rawParentEventId &&
+          nextChildId === rawChildId &&
+          nextParentChildId === rawParentChildId &&
+          nextTitle === ev.title
+        ) {
+          return ev;
+        }
+
+        changedAny = true;
         const nextContext = ev.context
           ? {
               ...ev.context,
               ...(ev.context.extraPaths ? { extraPaths: [...ev.context.extraPaths] } : {}),
             }
           : undefined;
-        const nextChildId =
-          childDerivedFromParent && ev.childId === rawParentUuid ? safeParentId : ev.childId;
-        const nextTitle =
-          childDerivedFromParent && ev.childId === rawParentUuid
-            ? `Subagent ${safeParentId}`
-            : ev.title;
         return {
           ...ev,
-          parentEventId: ev.parentEventId === rawParentUuid ? safeParentId : ev.parentEventId,
+          id: nextId,
+          parentEventId: nextParentEventId,
           childId: nextChildId,
           title: nextTitle,
-          ...(ev.parentChildId !== undefined && this.preCutoffClaudeRecordIds.has(ev.parentChildId)
-            ? { parentChildId: this.anonymizePreCutoffParentChildId(ev.parentChildId) }
-            : {}),
+          ...(nextParentChildId !== undefined ? { parentChildId: nextParentChildId } : {}),
           ...(nextContext ? { context: nextContext } : {}),
         };
       });
+      return changedAny ? sanitized : [...events];
     }
 
     if (this.agent === "claude" && !record.isSidechain) {

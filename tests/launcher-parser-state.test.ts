@@ -7783,4 +7783,212 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       expect(liveSubDone.payload.parentEventId).toBe("live-post-parent-uuid");
     }
   });
+
+  test("Claude shareAll=false (from_now) anonymizes live sidechain childId, title, and id when explicit agentId equals parentUuid or any pre-cutoff historical ID", async () => {
+    const now = Date.now();
+    const privateHistParentUuid = "SYNTHETIC_HIST_PARENT_UUID_5511";
+    const privateHistSubToolId = "SYNTHETIC_HIST_SUB_TOOL_ID_5512";
+    const privateHistSideAgentId = "SYNTHETIC_HIST_SIDE_AGENT_5513";
+    const privateHistEmbeddedUuid = "SYNTHETIC_HIST_EMBEDDED_UUID_5514";
+
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-alpha", "claude-sidechain-explicit-hist-agent-id.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: privateHistParentUuid,
+        cwd: workspaceDir,
+        timestamp: now - 30_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: privateHistSubToolId,
+              name: "Task",
+              input: { description: "Pre-cutoff hidden task" },
+            },
+          ],
+        },
+      },
+      {
+        type: "assistant",
+        uuid: privateHistEmbeddedUuid,
+        parentUuid: privateHistParentUuid,
+        isSidechain: true,
+        agentId: privateHistSideAgentId,
+        cwd: workspaceDir,
+        timestamp: now - 20_000,
+        message: { role: "assistant", content: "Pre-cutoff sidechain work" },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const claudeSess = sessions.find((s) => s.agent === "claude");
+    expect(claudeSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: claudeSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      sessPath,
+      [
+        // 1. Live sidechain whose explicit agentId EQUALS its historical parentUuid
+        {
+          type: "assistant",
+          uuid: "live-side-explicit-same-1",
+          parentUuid: privateHistParentUuid,
+          isSidechain: true,
+          agentId: privateHistParentUuid,
+          cwd: workspaceDir,
+          timestamp: Date.now() + 100,
+          message: { role: "assistant", content: "Sidechain progress 1" },
+        },
+        // 2. Second live sidechain with the same explicit historical agentId -> deterministic alias
+        {
+          type: "assistant",
+          uuid: "live-side-explicit-same-2",
+          parentUuid: privateHistParentUuid,
+          isSidechain: true,
+          agentId: privateHistParentUuid,
+          cwd: workspaceDir,
+          timestamp: Date.now() + 120,
+          message: { role: "assistant", content: "Sidechain progress 2" },
+        },
+        // 3. Live sidechain with LIVE parentUuid, but explicit agentId equals a pre-cutoff Task tool_use.id
+        {
+          type: "assistant",
+          uuid: "live-side-hist-tool-id",
+          parentUuid: "live-parent-uuid-ok",
+          isSidechain: true,
+          agentId: privateHistSubToolId,
+          cwd: workspaceDir,
+          timestamp: Date.now() + 140,
+          message: { role: "assistant", content: "Sidechain referencing pre-cutoff subagent tool id" },
+        },
+        // 4. Live sidechain with explicit agentId equal to a pre-cutoff sidechain's agentId and uuid equal to a pre-cutoff uuid
+        {
+          type: "assistant",
+          uuid: privateHistEmbeddedUuid,
+          parentUuid: "live-parent-uuid-ok",
+          isSidechain: true,
+          agentId: privateHistSideAgentId,
+          cwd: workspaceDir,
+          timestamp: Date.now() + 160,
+          message: { role: "assistant", content: "Sidechain reusing pre-cutoff uuid and agentId" },
+        },
+        // 5. Live sidechain with historical parentUuid and a distinct fresh live agentId (preserved)
+        {
+          type: "assistant",
+          uuid: "live-side-distinct-agent",
+          parentUuid: privateHistParentUuid,
+          isSidechain: true,
+          agentId: "live-distinct-agent-ok",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 180,
+          message: { role: "assistant", content: "Sidechain with fresh distinct agent" },
+        },
+        // Sentinel live message
+        {
+          type: "assistant",
+          uuid: "live-side-sentinel",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: { role: "assistant", content: "Live sentinel done" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.id === "live-side-sentinel:asst");
+    });
+
+    const status = await fetchGuestStatus(share.localUrl, guestToken);
+    const serializedEvents = JSON.stringify(events);
+    const serializedStatus = JSON.stringify(status);
+
+    for (const marker of [
+      privateHistParentUuid,
+      privateHistSubToolId,
+      privateHistSideAgentId,
+      privateHistEmbeddedUuid,
+    ]) {
+      expect(serializedEvents).not.toContain(marker);
+      expect(serializedStatus).not.toContain(marker);
+    }
+
+    const same1 = events.find((e) => e.kind === "subagent_summary" && e.id === "live-side-explicit-same-1:sidechain");
+    const same2 = events.find((e) => e.kind === "subagent_summary" && e.id === "live-side-explicit-same-2:sidechain");
+    const histTool = events.find((e) => e.kind === "subagent_summary" && e.id === "live-side-hist-tool-id:sidechain");
+    const distinct = events.find((e) => e.kind === "subagent_summary" && e.id === "live-side-distinct-agent:sidechain");
+    const embedded = events.find(
+      (e) =>
+        e.kind === "subagent_summary" &&
+        e.id.endsWith(":sidechain") &&
+        e.id !== "live-side-explicit-same-1:sidechain" &&
+        e.id !== "live-side-explicit-same-2:sidechain" &&
+        e.id !== "live-side-hist-tool-id:sidechain" &&
+        e.id !== "live-side-distinct-agent:sidechain",
+    );
+
+    expect(same1?.kind).toBe("subagent_summary");
+    expect(same2?.kind).toBe("subagent_summary");
+    expect(histTool?.kind).toBe("subagent_summary");
+    expect(distinct?.kind).toBe("subagent_summary");
+    expect(embedded?.kind).toBe("subagent_summary");
+
+    if (
+      same1?.kind === "subagent_summary" &&
+      same2?.kind === "subagent_summary" &&
+      histTool?.kind === "subagent_summary" &&
+      distinct?.kind === "subagent_summary" &&
+      embedded?.kind === "subagent_summary"
+    ) {
+      expect(same1.payload.parentEventId).toMatch(/^pre-cutoff-parent-\d+$/);
+      expect(same1.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+      expect(same1.payload.title).toBe(`Subagent ${same1.payload.childId}`);
+
+      // Deterministic share-local opaque ID across repeated live sidechain records
+      expect(same2.payload.parentEventId).toBe(same1.payload.parentEventId);
+      expect(same2.payload.childId).toBe(same1.payload.childId);
+      expect(same2.payload.title).toBe(same1.payload.title);
+
+      // Historical agentId anonymized even when parentUuid is live
+      expect(histTool.payload.parentEventId).toBe("live-parent-uuid-ok");
+      expect(histTool.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+      expect(histTool.payload.childId).not.toBe(same1.payload.childId);
+      expect(histTool.payload.title).toBe(`Subagent ${histTool.payload.childId}`);
+
+      // Embedded historical uuid in ev.id and pre-cutoff sidechain agentId are both anonymized
+      expect(embedded.id).toMatch(/^pre-cutoff-parent-\d+:sidechain$/);
+      expect(embedded.payload.parentEventId).toBe("live-parent-uuid-ok");
+      expect(embedded.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+      expect(embedded.payload.title).toBe(`Subagent ${embedded.payload.childId}`);
+
+      // Distinct fresh live agentId is preserved while historical parentEventId is anonymized
+      expect(distinct.payload.parentEventId).toBe(same1.payload.parentEventId);
+      expect(distinct.payload.childId).toBe("live-distinct-agent-ok");
+      expect(distinct.payload.title).toBe("Subagent live-distinct-agent-ok");
+    }
+  });
 });
