@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer, parseJsonlBufferForHandoff, readPinnedJsonlFile } from "./jsonl-tailer.ts";
+import { sameStatId } from "./stat-id.ts";
 
 const VALID_KINDS = new Set([
   "goal_update",
@@ -41,8 +42,8 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     {
       sourceLocation: string;
       offset: number;
-      dev: number;
-      ino: number;
+      dev: bigint;
+      ino: bigint;
       seq: number;
     }
   >();
@@ -113,8 +114,8 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       session.startOffset === undefined &&
       pendingHandoff !== undefined &&
       pendingHandoff.sourceLocation === session.sourceLocation &&
-      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+      (session.pinnedDev === undefined || sameStatId(session.pinnedDev, pendingHandoff.dev)) &&
+      (session.pinnedIno === undefined || sameStatId(session.pinnedIno, pendingHandoff.ino))
         ? pendingHandoff
         : undefined;
 

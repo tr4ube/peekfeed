@@ -142,6 +142,7 @@ async function startV3Launcher(options: Partial<LauncherServerOptions> = {}) {
     workspaceDir,
     discoverOptions: {
       workspaceDir,
+      homeDir: consentHomeDir,
       claudeProjectsDir: claudeDir,
       codexSessionsDir: join(root, "codex-absent"),
       genericDirs: [],
@@ -1354,6 +1355,7 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
     try {
       const discoveredMixed = await discoverSessions({
         workspaceDir,
+        homeDir: root,
         antigravityBrainDir: mixedAgDir,
         claudeProjectsDir: join(root, "absent-c"),
         codexSessionsDir: join(root, "absent-x"),

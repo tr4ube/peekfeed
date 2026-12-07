@@ -6,9 +6,10 @@ import {
   openSync,
   readSync,
   watch,
+  type BigIntStats,
   type FSWatcher,
-  type Stats,
 } from "node:fs";
+import { parseExactStatId, parseExactStatSize, type FileStatId } from "./stat-id.ts";
 
 export class SourceLostError extends Error {
   readonly code = "source_lost" as const;
@@ -21,16 +22,16 @@ export class SourceLostError extends Error {
 
 export interface ReadPinnedJsonlOptions {
   /** Expected device ID for strict open-fd pinning. */
-  pinnedDev?: number;
+  pinnedDev?: FileStatId;
   /** Expected inode for strict open-fd pinning. */
-  pinnedIno?: number;
+  pinnedIno?: FileStatId;
 }
 
 export interface ReadPinnedJsonlResult {
   content: Buffer;
   bytesRead: number;
-  dev: number;
-  ino: number;
+  dev: bigint;
+  ino: bigint;
 }
 
 /**
@@ -43,9 +44,18 @@ export function readPinnedJsonlFile(
   options: ReadPinnedJsonlOptions = {},
 ): ReadPinnedJsonlResult {
   const strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
-  let pathStat: Stats;
+  const expectedDev = options.pinnedDev !== undefined ? parseExactStatId(options.pinnedDev) : undefined;
+  if (options.pinnedDev !== undefined && expectedDev === undefined) {
+    throw new SourceLostError("Source file device pin is invalid or lost precision");
+  }
+  const expectedIno = options.pinnedIno !== undefined ? parseExactStatId(options.pinnedIno) : undefined;
+  if (options.pinnedIno !== undefined && expectedIno === undefined) {
+    throw new SourceLostError("Source file inode pin is invalid or lost precision");
+  }
+
+  let pathStat: BigIntStats;
   try {
-    pathStat = lstatSync(filePath);
+    pathStat = lstatSync(filePath, { bigint: true });
   } catch (err) {
     if (strictPin && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
       throw new SourceLostError("Source file disappeared before history read");
@@ -73,27 +83,31 @@ export function readPinnedJsonlFile(
     throw err;
   }
 
-  let st: Stats;
+  let st: BigIntStats;
   let bytesRead = 0;
   const chunks: Buffer[] = [];
   try {
-    st = fstatSync(fd);
+    st = fstatSync(fd, { bigint: true });
     if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
       throw new SourceLostError("Source file identity changed during open");
     }
-    if (options.pinnedDev !== undefined && st.dev !== options.pinnedDev) {
+    if (expectedDev !== undefined && st.dev !== expectedDev) {
       throw new SourceLostError("Source file device does not match pin");
     }
-    if (options.pinnedIno !== undefined && st.ino !== options.pinnedIno) {
+    if (expectedIno !== undefined && st.ino !== expectedIno) {
       throw new SourceLostError("Source file inode does not match pin");
     }
-    if (st.nlink === 0) {
+    if (st.nlink === 0n) {
       throw new SourceLostError("Source file has been unlinked");
+    }
+    const fileSize = parseExactStatSize(st.size);
+    if (fileSize === undefined) {
+      throw new SourceLostError("Source file size exceeds supported range");
     }
 
     const chunkSize = 65536;
-    while (bytesRead < st.size) {
-      const toRead = Math.min(chunkSize, st.size - bytesRead);
+    while (bytesRead < fileSize) {
+      const toRead = Math.min(chunkSize, fileSize - bytesRead);
       const buf = Buffer.allocUnsafe(toRead);
       let n: number;
       try {
@@ -111,18 +125,18 @@ export function readPinnedJsonlFile(
       bytesRead += n;
     }
 
-    const postFdStat = fstatSync(fd);
+    const postFdStat = fstatSync(fd, { bigint: true });
     if (
       !postFdStat.isFile() ||
-      postFdStat.nlink === 0 ||
+      postFdStat.nlink === 0n ||
       postFdStat.dev !== st.dev ||
       postFdStat.ino !== st.ino
     ) {
       throw new SourceLostError("Source file was unlinked or changed during history read");
     }
-    let postPathStat: Stats;
+    let postPathStat: BigIntStats;
     try {
-      postPathStat = lstatSync(filePath);
+      postPathStat = lstatSync(filePath, { bigint: true });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         throw new SourceLostError("Source file disappeared during history read");
@@ -201,9 +215,9 @@ export interface JsonlTailerOptions {
   /** Fallback poll interval in ms in case fs.watch misses rapid appends. Defaults to 300ms. */
   pollIntervalMs?: number;
   /** Expected device ID for strict open-fd pinning. */
-  pinnedDev?: number;
+  pinnedDev?: FileStatId;
   /** Expected inode for strict open-fd pinning. */
-  pinnedIno?: number;
+  pinnedIno?: FileStatId;
   /** Explicit starting byte offset (overrides startFrom when provided). */
   startOffset?: number;
   /** Stop with SourceLostError if file shrinks below current offset (default: true). */
@@ -212,7 +226,7 @@ export interface JsonlTailerOptions {
 
 /**
  * Tails a newline-delimited JSON file incrementally from a single pinned open file descriptor.
- * Opens with O_RDONLY | O_NOFOLLOW | O_NONBLOCK, verifies fstat dev/ino against pin,
+ * Opens with O_RDONLY | O_NOFOLLOW | O_NONBLOCK, verifies exact 64-bit fstat dev/ino against pin,
  * and stops with SourceLostError on inode/dev change, symlink swap, nlink === 0, or shrink.
  */
 export class JsonlFileTailer {
@@ -226,8 +240,8 @@ export class JsonlFileTailer {
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private fd?: number;
-  private pinnedDev?: number;
-  private pinnedIno?: number;
+  private pinnedDev?: bigint;
+  private pinnedIno?: bigint;
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
@@ -238,9 +252,22 @@ export class JsonlFileTailer {
     this.startFrom = options.startFrom ?? "end";
     this.explicitStartOffset = options.startOffset;
     this.failOnShrink = options.failOnShrink ?? true;
-    this.pinnedDev = options.pinnedDev;
-    this.pinnedIno = options.pinnedIno;
     this.strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+
+    if (options.pinnedDev !== undefined) {
+      const parsedDev = parseExactStatId(options.pinnedDev);
+      if (parsedDev === undefined) {
+        throw new SourceLostError("Source file device pin is invalid or lost precision");
+      }
+      this.pinnedDev = parsedDev;
+    }
+    if (options.pinnedIno !== undefined) {
+      const parsedIno = parseExactStatId(options.pinnedIno);
+      if (parsedIno === undefined) {
+        throw new SourceLostError("Source file inode pin is invalid or lost precision");
+      }
+      this.pinnedIno = parsedIno;
+    }
 
     try {
       this.openPinnedFd();
@@ -264,9 +291,9 @@ export class JsonlFileTailer {
   }
 
   private openPinnedFd(): void {
-    let pathStat: Stats;
+    let pathStat: BigIntStats;
     try {
-      pathStat = lstatSync(this.filePath);
+      pathStat = lstatSync(this.filePath, { bigint: true });
     } catch (err) {
       if (this.strictPin && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
         throw new SourceLostError("Source file disappeared before live tailing started");
@@ -293,7 +320,7 @@ export class JsonlFileTailer {
       throw err;
     }
     try {
-      const fdStat = fstatSync(fd);
+      const fdStat = fstatSync(fd, { bigint: true });
       if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
         throw new SourceLostError("Source file identity changed during open");
       }
@@ -303,19 +330,23 @@ export class JsonlFileTailer {
       if (this.pinnedIno !== undefined && fdStat.ino !== this.pinnedIno) {
         throw new SourceLostError("Source file inode does not match pin");
       }
-      if (fdStat.nlink === 0) {
+      if (fdStat.nlink === 0n) {
         throw new SourceLostError("Source file has been unlinked");
+      }
+      const fileSize = parseExactStatSize(fdStat.size);
+      if (fileSize === undefined) {
+        throw new SourceLostError("Source file size exceeds supported range");
       }
       this.pinnedDev = fdStat.dev;
       this.pinnedIno = fdStat.ino;
       this.fd = fd;
       if (this.explicitStartOffset !== undefined) {
-        if (this.explicitStartOffset > fdStat.size) {
+        if (this.explicitStartOffset > fileSize) {
           throw new SourceLostError("Source file shrunk before live tailing started");
         }
         this.offset = Math.max(0, this.explicitStartOffset);
       } else {
-        this.offset = this.startFrom === "start" ? 0 : fdStat.size;
+        this.offset = this.startFrom === "start" ? 0 : fileSize;
       }
     } catch (err) {
       try {
@@ -329,10 +360,20 @@ export class JsonlFileTailer {
 
   start(onLine: (line: string) => void, onError?: (err: Error) => void): () => void {
     this.stopped = false;
+    let initialDrain = true;
+    let startupError: Error | undefined;
+
+    const reportError = (err: Error) => {
+      if (initialDrain) {
+        startupError ??= err;
+        return;
+      }
+      onError?.(err);
+    };
 
     const failLost = (reason: string) => {
       this.stop();
-      onError?.(new SourceLostError(reason));
+      reportError(new SourceLostError(reason));
     };
 
     const drain = () => {
@@ -355,8 +396,8 @@ export class JsonlFileTailer {
           }
         }
 
-        const fdStat = fstatSync(this.fd!);
-        if (!fdStat.isFile() || fdStat.nlink === 0) {
+        const fdStat = fstatSync(this.fd!, { bigint: true });
+        if (!fdStat.isFile() || fdStat.nlink === 0n) {
           failLost("Source file was unlinked during live tailing");
           return;
         }
@@ -364,10 +405,15 @@ export class JsonlFileTailer {
           failLost("Source file descriptor identity mismatch during live tailing");
           return;
         }
+        const fileSize = parseExactStatSize(fdStat.size);
+        if (fileSize === undefined) {
+          failLost("Source file size exceeds supported range");
+          return;
+        }
 
-        let pathStat;
+        let pathStat: BigIntStats;
         try {
-          pathStat = lstatSync(this.filePath);
+          pathStat = lstatSync(this.filePath, { bigint: true });
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
             failLost("Source file disappeared during live tailing");
@@ -384,7 +430,7 @@ export class JsonlFileTailer {
           return;
         }
 
-        if (fdStat.size < this.offset) {
+        if (fileSize < this.offset) {
           if (this.failOnShrink) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
@@ -393,11 +439,11 @@ export class JsonlFileTailer {
           this.pendingChunks = [];
           this.pendingBytes = 0;
         }
-        if (fdStat.size === this.offset) {
+        if (fileSize === this.offset) {
           return;
         }
 
-        const bytesToRead = fdStat.size - this.offset;
+        const bytesToRead = fileSize - this.offset;
         const buffer = Buffer.alloc(bytesToRead);
         const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, this.offset);
         if (bytesRead <= 0) {
@@ -452,13 +498,18 @@ export class JsonlFileTailer {
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          onError?.(error);
+          reportError(error);
         }
       }
     };
 
     // Immediate drain in case startFrom === "start" or lines arrived before start()
     drain();
+    initialDrain = false;
+    if (startupError) {
+      this.stop();
+      throw startupError;
+    }
 
     if (!this.stopped) {
       try {

@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer, parseJsonlBufferForHandoff, readPinnedJsonlFile } from "./jsonl-tailer.ts";
+import { sameStatId } from "./stat-id.ts";
 
 export interface ClaudeAdapterOptions {
   /**
@@ -576,8 +577,8 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     {
       sourceLocation: string;
       offset: number;
-      dev: number;
-      ino: number;
+      dev: bigint;
+      ino: bigint;
       parser: ClaudeSessionParser;
     }
   >();
@@ -663,8 +664,8 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       session.startOffset === undefined &&
       pendingHandoff !== undefined &&
       pendingHandoff.sourceLocation === session.sourceLocation &&
-      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+      (session.pinnedDev === undefined || sameStatId(session.pinnedDev, pendingHandoff.dev)) &&
+      (session.pinnedIno === undefined || sameStatId(session.pinnedIno, pendingHandoff.ino))
         ? pendingHandoff
         : undefined;
 

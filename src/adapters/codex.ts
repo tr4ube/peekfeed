@@ -4,6 +4,7 @@ import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer, parseJsonlBufferForHandoff, readPinnedJsonlFile } from "./jsonl-tailer.ts";
+import { sameStatId } from "./stat-id.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -729,8 +730,8 @@ function collectRolloutFiles(rootDir: string, maxDepth = 4): string[] {
 interface CodexHistoryHandoff {
   sourceLocation: string;
   offset: number;
-  dev: number;
-  ino: number;
+  dev: bigint;
+  ino: bigint;
   parser: CodexSessionParser;
 }
 
@@ -821,8 +822,8 @@ export class CodexCliAdapter implements PublisherAdapter {
       session.startOffset === undefined &&
       pendingHandoff !== undefined &&
       pendingHandoff.sourceLocation === session.sourceLocation &&
-      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+      (session.pinnedDev === undefined || sameStatId(session.pinnedDev, pendingHandoff.dev)) &&
+      (session.pinnedIno === undefined || sameStatId(session.pinnedIno, pendingHandoff.ino))
         ? pendingHandoff
         : undefined;
 

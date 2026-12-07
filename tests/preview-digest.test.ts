@@ -59,6 +59,7 @@ async function setup(sessPath: string) {
     workspaceDir,
     discoverOptions: {
       workspaceDir,
+      homeDir: consentHomeDir,
       claudeProjectsDir: claudeDir,
       codexSessionsDir: join(root, "codex-absent"),
       genericDirs: [],

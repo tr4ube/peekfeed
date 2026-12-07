@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { realpathSync, statSync, type Stats } from "node:fs";
+import { realpathSync, statSync, type BigIntStats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
@@ -18,6 +18,7 @@ import {
 } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { SourceLostError } from "./adapters/jsonl-tailer.ts";
+import { parseExactStatId, type FileStatId } from "./adapters/stat-id.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
 import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
@@ -323,6 +324,7 @@ async function knockAndWaitForApproval(
 export async function resolveAutoDetectedShareSession(options: {
   workspaceDir: string;
   explicitAgent?: string;
+  homeDir?: string;
   antigravityBrainDir?: string;
   claudeProjectsDir?: string;
   codexSessionsDir?: string;
@@ -342,6 +344,7 @@ export async function resolveAutoDetectedShareSession(options: {
   }
   const discovered = await discoverSessionsWithMeta({
     workspaceDir: options.workspaceDir,
+    homeDir: options.homeDir,
     antigravityBrainDir: options.antigravityBrainDir,
     claudeProjectsDir: options.claudeProjectsDir,
     codexSessionsDir: options.codexSessionsDir,
@@ -371,39 +374,47 @@ export interface TranscriptShareTarget {
   agent: string;
   sessionPath: string;
   title?: string;
-  pinnedDev?: number;
-  pinnedIno?: number;
+  pinnedDev?: FileStatId;
+  pinnedIno?: FileStatId;
   requireCanonicalPath?: boolean;
   boundWorkspaceDir?: string;
-  pinnedWsDev?: number;
-  pinnedWsIno?: number;
+  pinnedWsDev?: FileStatId;
+  pinnedWsIno?: FileStatId;
   antigravityBrainDir?: string;
   pollIntervalMs?: number;
 }
 
 export function verifyPinnedWorkspaceIdentity(
   workspaceDir: string,
-  expectedDev?: number,
-  expectedIno?: number,
+  expectedDev?: FileStatId,
+  expectedIno?: FileStatId,
 ): void {
   if (expectedDev === undefined && expectedIno === undefined) {
     return;
   }
+  const parsedExpectedDev = expectedDev !== undefined ? parseExactStatId(expectedDev) : undefined;
+  if (expectedDev !== undefined && parsedExpectedDev === undefined) {
+    throw new SourceLostError("Selected workspace directory device pin is invalid or lost precision");
+  }
+  const parsedExpectedIno = expectedIno !== undefined ? parseExactStatId(expectedIno) : undefined;
+  if (expectedIno !== undefined && parsedExpectedIno === undefined) {
+    throw new SourceLostError("Selected workspace directory inode pin is invalid or lost precision");
+  }
   let realPath: string;
-  let st: Stats;
+  let st: BigIntStats;
   try {
     realPath = realpathSync.native(workspaceDir);
-    st = statSync(realPath);
+    st = statSync(realPath, { bigint: true });
   } catch {
     throw new SourceLostError("Selected workspace directory is no longer accessible");
   }
   if (realPath !== workspaceDir || !st.isDirectory()) {
     throw new SourceLostError("Selected workspace directory changed before sharing started");
   }
-  if (expectedDev !== undefined && st.dev !== expectedDev) {
+  if (parsedExpectedDev !== undefined && st.dev !== parsedExpectedDev) {
     throw new SourceLostError("Selected workspace directory device does not match pin");
   }
-  if (expectedIno !== undefined && st.ino !== expectedIno) {
+  if (parsedExpectedIno !== undefined && st.ino !== parsedExpectedIno) {
     throw new SourceLostError("Selected workspace directory inode does not match pin");
   }
 }
@@ -470,17 +481,37 @@ export async function attachTranscriptShareSource(
 
   const bufferedLive: RawAgentEvent[] = [];
   let ready = false;
-  const stop = await adapter.watch(
-    descriptor,
-    (ev) => {
-      if (ready) {
-        options.onEvent(ev);
-      } else {
-        bufferedLive.push(ev);
-      }
-    },
-    options.onError,
-  );
+  let startupError: Error | undefined;
+  let stop: (() => Promise<void> | void) | undefined;
+  try {
+    stop = await adapter.watch(
+      descriptor,
+      (ev) => {
+        if (ready) {
+          options.onEvent(ev);
+        } else {
+          bufferedLive.push(ev);
+        }
+      },
+      (err) => {
+        if (!ready) {
+          startupError ??= err;
+          return;
+        }
+        options.onError?.(err);
+      },
+    );
+  } catch (err) {
+    throw startupError ?? err;
+  }
+  if (startupError) {
+    try {
+      await stop();
+    } catch {
+      // Ignore cleanup errors while aborting failed startup.
+    }
+    throw startupError;
+  }
   for (const ev of history) {
     options.onEvent(ev);
   }
@@ -493,6 +524,7 @@ export async function attachTranscriptShareSource(
 
 export interface RunShareHooks {
   discoverOptions?: {
+    homeDir?: string;
     claudeProjectsDir?: string;
     codexSessionsDir?: string;
     genericDirs?: string[];
@@ -594,6 +626,7 @@ export async function runShare(
     await hooks?.onBindNonceGenerated?.(nonce);
     const bound = await waitForBindNonce(nonce, {
       workspaceDir,
+      homeDir: hooks?.discoverOptions?.homeDir,
       antigravityBrainDir,
       claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
       codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,
@@ -621,6 +654,7 @@ export async function runShare(
     const best = await resolveAutoDetectedShareSession({
       workspaceDir,
       explicitAgent,
+      homeDir: hooks?.discoverOptions?.homeDir,
       antigravityBrainDir,
       claudeProjectsDir: hooks?.discoverOptions?.claudeProjectsDir,
       codexSessionsDir: hooks?.discoverOptions?.codexSessionsDir,

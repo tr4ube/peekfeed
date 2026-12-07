@@ -9,6 +9,7 @@ import {
   type DiscoverSessionsOptions,
 } from "./discover.ts";
 import { isWithin } from "./drift-guard.ts";
+import { parseExactStatId, parseExactStatSize, sameStatId, type FileStatId } from "./stat-id.ts";
 
 /**
  * Zero-Patch Nonce Bind.
@@ -1858,7 +1859,7 @@ function scanFileTailForBindExecution(
   agent: DiscoveredAgentKind,
   nonce: string,
   maxScanBytes: number,
-  expectedIdentity?: { dev?: number; ino?: number },
+  expectedIdentity?: { dev?: FileStatId; ino?: FileStatId },
   fsOps?: BindScanFsOps,
 ): TailBindScanResult {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
@@ -1872,27 +1873,50 @@ function scanFileTailForBindExecution(
     // discoverSessions already canonicalises sourceLocation; refuse anything that no longer is.
     if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
     fd = fsOpenSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    const stat = fsFstatSync(fd);
-    if (!stat.isFile() || stat.nlink === 0 || !Number.isFinite(stat.size) || stat.size < 0) return "unreadable";
-    if (expectedIdentity?.dev !== undefined && stat.dev !== expectedIdentity.dev) return "unreadable";
-    if (expectedIdentity?.ino !== undefined && stat.ino !== expectedIdentity.ino) return "unreadable";
+    const stat = fsFstatSync(fd, { bigint: true });
+    const statDev = parseExactStatId(stat.dev);
+    const statIno = parseExactStatId(stat.ino);
+    const statSize = parseExactStatSize(stat.size);
+    if (
+      !stat.isFile() ||
+      stat.nlink === 0n ||
+      stat.nlink === (0 as unknown as bigint) ||
+      statDev === undefined ||
+      statIno === undefined ||
+      statSize === undefined
+    ) {
+      return "unreadable";
+    }
+    if (expectedIdentity?.dev !== undefined && !sameStatId(expectedIdentity.dev, statDev)) return "unreadable";
+    if (expectedIdentity?.ino !== undefined && !sameStatId(expectedIdentity.ino, statIno)) return "unreadable";
 
     const verifyPostReadPathIdentity = (): boolean => {
-      const pathStat = fsLstatSync(sourceLocation);
-      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0) return false;
-      if (pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) return false;
-      if (expectedIdentity?.dev !== undefined && pathStat.dev !== expectedIdentity.dev) return false;
-      if (expectedIdentity?.ino !== undefined && pathStat.ino !== expectedIdentity.ino) return false;
+      const pathStat = fsLstatSync(sourceLocation, { bigint: true });
+      const pathDev = parseExactStatId(pathStat.dev);
+      const pathIno = parseExactStatId(pathStat.ino);
+      if (
+        pathStat.isSymbolicLink() ||
+        !pathStat.isFile() ||
+        pathStat.nlink === 0n ||
+        pathStat.nlink === (0 as unknown as bigint) ||
+        pathDev === undefined ||
+        pathIno === undefined
+      ) {
+        return false;
+      }
+      if (pathDev !== statDev || pathIno !== statIno) return false;
+      if (expectedIdentity?.dev !== undefined && !sameStatId(expectedIdentity.dev, pathDev)) return false;
+      if (expectedIdentity?.ino !== undefined && !sameStatId(expectedIdentity.ino, pathIno)) return false;
       if (fsRealpathSync(sourceLocation) !== sourceLocation) return false;
       return true;
     };
 
-    if (stat.size === 0) {
+    if (statSize === 0) {
       return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
     }
 
-    const length = Math.min(stat.size, maxScanBytes);
-    const start = stat.size - length;
+    const length = Math.min(statSize, maxScanBytes);
+    const start = statSize - length;
     const hasPrecedingByte = start > 0;
     const readStart = hasPrecedingByte ? start - 1 : 0;
     const readLength = length + (hasPrecedingByte ? 1 : 0);
@@ -1950,7 +1974,7 @@ function scanFileTailForBindExecution(
  * Antigravity candidate's consent is revoked before reading, after matching, or before returning.
  */
 export function scanCandidatesForBindNonce<
-  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: FileStatId; ino?: FileStatId },
 >(
   nonce: string,
   candidates: readonly T[],
@@ -2030,7 +2054,7 @@ function checkAntigravityCandidateConsent(
 }
 
 function scanCandidateListForBindNonce<
-  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: FileStatId; ino?: FileStatId },
 >(options: {
   nonce: string;
   candidates: readonly T[];

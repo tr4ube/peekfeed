@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync,
-  type Dir, type Stats,
+  type BigIntStats, type Dir, type Stats,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -9,6 +9,7 @@ import { AntigravityTranscriptAdapter } from "./antigravity.ts";
 import type { ConsentCheckStatus, DirectoryConsentSnapshot, DirectoryConsentStore } from "./consents.ts";
 import { canonicalizePath, isWithin } from "./drift-guard.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
+import { formatStatId, parseExactStatSize, statMtimeMs, type SerializableStatId } from "./stat-id.ts";
 import type { SessionDescriptor } from "./types.ts";
 
 export type DiscoveredAgentKind = "claude" | "codex" | "antigravity" | "generic";
@@ -25,10 +26,10 @@ export interface DiscoveredSession {
   /** Canonical workspace root verified from session metadata (never sent to guests). */
   resolvedWorkspaceDir?: string;
   resolvable?: boolean;
-  dev?: number;
-  ino?: number;
-  wsDev?: number;
-  wsIno?: number;
+  dev?: SerializableStatId;
+  ino?: SerializableStatId;
+  wsDev?: SerializableStatId;
+  wsIno?: SerializableStatId;
   sourceLocation: string;
 }
 
@@ -196,7 +197,7 @@ function normalizeWindowMs(windowMs: number): number {
 
 interface VerifiedPath {
   path: string;
-  stat: Stats;
+  stat: BigIntStats;
 }
 
 interface DiscoveryCandidate {
@@ -374,7 +375,7 @@ function withVerifiedSource<T>(
   useSource: (source: VerifiedPath, fd: number) => T,
   suppliedPath = path,
 ): T {
-  const stat = lstatSync(suppliedPath);
+  const stat = lstatSync(suppliedPath, { bigint: true });
   if (stat.isSymbolicLink()) throw new UnsafeSourceError("Source path must not be a symlink");
   if (!stat.isFile()) throw new UnsafeSourceError("Source path must be a regular file");
   if (realpathSync.native(suppliedPath) !== path) {
@@ -382,12 +383,15 @@ function withVerifiedSource<T>(
   }
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
-    const opened = fstatSync(fd);
+    const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || realpathSync.native(path) !== path) {
       throw new UnsafeSourceError("Source file changed during verification");
     }
     if (opened.dev !== stat.dev || opened.ino !== stat.ino) {
       throw new IndeterminateDiscoveryIoError("Source file changed during verification");
+    }
+    if (parseExactStatSize(opened.size) === undefined) {
+      throw new IndeterminateDiscoveryIoError("Source file size exceeds supported range");
     }
     return useSource({ path, stat: opened }, fd);
   } finally {
@@ -460,7 +464,7 @@ function metadataForFile(
 function canonicalDirectory(path: string): VerifiedPath | undefined {
   try {
     const canonical = realpathSync.native(path);
-    const stat = lstatSync(canonical);
+    const stat = lstatSync(canonical, { bigint: true });
     if (stat.isDirectory()) return { path: canonical, stat };
   } catch (error) {
     if (isBenignPathError(error)) {
@@ -629,17 +633,17 @@ function describeSession(
     agent,
     sessionId: descriptor.sessionId,
     title: descriptor.title ?? descriptor.sessionId,
-    updatedAt: source.stat.mtimeMs,
+    updatedAt: statMtimeMs(source.stat),
     matchesWorkspace,
     branch,
     workspaceHint,
     resolvedWorkspaceDir: workspace?.path,
     sourceLocation: source.path,
     resolvable: workspace !== undefined,
-    dev: source.stat.dev,
-    ino: source.stat.ino,
-    wsDev: workspace?.stat.dev,
-    wsIno: workspace?.stat.ino,
+    dev: formatStatId(source.stat.dev),
+    ino: formatStatId(source.stat.ino),
+    wsDev: workspace ? formatStatId(workspace.stat.dev) : undefined,
+    wsIno: workspace ? formatStatId(workspace.stat.ino) : undefined,
   };
 }
 
@@ -1198,7 +1202,7 @@ export async function discoverSessionsWithMeta(
         collect(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
           const { cwd, branch, indeterminate } = metadataForFile(
             fd,
-            source.stat.size,
+            Number(source.stat.size),
             candidate.agent as "claude" | "codex",
           );
           if (indeterminate) {
@@ -1221,7 +1225,7 @@ export async function discoverSessionsWithMeta(
         const session = withVerifiedSource(candidate.sourceLocation, (source, fd) => {
           const { root: project, allPathsInWorkspace, indeterminate } = metadataForAntigravity(
             fd,
-            source.stat.size,
+            Number(source.stat.size),
             realWorkspace,
             homeDir,
           );
@@ -1370,7 +1374,12 @@ export async function resolveExplicitSourcePath(
   }
   return withVerifiedSource(path, (source, fd) => {
     if (consent) {
-      const { root, allPathsInWorkspace, indeterminate } = metadataForAntigravity(fd, source.stat.size, workspace, homeDir);
+      const { root, allPathsInWorkspace, indeterminate } = metadataForAntigravity(
+        fd,
+        Number(source.stat.size),
+        workspace,
+        homeDir,
+      );
       if (consentStore) {
         const refreshed = safeRefreshConsentSnapshot(consentStore, consentSnapshot);
         if (refreshed.errored || checkSnapshotConsent(refreshed.snapshot, "antigravity", consent.realpath) !== "valid") {

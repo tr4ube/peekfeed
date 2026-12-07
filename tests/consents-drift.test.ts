@@ -206,7 +206,7 @@ describe("Antigravity discovery", () => {
     const consentHome = join(consentRoot, "home");
     mkdirSync(consentHome, { recursive: true });
     const consentStore = new DirectoryConsentStore({ configDir: join(consentRoot, "config"), homeDir: consentHome });
-    const options = { workspaceDir, consentStore, includeDefaultAgentDirs: false };
+    const options = { workspaceDir, consentStore, includeDefaultAgentDirs: false, homeDir: consentHome };
     expect(await discoverSessions({ ...options, antigravityBrainDir: brain })).toEqual([]);
     const grant = consentStore.grant("antigravity", brain);
     const sessions = await discoverSessions(options);
@@ -299,7 +299,7 @@ describe("discovery analysis and pasted sources", () => {
     const falseFile = join(workspaceDir, "directory.jsonl");
     const outside = join(root, "outside.jsonl");
     const link = join(workspaceDir, "link.jsonl");
-    const options = { workspaceDir };
+    const options = { workspaceDir, homeDir: root };
     writeFileSync(source, JSON.stringify(fileChange("index.ts")) + "\n");
     writeFileSync(outside, "");
     mkdirSync(falseFile);

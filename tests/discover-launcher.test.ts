@@ -80,7 +80,7 @@ function fixture(root: string) {
   writeFileSync(join(workspaceDir, ".env"), `DUMMY_SECRET=${SECRET}\n`);
   return {
     workspaceDir, foreignWorkspace, claudePath, codexPath, foreignPath, encodedPath, genericPath,
-    discoverOptions: { workspaceDir, claudeProjectsDir, codexSessionsDir, genericDirs, includeDefaultAgentDirs: false },
+    discoverOptions: { workspaceDir, homeDir: root, claudeProjectsDir, codexSessionsDir, genericDirs, includeDefaultAgentDirs: false },
   };
 }
 

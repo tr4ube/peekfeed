@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import {
   appendFileSync,
   mkdirSync,
@@ -11,9 +12,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
+import { scanCandidatesForBindNonce } from "../src/adapters/bind.ts";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
 import { CodexCliAdapter } from "../src/adapters/codex.ts";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
@@ -22,10 +24,15 @@ import {
   resolveExplicitSourcePath,
 } from "../src/adapters/discover.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
-import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  readPinnedJsonlFile,
+  SourceLostError,
+} from "../src/adapters/jsonl-tailer.ts";
 import {
   attachTranscriptShareSource,
   runShare,
+  verifyPinnedWorkspaceIdentity,
 } from "../src/cli.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
@@ -233,6 +240,7 @@ describe("Finding 1: CLI share and adapters preserve verified file identity acro
           },
           {
             discoverOptions: {
+              homeDir: root,
               claudeProjectsDir,
               includeDefaultAgentDirs: false,
             },
@@ -273,6 +281,7 @@ describe("Finding 1: CLI share and adapters preserve verified file identity acro
       },
       {
         discoverOptions: {
+          homeDir: root,
           claudeProjectsDir,
           includeDefaultAgentDirs: false,
         },
@@ -329,6 +338,7 @@ describe("Finding 1: CLI share and adapters preserve verified file identity acro
           },
           {
             discoverOptions: {
+              homeDir: root,
               claudeProjectsDir,
               includeDefaultAgentDirs: false,
             },
@@ -469,7 +479,7 @@ describe("Finding 2: Antigravity subdirectory workspace match pins live boundary
       "utf8",
     );
 
-    const consentStore = new DirectoryConsentStore({ configDir });
+    const consentStore = new DirectoryConsentStore({ configDir, homeDir: root });
     consentStore.grant("antigravity", brainDir);
 
     const serviceAStat = statSync(serviceA);
@@ -656,5 +666,546 @@ describe("Finding 2: Antigravity subdirectory workspace match pins live boundary
       wsDev: repoStat.dev,
       wsIno: repoStat.ino,
     });
+  });
+});
+
+describe("Astra re-review regressions: first-drain source loss, 64-bit inode precision, and synthetic homeDir isolation", () => {
+  test("Finding 1: rotation after tailer opens fd and before first live drain finishes rejects startup in BOTH live and --all modes with ZERO events emitted", async () => {
+    const root = createTempDir("peekfeed-first-drain-rotate-");
+    const workspaceDir = join(root, "workspace");
+    const claudeProjectsDir = join(root, "claude-projects");
+    const projectBucket = join(claudeProjectsDir, "proj-drain");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(projectBucket, { recursive: true });
+
+    const transcriptPath = join(projectBucket, "sess-drain.jsonl");
+    const originalContent = [
+      claudeLine({
+        type: "user",
+        cwd: workspaceDir,
+        timestamp: "2026-12-07T04:00:00.000Z",
+        message: { content: "Original prompt before first drain" },
+      }),
+      claudeLine({
+        type: "assistant",
+        cwd: workspaceDir,
+        timestamp: "2026-12-07T04:00:01.000Z",
+        message: { content: [{ type: "text", text: "Original history that MUST NOT emit on startup drain loss" }] },
+      }),
+    ].join("");
+    const replacementContent = claudeLine({
+      type: "assistant",
+      cwd: workspaceDir,
+      timestamp: "2026-12-07T04:00:02.000Z",
+      message: { content: [{ type: "text", text: "ROTATED BEFORE FIRST LIVE DRAIN" }] },
+    });
+
+    for (const shareAll of [false, true]) {
+      writeFileSync(transcriptPath, originalContent, "utf8");
+      const origStat = statSync(transcriptPath, { bigint: true });
+      const origStart = JsonlFileTailer.prototype.start;
+      let rotatedBeforeDrain = false;
+      const startSpy = spyOn(JsonlFileTailer.prototype, "start").mockImplementation(function (
+        this: JsonlFileTailer,
+        onLine,
+        onError,
+      ) {
+        if (!rotatedBeforeDrain) {
+          rotatedBeforeDrain = true;
+          replaceFileAtomically(
+            transcriptPath,
+            join(root, `drain-rotated-${shareAll ? "all" : "live"}.jsonl`),
+            replacementContent,
+          );
+        }
+        return origStart.call(this, onLine, onError);
+      });
+
+      const received: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      try {
+        await expect(
+          attachTranscriptShareSource(
+            {
+              agent: "claude",
+              sessionPath: transcriptPath,
+              pinnedDev: origStat.dev,
+              pinnedIno: origStat.ino,
+              requireCanonicalPath: true,
+              pollIntervalMs: 20,
+            },
+            {
+              shareAll,
+              onEvent: (ev) => received.push(ev),
+              onError: (err) => errors.push(err),
+            },
+          ),
+        ).rejects.toThrow(SourceLostError);
+      } finally {
+        startSpy.mockRestore();
+      }
+      expect(rotatedBeforeDrain).toBe(true);
+      expect(received).toEqual([]);
+      expect(errors).toEqual([]);
+    }
+
+    // Verify end-to-end runShare() also rejects without reporting readiness or publishing buffered history.
+    for (const shareAll of [false, true]) {
+      writeFileSync(transcriptPath, originalContent, "utf8");
+      const origStart = JsonlFileTailer.prototype.start;
+      let rotatedBeforeDrain = false;
+      const startSpy = spyOn(JsonlFileTailer.prototype, "start").mockImplementation(function (
+        this: JsonlFileTailer,
+        onLine,
+        onError,
+      ) {
+        if (!rotatedBeforeDrain) {
+          rotatedBeforeDrain = true;
+          replaceFileAtomically(
+            transcriptPath,
+            join(root, `runshare-drain-rotated-${shareAll ? "all" : "live"}.jsonl`),
+            replacementContent,
+          );
+        }
+        return origStart.call(this, onLine, onError);
+      });
+
+      let readyCalled = false;
+      let caught: unknown;
+      try {
+        await runShare(
+          {
+            workspace: workspaceDir,
+            all: shareAll,
+            "no-tui": true,
+            "no-default-dirs": true,
+            port: "0",
+          },
+          {
+            discoverOptions: {
+              homeDir: root,
+              claudeProjectsDir,
+              includeDefaultAgentDirs: false,
+            },
+            hostMetaBaseDir: root,
+            onShareReady: () => {
+              readyCalled = true;
+            },
+          },
+        );
+      } catch (err) {
+        caught = err;
+      } finally {
+        startSpy.mockRestore();
+      }
+      expect(rotatedBeforeDrain).toBe(true);
+      expect(readyCalled).toBe(false);
+      expect(caught).toBeInstanceOf(SourceLostError);
+    }
+
+    // Defense-in-depth: even if an adapter invokes onError during watch() and returns normally
+    // without throwing, attachTranscriptShareSource must stop the watcher, reject, and emit ZERO events.
+    for (const shareAll of [false, true]) {
+      writeFileSync(transcriptPath, originalContent, "utf8");
+      const origStat = statSync(transcriptPath, { bigint: true });
+      let stopCalled = false;
+      const watchSpy = spyOn(ClaudeCodeAdapter.prototype, "watch").mockImplementation(
+        async (_session, _onEvent, onError) => {
+          onError?.(new SourceLostError("Synthetic startup onError during watch"));
+          return () => {
+            stopCalled = true;
+          };
+        },
+      );
+
+      const received: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      try {
+        await expect(
+          attachTranscriptShareSource(
+            {
+              agent: "claude",
+              sessionPath: transcriptPath,
+              pinnedDev: origStat.dev,
+              pinnedIno: origStat.ino,
+              requireCanonicalPath: true,
+            },
+            {
+              shareAll,
+              onEvent: (ev) => received.push(ev),
+              onError: (err) => errors.push(err),
+            },
+          ),
+        ).rejects.toThrow(SourceLostError);
+      } finally {
+        watchSpy.mockRestore();
+      }
+      expect(stopCalled).toBe(true);
+      expect(received).toEqual([]);
+      expect(errors).toEqual([]);
+    }
+  });
+
+  test("Finding 2: adjacent 64-bit inode values (9007199254740992n vs 9007199254740993n) are preserved losslessly and distinguished for BOTH transcript file pins and workspace directory pins", async () => {
+    const INO_A = 9007199254740992n; // 2^53
+    const INO_B = 9007199254740993n; // 2^53 + 1 (rounds to 9007199254740992 as JS number)
+    const DEV_64 = 9007199254740995n;
+    expect(Number(INO_A)).toBe(Number(INO_B)); // Sanity check: JS number loses precision here.
+
+    const root = createTempDir("peekfeed-64bit-inode-");
+    const workspaceDir = join(root, "workspace");
+    const claudeProjectsDir = join(root, "claude-projects");
+    const projectBucket = join(claudeProjectsDir, "proj-64");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(projectBucket, { recursive: true });
+
+    const transcriptPath = join(projectBucket, "sess-64.jsonl");
+    const workspaceGenericPath = join(workspaceDir, "explicit-64.jsonl");
+    const nonce = "pf-bind-64a1b2c3d4e5";
+    writeFileSync(
+      transcriptPath,
+      claudeLine({
+        type: "user",
+        cwd: workspaceDir,
+        timestamp: "2026-12-07T05:00:00.000Z",
+        message: { content: "64-bit inode session" },
+      }) +
+        claudeLine({
+          type: "assistant",
+          cwd: workspaceDir,
+          timestamp: "2026-12-07T05:00:01.000Z",
+          message: {
+            content: [
+              {
+                type: "tool_use",
+                id: "tool-64",
+                name: "Bash",
+                input: { command: `echo ${nonce}` },
+              },
+            ],
+          },
+        }) +
+        claudeLine({
+          type: "user",
+          cwd: workspaceDir,
+          timestamp: "2026-12-07T05:00:02.000Z",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "tool-64", content: `${nonce}\n` }],
+          },
+        }),
+      "utf8",
+    );
+
+    const realLstat = fs.lstatSync;
+    const realStat = fs.statSync;
+    const realFstat = fs.fstatSync;
+    const realOpen = fs.openSync;
+    const realClose = fs.closeSync;
+
+    let currentFileIno = INO_A;
+    let currentWsIno = INO_A;
+    const transcriptFds = new Set<number>();
+
+    const patchBigIntStat = (
+      stat: fs.Stats | fs.BigIntStats | undefined,
+      options: unknown,
+      target: "file" | "ws",
+    ) => {
+      if (
+        stat &&
+        options &&
+        typeof options === "object" &&
+        "bigint" in options &&
+        (options as { bigint?: boolean }).bigint
+      ) {
+        const bigStat = stat as fs.BigIntStats;
+        bigStat.dev = DEV_64;
+        bigStat.ino = target === "file" ? currentFileIno : currentWsIno;
+      }
+      return stat;
+    };
+
+    const isPatchedFile = (p: fs.PathLike) => String(p) === transcriptPath || String(p) === workspaceGenericPath;
+    const openSpy = spyOn(fs, "openSync").mockImplementation((p, flags, mode) => {
+      const fd = realOpen(p, flags as fs.OpenMode, mode);
+      if (isPatchedFile(p)) {
+        transcriptFds.add(fd);
+      }
+      return fd;
+    });
+    const closeSpy = spyOn(fs, "closeSync").mockImplementation((fd) => {
+      transcriptFds.delete(fd);
+      return realClose(fd);
+    });
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((p, options) => {
+      const st = realLstat(p, options as Parameters<typeof realLstat>[1]);
+      if (isPatchedFile(p)) return patchBigIntStat(st, options, "file") as typeof st;
+      if (String(p) === workspaceDir) return patchBigIntStat(st, options, "ws") as typeof st;
+      return st;
+    });
+    const statSpy = spyOn(fs, "statSync").mockImplementation((p, options) => {
+      const st = realStat(p, options as Parameters<typeof realStat>[1]);
+      if (isPatchedFile(p)) return patchBigIntStat(st, options, "file") as typeof st;
+      if (String(p) === workspaceDir) return patchBigIntStat(st, options, "ws") as typeof st;
+      return st;
+    });
+    const fstatSpy = spyOn(fs, "fstatSync").mockImplementation((fd, options) => {
+      const st = realFstat(fd, options as Parameters<typeof realFstat>[1]);
+      if (transcriptFds.has(fd)) return patchBigIntStat(st, options, "file") as typeof st;
+      return st;
+    });
+
+    try {
+      // 1. Discovery produces lossless JSON-serializable 64-bit pins for both file and workspace.
+      const discoveredA = await discoverSessionsWithMeta({
+        workspaceDir,
+        homeDir: root,
+        claudeProjectsDir,
+        includeDefaultAgentDirs: false,
+      });
+      expect(discoveredA.sessions).toHaveLength(1);
+      const sessA = discoveredA.sessions[0]!;
+      expect(sessA.dev).toBe(DEV_64.toString());
+      expect(sessA.ino).toBe(INO_A.toString());
+      expect(sessA.wsDev).toBe(DEV_64.toString());
+      expect(sessA.wsIno).toBe(INO_A.toString());
+      expect(() => JSON.stringify(sessA)).not.toThrow();
+
+      // Explicit source resolution also preserves lossless 64-bit file and workspace pins.
+      writeFileSync(workspaceGenericPath, `${JSON.stringify({ kind: "message", role: "assistant", text: "explicit 64" })}\n`, "utf8");
+      const explicitSess = await resolveExplicitSourcePath(workspaceGenericPath, {
+        workspaceDir,
+        homeDir: root,
+      });
+      expect(explicitSess.dev).toBe(DEV_64.toString());
+      expect(explicitSess.ino).toBe(INO_A.toString());
+      expect(explicitSess.wsDev).toBe(DEV_64.toString());
+      expect(explicitSess.wsIno).toBe(INO_A.toString());
+
+      // Positive control: matching 64-bit file & workspace pins succeed everywhere.
+      const readOk = readPinnedJsonlFile(transcriptPath, { pinnedDev: sessA.dev, pinnedIno: sessA.ino });
+      expect(readOk.dev).toBe(DEV_64);
+      expect(readOk.ino).toBe(INO_A);
+      expect(() => verifyPinnedWorkspaceIdentity(workspaceDir, sessA.wsDev, sessA.wsIno)).not.toThrow();
+      const bindOk = scanCandidatesForBindNonce(nonce, [sessA]);
+      expect(bindOk?.sourceLocation).toBe(transcriptPath);
+
+      // Precision-lost JS float (> MAX_SAFE_INTEGER) MUST fail closed instead of matching either inode.
+      const unsafeFloat = Number(INO_A);
+      expect(() =>
+        readPinnedJsonlFile(transcriptPath, { pinnedDev: DEV_64, pinnedIno: unsafeFloat }),
+      ).toThrow(SourceLostError);
+      expect(() => verifyPinnedWorkspaceIdentity(workspaceDir, DEV_64, unsafeFloat)).toThrow(SourceLostError);
+
+      // 2. Swap ONLY the transcript file inode from 9007199254740992n -> 9007199254740993n:
+      //    readPinnedJsonlFile, JsonlFileTailer, attachTranscriptShareSource, and bind scan MUST reject!
+      currentFileIno = INO_B;
+      expect(() =>
+        readPinnedJsonlFile(transcriptPath, { pinnedDev: sessA.dev, pinnedIno: sessA.ino }),
+      ).toThrow(SourceLostError);
+      expect(
+        () => new JsonlFileTailer(transcriptPath, { pinnedDev: sessA.dev, pinnedIno: sessA.ino }),
+      ).toThrow(SourceLostError);
+      const fileSwapEvents: RawAgentEvent[] = [];
+      await expect(
+        attachTranscriptShareSource(
+          {
+            agent: "claude",
+            sessionPath: transcriptPath,
+            pinnedDev: sessA.dev,
+            pinnedIno: sessA.ino,
+            requireCanonicalPath: true,
+            boundWorkspaceDir: workspaceDir,
+            pinnedWsDev: sessA.wsDev,
+            pinnedWsIno: sessA.wsIno,
+          },
+          {
+            shareAll: true,
+            onEvent: (ev) => fileSwapEvents.push(ev),
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+      expect(fileSwapEvents).toEqual([]);
+      // Bind scan rejects the swapped transcript file as unreadable (does not match).
+      expect(scanCandidatesForBindNonce(nonce, [sessA])).toBeUndefined();
+
+      // 3. Restore file inode to INO_A and swap ONLY workspace directory inode 9007199254740992n -> 9007199254740993n:
+      //    verifyPinnedWorkspaceIdentity and attachTranscriptShareSource MUST reject!
+      currentFileIno = INO_A;
+      currentWsIno = INO_B;
+      expect(() => verifyPinnedWorkspaceIdentity(workspaceDir, sessA.wsDev, sessA.wsIno)).toThrow(SourceLostError);
+      const wsSwapEvents: RawAgentEvent[] = [];
+      await expect(
+        attachTranscriptShareSource(
+          {
+            agent: "claude",
+            sessionPath: transcriptPath,
+            pinnedDev: sessA.dev,
+            pinnedIno: sessA.ino,
+            requireCanonicalPath: true,
+            boundWorkspaceDir: workspaceDir,
+            pinnedWsDev: sessA.wsDev,
+            pinnedWsIno: sessA.wsIno,
+          },
+          {
+            shareAll: true,
+            onEvent: (ev) => wsSwapEvents.push(ev),
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+      expect(wsSwapEvents).toEqual([]);
+
+      // 4. Verify PeekfeedLauncherServer distinguishes 9007199254740992n vs 9007199254740993n
+      //    for BOTH transcript file pins AND workspace directory pins.
+      currentFileIno = INO_A;
+      currentWsIno = INO_A;
+      const consentStore = new DirectoryConsentStore({ configDir, homeDir: root });
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir,
+        port: 0,
+        controlFilePath: join(root, "launcher-64.json"),
+        consentStore,
+        discoverOptions: {
+          workspaceDir,
+          homeDir: root,
+          claudeProjectsDir,
+          includeDefaultAgentDirs: false,
+        },
+      });
+      const started = await launcher.start();
+      try {
+        const bootstrapToken = new URL(started.launcherUrl).hash.replace(/^#bootstrap=/, "");
+        const bsRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: bootstrapToken }),
+        });
+        expect(bsRes.status).toBe(200);
+        const { sessionBearer } = (await bsRes.json()) as { sessionBearer: string };
+        const authHeaders = {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        };
+
+        const sessionsResA = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}` },
+        });
+        expect(sessionsResA.status).toBe(200);
+        const snapA = (await sessionsResA.json()) as {
+          sessions: Array<{ pin: string; identityHash: string }>;
+        };
+        expect(snapA.sessions).toHaveLength(1);
+        const pinA = snapA.sessions[0]!.pin;
+        const hashA = snapA.sessions[0]!.identityHash;
+
+        // Swap transcript file inode 9007199254740992n -> 9007199254740993n:
+        // starting with pinA MUST be rejected with 409 source_changed, and refresh produces a distinct identityHash!
+        currentFileIno = INO_B;
+        const fileSwapStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: pinA },
+            admissionMode: "auto",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(fileSwapStartRes.status).toBe(409);
+        expect(await fileSwapStartRes.json()).toMatchObject({ code: "source_changed" });
+
+        const sessionsResFileB = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}` },
+        });
+        const snapFileB = (await sessionsResFileB.json()) as {
+          sessions: Array<{ pin: string; identityHash: string }>;
+        };
+        expect(snapFileB.sessions[0]!.identityHash).not.toBe(hashA);
+
+        // Restore file inode to INO_A and swap workspace directory inode 9007199254740992n -> 9007199254740993n:
+        // starting with pinA MUST be rejected with 409 workspace_changed, and refresh produces a distinct identityHash!
+        currentFileIno = INO_A;
+        currentWsIno = INO_B;
+        const wsSwapStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: pinA },
+            admissionMode: "auto",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(wsSwapStartRes.status).toBe(409);
+        expect(await wsSwapStartRes.json()).toMatchObject({ code: "workspace_changed" });
+
+        const sessionsResWsB = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}` },
+        });
+        const snapWsB = (await sessionsResWsB.json()) as {
+          sessions: Array<{ pin: string; identityHash: string }>;
+        };
+        expect(snapWsB.sessions[0]!.identityHash).not.toBe(hashA);
+      } finally {
+        await launcher.close();
+      }
+    } finally {
+      openSpy.mockRestore();
+      closeSpy.mockRestore();
+      lstatSpy.mockRestore();
+      statSpy.mockRestore();
+      fstatSpy.mockRestore();
+    }
+  });
+
+  test("Finding 3: DirectoryConsentStore with synthetic homeDir never probes real process homedir() agent config directories", () => {
+    const root = createTempDir("peekfeed-consent-home-isolation-");
+    const configDir = join(root, "config", "peekfeed");
+    const brainDir = join(root, "brain");
+    mkdirSync(brainDir, { recursive: true });
+
+    const processHome = homedir();
+    const agentConfigPrefixes = [".claude", ".codex", ".gemini", ".antigravity", ".t3"].map((name) =>
+      join(processHome, name),
+    );
+    const probedRealHomeAgentPaths: string[] = [];
+
+    const realLstat = fs.lstatSync;
+    const realRealpathNative = fs.realpathSync.native;
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((p, ...rest) => {
+      const s = String(p);
+      if (agentConfigPrefixes.some((prefix) => s === prefix || s.startsWith(`${prefix}/`))) {
+        probedRealHomeAgentPaths.push(s);
+      }
+      return realLstat(p, ...(rest as [Parameters<typeof realLstat>[1]]));
+    });
+    const realpathSpy = spyOn(fs.realpathSync, "native").mockImplementation((p, ...rest) => {
+      const s = String(p);
+      if (agentConfigPrefixes.some((prefix) => s === prefix || s.startsWith(`${prefix}/`))) {
+        probedRealHomeAgentPaths.push(s);
+      }
+      return realRealpathNative(p, ...(rest as [Parameters<typeof realRealpathNative>[1]]));
+    });
+
+    try {
+      const consentStore = new DirectoryConsentStore({ configDir, homeDir: root });
+      const grant = consentStore.grant("antigravity", brainDir);
+      expect(consentStore.hasValidConsent("antigravity", brainDir)).toBe(true);
+      expect(consentStore.revoke(grant.id)).toEqual(grant);
+    } finally {
+      lstatSpy.mockRestore();
+      realpathSpy.mockRestore();
+    }
+
+    expect(probedRealHomeAgentPaths).toEqual([]);
   });
 });

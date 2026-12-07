@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, realpathSync, type Stats } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, type BigIntStats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
@@ -9,6 +9,7 @@ import {
   readPinnedJsonlFile,
   SourceLostError,
 } from "./jsonl-tailer.ts";
+import { sameStatId, statMtimeMs } from "./stat-id.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface AntigravityAdapterOptions {
@@ -236,18 +237,18 @@ function isWithin(root: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function sameFile(actual: Stats, expected: Stats): boolean {
+function sameFile(actual: BigIntStats, expected: BigIntStats): boolean {
   return actual.isFile() && actual.dev === expected.dev && actual.ino === expected.ino;
 }
 
-function checkedSource(filePath: string, root?: string): { path: string; stat: Stats } {
-  const stat = lstatSync(filePath);
+function checkedSource(filePath: string, root?: string): { path: string; stat: BigIntStats } {
+  const stat = lstatSync(filePath, { bigint: true });
   if (!stat.isFile()) throw new Error("Antigravity transcript must be a regular file");
   const path = realpathSync(filePath);
   if (root !== undefined && !isWithin(root, path)) {
     throw new Error("Antigravity transcript is outside brainDir");
   }
-  if (!sameFile(lstatSync(path), stat)) {
+  if (!sameFile(lstatSync(path, { bigint: true }), stat)) {
     throw new Error("Antigravity transcript changed during path validation");
   }
   return { path, stat };
@@ -277,8 +278,8 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     {
       sourceLocation: string;
       offset: number;
-      dev: number;
-      ino: number;
+      dev: bigint;
+      ino: bigint;
       parser: AntigravitySessionParser;
     }
   >();
@@ -324,7 +325,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
             continue;
           }
           const { stat } = checkedSource(filePath, root);
-          sessions.push(describeFile(filePath, undefined, stat.mtimeMs));
+          sessions.push(describeFile(filePath, undefined, statMtimeMs(stat)));
         } catch {
           // Skip incomplete, inaccessible, or unsafe transcript paths.
         }
@@ -339,10 +340,10 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     this.historyHandoffs.delete(session);
     const root = this.canonicalBrainDir();
     const { path, stat } = checkedSource(session.sourceLocation, root);
-    if (session.pinnedDev !== undefined && stat.dev !== session.pinnedDev) {
+    if (session.pinnedDev !== undefined && !sameStatId(session.pinnedDev, stat.dev)) {
       throw new SourceLostError("Antigravity transcript device does not match pin");
     }
-    if (session.pinnedIno !== undefined && stat.ino !== session.pinnedIno) {
+    if (session.pinnedIno !== undefined && !sameStatId(session.pinnedIno, stat.ino)) {
       throw new SourceLostError("Antigravity transcript inode does not match pin");
     }
     const { content, dev, ino } = readPinnedJsonlFile(path, {
@@ -380,8 +381,8 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       session.startOffset === undefined &&
       pendingHandoff !== undefined &&
       pendingHandoff.sourceLocation === session.sourceLocation &&
-      (session.pinnedDev === undefined || session.pinnedDev === pendingHandoff.dev) &&
-      (session.pinnedIno === undefined || session.pinnedIno === pendingHandoff.ino)
+      (session.pinnedDev === undefined || sameStatId(session.pinnedDev, pendingHandoff.dev)) &&
+      (session.pinnedIno === undefined || sameStatId(session.pinnedIno, pendingHandoff.ino))
         ? pendingHandoff
         : undefined;
 
@@ -390,7 +391,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const { path, stat } = checkedSource(source, root);
     const expectedDev = session.pinnedDev ?? handoff?.dev ?? stat.dev;
     const expectedIno = session.pinnedIno ?? handoff?.ino ?? stat.ino;
-    if (stat.dev !== expectedDev || stat.ino !== expectedIno) {
+    if (!sameStatId(expectedDev, stat.dev) || !sameStatId(expectedIno, stat.ino)) {
       throw new SourceLostError("Antigravity transcript identity does not match pin");
     }
     const parser = handoff?.parser ?? new AntigravitySessionParser();
@@ -401,12 +402,21 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       pinnedIno: expectedIno,
       startOffset: session.startOffset ?? handoff?.offset,
     });
-    if (!sameFile(lstatSync(path), stat)) throw new Error("Antigravity transcript changed before live tailing");
+    if (!sameFile(lstatSync(path, { bigint: true }), stat)) {
+      tailer.stop();
+      throw new SourceLostError("Antigravity transcript changed before live tailing");
+    }
     let stopped = false;
+    let starting = true;
+    let startupError: Error | undefined;
     const fail = (error: Error) => {
       if (stopped) return;
       stopped = true;
       tailer.stop();
+      if (starting) {
+        startupError ??= error;
+        return;
+      }
       onError?.(error);
     };
     const stop = tailer.start((line) => {
@@ -414,7 +424,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       try {
         const current = checkedSource(source, root);
         if (current.path !== path || !sameFile(current.stat, stat)) {
-          throw new Error("Antigravity transcript changed during live tailing");
+          throw new SourceLostError("Antigravity transcript changed during live tailing");
         }
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)));
@@ -425,7 +435,12 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         onEvent(event);
       }
     }, fail);
+    starting = false;
     // start() may detect a change in its synchronous first drain.
+    if (startupError) {
+      stop();
+      throw startupError;
+    }
     if (stopped) stop();
     return () => {
       stopped = true;

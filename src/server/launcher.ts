@@ -26,6 +26,7 @@ import {
 import { isWithin, verifyEventWorkspaceContainment } from "../adapters/drift-guard.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
 import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
+import { parseExactStatSize, sameStatId } from "../adapters/stat-id.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
 import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
@@ -946,8 +947,8 @@ export class PeekfeedLauncherServer {
   private openVerifiedPinnedCandidate(candidate: PinnedCandidate): {
     fd: number;
     size: number;
-    dev: number;
-    ino: number;
+    dev: bigint;
+    ino: bigint;
     canonicalWorkspaceRoot: string;
   } {
     const { session } = candidate;
@@ -987,26 +988,27 @@ export class PeekfeedLauncherServer {
     }
 
     try {
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.nlink === 0) {
+      const st = fstatSync(fd, { bigint: true });
+      const fileSize = parseExactStatSize(st.size);
+      if (!st.isFile() || st.nlink === 0n || fileSize === undefined) {
         throw new HttpError(409, "stale_selection", "source_invalid");
       }
-      if (session.dev !== undefined && st.dev !== session.dev) {
+      if (session.dev !== undefined && !sameStatId(session.dev, st.dev)) {
         throw new HttpError(409, "stale_selection", "source_changed");
       }
-      if (session.ino !== undefined && st.ino !== session.ino) {
+      if (session.ino !== undefined && !sameStatId(session.ino, st.ino)) {
         throw new HttpError(409, "stale_selection", "source_changed");
       }
 
       const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
-      const wsStat = statSync(wsReal);
+      const wsStat = statSync(wsReal, { bigint: true });
       if (!wsStat.isDirectory()) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsDev !== undefined && wsStat.dev !== session.wsDev) {
+      if (session.wsDev !== undefined && !sameStatId(session.wsDev, wsStat.dev)) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
+      if (session.wsIno !== undefined && !sameStatId(session.wsIno, wsStat.ino)) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
       if (session.agent === "antigravity" && !isWithin(this.canonicalWorkspaceDir, wsReal)) {
@@ -1019,7 +1021,7 @@ export class PeekfeedLauncherServer {
 
       return {
         fd,
-        size: st.size,
+        size: fileSize,
         dev: st.dev,
         ino: st.ino,
         canonicalWorkspaceRoot: wsReal,
@@ -1091,7 +1093,7 @@ export class PeekfeedLauncherServer {
 
     let pinnedCandidate: PinnedCandidate | undefined;
     let verifiedInfo:
-      | { size: number; dev: number; ino: number; canonicalWorkspaceRoot: string }
+      | { size: number; dev: bigint; ino: bigint; canonicalWorkspaceRoot: string }
       | undefined;
     let openFd: number | undefined;
     const closeOpenFd = () => {
@@ -1424,6 +1426,9 @@ export class PeekfeedLauncherServer {
     } catch (error) {
       closeOpenFd();
       await disposeShare(prepared, { removeHostMeta: false });
+      if (error instanceof SourceLostError) {
+        throw new HttpError(409, "stale_selection", "source_changed");
+      }
       throw error;
     }
   }

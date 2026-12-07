@@ -5495,26 +5495,27 @@ describe("consents.ts hardening", () => {
 
     const realLstatSync = fs.lstatSync;
     let injectCode: string | null = null;
-    let skipBigintCalls = 0;
-    let nonBigintBrainCalls = 0;
-    let bigintBrainCalls = 0;
+    let skipConsentCalls = 0;
+    let discoverBrainCalls = 0;
+    let consentBrainCalls = 0;
     let injectedCount = 0;
 
-    // Intercept ONLY bigint lstatSync calls targeting brainDir inside directoryIdentity()
-    // so consentStore.snapshot() and resolveRootDirectory(brainDir) both succeed normally.
+    // Intercept ONLY bigint lstatSync calls targeting brainDir inside consents.ts (directoryIdentity)
+    // so consentStore.snapshot() and discover.ts resolveRootDirectory(brainDir) both succeed normally.
     const lstatSpy = spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
       if (String(target) === brainDir) {
         const isBigint = Boolean(options && typeof options === "object" && "bigint" in options && options.bigint);
-        if (isBigint) {
-          bigintBrainCalls++;
-          if (injectCode && bigintBrainCalls > skipBigintCalls) {
+        const fromConsents = (new Error().stack ?? "").includes("consents.ts");
+        if (isBigint && fromConsents) {
+          consentBrainCalls++;
+          if (injectCode && consentBrainCalls > skipConsentCalls) {
             injectedCount++;
             const err = new Error(`Synthetic ${injectCode} inspecting granted directory ${brainDir}`) as NodeJS.ErrnoException;
             err.code = injectCode;
             throw err;
           }
         } else {
-          nonBigintBrainCalls++;
+          discoverBrainCalls++;
         }
       }
       return realLstatSync(target, options as Parameters<typeof realLstatSync>[1]);
@@ -5524,9 +5525,9 @@ describe("consents.ts hardening", () => {
       // 1. Unexpected I/O errors (EIO, ETIMEDOUT, EACCES) during root grant identity check.
       for (const ioCode of ["EIO", "ETIMEDOUT", "EACCES"] as const) {
         injectCode = ioCode;
-        skipBigintCalls = 0;
-        nonBigintBrainCalls = 0;
-        bigintBrainCalls = 0;
+        skipConsentCalls = 0;
+        discoverBrainCalls = 0;
+        consentBrainCalls = 0;
         injectedCount = 0;
 
         // Direct API distinguishes io_error while keeping hasValidConsent() fail-closed as false.
@@ -5535,8 +5536,8 @@ describe("consents.ts hardening", () => {
         expect(consentStore.checkConsentStatus("antigravity", brainDir)).toBe("io_error");
         expect(consentStore.hasValidConsent("antigravity", brainDir)).toBe(false);
 
-        nonBigintBrainCalls = 0;
-        bigintBrainCalls = 0;
+        discoverBrainCalls = 0;
+        consentBrainCalls = 0;
         injectedCount = 0;
         const meta = await discoverSessionsWithMeta({
           workspaceDir,
@@ -5546,7 +5547,7 @@ describe("consents.ts hardening", () => {
           homeDir: root,
         });
         // Confirm resolveRootDirectory(brainDir) succeeded and EIO hit ONLY the grant identity check.
-        expect(nonBigintBrainCalls).toBe(1);
+        expect(discoverBrainCalls).toBe(1);
         expect(injectedCount).toBe(1);
         expect(meta.truncated).toBe(true);
         expect(meta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
@@ -5558,7 +5559,7 @@ describe("consents.ts hardening", () => {
 
       // Full auto-selection, bind, early sourceCount === 0, and explicit antigravityBrainDir paths under EIO.
       injectCode = "EIO";
-      skipBigintCalls = 0;
+      skipConsentCalls = 0;
 
       const discovered = await discoverSessions({
         workspaceDir,
@@ -5653,8 +5654,8 @@ describe("consents.ts hardening", () => {
       expect(onlyConsentMeta).toEqual({ sessions: [], truncated: true });
 
       // Explicit antigravityBrainDir + consentStore path must also fail closed on identity EIO.
-      nonBigintBrainCalls = 0;
-      bigintBrainCalls = 0;
+      discoverBrainCalls = 0;
+      consentBrainCalls = 0;
       injectedCount = 0;
       const explicitDirMeta = await discoverSessionsWithMeta({
         workspaceDir,
@@ -5664,7 +5665,7 @@ describe("consents.ts hardening", () => {
         includeDefaultAgentDirs: false,
         homeDir: root,
       });
-      expect(nonBigintBrainCalls).toBe(1);
+      expect(discoverBrainCalls).toBe(1);
       expect(injectedCount).toBe(1);
       expect(explicitDirMeta.truncated).toBe(true);
       expect(explicitDirMeta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
@@ -5673,9 +5674,9 @@ describe("consents.ts hardening", () => {
       // 2. Per-candidate revalidation path: initial root identity check (2 bigint lstat calls) succeeds,
       // then EIO fires ONLY during candidate evaluation's consent revalidation.
       injectCode = "EIO";
-      skipBigintCalls = 2;
-      nonBigintBrainCalls = 0;
-      bigintBrainCalls = 0;
+      skipConsentCalls = 2;
+      discoverBrainCalls = 0;
+      consentBrainCalls = 0;
       injectedCount = 0;
       const candidateRevalMeta = await discoverSessionsWithMeta({
         workspaceDir,
@@ -5684,8 +5685,8 @@ describe("consents.ts hardening", () => {
         includeDefaultAgentDirs: false,
         homeDir: root,
       });
-      expect(nonBigintBrainCalls).toBe(1);
-      expect(bigintBrainCalls).toBe(3);
+      expect(discoverBrainCalls).toBe(1);
+      expect(consentBrainCalls).toBe(3);
       expect(injectedCount).toBe(1);
       expect(candidateRevalMeta.truncated).toBe(true);
       expect(candidateRevalMeta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
@@ -5696,7 +5697,7 @@ describe("consents.ts hardening", () => {
         analyzeDiscoveredSessions(candidateRevalMeta.sessions, undefined, { truncated: candidateRevalMeta.truncated }).focusId,
       ).toBeNull();
 
-      bigintBrainCalls = 0;
+      consentBrainCalls = 0;
       injectedCount = 0;
       await expect(
         findSessionByBindNonce(nonce, {
@@ -5711,14 +5712,14 @@ describe("consents.ts hardening", () => {
       // 3. Positive control A: benign ENOENT/ENOTDIR/ELOOP during identity check does NOT spuriously mark truncated.
       for (const benignCode of ["ENOENT", "ENOTDIR", "ELOOP"] as const) {
         injectCode = benignCode;
-        skipBigintCalls = 0;
-        bigintBrainCalls = 0;
+        skipConsentCalls = 0;
+        consentBrainCalls = 0;
         injectedCount = 0;
 
         expect(consentStore.snapshot().checkConsentStatus("antigravity", brainDir)).toBe("invalid");
         expect(consentStore.snapshot().hasValidConsent("antigravity", brainDir)).toBe(false);
 
-        bigintBrainCalls = 0;
+        consentBrainCalls = 0;
         injectedCount = 0;
         const benignMeta = await discoverSessionsWithMeta({
           workspaceDir,
