@@ -388,9 +388,6 @@ describe("WorkspaceSensorAdapter hardening", () => {
       {
         debounceMs: -50,
         reconcileIntervalMs: -50,
-        maxDiffLines: -10,
-        maxDiffBytes: -100,
-        maxDiffsPerBatch: -3,
         maxTrackedFiles: -5,
       },
       {
@@ -464,12 +461,73 @@ describe("WorkspaceSensorAdapter hardening", () => {
       stop();
     }
 
-    // Explicit 0 for maxDiffLines / maxDiffBytes omits patch text while still reporting diffSummary.
-    const zeroLinesAdapter = adapterFor(root, { maxDiffLines: 0, maxDiffBytes: 0 });
-    const [zeroSession] = await zeroLinesAdapter.discoverSessions();
-    const zeroHistory = await zeroLinesAdapter.readHistory(zeroSession!);
-    const zeroChanged = findChange(zeroHistory, "large.ts", "modify");
-    expect(zeroChanged?.diffSummary).toBe("+120 / -1");
-    expect(zeroChanged?.diffPatch).toBeUndefined();
+    // Zero and finite negative maxDiffLines / maxDiffBytes clamp to 0 (omit patch text, keep diffSummary).
+    for (const opts of [
+      { maxDiffLines: 0, maxDiffBytes: 0 },
+      { maxDiffLines: -10 },
+      { maxDiffBytes: -100 },
+    ] as Partial<WorkspaceSensorOptions>[]) {
+      const clampedAdapter = adapterFor(root, opts);
+      const [clampedSession] = await clampedAdapter.discoverSessions();
+      const clampedHistory = await clampedAdapter.readHistory(clampedSession!);
+      const clampedChanged = findChange(clampedHistory, "large.ts", "modify");
+      expect(clampedChanged?.diffSummary).toBe("+120 / -1");
+      expect(clampedChanged?.diffPatch).toBeUndefined();
+    }
+  });
+
+  test("clamps finite negative and zero maxDiffsPerBatch/diff limits to 0 on watch while falling back for non-finite values", async () => {
+    const { directory, root } = fixture();
+    write(root, "tracked.ts", "initial\n");
+    commit(root);
+
+    const calls = recordGit(directory);
+
+    for (const maxDiffsPerBatch of [-5, -1, 0]) {
+      const beforeDiffCalls = calls().filter((line) => line.includes(" diff --no-ext-diff ")).length;
+      const { events, errors, stop } = await start(adapterFor(root, {
+        debounceMs: 25,
+        reconcileIntervalMs: 10_000,
+        maxDiffsPerBatch,
+      }));
+      write(root, "tracked.ts", `clamped-batch-${maxDiffsPerBatch}\n`);
+      const changed = await waitFor(() => findChange(events, "tracked.ts", "modify"));
+      expect(changed.diffPatch).toBeUndefined();
+      expect(changed.diffSummary).toBe("modified (batch diff cap reached)");
+      expect(calls().filter((line) => line.includes(" diff --no-ext-diff ")).length).toBe(beforeDiffCalls);
+      expect(errors).toEqual([]);
+      stop();
+      git(root, "restore", "--", "tracked.ts");
+    }
+
+    for (const opts of [{ maxDiffLines: -10 }, { maxDiffBytes: -100 }] as Partial<WorkspaceSensorOptions>[]) {
+      const { events, errors, stop } = await start(adapterFor(root, {
+        debounceMs: 25,
+        reconcileIntervalMs: 10_000,
+        ...opts,
+      }));
+      write(root, "tracked.ts", `clamped-limit-${JSON.stringify(opts)}\n`);
+      const changed = await waitFor(() => findChange(events, "tracked.ts", "modify"));
+      expect(changed.diffPatch).toBeUndefined();
+      expect(changed.diffSummary).toBe("+1 / -1");
+      expect(errors).toEqual([]);
+      stop();
+      git(root, "restore", "--", "tracked.ts");
+    }
+
+    for (const maxDiffsPerBatch of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const { events, errors, stop } = await start(adapterFor(root, {
+        debounceMs: 25,
+        reconcileIntervalMs: 10_000,
+        maxDiffsPerBatch,
+      }));
+      const content = `non-finite-${String(maxDiffsPerBatch)}\n`;
+      write(root, "tracked.ts", content);
+      const changed = await waitFor(() => findChange(events, "tracked.ts", "modify"));
+      expect(changed.diffPatch).toContain(`+${content}`);
+      expect(errors).toEqual([]);
+      stop();
+      git(root, "restore", "--", "tracked.ts");
+    }
   });
 });

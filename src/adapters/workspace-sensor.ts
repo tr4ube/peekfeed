@@ -55,6 +55,15 @@ function sanitizeNonNegativeInt(
   return Math.min(max, Math.floor(value));
 }
 
+function clampNonNegativeInt(
+  value: number | undefined,
+  fallback: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(0, Math.floor(value)));
+}
+
 function sanitizePositiveInt(
   value: number | undefined,
   fallback: number,
@@ -205,9 +214,9 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     this.reconcileIntervalMs = sanitizePositiveInt(options.reconcileIntervalMs, 2500, 10, MAX_TIMER_MS);
     this.includePaths = options.includePaths ?? true;
     this.includeDiffs = this.includePaths && (options.includeDiffs ?? true);
-    this.maxDiffLines = sanitizeNonNegativeInt(options.maxDiffLines, 80);
-    this.maxDiffBytes = sanitizeNonNegativeInt(options.maxDiffBytes, 4096);
-    this.maxDiffsPerBatch = sanitizeNonNegativeInt(options.maxDiffsPerBatch, 8);
+    this.maxDiffLines = clampNonNegativeInt(options.maxDiffLines, 80);
+    this.maxDiffBytes = clampNonNegativeInt(options.maxDiffBytes, 4096);
+    this.maxDiffsPerBatch = clampNonNegativeInt(options.maxDiffsPerBatch, 8);
     this.maxTrackedFiles = sanitizePositiveInt(options.maxTrackedFiles, 5000, 1);
   }
 
