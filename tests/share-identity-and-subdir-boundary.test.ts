@@ -248,8 +248,8 @@ describe("Finding 1: CLI share and adapters preserve verified file identity acro
         await stopFresh();
       }
 
-      // Partial initial-drain failure (onEvent throws after parser consumed a line) invalidates the handoff
-      // so retrying watch() fails closed with SourceLostError until a fresh readHistory() is called.
+      // Partial initial-drain failure where the transcript is tampered in-place before checkpoint capture
+      // invalidates the checkpoint so retrying watch() fails closed with SourceLostError until a fresh readHistory().
       rmSync(item.path);
       writeFileSync(item.path, item.original, "utf8");
       const partialDesc = item.makeDescriptor(item.path);
@@ -257,6 +257,12 @@ describe("Finding 1: CLI share and adapters preserve verified file identity acro
       appendFileSync(item.path, item.original, "utf8");
       await expect(
         adapter.watch(partialDesc, () => {
+          const tamperFd = fs.openSync(item.path, "r+");
+          try {
+            fs.writeSync(tamperFd, Buffer.from("X"), 0, 1, 0);
+          } finally {
+            fs.closeSync(tamperFd);
+          }
           throw new Error("synthetic-initial-drain-callback-error");
         }),
       ).rejects.toThrow("synthetic-initial-drain-callback-error");

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
-  readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync,
+  readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -11,6 +11,7 @@ import {
 } from "../src/adapters/antigravity.ts";
 import { findSessionByBindNonce, isStructuredBindExecutionLine } from "../src/adapters/bind.ts";
 import { discoverSessions } from "../src/adapters/discover.ts";
+import { parseFsIdentity, toFsIdentityValue } from "../src/adapters/fs-identity.ts";
 import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
@@ -327,13 +328,41 @@ describe("AntigravityTranscriptAdapter", () => {
     const adapter = new AntigravityTranscriptAdapter({ brainDir });
     expect(await new AntigravityTranscriptAdapter().discoverSessions()).toEqual([]);
     expect(await new AntigravityTranscriptAdapter({ brainDir: join(fixture, "missing") }).discoverSessions()).toEqual([]);
+    const nestedStat = statSync(nested, { bigint: true });
+    const directStat = statSync(direct, { bigint: true });
     const sessions = await adapter.discoverSessions();
     expect(sessions).toEqual([
-      { kind: "custom", sessionId: "conv-42", title: "Antigravity (conv-42)", sourceLocation: nested, updatedAt: 200_000 },
-      { kind: "custom", sessionId: "direct", title: "Antigravity (direct)", sourceLocation: direct, updatedAt: 100_000 },
+      {
+        kind: "custom",
+        sessionId: "conv-42",
+        title: "Antigravity (conv-42)",
+        sourceLocation: nested,
+        updatedAt: 200_000,
+        pinnedDev: toFsIdentityValue(nestedStat.dev),
+        pinnedIno: toFsIdentityValue(nestedStat.ino),
+      },
+      {
+        kind: "custom",
+        sessionId: "direct",
+        title: "Antigravity (direct)",
+        sourceLocation: direct,
+        updatedAt: 100_000,
+        pinnedDev: toFsIdentityValue(directStat.dev),
+        pinnedIno: toFsIdentityValue(directStat.ino),
+      },
     ]);
+    expect(parseFsIdentity(sessions[0]!.pinnedDev)).toBe(nestedStat.dev);
+    expect(parseFsIdentity(sessions[0]!.pinnedIno)).toBe(nestedStat.ino);
+    expect(parseFsIdentity(sessions[1]!.pinnedDev)).toBe(directStat.dev);
+    expect(parseFsIdentity(sessions[1]!.pinnedIno)).toBe(directStat.ino);
     expect(AntigravityTranscriptAdapter.descriptorForFile(nested, "Custom title"))
-      .toEqual({ ...sessions[0]!, title: "Custom title" });
+      .toEqual({
+        kind: "custom",
+        sessionId: "conv-42",
+        title: "Custom title",
+        sourceLocation: nested,
+        updatedAt: 200_000,
+      });
     expect(await adapter.readHistory(sessions[0]!)).toMatchObject([{ kind: "message", role: "user", text: "Nested" }]);
     for (const path of [escapeFile, join(escapeLogs, "transcript.jsonl"), dirname(nested)]) {
       const descriptor = AntigravityTranscriptAdapter.descriptorForFile(path);

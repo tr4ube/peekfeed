@@ -3820,7 +3820,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
 
     expect(truncatedAtHandoff).toBe(true);
     expect(startRes.status).toBe(409);
-    expect(await startRes.json()).toEqual({ error: "stale_selection", code: "source_changed" });
+    expect(await startRes.json()).toEqual({ error: "stale_selection", code: "source_shrunk" });
 
     // No share should have been committed on pre-commit SourceLostError
     const active = (await (
@@ -4288,7 +4288,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     expect(shrankReplacementAtHandoff).toBe(true);
     expect(startBRes.status).toBe(409);
-    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_changed" });
+    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_shrunk" });
 
     // 3. Existing healthy share A MUST remain active, unpaused, and streaming live
     expect(stopNotifications).toBe(0);
@@ -5537,7 +5537,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     expect(unlinkedBeforeTailer).toBe(true);
     expect(startBRes.status).toBe(409);
-    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_changed" });
+    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_lost" });
 
     // Healthy share A must remain untouched and streaming live
     expect(stopNotifications).toBe(0);
@@ -5657,7 +5657,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     expect(rewroteA).toBe(true);
     expect(startResA.status).toBe(409);
-    expect(await startResA.json()).toEqual({ error: "stale_selection", code: "source_changed" });
+    expect(await startResA.json()).toEqual({ error: "preview_mismatch", code: "source_changed" });
     const activeA = (await (
       await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getA })
     ).json()) as { active: boolean };
@@ -5744,7 +5744,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
     expect(rewroteB).toBe(true);
     expect(startResB.status).toBe(409);
-    expect(await startResB.json()).toEqual({ error: "stale_selection", code: "source_changed" });
+    expect(await startResB.json()).toEqual({ error: "preview_mismatch", code: "source_changed" });
     const activeB = (await (
       await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getB })
     ).json()) as { active: boolean };
