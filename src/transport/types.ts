@@ -1,5 +1,13 @@
 export type TransportMode = "local_tunnel" | "e2e_relay";
 
+export class TunnelTerminationError extends Error {
+  readonly code = "TUNNEL_TERMINATION_FAILED" as const;
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "TunnelTerminationError";
+  }
+}
+
 export interface TransportHandle {
   readonly mode: TransportMode;
   readonly publicUrl: string;

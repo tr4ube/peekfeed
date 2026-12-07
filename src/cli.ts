@@ -48,6 +48,7 @@ import {
   ensureCloudflaredBinary,
   resolveCloudflaredBinary,
   TunnelTerminationError,
+  type CommandTunnelOptions,
   type TransportHandle,
 } from "./transport/index.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
@@ -336,6 +337,7 @@ async function knockAndWaitForApproval(
 
 export interface RunShareInternalDeps {
   publishHostMetadataOptions?: PublishHostMetadataOptions;
+  commandTunnelOptions?: Omit<CommandTunnelOptions, "commandTemplate">;
   tunnelWorkspaceDir?: string;
   exit?: (code: number) => void;
 }
@@ -646,7 +648,10 @@ export async function runShare(
 
   try {
     if (tunnelCmd) {
-      const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
+      const adapter = new CommandTunnelAdapter({
+        ...internalDeps?.commandTunnelOptions,
+        commandTemplate: tunnelCmd,
+      });
       const tunnelStartPromise = adapter.start({
         localPort: guestStarted.port,
         streamId: session.id,
@@ -693,8 +698,6 @@ export async function runShare(
     }
 
     if (shuttingDown) {
-      await transportHandle?.close();
-      transportHandle = undefined;
       await shutdownPromise;
       return;
     }
@@ -1223,8 +1226,17 @@ export async function runPicker(
     if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
     shutdownPromise = (async () => {
-      await launcher.close();
-      exitFn(0);
+      let exitCode = 0;
+      try {
+        await launcher.close();
+      } catch (err) {
+        exitCode = 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[peekfeed] tunnel teardown failed: ${sanitizeTerminalText(msg)}`);
+      }
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      exitFn(exitCode);
     })();
     return shutdownPromise;
   };

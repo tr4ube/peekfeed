@@ -20,6 +20,7 @@ import {
   LocalGuestStreamClient,
   type JsonRpcRequest,
 } from "../mcp/server.ts";
+import { TunnelTerminationError } from "../transport/types.ts";
 import {
   formatDiscordShareMessage,
   renderOpenGraphMetaTags,
@@ -1722,6 +1723,10 @@ export async function handleHostControlRoute(
     }
     if (err instanceof AccessDeniedError) {
       sendJsonNoCors(res, 403, { error: err.message, code: err.code });
+      return true;
+    }
+    if (err instanceof TunnelTerminationError) {
+      sendJsonNoCors(res, 500, { error: err.message, code: "tunnel_teardown_failed" });
       return true;
     }
     const message = err instanceof Error ? err.message : String(err);

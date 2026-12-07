@@ -25,7 +25,13 @@ import {
   type WindowsSecurityDescriptor,
 } from "../server/control-file.ts";
 import { normalizeNewlyCreatedPrivateDirectory } from "../server/host-meta.ts";
-import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
+import {
+  TunnelTerminationError,
+  type StreamTransportAdapter,
+  type TransportHandle,
+} from "./types.ts";
+
+export { TunnelTerminationError };
 
 const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 const ALLOWED_LEGACY_INSTALL_DIR_MODES = new Set([0o755, 0o750]);
@@ -75,14 +81,6 @@ export interface WindowsCloudflaredValidationHooks {
   resolveWindowsUserSid?: () => string;
   /** @internal Test hook to override Windows private ACL enforcement on newly created directories. */
   enforceWindowsPrivateAcl?: (targetPath: string, options: { isDirectory: boolean }) => void;
-}
-
-export class TunnelTerminationError extends Error {
-  readonly code = "TUNNEL_TERMINATION_FAILED" as const;
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = "TunnelTerminationError";
-  }
 }
 
 export interface CloudflareTunnelOptions extends WindowsCloudflaredValidationHooks {
@@ -161,57 +159,130 @@ function sameFileId(a: Stats, b: Stats): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-function matchesRejectedDirChain(
-  startDir: string,
-  expectedPaths: Set<string>,
-  expectedLstat: Stats | undefined,
-  expectedRealKey: string | undefined,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  let curDir = resolve(startDir);
-  const visited = new Set<string>();
-  let hops = 0;
+interface ParsedWalkPath {
+  root: string;
+  sep: "/" | "\\";
+  components: string[];
+  ambiguous?: boolean;
+}
 
-  while (true) {
-    if (expectedPaths.has(normalizePathKey(curDir, platform))) {
-      return true;
-    }
-
-    const curLstat = tryLstat(curDir);
-    if (curLstat && expectedLstat && sameFileId(curLstat, expectedLstat)) {
-      return true;
-    }
-
-    if (expectedRealKey) {
-      const curReal = tryRealpath(curDir);
-      if (curReal && normalizePathKey(curReal, platform) === expectedRealKey) {
-        return true;
-      }
-    }
-
-    if (!curLstat?.isSymbolicLink()) {
-      return false;
-    }
-
-    const visitKey = `${curLstat.dev}:${curLstat.ino}`;
-    if (visited.has(visitKey) || hops >= MAX_SYMLINK_HOPS) {
-      return true;
-    }
-    visited.add(visitKey);
-    hops += 1;
-
-    const linkTarget = tryReadlink(curDir);
-    if (linkTarget === undefined) {
-      return false;
-    }
-    curDir = resolve(dirname(curDir), linkTarget);
+function parseAbsolutePathForWalk(rawPath: string, platform: NodeJS.Platform): ParsedWalkPath {
+  if (rawPath.startsWith("/") && !rawPath.startsWith("//")) {
+    return {
+      root: "/",
+      sep: "/",
+      components: rawPath.slice(1).split("/").filter(Boolean),
+    };
   }
+  if (platform === "win32") {
+    if (rawPath.startsWith("\\\\?\\") || rawPath.startsWith("\\\\.\\")) {
+      return { root: "", sep: "\\", components: [], ambiguous: true };
+    }
+    const driveMatch = rawPath.match(/^([a-zA-Z]:)[\\/](.*)$/);
+    if (driveMatch) {
+      return {
+        root: `${driveMatch[1]}\\`,
+        sep: "\\",
+        components: driveMatch[2]!.split(/[\\/]+/).filter(Boolean),
+      };
+    }
+    const uncMatch = rawPath.match(/^(\\\\[^\\/]+\\[^\\/]+)(?:[\\/](.*))?$/);
+    if (uncMatch) {
+      return {
+        root: `${uncMatch[1]}\\`,
+        sep: "\\",
+        components: (uncMatch[2] ?? "").split(/[\\/]+/).filter(Boolean),
+      };
+    }
+  }
+  return { root: "", sep: "/", components: [], ambiguous: true };
+}
+
+function expandLinkTargetForWalk(
+  parentDir: string,
+  parentRoot: string,
+  sep: "/" | "\\",
+  linkTarget: string,
+  platform: NodeJS.Platform,
+): { nextCur: string; nextRoot: string; nextSep: "/" | "\\"; components: string[]; ambiguous?: boolean } {
+  if (!linkTarget) {
+    return { nextCur: parentDir, nextRoot: parentRoot, nextSep: sep, components: [], ambiguous: true };
+  }
+  if (platform === "win32" && sep === "\\") {
+    if (
+      linkTarget.startsWith("\\\\?\\") ||
+      linkTarget.startsWith("\\\\.\\") ||
+      /^[a-zA-Z]:(?![\\/])/.test(linkTarget)
+    ) {
+      return { nextCur: parentDir, nextRoot: parentRoot, nextSep: sep, components: [], ambiguous: true };
+    }
+    if (/^[a-zA-Z]:[\\/]/.test(linkTarget) || /^\\\\[^\\/]+\\[^\\/]/.test(linkTarget)) {
+      const parsed = parseAbsolutePathForWalk(linkTarget, platform);
+      if (parsed.ambiguous) {
+        return { nextCur: parentDir, nextRoot: parentRoot, nextSep: sep, components: [], ambiguous: true };
+      }
+      return {
+        nextCur: parsed.root,
+        nextRoot: parsed.root,
+        nextSep: parsed.sep,
+        components: parsed.components,
+      };
+    }
+    if (linkTarget.startsWith("\\") || linkTarget.startsWith("/")) {
+      return {
+        nextCur: parentRoot,
+        nextRoot: parentRoot,
+        nextSep: sep,
+        components: linkTarget.replace(/^[\\/]+/, "").split(/[\\/]+/).filter(Boolean),
+      };
+    }
+    return {
+      nextCur: parentDir,
+      nextRoot: parentRoot,
+      nextSep: sep,
+      components: linkTarget.split(/[\\/]+/).filter(Boolean),
+    };
+  }
+
+  if (linkTarget.startsWith("/")) {
+    return {
+      nextCur: "/",
+      nextRoot: "/",
+      nextSep: "/",
+      components: linkTarget.slice(1).split("/").filter(Boolean),
+    };
+  }
+  return {
+    nextCur: parentDir,
+    nextRoot: parentRoot,
+    nextSep: sep,
+    components: linkTarget.split("/").filter(Boolean),
+  };
+}
+
+function appendWalkComponent(curDir: string, comp: string, sep: "/" | "\\"): string {
+  return curDir.endsWith(sep) ? `${curDir}${comp}` : `${curDir}${sep}${comp}`;
+}
+
+function stepUpWalkDirectory(curDir: string, root: string, sep: "/" | "\\"): string {
+  if (curDir === root) {
+    return root;
+  }
+  const idx = curDir.lastIndexOf(sep);
+  if (idx < 0 || idx < root.length) {
+    return root;
+  }
+  return curDir.slice(0, idx) || root;
 }
 
 /**
  * Builds a matcher identifying any `PATH` candidate that refers to (or traverses/resolves into)
  * a workspace `.peekfeed/bin/cloudflared` location that failed safety validation, while
  * still allowing independent legitimate `cloudflared` installations elsewhere on `PATH`.
+ *
+ * Walks path components and symlink targets in real OS traversal order without lexically
+ * collapsing `..` before following intermediate symlinks (so targets such as
+ * `directory-link/../cloudflared` cannot hide traversal through a rejected workspace entry).
  */
 function buildRejectedWorkspaceBinMatcher(
   workspaceDir: string | undefined,
@@ -262,79 +333,131 @@ function buildRejectedWorkspaceBinMatcher(
       ? { stat: localBinLstat, isSymlink: localBinIsSymlink }
       : undefined;
 
+  const matchesRejectedNode = (nodePath: string, nodeLstat: Stats | undefined): boolean => {
+    const key = normalizePathKey(nodePath, platform);
+    if (
+      rejectedPaths.has(key) ||
+      rejectedBinDirPaths.has(key) ||
+      rejectedPeekfeedDirPaths.has(key)
+    ) {
+      return true;
+    }
+    if (nodeLstat) {
+      if (peekfeedLstat && sameFileId(nodeLstat, peekfeedLstat)) {
+        return true;
+      }
+      if (binDirLstat && sameFileId(nodeLstat, binDirLstat)) {
+        return true;
+      }
+      if (rejectedLocalBinFile && sameFileId(nodeLstat, rejectedLocalBinFile.stat)) {
+        return true;
+      }
+      if (!nodeLstat.isSymbolicLink()) {
+        if (rejectedBinDirRealKey && key === rejectedBinDirRealKey) {
+          return true;
+        }
+        if (rejectedLocalBinRealKey && key === rejectedLocalBinRealKey) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   return {
     matches(candidatePath: string): boolean {
-      let curPath = resolve(candidatePath);
-      const visited = new Set<string>();
-      let hops = 0;
-
-      while (true) {
-        if (rejectedPaths.has(normalizePathKey(curPath, platform))) {
-          return true;
-        }
-
-        const curDir = dirname(curPath);
-        if (
-          matchesRejectedDirChain(
-            curDir,
-            rejectedBinDirPaths,
-            binDirLstat,
-            rejectedBinDirRealKey,
-            platform,
-          )
-        ) {
-          return true;
-        }
-
-        const curParentDir = dirname(curDir);
-        if (
-          matchesRejectedDirChain(
-            curParentDir,
-            rejectedPeekfeedDirPaths,
-            peekfeedLstat,
-            undefined,
-            platform,
-          )
-        ) {
-          return true;
-        }
-
-        const curLstat = tryLstat(curPath);
-        if (rejectedLocalBinFile && curLstat && sameFileId(curLstat, rejectedLocalBinFile.stat)) {
-          return true;
-        }
-
-        if (rejectedLocalBinRealKey) {
-          const curReal = tryRealpath(curPath);
-          if (curReal && normalizePathKey(curReal, platform) === rejectedLocalBinRealKey) {
-            return true;
-          }
-        }
-
-        if (rejectedLocalBinFile && !rejectedLocalBinFile.isSymlink) {
-          const curStat = tryStat(curPath);
-          if (curStat && sameFileId(curStat, rejectedLocalBinFile.stat)) {
-            return true;
-          }
-        }
-
-        if (!curLstat?.isSymbolicLink()) {
-          return false;
-        }
-
-        const visitKey = `${curLstat.dev}:${curLstat.ino}`;
-        if (visited.has(visitKey) || hops >= MAX_SYMLINK_HOPS) {
-          return true;
-        }
-        visited.add(visitKey);
-        hops += 1;
-
-        const linkTarget = tryReadlink(curPath);
-        if (linkTarget === undefined) {
-          return false;
-        }
-        curPath = resolve(curDir, linkTarget);
+      const resolvedCandidate = resolve(candidatePath);
+      const parsedStart = parseAbsolutePathForWalk(resolvedCandidate, platform);
+      if (parsedStart.ambiguous) {
+        return true;
       }
+
+      let curDir = parsedStart.root;
+      let curRoot = parsedStart.root;
+      let curSep = parsedStart.sep;
+      const queue = [...parsedStart.components];
+      let symlinkHops = 0;
+
+      if (matchesRejectedNode(curDir, tryLstat(curDir))) {
+        return true;
+      }
+
+      while (queue.length > 0) {
+        const comp = queue.shift()!;
+        if (!comp || comp === ".") {
+          continue;
+        }
+        if (comp === "..") {
+          curDir = stepUpWalkDirectory(curDir, curRoot, curSep);
+          if (matchesRejectedNode(curDir, tryLstat(curDir))) {
+            return true;
+          }
+          continue;
+        }
+
+        const nextPath = appendWalkComponent(curDir, comp, curSep);
+        const nextLstat = tryLstat(nextPath);
+        if (matchesRejectedNode(nextPath, nextLstat)) {
+          return true;
+        }
+        if (!nextLstat) {
+          // Conservatively reject if a PATH candidate cannot be stat'd mid-walk.
+          return true;
+        }
+
+        if (nextLstat.isSymbolicLink()) {
+          symlinkHops += 1;
+          if (symlinkHops > MAX_SYMLINK_HOPS) {
+            return true;
+          }
+          const linkTarget = tryReadlink(nextPath);
+          if (linkTarget === undefined) {
+            return true;
+          }
+          const expanded = expandLinkTargetForWalk(curDir, curRoot, curSep, linkTarget, platform);
+          if (expanded.ambiguous) {
+            return true;
+          }
+          curDir = expanded.nextCur;
+          curRoot = expanded.nextRoot;
+          curSep = expanded.nextSep;
+          if (expanded.components.length > 0) {
+            queue.unshift(...expanded.components);
+          }
+          if (matchesRejectedNode(curDir, tryLstat(curDir))) {
+            return true;
+          }
+          continue;
+        }
+
+        curDir = nextPath;
+      }
+
+      // Final canonical checks on the resolved non-symlink target (e.g. bind mounts / hardlinks).
+      const finalReal = tryRealpath(curDir);
+      if (finalReal) {
+        const finalRealKey = normalizePathKey(finalReal, platform);
+        if (
+          rejectedPaths.has(finalRealKey) ||
+          (rejectedLocalBinRealKey !== undefined && finalRealKey === rejectedLocalBinRealKey)
+        ) {
+          return true;
+        }
+        const finalRealDirKey = normalizePathKey(dirname(finalReal), platform);
+        if (
+          rejectedBinDirPaths.has(finalRealDirKey) ||
+          (rejectedBinDirRealKey !== undefined && finalRealDirKey === rejectedBinDirRealKey)
+        ) {
+          return true;
+        }
+      }
+      if (rejectedLocalBinFile && !rejectedLocalBinFile.isSymlink) {
+        const finalStat = tryStat(curDir);
+        if (finalStat && sameFileId(finalStat, rejectedLocalBinFile.stat)) {
+          return true;
+        }
+      }
+      return false;
     },
   };
 }
@@ -420,7 +543,6 @@ interface WindowsValidationContext {
   getUserSid: () => string;
   inspectSd: (targetPath: string) => WindowsSecurityDescriptor;
   enforcePrivateDirAcl: (targetPath: string) => void;
-  verifiedEntries: Set<string>;
 }
 
 function createWindowsValidationContext(
@@ -444,7 +566,6 @@ function createWindowsValidationContext(
     getUserSid,
     inspectSd,
     enforcePrivateDirAcl,
-    verifiedEntries: new Set<string>(),
   };
 }
 
@@ -454,11 +575,8 @@ function verifyWindowsCloudflaredPathAcl(
   options: { isDirectory: boolean },
   winCtx: WindowsValidationContext,
 ): void {
-  const cacheKey = `${options.isDirectory ? "d" : "f"}:${targetPath}:${st.dev}:${st.ino}`;
-  if (winCtx.verifiedEntries.has(cacheKey)) {
-    return;
-  }
-
+  // Always perform a fresh ACL inspection without caching by (path, dev, ino) so
+  // same-inode DACL changes introduced between checks (e.g. during download) are detected.
   const kindLabel = options.isDirectory ? "directory" : "workspace cloudflared binary";
   const userSid = winCtx.getUserSid();
   if (typeof userSid !== "string" || !WINDOWS_SID_RE.test(userSid.trim())) {
@@ -543,8 +661,6 @@ function verifyWindowsCloudflaredPathAcl(
       `Refusing to use ${kindLabel} whose identity changed during Windows ACL verification: ${targetPath}`,
     );
   }
-
-  winCtx.verifiedEntries.add(cacheKey);
 }
 
 interface ValidatedCloudflaredDirectories {
@@ -1096,6 +1212,8 @@ export async function ensureCloudflaredBinary(
     fetchImpl?: typeof fetch;
     /** @internal Optional override for the temporary filename inside `.peekfeed/bin` (for deterministic tests). */
     tempFileName?: string;
+    /** @internal Optional download URL override (for deterministic cross-platform tests). */
+    downloadUrlOverride?: string;
     /** @internal Optional hook invoked after closing the staged temp file and before final revalidation + `renameSync`. */
     onBeforeRename?: (stage: { tmpDest: string; dest: string; binDir: string }) => void;
     /** @internal Optional override for POSIX uid checks (for deterministic synthetic tests). */
@@ -1119,7 +1237,7 @@ export async function ensureCloudflaredBinary(
     return existingOnPath;
   }
 
-  const url = getCloudflaredDownloadUrl(platform);
+  const url = options.downloadUrlOverride ?? getCloudflaredDownloadUrl(platform);
   if (url.endsWith(".tgz")) {
     throw new Error(
       `Please install cloudflared via Homebrew (brew install cloudflared) on macOS, or place the binary at ${getLocalCloudflaredPath(options.workspaceDir, platform)}.`,
@@ -1215,7 +1333,7 @@ export async function ensureCloudflaredBinary(
       options.onBeforeRename({ tmpDest, dest, binDir: validatedDirs.binDir });
     }
 
-    // Re-check `.peekfeed`, `.peekfeed/bin`, and staged temp file identity right before renameSync.
+    // Re-check `.peekfeed`, `.peekfeed/bin`, and staged temp file identity/ACLs right before renameSync.
     revalidateCloudflaredInstallDirectories(validatedDirs);
     const tmpPathStat = lstatSync(tmpDest);
     if (
@@ -1229,7 +1347,31 @@ export async function ensureCloudflaredBinary(
         `Refusing to publish temporary cloudflared binary whose identity changed: ${tmpDest}`,
       );
     }
-    if (platform !== "win32" && (tmpPathStat.mode & 0o7777) !== 0o755) {
+    if (platform === "win32") {
+      verifyWindowsCloudflaredPathAcl(
+        tmpDest,
+        tmpPathStat,
+        { isDirectory: false },
+        validatedDirs.winCtx,
+      );
+      // Confirm directory identities did not swap while inspecting the staged executable's ACL.
+      const finalPeekfeedStat = lstatSync(validatedDirs.peekfeedDir);
+      const finalBinStat = lstatSync(validatedDirs.binDir);
+      if (
+        finalPeekfeedStat.isSymbolicLink() ||
+        !finalPeekfeedStat.isDirectory() ||
+        finalPeekfeedStat.dev !== validatedDirs.peekfeedDev ||
+        finalPeekfeedStat.ino !== validatedDirs.peekfeedIno ||
+        finalBinStat.isSymbolicLink() ||
+        !finalBinStat.isDirectory() ||
+        finalBinStat.dev !== validatedDirs.binDev ||
+        finalBinStat.ino !== validatedDirs.binIno
+      ) {
+        throw new Error(
+          `Refusing to publish temporary cloudflared binary: validated install directory changed before rename: ${tmpDest}`,
+        );
+      }
+    } else if ((tmpPathStat.mode & 0o7777) !== 0o755) {
       throw new Error(
         `Refusing to publish temporary cloudflared binary whose permissions changed: ${tmpDest}`,
       );
@@ -1292,6 +1434,8 @@ async function terminateChild(
     killWaitMs?: number;
     processKillImpl?: typeof process.kill;
     hasExited?: () => boolean;
+    isProcessGroupConfirmedGone?: () => boolean;
+    markProcessGroupGone?: () => void;
   },
 ): Promise<void> {
   const termGraceMs = options.termGraceMs ?? DEFAULT_TERM_GRACE_MS;
@@ -1302,47 +1446,80 @@ async function terminateChild(
   const canSignalPid = pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
   let sawExit =
     Boolean(options.hasExited?.()) || child.exitCode !== null || Boolean(child.signalCode);
+  let groupConfirmedGone = Boolean(options.isProcessGroupConfirmedGone?.());
+
+  const markGroupGone = () => {
+    groupConfirmedGone = true;
+    options.markProcessGroupGone?.();
+  };
+
+  const hasChildExited = (): boolean =>
+    sawExit ||
+    Boolean(options.hasExited?.()) ||
+    child.exitCode !== null ||
+    Boolean(child.signalCode);
 
   const onExit = () => {
     sawExit = true;
+    if (
+      options.detached &&
+      canSignalPid &&
+      !groupConfirmedGone &&
+      isProcessGroupGone(pid, killProcess)
+    ) {
+      markGroupGone();
+    }
   };
   const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
     if (code !== null || signal !== null) {
-      sawExit = true;
+      onExit();
     }
   };
   child.on("exit", onExit);
   child.on("close", onClose);
 
   const isTerminated = (): boolean => {
-    const exited =
-      sawExit ||
-      Boolean(options.hasExited?.()) ||
-      child.exitCode !== null ||
-      Boolean(child.signalCode);
+    const exited = hasChildExited();
     if (canSignalPid) {
       if (options.detached) {
-        return isProcessGroupGone(pid, killProcess) && (exited || isPidGone(pid, killProcess));
+        if (!groupConfirmedGone && options.isProcessGroupConfirmedGone?.()) {
+          groupConfirmedGone = true;
+        }
+        // Once the child exited and its original process group was confirmed gone, retire the
+        // numeric PGID so subsequent close() calls never probe or signal a reused PGID.
+        if (exited && groupConfirmedGone) {
+          return true;
+        }
+        if (!groupConfirmedGone && isProcessGroupGone(pid, killProcess)) {
+          markGroupGone();
+        }
+        return groupConfirmedGone && (exited || isPidGone(pid, killProcess));
       }
-      return exited || isPidGone(pid, killProcess);
+      if (exited) {
+        return true;
+      }
+      return isPidGone(pid, killProcess);
     }
     return exited;
   };
 
   const sendSignal = (signal: NodeJS.Signals): { signalError?: unknown } => {
+    const exited = hasChildExited();
     let groupSignalled = false;
     let signalError: unknown;
-    if (options.detached && canSignalPid) {
+    if (options.detached && canSignalPid && !groupConfirmedGone) {
       try {
         killProcess(-pid, signal);
         groupSignalled = true;
       } catch (err) {
-        if (!isErrnoCode(err, "ESRCH")) {
+        if (isErrnoCode(err, "ESRCH")) {
+          markGroupGone();
+        } else {
           signalError = err;
         }
       }
     }
-    if (!groupSignalled || signal === "SIGKILL") {
+    if (!exited && (!groupSignalled || signal === "SIGKILL")) {
       try {
         child.kill(signal);
       } catch (err) {
@@ -1492,9 +1669,23 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       detached,
     });
 
+    const pid = child.pid;
+    const canSignalPid =
+      pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+    const killProcess = this.options.processKillImpl ?? process.kill;
     let childExited = child.exitCode !== null || Boolean(child.signalCode);
+    let processGroupConfirmedGone =
+      detached && childExited && canSignalPid && isProcessGroupGone(pid, killProcess);
     child.once("exit", () => {
       childExited = true;
+      if (
+        detached &&
+        canSignalPid &&
+        !processGroupConfirmedGone &&
+        isProcessGroupGone(pid, killProcess)
+      ) {
+        processGroupConfirmedGone = true;
+      }
     });
 
     let stopPromise: Promise<void> | undefined;
@@ -1508,6 +1699,10 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         killWaitMs: this.options.killWaitMs,
         processKillImpl: this.options.processKillImpl,
         hasExited: () => childExited,
+        isProcessGroupConfirmedGone: () => processGroupConfirmedGone,
+        markProcessGroupGone: () => {
+          processGroupConfirmedGone = true;
+        },
       }).catch((err) => {
         if (stopPromise === promise) {
           stopPromise = undefined;

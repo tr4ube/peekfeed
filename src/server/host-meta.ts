@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   readSync,
@@ -87,6 +88,20 @@ export interface PublishHostMetadataOptions {
   /** @internal Test hook invoked after publishing a lockfile and before final live-link verification. */
   onBeforeLockVerify?: (publishedLock: {
     lockPath: string;
+    dev: number;
+    ino: number;
+  }) => void;
+  /** @internal Test hook invoked after populating a private directory reclaim guard and before atomic rename publication. */
+  onBeforeReclaimGuardPublish?: (guard: {
+    reclaimLockPath: string;
+    stageDir: string;
+    ownerFile: string;
+    dev: number;
+    ino: number;
+  }) => void;
+  /** @internal Test hook invoked immediately after atomically publishing a directory reclaim guard and before live verification. */
+  onAfterReclaimGuardPublish?: (guard: {
+    reclaimLockPath: string;
     dev: number;
     ino: number;
   }) => void;
@@ -198,6 +213,8 @@ type LockCreationHooks = Pick<
   | "onBeforeLockLink"
   | "onAfterLockFileCreate"
   | "onBeforeLockVerify"
+  | "onBeforeReclaimGuardPublish"
+  | "onAfterReclaimGuardPublish"
   | "simulateLinkErrorCode"
   | "getLockProcessIdentity"
   | "platformOverride"
@@ -2366,6 +2383,12 @@ interface InspectedLockFile {
   pid: number | undefined;
   token: string | undefined;
   isStale: boolean;
+  isDirectoryLock?: boolean;
+  isEmptyDirectoryLock?: boolean;
+  ownerFileIdentity?: {
+    dev: number;
+    ino: number;
+  };
   abandonedIncomplete?: {
     size: number;
     mtimeMs: number;
@@ -2386,12 +2409,15 @@ interface OwnedLockHandleAsync {
   release: () => Promise<void>;
 }
 
+const DIRECTORY_LOCK_OWNER_FILE = "owner";
+
 function inspectLockFile(
   validatedDir: DirectoryIdentity,
   lockPath: string,
   expectedStat?: { dev: number; ino: number },
   identityOptions?: LockIdentityOptions,
   aclPass?: DirectoryAclCheckPass,
+  allowDirectoryLock = false,
 ): InspectedLockFile | null {
   assertValidatedDirectory(validatedDir, aclPass);
   let pathStat;
@@ -2403,11 +2429,126 @@ function inspectLockFile(
     }
     throw err;
   }
-  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+  if (pathStat.isSymbolicLink()) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  const isDirLock = allowDirectoryLock && pathStat.isDirectory();
+  if (!isDirLock && !pathStat.isFile()) {
     throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
   }
   if (expectedStat && (pathStat.dev !== expectedStat.dev || pathStat.ino !== expectedStat.ino)) {
     return null;
+  }
+
+  if (isDirLock) {
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
+    if (currentUid !== undefined && pathStat.uid !== currentUid) {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    const ownerPath = resolve(lockPath, DIRECTORY_LOCK_OWNER_FILE);
+    let fd: number | undefined;
+    try {
+      try {
+        fd = openSync(
+          ownerPath,
+          constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+        );
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ELOOP" || code === "EISDIR") {
+          throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+        }
+        if (code === "ENOENT") {
+          // A directory lock is only published non-empty via atomic renameSync(stageDir, lockPath),
+          // so an empty directory can only be a mid-release remnant whose owner file was unlinked.
+          let entries: string[];
+          try {
+            entries = readdirSync(lockPath);
+          } catch (readErr) {
+            if ((readErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+              return null;
+            }
+            throw readErr;
+          }
+          const recheckDir = lstatSync(lockPath);
+          if (
+            recheckDir.isSymbolicLink() ||
+            !recheckDir.isDirectory() ||
+            recheckDir.dev !== pathStat.dev ||
+            recheckDir.ino !== pathStat.ino
+          ) {
+            return null;
+          }
+          if (entries.length === 0) {
+            return {
+              dev: pathStat.dev,
+              ino: pathStat.ino,
+              pid: undefined,
+              token: undefined,
+              isStale: true,
+              isDirectoryLock: true,
+              isEmptyDirectoryLock: true,
+            };
+          }
+          return {
+            dev: pathStat.dev,
+            ino: pathStat.ino,
+            pid: undefined,
+            token: undefined,
+            isStale: false,
+            isDirectoryLock: true,
+          };
+        }
+        throw err;
+      }
+
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isFile() || (currentUid !== undefined && fdStat.uid !== currentUid)) {
+        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+      }
+      assertValidatedDirectory(validatedDir, aclPass);
+      const dirRecheck = lstatSync(lockPath);
+      if (
+        dirRecheck.isSymbolicLink() ||
+        !dirRecheck.isDirectory() ||
+        dirRecheck.dev !== pathStat.dev ||
+        dirRecheck.ino !== pathStat.ino
+      ) {
+        return null;
+      }
+      const parsed = parseCompleteLockPayload(readLockPayloadSync(fd));
+      const isStale =
+        parsed !== null
+          ? isLockOwnerProvenDead(
+              parsed,
+              getEffectiveLockProcessIdentity(identityOptions),
+              identityOptions?.platformOverride,
+              identityOptions?.readProcessStartTicks,
+            )
+          : false;
+      return {
+        dev: pathStat.dev,
+        ino: pathStat.ino,
+        pid: parsed?.pid,
+        token: parsed?.token,
+        isStale,
+        isDirectoryLock: true,
+        ownerFileIdentity: { dev: fdStat.dev, ino: fdStat.ino },
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return null;
+      }
+      throw err;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
   }
 
   let fd: number | undefined;
@@ -2483,6 +2624,7 @@ async function inspectLockFileAsync(
   expectedStat?: { dev: number; ino: number },
   identityOptions?: LockIdentityOptions,
   aclPass?: DirectoryAclCheckPass,
+  allowDirectoryLock = false,
 ): Promise<InspectedLockFile | null> {
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
   let pathStat;
@@ -2494,11 +2636,125 @@ async function inspectLockFileAsync(
     }
     throw err;
   }
-  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+  if (pathStat.isSymbolicLink()) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  const isDirLock = allowDirectoryLock && pathStat.isDirectory();
+  if (!isDirLock && !pathStat.isFile()) {
     throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
   }
   if (expectedStat && (pathStat.dev !== expectedStat.dev || pathStat.ino !== expectedStat.ino)) {
     return null;
+  }
+
+  if (isDirLock) {
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
+    if (currentUid !== undefined && pathStat.uid !== currentUid) {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    const ownerPath = resolve(lockPath, DIRECTORY_LOCK_OWNER_FILE);
+    let fd: number | undefined;
+    try {
+      try {
+        fd = openSync(
+          ownerPath,
+          constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+        );
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ELOOP" || code === "EISDIR") {
+          throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+        }
+        if (code === "ENOENT") {
+          let entries: string[];
+          try {
+            entries = readdirSync(lockPath);
+          } catch (readErr) {
+            if ((readErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+              return null;
+            }
+            throw readErr;
+          }
+          const recheckDir = lstatSync(lockPath);
+          if (
+            recheckDir.isSymbolicLink() ||
+            !recheckDir.isDirectory() ||
+            recheckDir.dev !== pathStat.dev ||
+            recheckDir.ino !== pathStat.ino
+          ) {
+            return null;
+          }
+          if (entries.length === 0) {
+            return {
+              dev: pathStat.dev,
+              ino: pathStat.ino,
+              pid: undefined,
+              token: undefined,
+              isStale: true,
+              isDirectoryLock: true,
+              isEmptyDirectoryLock: true,
+            };
+          }
+          return {
+            dev: pathStat.dev,
+            ino: pathStat.ino,
+            pid: undefined,
+            token: undefined,
+            isStale: false,
+            isDirectoryLock: true,
+          };
+        }
+        throw err;
+      }
+
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isFile() || (currentUid !== undefined && fdStat.uid !== currentUid)) {
+        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+      }
+      await assertValidatedDirectoryAsync(validatedDir, aclPass);
+      const dirRecheck = lstatSync(lockPath);
+      if (
+        dirRecheck.isSymbolicLink() ||
+        !dirRecheck.isDirectory() ||
+        dirRecheck.dev !== pathStat.dev ||
+        dirRecheck.ino !== pathStat.ino
+      ) {
+        return null;
+      }
+      const parsed = parseCompleteLockPayload(readLockPayloadSync(fd));
+      let isStale = false;
+      if (parsed !== null) {
+        const currentIdentity = await getEffectiveLockProcessIdentityAsync(identityOptions);
+        isStale = isLockOwnerProvenDead(
+          parsed,
+          currentIdentity,
+          identityOptions?.platformOverride,
+          identityOptions?.readProcessStartTicks,
+        );
+      }
+      return {
+        dev: pathStat.dev,
+        ino: pathStat.ino,
+        pid: parsed?.pid,
+        token: parsed?.token,
+        isStale,
+        isDirectoryLock: true,
+        ownerFileIdentity: { dev: fdStat.dev, ino: fdStat.ino },
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return null;
+      }
+      throw err;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
   }
 
   let fd: number | undefined;
@@ -2805,6 +3061,748 @@ async function verifyOwnedLockFileLiveAsync(
   }
 }
 
+function verifyOwnedDirectoryLockLive(
+  validatedDir: DirectoryIdentity,
+  lockPath: string,
+  expectedDirDev: number,
+  expectedDirIno: number,
+  expectedOwnerDev: number,
+  expectedOwnerIno: number,
+  expectedToken: string,
+  identity: LockProcessIdentity,
+  aclPass?: DirectoryAclCheckPass,
+): boolean {
+  assertValidatedDirectory(validatedDir, aclPass);
+  const currentUid = getCurrentUid(validatedDir.validationOptions);
+  let dirStat: Stats;
+  try {
+    dirStat = lstatSync(lockPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  if (dirStat.dev !== expectedDirDev || dirStat.ino !== expectedDirIno) {
+    return false;
+  }
+  if (currentUid !== undefined && dirStat.uid !== currentUid) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  const ownerPath = resolve(lockPath, DIRECTORY_LOCK_OWNER_FILE);
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      ownerPath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== expectedOwnerDev || fdStat.ino !== expectedOwnerIno) {
+      return false;
+    }
+    const payload = readLockPayloadSync(fd);
+    if (!matchesOwnedLockPayload(payload, expectedToken, identity)) {
+      return false;
+    }
+    assertValidatedDirectory(validatedDir, aclPass);
+    const recheckDir = lstatSync(lockPath);
+    if (
+      recheckDir.isSymbolicLink() ||
+      !recheckDir.isDirectory() ||
+      recheckDir.dev !== expectedDirDev ||
+      recheckDir.ino !== expectedDirIno
+    ) {
+      return false;
+    }
+    const recheckOwner = lstatSync(ownerPath);
+    return (
+      !recheckOwner.isSymbolicLink() &&
+      recheckOwner.isFile() &&
+      recheckOwner.dev === expectedOwnerDev &&
+      recheckOwner.ino === expectedOwnerIno
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "EISDIR") {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    if (code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+async function verifyOwnedDirectoryLockLiveAsync(
+  validatedDir: DirectoryIdentity,
+  lockPath: string,
+  expectedDirDev: number,
+  expectedDirIno: number,
+  expectedOwnerDev: number,
+  expectedOwnerIno: number,
+  expectedToken: string,
+  identity: LockProcessIdentity,
+  aclPass?: DirectoryAclCheckPass,
+): Promise<boolean> {
+  await assertValidatedDirectoryAsync(validatedDir, aclPass);
+  const currentUid = getCurrentUid(validatedDir.validationOptions);
+  let dirStat: Stats;
+  try {
+    dirStat = lstatSync(lockPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  if (dirStat.dev !== expectedDirDev || dirStat.ino !== expectedDirIno) {
+    return false;
+  }
+  if (currentUid !== undefined && dirStat.uid !== currentUid) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  const ownerPath = resolve(lockPath, DIRECTORY_LOCK_OWNER_FILE);
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      ownerPath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== expectedOwnerDev || fdStat.ino !== expectedOwnerIno) {
+      return false;
+    }
+    const payload = readLockPayloadSync(fd);
+    if (!matchesOwnedLockPayload(payload, expectedToken, identity)) {
+      return false;
+    }
+    await assertValidatedDirectoryAsync(validatedDir, aclPass);
+    assertValidatedDirectoryStatOnly(validatedDir);
+    const recheckDir = lstatSync(lockPath);
+    if (
+      recheckDir.isSymbolicLink() ||
+      !recheckDir.isDirectory() ||
+      recheckDir.dev !== expectedDirDev ||
+      recheckDir.ino !== expectedDirIno
+    ) {
+      return false;
+    }
+    const recheckOwner = lstatSync(ownerPath);
+    return (
+      !recheckOwner.isSymbolicLink() &&
+      recheckOwner.isFile() &&
+      recheckOwner.dev === expectedOwnerDev &&
+      recheckOwner.ino === expectedOwnerIno
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "EISDIR") {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    if (code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function releaseOwnedDirectoryLock(
+  validatedDir: DirectoryIdentity,
+  lockPath: string,
+  dirDev: number,
+  dirIno: number,
+  ownerDev: number,
+  ownerIno: number,
+  lockToken: string,
+  identity: LockProcessIdentity,
+  aclPass?: DirectoryAclCheckPass,
+): void {
+  const ownerPath = resolve(lockPath, DIRECTORY_LOCK_OWNER_FILE);
+  let releaseFd: number | undefined;
+  let ownerUnlinked = false;
+  try {
+    if (!isValidatedDirectoryUnchanged(validatedDir, aclPass)) {
+      return;
+    }
+    const dirStat = lstatSync(lockPath);
+    if (
+      dirStat.isSymbolicLink() ||
+      !dirStat.isDirectory() ||
+      dirStat.dev !== dirDev ||
+      dirStat.ino !== dirIno
+    ) {
+      return;
+    }
+    const openedFd = openSync(
+      ownerPath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    releaseFd = openedFd;
+    const fdStat = fstatSync(openedFd);
+    if (!fdStat.isFile() || fdStat.dev !== ownerDev || fdStat.ino !== ownerIno) {
+      return;
+    }
+    const current = readLockPayloadSync(openedFd);
+    if (!matchesOwnedLockPayload(current, lockToken, identity)) {
+      return;
+    }
+    if (!isValidatedDirectoryUnchanged(validatedDir, aclPass)) {
+      return;
+    }
+    const recheckDir = lstatSync(lockPath);
+    if (
+      recheckDir.isSymbolicLink() ||
+      !recheckDir.isDirectory() ||
+      recheckDir.dev !== dirDev ||
+      recheckDir.ino !== dirIno
+    ) {
+      return;
+    }
+    const recheckOwner = lstatSync(ownerPath);
+    if (
+      recheckOwner.isSymbolicLink() ||
+      !recheckOwner.isFile() ||
+      recheckOwner.dev !== ownerDev ||
+      recheckOwner.ino !== ownerIno
+    ) {
+      return;
+    }
+    unlinkSync(ownerPath);
+    ownerUnlinked = true;
+  } catch {
+    // A removed, replaced, or symlinked directory lock is no longer owned by this caller.
+  } finally {
+    if (releaseFd !== undefined) {
+      try {
+        closeSync(releaseFd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+  if (!ownerUnlinked) {
+    return;
+  }
+  try {
+    if (!isValidatedDirectoryUnchanged(validatedDir, aclPass)) {
+      return;
+    }
+    const finalDir = lstatSync(lockPath);
+    if (
+      finalDir.isSymbolicLink() ||
+      !finalDir.isDirectory() ||
+      finalDir.dev !== dirDev ||
+      finalDir.ino !== dirIno
+    ) {
+      return;
+    }
+    // Atomic kernel check: if another process already replaced the empty directory with a
+    // populated directory lock via renameSync, rmdirSync fails with ENOTEMPTY and leaves it intact.
+    rmdirSync(lockPath);
+  } catch {
+    // Ignore ENOENT / ENOTEMPTY.
+  }
+}
+
+async function releaseOwnedDirectoryLockAsync(
+  validatedDir: DirectoryIdentity,
+  lockPath: string,
+  dirDev: number,
+  dirIno: number,
+  ownerDev: number,
+  ownerIno: number,
+  lockToken: string,
+  identity: LockProcessIdentity,
+  aclPass?: DirectoryAclCheckPass,
+): Promise<void> {
+  const ownerPath = resolve(lockPath, DIRECTORY_LOCK_OWNER_FILE);
+  let releaseFd: number | undefined;
+  let ownerUnlinked = false;
+  try {
+    if (!(await isValidatedDirectoryUnchangedAsync(validatedDir, aclPass))) {
+      return;
+    }
+    const dirStat = lstatSync(lockPath);
+    if (
+      dirStat.isSymbolicLink() ||
+      !dirStat.isDirectory() ||
+      dirStat.dev !== dirDev ||
+      dirStat.ino !== dirIno
+    ) {
+      return;
+    }
+    const openedFd = openSync(
+      ownerPath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    releaseFd = openedFd;
+    const fdStat = fstatSync(openedFd);
+    if (!fdStat.isFile() || fdStat.dev !== ownerDev || fdStat.ino !== ownerIno) {
+      return;
+    }
+    const current = readLockPayloadSync(openedFd);
+    if (!matchesOwnedLockPayload(current, lockToken, identity)) {
+      return;
+    }
+    if (!(await isValidatedDirectoryUnchangedAsync(validatedDir, aclPass))) {
+      return;
+    }
+    assertValidatedDirectoryStatOnly(validatedDir);
+    const recheckDir = lstatSync(lockPath);
+    if (
+      recheckDir.isSymbolicLink() ||
+      !recheckDir.isDirectory() ||
+      recheckDir.dev !== dirDev ||
+      recheckDir.ino !== dirIno
+    ) {
+      return;
+    }
+    const recheckOwner = lstatSync(ownerPath);
+    if (
+      recheckOwner.isSymbolicLink() ||
+      !recheckOwner.isFile() ||
+      recheckOwner.dev !== ownerDev ||
+      recheckOwner.ino !== ownerIno
+    ) {
+      return;
+    }
+    unlinkSync(ownerPath);
+    ownerUnlinked = true;
+  } catch {
+    // A removed, replaced, or symlinked directory lock is no longer owned by this caller.
+  } finally {
+    if (releaseFd !== undefined) {
+      try {
+        closeSync(releaseFd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+  if (!ownerUnlinked) {
+    return;
+  }
+  try {
+    if (!(await isValidatedDirectoryUnchangedAsync(validatedDir, aclPass))) {
+      return;
+    }
+    assertValidatedDirectoryStatOnly(validatedDir);
+    const finalDir = lstatSync(lockPath);
+    if (
+      finalDir.isSymbolicLink() ||
+      !finalDir.isDirectory() ||
+      finalDir.dev !== dirDev ||
+      finalDir.ino !== dirIno
+    ) {
+      return;
+    }
+    rmdirSync(lockPath);
+  } catch {
+    // Ignore ENOENT / ENOTEMPTY.
+  }
+}
+
+function classifyDirectoryRenameContention(lockPath: string, err: unknown): null {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  if (
+    code === "ENOTEMPTY" ||
+    code === "EEXIST" ||
+    code === "ENOTDIR" ||
+    code === "EISDIR" ||
+    code === "EPERM" ||
+    code === "EACCES"
+  ) {
+    let existing: Stats;
+    try {
+      existing = lstatSync(lockPath);
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (code === "EPERM" || code === "EACCES") {
+          throw err;
+        }
+        return null;
+      }
+      throw statErr;
+    }
+    if (existing.isSymbolicLink() || (!existing.isFile() && !existing.isDirectory())) {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    return null;
+  }
+  throw err;
+}
+
+/**
+ * Atomic populated directory-lock publisher for reclaim guards on filesystems without hard-link
+ * support. Creates a private staging directory, writes its complete `owner` payload inside, and
+ * atomically publishes it via `renameSync(stageDir, lockPath)`.
+ *
+ * Because `stageDir` is non-empty before publication:
+ * - `lockPath` NEVER exists in an empty or partially initialized state (eliminating the
+ *   abandoned-incomplete reclaim race on non-hardlink filesystems completely).
+ * - Concurrent `renameSync` calls against an existing populated directory or regular file fail
+ *   atomically (`ENOTEMPTY` / `EEXIST` / `ENOTDIR`) without overwriting a live guard.
+ */
+function tryCreateOwnedDirectoryLock(
+  validatedDir: DirectoryIdentity,
+  lockPath: string,
+  hooks?: LockCreationHooks,
+  aclPass?: DirectoryAclCheckPass,
+): OwnedLockHandle | null {
+  assertValidatedDirectory(validatedDir, aclPass);
+  const lockToken = randomBytes(16).toString("hex");
+  const identity = getEffectiveLockProcessIdentity(hooks);
+  const payload = buildLockPayloadBuffer(lockToken, identity);
+  const stageDir = `${lockPath}.dir.${process.pid}.${lockToken}`;
+  const ownerFile = resolve(stageDir, DIRECTORY_LOCK_OWNER_FILE);
+  let stageDirIdentity: { dev: number; ino: number } | undefined;
+  let ownerFileIdentity: { dev: number; ino: number } | undefined;
+  let renamed = false;
+  let fd: number | undefined;
+
+  try {
+    assertValidatedDirectoryStatOnly(validatedDir);
+    try {
+      mkdirSync(stageDir, { mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        return null;
+      }
+      throw err;
+    }
+
+    let stageStat = lstatSync(stageDir);
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
+    if (
+      stageStat.isSymbolicLink() ||
+      !stageStat.isDirectory() ||
+      (currentUid !== undefined && stageStat.uid !== currentUid)
+    ) {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    if (currentUid !== undefined && (stageStat.mode & 0o7777) !== 0o700) {
+      stageStat = normalizeNewlyCreatedPrivateDirectory(stageDir, stageStat, currentUid);
+    }
+    stageDirIdentity = { dev: stageStat.dev, ino: stageStat.ino };
+
+    try {
+      fd = openSync(
+        ownerFile,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+        0o600,
+      );
+      const ownerStat = fstatSync(fd);
+      if (!ownerStat.isFile() || (currentUid !== undefined && ownerStat.uid !== currentUid)) {
+        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+      }
+      ownerFileIdentity = { dev: ownerStat.dev, ino: ownerStat.ino };
+      writeAllSync(fd, payload, "host metadata lockfile");
+      fchmodSync(fd, 0o600);
+      assertValidatedDirectory(validatedDir, aclPass);
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+        fd = undefined;
+      }
+    }
+
+    if (hooks?.onBeforeReclaimGuardPublish) {
+      hooks.onBeforeReclaimGuardPublish({
+        reclaimLockPath: lockPath,
+        stageDir,
+        ownerFile,
+        dev: stageDirIdentity.dev,
+        ino: stageDirIdentity.ino,
+      });
+      aclPass?.invalidate();
+    }
+
+    assertValidatedDirectory(validatedDir, aclPass);
+    assertValidatedDirectoryStatOnly(validatedDir);
+    const preRenameDir = lstatSync(stageDir);
+    const preRenameOwner = lstatSync(ownerFile);
+    if (
+      preRenameDir.isSymbolicLink() ||
+      !preRenameDir.isDirectory() ||
+      preRenameDir.dev !== stageDirIdentity.dev ||
+      preRenameDir.ino !== stageDirIdentity.ino ||
+      preRenameOwner.isSymbolicLink() ||
+      !preRenameOwner.isFile() ||
+      preRenameOwner.dev !== ownerFileIdentity.dev ||
+      preRenameOwner.ino !== ownerFileIdentity.ino
+    ) {
+      return null;
+    }
+
+    try {
+      renameSync(stageDir, lockPath);
+      renamed = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        assertValidatedDirectory(validatedDir, aclPass);
+        return null;
+      }
+      return classifyDirectoryRenameContention(lockPath, err);
+    }
+
+    if (hooks?.onAfterReclaimGuardPublish) {
+      hooks.onAfterReclaimGuardPublish({
+        reclaimLockPath: lockPath,
+        dev: stageDirIdentity.dev,
+        ino: stageDirIdentity.ino,
+      });
+      aclPass?.invalidate();
+    }
+
+    if (
+      !verifyOwnedDirectoryLockLive(
+        validatedDir,
+        lockPath,
+        stageDirIdentity.dev,
+        stageDirIdentity.ino,
+        ownerFileIdentity.dev,
+        ownerFileIdentity.ino,
+        lockToken,
+        identity,
+        aclPass,
+      )
+    ) {
+      return null;
+    }
+
+    const ownedDirDev = stageDirIdentity.dev;
+    const ownedDirIno = stageDirIdentity.ino;
+    const ownedOwnerDev = ownerFileIdentity.dev;
+    const ownedOwnerIno = ownerFileIdentity.ino;
+    return {
+      dev: ownedDirDev,
+      ino: ownedDirIno,
+      token: lockToken,
+      release: () => {
+        releaseOwnedDirectoryLock(
+          validatedDir,
+          lockPath,
+          ownedDirDev,
+          ownedDirIno,
+          ownedOwnerDev,
+          ownedOwnerIno,
+          lockToken,
+          identity,
+          aclPass,
+        );
+      },
+    };
+  } finally {
+    if (!renamed && stageDirIdentity) {
+      cleanupStagingDirectory(
+        validatedDir,
+        stageDir,
+        stageDirIdentity,
+        ownerFile,
+        ownerFileIdentity,
+        false,
+        aclPass,
+      );
+    }
+  }
+}
+
+async function tryCreateOwnedDirectoryLockAsync(
+  validatedDir: DirectoryIdentity,
+  lockPath: string,
+  hooks?: LockCreationHooks,
+  aclPass?: DirectoryAclCheckPass,
+): Promise<OwnedLockHandleAsync | null> {
+  await assertValidatedDirectoryAsync(validatedDir, aclPass);
+  const lockToken = randomBytes(16).toString("hex");
+  const identity = await getEffectiveLockProcessIdentityAsync(hooks);
+  const payload = buildLockPayloadBuffer(lockToken, identity);
+  const stageDir = `${lockPath}.dir.${process.pid}.${lockToken}`;
+  const ownerFile = resolve(stageDir, DIRECTORY_LOCK_OWNER_FILE);
+  let stageDirIdentity: { dev: number; ino: number } | undefined;
+  let ownerFileIdentity: { dev: number; ino: number } | undefined;
+  let renamed = false;
+  let fd: number | undefined;
+
+  try {
+    assertValidatedDirectoryStatOnly(validatedDir);
+    try {
+      mkdirSync(stageDir, { mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        return null;
+      }
+      throw err;
+    }
+
+    let stageStat = lstatSync(stageDir);
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
+    if (
+      stageStat.isSymbolicLink() ||
+      !stageStat.isDirectory() ||
+      (currentUid !== undefined && stageStat.uid !== currentUid)
+    ) {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    if (currentUid !== undefined && (stageStat.mode & 0o7777) !== 0o700) {
+      stageStat = normalizeNewlyCreatedPrivateDirectory(stageDir, stageStat, currentUid);
+    }
+    stageDirIdentity = { dev: stageStat.dev, ino: stageStat.ino };
+
+    try {
+      fd = openSync(
+        ownerFile,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+        0o600,
+      );
+      const ownerStat = fstatSync(fd);
+      if (!ownerStat.isFile() || (currentUid !== undefined && ownerStat.uid !== currentUid)) {
+        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+      }
+      ownerFileIdentity = { dev: ownerStat.dev, ino: ownerStat.ino };
+      writeAllSync(fd, payload, "host metadata lockfile");
+      fchmodSync(fd, 0o600);
+      await assertValidatedDirectoryAsync(validatedDir, aclPass);
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+        fd = undefined;
+      }
+    }
+
+    if (hooks?.onBeforeReclaimGuardPublish) {
+      hooks.onBeforeReclaimGuardPublish({
+        reclaimLockPath: lockPath,
+        stageDir,
+        ownerFile,
+        dev: stageDirIdentity.dev,
+        ino: stageDirIdentity.ino,
+      });
+      aclPass?.invalidate();
+    }
+
+    await assertValidatedDirectoryAsync(validatedDir, aclPass);
+    assertValidatedDirectoryStatOnly(validatedDir);
+    const preRenameDir = lstatSync(stageDir);
+    const preRenameOwner = lstatSync(ownerFile);
+    if (
+      preRenameDir.isSymbolicLink() ||
+      !preRenameDir.isDirectory() ||
+      preRenameDir.dev !== stageDirIdentity.dev ||
+      preRenameDir.ino !== stageDirIdentity.ino ||
+      preRenameOwner.isSymbolicLink() ||
+      !preRenameOwner.isFile() ||
+      preRenameOwner.dev !== ownerFileIdentity.dev ||
+      preRenameOwner.ino !== ownerFileIdentity.ino
+    ) {
+      return null;
+    }
+
+    try {
+      renameSync(stageDir, lockPath);
+      renamed = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        await assertValidatedDirectoryAsync(validatedDir, aclPass);
+        return null;
+      }
+      return classifyDirectoryRenameContention(lockPath, err);
+    }
+
+    if (hooks?.onAfterReclaimGuardPublish) {
+      hooks.onAfterReclaimGuardPublish({
+        reclaimLockPath: lockPath,
+        dev: stageDirIdentity.dev,
+        ino: stageDirIdentity.ino,
+      });
+      aclPass?.invalidate();
+    }
+
+    if (
+      !(await verifyOwnedDirectoryLockLiveAsync(
+        validatedDir,
+        lockPath,
+        stageDirIdentity.dev,
+        stageDirIdentity.ino,
+        ownerFileIdentity.dev,
+        ownerFileIdentity.ino,
+        lockToken,
+        identity,
+        aclPass,
+      ))
+    ) {
+      return null;
+    }
+
+    const ownedDirDev = stageDirIdentity.dev;
+    const ownedDirIno = stageDirIdentity.ino;
+    const ownedOwnerDev = ownerFileIdentity.dev;
+    const ownedOwnerIno = ownerFileIdentity.ino;
+    return {
+      dev: ownedDirDev,
+      ino: ownedDirIno,
+      token: lockToken,
+      release: async () => {
+        await releaseOwnedDirectoryLockAsync(
+          validatedDir,
+          lockPath,
+          ownedDirDev,
+          ownedDirIno,
+          ownedOwnerDev,
+          ownedOwnerIno,
+          lockToken,
+          identity,
+          aclPass,
+        );
+      },
+    };
+  } finally {
+    if (!renamed && stageDirIdentity) {
+      await cleanupStagingDirectoryAsync(
+        validatedDir,
+        stageDir,
+        stageDirIdentity,
+        ownerFile,
+        ownerFileIdentity,
+        false,
+        aclPass,
+      );
+    }
+  }
+}
+
 function acquireDirectWriteReclaimGuard(
   validatedDir: DirectoryIdentity,
   baseLockPath: string,
@@ -2815,7 +3813,14 @@ function acquireDirectWriteReclaimGuard(
 ): OwnedLockHandle | null {
   const reclaimLockPath = `${baseLockPath}.reclaim.${dev}.${ino}`;
   const reclaimHooks = extractReclaimHooks(hooks);
-  let handle = tryCreateOwnedLockFile(validatedDir, reclaimLockPath, reclaimHooks, aclPass);
+  let handle = tryCreateOwnedLockFile(
+    validatedDir,
+    reclaimLockPath,
+    reclaimHooks,
+    aclPass,
+    undefined,
+    true,
+  );
   if (handle) {
     return handle;
   }
@@ -2825,6 +3830,7 @@ function acquireDirectWriteReclaimGuard(
     undefined,
     reclaimHooks,
     aclPass,
+    true,
   );
   if (existingReclaim?.isStale) {
     const recovered = tryReclaimStaleLockFile(
@@ -2837,7 +3843,14 @@ function acquireDirectWriteReclaimGuard(
       aclPass,
     );
     if (recovered) {
-      handle = tryCreateOwnedLockFile(validatedDir, reclaimLockPath, reclaimHooks, aclPass);
+      handle = tryCreateOwnedLockFile(
+        validatedDir,
+        reclaimLockPath,
+        reclaimHooks,
+        aclPass,
+        undefined,
+        true,
+      );
       if (handle) {
         return handle;
       }
@@ -2861,6 +3874,8 @@ async function acquireDirectWriteReclaimGuardAsync(
     reclaimLockPath,
     reclaimHooks,
     aclPass,
+    undefined,
+    true,
   );
   if (handle) {
     return handle;
@@ -2871,6 +3886,7 @@ async function acquireDirectWriteReclaimGuardAsync(
     undefined,
     reclaimHooks,
     aclPass,
+    true,
   );
   if (existingReclaim?.isStale) {
     const recovered = await tryReclaimStaleLockFileAsync(
@@ -2888,6 +3904,8 @@ async function acquireDirectWriteReclaimGuardAsync(
         reclaimLockPath,
         reclaimHooks,
         aclPass,
+        undefined,
+        true,
       );
       if (handle) {
         return handle;
@@ -3193,6 +4211,7 @@ function tryCreateOwnedLockFile(
   hooks?: LockCreationHooks,
   aclPass?: DirectoryAclCheckPass,
   reclaimGuardBaseLockPath?: string,
+  allowDirectoryFallback = false,
 ): OwnedLockHandle | null {
   assertValidatedDirectory(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
@@ -3354,6 +4373,10 @@ function tryCreateOwnedLockFile(
     }
   }
 
+  if (allowDirectoryFallback) {
+    return tryCreateOwnedDirectoryLock(validatedDir, lockPath, hooks, aclPass);
+  }
+
   return tryCreateOwnedLockFileDirect(
     validatedDir,
     lockPath,
@@ -3369,6 +4392,7 @@ async function tryCreateOwnedLockFileAsync(
   hooks?: LockCreationHooks,
   aclPass?: DirectoryAclCheckPass,
   reclaimGuardBaseLockPath?: string,
+  allowDirectoryFallback = false,
 ): Promise<OwnedLockHandleAsync | null> {
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
   const lockToken = randomBytes(16).toString("hex");
@@ -3537,6 +4561,10 @@ async function tryCreateOwnedLockFileAsync(
     }
   }
 
+  if (allowDirectoryFallback) {
+    return await tryCreateOwnedDirectoryLockAsync(validatedDir, lockPath, hooks, aclPass);
+  }
+
   return await tryCreateOwnedLockFileDirectAsync(
     validatedDir,
     lockPath,
@@ -3554,6 +4582,8 @@ type ReclaimLockHooks = Pick<
   | "readProcessStartTicks"
   | "abandonedIncompleteLockMs"
   | "now"
+  | "onBeforeReclaimGuardPublish"
+  | "onAfterReclaimGuardPublish"
 >;
 
 function extractReclaimHooks(options?: ReclaimLockHooks): ReclaimLockHooks | undefined {
@@ -3563,7 +4593,9 @@ function extractReclaimHooks(options?: ReclaimLockHooks): ReclaimLockHooks | und
     !options?.platformOverride &&
     !options?.readProcessStartTicks &&
     options?.abandonedIncompleteLockMs === undefined &&
-    !options?.now
+    !options?.now &&
+    !options?.onBeforeReclaimGuardPublish &&
+    !options?.onAfterReclaimGuardPublish
   ) {
     return undefined;
   }
@@ -3574,6 +4606,8 @@ function extractReclaimHooks(options?: ReclaimLockHooks): ReclaimLockHooks | und
     readProcessStartTicks: options.readProcessStartTicks,
     abandonedIncompleteLockMs: options.abandonedIncompleteLockMs,
     now: options.now,
+    onBeforeReclaimGuardPublish: options.onBeforeReclaimGuardPublish,
+    onAfterReclaimGuardPublish: options.onAfterReclaimGuardPublish,
   };
 }
 
@@ -3587,9 +4621,39 @@ function tryReclaimStaleLockFile(
   aclPass?: DirectoryAclCheckPass,
 ): boolean {
   assertValidatedDirectory(validatedDir, aclPass);
+  if (stale.isDirectoryLock && stale.isEmptyDirectoryLock) {
+    // Empty leftover directory lock (only possible from a crash between unlinking `owner` and
+    // `rmdirSync`). Removing via `rmdirSync` is atomic: if another process already replaced it
+    // with a populated directory lock, `rmdirSync` fails with ENOTEMPTY without disturbing it.
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
+    try {
+      const reStat = lstatSync(targetLockPath);
+      if (
+        reStat.isSymbolicLink() ||
+        !reStat.isDirectory() ||
+        reStat.dev !== stale.dev ||
+        reStat.ino !== stale.ino ||
+        (currentUid !== undefined && reStat.uid !== currentUid)
+      ) {
+        return false;
+      }
+      rmdirSync(targetLockPath);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        return true;
+      }
+      if (code === "ENOTEMPTY" || code === "EEXIST") {
+        return false;
+      }
+      throw err;
+    }
+  }
   const isCompleteStale =
     stale.isStale && stale.pid !== undefined && stale.token !== undefined;
   const isAbandonedIncompleteStale =
+    !stale.isDirectoryLock &&
     stale.isStale &&
     stale.pid === undefined &&
     stale.token === undefined &&
@@ -3601,7 +4665,14 @@ function tryReclaimStaleLockFile(
   if (reclaimLockPath === targetLockPath) {
     return false;
   }
-  const reclaimHandle = tryCreateOwnedLockFile(validatedDir, reclaimLockPath, hooks, aclPass);
+  const reclaimHandle = tryCreateOwnedLockFile(
+    validatedDir,
+    reclaimLockPath,
+    hooks,
+    aclPass,
+    undefined,
+    true,
+  );
   if (!reclaimHandle) {
     // Another reclaimer already holds the per-inode reclaim lock for (stale.dev, stale.ino).
     // Never unlink targetLockPath; only recover the reclaim lock itself if it is stale.
@@ -3611,6 +4682,7 @@ function tryReclaimStaleLockFile(
       undefined,
       hooks,
       aclPass,
+      true,
     );
     if (existingReclaim?.isStale && depth < MAX_RECLAIM_DEPTH) {
       return tryReclaimStaleLockFile(
@@ -3637,9 +4709,59 @@ function tryReclaimStaleLockFile(
       },
       hooks,
       aclPass,
+      Boolean(stale.isDirectoryLock),
     );
     if (!current || !current.isStale) {
       return false;
+    }
+    if (stale.isDirectoryLock) {
+      if (
+        !current.isDirectoryLock ||
+        !current.ownerFileIdentity ||
+        !stale.ownerFileIdentity ||
+        current.pid !== stale.pid ||
+        !tokensMatch(current.token, stale.token) ||
+        current.ownerFileIdentity.dev !== stale.ownerFileIdentity.dev ||
+        current.ownerFileIdentity.ino !== stale.ownerFileIdentity.ino
+      ) {
+        return false;
+      }
+      assertValidatedDirectory(validatedDir, aclPass);
+      const reStat = lstatSync(targetLockPath);
+      const ownerPath = resolve(targetLockPath, DIRECTORY_LOCK_OWNER_FILE);
+      const ownerStat = lstatSync(ownerPath);
+      const currentUid = getCurrentUid(validatedDir.validationOptions);
+      if (
+        reStat.isSymbolicLink() ||
+        !reStat.isDirectory() ||
+        reStat.dev !== stale.dev ||
+        reStat.ino !== stale.ino ||
+        (currentUid !== undefined && reStat.uid !== currentUid) ||
+        ownerStat.isSymbolicLink() ||
+        !ownerStat.isFile() ||
+        ownerStat.dev !== stale.ownerFileIdentity.dev ||
+        ownerStat.ino !== stale.ownerFileIdentity.ino
+      ) {
+        return false;
+      }
+      unlinkSync(ownerPath);
+      try {
+        const postDir = lstatSync(targetLockPath);
+        if (
+          !postDir.isSymbolicLink() &&
+          postDir.isDirectory() &&
+          postDir.dev === stale.dev &&
+          postDir.ino === stale.ino
+        ) {
+          rmdirSync(targetLockPath);
+        }
+      } catch (rmErr) {
+        const rmCode = (rmErr as NodeJS.ErrnoException)?.code;
+        if (rmCode !== "ENOENT" && rmCode !== "ENOTEMPTY" && rmCode !== "EEXIST") {
+          throw rmErr;
+        }
+      }
+      return true;
     }
     if (isCompleteStale) {
       if (current.pid !== stale.pid || !tokensMatch(current.token, stale.token)) {
@@ -3691,9 +4813,37 @@ async function tryReclaimStaleLockFileAsync(
   aclPass?: DirectoryAclCheckPass,
 ): Promise<boolean> {
   await assertValidatedDirectoryAsync(validatedDir, aclPass);
+  if (stale.isDirectoryLock && stale.isEmptyDirectoryLock) {
+    const currentUid = getCurrentUid(validatedDir.validationOptions);
+    try {
+      assertValidatedDirectoryStatOnly(validatedDir);
+      const reStat = lstatSync(targetLockPath);
+      if (
+        reStat.isSymbolicLink() ||
+        !reStat.isDirectory() ||
+        reStat.dev !== stale.dev ||
+        reStat.ino !== stale.ino ||
+        (currentUid !== undefined && reStat.uid !== currentUid)
+      ) {
+        return false;
+      }
+      rmdirSync(targetLockPath);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        return true;
+      }
+      if (code === "ENOTEMPTY" || code === "EEXIST") {
+        return false;
+      }
+      throw err;
+    }
+  }
   const isCompleteStale =
     stale.isStale && stale.pid !== undefined && stale.token !== undefined;
   const isAbandonedIncompleteStale =
+    !stale.isDirectoryLock &&
     stale.isStale &&
     stale.pid === undefined &&
     stale.token === undefined &&
@@ -3710,6 +4860,8 @@ async function tryReclaimStaleLockFileAsync(
     reclaimLockPath,
     hooks,
     aclPass,
+    undefined,
+    true,
   );
   if (!reclaimHandle) {
     const existingReclaim = await inspectLockFileAsync(
@@ -3718,6 +4870,7 @@ async function tryReclaimStaleLockFileAsync(
       undefined,
       hooks,
       aclPass,
+      true,
     );
     if (existingReclaim?.isStale && depth < MAX_RECLAIM_DEPTH) {
       return await tryReclaimStaleLockFileAsync(
@@ -3744,9 +4897,60 @@ async function tryReclaimStaleLockFileAsync(
       },
       hooks,
       aclPass,
+      Boolean(stale.isDirectoryLock),
     );
     if (!current || !current.isStale) {
       return false;
+    }
+    if (stale.isDirectoryLock) {
+      if (
+        !current.isDirectoryLock ||
+        !current.ownerFileIdentity ||
+        !stale.ownerFileIdentity ||
+        current.pid !== stale.pid ||
+        !tokensMatch(current.token, stale.token) ||
+        current.ownerFileIdentity.dev !== stale.ownerFileIdentity.dev ||
+        current.ownerFileIdentity.ino !== stale.ownerFileIdentity.ino
+      ) {
+        return false;
+      }
+      await assertValidatedDirectoryAsync(validatedDir, aclPass);
+      assertValidatedDirectoryStatOnly(validatedDir);
+      const reStat = lstatSync(targetLockPath);
+      const ownerPath = resolve(targetLockPath, DIRECTORY_LOCK_OWNER_FILE);
+      const ownerStat = lstatSync(ownerPath);
+      const currentUid = getCurrentUid(validatedDir.validationOptions);
+      if (
+        reStat.isSymbolicLink() ||
+        !reStat.isDirectory() ||
+        reStat.dev !== stale.dev ||
+        reStat.ino !== stale.ino ||
+        (currentUid !== undefined && reStat.uid !== currentUid) ||
+        ownerStat.isSymbolicLink() ||
+        !ownerStat.isFile() ||
+        ownerStat.dev !== stale.ownerFileIdentity.dev ||
+        ownerStat.ino !== stale.ownerFileIdentity.ino
+      ) {
+        return false;
+      }
+      unlinkSync(ownerPath);
+      try {
+        const postDir = lstatSync(targetLockPath);
+        if (
+          !postDir.isSymbolicLink() &&
+          postDir.isDirectory() &&
+          postDir.dev === stale.dev &&
+          postDir.ino === stale.ino
+        ) {
+          rmdirSync(targetLockPath);
+        }
+      } catch (rmErr) {
+        const rmCode = (rmErr as NodeJS.ErrnoException)?.code;
+        if (rmCode !== "ENOENT" && rmCode !== "ENOTEMPTY" && rmCode !== "EEXIST") {
+          throw rmErr;
+        }
+      }
+      return true;
     }
     if (isCompleteStale) {
       if (current.pid !== stale.pid || !tokensMatch(current.token, stale.token)) {

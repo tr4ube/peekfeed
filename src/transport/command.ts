@@ -1,5 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
+import {
+  TunnelTerminationError,
+  type StreamTransportAdapter,
+  type TransportHandle,
+} from "./types.ts";
+
+export { TunnelTerminationError };
 
 const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>]*)?/i;
 
@@ -14,6 +20,12 @@ export interface CommandTunnelOptions {
   /** Timeout in ms waiting for public URL. Defaults to 20000ms. */
   startupTimeoutMs?: number;
   spawnImpl?: typeof spawn;
+  /** @internal Optional custom `process.kill` implementation (for deterministic unit tests). */
+  processKillImpl?: typeof process.kill;
+  /** Optional SIGTERM grace window (ms) before escalating to SIGKILL during teardown. */
+  termGraceMs?: number;
+  /** Optional post-SIGKILL wait window (ms) before failing teardown. */
+  killWaitMs?: number;
 }
 
 const IS_WINDOWS = process.platform === "win32";
@@ -23,19 +35,44 @@ const POLL_MS = 25;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** Signal the whole POSIX process group led by `pid`. Never throws (ESRCH = already gone). */
-function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+function isErrnoCode(err: unknown, code: string): boolean {
+  return (err as NodeJS.ErrnoException | null | undefined)?.code === code;
+}
+
+/** Probe whether the POSIX process group led by `pid` still has at least one member. */
+function isGroupAlive(pid: number, killProcess: typeof process.kill = process.kill): boolean {
   try {
-    process.kill(-pid, signal);
+    killProcess(-pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return !isErrnoCode(err, "ESRCH");
   }
 }
 
-async function waitForGroupGone(pid: number, timeoutMs: number): Promise<boolean> {
+/** Signal the whole POSIX process group led by `pid`. Returns `esrch` when already gone or `error` on failure (e.g. EPERM). */
+function sendGroupSignal(
+  pid: number,
+  signal: NodeJS.Signals,
+  killProcess: typeof process.kill = process.kill,
+): { esrch: boolean; error?: unknown } {
+  try {
+    killProcess(-pid, signal);
+    return { esrch: false };
+  } catch (err) {
+    if (isErrnoCode(err, "ESRCH")) {
+      return { esrch: true };
+    }
+    return { esrch: false, error: err };
+  }
+}
+
+async function waitForGroupGone(
+  pid: number,
+  timeoutMs: number,
+  killProcess: typeof process.kill = process.kill,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (signalGroup(pid, 0)) {
+  while (isGroupAlive(pid, killProcess)) {
     if (Date.now() >= deadline) return false;
     await sleep(POLL_MS);
   }
@@ -93,9 +130,13 @@ function destroyStdio(child: ChildProcess): void {
 export interface TerminateOptions {
   isWindows?: boolean;
   taskkill?: (pid: number) => Promise<TaskkillResult>;
+  processKillImpl?: typeof process.kill;
+  termGraceMs?: number;
+  killWaitMs?: number;
+  markGroupGone?: () => void;
 }
 
-/** Tears down the tunnel process tree. Rejects if teardown could not be confirmed. */
+/** Tears down the tunnel process tree. Rejects with TunnelTerminationError if teardown could not be confirmed. */
 export async function terminate(
   child: ChildProcess,
   groupKnownGone: () => boolean,
@@ -103,6 +144,9 @@ export async function terminate(
 ): Promise<void> {
   const isWindows = opts.isWindows ?? IS_WINDOWS;
   const taskkill = opts.taskkill ?? ((p: number) => runTaskkill(p));
+  const killProcess = opts.processKillImpl ?? process.kill;
+  const termGraceMs = opts.termGraceMs ?? TERM_GRACE_MS;
+  const killWaitMs = opts.killWaitMs ?? KILL_WAIT_MS;
   const pid = child.pid;
   const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
 
@@ -120,14 +164,18 @@ export async function terminate(
           } catch {
             // ignore
           }
-          await waitForExit(child, TERM_GRACE_MS);
+          await waitForExit(child, termGraceMs);
           if (child.exitCode === null && !child.signalCode) {
-            throw new Error("Failed to terminate tunnel process: leader did not exit");
+            throw new TunnelTerminationError(
+              "Failed to terminate tunnel process: leader did not exit",
+              res.error ? { cause: res.error } : undefined,
+            );
           }
         } else if (res.code !== TASKKILL_NOT_FOUND) {
           // Leader already exited; "not found" (128) means the tree is gone, anything else is real.
-          throw new Error(
+          throw new TunnelTerminationError(
             `Failed to terminate tunnel process tree (taskkill ${res.error ? `error: ${res.error.message}` : `exit code ${res.code}`})`,
+            res.error ? { cause: res.error } : undefined,
           );
         }
       }
@@ -136,28 +184,65 @@ export async function terminate(
       // shell leader already exited (descendants may outlive it). The only skip is when the
       // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
       if (!groupKnownGone()) {
-        signalGroup(pid, "SIGTERM");
-        if (!(await waitForGroupGone(pid, TERM_GRACE_MS))) {
-          signalGroup(pid, "SIGKILL");
-          if (!(await waitForGroupGone(pid, KILL_WAIT_MS))) {
-            throw new Error("Failed to terminate tunnel process group");
+        const termRes = sendGroupSignal(pid, "SIGTERM", killProcess);
+        if (termRes.esrch) {
+          opts.markGroupGone?.();
+        } else if (
+          termRes.error ||
+          !(await waitForGroupGone(pid, termGraceMs, killProcess))
+        ) {
+          const killRes = sendGroupSignal(pid, "SIGKILL", killProcess);
+          if (killRes.esrch) {
+            opts.markGroupGone?.();
+          } else {
+            const signalError = killRes.error ?? termRes.error;
+            if (signalError) {
+              throw new TunnelTerminationError(
+                `Failed to terminate tunnel process group (pid=${pid}): ${
+                  signalError instanceof Error ? signalError.message : String(signalError)
+                }`,
+                { cause: signalError },
+              );
+            }
+            if (!(await waitForGroupGone(pid, killWaitMs, killProcess))) {
+              throw new TunnelTerminationError(
+                `Failed to terminate tunnel process group (pid=${pid}): process group survived SIGKILL`,
+              );
+            }
+            opts.markGroupGone?.();
           }
+        } else {
+          opts.markGroupGone?.();
         }
       }
     } else if (!leaderGoneAtStart) {
       // No pid (e.g. injected spawn stub): fall back to signalling the child directly.
-      const exited = waitForExit(child, TERM_GRACE_MS);
+      const exited = waitForExit(child, termGraceMs);
+      let signalError: unknown;
       try {
         child.kill("SIGTERM");
-      } catch {
-        // ignore
+      } catch (err) {
+        if (!isErrnoCode(err, "ESRCH")) {
+          signalError = err;
+        }
       }
       await exited;
       if (child.exitCode === null && !child.signalCode) {
         try {
           child.kill("SIGKILL");
-        } catch {
-          // ignore
+        } catch (err) {
+          if (!isErrnoCode(err, "ESRCH")) {
+            signalError ??= err;
+          }
+        }
+        await waitForExit(child, killWaitMs);
+        if (child.exitCode === null && !child.signalCode) {
+          throw new TunnelTerminationError(
+            signalError
+              ? `Failed to terminate tunnel process: ${signalError instanceof Error ? signalError.message : String(signalError)}`
+              : "Failed to terminate tunnel process: child did not exit after SIGKILL",
+            signalError ? { cause: signalError } : undefined,
+          );
         }
       }
     }
@@ -168,12 +253,22 @@ export async function terminate(
 
 const stopping = new WeakMap<ChildProcess, Promise<void>>();
 
-/** Idempotent teardown; every caller gets the exact same promise (rejects if teardown fails). */
-function stopProcess(child: ChildProcess, groupKnownGone: () => boolean): Promise<void> {
+/** Idempotent teardown; concurrent callers share the exact same promise, while rejections clear so retries can run. */
+function stopProcess(
+  child: ChildProcess,
+  groupKnownGone: () => boolean,
+  opts?: TerminateOptions,
+): Promise<void> {
   let p = stopping.get(child);
   if (!p) {
-    p = terminate(child, groupKnownGone);
-    stopping.set(child, p);
+    const promise = terminate(child, groupKnownGone, opts).catch((err) => {
+      if (stopping.get(child) === promise) {
+        stopping.delete(child);
+      }
+      throw err;
+    });
+    stopping.set(child, promise);
+    p = promise;
   }
   return p;
 }
@@ -207,6 +302,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const urlPattern = this.options.urlPattern ?? GENERIC_HTTPS_URL_RE;
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
+    const killProcess = this.options.processKillImpl ?? process.kill;
 
     const child = spawnFn(command, {
       shell: true,
@@ -221,8 +317,27 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     // recycled pgid; otherwise close() keeps signalling the group until it is verified gone.
     let groupGone = false;
     const groupKnownGone = () => groupGone;
+    const markGroupGone = () => {
+      groupGone = true;
+    };
+    const terminateOpts: TerminateOptions = {
+      processKillImpl: this.options.processKillImpl,
+      termGraceMs: this.options.termGraceMs,
+      killWaitMs: this.options.killWaitMs,
+      markGroupGone,
+    };
+    if (
+      !IS_WINDOWS &&
+      (child.exitCode !== null || Boolean(child.signalCode)) &&
+      child.pid !== undefined &&
+      !isGroupAlive(child.pid, killProcess)
+    ) {
+      groupGone = true;
+    }
     child.once("exit", () => {
-      if (!IS_WINDOWS && child.pid !== undefined && !signalGroup(child.pid, 0)) groupGone = true;
+      if (!IS_WINDOWS && child.pid !== undefined && !isGroupAlive(child.pid, killProcess)) {
+        groupGone = true;
+      }
     });
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
@@ -242,16 +357,27 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         child.stderr?.off("data", onData);
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
-          void stopProcess(child, groupKnownGone).then(
+          void stopProcess(child, groupKnownGone, terminateOpts).then(
             () => rejectUrl(err),
-            (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
+            (teardownErr) =>
+              rejectUrl(
+                new TunnelTerminationError(
+                  `${err.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
+                  { cause: teardownErr },
+                ),
+              ),
           );
         } else if (params.signal?.aborted) {
           const abortErr = new Error("Tunnel command startup aborted");
-          void stopProcess(child, groupKnownGone).then(
+          void stopProcess(child, groupKnownGone, terminateOpts).then(
             () => rejectUrl(abortErr),
             (teardownErr) =>
-              rejectUrl(new Error(`${abortErr.message}\n${(teardownErr as Error).message}`)),
+              rejectUrl(
+                new TunnelTerminationError(
+                  `${abortErr.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
+                  { cause: teardownErr },
+                ),
+              ),
           );
         } else {
           resolveUrl(url!);
@@ -291,8 +417,20 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     return {
       mode: "local_tunnel",
       publicUrl,
-      // Not `async`: every caller must receive the exact same promise.
-      close: () => (closePromise ??= stopProcess(child, groupKnownGone)),
+      // Not `async`: concurrent callers share the exact same promise; rejections clear so retries can run.
+      close: () => {
+        if (closePromise) {
+          return closePromise;
+        }
+        const promise = stopProcess(child, groupKnownGone, terminateOpts).catch((err) => {
+          if (closePromise === promise) {
+            closePromise = undefined;
+          }
+          throw err;
+        });
+        closePromise = promise;
+        return promise;
+      },
     };
   }
 }

@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { parsePortFlag } from "../src/cli.ts";
+import { parsePortFlag, runShare } from "../src/cli.ts";
 import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
 import { MAX_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
 import {
@@ -7916,6 +7916,965 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     });
     const esrchHandle = await esrchAdapter.start({ localPort: 4173, streamId: "esrch-ok" });
     await expect(esrchHandle.close()).resolves.toBeUndefined();
+  });
+
+  test("Finding 1: CloudflareTunnelAdapter retires PGID once confirmed gone at exit and never signals a reused PGID on close()", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // 1. Child exits cleanly and the group is confirmed absent (ESRCH) at exit.
+    //    Later, the OS reuses the numeric PGID for an unrelated live process group.
+    //    Calling handle.close() MUST NOT probe or send SIGTERM/SIGKILL to the reused PGID.
+    const fakePid = 515151;
+    let groupAlive = true;
+    const killLog: Array<{ target: number; signal: string | number | undefined }> = [];
+    let childKillCalls = 0;
+
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let exitCode: number | null = null;
+    Object.defineProperty(child, "pid", { value: fakePid });
+    Object.defineProperty(child, "stdout", { value: stdout });
+    Object.defineProperty(child, "stderr", { value: stderr });
+    Object.defineProperty(child, "exitCode", { get: () => exitCode });
+    Object.defineProperty(child, "signalCode", { get: () => null });
+    child.kill = (() => {
+      childKillCalls += 1;
+      return true;
+    }) as ChildProcess["kill"];
+
+    const processKillImpl = ((target: number, signal?: NodeJS.Signals | number) => {
+      killLog.push({ target, signal });
+      if (target === -fakePid) {
+        if (!groupAlive) {
+          throw makeErrno("ESRCH", "No such process group");
+        }
+        return true;
+      }
+      throw makeErrno("ESRCH", "No such process");
+    }) as typeof process.kill;
+
+    const adapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      processKillImpl,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stderr.write("INF https://pgid-reuse-guard-1.trycloudflare.com\n");
+        }, 10);
+        return child;
+      }) as unknown as typeof spawn,
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "pgid-reuse-1" });
+    expect(handle.publicUrl).toBe("https://pgid-reuse-guard-1.trycloudflare.com");
+
+    // Original cloudflared process and its group disappear at exit.
+    groupAlive = false;
+    exitCode = 0;
+    child.emit("exit", 0, null);
+    expect(killLog).toEqual([{ target: -fakePid, signal: 0 }]);
+
+    // Simulate OS reusing numeric PGID 515151 for an unrelated process group before close().
+    groupAlive = true;
+    killLog.length = 0;
+
+    await handle.close();
+    await handle.close();
+
+    expect(killLog).toEqual([]);
+    expect(childKillCalls).toBe(0);
+
+    // 2. Contrast: if a descendant keeps the PGID alive at child exit, close() DOES terminate
+    //    the surviving group, and once confirmed gone it retires the PGID against later reuse.
+    const descPid = 515152;
+    let descGroupAlive = true;
+    const descKillLog: Array<{ target: number; signal: string | number | undefined }> = [];
+    const descChild = new EventEmitter() as ChildProcess;
+    const descStdout = new PassThrough();
+    const descStderr = new PassThrough();
+    let descExitCode: number | null = null;
+    Object.defineProperty(descChild, "pid", { value: descPid });
+    Object.defineProperty(descChild, "stdout", { value: descStdout });
+    Object.defineProperty(descChild, "stderr", { value: descStderr });
+    Object.defineProperty(descChild, "exitCode", { get: () => descExitCode });
+    Object.defineProperty(descChild, "signalCode", { get: () => null });
+    descChild.kill = (() => true) as ChildProcess["kill"];
+
+    const descKillImpl = ((target: number, signal?: NodeJS.Signals | number) => {
+      descKillLog.push({ target, signal });
+      if (target === -descPid) {
+        if (!descGroupAlive) {
+          throw makeErrno("ESRCH", "No such process group");
+        }
+        if (signal === "SIGTERM") {
+          descGroupAlive = false;
+        }
+        return true;
+      }
+      throw makeErrno("ESRCH", "No such process");
+    }) as typeof process.kill;
+
+    const descAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      processKillImpl: descKillImpl,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          descStderr.write("INF https://pgid-reuse-guard-2.trycloudflare.com\n");
+        }, 10);
+        return descChild;
+      }) as unknown as typeof spawn,
+    });
+
+    const descHandle = await descAdapter.start({ localPort: 4173, streamId: "pgid-reuse-2" });
+    descExitCode = 0;
+    descChild.emit("exit", 0, null);
+    await descHandle.close();
+    expect(descKillLog.some((c) => c.target === -descPid && c.signal === "SIGTERM")).toBe(true);
+
+    // Subsequent PGID reuse + repeated close() must never signal the retired PGID again.
+    descGroupAlive = true;
+    const logLenAfterClose = descKillLog.length;
+    await descHandle.close();
+    expect(descKillLog.length).toBe(logLenAfterClose);
+  });
+
+  test("Finding 2: resolveCloudflaredBinary rejects symlink targets using directory-link/../cloudflared that traverse a rejected workspace entry", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const dir = makeTempDir("cloudflared-dotdot-symlink-walk");
+    const savedPath = process.env.PATH;
+    const binName = "cloudflared";
+    try {
+      // Independent legitimate binary on PATH.
+      const goodBinDir = resolve(dir, "good-bin");
+      const goodNested = resolve(goodBinDir, "nested");
+      mkdirSync(goodNested, { recursive: true, mode: 0o755 });
+      const goodBin = resolve(goodBinDir, binName);
+      writeFileSync(goodBin, "#!/bin/sh\necho good\n", { mode: 0o755 });
+      chmodSync(goodBin, 0o755);
+
+      // Workspace with a rejected world-writable `.peekfeed/bin/cloudflared` and a nested subdir.
+      const ws = resolve(dir, "ws-dotdot");
+      const wsPeekfeed = resolve(ws, ".peekfeed");
+      const wsBinDir = resolve(wsPeekfeed, "bin");
+      const wsBinNested = resolve(wsBinDir, "nested");
+      const wsPeekfeedSub = resolve(wsPeekfeed, "sub");
+      mkdirSync(wsBinNested, { recursive: true, mode: 0o700 });
+      mkdirSync(wsPeekfeedSub, { recursive: true, mode: 0o700 });
+      chmodSync(wsPeekfeed, 0o700);
+      chmodSync(wsBinDir, 0o700);
+      const wsUnsafeBin = resolve(wsBinDir, binName);
+      writeFileSync(wsUnsafeBin, "#!/bin/sh\necho unsafe\n", { mode: 0o777 });
+      chmodSync(wsUnsafeBin, 0o777);
+      // Also create a decoy binary inside `.peekfeed/cloudflared` for `directory-link/../cloudflared`.
+      const wsPeekfeedDecoy = resolve(wsPeekfeed, binName);
+      writeFileSync(wsPeekfeedDecoy, "#!/bin/sh\necho peekfeed-decoy\n", { mode: 0o755 });
+
+      // Case A: `pathA/cloudflared` -> `sub/directory-link/../cloudflared`, where
+      // `pathA/sub/directory-link` -> `ws/.peekfeed/bin/nested` and `pathA/sub/cloudflared` is a
+      // benign decoy file. Lexical `resolve()` would collapse `directory-link/..` to
+      // `pathA/sub/cloudflared`, whereas real POSIX traversal resolves to `ws/.peekfeed/bin/cloudflared`!
+      const pathA = resolve(dir, "path-a");
+      const pathASub = resolve(pathA, "sub");
+      mkdirSync(pathASub, { recursive: true, mode: 0o755 });
+      writeFileSync(resolve(pathASub, binName), "#!/bin/sh\necho decoy-never-executed\n", {
+        mode: 0o755,
+      });
+      symlinkSync(wsBinNested, resolve(pathASub, "directory-link"));
+      symlinkSync("sub/directory-link/../cloudflared", resolve(pathA, binName));
+
+      process.env.PATH = pathA;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBeUndefined();
+      process.env.PATH = `${pathA}:${goodBinDir}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBe(goodBin);
+
+      // Case B: `pathB/cloudflared` -> `directory-link/../cloudflared`, where
+      // `pathB/directory-link` -> `ws/.peekfeed/bin` (traverses rejected `.peekfeed/bin` and `.peekfeed`).
+      const pathB = resolve(dir, "path-b");
+      mkdirSync(pathB, { mode: 0o755 });
+      symlinkSync(wsBinDir, resolve(pathB, "directory-link"));
+      symlinkSync("directory-link/../cloudflared", resolve(pathB, binName));
+
+      process.env.PATH = pathB;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBeUndefined();
+      process.env.PATH = `${pathB}:${goodBinDir}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBe(goodBin);
+
+      // Case C: Directory symlink on PATH whose target uses `directory-link/../bin`, where
+      // `directory-link` -> `ws/.peekfeed/sub` and a benign sibling `dir/bin` exists lexically.
+      const pathCContainer = resolve(dir, "path-c-container");
+      const benignSiblingBin = resolve(pathCContainer, "bin");
+      mkdirSync(benignSiblingBin, { recursive: true, mode: 0o755 });
+      writeFileSync(resolve(benignSiblingBin, binName), "#!/bin/sh\necho benign-decoy\n", {
+        mode: 0o755,
+      });
+      symlinkSync(wsPeekfeedSub, resolve(pathCContainer, "directory-link"));
+      const pathCAlias = resolve(pathCContainer, "alias-bin");
+      symlinkSync("directory-link/../bin", pathCAlias);
+
+      process.env.PATH = pathCAlias;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBeUndefined();
+      process.env.PATH = `${pathCAlias}:${goodBinDir}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBe(goodBin);
+
+      // Case D (non-regression): An independent symlink using `directory-link/../cloudflared`
+      // pointing completely outside the rejected workspace is still accepted.
+      const safePathDir = resolve(dir, "safe-dotdot-path");
+      mkdirSync(safePathDir, { mode: 0o755 });
+      symlinkSync(goodNested, resolve(safePathDir, "directory-link"));
+      const safeDotDotBin = resolve(safePathDir, binName);
+      symlinkSync("directory-link/../cloudflared", safeDotDotBin);
+
+      process.env.PATH = safePathDir;
+      expect(resolveCloudflaredBinary({ workspaceDir: ws })).toBe(safeDotDotBin);
+    } finally {
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 3: non-hardlink fallback reclaim guard publishes atomically as a populated directory so a live guard can never be unlinked (sync and async)", async () => {
+    const dir = makeTempDir("host-meta-atomic-reclaim-guard");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+    const syntheticIdentity = getSyntheticLockProcessIdentity({ processStartTicks: "777888" });
+    const syntheticIdentityOpts = {
+      platformOverride: "linux" as const,
+      getLockProcessIdentity: () => syntheticIdentity,
+      readProcessStartTicks: () => syntheticIdentity.processStartTicks,
+    };
+
+    try {
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+
+      for (const mode of ["sync", "async"] as const) {
+        // 1. Writer pauses right AFTER atomically publishing its per-inode reclaim guard (while
+        //    host.lock is still empty and backdated past abandonedIncompleteLockMs). A nested
+        //    reclaimer/contender MUST observe the guard as already completely populated with a
+        //    live owner, NEVER classify it as abandoned, NEVER unlink/remove it, and time out
+        //    while Writer completes publication cleanly.
+        let afterGuardHookRan = false;
+        let observedGuardWasDirectory = false;
+        let observedGuardHadLiveOwner = false;
+        let observedGuardPath = "";
+
+        const runPublishAfterGuard = () => {
+          const opts = {
+            simulateLinkErrorCode: "ENOSYS" as const,
+            abandonedIncompleteLockMs: 50,
+            lockTimeoutMs: 500,
+            ...syntheticIdentityOpts,
+            onAfterLockFileCreate: () => {
+              const backdated = (Date.now() - 5_000) / 1000;
+              utimesSync(lockPath, backdated, backdated);
+            },
+            onAfterReclaimGuardPublish: ({ reclaimLockPath, dev, ino }) => {
+              if (afterGuardHookRan) return;
+              afterGuardHookRan = true;
+              observedGuardPath = reclaimLockPath;
+              const guardStat = lstatSync(reclaimLockPath);
+              observedGuardWasDirectory = guardStat.isDirectory();
+              const ownerRaw = readFileSync(resolve(reclaimLockPath, "owner"), "utf8");
+              const ownerParsed = JSON.parse(ownerRaw) as { pid?: number; token?: string };
+              observedGuardHadLiveOwner =
+                ownerParsed.pid === process.pid && typeof ownerParsed.token === "string";
+
+              // Backdate the guard directory too to ensure age alone can NEVER trigger reclaim!
+              const backdated = (Date.now() - 5_000) / 1000;
+              utimesSync(reclaimLockPath, backdated, backdated);
+
+              // Nested contender tries to reclaim host.lock and its guard on the same non-hardlink FS.
+              expect(() =>
+                publishHostMetadata(sampleMeta(`dummy-token-nested-contender-${mode}`, 46950), dir, {
+                  simulateLinkErrorCode: "ENOSYS",
+                  abandonedIncompleteLockMs: 50,
+                  lockTimeoutMs: 80,
+                  ...syntheticIdentityOpts,
+                }),
+              ).toThrow(/Timed out waiting for host metadata lock/);
+
+              // Live guard must remain completely untouched with identical (dev, ino)!
+              const postContenderStat = lstatSync(reclaimLockPath);
+              expect(postContenderStat.dev).toBe(dev);
+              expect(postContenderStat.ino).toBe(ino);
+              expect(existsSync(hostMetaPath)).toBe(false);
+            },
+          };
+          if (mode === "sync") {
+            return publishHostMetadata(sampleMeta(`dummy-token-guard-owner-${mode}`, 46951), dir, opts);
+          }
+          return publishHostMetadataAsync(
+            sampleMeta(`dummy-token-guard-owner-${mode}`, 46951),
+            dir,
+            opts,
+          );
+        };
+
+        const cleanupAfterGuard =
+          mode === "sync" ? (runPublishAfterGuard() as () => void) : await (runPublishAfterGuard() as Promise<() => Promise<void>>);
+        expect(afterGuardHookRan).toBe(true);
+        expect(observedGuardWasDirectory).toBe(true);
+        expect(observedGuardHadLiveOwner).toBe(true);
+        expect(existsSync(observedGuardPath)).toBe(false);
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          `dummy-token-guard-owner-${mode}`,
+        );
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+        await cleanupAfterGuard();
+        expect(readdirSync(peekfeedDir)).toEqual([]);
+
+        // 2. Writer pauses right BEFORE atomic guard publication (`onBeforeReclaimGuardPublish`).
+        //    During the pause, reclaimLockPath does NOT exist yet (zero empty-guard window); a
+        //    reclaimer wins, reclaims host.lock, publishes its own host.json, and installs a live
+        //    successor host.lock. When paused Writer resumes, it MUST NOT overwrite the winner.
+        let beforeGuardHookRan = false;
+        let successorPayload = "";
+        const runPublishBeforeGuard = () => {
+          const opts = {
+            simulateLinkErrorCode: "EXDEV" as const,
+            abandonedIncompleteLockMs: 50,
+            lockTimeoutMs: 90,
+            ...syntheticIdentityOpts,
+            onAfterLockFileCreate: () => {
+              const backdated = (Date.now() - 5_000) / 1000;
+              utimesSync(lockPath, backdated, backdated);
+            },
+            onBeforeReclaimGuardPublish: ({ reclaimLockPath }) => {
+              if (beforeGuardHookRan) return;
+              beforeGuardHookRan = true;
+              expect(existsSync(reclaimLockPath)).toBe(false);
+              // Reclaimer wins while Writer is paused before publishing its guard.
+              publishHostMetadata(sampleMeta(`dummy-token-pre-guard-winner-${mode}`, 46952), dir, {
+                simulateLinkErrorCode: "EXDEV",
+                abandonedIncompleteLockMs: 50,
+                lockTimeoutMs: 500,
+                ...syntheticIdentityOpts,
+              });
+              // Keep a live successor lock so the paused writer cannot subsequently acquire a new lock.
+              successorPayload = makeSyntheticLockPayload({
+                pid: process.pid,
+                token: `pre-guard-successor-${mode}`,
+                processStartTicks: syntheticIdentity.processStartTicks,
+              });
+              writeFileSync(lockPath, successorPayload, { mode: 0o600 });
+            },
+          };
+          if (mode === "sync") {
+            return publishHostMetadata(sampleMeta(`dummy-token-pre-guard-loser-${mode}`, 46953), dir, opts);
+          }
+          return publishHostMetadataAsync(
+            sampleMeta(`dummy-token-pre-guard-loser-${mode}`, 46953),
+            dir,
+            opts,
+          );
+        };
+
+        if (mode === "sync") {
+          expect(runPublishBeforeGuard).toThrow(/Timed out waiting for host metadata lock/);
+        } else {
+          await expect(runPublishBeforeGuard() as Promise<unknown>).rejects.toThrow(
+            /Timed out waiting for host metadata lock/,
+          );
+        }
+        expect(beforeGuardHookRan).toBe(true);
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          `dummy-token-pre-guard-winner-${mode}`,
+        );
+        expect(readFileSync(lockPath, "utf8")).toBe(successorPayload);
+        unlinkSync(lockPath);
+        unlinkSync(hostMetaPath);
+        expect(readdirSync(peekfeedDir)).toEqual([]);
+
+        // 3. Stale dead-owner directory reclaim guard AND empty leftover directory reclaim guard
+        //    are recovered cleanly on non-hardlink filesystems in both sync and async paths.
+        const deadPid = 999_999_999;
+        writeFileSync(lockPath, "", { mode: 0o600 });
+        const backdated = (Date.now() - 5_000) / 1000;
+        utimesSync(lockPath, backdated, backdated);
+        const staleTargetStat = lstatSync(lockPath);
+        const staleDirGuard = `${lockPath}.reclaim.${staleTargetStat.dev}.${staleTargetStat.ino}`;
+        mkdirSync(staleDirGuard, { mode: 0o700 });
+        writeFileSync(
+          resolve(staleDirGuard, "owner"),
+          makeSyntheticLockPayload({
+            pid: deadPid,
+            token: `dead-dir-guard-${mode}`,
+            createdAt: Date.now() - 10_000,
+          }),
+          { mode: 0o600 },
+        );
+
+        const cleanupDeadDirGuard =
+          mode === "sync"
+            ? publishHostMetadata(sampleMeta(`dummy-token-dead-dir-guard-${mode}`, 46954), dir, {
+                simulateLinkErrorCode: "ENOSYS",
+                abandonedIncompleteLockMs: 50,
+                lockTimeoutMs: 500,
+                ...syntheticIdentityOpts,
+              })
+            : await publishHostMetadataAsync(
+                sampleMeta(`dummy-token-dead-dir-guard-${mode}`, 46954),
+                dir,
+                {
+                  simulateLinkErrorCode: "ENOSYS",
+                  abandonedIncompleteLockMs: 50,
+                  lockTimeoutMs: 500,
+                  ...syntheticIdentityOpts,
+                },
+              );
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          `dummy-token-dead-dir-guard-${mode}`,
+        );
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+        await cleanupDeadDirGuard();
+        expect(readdirSync(peekfeedDir)).toEqual([]);
+
+        // Empty leftover directory reclaim guard (e.g. crash between unlinking owner and rmdir).
+        writeFileSync(lockPath, "", { mode: 0o600 });
+        utimesSync(lockPath, backdated, backdated);
+        const emptyGuardTargetStat = lstatSync(lockPath);
+        const emptyDirGuard = `${lockPath}.reclaim.${emptyGuardTargetStat.dev}.${emptyGuardTargetStat.ino}`;
+        mkdirSync(emptyDirGuard, { mode: 0o700 });
+
+        const cleanupEmptyDirGuard =
+          mode === "sync"
+            ? publishHostMetadata(sampleMeta(`dummy-token-empty-dir-guard-${mode}`, 46955), dir, {
+                simulateLinkErrorCode: "ENOSYS",
+                abandonedIncompleteLockMs: 50,
+                lockTimeoutMs: 500,
+                ...syntheticIdentityOpts,
+              })
+            : await publishHostMetadataAsync(
+                sampleMeta(`dummy-token-empty-dir-guard-${mode}`, 46955),
+                dir,
+                {
+                  simulateLinkErrorCode: "ENOSYS",
+                  abandonedIncompleteLockMs: 50,
+                  lockTimeoutMs: 500,
+                  ...syntheticIdentityOpts,
+                },
+              );
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          `dummy-token-empty-dir-guard-${mode}`,
+        );
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+        await cleanupEmptyDirGuard();
+        expect(readdirSync(peekfeedDir)).toEqual([]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 4: ensureCloudflaredBinary performs fresh uncached Windows ACL checks across download/publication and verifies staged executable ACL before rename", async () => {
+    const dir = makeTempDir("cloudflared-win-fresh-acl-reval");
+    const savedPath = process.env.PATH;
+    const currentUserSid = "S-1-5-21-3623811015-3361044348-30300820-1001";
+    const systemSid = "S-1-5-18";
+    const adminsSid = "S-1-5-32-544";
+    const usersSid = "S-1-5-32-545";
+    const everyoneSid = "S-1-1-0";
+    const WIN_FULL = 0x1f01ff;
+    const WIN_WRITE_DATA = 0x00000002;
+    const WIN_MODIFY = 0x001301bf;
+
+    const makeTrustedSd = (isDir: boolean) => ({
+      ownerSid: currentUserSid,
+      protected: true,
+      aces: [
+        {
+          sid: currentUserSid,
+          type: "Allow" as const,
+          rights: WIN_FULL,
+          inherited: false,
+          inheritanceFlags: isDir ? 3 : 0,
+          propagationFlags: 0,
+        },
+        {
+          sid: systemSid,
+          type: "Allow" as const,
+          rights: WIN_FULL,
+          inherited: false,
+          inheritanceFlags: isDir ? 3 : 0,
+          propagationFlags: 0,
+        },
+        {
+          sid: adminsSid,
+          type: "Allow" as const,
+          rights: WIN_FULL,
+          inherited: false,
+          inheritanceFlags: isDir ? 3 : 0,
+          propagationFlags: 0,
+        },
+      ],
+    });
+
+    const makeUnsafeSd = (isDir: boolean, sid: string, rights: number) => ({
+      ...makeTrustedSd(isDir),
+      aces: [
+        ...makeTrustedSd(isDir).aces,
+        {
+          sid,
+          type: "Allow" as const,
+          rights,
+          inherited: false,
+          inheritanceFlags: isDir ? 3 : 0,
+          propagationFlags: 0,
+        },
+      ],
+    });
+
+    try {
+      process.env.PATH = "";
+
+      // 1. Same-inode DACL weakening on `.peekfeed/bin` DURING async download MUST fail closed
+      //    (cannot reuse pre-download ACL cache!).
+      const wsDownloadChange = resolve(dir, "ws-dacl-during-download");
+      const pf1 = resolve(wsDownloadChange, ".peekfeed");
+      const bin1 = resolve(pf1, "bin");
+      mkdirSync(bin1, { recursive: true, mode: 0o700 });
+      const bin1InitialStat = lstatSync(bin1);
+      const sdMap1 = new Map<string, ReturnType<typeof makeTrustedSd>>([
+        [pf1, makeTrustedSd(true)],
+        [bin1, makeTrustedSd(true)],
+      ]);
+      const inspectedPaths1: string[] = [];
+
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsDownloadChange,
+          platformOverride: "win32",
+          downloadUrlOverride: "https://example.invalid/cloudflared-windows-amd64.exe",
+          resolveWindowsUserSid: () => currentUserSid,
+          enforceWindowsPrivateAcl: () => {},
+          inspectWindowsSecurityDescriptor: (targetPath: string) => {
+            inspectedPaths1.push(targetPath);
+            return sdMap1.get(targetPath) ?? makeTrustedSd(false);
+          },
+          fetchImpl: (async () => {
+            // Mutate DACL on the EXACT SAME inode of `.peekfeed/bin` while download is in flight!
+            sdMap1.set(bin1, makeUnsafeSd(true, usersSid, WIN_WRITE_DATA));
+            return new Response("MZ-synthetic-win-cloudflared", { status: 200 });
+          }) as typeof fetch,
+        }),
+      ).rejects.toThrow(/unsafe Windows rights/);
+
+      // Directory inode never changed, yet fresh post-download ACL revalidation caught the DACL change!
+      expect(lstatSync(bin1).dev).toBe(bin1InitialStat.dev);
+      expect(lstatSync(bin1).ino).toBe(bin1InitialStat.ino);
+      expect(inspectedPaths1.filter((p) => p === bin1).length).toBeGreaterThanOrEqual(2);
+      expect(existsSync(resolve(bin1, "cloudflared.exe"))).toBe(false);
+
+      // 2. Same-inode DACL weakening on `.peekfeed` right BEFORE renameSync (`onBeforeRename`)
+      //    MUST also fail closed.
+      const wsPreRename = resolve(dir, "ws-dacl-before-rename");
+      const pf2 = resolve(wsPreRename, ".peekfeed");
+      const bin2 = resolve(pf2, "bin");
+      mkdirSync(bin2, { recursive: true, mode: 0o700 });
+      const sdMap2 = new Map<string, ReturnType<typeof makeTrustedSd>>([
+        [pf2, makeTrustedSd(true)],
+        [bin2, makeTrustedSd(true)],
+      ]);
+
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsPreRename,
+          platformOverride: "win32",
+          downloadUrlOverride: "https://example.invalid/cloudflared-windows-amd64.exe",
+          resolveWindowsUserSid: () => currentUserSid,
+          enforceWindowsPrivateAcl: () => {},
+          inspectWindowsSecurityDescriptor: (targetPath: string) =>
+            sdMap2.get(targetPath) ?? makeTrustedSd(false),
+          fetchImpl: (async () =>
+            new Response("MZ-synthetic-win-cloudflared", { status: 200 })) as typeof fetch,
+          onBeforeRename: () => {
+            sdMap2.set(pf2, makeUnsafeSd(true, everyoneSid, WIN_MODIFY));
+          },
+        }),
+      ).rejects.toThrow(/unsafe Windows rights/);
+      expect(existsSync(resolve(bin2, "cloudflared.exe"))).toBe(false);
+
+      // 3. Staged executable (`tmpDest`) with unsafe Windows ACL before rename MUST fail closed
+      //    and clean up the staged file without publishing `cloudflared.exe`.
+      const wsBadStage = resolve(dir, "ws-bad-staged-acl");
+      const pf3 = resolve(wsBadStage, ".peekfeed");
+      const bin3 = resolve(pf3, "bin");
+      mkdirSync(bin3, { recursive: true, mode: 0o700 });
+      const stagedInspected: string[] = [];
+
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsBadStage,
+          platformOverride: "win32",
+          tempFileName: ".cloudflared.stage-test.tmp",
+          downloadUrlOverride: "https://example.invalid/cloudflared-windows-amd64.exe",
+          resolveWindowsUserSid: () => currentUserSid,
+          enforceWindowsPrivateAcl: () => {},
+          inspectWindowsSecurityDescriptor: (targetPath: string) => {
+            stagedInspected.push(targetPath);
+            if (targetPath.endsWith(".cloudflared.stage-test.tmp")) {
+              return makeUnsafeSd(false, usersSid, WIN_WRITE_DATA);
+            }
+            return makeTrustedSd(true);
+          },
+          fetchImpl: (async () =>
+            new Response("MZ-synthetic-win-cloudflared", { status: 200 })) as typeof fetch,
+        }),
+      ).rejects.toThrow(/unsafe Windows rights/);
+      expect(stagedInspected.some((p) => p.endsWith(".cloudflared.stage-test.tmp"))).toBe(true);
+      expect(existsSync(resolve(bin3, "cloudflared.exe"))).toBe(false);
+      expect(existsSync(resolve(bin3, ".cloudflared.stage-test.tmp"))).toBe(false);
+
+      // 4. Happy path: when directories and staged executable all pass fresh ACL checks, publication succeeds.
+      const wsGood = resolve(dir, "ws-win-download-good");
+      const pf4 = resolve(wsGood, ".peekfeed");
+      const bin4 = resolve(pf4, "bin");
+      mkdirSync(bin4, { recursive: true, mode: 0o700 });
+      const goodInspected: string[] = [];
+      const installed = await ensureCloudflaredBinary({
+        workspaceDir: wsGood,
+        platformOverride: "win32",
+        tempFileName: ".cloudflared.good.tmp",
+        downloadUrlOverride: "https://example.invalid/cloudflared-windows-amd64.exe",
+        resolveWindowsUserSid: () => currentUserSid,
+        enforceWindowsPrivateAcl: () => {},
+        inspectWindowsSecurityDescriptor: (targetPath: string) => {
+          goodInspected.push(targetPath);
+          return makeTrustedSd(targetPath === pf4 || targetPath === bin4);
+        },
+        fetchImpl: (async () =>
+          new Response("MZ-synthetic-win-cloudflared-ok", { status: 200 })) as typeof fetch,
+      });
+      expect(installed).toBe(resolve(bin4, "cloudflared.exe"));
+      expect(readFileSync(installed, "utf8")).toBe("MZ-synthetic-win-cloudflared-ok");
+      expect(goodInspected.filter((p) => p === bin4).length).toBeGreaterThanOrEqual(3);
+      expect(goodInspected.some((p) => p.endsWith(".cloudflared.good.tmp"))).toBe(true);
+    } finally {
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 5: CommandTunnelAdapter startup signal-cancellation teardown failure preserves TunnelTerminationError and CLI exits non-zero", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    const makeStubbornCommandChild = (pid: number) => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      Object.defineProperty(proc, "pid", { value: pid });
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => null });
+      Object.defineProperty(proc, "signalCode", { get: () => null });
+      proc.kill = (() => true) as ChildProcess["kill"];
+      return proc;
+    };
+
+    // 1. Direct CommandTunnelAdapter check: abort before URL discovery when process group survives
+    //    teardown (EPERM) MUST reject with TunnelTerminationError preserving cause.
+    const stubbornPid1 = 616161;
+    const abortController = new AbortController();
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 25,
+      killWaitMs: 25,
+      spawnImpl: (() => {
+        setTimeout(() => abortController.abort(), 15);
+        return makeStubbornCommandChild(stubbornPid1);
+      }) as unknown as typeof spawn,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        if (target === -stubbornPid1) {
+          if (signal === 0) return true;
+          throw makeErrno("EPERM", `kill -${stubbornPid1} ${String(signal)} EPERM`);
+        }
+        throw makeErrno("ESRCH", "No such process");
+      }) as typeof process.kill,
+    });
+
+    let adapterErr: unknown;
+    try {
+      await adapter.start({
+        localPort: 4173,
+        streamId: "cmd-cancel-teardown-fail",
+        signal: abortController.signal,
+      });
+    } catch (err) {
+      adapterErr = err;
+    }
+    expect(adapterErr).toBeInstanceOf(TunnelTerminationError);
+    expect((adapterErr as Error).message).toContain("Tunnel command startup aborted");
+    expect((adapterErr as Error).cause).toBeInstanceOf(TunnelTerminationError);
+
+    // 2. CLI `runShare()` check: SIGTERM during CommandTunnelAdapter startup when teardown fails
+    //    MUST report a non-zero exit code (1), NOT clean exit 0.
+    const dir = makeTempDir("cli-cmd-tunnel-cancel-exit-1");
+    const stubbornPid2 = 616162;
+    let recordedExitCode: number | undefined;
+    const savedConsoleError = console.error;
+    const errorLogs: string[] = [];
+    console.error = (...args: unknown[]) => {
+      errorLogs.push(args.map(String).join(" "));
+    };
+
+    try {
+      await runShare(
+        {
+          demo: true,
+          workspace: dir,
+          "tunnel-cmd": "synthetic-tunnel --port {port}",
+          "no-tui": true,
+          port: "0",
+        },
+        {
+          commandTunnelOptions: {
+            startupTimeoutMs: 5_000,
+            termGraceMs: 25,
+            killWaitMs: 25,
+            spawnImpl: (() => {
+              const proc = makeStubbornCommandChild(stubbornPid2);
+              setTimeout(() => {
+                process.emit("SIGTERM", "SIGTERM");
+              }, 15);
+              return proc;
+            }) as unknown as typeof spawn,
+            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+              if (target === -stubbornPid2) {
+                if (signal === 0) return true;
+                throw makeErrno("EPERM", `kill -${stubbornPid2} ${String(signal)} EPERM`);
+              }
+              throw makeErrno("ESRCH", "No such process");
+            }) as typeof process.kill,
+          },
+          exit: (code: number) => {
+            recordedExitCode = code;
+          },
+        },
+      );
+
+      expect(recordedExitCode).toBe(1);
+      expect(errorLogs.some((line) => line.includes("tunnel teardown failed"))).toBe(true);
+    } finally {
+      console.error = savedConsoleError;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 6: PeekfeedLauncherServer surfaces transport.close() failures, terminates guest access, and retains a retryable teardown handle", async () => {
+    const dir = makeTempDir("launcher-tunnel-close-retry");
+    const consentDir = resolve(dir, "consent-config");
+    const controlFilePath = resolve(dir, "launcher.control.json");
+    const hostMetaPath = resolve(dir, ".peekfeed", "host.json");
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    let failCloseNext = true;
+    let transportCloseCalls = 0;
+    let shareStoppedNotifications = 0;
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: dir,
+      consentConfigDir: consentDir,
+      controlFilePath,
+      renderHtml: () => "<!doctype html><html><body>launcher</body></html>",
+      verifyRetryDelayMs: 0,
+      tunnelFactory: async ({ localPort, streamId }) => ({
+        mode: "local_tunnel",
+        publicUrl: `https://synthetic-${streamId}.example.test`,
+        close: async () => {
+          transportCloseCalls += 1;
+          if (failCloseNext) {
+            throw makeErrno("EPERM", `EPERM closing tunnel for port ${localPort}`);
+          }
+        },
+      }),
+      publicInfoFetcher: async (url: string) => {
+        const match = url.match(/https:\/\/synthetic-([^.]+)\.example\.test\/api\/info$/);
+        return new Response(JSON.stringify({ streamId: match?.[1] ?? "" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+      onShareStopped: () => {
+        shareStoppedNotifications += 1;
+      },
+    });
+
+    try {
+      const started = await launcher.start();
+      const origin = started.localUrl;
+
+      // Bootstrap session bearer.
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootRes.status).toBe(200);
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      const authHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: origin,
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      // 1. Start online share A; make transport.close() reject with EPERM on first stop attempt.
+      failCloseNext = true;
+      transportCloseCalls = 0;
+      shareStoppedNotifications = 0;
+
+      const startARes = await fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: "11111111-1111-4111-8111-111111111111",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      });
+      expect(startARes.status).toBe(200);
+      const shareA = (await startARes.json()) as ActiveShareSummary;
+      expect(shareA.tunnelActive).toBe(true);
+      expect(existsSync(hostMetaPath)).toBe(true);
+
+      // Guest sidecar is reachable before stop.
+      const guestBefore = await fetch(`${shareA.localUrl}/api/info`);
+      expect(guestBefore.status).toBe(200);
+
+      // First stop attempt: transport.close() rejects with EPERM.
+      const stopFailRes = await fetch(`${origin}/api/host/shares/${shareA.shareId}/stop`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(stopFailRes.status).toBe(500);
+      const stopFailBody = (await stopFailRes.json()) as { error?: string; code?: string };
+      expect(stopFailBody.code).toBe("tunnel_teardown_failed");
+      expect(stopFailBody.error).toContain("EPERM");
+      expect(transportCloseCalls).toBe(1);
+      // MUST NOT fire onShareStopped on failed teardown.
+      expect(shareStoppedNotifications).toBe(0);
+      // Guest access and host.json MUST already be terminated/cleaned up!
+      expect(existsSync(hostMetaPath)).toBe(false);
+      await expect(fetch(`${shareA.localUrl}/api/info`)).rejects.toThrow();
+      // Retry handle MUST be retained and visible.
+      expect(launcher.getPendingTransportTeardownCount()).toBe(1);
+      const activeAfterFailRes = await fetch(`${origin}/api/launcher/active`, {
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Sec-Fetch-Site": "same-origin",
+        },
+      });
+      expect(activeAfterFailRes.status).toBe(200);
+      const activeAfterFail = (await activeAfterFailRes.json()) as {
+        active: boolean;
+        pendingTeardownShareIds?: string[];
+      };
+      expect(activeAfterFail.active).toBe(false);
+      expect(activeAfterFail.pendingTeardownShareIds).toEqual([shareA.shareId]);
+
+      // Retry stop now succeeds and clears retained handle + fires onShareStopped.
+      failCloseNext = false;
+      const stopRetryRes = await fetch(`${origin}/api/host/shares/${shareA.shareId}/stop`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(stopRetryRes.status).toBe(200);
+      const stopRetryBody = (await stopRetryRes.json()) as {
+        shareId?: string;
+        stopped?: boolean;
+        retried?: boolean;
+      };
+      expect(stopRetryBody).toEqual({ shareId: shareA.shareId, stopped: true, retried: true });
+      expect(transportCloseCalls).toBe(2);
+      expect(shareStoppedNotifications).toBe(1);
+      expect(launcher.getPendingTransportTeardownCount()).toBe(0);
+
+      // 2. Start online share B; test launcher.close() surfaces TunnelTerminationError on EPERM
+      //    and remains retryable when launcher.close() is invoked again.
+      failCloseNext = true;
+      transportCloseCalls = 0;
+      shareStoppedNotifications = 0;
+
+      const startBRes = await fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: "22222222-2222-4222-8222-222222222222",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      });
+      expect(startBRes.status).toBe(200);
+      const shareB = (await startBRes.json()) as ActiveShareSummary;
+      expect(existsSync(hostMetaPath)).toBe(true);
+
+      let closeErr: unknown;
+      try {
+        await launcher.close();
+      } catch (err) {
+        closeErr = err;
+      }
+      expect(closeErr).toBeInstanceOf(TunnelTerminationError);
+      expect(((closeErr as Error).cause as NodeJS.ErrnoException)?.code).toBe("EPERM");
+      expect(transportCloseCalls).toBe(1);
+      expect(shareStoppedNotifications).toBe(0);
+      expect(launcher.getPendingTransportTeardownCount()).toBe(1);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      await expect(fetch(`${shareB.localUrl}/api/info`)).rejects.toThrow();
+
+      // Retry launcher.close() once teardown can succeed -> resolves cleanly and invokes close() again.
+      failCloseNext = false;
+      await expect(launcher.close()).resolves.toBeUndefined();
+      expect(transportCloseCalls).toBe(2);
+      expect(shareStoppedNotifications).toBe(1);
+      expect(launcher.getPendingTransportTeardownCount()).toBe(0);
+    } finally {
+      failCloseNext = false;
+      await launcher.close().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
