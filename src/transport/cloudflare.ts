@@ -16,7 +16,16 @@ import { dirname, join, resolve } from "node:path";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.trycloudflare\.com/gi;
-const CF_URL_PREFIX_CHAR_RE = /[a-z0-9+.-]/i;
+/**
+ * Explicit allowlist of left-boundary characters that may precede a standalone Quick Tunnel URL:
+ * whitespace, quotes/backtick, pipe, opening brackets/braces/parens/angle, or control chars.
+ * Explicitly excludes `=`, `/`, `&`, `?`, `:`, `@`, and URL-unreserved chars so embedded URLs
+ * like `?next=https://fake.trycloudflare.com` or `https://proxy.test/https://fake.trycloudflare.com`
+ * can never match.
+ */
+const CF_LEFT_DELIMITER_RE = /[\s"'`|<(\[{\x00-\x1f\x7f]/;
+const CF_ANSI_CSI_SUFFIX_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]$/;
+const CF_PRIOR_PREFIX_CHARS = 32;
 const CF_HARD_DELIMITER_RE =
   /^(?:[\s"'`<>\{\}|\/?#\x00-\x1f\x7f]|[.!?:,;)\]]+(?=[\s"'`<>\{\}|\/?#\x00-\x1f\x7f]))/;
 const CF_TRAILING_SOFT_PUNCT_RE = /^[.!?:,;)\]]+$/;
@@ -182,7 +191,28 @@ export async function ensureCloudflaredBinary(options: {
   return dest;
 }
 
-function scanTryCloudflareUrl(text: string): {
+function hasValidTryCloudflareLeftBoundary(
+  text: string,
+  matchIndex: number,
+  priorPrefix: string,
+): boolean {
+  if (matchIndex === 0 && priorPrefix.length === 0) {
+    return true;
+  }
+  const before =
+    matchIndex >= CF_PRIOR_PREFIX_CHARS
+      ? text.slice(matchIndex - CF_PRIOR_PREFIX_CHARS, matchIndex)
+      : (priorPrefix + text.slice(0, matchIndex)).slice(-CF_PRIOR_PREFIX_CHARS);
+  if (before.length === 0) {
+    return true;
+  }
+  return CF_LEFT_DELIMITER_RE.test(before[before.length - 1]!) || CF_ANSI_CSI_SUFFIX_RE.test(before);
+}
+
+function scanTryCloudflareUrl(
+  text: string,
+  priorPrefix = "",
+): {
   delimited?: string;
   pendingAtEnd?: string;
 } {
@@ -190,7 +220,7 @@ function scanTryCloudflareUrl(text: string): {
   let pendingAtEnd: string | undefined;
   for (const m of text.matchAll(TRY_CLOUDFLARE_URL_RE)) {
     if (!m[0] || m.index === undefined) continue;
-    if (m.index > 0 && CF_URL_PREFIX_CHAR_RE.test(text[m.index - 1]!)) continue;
+    if (!hasValidTryCloudflareLeftBoundary(text, m.index, priorPrefix)) continue;
     const candidate = m[0];
     const trailing = text.slice(m.index + candidate.length);
     if (CF_HARD_DELIMITER_RE.test(trailing)) {
@@ -455,6 +485,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
         if (!stream) return;
         let streamLogs = "";
+        let priorPrefix = "";
         let pendingUrl: string | undefined;
 
         const onChunk = (chunk: Buffer | string) => {
@@ -462,10 +493,17 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
           capturedLogs = (capturedLogs + text).slice(-MAX_LOG_CHARS);
           // Search each stream independently (never concatenate stdout with stderr) and require
-          // a complete, delimited hostname before resolving.
+          // a standalone, delimited hostname before resolving.
           const searchText = streamLogs + text;
-          streamLogs = searchText.slice(-MAX_LOG_CHARS);
-          const { delimited, pendingAtEnd } = scanTryCloudflareUrl(searchText);
+          const activePriorPrefix = priorPrefix;
+          if (searchText.length > MAX_LOG_CHARS) {
+            const cutIndex = searchText.length - MAX_LOG_CHARS;
+            priorPrefix = (priorPrefix + searchText.slice(0, cutIndex)).slice(-CF_PRIOR_PREFIX_CHARS);
+            streamLogs = searchText.slice(cutIndex);
+          } else {
+            streamLogs = searchText;
+          }
+          const { delimited, pendingAtEnd } = scanTryCloudflareUrl(searchText, activePriorPrefix);
           if (delimited) {
             finish(null, delimited);
             return;

@@ -1,5 +1,5 @@
 import type { AdmissionMode, StreamLifecycleState } from "../core/model.ts";
-import { appendUrlPath } from "../core/url.ts";
+import { appendUrlPath, normalizeBaseUrl, quotePosixShellArg } from "../core/url.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 
 export interface DiscordShareMessageOptions {
@@ -22,8 +22,10 @@ const MAX_DISCORD_GOAL_CHARS = 100;
 const MAX_OG_TITLE_CHARS = 80;
 const MAX_OG_DESCRIPTION_CHARS = 160;
 
-function normalizeBaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "");
+const SAFE_UNQUOTED_URL_ARG_RE = /^[A-Za-z0-9_.:/@+-]+$/;
+
+function formatShellUrlArg(url: string): string {
+  return SAFE_UNQUOTED_URL_ARG_RE.test(url) ? url : quotePosixShellArg(url);
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -69,7 +71,7 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
     return [
       "**peekfeed** — ライブ共有（Read-Only・手動ノック）",
       `閲覧 / ノック: ${cleanShareUrl}`,
-      `MCP接続: \`bun run src/cli.ts mcp ${cleanShareUrl}\``,
+      `MCP接続: \`bun run src/cli.ts mcp ${formatShellUrlArg(cleanShareUrl)}\``,
     ].join("\n");
   }
 

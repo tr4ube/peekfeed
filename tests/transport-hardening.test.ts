@@ -17,11 +17,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn as realSpawn, type ChildProcess, type spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { cleanupShareResources, createShutdownHandler } from "../src/cli.ts";
+import { cleanupShareResources, createSafeShutdownTrigger, createShutdownHandler } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
-import { appendUrlPath } from "../src/core/url.ts";
+import { appendUrlPath, normalizeBaseUrl, quotePosixShellArg } from "../src/core/url.ts";
+import { RemoteHttpStreamClient } from "../src/mcp/server.ts";
 import { handleHostControlRoute, PeekfeedSidecarServer } from "../src/server/http.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
+import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
   CloudflareTunnelAdapter,
   CommandTunnelAdapter,
@@ -1220,16 +1222,17 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
     async () => {
       const repoRoot = resolve(import.meta.dir, "..");
       const cliPath = resolve(repoRoot, "src", "cli.ts");
-      const realHostMetaPath = join(repoRoot, ".peekfeed", "host.json");
-      const realHostMetaBefore = existsSync(realHostMetaPath)
-        ? readFileSync(realHostMetaPath, "utf8")
-        : null;
 
       const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-cli-query-url-"));
       const fakeHome = join(tempRoot, "home");
       const fakeWorkspace = join(tempRoot, "workspace");
+      const outsideCwd = join(tempRoot, "outside-cwd");
+      const outsideMetaPath = join(outsideCwd, ".peekfeed", "host.json");
+      const outsideSentinel = JSON.stringify({ sentinel: "synthetic-outside-workspace-untouched" });
       mkdirSync(fakeHome, { recursive: true });
       mkdirSync(fakeWorkspace, { recursive: true });
+      mkdirSync(join(outsideCwd, ".peekfeed"), { recursive: true });
+      writeFileSync(outsideMetaPath, outsideSentinel, "utf8");
       writeFileSync(
         join(fakeWorkspace, ".env"),
         "SYNTHETIC_TEST_TOKEN=synthetic-isolated-secret-value-9999\n",
@@ -1249,8 +1252,8 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
             expectedContextUrl: "https://demo.example.test/context.md?mode=live",
           },
           {
-            tunnelUrl: "https://demo.example.test:8443/prefix?mode=live",
-            expectedContextUrl: "https://demo.example.test:8443/prefix/context.md?mode=live",
+            tunnelUrl: "https://demo.example.test:8443/prefix?route=blue&region=jp",
+            expectedContextUrl: "https://demo.example.test:8443/prefix/context.md?route=blue&region=jp",
           },
         ];
 
@@ -1271,7 +1274,7 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
               `printf '${tunnelUrl}\\n'; sleep 30`,
             ],
             {
-              cwd: fakeWorkspace,
+              cwd: outsideCwd,
               env: cleanEnv,
               stdio: ["ignore", "pipe", "pipe"],
             },
@@ -1306,6 +1309,8 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
               contextUrl: string;
               discordShareText: string;
               guestAgentPrompt: string;
+              mcpCommand: string;
+              watchCommand: string;
               envLiteralsArmed: number;
             };
             expect(payload.shareUrl).toBe(tunnelUrl);
@@ -1313,13 +1318,12 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
             expect(payload.guestAgentPrompt).toContain(expectedContextUrl);
             expect(payload.discordShareText).toContain(expectedContextUrl);
             expect(payload.contextUrl).not.toContain("?mode=live/context.md");
+            expect(payload.mcpCommand).toBe(`bun run src/cli.ts mcp ${quotePosixShellArg(tunnelUrl)}`);
+            expect(payload.watchCommand).toBe(`bun run src/cli.ts watch ${quotePosixShellArg(tunnelUrl)} --json`);
             expect(payload.envLiteralsArmed).toBe(1);
-            // Metadata was written in the isolated synthetic workspace, never in the real repo root.
+            // Metadata was written in the isolated synthetic workspace, leaving the outside synthetic directory untouched.
             expect(existsSync(join(fakeWorkspace, ".peekfeed", "host.json"))).toBe(true);
-            const realHostMetaDuring = existsSync(realHostMetaPath)
-              ? readFileSync(realHostMetaPath, "utf8")
-              : null;
-            expect(realHostMetaDuring).toBe(realHostMetaBefore);
+            expect(readFileSync(outsideMetaPath, "utf8")).toBe(outsideSentinel);
           } finally {
             proc.kill("SIGTERM");
             await new Promise<void>((resolveExit) => {
@@ -1342,13 +1346,10 @@ describe("URL-safe derived context and endpoint links for direct-query public UR
             });
           }
         }
+        expect(readFileSync(outsideMetaPath, "utf8")).toBe(outsideSentinel);
       } finally {
         rmSync(tempRoot, { recursive: true, force: true });
       }
-      const realHostMetaAfter = existsSync(realHostMetaPath)
-        ? readFileSync(realHostMetaPath, "utf8")
-        : null;
-      expect(realHostMetaAfter).toBe(realHostMetaBefore);
     },
   );
 });
@@ -1903,5 +1904,792 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     expect(adapterStopCalls).toBe(1);
     expect(transportHandle).toBeUndefined();
     expect(successCalls).toBe(1);
+  });
+});
+
+describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF framing, guest routing, query slash, shell quoting)", () => {
+  test("PeekfeedLauncherServer.close() awaits in-flight replacement disposal and in-flight start before resolving, and stays retryable on failure", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-launcher-inflight-"));
+    try {
+      const bootstrapLauncher = async (launcher: PeekfeedLauncherServer) => {
+        const started = await launcher.start();
+        const origin = started.localUrl;
+        const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        });
+        expect(bootRes.status).toBe(200);
+        const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+        return { origin, sessionBearer };
+      };
+
+      const startOnlineShare = (origin: string, bearer: string, id: string) =>
+        fetch(`${origin}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            Authorization: `Bearer ${bearer}`,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            clientRequestId: id,
+            target: { kind: "demo" },
+            online: true,
+          }),
+        });
+
+      // Ordering 1: close() called while background replacement disposal of share A is still in-flight
+      // (both delayed success and delayed failure + retry).
+      let streamCount1 = 0;
+      let latestStreamId1 = "";
+      let aCloseStarted = false;
+      let aCloseCalls = 0;
+      let releaseAClose!: (fail: boolean) => void;
+      const aCloseGate = () =>
+        new Promise<void>((resolveClose, rejectClose) => {
+          releaseAClose = (fail: boolean) => {
+            if (fail) rejectClose(new Error("delayed replacement disposal failed"));
+            else resolveClose();
+          };
+        });
+
+      const launcher1 = new PeekfeedLauncherServer({
+        workspaceDir: tempDir,
+        port: 0,
+        disableControlFile: true,
+        consentConfigDir: join(tempDir, "consent-1"),
+        renderHtml: () => "<html></html>",
+        tunnelFactory: async ({ streamId }) => {
+          streamCount1 += 1;
+          latestStreamId1 = streamId;
+          const idx = streamCount1;
+          return {
+            mode: "local_tunnel",
+            publicUrl: `https://replace-${idx}.example.test`,
+            close: async () => {
+              if (idx === 1) {
+                aCloseCalls += 1;
+                aCloseStarted = true;
+                if (aCloseCalls === 1) {
+                  await aCloseGate();
+                }
+              }
+            },
+          };
+        },
+        publicInfoFetcher: async () =>
+          new Response(JSON.stringify({ streamId: latestStreamId1 }), { status: 200 }),
+      });
+
+      const { origin: origin1, sessionBearer: bearer1 } = await bootstrapLauncher(launcher1);
+      expect((await startOnlineShare(origin1, bearer1, "aaaaaaaa-1111-4111-8111-111111111111")).status).toBe(200);
+      // Replace share 1 with share 2 -> share 1 disposal starts in background and blocks on aCloseGate.
+      expect((await startOnlineShare(origin1, bearer1, "aaaaaaaa-2222-4222-8222-222222222222")).status).toBe(200);
+      expect(aCloseStarted).toBe(true);
+
+      let close1Settled = false;
+      const close1Promise = launcher1.close().then(
+        () => {
+          close1Settled = true;
+          return "resolved" as const;
+        },
+        (err) => {
+          close1Settled = true;
+          return err as Error;
+        },
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      // close() MUST NOT resolve while share A's replacement disposal is still in flight!
+      expect(close1Settled).toBe(false);
+
+      // Fail share A's first disposal -> close() MUST reject (never cache success) and remain retryable.
+      releaseAClose(true);
+      const close1Outcome = await close1Promise;
+      expect(close1Outcome).toBeInstanceOf(Error);
+      expect((close1Outcome as Error).message).toContain("delayed replacement disposal failed");
+      expect(aCloseCalls).toBe(1);
+
+      // Retry launcher1.close() -> retries share A's disposal (now succeeds) and resolves cleanly.
+      await launcher1.close();
+      expect(aCloseCalls).toBe(2);
+
+      // Ordering 2: close() called while inFlightStart is still awaiting tunnelFactory,
+      // and newly created tunnel's close() is itself delayed and fails once before succeeding on retry.
+      let releaseTunnelFactory!: () => void;
+      let tunnelFactoryEntered!: () => void;
+      const tunnelFactoryEnteredPromise = new Promise<void>((r) => {
+        tunnelFactoryEntered = r;
+      });
+      let inFlightTransportCloseCalls = 0;
+      let inFlightTransportCloseStarted!: () => void;
+      const inFlightTransportCloseStartedPromise = new Promise<void>((r) => {
+        inFlightTransportCloseStarted = r;
+      });
+      let releaseInFlightTransportClose!: (fail: boolean) => void;
+
+      const launcher2 = new PeekfeedLauncherServer({
+        workspaceDir: tempDir,
+        port: 0,
+        disableControlFile: true,
+        consentConfigDir: join(tempDir, "consent-2"),
+        renderHtml: () => "<html></html>",
+        tunnelFactory: async () => {
+          tunnelFactoryEntered();
+          await new Promise<void>((r) => {
+            releaseTunnelFactory = r;
+          });
+          return {
+            mode: "local_tunnel",
+            publicUrl: "https://inflight-start.example.test",
+            close: async () => {
+              inFlightTransportCloseCalls += 1;
+              if (inFlightTransportCloseCalls === 1) {
+                inFlightTransportCloseStarted();
+                await new Promise<void>((resolveClose, rejectClose) => {
+                  releaseInFlightTransportClose = (fail: boolean) => {
+                    if (fail) rejectClose(new Error("aborted start transport close failed"));
+                    else resolveClose();
+                  };
+                });
+              }
+            },
+          };
+        },
+        publicInfoFetcher: async () => new Response(JSON.stringify({ streamId: "unused" }), { status: 200 }),
+      });
+
+      const { origin: origin2, sessionBearer: bearer2 } = await bootstrapLauncher(launcher2);
+      const inFlightReq = startOnlineShare(
+        origin2,
+        bearer2,
+        "bbbbbbbb-1111-4111-8111-111111111111",
+      ).catch(() => null);
+      await tunnelFactoryEnteredPromise;
+
+      let close2Settled = false;
+      const close2Promise = launcher2.close().then(
+        () => {
+          close2Settled = true;
+          return "resolved" as const;
+        },
+        (err) => {
+          close2Settled = true;
+          return err as Error;
+        },
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      // close() MUST NOT resolve while inFlightStart is still awaiting tunnelFactory!
+      expect(close2Settled).toBe(false);
+
+      // Now tunnelFactory resolves -> prepareAndCommitStart sees closeRequested and disposes the tunnel.
+      releaseTunnelFactory();
+      await inFlightTransportCloseStartedPromise;
+      await new Promise((r) => setTimeout(r, 20));
+      // close() MUST STILL NOT resolve while the aborted start's transport is closing!
+      expect(close2Settled).toBe(false);
+
+      // First transport.close() fails -> close() MUST reject (not cache success).
+      releaseInFlightTransportClose(true);
+      const close2Outcome = await close2Promise;
+      await inFlightReq;
+      expect(close2Outcome).toBeInstanceOf(Error);
+      expect((close2Outcome as Error).message).toContain("aborted start transport close failed");
+      expect(inFlightTransportCloseCalls).toBe(1);
+
+      // Retry launcher2.close() -> retries pending disposal of aborted start and succeeds.
+      await launcher2.close();
+      expect(inFlightTransportCloseCalls).toBe(2);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POSIX CommandTunnelAdapter teardown treats EPERM as failure (never as terminated) and allows retry", async () => {
+    const makeErrno = (code: string, msg: string) => {
+      const err = new Error(msg) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // Case A: EPERM on SIGTERM -> close() rejects, retry succeeds once group reports ESRCH.
+    let termAttempts = 0;
+    const fakeA = createControlledFakeChild({ pid: 9011 });
+    const adapterA = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fakeA.stdout.write("https://eperm-a.example.test\n"));
+        return fakeA.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 50,
+        killWaitMs: 50,
+        processKill: (_pgid, sig) => {
+          if (sig === "SIGTERM") {
+            termAttempts += 1;
+            if (termAttempts === 1) {
+              throw makeErrno("EPERM", "kill EPERM on SIGTERM");
+            }
+            throw makeErrno("ESRCH", "No such process");
+          }
+          throw makeErrno("ESRCH", "No such process");
+        },
+      },
+    });
+    const handleA = await adapterA.start({ localPort: 4173, streamId: "s-eperm-a" });
+    await expect(handleA.close()).rejects.toThrow(/EPERM/);
+    expect(termAttempts).toBe(1);
+    await handleA.close();
+    expect(termAttempts).toBe(2);
+
+    // Case B: SIGTERM succeeds, signal 0 probe throws EPERM -> waitForGroupGone rejects, retry succeeds on ESRCH.
+    let probeCalls = 0;
+    const fakeB = createControlledFakeChild({ pid: 9012 });
+    const adapterB = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fakeB.stdout.write("https://eperm-b.example.test\n"));
+        return fakeB.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 50,
+        killWaitMs: 50,
+        processKill: (_pgid, sig) => {
+          if (sig === 0) {
+            probeCalls += 1;
+            if (probeCalls === 1) {
+              throw makeErrno("EPERM", "kill EPERM on probe");
+            }
+            throw makeErrno("ESRCH", "No such process");
+          }
+        },
+      },
+    });
+    const handleB = await adapterB.start({ localPort: 4173, streamId: "s-eperm-b" });
+    await expect(handleB.close()).rejects.toThrow(/EPERM/);
+    expect(probeCalls).toBe(1);
+    await handleB.close();
+    expect(probeCalls).toBe(2);
+
+    // Case C: Early leader exit gets EPERM on exit probe -> must NOT mark groupGone=true; close() still fails with EPERM.
+    let exitProbeCalls = 0;
+    let closeKillCalls = 0;
+    const fakeC = createControlledFakeChild({ pid: 9013 });
+    const adapterC = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fakeC.stdout.write("https://eperm-c.example.test\n"));
+        return fakeC.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 50,
+        killWaitMs: 50,
+        processKill: (_pgid, sig) => {
+          if (sig === 0 && closeKillCalls === 0) {
+            exitProbeCalls += 1;
+            throw makeErrno("EPERM", "exit probe EPERM");
+          }
+          closeKillCalls += 1;
+          if (closeKillCalls === 1) {
+            throw makeErrno("EPERM", "close EPERM");
+          }
+          throw makeErrno("ESRCH", "No such process");
+        },
+      },
+    });
+    const handleC = await adapterC.start({ localPort: 4173, streamId: "s-eperm-c" });
+    fakeC.emitExit(0, null);
+    expect(exitProbeCalls).toBe(1);
+    await expect(handleC.close()).rejects.toThrow(/close EPERM/);
+    await handleC.close();
+    expect(closeKillCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("TUI stop action via createSafeShutdownTrigger prevents unhandledRejection and preserves retry path", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const session = new SharedStreamSession({
+        id: "s-tui-stop",
+        title: "TUI stop test",
+        admissionMode: "auto",
+        disclosure: { level: "all" },
+      });
+      let cleanupCalls = 0;
+      let successCalls = 0;
+      const failures: string[] = [];
+
+      const shutdown = createShutdownHandler({
+        cleanup: async () => {
+          cleanupCalls += 1;
+          if (cleanupCalls === 1) {
+            throw new Error("synthetic TUI teardown failure");
+          }
+        },
+        onSuccess: () => {
+          successCalls += 1;
+        },
+        onFailure: (err) => {
+          failures.push(err.message);
+        },
+      });
+      const triggerShutdown = createSafeShutdownTrigger(shutdown);
+
+      const tui = new HostTerminalTui({
+        session,
+        shareUrl: "https://tui-stop.example.test",
+        hostUiUrl: "http://127.0.0.1:4173/host#token=synthetic",
+        onStop: triggerShutdown,
+        copyToClipboard: () => true,
+      });
+
+      // Simulate pressing 'q' directly through HostTerminalTui.handleKey (same path as stdin 'data').
+      await (tui as unknown as { handleKey(chunk: string): Promise<void> }).handleKey("q");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(cleanupCalls).toBe(1);
+      expect(failures).toEqual(["synthetic TUI teardown failure"]);
+      expect(successCalls).toBe(0);
+      expect(unhandled).toEqual([]);
+
+      // Retry via Ctrl-C ('\x03') succeeds because shutdown guard was reset and no unhandledRejection crashed the loop.
+      await (tui as unknown as { handleKey(chunk: string): Promise<void> }).handleKey("\x03");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(cleanupCalls).toBe(2);
+      expect(successCalls).toBe(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("Cloudflare URL detection rejects embedded URLs (=, /) including across chunk truncation boundaries", async () => {
+    expect(
+      extractTryCloudflareUrl("https://other.test/?next=https://fake-eq.trycloudflare.com"),
+    ).toBeUndefined();
+    expect(
+      extractTryCloudflareUrl("https://other.test/https://fake-slash.trycloudflare.com"),
+    ).toBeUndefined();
+    expect(
+      extractTryCloudflareUrl(
+        "ERR redirect=https://fake-diag.trycloudflare.com\nINF | https://real-host-1.trycloudflare.com |",
+      ),
+    ).toBe("https://real-host-1.trycloudflare.com");
+    expect(
+      extractTryCloudflareUrl("\x1b[32mhttps://ansi-color-1.trycloudflare.com\x1b[0m\n"),
+    ).toBe("https://ansi-color-1.trycloudflare.com");
+
+    // Streaming diagnostic-before-announcement test (embedded after '=' and '/').
+    const fakeDiag = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterDiag = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeDiag.stderr.write("WRN proxy probe https://proxy.test/?next=https://fake-1.trycloudflare.com\n");
+          fakeDiag.stderr.write("WRN mirror https://proxy.test/https://fake-2.trycloudflare.com\n");
+        }, 5);
+        setTimeout(() => {
+          fakeDiag.stderr.write("INF |  https://real-after-diag.trycloudflare.com  |\n");
+        }, 25);
+        return fakeDiag.proc;
+      }) as unknown as typeof spawn,
+    });
+    const diagHandle = await adapterDiag.start({ localPort: 4173, streamId: "s-cf-diag" });
+    expect(diagHandle.publicUrl).toBe("https://real-after-diag.trycloudflare.com");
+    await diagHandle.close();
+
+    // Chunk truncation boundary test: chunk 1 places '=' immediately before `https://fake-trunc.trycloudflare.com`
+    // and fills exactly 4000 chars from `https://` onward with soft-punct dots so MAX_LOG_CHARS truncation cuts
+    // right between '=' and 'https://'. Chunk 2 sends '\n' (hard delimiter). Must STILL reject fake-trunc!
+    const fakeTrunc = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const fakeUrl = "https://fake-trunc.trycloudflare.com";
+    const padDots = ".".repeat(4000 - fakeUrl.length);
+    const adapterTrunc = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeTrunc.stderr.write(`diag https://evil.test/?next=${fakeUrl}${padDots}`);
+        }, 5);
+        setTimeout(() => {
+          fakeTrunc.stderr.write("\n");
+        }, 20);
+        setTimeout(() => {
+          fakeTrunc.stderr.write("INF | https://real-after-trunc.trycloudflare.com |\n");
+        }, 40);
+        return fakeTrunc.proc;
+      }) as unknown as typeof spawn,
+    });
+    const truncHandle = await adapterTrunc.start({ localPort: 4173, streamId: "s-cf-trunc" });
+    expect(truncHandle.publicUrl).toBe("https://real-after-trunc.trycloudflare.com");
+    await truncHandle.close();
+  });
+
+  test("Guest viewer runtime routes all fetch and EventSource calls under mounted prefix + query (and quotes shell commands)", async () => {
+    const runGuestHarness = async (opts: {
+      locationHref: string;
+      shareUrl: string;
+      admissionMode: "auto" | "manual";
+      guestToken?: string;
+    }) => {
+      const html = renderGuestUiHtml({ shareUrl: opts.shareUrl });
+      const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+      const scriptBody = scriptMatches[0]?.[1] ?? "";
+      expect(scriptBody.length).toBeGreaterThan(100);
+
+      const makeEl = (id = "") => {
+        const set = new Set<string>();
+        const listeners = new Map<string, Array<(ev?: unknown) => void>>();
+        return {
+          id,
+          className: "",
+          classList: {
+            add: (...cls: string[]) => cls.forEach((c) => set.add(c)),
+            remove: (...cls: string[]) => cls.forEach((c) => set.delete(c)),
+            toggle: (c: string, force?: boolean) => {
+              if (force === undefined) set.has(c) ? set.delete(c) : set.add(c);
+              else if (force) set.add(c);
+              else set.delete(c);
+            },
+            contains: (c: string) => set.has(c),
+          },
+          textContent: "",
+          innerHTML: "",
+          value: "",
+          title: "",
+          disabled: false,
+          dataset: {} as Record<string, string>,
+          style: {} as Record<string, string>,
+          src: "",
+          alt: "",
+          addEventListener: (type: string, fn: (ev?: unknown) => void) => {
+            const arr = listeners.get(type) ?? [];
+            arr.push(fn);
+            listeners.set(type, arr);
+          },
+          querySelectorAll: () => [],
+          appendChild: () => {},
+          getAttribute: () => null,
+        };
+      };
+      const elements = new Map<string, ReturnType<typeof makeEl>>();
+      const getEl = (id: string) => {
+        let el = elements.get(id);
+        if (!el) {
+          el = makeEl(id);
+          elements.set(id, el);
+        }
+        return el;
+      };
+
+      const fetchCalls: string[] = [];
+      const eventSourceUrls: string[] = [];
+      const tokenVal = opts.guestToken ?? "tok-routed-1";
+      let pollCount = 0;
+
+      const fakeFetch = async (url: string) => {
+        fetchCalls.push(url);
+        const parsed = new URL(url, opts.locationHref);
+        if (parsed.pathname.endsWith("/api/info")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              admissionMode: opts.admissionMode,
+              remainingMs: 600_000,
+            }),
+          };
+        }
+        if (parsed.pathname.endsWith("/api/knock")) {
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({
+              guestId: "g-route-1",
+              guestToken: tokenVal,
+              state: opts.admissionMode === "auto" ? "approved" : "pending",
+            }),
+          };
+        }
+        if (parsed.pathname.endsWith("/api/knock/g-route-1/status")) {
+          pollCount += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "approved",
+              streamState: "active",
+            }),
+          };
+        }
+        if (parsed.pathname.endsWith("/api/stream/status")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              admissionMode: opts.admissionMode,
+              remainingMs: 600_000,
+              publisher: { kind: "codex" },
+              title: "Routed Share",
+              currentGoal: "Verify routed guest viewer",
+              disclosure: { level: "activity_plus_chat" },
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (parsed.pathname.endsWith("/api/stream/events")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ events: [], nextCursor: 0 }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+
+      class FakeEventSource {
+        constructor(url: string) {
+          eventSourceUrls.push(url);
+        }
+        addEventListener() {}
+        close() {}
+      }
+
+      const locUrl = new URL(opts.locationHref);
+      const fakeLocation = {
+        href: locUrl.href,
+        origin: locUrl.origin,
+        pathname: locUrl.pathname,
+        search: locUrl.search,
+      };
+      const fakeWin = {
+        location: fakeLocation,
+        scrollY: 0,
+        innerHeight: 900,
+        addEventListener: () => {},
+        scrollTo: () => {},
+      };
+      const fakeDoc = {
+        visibilityState: "visible",
+        body: { dataset: { shareUrl: opts.shareUrl } },
+        documentElement: { scrollHeight: 900 },
+        getElementById: (id: string) => getEl(id),
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        createElement: () => makeEl(),
+      };
+
+      const instrumented = `${scriptBody}
+      return {
+        sendKnock,
+        updateAgentSheet,
+        buildGuestAgentCopyText,
+        setActiveTab: (t) => { activeTab = t; },
+        getBaseUrl: () => baseUrl,
+      };`;
+
+      const api = new Function(
+        "window",
+        "document",
+        "location",
+        "navigator",
+        "fetch",
+        "EventSource",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Element",
+        "HTMLDetailsElement",
+        instrumented,
+      )(
+        fakeWin,
+        fakeDoc,
+        fakeLocation,
+        { clipboard: { writeText: async () => {} } },
+        fakeFetch,
+        FakeEventSource,
+        () => 1,
+        () => {},
+        () => 1,
+        () => {},
+        class {},
+        class {},
+      ) as {
+        sendKnock: (name: string) => Promise<void>;
+        updateAgentSheet: () => void;
+        buildGuestAgentCopyText: () => string;
+        setActiveTab: (t: string) => void;
+        getBaseUrl: () => string;
+      };
+
+      await new Promise((r) => setTimeout(r, 20));
+      return { api, fetchCalls, eventSourceUrls, getEl, getPollCount: () => pollCount };
+    };
+
+    // Case 1: Mounted at https://proxy.example.test/prefix?route=blue (auto admission)
+    const autoRun = await runGuestHarness({
+      locationHref: "https://proxy.example.test/prefix?route=blue",
+      shareUrl: "https://proxy.example.test/prefix?route=blue",
+      admissionMode: "auto",
+      guestToken: "tok-routed-1",
+    });
+    expect(autoRun.fetchCalls).toContain("/prefix/api/info?route=blue");
+    expect(autoRun.fetchCalls).toContain("/prefix/api/knock?route=blue");
+    expect(autoRun.fetchCalls).toContain("/prefix/api/stream/status?route=blue");
+    expect(autoRun.fetchCalls).toContain("/prefix/api/stream/events?route=blue&afterSeq=0&limit=500");
+    expect(autoRun.eventSourceUrls).toEqual(["/prefix/api/stream/sse?route=blue&token=tok-routed-1"]);
+
+    // Case 2: Mounted at /prefix/live?route=blue&token=stale&afterSeq=99 (manual knock -> approval poll -> live)
+    // Verifies /live leaf stripping AND endpoint query param precedence over colliding base routing params!
+    const manualRun = await runGuestHarness({
+      locationHref: "https://proxy.example.test/prefix/live?route=blue&token=stale&afterSeq=99",
+      shareUrl: "https://demo.example.test/share?route=blue&region=jp",
+      admissionMode: "manual",
+      guestToken: "tok'special&1",
+    });
+    await manualRun.api.sendKnock("Alice");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(manualRun.fetchCalls).toContain("/prefix/api/knock?route=blue&token=stale&afterSeq=99");
+    expect(manualRun.fetchCalls).toContain(
+      "/prefix/api/knock/g-route-1/status?route=blue&token=stale&afterSeq=99",
+    );
+    expect(manualRun.fetchCalls).toContain(
+      "/prefix/api/stream/events?route=blue&token=stale&afterSeq=0&limit=500",
+    );
+    expect(manualRun.eventSourceUrls).toEqual([
+      "/prefix/api/stream/sse?route=blue&afterSeq=99&token=tok%27special%261",
+    ]);
+
+    // Case 3: Generated shell commands in Guest UI POSIX single-quote multi-param URLs and tokens.
+    expect(manualRun.api.buildGuestAgentCopyText()).toBe(
+      "bun run src/cli.ts mcp 'https://demo.example.test/share?route=blue&region=jp'",
+    );
+    manualRun.api.setActiveTab("claude");
+    manualRun.api.updateAgentSheet();
+    expect(manualRun.getEl("mcp-cmd-text").textContent).toBe(
+      "claude mcp add peekfeed -- bun run src/cli.ts mcp 'https://demo.example.test/share?route=blue&region=jp' --token 'tok'\\''special&1'",
+    );
+    manualRun.api.setActiveTab("codex");
+    manualRun.api.updateAgentSheet();
+    expect(manualRun.getEl("mcp-cmd-text").textContent).toBe(
+      "codex mcp add peekfeed -- bun run src/cli.ts mcp 'https://demo.example.test/share?route=blue&region=jp' --token 'tok'\\''special&1'",
+    );
+    manualRun.api.setActiveTab("cli");
+    manualRun.api.updateAgentSheet();
+    expect(manualRun.getEl("mcp-cmd-text").textContent).toBe(
+      "bun run src/cli.ts watch 'https://demo.example.test/share?route=blue&region=jp' --json",
+    );
+  });
+
+  test("URL normalization preserves trailing slashes in query parameter values across url.ts, command.ts, http.ts, mcp/server.ts, discord.ts, and ui.ts", async () => {
+    const querySlashUrl = "https://demo.example.test?route=team/";
+    const prefixedQuerySlashUrl = "https://demo.example.test/prefix/?route=team/";
+
+    // 1. normalizeBaseUrl & appendUrlPath
+    expect(normalizeBaseUrl(querySlashUrl)).toBe("https://demo.example.test?route=team/");
+    expect(normalizeBaseUrl(prefixedQuerySlashUrl)).toBe("https://demo.example.test/prefix?route=team/");
+    expect(normalizeBaseUrl("https://demo.example.test/prefix///")).toBe("https://demo.example.test/prefix");
+    expect(appendUrlPath(querySlashUrl, "/context.md")).toBe("https://demo.example.test/context.md?route=team/");
+    expect(appendUrlPath(prefixedQuerySlashUrl, "/context.md")).toBe(
+      "https://demo.example.test/prefix/context.md?route=team/",
+    );
+
+    // 2. CommandTunnelAdapter
+    const fakeCmd = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const cmdAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeCmd.stdout.write(`Ready at ${querySlashUrl}\n`), 5);
+        return fakeCmd.proc;
+      }) as unknown as typeof spawn,
+    });
+    const cmdHandle = await cmdAdapter.start({ localPort: 4173, streamId: "s-qslash" });
+    expect(cmdHandle.publicUrl).toBe(querySlashUrl);
+    await cmdHandle.close();
+
+    // 3. PeekfeedSidecarServer (constructor & setPublicBaseUrl)
+    const session = new SharedStreamSession({
+      id: "s-http-qslash",
+      title: "Query slash test",
+      admissionMode: "auto",
+      disclosure: { level: "all" },
+    });
+    const sidecar = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      hostToken: "test-host-token-qslash",
+      publicBaseUrl: prefixedQuerySlashUrl,
+    });
+    expect(sidecar.shareUrl).toBe("https://demo.example.test/prefix?route=team/");
+    sidecar.setPublicBaseUrl(querySlashUrl);
+    expect(sidecar.shareUrl).toBe(querySlashUrl);
+
+    // 4. RemoteHttpStreamClient (src/mcp/server.ts)
+    const requestedUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requestedUrls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          streamId: "s-http-qslash",
+          state: "active",
+          admissionMode: "auto",
+          disclosure: { level: "all", includeRawStdout: false },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+    try {
+      const client = new RemoteHttpStreamClient(querySlashUrl, "tok-qslash");
+      await client.getStatus();
+      expect(requestedUrls).toEqual(["https://demo.example.test/api/stream/status?route=team/"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 5. Discord message & Guest UI baseUrl normalization
+    const discordAuto = formatDiscordShareMessage({
+      shareUrl: querySlashUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(discordAuto).toContain("https://demo.example.test?route=team/");
+    expect(discordAuto).toContain("https://demo.example.test/context.md?route=team/");
+
+    const discordManualMulti = formatDiscordShareMessage({
+      shareUrl: "https://demo.example.test/share?route=blue&region=jp",
+      admissionMode: "manual",
+      state: "active",
+    });
+    expect(discordManualMulti).toContain(
+      "`bun run src/cli.ts mcp 'https://demo.example.test/share?route=blue&region=jp'`",
+    );
+
+    // 6. quotePosixShellArg
+    expect(quotePosixShellArg("https://demo.example.test/share?route=blue&region=jp")).toBe(
+      "'https://demo.example.test/share?route=blue&region=jp'",
+    );
+    expect(quotePosixShellArg("https://demo.example.test/share?team=o'reilly&route=blue")).toBe(
+      "'https://demo.example.test/share?team=o'\\''reilly&route=blue'",
+    );
   });
 });

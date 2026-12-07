@@ -15,7 +15,7 @@ import {
   type RawAgentEvent,
 } from "../core/model.ts";
 import { AccessDeniedError, isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
-import { appendUrlPath } from "../core/url.ts";
+import { appendUrlPath, normalizeBaseUrl, quotePosixShellArg } from "../core/url.ts";
 import {
   handleMcpJsonRpcRequest,
   LocalGuestStreamClient,
@@ -578,7 +578,7 @@ export class PeekfeedSidecarServer {
     this.restrictHostAdminToLocal = options.restrictHostAdminToLocal ?? true;
     this.t3ThreadId = options.t3ThreadId;
     this.hostToken = options.hostToken ?? randomBytes(24).toString("hex");
-    this.publicBaseUrl = options.publicBaseUrl;
+    this.publicBaseUrl = options.publicBaseUrl ? normalizeBaseUrl(options.publicBaseUrl) : undefined;
     this.listenerMode = options.listenerMode ?? "combined";
     this.guestSidecar = options.guestSidecar;
   }
@@ -601,7 +601,7 @@ export class PeekfeedSidecarServer {
   }
 
   setPublicBaseUrl(url: string): void {
-    this.publicBaseUrl = url.replace(/\/+$/, "");
+    this.publicBaseUrl = normalizeBaseUrl(url);
   }
 
   async start(): Promise<{ port: number; localUrl: string; hostUiUrl: string }> {
@@ -1057,7 +1057,7 @@ export class PeekfeedSidecarServer {
         sendText(
           res,
           403,
-          `This peekfeed session requires host knock approval.\nOpen ${this.shareUrl} or connect via: peekfeed mcp ${this.shareUrl}\n`,
+          `This peekfeed session requires host knock approval.\nOpen ${this.shareUrl} or connect via: peekfeed mcp ${quotePosixShellArg(this.shareUrl)}\n`,
           "text/plain; charset=utf-8",
         );
         return;

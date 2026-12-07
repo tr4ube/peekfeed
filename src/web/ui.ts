@@ -2897,7 +2897,24 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
   <script>
 ${BROWSER_MARKDOWN_SCRIPT}
 ${SHARED_VIEWER_JS}
-    const baseUrl = (document.body.dataset.shareUrl || location.origin).replace(/\\/+$/, "");
+    function normalizeBaseUrl(urlStr) {
+      const trimmed = String(urlStr || "").trim();
+      try {
+        const u = new URL(trimmed);
+        if (u.protocol !== "http:" && u.protocol !== "https:") {
+          return trimmed.replace(/\\/+$/, "");
+        }
+        return u.origin + u.pathname.replace(/\\/+$/, "") + u.search + u.hash;
+      } catch {
+        return trimmed.replace(/\\/+$/, "");
+      }
+    }
+
+    function quoteShellArg(val) {
+      return "'" + String(val).replace(/'/g, "'\\\\''") + "'";
+    }
+
+    const baseUrl = normalizeBaseUrl(document.body.dataset.shareUrl || location.origin);
     let guestId = null;
     let guestToken = null;
     let admissionMode = "manual";
@@ -3121,12 +3138,44 @@ ${SHARED_VIEWER_JS}
       }
     }
 
+    function resolveGuestApiBaseUrl() {
+      const loc = (typeof window !== "undefined" && window.location)
+        || (typeof location !== "undefined" ? location : null);
+      const locHref =
+        (loc && (loc.href || (loc.origin ? loc.origin + (loc.pathname || "/") + (loc.search || "") : ""))) ||
+        baseUrl;
+      try {
+        const u = new URL(locHref);
+        let p = u.pathname.replace(/\\/+$/, "");
+        if (p === "/guest" || p.endsWith("/guest")) {
+          p = p.slice(0, -"/guest".length);
+        } else if (p === "/live" || p.endsWith("/live")) {
+          p = p.slice(0, -"/live".length);
+        }
+        u.pathname = p || "/";
+        u.hash = "";
+        return u.toString();
+      } catch {
+        return normalizeBaseUrl(locHref);
+      }
+    }
+
+    function buildGuestApiUrl(endpointPath, extraQuery) {
+      const full = appendSharePath(resolveGuestApiBaseUrl(), endpointPath, extraQuery);
+      try {
+        const u = new URL(full);
+        return u.pathname + u.search;
+      } catch {
+        return full;
+      }
+    }
+
     function buildGuestAgentCopyText() {
       if (streamState !== "active") return "";
       if (admissionMode === "auto") {
         return "この共有セッションを読んで今の作業状況を教えて: " + appendSharePath(baseUrl, "/context.md");
       }
-      return "bun run src/cli.ts mcp " + baseUrl;
+      return "bun run src/cli.ts mcp " + quoteShellArg(baseUrl);
     }
 
     function updateAgentSheet() {
@@ -3137,12 +3186,13 @@ ${SHARED_VIEWER_JS}
         "この共有セッションを読んで今の作業状況を教えて: " + ctxUrl;
       document.getElementById("qr-url").textContent = baseUrl;
 
-      const tokenFlag = guestToken ? " --token " + guestToken : "";
+      const quotedBaseUrl = quoteShellArg(baseUrl);
+      const tokenFlag = guestToken ? " --token " + quoteShellArg(guestToken) : "";
       const cmds = {
-        claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
-        codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + baseUrl + tokenFlag,
+        claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
+        codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
         cursor: "POST " + appendSharePath(baseUrl, "/mcp") + "\\nAuthorization: Bearer " + (guestToken || "<token>"),
-        cli: "bun run src/cli.ts watch " + baseUrl + " --json"
+        cli: "bun run src/cli.ts watch " + quotedBaseUrl + " --json"
       };
       document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];
       document.querySelectorAll(".mcp-tabs button").forEach((b) => {
@@ -3766,7 +3816,10 @@ ${SHARED_VIEWER_JS}
             if (pageTimeout.signal) fetchOpts.signal = pageTimeout.signal;
             const eventsRes = await pageTimeout.race(
               fetch(
-                "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+                buildGuestApiUrl(
+                  "/api/stream/events",
+                  "afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+                ),
                 fetchOpts,
               ),
             );
@@ -3989,7 +4042,9 @@ ${SHARED_VIEWER_JS}
         try {
           const statusFetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
           if (statusTimeout.signal) statusFetchOpts.signal = statusTimeout.signal;
-          statusRes = await statusTimeout.race(fetch("/api/stream/status", statusFetchOpts));
+          statusRes = await statusTimeout.race(
+            fetch(buildGuestApiUrl("/api/stream/status"), statusFetchOpts),
+          );
           if (activeEpoch !== syncEpoch) return;
           if (statusRes.status === 403) {
             terminalAuthError = true;
@@ -4200,7 +4255,9 @@ ${SHARED_VIEWER_JS}
       try {
         const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
         if (statusTimeout.signal) fetchOpts.signal = statusTimeout.signal;
-        const res = await statusTimeout.race(fetch("/api/stream/status", fetchOpts));
+        const res = await statusTimeout.race(
+          fetch(buildGuestApiUrl("/api/stream/status"), fetchOpts),
+        );
         if (res.status === 403) {
           const { code } = await statusTimeout.race(res.json());
           if (epoch !== syncEpoch || streamState !== "active") return;
@@ -4254,13 +4311,13 @@ ${SHARED_VIEWER_JS}
       const activeEpoch = syncEpoch;
       try {
         const res = await fetch(
-          "/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200" + waitParam,
+          buildGuestApiUrl("/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200" + waitParam),
           { headers: { "Authorization": "Bearer " + guestToken } },
         );
         if (activeEpoch !== syncEpoch) return;
         if (res.status === 403) {
           try {
-            const infoRes = await fetch("/api/info");
+            const infoRes = await fetch(buildGuestApiUrl("/api/info"));
             if (activeEpoch !== syncEpoch) return;
             if (infoRes.ok) {
               const info = await infoRes.json();
@@ -4437,7 +4494,7 @@ ${SHARED_VIEWER_JS}
         const att = ev && ev.payload && ev.payload.attachments ? ev.payload.attachments[Number(parts[1])] : null;
         if (!att || !att.url) return;
         const img = document.createElement("img");
-        img.src = att.url + "?token=" + encodeURIComponent(guestToken || "");
+        img.src = buildGuestApiUrl(att.url, "token=" + encodeURIComponent(guestToken || ""));
         img.alt = String(att.summary || att.name || "");
         img.style.maxWidth = "100%";
         img.style.borderRadius = "10px";
@@ -4474,7 +4531,7 @@ ${SHARED_VIEWER_JS}
     });
 
     async function sendKnock(name) {
-      const res = await fetch("/api/knock", {
+      const res = await fetch(buildGuestApiUrl("/api/knock"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ guestName: name || "Guest", agentName: "Web Viewer" }),
@@ -4500,9 +4557,12 @@ ${SHARED_VIEWER_JS}
     });
 
     async function pollApproval() {
-      const res = await fetch("/api/knock/" + encodeURIComponent(guestId) + "/status", {
-        headers: { "Authorization": "Bearer " + guestToken },
-      });
+      const res = await fetch(
+        buildGuestApiUrl("/api/knock/" + encodeURIComponent(guestId) + "/status"),
+        {
+          headers: { "Authorization": "Bearer " + guestToken },
+        },
+      );
       if (!res.ok) return;
       const st = await res.json();
       if (st.state === "approved") {
@@ -4559,7 +4619,9 @@ ${SHARED_VIEWER_JS}
       }
       if (streamState !== "active" || !guestToken) return;
       sseOpenedAt = Date.now();
-      const es = new EventSource("/api/stream/sse?token=" + encodeURIComponent(guestToken));
+      const es = new EventSource(
+        buildGuestApiUrl("/api/stream/sse", "token=" + encodeURIComponent(guestToken)),
+      );
       activeEventSource = es;
       let sseConnectionRevision = null;
 
@@ -4742,7 +4804,7 @@ ${SHARED_VIEWER_JS}
 
     async function boot() {
       try {
-        const res = await fetch("/api/info");
+        const res = await fetch(buildGuestApiUrl("/api/info"));
         if (res.ok) {
           const info = await res.json();
           admissionMode = info.admissionMode || "manual";

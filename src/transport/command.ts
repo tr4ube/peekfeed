@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { normalizeBaseUrl } from "../core/url.ts";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const GENERIC_HTTPS_URL_RE =
@@ -112,19 +113,38 @@ const POLL_MS = 25;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** Signal the whole POSIX process group led by `pid`. Never throws (ESRCH = already gone). */
-function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+function isErrnoWithCode(err: unknown, code: string): boolean {
+  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === code;
+}
+
+/**
+ * Signal the whole POSIX process group led by `pid`.
+ * Returns `false` ONLY when the kernel reports `ESRCH` (group absent);
+ * rethrows `EPERM` and any other error so teardown never treats unkillable processes as gone.
+ */
+function signalGroup(
+  pid: number,
+  signal: NodeJS.Signals | 0,
+  killFn: (pid: number, signal: NodeJS.Signals | 0) => void = process.kill,
+): boolean {
   try {
-    process.kill(-pid, signal);
+    killFn(-pid, signal);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (isErrnoWithCode(err, "ESRCH")) {
+      return false;
+    }
+    throw err;
   }
 }
 
-async function waitForGroupGone(pid: number, timeoutMs: number): Promise<boolean> {
+async function waitForGroupGone(
+  pid: number,
+  timeoutMs: number,
+  killFn: (pid: number, signal: NodeJS.Signals | 0) => void = process.kill,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (signalGroup(pid, 0)) {
+  while (signalGroup(pid, 0, killFn)) {
     if (Date.now() >= deadline) return false;
     await sleep(POLL_MS);
   }
@@ -144,9 +164,6 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
     });
   });
 }
-
-/** taskkill exit code when the target PID does not exist (already gone). */
-const TASKKILL_NOT_FOUND = 128;
 
 export interface TaskkillResult {
   code: number | null;
@@ -182,6 +199,7 @@ function destroyStdio(child: ChildProcess): void {
 export interface TerminateOptions {
   isWindows?: boolean;
   taskkill?: (pid: number) => Promise<TaskkillResult>;
+  processKill?: (pid: number, signal: NodeJS.Signals | 0) => void;
   termGraceMs?: number;
   killWaitMs?: number;
 }
@@ -194,6 +212,7 @@ export async function terminate(
 ): Promise<void> {
   const isWindows = opts.isWindows ?? IS_WINDOWS;
   const taskkill = opts.taskkill ?? ((p: number) => runTaskkill(p));
+  const processKill = opts.processKill ?? process.kill;
   const termGraceMs = opts.termGraceMs ?? TERM_GRACE_MS;
   const killWaitMs = opts.killWaitMs ?? KILL_WAIT_MS;
   const pid = child.pid;
@@ -215,13 +234,10 @@ export async function terminate(
         }
       } else {
         // Always attempt the tree kill: the leader may have exited while descendants survive.
+        // Only taskkill exit code 0 confirms the entire process tree was terminated;
+        // code 128 ("not found") only proves the shell PID is gone, not any spawned descendants.
         const res = await taskkill(pid);
         if (res.code !== 0) {
-          // Only treat TASKKILL_NOT_FOUND (128) as confirmed gone when the child had already
-          // exited cleanly before teardown was even requested.
-          if (leaderGoneAtStart && child.exitCode === 0 && res.code === TASKKILL_NOT_FOUND) {
-            return;
-          }
           const detail = res.error ? `error: ${res.error.message}` : `exit code ${res.code}`;
           // Re-read leader state: it may have exited while taskkill was running.
           const leaderGone = child.exitCode !== null || !!child.signalCode;
@@ -253,10 +269,10 @@ export async function terminate(
       // shell leader already exited (descendants may outlive it). The only skip is when the
       // group was observed fully gone at leader exit, which avoids signalling a recycled pgid.
       if (!groupKnownGone()) {
-        signalGroup(pid, "SIGTERM");
-        if (!(await waitForGroupGone(pid, termGraceMs))) {
-          signalGroup(pid, "SIGKILL");
-          if (!(await waitForGroupGone(pid, killWaitMs))) {
+        signalGroup(pid, "SIGTERM", processKill);
+        if (!(await waitForGroupGone(pid, termGraceMs, processKill))) {
+          signalGroup(pid, "SIGKILL", processKill);
+          if (!(await waitForGroupGone(pid, killWaitMs, processKill))) {
             throw new Error("Failed to terminate tunnel process group");
           }
         }
@@ -397,8 +413,16 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     // recycled pgid; otherwise close() keeps signalling the group until it is verified gone.
     let groupGone = false;
     const groupKnownGone = () => groupGone;
+    const probeKill = this.options.terminateOptions?.processKill ?? process.kill;
+    const isWin = this.options.terminateOptions?.isWindows ?? IS_WINDOWS;
     child.once("exit", () => {
-      if (!IS_WINDOWS && child.pid !== undefined && !signalGroup(child.pid, 0)) groupGone = true;
+      if (!isWin && child.pid !== undefined) {
+        try {
+          if (!signalGroup(child.pid, 0, probeKill)) groupGone = true;
+        } catch {
+          // EPERM or other probe error: do not mark groupGone so close() still attempts teardown and surfaces errors.
+        }
+      }
     });
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
@@ -455,8 +479,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const boundedRaw = oversized ? m[0].slice(0, MAX_URL_CANDIDATE_CHARS) : m[0];
             const trimmed = trimTrailingUrlPunctuation(boundedRaw);
             if (oversized && trimmed.length === MAX_URL_CANDIDATE_CHARS) continue;
-            const candidate = trimmed.replace(/\/+$/, "");
-            if (!isValidCandidateUrl(candidate)) continue;
+            if (!isValidCandidateUrl(trimmed)) continue;
+            const candidate = normalizeBaseUrl(trimmed);
             const matchEnd = m.index + trimmed.length;
             const trailing = searchText.slice(matchEnd);
             if (URL_DELIMITER_RE.test(trailing)) {

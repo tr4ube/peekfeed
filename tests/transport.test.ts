@@ -329,9 +329,11 @@ describe("terminate() Windows branch (injected taskkill)", () => {
   };
   const win = (taskkill: any) => ({ isWindows: true, taskkill });
 
-  test("leader gone + taskkill not-found (128) resolves", async () => {
+  test("leader gone (exit 0) + taskkill not-found (128) rejects because descendants are unconfirmed", async () => {
     const { child } = fakeChild(true);
-    await terminate(child, () => false, win(async () => ({ code: 128 })));
+    await expect(terminate(child, () => false, win(async () => ({ code: 128 })))).rejects.toThrow(
+      /Failed to confirm tunnel process tree termination \(taskkill exit code 128\)/,
+    );
   });
 
   test("leader gone + other taskkill failure rejects", async () => {

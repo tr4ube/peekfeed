@@ -641,12 +641,15 @@ export class PeekfeedLauncherServer {
     sourceLocation?: string;
     agent?: string;
     cancelledByRevoke: boolean;
+    preparedShare?: RunningShare;
+    disposalError?: Error;
     promise: Promise<ActiveShareSummary>;
   };
   private completedStarts = new Map<string, { fingerprint: string; summary: ActiveShareSummary; at: number }>();
 
-  // Committed active share & shares whose teardown failed and must be retried
+  // Committed active share, actively running disposals, and failed disposals that must be retried
   private active?: RunningShare;
+  private inFlightDisposals = new Map<RunningShare, Promise<void>>();
   private pendingDisposals = new Set<RunningShare>();
 
   constructor(options: LauncherServerOptions) {
@@ -803,9 +806,10 @@ export class PeekfeedLauncherServer {
       srv.close((err) => (err ? fail(err) : done()));
       srv.closeAllConnections();
     });
+    const sharesCleanup = this.drainSharesForShutdown();
     const [serverResult, sharesResult] = await Promise.allSettled([
       closingServer,
-      this.runExclusive(() => this.stopAllSharesForShutdown()),
+      sharesCleanup,
     ]);
     if (serverResult.status === "rejected") {
       errors.push(
@@ -1097,20 +1101,102 @@ export class PeekfeedLauncherServer {
     }
   }
 
-  private async disposeAndTrack(
+  private disposeAndTrack(
     share: RunningShare,
     opts: { removeHostMeta?: boolean; terminateReason?: string },
   ): Promise<void> {
-    try {
-      await disposeShare(share, opts);
-      this.pendingDisposals.delete(share);
-    } catch (err) {
-      this.pendingDisposals.add(share);
-      throw err;
+    const existing = this.inFlightDisposals.get(share);
+    if (existing) {
+      return existing;
+    }
+    const promise = (async () => {
+      try {
+        await disposeShare(share, opts);
+        this.pendingDisposals.delete(share);
+      } catch (err) {
+        this.pendingDisposals.add(share);
+        throw err;
+      } finally {
+        if (this.inFlightDisposals.get(share) === promise) {
+          this.inFlightDisposals.delete(share);
+        }
+      }
+    })();
+    this.inFlightDisposals.set(share, promise);
+    return promise;
+  }
+
+  private async drainSharesForShutdown(): Promise<void> {
+    const shareErrors: Error[] = [];
+    const failedDuringThisShutdown = new Set<RunningShare>();
+
+    // Wait for any in-flight start to either commit (if already inside runExclusive)
+    // or abort and finish disposing its prepared resources.
+    const inFlight = this.inFlightStart;
+    if (inFlight) {
+      await inFlight.promise.catch(() => undefined);
+      if (inFlight.disposalError) {
+        shareErrors.push(inFlight.disposalError);
+        if (inFlight.preparedShare) {
+          failedDuringThisShutdown.add(inFlight.preparedShare);
+        }
+      }
+    }
+
+    await this.runExclusive(async () => {
+      // Wait for every disposal already in flight (e.g. background replacement teardown).
+      while (this.inFlightDisposals.size > 0) {
+        const entries = Array.from(this.inFlightDisposals.entries());
+        const settled = await Promise.allSettled(entries.map(([, p]) => p));
+        for (let i = 0; i < settled.length; i += 1) {
+          const res = settled[i]!;
+          if (res.status === "rejected") {
+            failedDuringThisShutdown.add(entries[i]![0]);
+            shareErrors.push(
+              res.reason instanceof Error ? res.reason : new Error(String(res.reason)),
+            );
+          }
+        }
+      }
+
+      // Dispose active share and retry any previously failed pendingDisposals.
+      try {
+        await this.stopAllSharesForShutdown(failedDuringThisShutdown);
+      } catch (err) {
+        if (err instanceof AggregateError) {
+          for (const e of err.errors) {
+            shareErrors.push(e instanceof Error ? e : new Error(String(e)));
+          }
+        } else {
+          shareErrors.push(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+
+      // Safety drain in case any disposal started while stopping shares.
+      while (this.inFlightDisposals.size > 0) {
+        const entries = Array.from(this.inFlightDisposals.entries());
+        const settled = await Promise.allSettled(entries.map(([, p]) => p));
+        for (let i = 0; i < settled.length; i += 1) {
+          const res = settled[i]!;
+          if (res.status === "rejected") {
+            shareErrors.push(
+              res.reason instanceof Error ? res.reason : new Error(String(res.reason)),
+            );
+          }
+        }
+      }
+    });
+
+    if (shareErrors.length === 1) throw shareErrors[0]!;
+    if (shareErrors.length > 1) {
+      throw new AggregateError(
+        shareErrors,
+        `Failed to stop shares: ${shareErrors.map((e) => e.message).join("; ")}`,
+      );
     }
   }
 
-  private async stopAllSharesForShutdown(): Promise<void> {
+  private async stopAllSharesForShutdown(skipShares: ReadonlySet<RunningShare> = new Set()): Promise<void> {
     const toDispose: Array<{ share: RunningShare; wasActive: boolean }> = [];
     if (this.active) {
       const activeShare = this.active;
@@ -1118,6 +1204,7 @@ export class PeekfeedLauncherServer {
       toDispose.push({ share: activeShare, wasActive: true });
     }
     for (const pending of this.pendingDisposals) {
+      if (skipShares.has(pending)) continue;
       if (!toDispose.some((entry) => entry.share === pending)) {
         toDispose.push({ share: pending, wasActive: false });
       }
@@ -1179,6 +1266,9 @@ export class PeekfeedLauncherServer {
     const fetcher = this.options.publicInfoFetcher ?? fetch;
     const targetUrl = appendUrlPath(publicUrl, "/api/info");
     for (let attempt = 0; attempt < VERIFY_PUBLIC_ATTEMPTS; attempt += 1) {
+      if (this.closeRequested || this.closing) {
+        return false;
+      }
       try {
         const res = await fetcher(targetUrl, {
           method: "GET",
@@ -1208,8 +1298,17 @@ export class PeekfeedLauncherServer {
    */
   private async prepareAndCommitStart(
     request: StartRequest,
-    inFlightMeta: { cancelledByRevoke: boolean; sourceLocation?: string; agent?: string },
+    inFlightMeta: {
+      cancelledByRevoke: boolean;
+      sourceLocation?: string;
+      agent?: string;
+      preparedShare?: RunningShare;
+      disposalError?: Error;
+    },
   ): Promise<ActiveShareSummary> {
+    if (this.closeRequested || this.closing) {
+      throw new HttpError(503, "Launcher is closing");
+    }
     const { target, level, admissionMode, ttlMs, online, shareAll, previewId } = request;
 
     let pinnedCandidate: PinnedCandidate | undefined;
@@ -1460,8 +1559,14 @@ export class PeekfeedLauncherServer {
         ]);
       }
 
+      if (this.closeRequested || this.closing) {
+        throw new HttpError(503, "Launcher is closing");
+      }
       const { port } = await sidecar.start();
       if (online) {
+        if (this.closeRequested || this.closing) {
+          throw new HttpError(503, "Launcher is closing");
+        }
         if (useCustomTunnelFactory) {
           prepared.transport = await this.options.tunnelFactory!({
             localPort: port,
@@ -1481,6 +1586,9 @@ export class PeekfeedLauncherServer {
           });
         }
 
+        if (this.closeRequested || this.closing) {
+          throw new HttpError(503, "Launcher is closing");
+        }
         const verified = await this.verifyPublicInfo(prepared.transport.publicUrl, session.id);
         if (!verified) {
           throw new HttpError(502, "tunnel_unverified", "tunnel_unverified");
@@ -1553,8 +1661,12 @@ export class PeekfeedLauncherServer {
       try {
         await this.disposeAndTrack(prepared, { removeHostMeta: false });
       } catch (disposeErr) {
+        const disposeErrorObj =
+          disposeErr instanceof Error ? disposeErr : new Error(String(disposeErr));
+        inFlightMeta.preparedShare = prepared;
+        inFlightMeta.disposalError = disposeErrorObj;
         const baseMsg = error instanceof Error ? error.message : String(error);
-        const disposeMsg = disposeErr instanceof Error ? disposeErr.message : String(disposeErr);
+        const disposeMsg = disposeErrorObj.message;
         if (error instanceof HttpError) {
           throw new HttpError(500, `${baseMsg}; cleanup failed: ${disposeMsg}`, error.code);
         }
@@ -1974,6 +2086,17 @@ export class PeekfeedLauncherServer {
         const stopMatch = method === "POST" ? pathname.match(/^\/api\/host\/shares\/([^/]+)\/stop$/) : null;
         if (stopMatch) {
           const targetShareId = decodeURIComponent(stopMatch[1]!);
+          const inFlightMatch = Array.from(this.inFlightDisposals.entries()).find(
+            ([s]) => s.shareId === targetShareId,
+          );
+          if (inFlightMatch && this.active?.shareId !== targetShareId) {
+            await inFlightMatch[1];
+            sendJson(res, 200, {
+              shareId: targetShareId,
+              stream: inFlightMatch[0].sidecar.session.getStream(),
+            });
+            return;
+          }
           const pendingMatch = Array.from(this.pendingDisposals).find((s) => s.shareId === targetShareId);
           if (pendingMatch && this.active?.shareId !== targetShareId) {
             await this.runExclusive(async () => {
@@ -2231,8 +2354,14 @@ export class PeekfeedLauncherServer {
       }
 
       if (method === "POST" && pathname === "/api/launcher/start") {
+        if (this.closeRequested || this.closing) {
+          throw new HttpError(503, "Launcher is closing");
+        }
         this.pruneExpiredState();
         const body = await readJsonBody(req);
+        if (this.closeRequested || this.closing) {
+          throw new HttpError(503, "Launcher is closing");
+        }
         const request = parseStartBody(body);
 
         if (this.inFlightStart) {
@@ -2260,6 +2389,8 @@ export class PeekfeedLauncherServer {
           cancelledByRevoke: boolean;
           sourceLocation?: string;
           agent?: string;
+          preparedShare?: RunningShare;
+          disposalError?: Error;
         } = { cancelledByRevoke: false };
         const promise = this.prepareAndCommitStart(request, inFlightMeta);
         this.inFlightStart = {
@@ -2276,6 +2407,12 @@ export class PeekfeedLauncherServer {
           },
           set cancelledByRevoke(v: boolean) {
             inFlightMeta.cancelledByRevoke = v;
+          },
+          get preparedShare() {
+            return inFlightMeta.preparedShare;
+          },
+          get disposalError() {
+            return inFlightMeta.disposalError;
           },
           promise,
         };

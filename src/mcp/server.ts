@@ -6,7 +6,7 @@ import {
   type DiffFileSummary,
   type StreamStatusSnapshot,
 } from "../core/stream.ts";
-import { appendUrlPath } from "../core/url.ts";
+import { appendUrlPath, normalizeBaseUrl } from "../core/url.ts";
 
 export interface ReadOnlyStreamClient {
   getStatus(): Promise<StreamStatusSnapshot> | StreamStatusSnapshot;
@@ -49,7 +49,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
   private readonly guestToken: string;
 
   constructor(baseUrl: string, guestToken: string) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.baseUrl = normalizeBaseUrl(baseUrl);
     this.guestToken = guestToken;
   }
 

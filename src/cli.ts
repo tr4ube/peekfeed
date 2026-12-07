@@ -22,7 +22,7 @@ import {
   type StreamFreshness,
 } from "./core/model.ts";
 import { SharedStreamSession } from "./core/stream.ts";
-import { appendUrlPath } from "./core/url.ts";
+import { appendUrlPath, quotePosixShellArg } from "./core/url.ts";
 import {
   resolveLocalHostConnection,
   servePublisherMcpOverStdio,
@@ -258,6 +258,18 @@ export function createShutdownHandler(options: {
     });
     inFlight = attempt;
     return attempt;
+  };
+}
+
+/**
+ * Wraps a shutdown handler so fire-and-forget callbacks (signal handlers, timers, TUI keys)
+ * never trigger unhandled promise rejections while keeping retryability intact.
+ */
+export function createSafeShutdownTrigger(shutdown: () => Promise<void>): () => void {
+  return () => {
+    void shutdown().catch(() => {
+      // Failure is logged and recorded via onFailure / process.exitCode = 1; guard resets so retry works.
+    });
   };
 }
 
@@ -814,14 +826,17 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       );
       adapterStops.push(stopSensor);
     }
-    removeHostMetadata = publishHostMetadata({
-      localUrl: hostStarted.localUrl,
-      hostToken: hostServer.hostToken,
-      ingestUrl,
-      t3IngestUrl,
-      shareUrl: guestSidecar.shareUrl,
-      startedAt: now,
-    });
+    removeHostMetadata = publishHostMetadata(
+      {
+        localUrl: hostStarted.localUrl,
+        hostToken: hostServer.hostToken,
+        ingestUrl,
+        t3IngestUrl,
+        shareUrl: guestSidecar.shareUrl,
+        startedAt: now,
+      },
+      workspaceDir,
+    );
   } catch (err) {
     try {
       await cleanupResources();
@@ -905,11 +920,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     },
   });
 
-  const triggerShutdown = () => {
-    void shutdown().catch(() => {
-      // Failure is logged and recorded via process.exitCode = 1; guard resets so retry works.
-    });
-  };
+  const triggerShutdown = createSafeShutdownTrigger(shutdown);
 
   expiryWatcher = setInterval(() => {
     if (session.getState() !== "active") {
@@ -952,8 +963,8 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         envLiteralsArmed: envLiterals.length,
         discordShareText,
         guestAgentPrompt,
-        mcpCommand: `bun run src/cli.ts mcp ${shareUrl}`,
-        watchCommand: `bun run src/cli.ts watch ${shareUrl} --json`,
+        mcpCommand: `bun run src/cli.ts mcp ${quotePosixShellArg(shareUrl)}`,
+        watchCommand: `bun run src/cli.ts watch ${quotePosixShellArg(shareUrl)} --json`,
       }),
     );
     return;
@@ -964,7 +975,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       session,
       shareUrl,
       hostUiUrl: hostStarted.hostUiUrl,
-      onStop: shutdown,
+      onStop: triggerShutdown,
     });
     stopTui = tui.start();
     return;
@@ -984,7 +995,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   console.log(`\nPass to ANY agent (simplest):`);
   console.log(`  ${safeGuestAgentPrompt}`);
   console.log(`\nOr connect via Read-only MCP:`);
-  console.log(`  bun run src/cli.ts mcp ${safeShareUrl}`);
+  console.log(`  bun run src/cli.ts mcp ${quotePosixShellArg(safeShareUrl)}`);
 }
 
 async function runHostNote(
@@ -1251,11 +1262,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
       console.error(`[peekfeed] Shutdown cleanup failed: ${sanitizeTerminalText(error.message)}`);
     },
   });
-  const triggerShutdown = () => {
-    void shutdown().catch(() => {
-      // Failure is logged and recorded via process.exitCode = 1; guard resets so retry works.
-    });
-  };
+  const triggerShutdown = createSafeShutdownTrigger(shutdown);
   process.on("SIGINT", triggerShutdown);
   process.on("SIGTERM", triggerShutdown);
 }
