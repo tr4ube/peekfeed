@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { execFileSync } from "node:child_process";
+import { spawnSync, type execFileSync } from "node:child_process";
 import {
   chmodSync,
   closeSync,
@@ -544,15 +544,30 @@ describe("bind.ts hardening", () => {
         "command_execution",
         "container.exec",
       ]) {
-        const strRecord = line({ kind: "tool_call", toolName: allowedTool, command: `echo ${nonce}` });
-        const argvRecord = line({ kind: "tool_call", toolName: allowedTool, command: ["echo", nonce] });
-        expect(isStructuredBindExecutionLine(strRecord, "generic", nonce)).toBe(true);
-        expect(transcriptLinesHaveBindExecution([strRecord], "generic", nonce)).toBe(true);
-        expect(isStructuredBindExecutionLine(argvRecord, "generic", nonce)).toBe(true);
-        expect(transcriptLinesHaveBindExecution([argvRecord], "generic", nonce)).toBe(true);
+        const pendingStrRecord = line({ kind: "tool_call", toolName: allowedTool, command: `echo ${nonce}` });
+        const pendingArgvRecord = line({ kind: "tool_call", toolName: allowedTool, command: ["echo", nonce] });
+        const completedStrRecord = line({
+          kind: "tool_call",
+          toolName: allowedTool,
+          command: `echo ${nonce}`,
+          status: "completed",
+          exitCode: 0,
+        });
+        const completedArgvRecord = line({
+          kind: "tool_call",
+          toolName: allowedTool,
+          command: ["echo", nonce],
+          exitCode: 0,
+        });
+        expect(isStructuredBindExecutionLine(pendingStrRecord, "generic", nonce)).toBe(true);
+        expect(transcriptLinesHaveBindExecution([pendingStrRecord], "generic", nonce)).toBe(false);
+        expect(transcriptLinesHaveBindExecution([completedStrRecord], "generic", nonce)).toBe(true);
+        expect(isStructuredBindExecutionLine(pendingArgvRecord, "generic", nonce)).toBe(true);
+        expect(transcriptLinesHaveBindExecution([pendingArgvRecord], "generic", nonce)).toBe(false);
+        expect(transcriptLinesHaveBindExecution([completedArgvRecord], "generic", nonce)).toBe(true);
       }
 
-      // Non-executing tools carrying the exact same `command` field MUST NOT bind.
+      // Non-executing tools carrying the exact same `command` field MUST NOT bind even with completion fields.
       for (const blockedTool of [
         "preview_command",
         "display_command",
@@ -567,8 +582,22 @@ describe("bind.ts hardening", () => {
         "constructor",
         "__proto__",
       ]) {
-        const strRecord = line({ kind: "tool_call", toolName: blockedTool, command: `echo ${nonce}` });
-        const argvRecord = line({ kind: "tool_call", toolName: blockedTool, command: ["echo", nonce] });
+        const strRecord = line({
+          kind: "tool_call",
+          toolName: blockedTool,
+          command: `echo ${nonce}`,
+          status: "completed",
+          exitCode: 0,
+          rawStdout: `${nonce}\n`,
+        });
+        const argvRecord = line({
+          kind: "tool_call",
+          toolName: blockedTool,
+          command: ["echo", nonce],
+          status: "completed",
+          exitCode: 0,
+          rawStdout: `${nonce}\n`,
+        });
         expect(isStructuredBindExecutionLine(strRecord, "generic", nonce)).toBe(false);
         expect(transcriptLinesHaveBindExecution([strRecord], "generic", nonce)).toBe(false);
         expect(isStructuredBindExecutionLine(argvRecord, "generic", nonce)).toBe(false);
@@ -577,16 +606,16 @@ describe("bind.ts hardening", () => {
 
       // Missing or non-string toolName MUST NOT bind.
       for (const malformedRecord of [
-        line({ kind: "tool_call", command: `echo ${nonce}` }),
-        line({ kind: "tool_call", toolName: null, command: `echo ${nonce}` }),
-        line({ kind: "tool_call", toolName: 123, command: `echo ${nonce}` }),
-        line({ kind: "tool_call", toolName: ["sh"], command: `echo ${nonce}` }),
+        line({ kind: "tool_call", command: `echo ${nonce}`, status: "completed", exitCode: 0 }),
+        line({ kind: "tool_call", toolName: null, command: `echo ${nonce}`, status: "completed", exitCode: 0 }),
+        line({ kind: "tool_call", toolName: 123, command: `echo ${nonce}`, status: "completed", exitCode: 0 }),
+        line({ kind: "tool_call", toolName: ["sh"], command: `echo ${nonce}`, status: "completed", exitCode: 0 }),
       ]) {
         expect(isStructuredBindExecutionLine(malformedRecord, "generic", nonce)).toBe(false);
         expect(transcriptLinesHaveBindExecution([malformedRecord], "generic", nonce)).toBe(false);
       }
 
-      // End-to-end candidate scan: preview_command generic transcript does not bind; recognized shell tool does.
+      // End-to-end candidate scan: preview_command generic transcript does not bind; completed recognized shell tool does.
       const genericRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-generic-allowlist-")));
       try {
         const bindNonce = generateBindNonce();
@@ -595,11 +624,24 @@ describe("bind.ts hardening", () => {
         const execFile = join(genericRoot, "exec.jsonl");
         writeFileSync(
           previewFile,
-          `${JSON.stringify({ kind: "tool_call", toolName: "preview_command", command: cmd })}\n`,
+          `${JSON.stringify({
+            kind: "tool_call",
+            toolName: "preview_command",
+            command: cmd,
+            status: "completed",
+            exitCode: 0,
+            rawStdout: `${bindNonce}\n`,
+          })}\n`,
         );
         writeFileSync(
           execFile,
-          `${JSON.stringify({ kind: "tool_call", toolName: "bash", command: cmd })}\n`,
+          `${JSON.stringify({
+            kind: "tool_call",
+            toolName: "bash",
+            command: cmd,
+            status: "completed",
+            exitCode: 0,
+          })}\n`,
         );
         const previewReal = realpathSync(previewFile);
         const execReal = realpathSync(execFile);
@@ -653,14 +695,31 @@ describe("bind.ts hardening", () => {
         transcriptLinesHaveBindExecution([req, claudeResult("tu-1", `${nonce}\n`, true)], "claude", nonce),
       ).toBe(false);
 
-      // Denied without is_error flag (rejection message mentioning the command, not standalone nonce output).
-      expect(
-        transcriptLinesHaveBindExecution(
-          [req, claudeResult("tu-1", `Permission denied for command: echo ${nonce}`, false)],
-          "claude",
-          nonce,
-        ),
-      ).toBe(false);
+      // Denied without is_error flag (rejection message mentioning the command or mixed with a standalone nonce line).
+      for (const mixedContent of [
+        `Permission denied for command: echo ${nonce}`,
+        `The user doesn't want to proceed with this tool use.\n${nonce}\n`,
+        `Permission denied\n${nonce}\n`,
+        `${nonce}\nThe user rejected this command.`,
+        `Command not executed:\n${nonce}\n`,
+        `Notice: skipped\n${nonce}`,
+        `${nonce}\n${nonce}`,
+        [
+          { type: "text", text: "The user doesn't want to proceed with this tool use." },
+          { type: "text", text: `${nonce}\n` },
+        ],
+        [
+          { type: "text", text: `${nonce}\n` },
+          { type: "error", text: "denied" },
+        ],
+      ]) {
+        expect(
+          transcriptLinesHaveBindExecution([req, claudeResult("tu-1", mixedContent)], "claude", nonce),
+        ).toBe(false);
+        expect(
+          transcriptLinesHaveBindExecution([req, claudeResult("tu-1", mixedContent, false)], "claude", nonce),
+        ).toBe(false);
+      }
 
       // Mismatched tool_use_id MUST NOT bind.
       expect(
@@ -681,9 +740,13 @@ describe("bind.ts hardening", () => {
         transcriptLinesHaveBindExecution([noIdReq, claudeResult("tu-1", `${nonce}\n`, false)], "claude", nonce),
       ).toBe(false);
 
-      // Matching non-error tool_result (string or text-block array) outputting the nonce BINDS.
+      // Matching non-error tool_result (string or text-block array) containing ONLY clean nonce output
+      // (with optional benign surrounding whitespace / blank lines) BINDS.
       expect(
         transcriptLinesHaveBindExecution([req, claudeResult("tu-1", `${nonce}\n`)], "claude", nonce),
+      ).toBe(true);
+      expect(
+        transcriptLinesHaveBindExecution([req, claudeResult("tu-1", `\n  ${nonce}  \r\n\n`)], "claude", nonce),
       ).toBe(true);
       expect(
         transcriptLinesHaveBindExecution(
@@ -693,7 +756,7 @@ describe("bind.ts hardening", () => {
         ),
       ).toBe(true);
 
-      // Later is_error: true for the same id invalidates binding (fail closed).
+      // Later is_error: true or denial text for the same id invalidates binding (fail closed).
       expect(
         transcriptLinesHaveBindExecution(
           [req, claudeResult("tu-1", `${nonce}\n`, false), claudeResult("tu-1", "denied", true)],
@@ -701,6 +764,405 @@ describe("bind.ts hardening", () => {
           nonce,
         ),
       ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [req, claudeResult("tu-1", `${nonce}\n`, false), claudeResult("tu-1", "Permission denied")],
+          "claude",
+          nonce,
+        ),
+      ).toBe(false);
+    });
+
+    test("Antigravity: pending or denied/failed run_command never binds; correlated completion binds", () => {
+      const agRequest = (id?: string, extra: Record<string, unknown> = {}) =>
+        line({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          tool_calls: [
+            {
+              ...(id !== undefined ? { id } : {}),
+              name: "run_command",
+              args: { CommandLine: JSON.stringify(`echo ${nonce}`) },
+              ...extra,
+            },
+          ],
+        });
+
+      // Pending planner request alone (with or without id, absent or pending/running status) MUST NOT bind.
+      expect(transcriptLinesHaveBindExecution([agRequest("ag-1")], "antigravity", nonce)).toBe(false);
+      expect(transcriptLinesHaveBindExecution([agRequest()], "antigravity", nonce)).toBe(false);
+      expect(transcriptLinesHaveBindExecution([agRequest("ag-1", { status: "pending" })], "antigravity", nonce)).toBe(
+        false,
+      );
+      expect(transcriptLinesHaveBindExecution([agRequest("ag-1", { status: "running" })], "antigravity", nonce)).toBe(
+        false,
+      );
+
+      // Pending/running response or status-only response without exit_code 0 / clean output MUST NOT bind.
+      for (const nonFinalResp of [
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", status: "pending" }),
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", status: "running", output: `${nonce}\n` }),
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", status: "completed" }),
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", output: "" }),
+      ]) {
+        expect(transcriptLinesHaveBindExecution([agRequest("ag-1"), nonFinalResp], "antigravity", nonce)).toBe(false);
+      }
+
+      // Denied/failed/error responses (with or without is_error, including mixed denial + nonce) MUST NOT bind.
+      for (const deniedResp of [
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", is_error: true, output: `${nonce}\n` }),
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", status: "denied", output: `${nonce}\n` }),
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", status: "failed", exit_code: 1, output: `${nonce}\n` }),
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", status: "completed", exit_code: 1, output: `${nonce}\n` }),
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", output: `Command rejected by user\n${nonce}\n` }),
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", output: `Extra context line\n${nonce}\n` }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: `Command exited with code 1.\n\nCommand output:\n${nonce}\n`,
+        }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          status: "completed",
+          exit_code: 0,
+          stderr: "permission denied",
+        }),
+        line({
+          type: "FUNCTION_RESPONSE",
+          functionResponse: { id: "ag-1", name: "run_command", response: { error: "blocked", output: `${nonce}\n` } },
+        }),
+      ]) {
+        expect(transcriptLinesHaveBindExecution([agRequest("ag-1"), deniedResp], "antigravity", nonce)).toBe(false);
+      }
+
+      // Mismatched id, wrong tool name, out-of-order response before request, or missing id MUST NOT bind.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [agRequest("ag-1"), line({ type: "TOOL_RESPONSE", tool_call_id: "ag-other", output: `${nonce}\n` })],
+          "antigravity",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [agRequest("ag-1"), line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", name: "read_file", output: `${nonce}\n` })],
+          "antigravity",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", output: `${nonce}\n` }), agRequest("ag-1")],
+          "antigravity",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [agRequest(), line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", output: `${nonce}\n` })],
+          "antigravity",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // Later denial/failure for the same call id invalidates an earlier confirmation (fail closed).
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            agRequest("ag-1"),
+            line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", output: `${nonce}\n` }),
+            line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", status: "failed", exit_code: 1 }),
+          ],
+          "antigravity",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // Correlated non-error completion evidence BINDS.
+      for (const okResp of [
+        line({ type: "TOOL_RESPONSE", tool_call_id: "ag-1", name: "run_command", output: `${nonce}\n` }),
+        line({
+          type: "TOOL_RESPONSE",
+          tool_call_id: "ag-1",
+          output: `Command exited with code 0.\n\nCommand output:\n${nonce}\n`,
+        }),
+        line({
+          type: "TOOL_RESULT",
+          call_id: "ag-1",
+          status: "completed",
+          exit_code: 0,
+        }),
+        line({
+          type: "USER_INPUT",
+          toolResponse: { id: "ag-1", name: "run_command", status: "succeeded", exitCode: 0 },
+        }),
+        line({
+          parts: [
+            {
+              functionResponse: {
+                id: "ag-1",
+                name: "run_command",
+                response: { output: `\n  ${nonce}  \n` },
+              },
+            },
+          ],
+        }),
+      ]) {
+        expect(transcriptLinesHaveBindExecution([agRequest("ag-1"), okResp], "antigravity", nonce)).toBe(true);
+      }
+
+      // End-to-end candidate scanning for Antigravity: pending and denied candidates are ignored; completed binds.
+      const agRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-ag-corr-")));
+      try {
+        const bindNonce = generateBindNonce();
+        const cmd = formatBindCommand(bindNonce);
+        const pendingFile = join(agRoot, "pending.jsonl");
+        const deniedFile = join(agRoot, "denied.jsonl");
+        const completedFile = join(agRoot, "completed.jsonl");
+
+        writeFileSync(
+          pendingFile,
+          `${line({
+            type: "PLANNER_RESPONSE",
+            step_index: 1,
+            tool_calls: [{ id: "ag-p", name: "run_command", args: { CommandLine: JSON.stringify(cmd) } }],
+          })}\n`,
+        );
+        writeFileSync(
+          deniedFile,
+          `${[
+            line({
+              type: "PLANNER_RESPONSE",
+              step_index: 1,
+              tool_calls: [{ id: "ag-d", name: "run_command", args: { CommandLine: JSON.stringify(cmd) } }],
+            }),
+            line({
+              type: "TOOL_RESPONSE",
+              step_index: 2,
+              tool_call_id: "ag-d",
+              status: "denied",
+              output: `Denied by user\n${bindNonce}\n`,
+            }),
+          ].join("\n")}\n`,
+        );
+        writeFileSync(
+          completedFile,
+          `${[
+            line({
+              type: "PLANNER_RESPONSE",
+              step_index: 1,
+              tool_calls: [{ id: "ag-ok", name: "run_command", args: { CommandLine: JSON.stringify(cmd) } }],
+            }),
+            line({
+              type: "TOOL_RESPONSE",
+              step_index: 2,
+              tool_call_id: "ag-ok",
+              name: "run_command",
+              status: "ok",
+              exit_code: 0,
+              output: `${bindNonce}\n`,
+            }),
+          ].join("\n")}\n`,
+        );
+
+        const pendingReal = realpathSync(pendingFile);
+        const deniedReal = realpathSync(deniedFile);
+        const completedReal = realpathSync(completedFile);
+
+        expect(
+          scanCandidatesForBindNonce(bindNonce, [
+            { sourceLocation: pendingReal, agent: "antigravity" },
+            { sourceLocation: deniedReal, agent: "antigravity" },
+          ]),
+        ).toBeUndefined();
+
+        const matched = scanCandidatesForBindNonce(bindNonce, [
+          { sourceLocation: pendingReal, agent: "antigravity" },
+          { sourceLocation: deniedReal, agent: "antigravity" },
+          { sourceLocation: completedReal, agent: "antigravity" },
+        ]);
+        expect(matched?.sourceLocation).toBe(completedReal);
+      } finally {
+        rmSync(agRoot, { recursive: true, force: true });
+      }
+    });
+
+    test("Generic: pending or denied/failed tool_call never binds; affirmative completion evidence binds", () => {
+      // Pending / running / absent-status generic tool_call MUST NOT bind.
+      for (const pendingCall of [
+        line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}` }),
+        line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, status: "pending" }),
+        line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, status: "running" }),
+        line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, status: "in_progress" }),
+        line({
+          kind: "tool_call",
+          id: "g-1",
+          toolName: "bash",
+          command: `echo ${nonce}`,
+          status: "running",
+          exitCode: 0,
+          rawStdout: `${nonce}\n`,
+        }),
+      ]) {
+        expect(transcriptLinesHaveBindExecution([pendingCall], "generic", nonce)).toBe(false);
+      }
+
+      // Failed / denied / dirty-output generic tool_call MUST NOT bind.
+      for (const failedCall of [
+        line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, is_error: true, exitCode: 0 }),
+        line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, status: "denied" }),
+        line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, status: "failed", rawStdout: `${nonce}\n` }),
+        line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, status: "completed", exitCode: 1 }),
+        line({
+          kind: "tool_call",
+          id: "g-1",
+          toolName: "bash",
+          command: `echo ${nonce}`,
+          status: "completed",
+          rawStdout: `Permission denied\n${nonce}\n`,
+        }),
+        line({
+          kind: "tool_call",
+          id: "g-1",
+          toolName: "bash",
+          command: `echo ${nonce}`,
+          status: "completed",
+          stderr: "command denied",
+        }),
+      ]) {
+        expect(transcriptLinesHaveBindExecution([failedCall], "generic", nonce)).toBe(false);
+      }
+
+      // Pending tool_call followed by denied tool_result or later denial after confirmation MUST NOT bind.
+      const pendingReq = line({ kind: "tool_call", id: "g-1", toolName: "sh", command: `echo ${nonce}`, status: "pending" });
+      expect(
+        transcriptLinesHaveBindExecution(
+          [pendingReq, line({ kind: "tool_result", tool_call_id: "g-1", status: "denied", output: `${nonce}\n` })],
+          "generic",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [pendingReq, line({ kind: "tool_result", tool_call_id: "g-1", output: `Rejected by user\n${nonce}\n` })],
+          "generic",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            line({ kind: "tool_call", id: "g-1", toolName: "sh", command: `echo ${nonce}`, status: "done", exitCode: 0 }),
+            line({ kind: "tool_result", tool_call_id: "g-1", is_error: true }),
+          ],
+          "generic",
+          nonce,
+        ),
+      ).toBe(false);
+      // Out-of-order or uncorrelated tool_result MUST NOT bind.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [line({ kind: "tool_result", tool_call_id: "g-1", output: `${nonce}\n` }), pendingReq],
+          "generic",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [pendingReq, line({ kind: "tool_result", tool_call_id: "g-other", output: `${nonce}\n` })],
+          "generic",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // Affirmative completion evidence BINDS.
+      for (const completedStatus of ["done", "completed", "ok", "succeeded"]) {
+        expect(
+          transcriptLinesHaveBindExecution(
+            [line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, status: completedStatus })],
+            "generic",
+            nonce,
+          ),
+        ).toBe(true);
+      }
+      expect(
+        transcriptLinesHaveBindExecution(
+          [line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, exitCode: 0 })],
+          "generic",
+          nonce,
+        ),
+      ).toBe(true);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [line({ kind: "tool_call", id: "g-1", toolName: "bash", command: `echo ${nonce}`, rawStdout: `${nonce}\n` })],
+          "generic",
+          nonce,
+        ),
+      ).toBe(true);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [pendingReq, line({ kind: "tool_result", tool_call_id: "g-1", output: `${nonce}\n` })],
+          "generic",
+          nonce,
+        ),
+      ).toBe(true);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [pendingReq, line({ kind: "tool_result", call_id: "g-1", status: "completed", exitCode: 0 })],
+          "generic",
+          nonce,
+        ),
+      ).toBe(true);
+
+      // End-to-end candidate scanning for generic: pending and denied sessions are ignored; completed binds.
+      const genericRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-generic-corr-")));
+      try {
+        const bindNonce = generateBindNonce();
+        const cmd = formatBindCommand(bindNonce);
+        const pendingFile = join(genericRoot, "pending.jsonl");
+        const deniedFile = join(genericRoot, "denied.jsonl");
+        const completedFile = join(genericRoot, "completed.jsonl");
+
+        writeFileSync(
+          pendingFile,
+          `${line({ kind: "tool_call", id: "gp-1", toolName: "bash", command: cmd })}\n`,
+        );
+        writeFileSync(
+          deniedFile,
+          `${[
+            line({ kind: "tool_call", id: "gd-1", toolName: "bash", command: cmd, status: "pending" }),
+            line({ kind: "tool_result", tool_call_id: "gd-1", status: "failed", exitCode: 1, output: `${bindNonce}\n` }),
+          ].join("\n")}\n`,
+        );
+        writeFileSync(
+          completedFile,
+          `${[
+            line({ kind: "tool_call", id: "gok-1", toolName: "bash", command: cmd, status: "pending" }),
+            line({ kind: "tool_result", tool_call_id: "gok-1", output: `${bindNonce}\n` }),
+          ].join("\n")}\n`,
+        );
+
+        const pendingReal = realpathSync(pendingFile);
+        const deniedReal = realpathSync(deniedFile);
+        const completedReal = realpathSync(completedFile);
+
+        expect(
+          scanCandidatesForBindNonce(bindNonce, [
+            { sourceLocation: pendingReal, agent: "generic" },
+            { sourceLocation: deniedReal, agent: "generic" },
+          ]),
+        ).toBeUndefined();
+
+        const matched = scanCandidatesForBindNonce(bindNonce, [
+          { sourceLocation: pendingReal, agent: "generic" },
+          { sourceLocation: deniedReal, agent: "generic" },
+          { sourceLocation: completedReal, agent: "generic" },
+        ]);
+        expect(matched?.sourceLocation).toBe(completedReal);
+      } finally {
+        rmSync(genericRoot, { recursive: true, force: true });
+      }
     });
 
     test("Codex: pending or denied/failed function_call / local_shell_call never binds; verified execution binds", () => {
@@ -1128,6 +1590,34 @@ describe("bind.ts hardening", () => {
           ].join("\n") + "\n",
         );
 
+        // Session 1b (Claude): denied WITHOUT is_error, mixing denial text and a standalone nonce line.
+        const mixedDeniedClaude = join(claudeDir, "proj", "denied-mixed.jsonl");
+        writeFileSync(
+          mixedDeniedClaude,
+          [
+            JSON.stringify({
+              type: "assistant",
+              uuid: "a1b",
+              cwd: ws,
+              message: { content: [{ type: "tool_use", id: "tu-deny-mixed", name: "Bash", input: { command: cmd } }] },
+            }),
+            JSON.stringify({
+              type: "user",
+              uuid: "u1b",
+              cwd: ws,
+              message: {
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: "tu-deny-mixed",
+                    content: `The user doesn't want to proceed with this tool use.\n${bindNonce}\n`,
+                  },
+                ],
+              },
+            }),
+          ].join("\n") + "\n",
+        );
+
         // Session 2 (Codex): user DENIED the function_call.
         const deniedCodex = join(codexDir, "2026", "12", "07", "rollout-denied.jsonl");
         writeFileSync(
@@ -1161,11 +1651,12 @@ describe("bind.ts hardening", () => {
           includeDefaultAgentDirs: false,
         };
 
-        // Neither denied session may bind!
+        // None of the denied sessions may bind!
         expect(await findSessionByBindNonce(bindNonce, searchOpts)).toBeUndefined();
         expect(
           scanCandidatesForBindNonce(bindNonce, [
             { sourceLocation: realpathSync(deniedClaude), agent: "claude" },
+            { sourceLocation: realpathSync(mixedDeniedClaude), agent: "claude" },
             { sourceLocation: realpathSync(deniedCodex), agent: "codex" },
           ]),
         ).toBeUndefined();
@@ -1194,6 +1685,7 @@ describe("bind.ts hardening", () => {
         expect(found?.sourceLocation).toBe(realpathSync(executedClaude));
         const scanned = scanCandidatesForBindNonce(bindNonce, [
           { sourceLocation: realpathSync(deniedClaude), agent: "claude" },
+          { sourceLocation: realpathSync(mixedDeniedClaude), agent: "claude" },
           { sourceLocation: realpathSync(deniedCodex), agent: "codex" },
           { sourceLocation: realpathSync(executedClaude), agent: "claude" },
         ]);
@@ -1314,7 +1806,7 @@ describe("control-file.ts hardening", () => {
     }
   });
 
-  test("stale dead-PID reclamation uses per-dead-inode lock without unlinking another reclaimer's lock (M11)", () => {
+  test("stale dead-PID reclamation uses per-dead-inode lock without unlinking a live reclaimer's lock (M11)", () => {
     const ctlDir = join(root, "reclaim-dir");
     const ctlPath = join(ctlDir, "launcher.json");
 
@@ -1324,27 +1816,231 @@ describe("control-file.ts hardening", () => {
     writeLauncherControlFile(ctlPath, deadRecord);
     const deadStat = lstatSync(ctlPath);
 
-    // Pre-create the per-dead-inode lock as if another reclaimer won the race.
-    const lockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.lock`);
-    writeFileSync(lockPath, "99999\n", { mode: 0o600 });
-    const lockStatBefore = lstatSync(lockPath);
-
-    expect(() => writeLauncherControlFile(ctlPath, makeRecord())).toThrow(/currently reclaiming stale control file/i);
-    // The winner's lock file MUST remain intact with the same inode.
-    expect(existsSync(lockPath)).toBe(true);
-    const lockStatAfter = lstatSync(lockPath);
-    expect(lockStatAfter.dev).toBe(lockStatBefore.dev);
-    expect(lockStatAfter.ino).toBe(lockStatBefore.ino);
-
-    // Once the competing lock is cleared, reclamation succeeds cleanly and removes its own lock.
-    rmSync(lockPath);
+    const gen0LockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.lock`);
+    const gen1LockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.1.lock`);
     const liveRecord = makeRecord({ port: 43212, localUrl: "http://127.0.0.1:43212" });
-    const release = writeLauncherControlFile(ctlPath, liveRecord);
+    const competitorRecord = makeRecord({ port: 43213, localUrl: "http://127.0.0.1:43213" });
+
+    let competitorTested = false;
+    const release = writeLauncherControlFile(ctlPath, liveRecord, {
+      onPublicationStage(stage) {
+        if (stage !== "before-reclaim-unlink" || competitorTested) return;
+        competitorTested = true;
+        // Winner holds the real gen-0 lock with a live PID (and real 0600 / Windows protected ACL).
+        expect(existsSync(gen0LockPath)).toBe(true);
+        const lockStatBefore = lstatSync(gen0LockPath);
+
+        // Concurrent live competitor MUST fail closed without unlinking winner's lock or advancing to gen-1.
+        expect(() => writeLauncherControlFile(ctlPath, competitorRecord)).toThrow(
+          /currently reclaiming stale control file/i,
+        );
+        expect(existsSync(gen0LockPath)).toBe(true);
+        const lockStatAfter = lstatSync(gen0LockPath);
+        expect(lockStatAfter.dev).toBe(lockStatBefore.dev);
+        expect(lockStatAfter.ino).toBe(lockStatBefore.ino);
+        expect(existsSync(gen1LockPath)).toBe(false);
+        expect(lstatSync(ctlPath).ino).toBe(deadStat.ino);
+      },
+    });
     try {
+      expect(competitorTested).toBe(true);
       expect(readLauncherControlFile(ctlPath)).toEqual(liveRecord);
-      expect(existsSync(lockPath)).toBe(false);
+      expect(existsSync(gen0LockPath)).toBe(false);
+      expect(existsSync(gen1LockPath)).toBe(false);
     } finally {
       release();
+    }
+  });
+
+  test("crashed reclaimer (dead PID) leaving per-inode reclaim lock recovers cleanly via monotonic generation", () => {
+    const ctlDir = join(root, "reclaim-crash-recovery");
+    const ctlPath = join(ctlDir, "launcher.json");
+    const controlFileModule = join(import.meta.dir, "..", "src", "server", "control-file.ts");
+
+    // Seed a dead-PID control file via the production writer.
+    const deadRecord = makeRecord({ pid: 2_000_000_000, port: 43271, localUrl: "http://127.0.0.1:43271" });
+    writeLauncherControlFile(ctlPath, deadRecord);
+    const deadStat = lstatSync(ctlPath);
+
+    // Spawn a real subprocess that wins the gen-0 reclaim lock and crashes (process.exit(42))
+    // right before unlinking the stale control file (skipping finally / lock cleanup).
+    const crashScript = `
+      import { writeLauncherControlFile } from ${JSON.stringify(controlFileModule)};
+      const ctlPath = process.env.PF_TEST_CTL_PATH;
+      const wsDir = process.env.PF_TEST_WS_DIR;
+      writeLauncherControlFile(
+        ctlPath,
+        {
+          pid: process.pid,
+          port: 43272,
+          localUrl: "http://127.0.0.1:43272",
+          controlSecret: "c".repeat(48),
+          workspaceDir: wsDir,
+          startedAt: Date.now(),
+        },
+        {
+          onPublicationStage(stage) {
+            if (stage === "before-reclaim-unlink") {
+              process.exit(42);
+            }
+          },
+        },
+      );
+    `;
+
+    const crashGen0 = spawnSync(process.execPath, ["-e", crashScript], {
+      env: { ...process.env, PF_TEST_CTL_PATH: ctlPath, PF_TEST_WS_DIR: root },
+      encoding: "utf8",
+    });
+    expect(crashGen0.status).toBe(42);
+    expect(typeof crashGen0.pid).toBe("number");
+
+    // Confirm gen-0 lock was published with the now-dead subprocess's PID and stale control file still exists.
+    const gen0LockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.lock`);
+    expect(existsSync(gen0LockPath)).toBe(true);
+    const gen0Stat = lstatSync(gen0LockPath);
+    const gen0Meta = JSON.parse(readFileSync(gen0LockPath, "utf8")) as {
+      pid: number;
+      deadDev: number;
+      deadIno: number;
+      gen: number;
+    };
+    expect(gen0Meta.pid).toBe(crashGen0.pid);
+    expect(gen0Meta.deadDev).toBe(deadStat.dev);
+    expect(gen0Meta.deadIno).toBe(deadStat.ino);
+    expect(gen0Meta.gen).toBe(0);
+    expect(lstatSync(ctlPath).ino).toBe(deadStat.ino);
+
+    // Spawn a SECOND subprocess that supersedes dead gen-0 by publishing gen-1, and ALSO crashes
+    // before unlinking the stale control file — proving gen-0 is NOT unlinked while stale target exists!
+    const crashGen1 = spawnSync(process.execPath, ["-e", crashScript], {
+      env: { ...process.env, PF_TEST_CTL_PATH: ctlPath, PF_TEST_WS_DIR: root },
+      encoding: "utf8",
+    });
+    expect(crashGen1.status).toBe(42);
+    expect(typeof crashGen1.pid).toBe("number");
+
+    const gen1LockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.1.lock`);
+    const gen2LockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.2.lock`);
+    const gen3LockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.3.lock`);
+    expect(existsSync(gen0LockPath)).toBe(true);
+    expect(lstatSync(gen0LockPath).ino).toBe(gen0Stat.ino);
+    expect(existsSync(gen1LockPath)).toBe(true);
+    const gen1Stat = lstatSync(gen1LockPath);
+    const gen1Meta = JSON.parse(readFileSync(gen1LockPath, "utf8")) as {
+      pid: number;
+      deadDev: number;
+      deadIno: number;
+      gen: number;
+    };
+    expect(gen1Meta.pid).toBe(crashGen1.pid);
+    expect(gen1Meta.gen).toBe(1);
+    expect(lstatSync(ctlPath).ino).toBe(deadStat.ino);
+
+    // Without manually removing EITHER dead lock (gen-0 or gen-1), a subsequent launcher recovers cleanly
+    // via gen-2. While it holds live gen-2, a concurrent competitor MUST fail closed without unlinking
+    // gen-0, gen-1, or gen-2. After recovery succeeds, all reclaim locks are cleaned up.
+    const recoveredRecord = makeRecord({ port: 43273, localUrl: "http://127.0.0.1:43273" });
+    const concurrentRecord = makeRecord({ port: 43275, localUrl: "http://127.0.0.1:43275" });
+    let liveGen2Checked = false;
+    const release = writeLauncherControlFile(ctlPath, recoveredRecord, {
+      onPublicationStage(stage) {
+        if (stage !== "before-reclaim-unlink" || liveGen2Checked) return;
+        liveGen2Checked = true;
+        expect(existsSync(gen0LockPath)).toBe(true);
+        expect(existsSync(gen1LockPath)).toBe(true);
+        expect(existsSync(gen2LockPath)).toBe(true);
+        const gen2Stat = lstatSync(gen2LockPath);
+
+        expect(() => writeLauncherControlFile(ctlPath, concurrentRecord)).toThrow(
+          /currently reclaiming stale control file/i,
+        );
+        expect(lstatSync(gen0LockPath).ino).toBe(gen0Stat.ino);
+        expect(lstatSync(gen1LockPath).ino).toBe(gen1Stat.ino);
+        expect(lstatSync(gen2LockPath).ino).toBe(gen2Stat.ino);
+        expect(existsSync(gen3LockPath)).toBe(false);
+      },
+    });
+    try {
+      expect(liveGen2Checked).toBe(true);
+      expect(readLauncherControlFile(ctlPath)).toEqual(recoveredRecord);
+      const remainingReclaimLocks = readdirSync(ctlDir).filter((name) => name.startsWith(".reclaim-") && name.endsWith(".lock"));
+      expect(remainingReclaimLocks).toEqual([]);
+    } finally {
+      release();
+    }
+  });
+
+  test("corrupt or symlinked reclaim lock fails closed without unlinking or advancing generation", () => {
+    const ctlDir = join(root, "reclaim-corrupt-lock");
+    const ctlPath = join(ctlDir, "launcher.json");
+    const controlFileModule = join(import.meta.dir, "..", "src", "server", "control-file.ts");
+
+    const deadRecord = makeRecord({ pid: 2_000_000_000, port: 43274, localUrl: "http://127.0.0.1:43274" });
+    writeLauncherControlFile(ctlPath, deadRecord);
+    const deadStat = lstatSync(ctlPath);
+
+    // Seed a real ACL/0600-compliant gen-0 lock via a crashed subprocess, then corrupt its contents in place
+    // (preserving its POSIX 0600 mode and Windows protected SID-only DACL).
+    const crashScript = `
+      import { writeLauncherControlFile } from ${JSON.stringify(controlFileModule)};
+      writeLauncherControlFile(
+        process.env.PF_TEST_CTL_PATH,
+        {
+          pid: process.pid,
+          port: 43276,
+          localUrl: "http://127.0.0.1:43276",
+          controlSecret: "d".repeat(48),
+          workspaceDir: process.env.PF_TEST_WS_DIR,
+          startedAt: Date.now(),
+        },
+        {
+          onPublicationStage(stage) {
+            if (stage === "before-reclaim-unlink") process.exit(42);
+          },
+        },
+      );
+    `;
+    const seedCrash = spawnSync(process.execPath, ["-e", crashScript], {
+      env: { ...process.env, PF_TEST_CTL_PATH: ctlPath, PF_TEST_WS_DIR: root },
+      encoding: "utf8",
+    });
+    expect(seedCrash.status).toBe(42);
+
+    // Case 1: corrupt/unparseable lock file at gen 0 must fail closed and stay untouched.
+    const gen0LockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.lock`);
+    const gen1LockPath = join(ctlDir, `.reclaim-${deadStat.dev}-${deadStat.ino}.1.lock`);
+    writeFileSync(gen0LockPath, "not-valid-lock-metadata\n");
+    expect(() => writeLauncherControlFile(ctlPath, makeRecord())).toThrow(/invalid reclaim lock/i);
+    expect(existsSync(gen0LockPath)).toBe(true);
+    expect(existsSync(gen1LockPath)).toBe(false);
+    expect(lstatSync(ctlPath).ino).toBe(deadStat.ino);
+
+    // Case 2: non-0600 (POSIX) reclaim lock fails closed without advancing or unlinking.
+    if (process.platform !== "win32") {
+      chmodSync(gen0LockPath, 0o644);
+      expect(() => writeLauncherControlFile(ctlPath, makeRecord())).toThrow(/without mode 0600/i);
+      expect(existsSync(gen0LockPath)).toBe(true);
+      expect(existsSync(gen1LockPath)).toBe(false);
+    }
+
+    // Case 3: symlinked reclaim lock fails closed without advancing or unlinking.
+    rmSync(gen0LockPath);
+    const decoyTarget = join(root, "lock-decoy.txt");
+    writeFileSync(decoyTarget, "2000000000\n", { mode: 0o600 });
+    let createdSymlink = false;
+    try {
+      symlinkSync(decoyTarget, gen0LockPath);
+      createdSymlink = true;
+    } catch (err) {
+      if (!(process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM")) {
+        throw err;
+      }
+    }
+    if (createdSymlink) {
+      expect(() => writeLauncherControlFile(ctlPath, makeRecord())).toThrow(/symlink|non-regular/i);
+      expect(lstatSync(gen0LockPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(gen1LockPath)).toBe(false);
     }
   });
 

@@ -1029,13 +1029,172 @@ export function readLauncherControlFile(
   }
 }
 
-function acquirePerInodeReclaimLock(
+const MAX_RECLAIM_GENERATIONS = 64;
+const MAX_RECLAIM_VANISH_RETRIES = 4;
+const MAX_RECLAIM_LOCK_BYTES = 4096;
+
+interface ReclaimLockMetadata {
+  pid: number;
+  owner: string;
+  deadDev: number;
+  deadIno: number;
+  gen: number;
+  createdAt: number;
+}
+
+function reclaimLockPathForGen(dir: string, deadDev: number, deadIno: number, gen: number): string {
+  return gen === 0
+    ? join(dir, `.reclaim-${deadDev}-${deadIno}.lock`)
+    : join(dir, `.reclaim-${deadDev}-${deadIno}.${gen}.lock`);
+}
+
+function parseReclaimLockPid(
+  raw: string,
+  expectedDeadDev: number,
+  expectedDeadIno: number,
+  expectedGen: number,
+): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const obj = parsed as Partial<ReclaimLockMetadata>;
+    if (
+      typeof obj.pid !== "number" ||
+      !Number.isSafeInteger(obj.pid) ||
+      obj.pid <= 0 ||
+      typeof obj.owner !== "string" ||
+      obj.owner.length === 0 ||
+      obj.deadDev !== expectedDeadDev ||
+      obj.deadIno !== expectedDeadIno ||
+      obj.gen !== expectedGen
+    ) {
+      return undefined;
+    }
+    return obj.pid;
+  }
+  // Backward-compatible legacy plain-PID lock format (`"<pid>\n"`), gen 0 only.
+  if (expectedGen === 0 && /^[1-9]\d{0,9}$/.test(trimmed)) {
+    const pid = Number(trimmed);
+    if (Number.isSafeInteger(pid) && pid > 0) return pid;
+  }
+  return undefined;
+}
+
+type InspectedReclaimLock =
+  | { status: "missing" }
+  | { status: "dead"; pid: number; dev: number; ino: number }
+  | { status: "alive"; pid: number; dev: number; ino: number };
+
+function inspectReclaimLockFile(
+  lockPath: string,
+  expectedDeadDev: number,
+  expectedDeadIno: number,
+  expectedGen: number,
   verifiedDir: VerifiedControlDir,
-  deadDev: number,
-  deadIno: number,
   ops?: ControlFileFsDeps,
   resolveWinUserSid?: () => string,
-): () => void {
+): InspectedReclaimLock {
+  const fsLstat = ops?.lstatSync ?? lstatSync;
+  const fsOpen = ops?.openSync ?? openSync;
+  const fsFstat = ops?.fstatSync ?? fstatSync;
+  const fsClose = ops?.closeSync ?? closeSync;
+  const platform = ops?.platform ?? process.platform;
+  const getWinUserSid = resolveWinUserSid ?? createWindowsUserSidResolver(ops?.execFileSync);
+  const winVerifyAcl =
+    ops?.verifyWindowsPrivateAcl ??
+    ((targetPath: string, aclOpts: WindowsPrivateAclOptions) =>
+      verifyWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync, getWinUserSid()));
+
+  assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
+
+  let pathStat: Stats;
+  try {
+    pathStat = fsLstat(lockPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { status: "missing" };
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new Error(`Refusing symlink or non-regular reclaim lock file: ${lockPath}`);
+  }
+  const uid = currentUid();
+  if (platform !== "win32" && uid !== undefined && pathStat.uid !== uid) {
+    throw new Error(`Reclaim lock owner mismatch: ${lockPath}`);
+  }
+
+  let fd: number | undefined;
+  let fdStat: Stats;
+  let raw: string;
+  try {
+    try {
+      fd = fsOpen(lockPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { status: "missing" };
+      throw err;
+    }
+    fdStat = fsFstat(fd);
+    if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+      throw new Error(`Reclaim lock file changed during inspection: ${lockPath}`);
+    }
+    if (platform !== "win32") {
+      if (uid !== undefined && fdStat.uid !== uid) {
+        throw new Error(`Reclaim lock owner mismatch: ${lockPath}`);
+      }
+      if ((fdStat.mode & 0o777) !== 0o600) {
+        throw new Error(`Refusing reclaim lock file without mode 0600: ${lockPath}`);
+      }
+    } else {
+      winVerifyAcl(lockPath, { isDirectory: false });
+      const postAclStat = fsLstat(lockPath);
+      if (
+        postAclStat.isSymbolicLink() ||
+        !postAclStat.isFile() ||
+        postAclStat.dev !== fdStat.dev ||
+        postAclStat.ino !== fdStat.ino
+      ) {
+        throw new Error(`Reclaim lock file changed during ACL verification: ${lockPath}`);
+      }
+    }
+    if (fdStat.size > MAX_RECLAIM_LOCK_BYTES) {
+      throw new Error(`Refusing oversized reclaim lock file: ${lockPath}`);
+    }
+    raw = readFileSync(fd, "utf8");
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fsClose(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const pid = parseReclaimLockPid(raw, expectedDeadDev, expectedDeadIno, expectedGen);
+  if (pid === undefined) {
+    throw new Error(`Refusing invalid reclaim lock file: ${lockPath}`);
+  }
+  if (isProcessAlive(pid)) {
+    return { status: "alive", pid, dev: fdStat.dev, ino: fdStat.ino };
+  }
+  return { status: "dead", pid, dev: fdStat.dev, ino: fdStat.ino };
+}
+
+function tryPublishReclaimLockGeneration(
+  verifiedDir: VerifiedControlDir,
+  lockPath: string,
+  deadDev: number,
+  deadIno: number,
+  gen: number,
+  ops?: ControlFileFsDeps,
+  resolveWinUserSid?: () => string,
+): { acquired: true; dev: number; ino: number } | { acquired: false } {
   const fsLstat = ops?.lstatSync ?? lstatSync;
   const fsOpen = ops?.openSync ?? openSync;
   const fsWriteFile = ops?.writeFileSync ?? writeFileSync;
@@ -1051,8 +1210,8 @@ function acquirePerInodeReclaimLock(
       enforceWindowsPrivateAclDefault(targetPath, aclOpts, ops?.execFileSync, getWinUserSid()));
 
   const { dir } = verifiedDir;
-  const lockPath = join(dir, `.reclaim-${deadDev}-${deadIno}.lock`);
-  const lockStage = join(dir, `.reclaim-stage-${process.pid}-${randomBytes(8).toString("hex")}.tmp`);
+  const owner = randomBytes(8).toString("hex");
+  const lockStage = join(dir, `.reclaim-stage-${process.pid}-${owner}.tmp`);
   const createFlags =
     constants.O_WRONLY |
     constants.O_CREAT |
@@ -1087,7 +1246,15 @@ function acquirePerInodeReclaimLock(
         throw new Error("Reclaim lock staging file changed during ACL enforcement");
       }
     }
-    fsWriteFile(fd, `${process.pid}\n`, "utf8");
+    const metadata: ReclaimLockMetadata = {
+      pid: process.pid,
+      owner,
+      deadDev,
+      deadIno,
+      gen,
+      createdAt: Date.now(),
+    };
+    fsWriteFile(fd, `${JSON.stringify(metadata)}\n`, "utf8");
     if (platform !== "win32") {
       fsFchmod(fd, 0o600);
     }
@@ -1127,13 +1294,13 @@ function acquirePerInodeReclaimLock(
     if (stageStat.isSymbolicLink() || !stageStat.isFile() || stageStat.dev !== lockDev || stageStat.ino !== lockIno) {
       throw new Error(`Reclaim lock staging file changed before link: ${lockStage}`);
     }
-    // Atomic no-replace publication keyed by the exact dead control-file inode (dev, ino):
-    // at most ONE reclaimer can ever win `.reclaim-${deadDev}-${deadIno}.lock`.
-    // A concurrent reclaimer gets EEXIST and fails closed without ever unlinking the winner's lock (M11).
+    // Atomic no-replace publication for (deadDev, deadIno, gen): at most ONE reclaimer
+    // can ever win `lockPath`. A concurrent reclaimer gets EEXIST without ever unlinking it.
     fsLink(lockStage, lockPath);
+    return { acquired: true, dev: lockDev!, ino: lockIno! };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-      throw new Error(`Another peekfeed launcher is currently reclaiming stale control file ${lockPath}`);
+      return { acquired: false };
     }
     throw err;
   } finally {
@@ -1145,16 +1312,119 @@ function acquirePerInodeReclaimLock(
       }
     }
   }
+}
 
-  const finalLockDev = lockDev!;
-  const finalLockIno = lockIno!;
-  return () => {
-    try {
-      safeUnlinkVerifiedFile(lockPath, { dev: finalLockDev, ino: finalLockIno }, verifiedDir, ops, getWinUserSid);
-    } catch {
-      // ignore
+/**
+ * Ownership-checked monotonic-generation per-inode reclaim lock:
+ * - Generation 0 uses `.reclaim-<dev>-<ino>.lock`; subsequent generations use `.reclaim-<dev>-<ino>.<gen>.lock`.
+ * - A live owner at generation `g` causes immediate fail-closed contention without unlinking its lock (M11).
+ * - A crashed/dead owner at generation `g` (verified dead PID while target control-file inode still matches)
+ *   is never raced on unlink; instead callers advance monotonically to `g + 1` where atomic `linkSync`
+ *   elects at most one superseding reclaimer. Superseded dead locks are cleaned up by exact verified inode
+ *   only after the stale control file has been replaced.
+ */
+function acquirePerInodeReclaimLock(
+  verifiedDir: VerifiedControlDir,
+  absPath: string,
+  deadDev: number,
+  deadIno: number,
+  ops?: ControlFileFsDeps,
+  resolveWinUserSid?: () => string,
+): (reclaimCompleted: boolean) => void {
+  const getWinUserSid = resolveWinUserSid ?? createWindowsUserSidResolver(ops?.execFileSync);
+  const { dir } = verifiedDir;
+  const supersededDeadLocks: Array<{ path: string; dev: number; ino: number }> = [];
+  let gen = 0;
+  let vanishRetries = 0;
+
+  while (gen < MAX_RECLAIM_GENERATIONS) {
+    const lockPath = reclaimLockPathForGen(dir, deadDev, deadIno, gen);
+    const attempt = tryPublishReclaimLockGeneration(
+      verifiedDir,
+      lockPath,
+      deadDev,
+      deadIno,
+      gen,
+      ops,
+      getWinUserSid,
+    );
+    if (attempt.acquired) {
+      const ownedLockDev = attempt.dev;
+      const ownedLockIno = attempt.ino;
+      return (reclaimCompleted: boolean) => {
+        if (reclaimCompleted) {
+          for (let i = supersededDeadLocks.length - 1; i >= 0; i--) {
+            const deadLock = supersededDeadLocks[i]!;
+            try {
+              safeUnlinkVerifiedFile(
+                deadLock.path,
+                { dev: deadLock.dev, ino: deadLock.ino },
+                verifiedDir,
+                ops,
+                getWinUserSid,
+              );
+            } catch {
+              // ignore
+            }
+          }
+        }
+        try {
+          safeUnlinkVerifiedFile(
+            lockPath,
+            { dev: ownedLockDev, ino: ownedLockIno },
+            verifiedDir,
+            ops,
+            getWinUserSid,
+          );
+        } catch {
+          // ignore
+        }
+      };
     }
-  };
+
+    const inspected = inspectReclaimLockFile(
+      lockPath,
+      deadDev,
+      deadIno,
+      gen,
+      verifiedDir,
+      ops,
+      getWinUserSid,
+    );
+
+    // Re-verify the stale control file still points to the exact dead inode before retrying or superseding.
+    assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
+    const currentTarget = inspectExistingFile(absPath, ops, getWinUserSid);
+    if (!currentTarget || currentTarget.stat.dev !== deadDev || currentTarget.stat.ino !== deadIno) {
+      throw new Error(`Control file changed during reclamation: ${absPath}`);
+    }
+    if (
+      currentTarget.record &&
+      isProcessAlive(currentTarget.record.pid) &&
+      currentTarget.record.pid !== process.pid
+    ) {
+      throw new Error(`Another peekfeed launcher (pid ${currentTarget.record.pid}) already owns ${absPath}`);
+    }
+
+    if (inspected.status === "missing") {
+      vanishRetries += 1;
+      if (vanishRetries > MAX_RECLAIM_VANISH_RETRIES) {
+        throw new Error(`Another peekfeed launcher is currently reclaiming stale control file ${lockPath}`);
+      }
+      continue;
+    }
+
+    if (inspected.status === "alive") {
+      throw new Error(`Another peekfeed launcher is currently reclaiming stale control file ${lockPath}`);
+    }
+
+    // Verified dead owner at generation `gen`: keep `lockPath` intact while stale target exists
+    // and advance monotonically to `gen + 1`.
+    supersededDeadLocks.push({ path: lockPath, dev: inspected.dev, ino: inspected.ino });
+    gen += 1;
+  }
+
+  throw new Error(`Exceeded maximum reclaim lock generations for stale control file ${absPath}`);
 }
 
 /**
@@ -1319,11 +1589,13 @@ export function writeLauncherControlFile(
         }
         const releaseLock = acquirePerInodeReclaimLock(
           verifiedDir,
+          absPath,
           existing.stat.dev,
           existing.stat.ino,
           ops,
           getWinUserSid,
         );
+        let reclaimCompleted = false;
         try {
           // Re-verify dir identity and absPath still points to the exact dead inode we locked before unlinking.
           assertVerifiedControlDir(verifiedDir, ops, getWinUserSid);
@@ -1350,8 +1622,9 @@ export function writeLauncherControlFile(
           }
           assertReadyToLink();
           fsLink(stagingPath, absPath);
+          reclaimCompleted = true;
         } finally {
-          releaseLock();
+          releaseLock(reclaimCompleted);
         }
       }
     }

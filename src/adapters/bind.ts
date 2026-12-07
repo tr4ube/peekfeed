@@ -346,8 +346,10 @@ function commandRunsBindEcho(rawCommand: string, nonce: string): boolean {
   return matchesStandaloneBindLine(executableLines[0]!, nonce);
 }
 
-const FAILED_TOOL_STATUS_RE = /^(?:error|denied|rejected|aborted|cancelled|canceled|failed)$/i;
-const CODEX_NON_ZERO_EXIT_BANNER_RE = /^(?:Process exited with code|Exit code:)\s*(?!0(?:\s|$))-?\d+/im;
+const FAILED_TOOL_STATUS_RE = /^(?:error|denied|rejected|aborted|cancelled|canceled|failed|timeout|timed_out)$/i;
+const COMPLETED_TOOL_STATUS_RE = /^(?:done|completed|succeeded|ok)$/i;
+const CODEX_NON_ZERO_EXIT_BANNER_RE =
+  /^(?:Process exited with code|Command exited with code|Exit code:)\s*(?!0(?:\.|\s|$))-?\d+/im;
 const CODEX_DENIAL_TEXT_RE = /\b(?:rejected|denied|aborted|cancelled|canceled|permission denied|not approved)\b/i;
 
 function nonEmptyTrimmedString(value: unknown): string | undefined {
@@ -358,6 +360,42 @@ function nonEmptyTrimmedString(value: unknown): string | undefined {
 
 function isFailedToolStatus(value: unknown): boolean {
   return typeof value === "string" && FAILED_TOOL_STATUS_RE.test(value.trim());
+}
+
+function isCompletedToolStatus(value: unknown): boolean {
+  return typeof value === "string" && COMPLETED_TOOL_STATUS_RE.test(value.trim());
+}
+
+function inspectExitCode(obj: JsonObject): "zero" | "nonzero" | "absent" {
+  const candidates: unknown[] = [];
+  if (Object.prototype.hasOwnProperty.call(obj, "exitCode") && obj.exitCode !== undefined) {
+    candidates.push(obj.exitCode);
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, "exit_code") && obj.exit_code !== undefined) {
+    candidates.push(obj.exit_code);
+  }
+  const meta = asObject(obj.metadata);
+  if (meta) {
+    if (Object.prototype.hasOwnProperty.call(meta, "exitCode") && meta.exitCode !== undefined) {
+      candidates.push(meta.exitCode);
+    }
+    if (Object.prototype.hasOwnProperty.call(meta, "exit_code") && meta.exit_code !== undefined) {
+      candidates.push(meta.exit_code);
+    }
+  }
+  if (candidates.length === 0) return "absent";
+  return candidates.every((value) => value === 0) ? "zero" : "nonzero";
+}
+
+function hasExplicitErrorField(obj: JsonObject): boolean {
+  return (
+    obj.is_error === true ||
+    obj.isError === true ||
+    isFailedToolStatus(obj.status) ||
+    obj.error === true ||
+    (typeof obj.error === "string" && obj.error.trim().length > 0) ||
+    asObject(obj.error) !== undefined
+  );
 }
 
 function commandMatchesBindNonce(command: BindCommand, nonce: string): boolean {
@@ -371,15 +409,195 @@ function outputContainsStandaloneNonceLine(text: string, nonce: string): boolean
     .some((line) => line.trim() === nonce);
 }
 
-function extractClaudeToolResultText(content: unknown): string {
+/**
+ * True when normalized command output contains ONLY the expected bind nonce
+ * (ignoring benign surrounding whitespace / blank lines and rejecting any extra lines or text).
+ */
+function outputIsCleanBindNonce(text: string, nonce: string): boolean {
+  const nonEmptyLines = text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return nonEmptyLines.length === 1 && nonEmptyLines[0] === nonce;
+}
+
+/**
+ * True when an Antigravity `run_command` output is either clean nonce output or the exact
+ * `Command exited with code 0.\n\nCommand output:\n<nonce>` wrapper with no extra lines.
+ */
+function outputIsCleanAntigravityBindNonce(text: string, nonce: string): boolean {
+  if (outputIsCleanBindNonce(text, nonce)) return true;
+  const nonEmptyLines = text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return (
+    nonEmptyLines.length === 3 &&
+    /^Command exited with code 0\.?$/.test(nonEmptyLines[0]!) &&
+    nonEmptyLines[1] === "Command output:" &&
+    nonEmptyLines[2] === nonce
+  );
+}
+
+function extractTextContent(content: unknown): string | undefined {
   if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
+  if (!Array.isArray(content)) return undefined;
   const parts: string[] = [];
   for (const item of content) {
     const obj = asObject(item);
-    if (typeof obj?.text === "string") parts.push(obj.text);
+    if (!obj) return undefined;
+    if (obj.type !== undefined && obj.type !== "text") return undefined;
+    if (typeof obj.text !== "string") return undefined;
+    parts.push(obj.text);
   }
   return parts.join("\n");
+}
+
+function extractAntigravityResponseObjects(record: JsonObject): JsonObject[] {
+  const out: JsonObject[] = [];
+  const typeLower = typeof record.type === "string" ? record.type.trim().toLowerCase() : "";
+  if (
+    typeLower === "tool_response" ||
+    typeLower === "tool_result" ||
+    typeLower === "tool_output" ||
+    typeLower === "function_response" ||
+    typeLower === "toolresponse" ||
+    typeLower === "functionresponse"
+  ) {
+    out.push(record);
+  }
+  for (const key of [
+    "toolResponse",
+    "tool_response",
+    "functionResponse",
+    "function_response",
+    "toolResult",
+    "tool_result",
+  ]) {
+    const nested = asObject(record[key]);
+    if (nested) out.push(nested);
+  }
+  for (const key of [
+    "toolResponses",
+    "tool_responses",
+    "functionResponses",
+    "function_responses",
+    "toolResults",
+    "tool_results",
+  ]) {
+    const arr = record[key];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        const obj = asObject(item);
+        if (obj) out.push(obj);
+      }
+    }
+  }
+  for (const key of ["parts", "content"]) {
+    const arr = record[key];
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      const obj = asObject(item);
+      if (!obj) continue;
+      const fnResp = asObject(obj.functionResponse) ?? asObject(obj.function_response);
+      if (fnResp) out.push(fnResp);
+      const toolResp = asObject(obj.toolResponse) ?? asObject(obj.tool_response);
+      if (toolResp) out.push(toolResp);
+      if (typeof obj.type === "string") {
+        const itemType = obj.type.trim().toLowerCase();
+        if (itemType === "tool_result" || itemType === "tool_response" || itemType === "function_response") {
+          out.push(obj);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function evaluateAntigravityToolResponse(
+  resp: JsonObject,
+  nonce: string,
+): { callId?: string; verdict: "confirmed" | "denied" | "none" } {
+  const inner = asObject(resp.response) ?? asObject(resp.result) ?? asObject(resp.payload);
+  const callId =
+    nonEmptyTrimmedString(resp.tool_call_id) ??
+    nonEmptyTrimmedString(resp.toolCallId) ??
+    nonEmptyTrimmedString(resp.call_id) ??
+    nonEmptyTrimmedString(resp.callId) ??
+    nonEmptyTrimmedString(resp.tool_use_id) ??
+    nonEmptyTrimmedString(resp.id) ??
+    (inner
+      ? nonEmptyTrimmedString(inner.tool_call_id) ??
+        nonEmptyTrimmedString(inner.toolCallId) ??
+        nonEmptyTrimmedString(inner.call_id) ??
+        nonEmptyTrimmedString(inner.callId) ??
+        nonEmptyTrimmedString(inner.id)
+      : undefined);
+  if (!callId) return { verdict: "none" };
+
+  const respName = nonEmptyTrimmedString(resp.name) ?? (inner ? nonEmptyTrimmedString(inner.name) : undefined);
+  if (respName !== undefined && respName !== "run_command") {
+    return { callId, verdict: "none" };
+  }
+
+  const outerExit = inspectExitCode(resp);
+  const innerExit = inner ? inspectExitCode(inner) : "absent";
+  if (
+    hasExplicitErrorField(resp) ||
+    (inner && hasExplicitErrorField(inner)) ||
+    outerExit === "nonzero" ||
+    innerExit === "nonzero"
+  ) {
+    return { callId, verdict: "denied" };
+  }
+
+  for (const s of [resp.stderr, resp.rawStderr, inner?.stderr, inner?.rawStderr]) {
+    if (typeof s === "string" && s.trim().length > 0) {
+      return { callId, verdict: "denied" };
+    }
+  }
+
+  const statusValues = [resp.status, inner?.status].filter((v) => v !== undefined);
+  if (statusValues.some((v) => !isCompletedToolStatus(v))) {
+    return { callId, verdict: "none" };
+  }
+  const hasCompletedStatus = statusValues.length > 0 && statusValues.every((v) => isCompletedToolStatus(v));
+  const hasZeroExit = outerExit === "zero" || innerExit === "zero";
+
+  const outputCandidates: unknown[] = [];
+  for (const container of inner ? [inner, resp] : [resp]) {
+    for (const field of ["output", "stdout", "rawStdout", "content", "text", "result"]) {
+      if (Object.prototype.hasOwnProperty.call(container, field) && container[field] !== undefined) {
+        if (container === resp && field === "result" && container[field] === inner) continue;
+        outputCandidates.push(container[field]);
+      }
+    }
+  }
+
+  if (outputCandidates.length > 0) {
+    let anyClean = false;
+    for (const raw of outputCandidates) {
+      const text = extractTextContent(raw);
+      if (text === undefined) {
+        return { callId, verdict: "none" };
+      }
+      if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) {
+        return { callId, verdict: "denied" };
+      }
+      if (!outputIsCleanAntigravityBindNonce(text, nonce)) {
+        return { callId, verdict: "none" };
+      }
+      anyClean = true;
+    }
+    return { callId, verdict: anyClean ? "confirmed" : "none" };
+  }
+
+  if (hasCompletedStatus && hasZeroExit) {
+    return { callId, verdict: "confirmed" };
+  }
+  return { callId, verdict: "none" };
 }
 
 function evaluateCodexCallOutput(payload: JsonObject, nonce: string): "confirmed" | "denied" | "none" {
@@ -490,7 +708,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
     for (const call of record.tool_calls) {
       const c = asObject(call);
       if (c?.name !== "run_command") continue;
-      if (c.is_error === true || isFailedToolStatus(c.status)) continue;
+      if (hasExplicitErrorField(c) || inspectExitCode(c) === "nonzero") continue;
       const args = asObject(c.args);
       if (typeof args?.CommandLine !== "string") continue;
       const unwrapped = unwrapJsonQuotedString(args.CommandLine);
@@ -502,7 +720,7 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
   }
   // generic RawAgentEvent JSONL
   if (record.kind === "tool_call") {
-    if (record.is_error === true || isFailedToolStatus(record.status)) return [];
+    if (hasExplicitErrorField(record) || inspectExitCode(record) === "nonzero") return [];
     const schema = lookupToolSchema(GENERIC_TOOL_SCHEMAS, record.toolName);
     if (!schema) return [];
     const command = commandFromSchema(record, schema);
@@ -586,13 +804,17 @@ export function transcriptLinesHaveBindExecution(
           if (b?.type !== "tool_result") continue;
           const toolUseId = nonEmptyTrimmedString(b.tool_use_id);
           if (!toolUseId) continue;
-          if (b.is_error === true || isFailedToolStatus(b.status)) {
+          if (b.is_error === true || b.isError === true || isFailedToolStatus(b.status)) {
+            deniedIds.add(toolUseId);
+            continue;
+          }
+          const text = extractTextContent(b.content);
+          if (text !== undefined && CODEX_DENIAL_TEXT_RE.test(text)) {
             deniedIds.add(toolUseId);
             continue;
           }
           if (!requestedBindIds.has(toolUseId)) continue;
-          const text = extractClaudeToolResultText(b.content);
-          if (outputContainsStandaloneNonceLine(text, nonce)) {
+          if (text !== undefined && outputIsCleanBindNonce(text, nonce)) {
             confirmedBindIds.add(toolUseId);
           }
         }
@@ -735,7 +957,229 @@ export function transcriptLinesHaveBindExecution(
     return false;
   }
 
-  return lines.some((line) => isStructuredBindExecutionLine(line.trim(), agent, nonce));
+  if (agent === "antigravity") {
+    const requestedBindIds = new Set<string>();
+    const confirmedBindIds = new Set<string>();
+    const deniedIds = new Set<string>();
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || !trimmed.startsWith("{")) continue;
+      let record: JsonObject | undefined;
+      try {
+        record = asObject(JSON.parse(trimmed));
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+
+      if (record.type === "PLANNER_RESPONSE" && Array.isArray(record.tool_calls)) {
+        for (const call of record.tool_calls) {
+          const c = asObject(call);
+          if (c?.name !== "run_command") continue;
+          const id =
+            nonEmptyTrimmedString(c.id) ??
+            nonEmptyTrimmedString(c.call_id) ??
+            nonEmptyTrimmedString(c.callId) ??
+            nonEmptyTrimmedString(c.tool_call_id) ??
+            nonEmptyTrimmedString(c.toolCallId);
+          if (!id) continue;
+          if (hasExplicitErrorField(c) || inspectExitCode(c) === "nonzero") {
+            deniedIds.add(id);
+            continue;
+          }
+          const args = asObject(c.args);
+          if (typeof args?.CommandLine !== "string") continue;
+          const unwrapped = unwrapJsonQuotedString(args.CommandLine);
+          if (typeof unwrapped === "string" && commandMatchesBindNonce({ kind: "shell", text: unwrapped }, nonce)) {
+            requestedBindIds.add(id);
+          }
+        }
+      }
+
+      const responses = extractAntigravityResponseObjects(record);
+      for (const resp of responses) {
+        const { callId, verdict } = evaluateAntigravityToolResponse(resp, nonce);
+        if (!callId) continue;
+        if (verdict === "denied") {
+          deniedIds.add(callId);
+        } else if (verdict === "confirmed" && requestedBindIds.has(callId)) {
+          confirmedBindIds.add(callId);
+        }
+      }
+    }
+
+    for (const id of confirmedBindIds) {
+      if (!deniedIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  if (agent === "generic") {
+    const requestedBindIds = new Set<string>();
+    const confirmedBindIds = new Set<string>();
+    const deniedIds = new Set<string>();
+    let anonymousConfirmSeq = 0;
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || !trimmed.startsWith("{")) continue;
+      let record: JsonObject | undefined;
+      try {
+        record = asObject(JSON.parse(trimmed));
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+
+      const kind = typeof record.kind === "string" ? record.kind : typeof record.type === "string" ? record.type : "";
+
+      if (kind === "tool_call") {
+        const callId =
+          nonEmptyTrimmedString(record.call_id) ??
+          nonEmptyTrimmedString(record.callId) ??
+          nonEmptyTrimmedString(record.tool_call_id) ??
+          nonEmptyTrimmedString(record.toolCallId) ??
+          nonEmptyTrimmedString(record.id);
+
+        const exitState = inspectExitCode(record);
+        const failed =
+          hasExplicitErrorField(record) ||
+          exitState === "nonzero" ||
+          (typeof record.stderr === "string" && record.stderr.trim().length > 0) ||
+          (typeof record.rawStderr === "string" && record.rawStderr.trim().length > 0);
+        if (failed) {
+          if (callId) deniedIds.add(callId);
+          continue;
+        }
+
+        const schema = lookupToolSchema(GENERIC_TOOL_SCHEMAS, record.toolName);
+        const command = schema ? commandFromSchema(record, schema) : undefined;
+        const matchesCommand = command !== undefined && commandMatchesBindNonce(command, nonce);
+
+        if (matchesCommand && callId) {
+          requestedBindIds.add(callId);
+        }
+        const isKnownBindRequest =
+          matchesCommand ||
+          (callId !== undefined &&
+            requestedBindIds.has(callId) &&
+            (record.toolName === undefined || schema !== undefined) &&
+            record.command === undefined);
+        if (!isKnownBindRequest) continue;
+
+        // Pending/running/in_progress/unknown statuses NEVER confirm.
+        if (record.status !== undefined && !isCompletedToolStatus(record.status)) {
+          continue;
+        }
+
+        const outputCandidates: unknown[] = [];
+        for (const field of ["rawStdout", "stdout", "output"]) {
+          if (Object.prototype.hasOwnProperty.call(record, field) && record[field] !== undefined) {
+            outputCandidates.push(record[field]);
+          }
+        }
+        let hasCleanInlineOutput = false;
+        let inlineOutputInvalid = false;
+        for (const raw of outputCandidates) {
+          const text = extractTextContent(raw);
+          if (text === undefined) {
+            inlineOutputInvalid = true;
+            break;
+          }
+          if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) {
+            if (callId) deniedIds.add(callId);
+            inlineOutputInvalid = true;
+            break;
+          }
+          if (!outputIsCleanBindNonce(text, nonce)) {
+            inlineOutputInvalid = true;
+            break;
+          }
+          hasCleanInlineOutput = true;
+        }
+        if (inlineOutputInvalid) continue;
+
+        const hasAffirmativeCompletion =
+          isCompletedToolStatus(record.status) || exitState === "zero" || hasCleanInlineOutput;
+        if (hasAffirmativeCompletion) {
+          const confirmKey = callId ?? `__generic_anon_${++anonymousConfirmSeq}`;
+          confirmedBindIds.add(confirmKey);
+        }
+        continue;
+      }
+
+      if (kind === "tool_result") {
+        const callId =
+          nonEmptyTrimmedString(record.tool_call_id) ??
+          nonEmptyTrimmedString(record.toolCallId) ??
+          nonEmptyTrimmedString(record.call_id) ??
+          nonEmptyTrimmedString(record.callId) ??
+          nonEmptyTrimmedString(record.tool_use_id) ??
+          nonEmptyTrimmedString(record.toolUseId) ??
+          nonEmptyTrimmedString(record.id);
+        if (!callId) continue;
+
+        if (record.toolName !== undefined && !lookupToolSchema(GENERIC_TOOL_SCHEMAS, record.toolName)) {
+          continue;
+        }
+
+        const exitState = inspectExitCode(record);
+        if (
+          hasExplicitErrorField(record) ||
+          exitState === "nonzero" ||
+          (typeof record.stderr === "string" && record.stderr.trim().length > 0) ||
+          (typeof record.rawStderr === "string" && record.rawStderr.trim().length > 0)
+        ) {
+          deniedIds.add(callId);
+          continue;
+        }
+
+        if (record.status !== undefined && !isCompletedToolStatus(record.status)) {
+          continue;
+        }
+
+        const outputCandidates: unknown[] = [];
+        for (const field of ["rawStdout", "stdout", "output", "content", "text", "result"]) {
+          if (Object.prototype.hasOwnProperty.call(record, field) && record[field] !== undefined) {
+            outputCandidates.push(record[field]);
+          }
+        }
+        let hasCleanOutput = false;
+        let outputInvalid = false;
+        for (const raw of outputCandidates) {
+          const text = extractTextContent(raw);
+          if (text === undefined) {
+            outputInvalid = true;
+            break;
+          }
+          if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) {
+            deniedIds.add(callId);
+            outputInvalid = true;
+            break;
+          }
+          if (!outputIsCleanBindNonce(text, nonce)) {
+            outputInvalid = true;
+            break;
+          }
+          hasCleanOutput = true;
+        }
+        if (outputInvalid) continue;
+        if (!requestedBindIds.has(callId)) continue;
+
+        if (hasCleanOutput || (isCompletedToolStatus(record.status) && exitState === "zero")) {
+          confirmedBindIds.add(callId);
+        }
+      }
+    }
+
+    for (const id of confirmedBindIds) {
+      if (!deniedIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  return false;
 }
 
 /** True when the last `maxScanBytes` of a regular, non-symlinked file hold a bind execution record. */

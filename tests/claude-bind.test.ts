@@ -1016,9 +1016,10 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
     expect(await findSessionByBindNonce(nonce, options())).toBeUndefined();
 
-    // Real target Antigravity session with JSON-quoted CommandLine and workspace Cwd.
+    // Pending Antigravity PLANNER_RESPONSE alone (without execution result) MUST NOT bind.
+    const targetFile = join(antigravityBrainDir, "conv-target", ".system_generated", "logs", "transcript.jsonl");
     const targetPath = writeJsonl(
-      join(antigravityBrainDir, "conv-target", ".system_generated", "logs", "transcript.jsonl"),
+      targetFile,
       20_000,
       {
         type: "PLANNER_RESPONSE",
@@ -1026,6 +1027,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
         content: "Binding session.",
         tool_calls: [
           {
+            id: "ag-bind-1",
             name: "run_command",
             args: {
               Cwd: JSON.stringify(workspaceDir),
@@ -1034,6 +1036,19 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
           },
         ],
       },
+    );
+    expect(await findSessionByBindNonce(nonce, options())).toBeUndefined();
+
+    // Once the correlated non-error tool response with clean nonce output lands, it binds.
+    appendFileSync(
+      targetPath,
+      `${JSON.stringify({
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-bind-1",
+        name: "run_command",
+        output: `${nonce}\n`,
+      })}\n`,
     );
 
     const found = await findSessionByBindNonce(nonce, options());
@@ -1046,20 +1061,30 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
   test("findSessionByBindNonce enforces the (dev, ino) pinned at discovery when the file is replaced", async () => {
     const nonce = generateBindNonce();
-    const record = {
-      type: "PLANNER_RESPONSE",
-      step_index: 1,
-      tool_calls: [
-        {
-          name: "run_command",
-          args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(formatBindCommand(nonce)) },
-        },
-      ],
-    };
+    const records = [
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-swap-1",
+            name: "run_command",
+            args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(formatBindCommand(nonce)) },
+          },
+        ],
+      },
+      {
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-swap-1",
+        name: "run_command",
+        output: `${nonce}\n`,
+      },
+    ];
     const targetPath = writeJsonl(
       join(antigravityBrainDir, "conv-swap", ".system_generated", "logs", "transcript.jsonl"),
       20_000,
-      record,
+      ...records,
     );
 
     // Control: with no swap the session binds, so the failure below is attributable to the swap only.
@@ -1077,7 +1102,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
         expect(candidates.map((c) => c.sourceLocation)).toEqual([targetPath]);
         expect(candidates[0]?.ino).toBe(pinnedIno);
         const replacementPath = `${targetPath}.replacement`;
-        writeJsonl(replacementPath, 30_000, record);
+        writeJsonl(replacementPath, 30_000, ...records);
         expect(lstatSync(replacementPath).ino).not.toBe(pinnedIno);
         renameSync(replacementPath, targetPath);
       },
@@ -1094,23 +1119,33 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
   test("scanCandidatesForBindNonce fails closed when pinned (dev, ino) no longer matches after inode replacement", () => {
     const nonce = generateBindNonce();
-    const record = {
-      type: "PLANNER_RESPONSE",
-      step_index: 1,
-      tool_calls: [
-        {
-          name: "run_command",
-          args: {
-            Cwd: JSON.stringify(workspaceDir),
-            CommandLine: JSON.stringify(formatBindCommand(nonce)),
+    const records = [
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-pin-1",
+            name: "run_command",
+            args: {
+              Cwd: JSON.stringify(workspaceDir),
+              CommandLine: JSON.stringify(formatBindCommand(nonce)),
+            },
           },
-        },
-      ],
-    };
+        ],
+      },
+      {
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-pin-1",
+        name: "run_command",
+        output: `${nonce}\n`,
+      },
+    ];
     const targetPath = writeJsonl(
       join(antigravityBrainDir, "conv-pin", ".system_generated", "logs", "transcript.jsonl"),
       20_000,
-      record,
+      ...records,
     );
     const originalStat = lstatSync(targetPath);
     const pinnedCandidate = {
@@ -1130,7 +1165,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
     // Create a replacement file while original still exists to guarantee a distinct inode, then swap atomically.
     const replacementPath = `${targetPath}.replacement`;
-    writeJsonl(replacementPath, 30_000, record);
+    writeJsonl(replacementPath, 30_000, ...records);
     const replacementStat = lstatSync(replacementPath);
     expect(replacementStat.ino).not.toBe(originalStat.ino);
     renameSync(replacementPath, targetPath);
