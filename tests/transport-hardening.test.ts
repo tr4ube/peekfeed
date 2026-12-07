@@ -1,4 +1,5 @@
 import { describe, expect, jest, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
@@ -12,6 +13,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -164,6 +166,13 @@ function pidAlive(pid: number): boolean {
 }
 
 const posixTest = process.platform === "win32" ? test.skip : test;
+
+function createTestIpcPipePath(tempDir: string, name: string): string {
+  if (process.platform === "win32") {
+    return `\\\\.\\pipe\\peekfeed-test-${name}-${process.pid}-${randomBytes(6).toString("hex")}`;
+  }
+  return join(tempDir, `${name}.sock`);
+}
 const linuxTest = process.platform === "linux" ? test : test.skip;
 
 describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
@@ -9390,7 +9399,7 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
 
   test("Finding 1a: failed Windows tunnel command with no surviving descendants confirms teardown via Job Object and lets CLI exit cleanly", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "pf-winjob-empty-"));
-    const sockPath = join(tempDir, "job.sock");
+    const sockPath = createTestIpcPipePath(tempDir, "winjob-empty");
     try {
       const mock = createMockWindowsJobSupervisorSpawn({
         mode: "exit-no-descendants",
@@ -9485,7 +9494,7 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
 
   test("Finding 1b: failed Windows tunnel command with surviving descendants cleans them up via Job Object and lets CLI exit cleanly", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "pf-winjob-desc-"));
-    const sockPath = join(tempDir, "job.sock");
+    const sockPath = createTestIpcPipePath(tempDir, "winjob-desc");
     try {
       const mock = createMockWindowsJobSupervisorSpawn({
         mode: "exit-with-descendants",
@@ -9570,7 +9579,7 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
 
   test("Finding 1c: Windows Job Object termination failure retains retryCleanup until retry succeeds, then lets CLI exit cleanly", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "pf-winjob-retry-"));
-    const sockPath = join(tempDir, "job.sock");
+    const sockPath = createTestIpcPipePath(tempDir, "winjob-retry");
     try {
       // Fail the first 2 TERMINATE attempts (1 in adapter.start, 1 in handleStartupError)
       // so createShareShutdownController retains SIGINT/SIGTERM for a user retry, then succeed on the 3rd.
@@ -9857,8 +9866,8 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
 
   test("Astra re-review Finding 1: Windows terminateTree/close after early control socket disconnect rejects with channel error (not ReferenceError) and does not cache the rejection", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "pf-winjob-closed-sock-"));
-    const sockPath1 = join(tempDir, "job-direct.sock");
-    const sockPath2 = join(tempDir, "job-adapter.sock");
+    const sockPath1 = createTestIpcPipePath(tempDir, "job-direct");
+    const sockPath2 = createTestIpcPipePath(tempDir, "job-adapter");
     try {
       // 1. Direct spawnWindowsJobSupervisedCommand + job.terminateTree()
       let directSocketClosed!: () => void;
@@ -11675,25 +11684,25 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
         },
       });
 
-    // Case 1: Fixed 0755 directory mount (both ignored chmodSync and unsupported EPERM/ENOTSUP/ENOSYS/EINVAL)
+    // Case 1: Fixed 0755 directory mount (both ignored fchmodSync and unsupported EPERM/ENOTSUP/ENOSYS/EINVAL)
     // must fail cleanly before writing hostToken or publishing host.json.
     for (const modeChangeBehavior of ["ignored", "EPERM", "ENOTSUP", "ENOSYS", "EINVAL"] as const) {
       const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-dir-${modeChangeBehavior.toLowerCase()}-`));
       try {
         const hostToken = `tok-fixed-dir-${modeChangeBehavior}`;
         const writtenChunks: string[] = [];
-        const chmodMock = ((_p: Parameters<typeof chmodSync>[0], _m: Parameters<typeof chmodSync>[1]) => {
+        const fchmodMock = ((_fd: number, _m: number) => {
           if (modeChangeBehavior !== "ignored") {
-            throw makeErrno(modeChangeBehavior, `synthetic ${modeChangeBehavior} chmodSync`);
+            throw makeErrno(modeChangeBehavior, `synthetic ${modeChangeBehavior} fchmodSync`);
           }
-        }) as typeof chmodSync;
-        const lstatMock = ((p: Parameters<typeof lstatSync>[0]) => {
-          const real = lstatSync(p);
+        }) as typeof fchmodSync;
+        const fstatMock = ((fd: number) => {
+          const real = fstatSync(fd);
           if (real.isDirectory()) {
             return withFakeMode(real, 0o755);
           }
           return real;
-        }) as typeof lstatSync;
+        }) as typeof fstatSync;
         const writeMock = ((
           fd: number,
           buf: NodeJS.ArrayBufferView,
@@ -11718,8 +11727,8 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
             },
             root,
             {
-              chmodSyncImpl: chmodMock,
-              lstatSyncImpl: lstatMock,
+              fchmodSyncImpl: fchmodMock,
+              fstatSyncImpl: fstatMock,
               writeSyncImpl: writeMock,
             },
           ),
@@ -11857,15 +11866,14 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       }
     }
 
-    // Case 3: Private mount (0700 dirs, 0600 files) where fchmodSync and chmodSync return EPERM
-    // (including on the initial temp lock BEFORE linkSync) and linkSync returns EPERM/EOPNOTSUPP:
-    // must tolerate EPERM because effective modes are verified private, reach the directory-rename
-    // fallback cleanly, publish host.json, and clean up cleanly!
+    // Case 3: Private mount (0700 dirs, 0600 files) where fchmodSync returns EPERM
+    // (including on directory descriptors and the initial temp lock BEFORE linkSync) and linkSync
+    // returns EPERM/EOPNOTSUPP: must tolerate EPERM because effective modes are verified private,
+    // reach the directory-rename fallback cleanly, publish host.json, and clean up cleanly!
     for (const linkCode of ["EPERM", "EOPNOTSUPP"] as const) {
       const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-private-eperm-${linkCode.toLowerCase()}-`));
       try {
         let fchmodEpermCount = 0;
-        let chmodEpermCount = 0;
         let linkCalls = 0;
         const cleanup = publishHostMetadata(
           {
@@ -11878,10 +11886,6 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
           },
           root,
           {
-            chmodSyncImpl: (() => {
-              chmodEpermCount += 1;
-              throw makeErrno("EPERM", "synthetic EPERM chmodSync");
-            }) as unknown as typeof chmodSync,
             fchmodSyncImpl: (() => {
               fchmodEpermCount += 1;
               throw makeErrno("EPERM", "synthetic EPERM fchmodSync");
@@ -11894,6 +11898,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
             }) as typeof lstatSync,
             fstatSyncImpl: ((fd: number) => {
               const real = fstatSync(fd);
+              if (real.isDirectory()) return withFakeMode(real, 0o700);
               if (real.isFile()) return withFakeMode(real, 0o600);
               return real;
             }) as typeof fstatSync,
@@ -11904,8 +11909,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
           },
         );
 
-        expect(chmodEpermCount).toBeGreaterThanOrEqual(2);
-        expect(fchmodEpermCount).toBeGreaterThanOrEqual(3); // initial temp lock + fallback owner.json + temp host.json
+        expect(fchmodEpermCount).toBeGreaterThanOrEqual(5); // dir fds + initial temp lock + fallback owner.json + temp host.json
         expect(linkCalls).toBe(1);
         expect(existsSync(cleanup.hostMetaPath)).toBe(true);
         const published = JSON.parse(readFileSync(cleanup.hostMetaPath, "utf8")) as { hostToken: string };
@@ -11924,14 +11928,13 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
 });
 
 describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardown & MCP share URL query stripping)", () => {
-  test("Finding 1: CloudflareTunnelAdapter awaits child termination before rejecting when onSpawnedCleanup throws or rejects", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-throw-"));
+  posixTest("Finding 1 (POSIX real shell): CloudflareTunnelAdapter awaits real child termination before rejecting when onSpawnedCleanup throws", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-throw-real-"));
     try {
       const fakeBin = join(tempDir, "fake-cloudflared");
       writeFileSync(fakeBin, "#!/bin/sh\nexec sleep 30\n");
       chmodSync(fakeBin, 0o755);
 
-      // Case 1: Synchronous throw with a real spawned process — child must exit BEFORE start() rejects.
       let realChild: ChildProcess | undefined;
       const realAdapter = new CloudflareTunnelAdapter({
         binaryPath: fakeBin,
@@ -11962,6 +11965,19 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
       expect(realChild!.exitCode !== null || realChild!.signalCode !== null).toBe(true);
       if (realChild!.pid !== undefined) {
         expect(pidAlive(realChild!.pid)).toBe(false);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 1: CloudflareTunnelAdapter awaits child termination before rejecting when onSpawnedCleanup throws or rejects", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-throw-"));
+    try {
+      const fakeBin = join(tempDir, "fake-cloudflared");
+      writeFileSync(fakeBin, "synthetic-cloudflared-stub\n");
+      if (process.platform !== "win32") {
+        chmodSync(fakeBin, 0o755);
       }
 
       // Case 2: Controlled fake child with delayed exit — start() must wait for exit before rejecting.
@@ -12051,8 +12067,7 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
     }
   });
 
-  test("Finding 1: CommandTunnelAdapter awaits child termination before rejecting when onSpawnedCleanup throws or rejects", async () => {
-    // Case 1: Synchronous throw with a real spawned process (injected spawnImpl wrapper) — child exited before reject.
+  posixTest("Finding 1 (POSIX real shell): CommandTunnelAdapter awaits real child termination before rejecting when onSpawnedCleanup throws", async () => {
     let realChild: ChildProcess | undefined;
     const realAdapter = new CommandTunnelAdapter({
       commandTemplate: "exec sleep 30",
@@ -12084,7 +12099,9 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
     if (realChild!.pid !== undefined) {
       expect(pidAlive(realChild!.pid)).toBe(false);
     }
+  });
 
+  test("Finding 1: CommandTunnelAdapter awaits child termination before rejecting when onSpawnedCleanup throws or rejects", async () => {
     // Case 2: Controlled fake child with delayed exit — start() must await exit before rejecting.
     const fakeDelayed = createControlledFakeChild({ exitOnTermDelayMs: 40 });
     const delayedAdapter = new CommandTunnelAdapter({
@@ -12374,8 +12391,8 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
 });
 
 describe("Astra PR #26 re-review regression tests (startup timeout with pending onSpawnedCleanup & browser backlog waitMs)", () => {
-  test("Finding 1a: CloudflareTunnelAdapter enforces startupTimeoutMs while onSpawnedCleanup is pending, awaits child exit, and ignores late settlement", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-timeout-"));
+  posixTest("Finding 1a (POSIX real shell): CloudflareTunnelAdapter enforces startupTimeoutMs while onSpawnedCleanup is pending and terminates real child", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-timeout-real-"));
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
       unhandled.push(reason);
@@ -12389,7 +12406,6 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
       );
       chmodSync(fakeBin, 0o755);
 
-      // Case 1: Real spawned process prints URL immediately, onSpawnedCleanup never settles, 50ms timeout.
       let realChild: ChildProcess | undefined;
       const realAdapter = new CloudflareTunnelAdapter({
         binaryPath: fakeBin,
@@ -12422,6 +12438,28 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
       expect(realChild!.exitCode !== null || realChild!.signalCode !== null).toBe(true);
       if (realChild!.pid !== undefined) {
         expect(pidAlive(realChild!.pid)).toBe(false);
+      }
+
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 1a: CloudflareTunnelAdapter enforces startupTimeoutMs while onSpawnedCleanup is pending, awaits child exit, and ignores late settlement", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-timeout-"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const fakeBin = join(tempDir, "fake-cloudflared");
+      writeFileSync(fakeBin, "synthetic-cloudflared-stub\n");
+      if (process.platform !== "win32") {
+        chmodSync(fakeBin, 0o755);
       }
 
       // Case 2: Controlled fake child with delayed exit (30ms) + never-settling, late-resolving, and late-rejecting callbacks.
@@ -12506,14 +12544,13 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
     }
   });
 
-  test("Finding 1b: CommandTunnelAdapter enforces startupTimeoutMs while onSpawnedCleanup is pending, awaits child exit, and ignores late settlement", async () => {
+  posixTest("Finding 1b (POSIX real shell): CommandTunnelAdapter enforces startupTimeoutMs while onSpawnedCleanup is pending and terminates real child", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
       unhandled.push(reason);
     };
     process.on("unhandledRejection", onUnhandled);
     try {
-      // Case 1: Real spawned process prints URL immediately, onSpawnedCleanup never settles, 50ms timeout.
       let realChild: ChildProcess | undefined;
       const realAdapter = new CommandTunnelAdapter({
         commandTemplate: "echo https://demo-cmd-pending.example.test && exec sleep 30",
@@ -12548,6 +12585,20 @@ describe("Astra PR #26 re-review regression tests (startup timeout with pending 
         expect(pidAlive(realChild!.pid)).toBe(false);
       }
 
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("Finding 1b: CommandTunnelAdapter enforces startupTimeoutMs while onSpawnedCleanup is pending, awaits child exit, and ignores late settlement", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
       // Case 2: Controlled fake child with delayed exit (30ms) + never-settling, late-resolving, and late-rejecting callbacks.
       for (const mode of ["never", "late-resolve", "late-reject"] as const) {
         const fake = createControlledFakeChild({ exitOnTermDelayMs: 30 });
@@ -12922,11 +12973,10 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
     process.on("unhandledRejection", onUnhandled);
     try {
       const fakeBin = join(tempDir, "fake-cloudflared");
-      writeFileSync(
-        fakeBin,
-        "#!/bin/sh\necho 'https://demo-cf-real-exit.trycloudflare.com' >&2\nexit 1\n",
-      );
-      chmodSync(fakeBin, 0o755);
+      writeFileSync(fakeBin, "synthetic-cloudflared-stub\n");
+      if (process.platform !== "win32") {
+        chmodSync(fakeBin, 0o755);
+      }
 
       // Case 1: Controlled fake child emits URL, exits (non-zero, zero, or error) while onSpawnedCleanup is pending,
       // then registration resolves or rejects late -> start() must reject cleanly without unhandled rejections.
@@ -12974,15 +13024,13 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
           fake.proc.emit("error", new Error("synthetic cloudflared runtime error"));
         }
 
-        // Wait a tick so exit/error is processed while registration is still pending, then settle registration.
-        await new Promise((r) => setTimeout(r, 15));
+        const outcome = await startResult;
         if (scenario.lateSettle === "resolve") {
           resolveReg();
         } else {
           rejectReg(new Error("synthetic late cf registration failure"));
         }
 
-        const outcome = await startResult;
         expect(outcome.ok).toBe(false);
         const caught = outcome.ok ? undefined : outcome.err;
         expect(caught).toBeInstanceOf(Error);
@@ -12993,7 +13041,29 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
         }
       }
 
-      // Case 2: Real spawned shell process prints URL and immediately exits while onSpawnedCleanup is pending.
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("Finding 1a (POSIX real shell): CloudflareTunnelAdapter rejects startup when real shell child exits while onSpawnedCleanup is pending", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-exit-during-reg-real-"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const fakeBin = join(tempDir, "fake-cloudflared");
+      writeFileSync(
+        fakeBin,
+        "#!/bin/sh\necho 'https://demo-cf-real-exit.trycloudflare.com' >&2\nexit 1\n",
+      );
+      chmodSync(fakeBin, 0o755);
+
       let realChild: ChildProcess | undefined;
       const realAdapter = new CloudflareTunnelAdapter({
         binaryPath: fakeBin,
@@ -13020,23 +13090,16 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
           (err) => ({ ok: false as const, err }),
         );
 
-      const exitDeadline = Date.now() + 2_000;
-      while (
-        (!realChild || (realChild.exitCode === null && realChild.signalCode === null)) &&
-        Date.now() < exitDeadline
-      ) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
+      const realOutcome = await realStartResult;
       expect(realChild).toBeDefined();
       expect(realChild!.exitCode).toBe(1);
-
-      resolveRealReg();
-      const realOutcome = await realStartResult;
       expect(realOutcome.ok).toBe(false);
       const caughtReal = realOutcome.ok ? undefined : realOutcome.err;
       expect(caughtReal).toBeInstanceOf(Error);
       expect((caughtReal as Error).message).toMatch(/cloudflared exited during startup cleanup registration/i);
 
+      // Exercise late settlement only AFTER the exit-specific rejection has been observed.
+      resolveRealReg();
       await new Promise((r) => setTimeout(r, 25));
       expect(unhandled).toEqual([]);
     } finally {
@@ -13054,17 +13117,31 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
     process.on("unhandledRejection", onUnhandled);
     try {
       // Case 1: Direct controlled fake child emits URL, then exits/errors while onSpawnedCleanup is pending.
+      // Omit `pid` and inject failing OS signal guards so teardown exclusively targets `fake.proc.kill`
+      // and can never signal an unrelated process group or PID on the host OS.
       for (const scenario of [
         { name: "exit-1-late-resolve", trigger: "exit-1", lateSettle: "resolve" },
         { name: "exit-0-late-resolve", trigger: "exit-0", lateSettle: "resolve" },
         { name: "exit-1-late-reject", trigger: "exit-1", lateSettle: "reject" },
         { name: "error-late-resolve", trigger: "error", lateSettle: "resolve" },
       ] as const) {
-        const fake = createControlledFakeChild({ pid: 63200 + scenario.name.length, exitOnTermDelayMs: 5 });
+        const osSignalCalls: string[] = [];
+        const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
         const adapter = new CommandTunnelAdapter({
           commandTemplate: "synthetic-tunnel --port {port}",
           startupTimeoutMs: 2_000,
-          terminateOptions: { termGraceMs: 300, killWaitMs: 300 },
+          terminateOptions: {
+            termGraceMs: 300,
+            killWaitMs: 300,
+            processKill: (pid, sig) => {
+              osSignalCalls.push(`processKill(${pid},${String(sig)})`);
+              throw new Error(`Unexpected OS processKill(${pid}, ${String(sig)})`);
+            },
+            taskkill: async (pid) => {
+              osSignalCalls.push(`taskkill(${pid})`);
+              throw new Error(`Unexpected OS taskkill(${pid})`);
+            },
+          },
           spawnImpl: (() => fake.proc) as unknown as typeof spawn,
         });
 
@@ -13097,65 +13174,28 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
           fake.proc.emit("error", new Error("synthetic command runtime error"));
         }
 
-        await new Promise((r) => setTimeout(r, 15));
+        const outcome = await startResult;
         if (scenario.lateSettle === "resolve") {
           resolveReg();
         } else {
           rejectReg(new Error("synthetic late cmd registration failure"));
         }
 
-        const outcome = await startResult;
+        expect(osSignalCalls).toEqual([]);
+        expect(fake.hasExited()).toBe(true);
         expect(outcome.ok).toBe(false);
         const caught = outcome.ok ? undefined : outcome.err;
         expect(caught).toBeInstanceOf(Error);
         if (scenario.trigger === "error") {
+          expect(fake.signals.length).toBeGreaterThan(0);
           expect((caught as Error).message).toBe("synthetic command runtime error");
         } else {
           expect((caught as Error).message).toMatch(/Tunnel command exited during startup cleanup registration/i);
         }
       }
 
-      // Case 2: Real POSIX supervisor — supervised command emits URL then exits while onSpawnedCleanup is pending.
-      if (process.platform !== "win32") {
-        const markerFile = join(tempDir, "cmd-exited");
-        const posixAdapter = new CommandTunnelAdapter({
-          commandTemplate: `echo https://demo-posix-die-during-reg.example.test && sleep 0.05 && touch '${markerFile}' && exit 2`,
-          startupTimeoutMs: 3_000,
-          terminateOptions: { termGraceMs: 500, killWaitMs: 500 },
-        });
-
-        let resolvePosixReg!: () => void;
-        const posixStartResult = posixAdapter
-          .start({
-            localPort: 4173,
-            streamId: "stream-cmd-posix-exit-reg",
-            onSpawnedCleanup: (() =>
-              new Promise<void>((resolve) => {
-                resolvePosixReg = resolve;
-              })) as unknown as (cleanup: () => Promise<void>) => void,
-          })
-          .then(
-            (handle) => ({ ok: true as const, handle }),
-            (err) => ({ ok: false as const, err }),
-          );
-
-        const markerDeadline = Date.now() + 2_000;
-        while (!existsSync(markerFile) && Date.now() < markerDeadline) {
-          await new Promise((r) => setTimeout(r, 10));
-        }
-        expect(existsSync(markerFile)).toBe(true);
-        await new Promise((r) => setTimeout(r, 40));
-        resolvePosixReg();
-
-        const posixOutcome = await posixStartResult;
-        expect(posixOutcome.ok).toBe(false);
-        const caughtPosix = posixOutcome.ok ? undefined : posixOutcome.err;
-        expect(caughtPosix).toBeInstanceOf(Error);
-        expect((caughtPosix as Error).message).toMatch(/Tunnel command exited during startup cleanup registration \(code=2\)/i);
-      }
-
       // Case 3: Windows job supervisor reports CMD_EXIT with surviving descendants while onSpawnedCleanup is pending.
-      const sockPath = join(tempDir, "win-exit-during-reg.sock");
+      const sockPath = createTestIpcPipePath(tempDir, "win-exit-during-reg");
       let terminateSent = false;
       const fakeWin = createControlledFakeChild({ pid: 63290, exitOnTermDelayMs: 5 });
       let triggerCmdExit!: () => void;
@@ -13252,6 +13292,52 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
     } finally {
       process.off("unhandledRejection", onUnhandled);
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  posixTest("Finding 1b (POSIX real supervisor): CommandTunnelAdapter rejects on supervised command exit before late registration settles", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const posixAdapter = new CommandTunnelAdapter({
+        commandTemplate: "echo https://demo-posix-die-during-reg.example.test && sleep 0.05 && exit 2",
+        startupTimeoutMs: 3_000,
+        terminateOptions: { termGraceMs: 500, killWaitMs: 500 },
+      });
+
+      let resolvePosixReg!: () => void;
+      const posixStartResult = posixAdapter
+        .start({
+          localPort: 4173,
+          streamId: "stream-cmd-posix-exit-reg",
+          onSpawnedCleanup: (() =>
+            new Promise<void>((resolve) => {
+              resolvePosixReg = resolve;
+            })) as unknown as (cleanup: () => Promise<void>) => void,
+        })
+        .then(
+          (handle) => ({ ok: true as const, handle }),
+          (err) => ({ ok: false as const, err }),
+        );
+
+      // Keep registration pending until start() rejects from the supervised command exit under startupTimeoutMs.
+      const posixOutcome = await posixStartResult;
+      expect(posixOutcome.ok).toBe(false);
+      const caughtPosix = posixOutcome.ok ? undefined : posixOutcome.err;
+      expect(caughtPosix).toBeInstanceOf(Error);
+      expect((caughtPosix as Error).message).toMatch(
+        /Tunnel command exited during startup cleanup registration \(code=2\)/i,
+      );
+
+      // Only resolve registration AFTER observing the exit-specific rejection to exercise late settlement.
+      resolvePosixReg();
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
     }
   });
 
@@ -13371,7 +13457,7 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
     expect(formatted).toContain("service_host: visible-host.example.test");
 
     // End-to-end check through CommandTunnelAdapter startup failure error message.
-    const fake = createControlledFakeChild({ pid: 63310, exitOnTermDelayMs: 5 });
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapter = new CommandTunnelAdapter({
       commandTemplate: "synthetic-tunnel --port {port}",
       startupTimeoutMs: 2_000,
@@ -13406,7 +13492,7 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
     const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-win-idle-peer-"));
     try {
       // Case 1: Silent unauthenticated peer connected when teardown/dispose runs -> peer is closed immediately.
-      const sockPath1 = join(tempDir, "idle-teardown.sock");
+      const sockPath1 = createTestIpcPipePath(tempDir, "idle-teardown");
       let capturedPipe1 = "";
       const fake1 = createControlledFakeChild({ pid: 63401, exitOnTermDelayMs: 5 });
       const winProc1 = await spawnWindowsJobSupervisedCommand({
@@ -13445,7 +13531,7 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
       expect(silentPeer1.destroyed).toBe(true);
 
       // Case 2: Silent unauthenticated peer connected BEFORE real supervisor authenticates -> destroyed upon real auth.
-      const sockPath2 = join(tempDir, "idle-before-auth.sock");
+      const sockPath2 = createTestIpcPipePath(tempDir, "idle-before-auth");
       let capturedPipe2 = "";
       let capturedToken2 = "";
       const fake2 = createControlledFakeChild({ pid: 63402, exitOnTermDelayMs: 5 });
@@ -13510,7 +13596,7 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
       winProc2.dispose?.();
 
       // Case 3: Silent unauthenticated peer exceeds authTimeoutMs -> automatically destroyed by handshake deadline.
-      const sockPath3 = join(tempDir, "idle-auth-timeout.sock");
+      const sockPath3 = createTestIpcPipePath(tempDir, "idle-auth-timeout");
       let capturedPipe3 = "";
       const fake3 = createControlledFakeChild({ pid: 63404, exitOnTermDelayMs: 5 });
       const winProc3 = await spawnWindowsJobSupervisedCommand({
@@ -13547,4 +13633,398 @@ describe("Astra PR #26 second re-review regression tests (exit during pending re
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+});
+
+describe("Astra PR #26 third re-review regression tests (prefixed/JSON diagnostics, YAML plain-scalar continuations, and host-meta directory fd TOCTOU)", () => {
+  test("Finding 1: TunnelDiagnosticLog redacts multi-word secrets in bracket-prefixed diagnostics, equals-separated KV diagnostics, and JSON objects", async () => {
+    // Exact three reproductions from Finding 1.
+    const bracketLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    bracketLog.createStreamCollector().push("[ERROR] password: first dummy words\n");
+    expect(bracketLog.format()).toBe("[ERROR] password: [REDACTED:SECRET]");
+
+    const eqLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    eqLog.createStreamCollector().push("ERR password=first dummy words\n");
+    expect(eqLog.format()).toBe("ERR password=[REDACTED:SECRET]");
+
+    const jsonLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    jsonLog.createStreamCollector().push('{"passphrase":"dummy words"}\n');
+    expect(jsonLog.format()).toBe('{"passphrase":"[REDACTED:SECRET]"}');
+
+    // Broad matrix of prefixed, equals-separated, and structured JSON/flow diagnostic lines.
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push(
+      [
+        "[ERROR] password: first dummy words",
+        "[2026-01-01T00:00:00Z] [WARN] passphrase: alpha beta gamma",
+        "[ERROR] db.passphrase=bracketEqOne bracketEqTwo",
+        "ERR password=first dummy words",
+        "WARN api_key=eqKeyOne eqKeyTwo eqKeyThree",
+        "ERR client_secret=eqSecOne eqSecTwo",
+        '{"passphrase":"dummy words"}',
+        '{"passphrase":"jsonMultiOne jsonMultiTwo","status":"visible_json_ok","api_key":"jsonKeyA jsonKeyB"}',
+        '{"nested":{"db.password":"nestedPwOne nestedPwTwo","host":"visible-nested.example.test"}}',
+        '[{"passphrase":"arrSecretOne arrSecretTwo"},{"status":"visible_arr_ok"}]',
+        '{"msg":"[ERROR] password: embeddedBracketOne embeddedBracketTwo","status":"visible_embedded_ok"}',
+        '{"msg":"ERR password=embeddedEqOne embeddedEqTwo","status":"visible_embedded_eq_ok"}',
+        '{"msg":"{\\"passphrase\\":\\"escapedJsonOne escapedJsonTwo\\",\\"status\\":\\"visible_escaped_ok\\"}"}',
+        '[INFO] config={"passphrase":"prefixedJsonOne prefixedJsonTwo","status":"visible_prefixed_json"}',
+        "{passphrase: flowOne flowTwo, status: visible_flow_ok}",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    const forbidden = [
+      "first",
+      "dummy",
+      "words",
+      "alpha",
+      "beta",
+      "gamma",
+      "bracketEqOne",
+      "bracketEqTwo",
+      "eqKeyOne",
+      "eqKeyTwo",
+      "eqKeyThree",
+      "eqSecOne",
+      "eqSecTwo",
+      "jsonMultiOne",
+      "jsonMultiTwo",
+      "jsonKeyA",
+      "jsonKeyB",
+      "nestedPwOne",
+      "nestedPwTwo",
+      "arrSecretOne",
+      "arrSecretTwo",
+      "embeddedBracketOne",
+      "embeddedBracketTwo",
+      "embeddedEqOne",
+      "embeddedEqTwo",
+      "escapedJsonOne",
+      "escapedJsonTwo",
+      "prefixedJsonOne",
+      "prefixedJsonTwo",
+      "flowOne",
+      "flowTwo",
+    ];
+    for (const leaked of forbidden) {
+      expect(formatted).not.toContain(leaked);
+    }
+
+    expect(formatted).toContain("[ERROR] password: [REDACTED:SECRET]");
+    expect(formatted).toContain("[2026-01-01T00:00:00Z] [WARN] passphrase: [REDACTED:SECRET]");
+    expect(formatted).toContain("[ERROR] db.passphrase=[REDACTED:SECRET]");
+    expect(formatted).toContain("ERR password=[REDACTED:SECRET]");
+    expect(formatted).toContain("WARN api_key=[REDACTED:SECRET]");
+    expect(formatted).toContain('{"passphrase":"[REDACTED:SECRET]"}');
+    expect(formatted).toContain(
+      '{"passphrase":"[REDACTED:SECRET]","status":"visible_json_ok","api_key":"[REDACTED:SECRET]"}',
+    );
+    expect(formatted).toContain('"host":"visible-nested.example.test"');
+    expect(formatted).toContain('{"status":"visible_arr_ok"}');
+    expect(formatted).toContain(
+      '{"msg":"[ERROR] password: [REDACTED:SECRET]","status":"visible_embedded_ok"}',
+    );
+    expect(formatted).toContain(
+      '{"msg":"ERR password=[REDACTED:SECRET]","status":"visible_embedded_eq_ok"}',
+    );
+    expect(formatted).toContain('\\"passphrase\\":\\"[REDACTED:SECRET]\\"');
+    expect(formatted).toContain('\\"status\\":\\"visible_escaped_ok\\"');
+    expect(formatted).toContain(
+      '[INFO] config={"passphrase":"[REDACTED:SECRET]","status":"visible_prefixed_json"}',
+    );
+    expect(formatted).toContain("{passphrase: [REDACTED:SECRET], status: visible_flow_ok}");
+
+    // End-to-end check through CommandTunnelAdapter startup failure error message.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write("[ERROR] password: first dummy words\n");
+          fake.stderr.write("ERR password=second dummy words\n");
+          fake.stderr.write('{"passphrase":"third dummy words","status":"visible_e2e"}\n');
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let caught: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-prefixed-json-e2e" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    for (const leaked of ["first", "second", "third", "dummy", "words"]) {
+      expect(msg).not.toContain(leaked);
+    }
+    expect(msg).toContain("[ERROR] password: [REDACTED:SECRET]");
+    expect(msg).toContain("ERR password=[REDACTED:SECRET]");
+    expect(msg).toContain('{"passphrase":"[REDACTED:SECRET]","status":"visible_e2e"}');
+  });
+
+  test("Finding 2: TunnelDiagnosticLog suppresses indented YAML plain-scalar and unclosed-quoted continuations until dedent", async () => {
+    // Exact reproduction from Finding 2.
+    const exactLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    exactLog
+      .createStreamCollector()
+      .push("password: first word\n  remaining dummy words\nservice_host: visible-top.example.test\n");
+    const exactFormatted = exactLog.format();
+    for (const leaked of ["first", " word", "remaining", "dummy", "words"]) {
+      expect(exactFormatted).not.toContain(leaked);
+    }
+    expect(exactFormatted).toContain("password: [REDACTED:SECRET]");
+    expect(exactFormatted).toContain("service_host: visible-top.example.test");
+
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 8000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+    collector.push(
+      [
+        // 1. Nested YAML mapping: indented continuation suppressed, sibling at same indent preserved.
+        "auth:",
+        "  password: nestedFirstWord",
+        "    nestedContAlpha nestedContBeta",
+        "    nestedContGamma:noSpaceContinuation",
+        "  service_host: visible-nested-sibling.example.test",
+        // 2. YAML sequence-item mapping: deeper continuation suppressed, sibling key preserved.
+        "accounts:",
+        "  - passphrase: seqFirstWord",
+        "      seqContDelta seqContEpsilon",
+        "    service_host: visible-seq-sibling.example.test",
+        "  - label: visible-next-seq-item",
+        // 3. Blank line inside multi-line YAML plain scalar still suppresses subsequent indented line.
+        "token: plainBeforeBlank",
+        "",
+        "  plainAfterBlankOne plainAfterBlankTwo",
+        "region: visible-after-blank",
+        // 4. Unclosed quoted YAML multiline scalar suppresses indented continuation.
+        'api_key: "quotedStartOne',
+        '  quotedContTwo quotedContThree"',
+        "mode: visible-after-multiline-quote",
+        // 5. Closed single-line quoted scalar does NOT suppress a subsequent indented line.
+        'secret: "singleLineClosedSecret"',
+        "  visible_after_closed_quote: keep_visible_val",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    const forbidden = [
+      "nestedFirstWord",
+      "nestedContAlpha",
+      "nestedContBeta",
+      "nestedContGamma",
+      "noSpaceContinuation",
+      "seqFirstWord",
+      "seqContDelta",
+      "seqContEpsilon",
+      "plainBeforeBlank",
+      "plainAfterBlankOne",
+      "plainAfterBlankTwo",
+      "quotedStartOne",
+      "quotedContTwo",
+      "quotedContThree",
+      "singleLineClosedSecret",
+    ];
+    for (const leaked of forbidden) {
+      expect(formatted).not.toContain(leaked);
+    }
+
+    expect(formatted).toContain("  password: [REDACTED:SECRET]");
+    expect(formatted).toContain("  service_host: visible-nested-sibling.example.test");
+    expect(formatted).toContain("  - passphrase: [REDACTED:SECRET]");
+    expect(formatted).toContain("    service_host: visible-seq-sibling.example.test");
+    expect(formatted).toContain("  - label: visible-next-seq-item");
+    expect(formatted).toContain("region: visible-after-blank");
+    expect(formatted).toContain("mode: visible-after-multiline-quote");
+    expect(formatted).toContain('secret: "[REDACTED:SECRET]"');
+    expect(formatted).toContain("  visible_after_closed_quote: keep_visible_val");
+
+    // End-to-end check through CommandTunnelAdapter startup failure error message.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2_000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write("password: first word\n");
+          fake.stderr.write("  remaining dummy words\n");
+          fake.stderr.write("status: visible_yaml_e2e\n");
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let caught: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "stream-yaml-cont-e2e" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const msg = (caught as Error).message;
+    for (const leaked of ["first", " word", "remaining", "dummy", "words"]) {
+      expect(msg).not.toContain(leaked);
+    }
+    expect(msg).toContain("password: [REDACTED:SECRET]");
+    expect(msg).toContain("status: visible_yaml_e2e");
+  });
+
+  posixTest(
+    "Finding 6: publishHostMetadata uses O_DIRECTORY|O_NOFOLLOW + fchmodSync/fstatSync and never chmods a swapped symlink target or publishes into a replaced directory",
+    () => {
+      const sampleMeta = {
+        localUrl: "http://127.0.0.1:4173",
+        hostToken: "tok-synthetic-dirfd-toctou",
+        ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+        t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+        shareUrl: "https://dirfd-toctou.example.test",
+        startedAt: Date.now(),
+      };
+
+      // Case 1: Pre-existing symlink at `.peekfeed` pointing to a 0755 victim directory is rejected
+      // immediately by O_NOFOLLOW without altering the victim directory's mode or writing host.json.
+      {
+        const root = mkdtempSync(join(tmpdir(), "peekfeed-dirfd-prelink-"));
+        try {
+          const victimDir = join(root, "victim");
+          mkdirSync(victimDir, { mode: 0o755 });
+          chmodSync(victimDir, 0o755);
+          symlinkSync(victimDir, join(root, ".peekfeed"));
+
+          expect(() => publishHostMetadata(sampleMeta, root)).toThrow(
+            /Refusing to write host metadata into non-directory or symlink/,
+          );
+          expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+          expect(existsSync(join(victimDir, "host.json"))).toBe(false);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+
+      // Case 2: TOCTOU symlink swap right after openSync(O_DIRECTORY|O_NOFOLLOW) and right before
+      // fchmodSync(fd, 0o700): fchmodSync modifies only the original opened directory inode (movedDir),
+      // leaves victimDir at 0755 untouched, and fails identity verification before publishing host.json.
+      {
+        const root = mkdtempSync(join(tmpdir(), "peekfeed-dirfd-toctou-symlink-"));
+        try {
+          const dotPeekfeed = join(root, ".peekfeed");
+          const movedDir = join(root, "moved-original");
+          const victimDir = join(root, "victim");
+          mkdirSync(dotPeekfeed, { mode: 0o755 });
+          chmodSync(dotPeekfeed, 0o755);
+          mkdirSync(victimDir, { mode: 0o755 });
+          chmodSync(victimDir, 0o755);
+
+          let swapped = false;
+          expect(() =>
+            publishHostMetadata(sampleMeta, root, {
+              onBeforeDirFchmod: (dirPath) => {
+                if (!swapped && dirPath === dotPeekfeed) {
+                  swapped = true;
+                  renameSync(dotPeekfeed, movedDir);
+                  symlinkSync(victimDir, dotPeekfeed);
+                }
+              },
+            }),
+          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+
+          expect(swapped).toBe(true);
+          // Victim directory permissions MUST remain untouched (0755), while the original opened fd was chmodded to 0700.
+          expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+          expect(statSync(movedDir).mode & 0o777).toBe(0o700);
+          expect(existsSync(join(victimDir, "host.json"))).toBe(false);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+
+      // Case 3: TOCTOU replacement with a brand-new real 0755 directory (different inode) right
+      // before fchmodSync: fchmodSync modifies only the original opened inode, new `.peekfeed` stays
+      // 0755 untouched, and identity verification rejects publication.
+      {
+        const root = mkdtempSync(join(tmpdir(), "peekfeed-dirfd-toctou-newdir-"));
+        try {
+          const dotPeekfeed = join(root, ".peekfeed");
+          const movedDir = join(root, "moved-original");
+          mkdirSync(dotPeekfeed, { mode: 0o755 });
+          chmodSync(dotPeekfeed, 0o755);
+
+          let swapped = false;
+          expect(() =>
+            publishHostMetadata(sampleMeta, root, {
+              onBeforeDirFchmod: (dirPath) => {
+                if (!swapped && dirPath === dotPeekfeed) {
+                  swapped = true;
+                  renameSync(dotPeekfeed, movedDir);
+                  mkdirSync(dotPeekfeed, { mode: 0o755 });
+                  chmodSync(dotPeekfeed, 0o755);
+                }
+              },
+            }),
+          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+
+          expect(swapped).toBe(true);
+          expect(statSync(dotPeekfeed).mode & 0o777).toBe(0o755);
+          expect(statSync(movedDir).mode & 0o777).toBe(0o700);
+          expect(existsSync(join(dotPeekfeed, "host.json"))).toBe(false);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+
+      // Case 4: Swapping `.peekfeed` with a symlink AFTER directory fchmodSync succeeds (right
+      // before `renameSync(temporaryFile, hostMetaPath)`) is caught by pre-publish identity verification.
+      {
+        const root = mkdtempSync(join(tmpdir(), "peekfeed-dirfd-prereplace-"));
+        try {
+          const dotPeekfeed = join(root, ".peekfeed");
+          const movedDir = join(root, "moved-in-cs");
+          const victimDir = join(root, "victim-in-cs");
+          mkdirSync(dotPeekfeed, { mode: 0o700 });
+          chmodSync(dotPeekfeed, 0o700);
+          mkdirSync(victimDir, { mode: 0o755 });
+          chmodSync(victimDir, 0o755);
+
+          let swappedAfterWrite = false;
+          expect(() =>
+            publishHostMetadata(sampleMeta, root, {
+              writeSyncImpl: ((
+                fd: number,
+                buf: NodeJS.ArrayBufferView,
+                offset?: number,
+                length?: number,
+                position?: number | null,
+              ) => {
+                const res = writeSync(fd, buf, offset, length, position);
+                const slice = Buffer.from(
+                  buf.buffer,
+                  buf.byteOffset + (offset ?? 0),
+                  length ?? buf.byteLength,
+                ).toString("utf8");
+                if (!swappedAfterWrite && slice.includes(sampleMeta.hostToken)) {
+                  swappedAfterWrite = true;
+                  renameSync(dotPeekfeed, movedDir);
+                  symlinkSync(victimDir, dotPeekfeed);
+                }
+                return res;
+              }) as unknown as typeof writeSync,
+            }),
+          ).toThrow(/Refusing to write host metadata into replaced directory or symlink/);
+
+          expect(swappedAfterWrite).toBe(true);
+          expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+          expect(existsSync(join(victimDir, "host.json"))).toBe(false);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
 });

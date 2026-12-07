@@ -1,6 +1,5 @@
 import { randomBytes } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
   fchmodSync,
@@ -101,12 +100,12 @@ interface AcquiredLock {
 }
 
 interface HostMetaFsOps {
-  chmodSync: typeof chmodSync;
   fchmodSync: typeof fchmodSync;
   lstatSync: typeof lstatSync;
   fstatSync: typeof fstatSync;
   linkSync: typeof linkSync;
   writeSync: typeof writeSync;
+  onBeforeDirFchmod?: (dirPath: string) => void;
 }
 
 interface LockAcquisitionContext {
@@ -116,20 +115,20 @@ interface LockAcquisitionContext {
 }
 
 function resolveFsOps(options?: {
-  chmodSyncImpl?: typeof chmodSync;
   fchmodSyncImpl?: typeof fchmodSync;
   lstatSyncImpl?: typeof lstatSync;
   fstatSyncImpl?: typeof fstatSync;
   linkSyncImpl?: typeof linkSync;
   writeSyncImpl?: typeof writeSync;
+  onBeforeDirFchmod?: (dirPath: string) => void;
 }): HostMetaFsOps {
   return {
-    chmodSync: options?.chmodSyncImpl ?? chmodSync,
     fchmodSync: options?.fchmodSyncImpl ?? fchmodSync,
     lstatSync: options?.lstatSyncImpl ?? lstatSync,
     fstatSync: options?.fstatSyncImpl ?? fstatSync,
     linkSync: options?.linkSyncImpl ?? linkSync,
     writeSync: options?.writeSyncImpl ?? writeSync,
+    onBeforeDirFchmod: options?.onBeforeDirFchmod,
   };
 }
 
@@ -210,36 +209,105 @@ function ensurePrivateFdMode(
 }
 
 /**
+ * Verifies that `dirPath` still refers to the same non-symlink directory inode (`dev`/`ino`)
+ * that was previously opened and validated.
+ */
+function assertDirectoryIdentityUnchanged(
+  dirPath: string,
+  expected: { dev: number; ino: number },
+  fsOps: HostMetaFsOps,
+): ReturnType<typeof lstatSync> {
+  const pathStat = fsOps.lstatSync(dirPath);
+  if (
+    pathStat.isSymbolicLink() ||
+    !pathStat.isDirectory() ||
+    pathStat.dev !== expected.dev ||
+    pathStat.ino !== expected.ino
+  ) {
+    throw new Error(
+      `Refusing to write host metadata into replaced directory or symlink: ${dirPath}`,
+    );
+  }
+  return pathStat;
+}
+
+/**
  * Ensures `dirPath` is a non-symlink directory with private effective permissions
- * (`(mode & 0o077) === 0`) on POSIX platforms.
+ * (`(mode & 0o077) === 0`) on POSIX platforms without TOCTOU pathname `chmodSync`.
  *
- * Unsupported `chmodSync` errors (`EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`, `EPERM`, `EINVAL`) are
- * tolerated ONLY when `lstatSync(dirPath)` proves the effective mode is already private.
+ * On POSIX, opens the directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`,
+ * applies `fchmodSync` on that descriptor, verifies directory type and effective private
+ * mode via `fstatSync(fd)`, and verifies via `lstatSync(dirPath)` that the path still
+ * points to the same `(dev, ino)` directory before returning.
+ *
+ * Unsupported `fchmodSync` errors (`EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`, `EPERM`, `EINVAL`)
+ * are tolerated ONLY when `fstatSync(fd)` proves the effective mode is already private.
  */
 function ensurePrivateDirectoryMode(
   dirPath: string,
   fsOps: HostMetaFsOps,
-): ReturnType<typeof lstatSync> {
-  const initialStat = fsOps.lstatSync(dirPath);
-  if (initialStat.isSymbolicLink() || !initialStat.isDirectory()) {
-    throw new Error(`Refusing to write host metadata into non-directory or symlink: ${dirPath}`);
+): ReturnType<typeof fstatSync> {
+  if (process.platform === "win32") {
+    const stat = fsOps.lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Refusing to write host metadata into non-directory or symlink: ${dirPath}`);
+    }
+    return stat;
   }
-  if (process.platform !== "win32") {
+
+  let fd: number | undefined;
+  try {
     try {
-      fsOps.chmodSync(dirPath, 0o700);
+      fd = openSync(
+        dirPath,
+        constants.O_RDONLY |
+          (constants.O_DIRECTORY ?? 0) |
+          (constants.O_NOFOLLOW ?? 0) |
+          (constants.O_NONBLOCK ?? 0),
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP" || code === "ENOTDIR" || code === "EMLINK") {
+        throw new Error(
+          `Refusing to write host metadata into non-directory or symlink: ${dirPath}`,
+        );
+      }
+      throw err;
+    }
+
+    const openStat = fsOps.fstatSync(fd);
+    if (!openStat.isDirectory()) {
+      throw new Error(`Refusing to write host metadata into non-directory or symlink: ${dirPath}`);
+    }
+
+    fsOps.onBeforeDirFchmod?.(dirPath);
+
+    try {
+      fsOps.fchmodSync(fd, 0o700);
     } catch (err) {
       if (!isChmodUnsupportedError(err)) {
         throw err;
       }
     }
-    const verifiedStat = fsOps.lstatSync(dirPath);
-    if (verifiedStat.isSymbolicLink() || !verifiedStat.isDirectory()) {
+
+    const verifiedFdStat = fsOps.fstatSync(fd);
+    if (!verifiedFdStat.isDirectory()) {
       throw new Error(`Refusing to write host metadata into non-directory or symlink: ${dirPath}`);
     }
-    assertPrivatePosixMode(verifiedStat.mode, dirPath, "directory");
-    return verifiedStat;
+    assertPrivatePosixMode(verifiedFdStat.mode, dirPath, "directory");
+
+    const pathStat = assertDirectoryIdentityUnchanged(dirPath, verifiedFdStat, fsOps);
+    assertPrivatePosixMode(pathStat.mode, dirPath, "directory");
+    return verifiedFdStat;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors during teardown
+      }
+    }
   }
-  return initialStat;
 }
 
 function writeFullBufferToFd(
@@ -361,7 +429,7 @@ function tryAcquireLockFileViaDirRename(
   try {
     mkdirSync(tmpDir, { mode: 0o700 });
     tmpDirCreated = true;
-    ensurePrivateDirectoryMode(tmpDir, ctx.fsOps);
+    const ensuredDirStat = ensurePrivateDirectoryMode(tmpDir, ctx.fsOps);
 
     const tmpOwnerPath = resolve(tmpDir, LOCK_DIR_OWNER_NAME);
     fd = openSync(tmpOwnerPath, openFlags, 0o600);
@@ -370,7 +438,7 @@ function tryAcquireLockFileViaDirRename(
     closeSync(fd);
     fd = undefined;
 
-    const dirStat = ctx.fsOps.lstatSync(tmpDir);
+    const dirStat = assertDirectoryIdentityUnchanged(tmpDir, ensuredDirStat, ctx.fsOps);
 
     try {
       renameSync(tmpDir, lockPath);
@@ -1220,8 +1288,8 @@ export interface PublishHostMetadataOptions {
   onInCriticalSection?: () => void;
   /** Optional test hook overriding `linkSync` (e.g. to simulate filesystems without hard links such as exFAT/FAT32). */
   linkSyncImpl?: typeof linkSync;
-  /** Optional test hook overriding `chmodSync` (e.g. to simulate fixed-permission or chmod-unsupported mounts). */
-  chmodSyncImpl?: typeof chmodSync;
+  /** Optional test hook invoked after opening a directory with `O_DIRECTORY | O_NOFOLLOW` and right before `fchmodSync`. */
+  onBeforeDirFchmod?: (dirPath: string) => void;
   /** Optional test hook overriding `fchmodSync` (e.g. to simulate `EPERM`/`ENOTSUP` or ignored mode changes). */
   fchmodSyncImpl?: typeof fchmodSync;
   /** Optional test hook overriding `lstatSync` (e.g. to simulate fixed `0644`/`0755` mount modes). */
@@ -1249,13 +1317,13 @@ export function publishHostMetadata(
 
   const ensureValidDirectory = () => {
     try {
-      ensurePrivateDirectoryMode(directory, fsOps);
+      return ensurePrivateDirectoryMode(directory, fsOps);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
         throw err;
       }
       mkdirSync(directory, { recursive: true, mode: 0o700 });
-      ensurePrivateDirectoryMode(directory, fsOps);
+      return ensurePrivateDirectoryMode(directory, fsOps);
     }
   };
 
@@ -1276,12 +1344,12 @@ export function publishHostMetadata(
   const publishedIno = withHostMetadataLock(
     directory,
     () => {
-      ensureValidDirectory();
+      const verifiedDirStat = ensureValidDirectory();
       options?.onInCriticalSection?.();
       const temporaryDirectory = mkdtempSync(resolve(directory, "host-"));
       let fd: number | undefined;
       try {
-        ensurePrivateDirectoryMode(temporaryDirectory, fsOps);
+        const verifiedTempDirStat = ensurePrivateDirectoryMode(temporaryDirectory, fsOps);
         const temporaryFile = resolve(temporaryDirectory, "host.json");
         fd = openSync(
           temporaryFile,
@@ -1302,6 +1370,8 @@ export function publishHostMetadata(
         }
         closeSync(fd);
         fd = undefined;
+        assertDirectoryIdentityUnchanged(directory, verifiedDirStat, fsOps);
+        assertDirectoryIdentityUnchanged(temporaryDirectory, verifiedTempDirStat, fsOps);
         renameSync(temporaryFile, hostMetaPath);
         return finalStat.ino;
       } finally {
