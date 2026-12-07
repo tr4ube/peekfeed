@@ -1056,20 +1056,21 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         "dummy-token-after-stale",
       );
 
-      // Cleanup while live lock is held must fail safe without deleting host.json or the live lockfile.
-      cleanup();
+      // Cleanup while live lock is held must fail closed and surface the lock timeout error
+      // without deleting host.json or the live lockfile.
+      expect(() => cleanup()).toThrow(/Timed out waiting for host metadata lock/);
       expect(existsSync(hostMetaPath)).toBe(true);
       expect(readFileSync(lockPath, "utf8")).toBe(liveLockPayload);
       unlinkSync(lockPath);
 
-      // Symlinked lockfile must be refused without touching its target or host.json.
+      // Symlinked lockfile must be refused and surface the error without touching its target or host.json.
       const victimLock = resolve(targetDir, "victim.lock");
       writeFileSync(victimLock, "do-not-touch\n", { mode: 0o600 });
       symlinkSync(victimLock, lockPath);
       expect(() =>
         publishHostMetadata(sampleMeta("dummy-token-symlock"), dir, { lockTimeoutMs: 60 }),
       ).toThrow(/non-regular host metadata lockfile/);
-      cleanup();
+      expect(() => cleanup()).toThrow(/non-regular host metadata lockfile/);
       expect(lstatSync(lockPath).isSymbolicLink()).toBe(true);
       expect(readFileSync(victimLock, "utf8")).toBe("do-not-touch\n");
       expect(existsSync(hostMetaPath)).toBe(true);
@@ -10458,137 +10459,241 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }
   });
 
-  test("Astra Finding 1: runShare reports non-zero exit and diagnostic when host metadata cleanup rejects alongside successful transport close", async () => {
+  test("Astra Finding 1: runShare reports non-zero exit and diagnostic when production removeHostMetadata fails to unlink share-owned host.json", async () => {
     const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
       const err = new Error(message) as NodeJS.ErrnoException;
       err.code = code;
       return err;
     };
 
-    const dir = makeTempDir("cli-share-host-meta-cleanup-fail");
-    const hostMetaPath = resolve(dir, ".peekfeed/host.json");
-    const tunnelPid = 545451;
-    let tunnelAlive = true;
-    let tunnelClosed = false;
-    let tunnelExitCode: number | null = null;
-    const tunnelChild = new EventEmitter() as ChildProcess;
-    const tunnelStdout = new PassThrough();
-    const tunnelStderr = new PassThrough();
-    Object.defineProperty(tunnelChild, "pid", { value: tunnelPid });
-    Object.defineProperty(tunnelChild, "stdout", { value: tunnelStdout });
-    Object.defineProperty(tunnelChild, "stderr", { value: tunnelStderr });
-    Object.defineProperty(tunnelChild, "exitCode", { get: () => tunnelExitCode });
-    Object.defineProperty(tunnelChild, "signalCode", { get: () => null });
-    tunnelChild.kill = (() => true) as ChildProcess["kill"];
+    const runShareWithProductionCleanupFailure = async (mode: "unlink-eacces" | "chmod-0500") => {
+      const dir = makeTempDir(`cli-share-host-meta-cleanup-${mode}`);
+      const peekfeedDir = resolve(dir, ".peekfeed");
+      const hostMetaPath = resolve(peekfeedDir, "host.json");
+      const lockPath = resolve(peekfeedDir, "host.lock");
+      const tunnelPid = mode === "unlink-eacces" ? 545451 : 545461;
+      let tunnelAlive = true;
+      let tunnelClosed = false;
+      let tunnelExitCode: number | null = null;
+      const tunnelChild = new EventEmitter() as ChildProcess;
+      const tunnelStdout = new PassThrough();
+      const tunnelStderr = new PassThrough();
+      Object.defineProperty(tunnelChild, "pid", { value: tunnelPid });
+      Object.defineProperty(tunnelChild, "stdout", { value: tunnelStdout });
+      Object.defineProperty(tunnelChild, "stderr", { value: tunnelStderr });
+      Object.defineProperty(tunnelChild, "exitCode", { get: () => tunnelExitCode });
+      Object.defineProperty(tunnelChild, "signalCode", { get: () => null });
+      tunnelChild.kill = (() => true) as ChildProcess["kill"];
 
-    let recordedExitCode: number | undefined;
-    let resolveExit!: (code: number) => void;
-    const exitPromise = new Promise<number>((r) => {
-      resolveExit = r;
-    });
-    let removeMetadataCalled = 0;
+      let recordedExitCode: number | undefined;
+      let resolveExit!: (code: number) => void;
+      const exitPromise = new Promise<number>((r) => {
+        resolveExit = r;
+      });
+      let unlinkAttempts = 0;
 
-    const savedConsoleError = console.error;
-    const savedConsoleLog = console.log;
-    const errorLogs: string[] = [];
-    const stdoutLogs: string[] = [];
-    console.error = (...args: unknown[]) => {
-      errorLogs.push(args.map(String).join(" "));
-    };
-    console.log = (...args: unknown[]) => {
-      stdoutLogs.push(args.map(String).join(" "));
-    };
+      const savedConsoleError = console.error;
+      const savedConsoleLog = console.log;
+      const errorLogs: string[] = [];
+      const stdoutLogs: string[] = [];
+      console.error = (...args: unknown[]) => {
+        errorLogs.push(args.map(String).join(" "));
+      };
+      console.log = (...args: unknown[]) => {
+        stdoutLogs.push(args.map(String).join(" "));
+      };
 
-    try {
-      await runShare(
-        {
-          demo: true,
-          workspace: dir,
-          "tunnel-cmd": "synthetic-tunnel --port {port}",
-          "no-tui": true,
-          json: true,
-          port: "0",
-        },
-        {
-          commandTunnelOptions: {
-            startupTimeoutMs: 5_000,
-            termGraceMs: 25,
-            killWaitMs: 25,
-            isWindows: false,
-            spawnImpl: (() => {
-              setTimeout(() => {
-                tunnelStdout.write("https://host-meta-cleanup-test.example.test\n");
-              }, 10);
-              return tunnelChild;
-            }) as unknown as typeof spawn,
-            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
-              if (target === -tunnelPid) {
-                if (!tunnelAlive) {
-                  throw makeErrno("ESRCH", "No such process group");
-                }
-                if (signal === 0) {
+      try {
+        await runShare(
+          {
+            demo: true,
+            workspace: dir,
+            "tunnel-cmd": "synthetic-tunnel --port {port}",
+            "no-tui": true,
+            json: true,
+            port: "0",
+          },
+          {
+            commandTunnelOptions: {
+              startupTimeoutMs: 5_000,
+              termGraceMs: 25,
+              killWaitMs: 25,
+              isWindows: false,
+              spawnImpl: (() => {
+                setTimeout(() => {
+                  tunnelStdout.write(`https://host-meta-cleanup-${mode}.example.test\n`);
+                }, 10);
+                return tunnelChild;
+              }) as unknown as typeof spawn,
+              processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+                if (target === -tunnelPid) {
+                  if (!tunnelAlive) {
+                    throw makeErrno("ESRCH", "No such process group");
+                  }
+                  if (signal === 0) {
+                    return true;
+                  }
+                  tunnelAlive = false;
+                  tunnelClosed = true;
+                  tunnelExitCode = 0;
+                  queueMicrotask(() =>
+                    tunnelChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+                  );
                   return true;
                 }
-                tunnelAlive = false;
-                tunnelClosed = true;
-                tunnelExitCode = 0;
-                queueMicrotask(() =>
-                  tunnelChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
-                );
-                return true;
-              }
-              throw makeErrno("ESRCH", "No such process group");
-            }) as typeof process.kill,
+                throw makeErrno("ESRCH", "No such process group");
+              }) as typeof process.kill,
+            },
+            ...(mode === "unlink-eacces"
+              ? {
+                  publishHostMetadataOptions: {
+                    unlinkHostMetadataSync: (targetPath: string) => {
+                      unlinkAttempts += 1;
+                      throw makeErrno("EACCES", `EACCES: permission denied, unlink '${targetPath}'`);
+                    },
+                  },
+                }
+              : {}),
+            exit: (code: number) => {
+              recordedExitCode = code;
+              resolveExit(code);
+            },
           },
-          publishHostMetadataImpl: async (metadata, baseDir, options) => {
-            await publishHostMetadataAsync(metadata, baseDir, options);
-            const failingRemover = async () => {
-              removeMetadataCalled += 1;
-              throw new Error("EACCES: unable to unlink host.json");
-            };
-            options?.onPublished?.({
-              hostMetaPath,
-              removeHostMetadata: failingRemover,
-            });
-            return failingRemover;
+        );
+
+        expect(existsSync(hostMetaPath)).toBe(true);
+        const startedPayload = JSON.parse(stdoutLogs[0]!) as {
+          localUrl: string;
+          guestLocalUrl: string;
+        };
+
+        if (mode === "chmod-0500") {
+          chmodSync(peekfeedDir, 0o500);
+        }
+
+        process.emit("SIGTERM", "SIGTERM");
+        const exitCode = await exitPromise;
+
+        expect(exitCode).toBe(1);
+        expect(recordedExitCode).toBe(1);
+        if (mode === "unlink-eacces") {
+          expect(unlinkAttempts).toBe(1);
+        }
+        expect(existsSync(hostMetaPath)).toBe(true);
+        expect(existsSync(lockPath)).toBe(false);
+        expect(tunnelClosed).toBe(true);
+        expect(tunnelAlive).toBe(false);
+        // Diagnostic must explicitly identify the failed host metadata cleanup and not falsely blame tunnel teardown.
+        expect(
+          errorLogs.some((line) =>
+            mode === "unlink-eacces"
+              ? line.includes("[peekfeed] host metadata cleanup failed") &&
+                line.includes("EACCES: permission denied")
+              : line.includes("[peekfeed] host metadata cleanup failed") &&
+                line.includes("0500"),
+          ),
+        ).toBe(true);
+        expect(errorLogs.some((line) => line.includes("tunnel teardown failed"))).toBe(false);
+        // Both local HTTP servers must still have been closed despite host metadata cleanup rejecting.
+        await expect(fetch(startedPayload.localUrl)).rejects.toThrow();
+        await expect(fetch(startedPayload.guestLocalUrl)).rejects.toThrow();
+      } finally {
+        console.error = savedConsoleError;
+        console.log = savedConsoleLog;
+        if (existsSync(peekfeedDir)) {
+          try {
+            chmodSync(peekfeedDir, 0o700);
+          } catch {
+            // Ignore restore errors on non-POSIX filesystems.
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    // Case 1 (all platforms): real unlinkSync failure inside production removeHostMetadata /
+    // removePublishedHostMetadataLockedAsync while .peekfeed is 0700 and host.json is share-owned.
+    await runShareWithProductionCleanupFailure("unlink-eacces");
+
+    // Case 2 (non-root POSIX): real OS chmod 0o500 on .peekfeed with zero publishHostMetadata hooks.
+    if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+      await runShareWithProductionCleanupFailure("chmod-0500");
+    }
+
+    // Case 3: Direct verification of sync + async production removeHostMetadata error classification:
+    // expected absent/replaced cases resolve cleanly, while real unlink errors (EACCES/EPERM/EBUSY)
+    // and lock/directory failures throw/reject without leaking host.lock.
+    const dirDirect = makeTempDir("host-meta-cleanup-error-classification");
+    try {
+      const sample = (token: string, port: number): HostMetadata => ({
+        localUrl: `http://127.0.0.1:${port}`,
+        hostToken: token,
+        ingestUrl: `http://127.0.0.1:${port}/api/host/ingest`,
+        t3IngestUrl: `http://127.0.0.1:${port}/api/host/ingest/t3`,
+        shareUrl: `http://127.0.0.1:${port + 1}`,
+        startedAt: 1700000000000,
+      });
+
+      for (const code of ["EACCES", "EPERM", "EBUSY"] as const) {
+        const wsSync = resolve(dirDirect, `ws-sync-${code}`);
+        mkdirSync(wsSync, { mode: 0o700 });
+        const cleanupSync = publishHostMetadata(sample(`dummy-sync-${code}`, 47101), wsSync, {
+          unlinkHostMetadataSync: () => {
+            throw makeErrno(code, `${code}: synthetic unlink failure`);
           },
-          exit: (code: number) => {
-            recordedExitCode = code;
-            resolveExit(code);
+        });
+        expect(() => cleanupSync()).toThrow(new RegExp(`${code}: synthetic unlink failure`));
+        expect(existsSync(resolve(wsSync, ".peekfeed/host.json"))).toBe(true);
+        expect(existsSync(resolve(wsSync, ".peekfeed/host.lock"))).toBe(false);
+
+        const wsAsync = resolve(dirDirect, `ws-async-${code}`);
+        mkdirSync(wsAsync, { mode: 0o700 });
+        const cleanupAsync = await publishHostMetadataAsync(
+          sample(`dummy-async-${code}`, 47103),
+          wsAsync,
+          {
+            unlinkHostMetadataSync: () => {
+              throw makeErrno(code, `${code}: synthetic async unlink failure`);
+            },
+          },
+        );
+        await expect(cleanupAsync()).rejects.toThrow(
+          new RegExp(`${code}: synthetic async unlink failure`),
+        );
+        expect(existsSync(resolve(wsAsync, ".peekfeed/host.json"))).toBe(true);
+        expect(existsSync(resolve(wsAsync, ".peekfeed/host.lock"))).toBe(false);
+      }
+
+      // ENOENT during unlink or repeated cleanup (already absent) must still return cleanly.
+      const wsAbsent = resolve(dirDirect, "ws-absent");
+      mkdirSync(wsAbsent, { mode: 0o700 });
+      const cleanupEnoent = await publishHostMetadataAsync(
+        sample("dummy-enoent-ok", 47105),
+        wsAbsent,
+        {
+          unlinkHostMetadataSync: (targetPath) => {
+            unlinkSync(targetPath);
+            throw makeErrno("ENOENT", "ENOENT: already unlinked concurrently");
           },
         },
       );
+      await cleanupEnoent();
+      await cleanupEnoent();
+      expect(existsSync(resolve(wsAbsent, ".peekfeed/host.json"))).toBe(false);
+      expect(existsSync(resolve(wsAbsent, ".peekfeed/host.lock"))).toBe(false);
 
-      expect(existsSync(hostMetaPath)).toBe(true);
-      const startedPayload = JSON.parse(stdoutLogs[0]!) as {
-        localUrl: string;
-        guestLocalUrl: string;
-      };
-
-      process.emit("SIGTERM", "SIGTERM");
-      const exitCode = await exitPromise;
-
-      expect(exitCode).toBe(1);
-      expect(recordedExitCode).toBe(1);
-      expect(removeMetadataCalled).toBe(1);
-      expect(tunnelClosed).toBe(true);
-      expect(tunnelAlive).toBe(false);
-      // Diagnostic must explicitly identify the failed host metadata cleanup and not falsely blame tunnel teardown.
-      expect(
-        errorLogs.some(
-          (line) =>
-            line.includes("host metadata cleanup failed") &&
-            line.includes("EACCES: unable to unlink host.json"),
-        ),
-      ).toBe(true);
-      expect(errorLogs.some((line) => line.includes("tunnel teardown failed"))).toBe(false);
-      // Both local HTTP servers must still have been closed despite host metadata cleanup rejecting.
-      await expect(fetch(startedPayload.localUrl)).rejects.toThrow();
-      await expect(fetch(startedPayload.guestLocalUrl)).rejects.toThrow();
+      // Deleted .peekfeed directory before cleanup must also return cleanly without throwing.
+      const wsDeletedDir = resolve(dirDirect, "ws-deleted-dir");
+      mkdirSync(wsDeletedDir, { mode: 0o700 });
+      const cleanupDeletedDir = await publishHostMetadataAsync(
+        sample("dummy-deleted-dir", 47107),
+        wsDeletedDir,
+      );
+      rmSync(resolve(wsDeletedDir, ".peekfeed"), { recursive: true, force: true });
+      await cleanupDeletedDir();
+      expect(existsSync(resolve(wsDeletedDir, ".peekfeed"))).toBe(false);
     } finally {
-      console.error = savedConsoleError;
-      console.log = savedConsoleLog;
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dirDirect, { recursive: true, force: true });
     }
   });
 

@@ -392,9 +392,6 @@ async function retryTunnelClose(
 
 export interface RunShareInternalDeps {
   publishHostMetadataOptions?: PublishHostMetadataOptions;
-  publishHostMetadataImpl?: (
-    ...args: Parameters<typeof publishHostMetadataAsync>
-  ) => Promise<() => Promise<void> | void>;
   commandTunnelOptions?: Omit<CommandTunnelOptions, "commandTemplate">;
   cloudflareTunnelOptions?: Partial<CloudflareTunnelOptions>;
   tunnelTeardownRetryAttempts?: number;
@@ -937,8 +934,7 @@ export async function runShare(
     }
 
     const extraPublishOpts = internalDeps?.publishHostMetadataOptions;
-    const publishHostMetadataFn = internalDeps?.publishHostMetadataImpl ?? publishHostMetadataAsync;
-    const publishPromise = publishHostMetadataFn(
+    const publishPromise = publishHostMetadataAsync(
       {
         localUrl: hostStarted.localUrl,
         hostToken: hostServer.hostToken,

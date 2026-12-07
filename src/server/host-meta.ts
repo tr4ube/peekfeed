@@ -163,6 +163,8 @@ export interface PublishHostMetadataOptions {
     targetPath: string,
     options: WindowsPrivateAclOptions,
   ) => void;
+  /** @internal Test hook to override `unlinkSync` when removing published `host.json`. */
+  unlinkHostMetadataSync?: (hostMetaPath: string) => void;
   /** Optional AbortSignal to cancel host metadata publication cleanly before atomic rename. */
   signal?: AbortSignal;
   /** @internal Side-effect-free guard checked synchronously right before atomic rename in async publication. */
@@ -5657,37 +5659,136 @@ async function commitStagedHostMetadataLockedAsync(
   });
 }
 
+function isValidatedDirectoryAbsentOrReplaced(validatedDir: DirectoryIdentity): boolean {
+  for (const ancestor of validatedDir.ancestors) {
+    let st: Stats;
+    try {
+      st = lstatSync(ancestor.path);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return true;
+      }
+      return false;
+    }
+    if (
+      st.isSymbolicLink() ||
+      !st.isDirectory() ||
+      st.dev !== ancestor.dev ||
+      st.ino !== ancestor.ino
+    ) {
+      return true;
+    }
+  }
+
+  let dirStat: Stats;
+  try {
+    dirStat = lstatSync(validatedDir.path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return true;
+    }
+    return false;
+  }
+  return (
+    dirStat.isSymbolicLink() ||
+    !dirStat.isDirectory() ||
+    dirStat.dev !== validatedDir.dev ||
+    dirStat.ino !== validatedDir.ino
+  );
+}
+
+function isAbsentPathError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function isNonRegularOpenError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return (
+    code === "ENOENT" ||
+    code === "ENOTDIR" ||
+    code === "ELOOP" ||
+    code === "EMLINK" ||
+    code === "EFTYPE" ||
+    code === "EISDIR" ||
+    code === "ENXIO"
+  );
+}
+
 function removePublishedHostMetadataLocked(
   validatedDir: DirectoryIdentity,
   hostMetaPath: string,
   publishedDev: number,
   publishedIno: number,
   expectedHostToken: string,
+  options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): void {
   let fd: number | undefined;
   try {
-    if (!isValidatedDirectoryUnchanged(validatedDir, aclPass)) {
+    if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
       return;
     }
-    fd = openSync(
-      hostMetaPath,
-      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
-    );
+    assertValidatedDirectory(validatedDir, aclPass);
+    let initialStat: Stats;
+    try {
+      initialStat = lstatSync(hostMetaPath);
+    } catch (err) {
+      if (isAbsentPathError(err)) {
+        return;
+      }
+      throw err;
+    }
+    if (
+      initialStat.isSymbolicLink() ||
+      !initialStat.isFile() ||
+      initialStat.dev !== publishedDev ||
+      initialStat.ino !== publishedIno
+    ) {
+      return;
+    }
+    try {
+      fd = openSync(
+        hostMetaPath,
+        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      );
+    } catch (err) {
+      if (isNonRegularOpenError(err)) {
+        return;
+      }
+      throw err;
+    }
     const fdStat = fstatSync(fd);
     if (!fdStat.isFile() || fdStat.dev !== publishedDev || fdStat.ino !== publishedIno) {
       return;
     }
-    const current = JSON.parse(readFileSync(fd, "utf8")) as { hostToken?: unknown } | null;
+    const raw = readFileSync(fd, "utf8");
+    let current: { hostToken?: unknown } | null;
+    try {
+      current = JSON.parse(raw) as { hostToken?: unknown } | null;
+    } catch {
+      return;
+    }
     if (!current || !tokensMatch(current.hostToken, expectedHostToken)) {
       return;
     }
     // Always re-verify directory + ACL freshly immediately before unlinking host.json.
     aclPass?.invalidate();
-    if (!isValidatedDirectoryUnchanged(validatedDir, aclPass)) {
+    if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
       return;
     }
-    const pathStat = lstatSync(hostMetaPath);
+    assertValidatedDirectory(validatedDir, aclPass);
+    let pathStat: Stats;
+    try {
+      pathStat = lstatSync(hostMetaPath);
+    } catch (err) {
+      if (isAbsentPathError(err)) {
+        return;
+      }
+      throw err;
+    }
     if (
       pathStat.isSymbolicLink() ||
       !pathStat.isFile() ||
@@ -5696,7 +5797,15 @@ function removePublishedHostMetadataLocked(
     ) {
       return;
     }
-    unlinkSync(hostMetaPath);
+    const unlinkFn = options?.unlinkHostMetadataSync ?? unlinkSync;
+    try {
+      unlinkFn(hostMetaPath);
+    } catch (err) {
+      if (isAbsentPathError(err)) {
+        return;
+      }
+      throw err;
+    }
   } finally {
     if (fd !== undefined) {
       try {
@@ -5714,32 +5823,73 @@ async function removePublishedHostMetadataLockedAsync(
   publishedDev: number,
   publishedIno: number,
   expectedHostToken: string,
+  options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): Promise<void> {
   let fd: number | undefined;
   try {
-    if (!(await isValidatedDirectoryUnchangedAsync(validatedDir, aclPass))) {
+    if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
       return;
     }
-    fd = openSync(
-      hostMetaPath,
-      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
-    );
+    await assertValidatedDirectoryAsync(validatedDir, aclPass);
+    let initialStat: Stats;
+    try {
+      initialStat = lstatSync(hostMetaPath);
+    } catch (err) {
+      if (isAbsentPathError(err)) {
+        return;
+      }
+      throw err;
+    }
+    if (
+      initialStat.isSymbolicLink() ||
+      !initialStat.isFile() ||
+      initialStat.dev !== publishedDev ||
+      initialStat.ino !== publishedIno
+    ) {
+      return;
+    }
+    try {
+      fd = openSync(
+        hostMetaPath,
+        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      );
+    } catch (err) {
+      if (isNonRegularOpenError(err)) {
+        return;
+      }
+      throw err;
+    }
     const fdStat = fstatSync(fd);
     if (!fdStat.isFile() || fdStat.dev !== publishedDev || fdStat.ino !== publishedIno) {
       return;
     }
-    const current = JSON.parse(readFileSync(fd, "utf8")) as { hostToken?: unknown } | null;
+    const raw = readFileSync(fd, "utf8");
+    let current: { hostToken?: unknown } | null;
+    try {
+      current = JSON.parse(raw) as { hostToken?: unknown } | null;
+    } catch {
+      return;
+    }
     if (!current || !tokensMatch(current.hostToken, expectedHostToken)) {
       return;
     }
     // Always re-verify directory + ACL freshly immediately before unlinking host.json.
     aclPass?.invalidate();
-    if (!(await isValidatedDirectoryUnchangedAsync(validatedDir, aclPass))) {
+    if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
       return;
     }
+    await assertValidatedDirectoryAsync(validatedDir, aclPass);
     assertValidatedDirectoryStatOnly(validatedDir);
-    const pathStat = lstatSync(hostMetaPath);
+    let pathStat: Stats;
+    try {
+      pathStat = lstatSync(hostMetaPath);
+    } catch (err) {
+      if (isAbsentPathError(err)) {
+        return;
+      }
+      throw err;
+    }
     if (
       pathStat.isSymbolicLink() ||
       !pathStat.isFile() ||
@@ -5748,7 +5898,15 @@ async function removePublishedHostMetadataLockedAsync(
     ) {
       return;
     }
-    unlinkSync(hostMetaPath);
+    const unlinkFn = options?.unlinkHostMetadataSync ?? unlinkSync;
+    try {
+      unlinkFn(hostMetaPath);
+    } catch (err) {
+      if (isAbsentPathError(err)) {
+        return;
+      }
+      throw err;
+    }
   } finally {
     if (fd !== undefined) {
       try {
@@ -5813,10 +5971,11 @@ export function publishHostMetadata(
     : options;
   const removeHostMetadata = () => {
     const cleanupAclPass = new DirectoryAclCheckPass();
+    if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
+      return;
+    }
     try {
-      if (!isValidatedDirectoryUnchanged(validatedDir, cleanupAclPass)) {
-        return;
-      }
+      assertValidatedDirectory(validatedDir, cleanupAclPass);
       withHostMetadataLock(
         validatedDir,
         () => {
@@ -5826,14 +5985,18 @@ export function publishHostMetadata(
             staged.publishedDev,
             staged.publishedIno,
             metadata.hostToken,
+            cleanupOptions,
             cleanupAclPass,
           );
         },
         cleanupOptions,
         cleanupAclPass,
       );
-    } catch {
-      // A removed, replaced, symlinked, locked, or unreadable file is no longer managed by this share.
+    } catch (err) {
+      if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
+        return;
+      }
+      throw err;
     }
   };
   let renamedToHostMeta = false;
@@ -5887,10 +6050,11 @@ export async function publishHostMetadataAsync(
     : options;
   const removeHostMetadata = async () => {
     const cleanupAclPass = new DirectoryAclCheckPass();
+    if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
+      return;
+    }
     try {
-      if (!(await isValidatedDirectoryUnchangedAsync(validatedDir, cleanupAclPass))) {
-        return;
-      }
+      await assertValidatedDirectoryAsync(validatedDir, cleanupAclPass);
       await withHostMetadataLockAsync(
         validatedDir,
         async () => {
@@ -5900,14 +6064,18 @@ export async function publishHostMetadataAsync(
             staged.publishedDev,
             staged.publishedIno,
             metadata.hostToken,
+            cleanupOptions,
             cleanupAclPass,
           );
         },
         cleanupOptions,
         cleanupAclPass,
       );
-    } catch {
-      // A removed, replaced, symlinked, locked, or unreadable file is no longer managed by this share.
+    } catch (err) {
+      if (isValidatedDirectoryAbsentOrReplaced(validatedDir)) {
+        return;
+      }
+      throw err;
     }
   };
   let renamedToHostMeta = false;
