@@ -153,7 +153,11 @@ function safeRefreshConsentSnapshot(
   current?: DirectoryConsentSnapshot,
 ): SafeConsentSnapshotResult {
   try {
-    return { snapshot: store.refreshSnapshot(current), errored: false };
+    const snapshot =
+      typeof store.refreshSnapshot === "function"
+        ? store.refreshSnapshot(current)
+        : store.snapshot();
+    return { snapshot, errored: false };
   } catch {
     return { snapshot: EMPTY_CONSENT_SNAPSHOT, errored: true };
   }
@@ -1091,6 +1095,7 @@ export async function discoverSessionsWithMeta(
   const workspaceCandidates = workspaceGenericPool.toSortedArray();
   const generalCandidates = generalPool.toSortedArray();
   const collector = new BoundedSessionCollector(limit);
+  const antigravityConsentDirs = new Map<string, string>();
   const sessionFilter = options.sessionFilter;
   const collect = (session: DiscoveredSession): void => {
     if (sessionFilter && !sessionFilter(session)) return;
@@ -1189,7 +1194,7 @@ export async function discoverSessionsWithMeta(
           );
         }));
       } else {
-        collect(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
+        const session = withVerifiedSource(candidate.sourceLocation, (source, fd) => {
           const { root: project, allPathsInWorkspace, indeterminate } = metadataForAntigravity(
             fd,
             source.stat.size,
@@ -1201,7 +1206,11 @@ export async function discoverSessionsWithMeta(
           }
           const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
           return describeSession(candidate.descriptor, "antigravity", source, matchesWorkspace, project);
-        }));
+        });
+        if (candidate.consentDir) {
+          antigravityConsentDirs.set(session.id, candidate.consentDir);
+        }
+        collect(session);
       }
     } catch (error) {
       if (!isBenignCandidateSourceError(error)) {
@@ -1209,6 +1218,33 @@ export async function discoverSessionsWithMeta(
       }
       // Ignore unsafe or disappearing sources; fail closed on unexpected filesystem errors.
     }
+  }
+
+  // Revalidate retained Antigravity sessions against current consent before returning so
+  // a grant revoked while a later candidate was inspected can never leak a revoked session.
+  let sessions = collector.results();
+  if (options.consentStore && sessions.some((session) => session.agent === "antigravity")) {
+    const refreshedConsent = safeRefreshConsentSnapshot(options.consentStore, consentSnapshot);
+    consentSnapshot = refreshedConsent.snapshot;
+    if (refreshedConsent.errored) {
+      consentSnapshotErrored = true;
+    }
+    const finalConsentStatusByDir = new Map<string, ConsentCheckStatus>();
+    sessions = sessions.filter((session) => {
+      if (session.agent !== "antigravity") return true;
+      const consentDir = antigravityConsentDirs.get(session.id);
+      if (!consentDir) return false;
+      let status = finalConsentStatusByDir.get(consentDir);
+      if (status === undefined) {
+        status = checkSnapshotConsent(consentSnapshot!, "antigravity", consentDir);
+        finalConsentStatusByDir.set(consentDir, status);
+      }
+      if (status === "io_error") {
+        consentSnapshotErrored = true;
+        return false;
+      }
+      return status === "valid";
+    });
   }
 
   const truncated =
@@ -1226,7 +1262,7 @@ export async function discoverSessionsWithMeta(
     collector.wasTruncated();
 
   return {
-    sessions: collector.results(),
+    sessions,
     truncated,
   };
 }
@@ -1299,7 +1335,18 @@ export async function resolveExplicitSourcePath(
   }
   return withVerifiedSource(path, (source, fd) => {
     if (consent) {
-      const { root, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, workspace, homeDir);
+      const { root, allPathsInWorkspace, indeterminate } = metadataForAntigravity(fd, source.stat.size, workspace, homeDir);
+      if (consentStore) {
+        const refreshed = safeRefreshConsentSnapshot(consentStore, consentSnapshot);
+        if (refreshed.errored || checkSnapshotConsent(refreshed.snapshot, "antigravity", consent.realpath) !== "valid") {
+          throw new Error("Antigravity directory consent was revoked");
+        }
+      }
+      if (indeterminate) {
+        throw new Error(
+          "Cannot verify Antigravity source belongs exclusively to this workspace because earlier transcript content was not inspected",
+        );
+      }
       if (!matchesAntigravityWorkspace(workspace, root, allPathsInWorkspace)) {
         throw new Error("Cannot verify Antigravity source belongs to this workspace");
       }

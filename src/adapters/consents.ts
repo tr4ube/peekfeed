@@ -534,23 +534,6 @@ function isSameProcessNamespace(
   return true;
 }
 
-function isVerifiedPriorBootOfSameHost(
-  localNs: ProcessNamespaceIdentity | undefined,
-  meta: LockMetadata,
-): boolean {
-  return Boolean(
-    localNs &&
-    localNs.hostId !== undefined &&
-    localNs.hostId.length > 0 &&
-    localNs.bootId.length > 0 &&
-    meta.hostId !== undefined &&
-    meta.hostId === localNs.hostId &&
-    meta.bootId !== undefined &&
-    meta.bootId.length > 0 &&
-    meta.bootId !== localNs.bootId,
-  );
-}
-
 function isProcessConfirmedDead(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return false;
@@ -1052,11 +1035,10 @@ function inspectLockFile(
       const meta = parseLockMetadata(raw);
       if (meta) {
         // Scope PID liveness checks strictly to a verified common host boot and PID namespace.
-        // If the lock belongs to a verified prior boot of the SAME host (matching stable hostId
-        // with a different kernel bootId), every process from that prior boot is guaranteed dead
-        // and the crashed lock can be recovered cleanly after reboot. Locks from a different host
-        // sharing the directory, a different container PID namespace on the same boot, or locks
-        // missing verified host/namespace metadata still fail closed as live.
+        // Cross-boot locks (even with equal hostId / machine-id, e.g. cloned VMs sharing storage),
+        // different hosts, different container PID namespaces on the same boot, or locks missing
+        // verified namespace metadata cannot prove the owner is dead, so treat them as undetermined
+        // and fail closed without reclaiming the lock.
         if (isSameProcessNamespace(localNs, meta)) {
           return {
             status: isProcessConfirmedDead(meta.pid) ? "stale" : "live",
@@ -1064,15 +1046,8 @@ function inspectLockFile(
             meta,
           };
         }
-        if (isVerifiedPriorBootOfSameHost(localNs, meta)) {
-          return {
-            status: "stale",
-            stat: opened,
-            meta,
-          };
-        }
         return {
-          status: "live",
+          status: "undetermined",
           stat: opened,
           meta,
         };

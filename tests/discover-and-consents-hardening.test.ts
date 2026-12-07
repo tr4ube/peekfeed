@@ -10,7 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  AmbiguousBindNonceError, findSessionByBindNonce, generateBindNonce, IncompleteBindScanError,
+  AmbiguousBindNonceError, BindConsentRevokedError, findSessionByBindNonce, generateBindNonce, IncompleteBindScanError,
   scanCandidatesForBindNonce, waitForBindNonce,
 } from "../src/adapters/bind.ts";
 import {
@@ -1149,6 +1149,122 @@ describe("discover.ts hardening", () => {
       expect(afterRevoke).toEqual([]);
     } finally {
       revokeOpendirSpy.mockRestore();
+    }
+  });
+
+  test("revalidates retained Antigravity sessions before returning discovery results when consent is revoked during a later candidate read", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-discover-late-revoke");
+    const brainDir = join(root, "brain-late-revoke");
+    const claudeDir = join(root, "claude-late-revoke");
+    const configDir = join(root, "config-late-revoke", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    const wsFile = join(workspaceDir, "index.ts");
+    writeFileSync(wsFile, "export const v = 1;\n");
+
+    const now = Date.now();
+    // Candidate 1 (newer -> inspected and collected FIRST): Antigravity transcript.
+    const agPath = writeJsonl(
+      join(brainDir, "conv-collected-first", ".system_generated", "logs", "transcript.jsonl"),
+      now,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [{ id: "ag-1", name: "read_file", args: { Cwd: JSON.stringify(workspaceDir), Path: JSON.stringify(wsFile) } }],
+      },
+    );
+    // Candidate 2 (older -> inspected SECOND): Claude transcript.
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj", "later-claude.jsonl"),
+      now - 5_000,
+      { type: "assistant", uuid: "c-1", cwd: workspaceDir, gitBranch: "main" },
+    );
+
+    const discoverStore = createConsentStore({ configDir });
+    const externalStore = createConsentStore({ configDir });
+    const grant1 = discoverStore.grant("antigravity", brainDir);
+
+    // Positive control: without revocation, both sessions are returned.
+    const beforeRevoke = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      consentStore: discoverStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(beforeRevoke.truncated).toBe(false);
+    expect(beforeRevoke.sessions.map((s) => s.sourceLocation)).toEqual([agPath, claudePath]);
+
+    // Case 1: another store instance revokes the grant while the later Claude candidate is being read.
+    // The already-collected Antigravity session must be discarded before returning.
+    const claudeStat = lstatSync(claudePath);
+    const agStat = lstatSync(agPath);
+    const realReadSync = fs.readSync;
+    let sawAgRead = false;
+    let revokedDuringClaudeRead = false;
+    const readSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (typeof position === "number") {
+        const st = fs.fstatSync(fd);
+        if (st.ino === agStat.ino && st.dev === agStat.dev) {
+          sawAgRead = true;
+        }
+        if (sawAgRead && !revokedDuringClaudeRead && st.ino === claudeStat.ino && st.dev === claudeStat.dev) {
+          revokedDuringClaudeRead = true;
+          expect(externalStore.revoke(grant1.id)?.id).toBe(grant1.id);
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+    try {
+      const afterRevoke = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        consentStore: discoverStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(sawAgRead).toBe(true);
+      expect(revokedDuringClaudeRead).toBe(true);
+      expect(afterRevoke.truncated).toBe(false);
+      expect(afterRevoke.sessions.map((s) => s.sourceLocation)).toEqual([claudePath]);
+      expect(afterRevoke.sessions.some((s) => s.agent === "antigravity")).toBe(false);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    // Case 2: consent store becomes unreadable (mode 0644) while the later Claude candidate is read ->
+    // final revalidation discards the Antigravity session AND marks discovery truncated (fail closed).
+    discoverStore.grant("antigravity", brainDir);
+    const consentsFile = join(configDir, "consents.json");
+    let brokeConsentDuringClaudeRead = false;
+    const readSpy2 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (!brokeConsentDuringClaudeRead && typeof position === "number") {
+        const st = fs.fstatSync(fd);
+        if (st.ino === claudeStat.ino && st.dev === claudeStat.dev) {
+          brokeConsentDuringClaudeRead = true;
+          chmodSync(consentsFile, 0o644);
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+    try {
+      const afterConsentError = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        consentStore: discoverStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(brokeConsentDuringClaudeRead).toBe(true);
+      expect(afterConsentError.truncated).toBe(true);
+      expect(afterConsentError.sessions.map((s) => s.sourceLocation)).toEqual([claudePath]);
+      expect(afterConsentError.sessions.some((s) => s.agent === "antigravity")).toBe(false);
+    } finally {
+      readSpy2.mockRestore();
+      chmodSync(consentsFile, 0o600);
     }
   });
 });
@@ -4566,47 +4682,51 @@ describe("consents.ts hardening", () => {
     ).toBe(cand1);
   });
 
-  test("recovers crashed consent locks from a verified prior boot of the same host while keeping cross-host locks protected", () => {
+  test("treats cross-boot consent locks with equal machine-id as undetermined so cloned VMs sharing storage never clobber live writers", () => {
     const root = fixture();
-    const configDir = join(root, "reboot-recovery", "peekfeed");
-    const brainA = join(root, "reboot-brain-a");
-    const brainB = join(root, "reboot-brain-b");
-    const brainC = join(root, "reboot-brain-c");
+    const configDir = join(root, "cloned-vm-shared-storage", "peekfeed");
+    const brainA = join(root, "shared-brain-a");
+    const brainB = join(root, "shared-brain-b");
+    const brainC = join(root, "shared-brain-c");
     mkdirSync(brainA);
     mkdirSync(brainB);
     mkdirSync(brainC);
 
-    const hostABoot1 = { hostId: "linux:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bootId: "boot-alpha-1", pidNs: "pid:[4026531001]" };
-    const hostABoot1OtherNs = { hostId: "linux:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bootId: "boot-alpha-1", pidNs: "pid:[4026532002]" };
-    const hostABoot2 = { hostId: "linux:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bootId: "boot-alpha-2", pidNs: "pid:[4026531001]" };
-    const hostABoot2NewNs = { hostId: "linux:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bootId: "boot-alpha-2", pidNs: "pid:[4026539999]" };
-    const hostBBoot1 = { hostId: "linux:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bootId: "boot-beta-1", pidNs: "pid:[4026531001]" };
+    // Two cloned Linux VMs sharing /etc/machine-id (identical hostId) and shared consent storage,
+    // running concurrently with independent kernel bootIds.
+    const sharedMachineId = "0123456789abcdef0123456789abcdef";
+    const clonedHostId = parseLinuxMachineId(sharedMachineId)!;
+    const vm1Ns = { hostId: clonedHostId, bootId: "boot-alpha-1", pidNs: "pid:[4026531001]" };
+    const vm1OtherPidNs = { hostId: clonedHostId, bootId: "boot-alpha-1", pidNs: "pid:[4026532002]" };
+    const vm2Ns = { hostId: clonedHostId, bootId: "boot-alpha-2", pidNs: "pid:[4026531001]" };
+    const vm2OtherPidNs = { hostId: clonedHostId, bootId: "boot-alpha-2", pidNs: "pid:[4026539999]" };
+    const hostBNs = { hostId: "linux:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bootId: "boot-beta-1", pidNs: "pid:[4026531001]" };
     const noHostIdBoot2 = { bootId: "boot-alpha-2", pidNs: "pid:[4026531001]" };
 
-    const storeHostABoot1 = createConsentStore({
+    const storeVm1 = createConsentStore({
       configDir,
       lockTimeoutMs: 120,
-      getProcessNamespace: () => hostABoot1,
+      getProcessNamespace: () => vm1Ns,
     });
-    const storeHostABoot1OtherNs = createConsentStore({
+    const storeVm1OtherPidNs = createConsentStore({
       configDir,
       lockTimeoutMs: 120,
-      getProcessNamespace: () => hostABoot1OtherNs,
+      getProcessNamespace: () => vm1OtherPidNs,
     });
-    const storeHostABoot2 = createConsentStore({
+    const storeVm2 = createConsentStore({
       configDir,
       lockTimeoutMs: 120,
-      getProcessNamespace: () => hostABoot2,
+      getProcessNamespace: () => vm2Ns,
     });
-    const storeHostABoot2NewNs = createConsentStore({
+    const storeVm2OtherPidNs = createConsentStore({
       configDir,
       lockTimeoutMs: 120,
-      getProcessNamespace: () => hostABoot2NewNs,
+      getProcessNamespace: () => vm2OtherPidNs,
     });
     const storeHostB = createConsentStore({
       configDir,
       lockTimeoutMs: 120,
-      getProcessNamespace: () => hostBBoot1,
+      getProcessNamespace: () => hostBNs,
     });
     const storeNoHostIdBoot2 = createConsentStore({
       configDir,
@@ -4614,27 +4734,22 @@ describe("consents.ts hardening", () => {
       getProcessNamespace: () => noHostIdBoot2,
     });
 
-    const grantA = storeHostABoot1.grant("antigravity", brainA);
+    const grantA = storeVm1.grant("antigravity", brainA);
     const lockPath = join(configDir, ".consents.lock");
 
-    // 1. Simulate a crash during Host A boot-1 leaving a valid lock on disk whose PID happens to be
-    //    recycled by the current live process after reboot (and with fresh createdAt / mtime).
-    const crashedBoot1Payload = JSON.stringify({
+    // 1. Active lock written by VM1 (same hostId, boot-alpha-1) must NOT be reclaimed by VM2
+    //    (same hostId, boot-alpha-2), VM2 with another pidNs, Host B, VM1's other pidNs, or
+    //    a store without hostId — even when aged and kill(pid, 0) would return ESRCH.
+    const vm1LockPayload = JSON.stringify({
       pid: process.pid,
-      token: "crashed-boot-1-token",
+      token: "vm1-active-token",
       createdAt: Date.now(),
-      ...hostABoot1,
+      ...vm1Ns,
     }) + "\n";
-    writeFileSync(lockPath, crashedBoot1Payload, { mode: 0o600 });
-    const boot1LockStat = lstatSync(lockPath, { bigint: true });
-
-    // 1a. A DIFFERENT host sharing the directory (Host B) MUST still fail closed and never steal Host A's lock,
-    //     even if mtime is aged and kill(pid, 0) would return ESRCH on Host B.
+    writeFileSync(lockPath, vm1LockPayload, { mode: 0o600 });
+    const vm1LockStat = lstatSync(lockPath, { bigint: true });
     const agedSec = (Date.now() - 60_000) / 1000;
     utimesSync(lockPath, agedSec, agedSec);
-    const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"], { env: isolatedChildEnv() });
-    expect(deadChild.status).toBe(0);
-    const deadPid = deadChild.pid;
 
     let killCalls = 0;
     const killSpy = spyOn(process, "kill").mockImplementation(() => {
@@ -4644,11 +4759,11 @@ describe("consents.ts hardening", () => {
       throw err;
     });
     try {
+      expect(() => storeVm2.grant("antigravity", brainB)).toThrow(/timed out acquiring consent store lock/i);
+      expect(() => storeVm2.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
+      expect(() => storeVm2OtherPidNs.grant("antigravity", brainB)).toThrow(/timed out acquiring consent store lock/i);
       expect(() => storeHostB.grant("antigravity", brainB)).toThrow(/timed out acquiring consent store lock/i);
-      expect(() => storeHostB.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
-      // Same host, same boot, different PID namespace MUST also stay protected.
-      expect(() => storeHostABoot1OtherNs.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
-      // Local process without hostId MUST also fail closed across bootId change.
+      expect(() => storeVm1OtherPidNs.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
       expect(() => storeNoHostIdBoot2.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
     } finally {
       killSpy.mockRestore();
@@ -4656,67 +4771,93 @@ describe("consents.ts hardening", () => {
     expect(killCalls).toBe(0);
     expect(existsSync(lockPath)).toBe(true);
     const untouchedStat = lstatSync(lockPath, { bigint: true });
-    expect(untouchedStat.dev).toBe(boot1LockStat.dev);
-    expect(untouchedStat.ino).toBe(boot1LockStat.ino);
-    expect(readFileSync(lockPath, "utf8")).toBe(crashedBoot1Payload);
+    expect(untouchedStat.dev).toBe(vm1LockStat.dev);
+    expect(untouchedStat.ino).toBe(vm1LockStat.ino);
+    expect(readFileSync(lockPath, "utf8")).toBe(vm1LockPayload);
+    unlinkSync(lockPath);
 
-    // 1b. Same host AFTER REBOOT (matching hostId, different bootId) MUST recover immediately and allow
-    //     revoking an existing consent even though meta.pid === process.pid (recycled PID) and without calling kill().
-    let rebootKillCalls = 0;
-    const rebootKillSpy = spyOn(process, "kill").mockImplementation(() => {
-      rebootKillCalls++;
-      return true;
+    // 2. Simultaneous live writers with equal machine-id and different bootIds:
+    //    While VM1 holds the lock during grant(brainB), VM2's concurrent grant/revoke MUST NOT
+    //    reclaim VM1's lock; then while VM2 holds the lock during revoke(grantA.id), VM1's
+    //    concurrent grant/revoke MUST NOT reclaim VM2's lock.
+    const consentsFile = join(configDir, "consents.json");
+    const realRenameSync = fs.renameSync;
+
+    let vm2TriedDuringVm1Write = false;
+    let vm1HeldLockStat: fs.BigIntStats | undefined;
+    const renameSpy1 = spyOn(fs, "renameSync").mockImplementation((oldPath, newPath) => {
+      if (!vm2TriedDuringVm1Write && String(newPath) === consentsFile) {
+        vm2TriedDuringVm1Write = true;
+        vm1HeldLockStat = lstatSync(lockPath, { bigint: true });
+        expect(() => storeVm2.grant("antigravity", brainC)).toThrow(/timed out acquiring consent store lock/i);
+        expect(() => storeVm2.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
+        const lockAfterVm2 = lstatSync(lockPath, { bigint: true });
+        expect(lockAfterVm2.dev).toBe(vm1HeldLockStat.dev);
+        expect(lockAfterVm2.ino).toBe(vm1HeldLockStat.ino);
+      }
+      return realRenameSync(oldPath, newPath);
+    });
+    let grantB: DirectoryConsent;
+    try {
+      grantB = storeVm1.grant("antigravity", brainB);
+    } finally {
+      renameSpy1.mockRestore();
+    }
+    expect(vm2TriedDuringVm1Write).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(storeVm1.list().map((g) => g.id).sort()).toEqual([grantA.id, grantB.id].sort());
+
+    let vm1TriedDuringVm2Write = false;
+    let vm2HeldLockStat: fs.BigIntStats | undefined;
+    const renameSpy2 = spyOn(fs, "renameSync").mockImplementation((oldPath, newPath) => {
+      if (!vm1TriedDuringVm2Write && String(newPath) === consentsFile) {
+        vm1TriedDuringVm2Write = true;
+        vm2HeldLockStat = lstatSync(lockPath, { bigint: true });
+        expect(() => storeVm1.grant("antigravity", brainC)).toThrow(/timed out acquiring consent store lock/i);
+        expect(() => storeVm1.revoke(grantB.id)).toThrow(/timed out acquiring consent store lock/i);
+        const lockAfterVm1 = lstatSync(lockPath, { bigint: true });
+        expect(lockAfterVm1.dev).toBe(vm2HeldLockStat.dev);
+        expect(lockAfterVm1.ino).toBe(vm2HeldLockStat.ino);
+      }
+      return realRenameSync(oldPath, newPath);
     });
     try {
-      expect(storeHostABoot2.revoke(grantA.id)).toEqual(grantA);
+      expect(storeVm2.revoke(grantA.id)?.id).toBe(grantA.id);
     } finally {
-      rebootKillSpy.mockRestore();
+      renameSpy2.mockRestore();
     }
-    expect(rebootKillCalls).toBe(0);
+    expect(vm1TriedDuringVm2Write).toBe(true);
     expect(existsSync(lockPath)).toBe(false);
-    expect(storeHostABoot2.list()).toEqual([]);
+    expect(storeVm2.list().map((g) => g.id)).toEqual([grantB.id]);
 
-    // 2. Same-host reboot recovery also works when a crashed reclaim generation-0 lock was left from boot-1
-    //    and when the container PID namespace changed across the host reboot.
-    const crashedMainToken = "crashed-boot-1-with-reclaim";
+    // 3. Positive control: same bootId + same pidNs + confirmed-dead PID still recovers cleanly.
+    const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"], { env: isolatedChildEnv() });
+    expect(deadChild.status).toBe(0);
+    const deadPid = deadChild.pid;
     writeFileSync(
       lockPath,
-      JSON.stringify({ pid: process.pid, token: crashedMainToken, createdAt: Date.now(), ...hostABoot1 }) + "\n",
+      JSON.stringify({ pid: deadPid, token: "same-boot-dead-pid", createdAt: Date.now(), ...vm1Ns }) + "\n",
       { mode: 0o600 },
     );
-    const crashedMainStat = lstatSync(lockPath, { bigint: true });
-    const staleKey = createHash("sha256")
-      .update(`${crashedMainStat.dev}:${crashedMainStat.ino}:${process.pid}:${crashedMainToken}`)
-      .digest("hex")
-      .slice(0, 24);
-    const gen0Path = join(configDir, `.consents.lock.reclaim.${staleKey}.0`);
-    writeFileSync(
-      gen0Path,
-      JSON.stringify({ pid: process.pid, token: "crashed-boot-1-reclaim-0", createdAt: Date.now(), ...hostABoot1 }) + "\n",
-      { mode: 0o600 },
-    );
-
-    const grantB = storeHostABoot2NewNs.grant("antigravity", brainB);
-    expect(storeHostABoot2NewNs.list()).toEqual([grantB]);
+    const grantC = storeVm1.grant("antigravity", brainC);
+    expect(storeVm1.list().map((g) => g.id).sort()).toEqual([grantB.id, grantC.id].sort());
     expect(existsSync(lockPath)).toBe(false);
-    expect(existsSync(gen0Path)).toBe(false);
 
-    // 3. A lock missing hostId fails closed across bootId changes (cannot prove same host).
+    // 4. A lock missing hostId also fails closed across bootId changes.
     writeFileSync(
       lockPath,
       JSON.stringify({ pid: deadPid, token: "legacy-no-hostid", createdAt: Date.now() - 60_000, bootId: "boot-alpha-1", pidNs: "pid:[4026531001]" }) + "\n",
       { mode: 0o600 },
     );
-    expect(() => storeHostABoot2.grant("antigravity", brainC)).toThrow(/timed out acquiring consent store lock/i);
+    expect(() => storeVm2.revoke(grantC.id)).toThrow(/timed out acquiring consent store lock/i);
     expect(existsSync(lockPath)).toBe(true);
     unlinkSync(lockPath);
 
-    // 4. Synthetic parser validation for Linux machine-id and macOS IOPlatformUUID (hashed, never raw).
-    const syntheticMachineId = "0123456789abcdef0123456789abcdef";
-    const linuxHostId = parseLinuxMachineId(`  ${syntheticMachineId.toUpperCase()}\n`);
+    // 5. Synthetic parser validation for Linux machine-id and macOS IOPlatformUUID (hashed, never raw).
+    const linuxHostId = parseLinuxMachineId(`  ${sharedMachineId.toUpperCase()}\n`);
     expect(linuxHostId).toMatch(/^linux:[0-9a-f]{32}$/);
-    expect(linuxHostId).not.toContain(syntheticMachineId);
-    expect(parseLinuxMachineId(syntheticMachineId)).toBe(linuxHostId);
+    expect(linuxHostId).not.toContain(sharedMachineId);
+    expect(parseLinuxMachineId(sharedMachineId)).toBe(linuxHostId);
     expect(parseLinuxMachineId("")).toBeUndefined();
     expect(parseLinuxMachineId("uninitialized\n")).toBeUndefined();
     expect(parseLinuxMachineId("0".repeat(32))).toBeUndefined();
@@ -4851,11 +4992,11 @@ describe("consents.ts hardening", () => {
       matchesWorkspace: true,
       resolvedWorkspaceDir: workspaceDir,
     });
-    expect(await resolveExplicitSourcePath(midLineFile, { workspaceDir, consentStore, homeDir: root })).toMatchObject({
-      sourceLocation: midLineFile,
-      matchesWorkspace: true,
-      resolvedWorkspaceDir: workspaceDir,
-    });
+    // Because earlier bytes before the 1 MiB tail were skipped (indeterminate), manual path
+    // resolution must refuse to certify workspace exclusivity or issue a pin.
+    await expect(
+      resolveExplicitSourcePath(midLineFile, { workspaceDir, consentStore, homeDir: root }),
+    ).rejects.toThrow(/verify.*workspace|not inspected/i);
   });
 
   test("fails closed (truncated: true) on unexpected filesystem errors like ETIMEDOUT during candidate verification for agent and generic sources", async () => {
@@ -6200,6 +6341,65 @@ describe("consents.ts hardening", () => {
         includeDefaultAgentDirs: false,
       }),
     ).rejects.toThrow(/truncated/i);
+
+    // Mixed-workspace case: 1 local Claude session + 30 verified foreign Claude sessions (31 total,
+    // all fitting within the 120 metadata inspection budget). Foreign sessions are filtered before
+    // bounded collection, so CLI auto-detection selects the sole local match both unscoped and with --agent claude.
+    const foreignDir = join(root, "repo-foreign-mixed");
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+    const mixedClaudeDir = join(root, "mixed-workspace-claude-projects");
+    const soleLocalClaude = writeJsonl(
+      join(mixedClaudeDir, "proj", "sole-local.jsonl"),
+      baseTime - 50_000,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+    for (let i = 0; i < 30; i++) {
+      writeJsonl(
+        join(mixedClaudeDir, "proj", `foreign-${String(i).padStart(2, "0")}.jsonl`),
+        baseTime - i * 1_000,
+        { type: "assistant", cwd: foreignDir, gitBranch: "other" },
+      );
+    }
+    const mixedUnscoped = await resolveAutoDetectedShareSession({
+      workspaceDir,
+      claudeProjectsDir: mixedClaudeDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(mixedUnscoped?.agent).toBe("claude");
+    expect(mixedUnscoped?.sourceLocation).toBe(soleLocalClaude);
+
+    const mixedScoped = await resolveAutoDetectedShareSession({
+      workspaceDir,
+      explicitAgent: "claude",
+      claudeProjectsDir: mixedClaudeDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(mixedScoped?.agent).toBe("claude");
+    expect(mixedScoped?.sourceLocation).toBe(soleLocalClaude);
+
+    // When foreign sessions exceed the metadata read budget (120) so uninspected candidates remain,
+    // CLI auto-detection still fails closed with truncation.
+    const overBudgetClaudeDir = join(root, "over-budget-mixed-claude");
+    writeJsonl(
+      join(overBudgetClaudeDir, "proj", "local-top.jsonl"),
+      baseTime,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+    for (let i = 0; i < 120; i++) {
+      writeJsonl(
+        join(overBudgetClaudeDir, "proj", `foreign-over-${String(i).padStart(3, "0")}.jsonl`),
+        baseTime - (i + 1) * 100,
+        { type: "assistant", cwd: foreignDir, gitBranch: "other" },
+      );
+    }
+    await expect(
+      resolveAutoDetectedShareSession({
+        workspaceDir,
+        explicitAgent: "claude",
+        claudeProjectsDir: overBudgetClaudeDir,
+        includeDefaultAgentDirs: false,
+      }),
+    ).rejects.toThrow(/truncated/i);
   });
 
   test("revoking Antigravity directory consent during onCandidatesDiscovered blocks waitForBindNonce from reading or matching the revoked transcript", async () => {
@@ -6565,6 +6765,148 @@ describe("consents.ts hardening", () => {
     } finally {
       chmodSync(consentsFile, 0o600);
     }
+
+    // Case 3 (two-match late revocation): BOTH Antigravity (scanned 1st) and Claude (scanned 2nd)
+    // execute the bind nonce, and Antigravity's grant is revoked while Claude is being read.
+    // Consent must be rechecked for every retained Antigravity match BEFORE reporting ambiguity:
+    // - under "skip" (findSessionByBindNonce & scanCandidatesForBindNonce), returns the sole eligible Claude match
+    // - under "throw" (scanCandidatesForBindNonce), throws BindConsentRevokedError (not AmbiguousBindNonceError)
+    const twoMatchNonce = generateBindNonce();
+    const twoMatchNow = Date.now() + 5_000;
+    const agTwoMatchPath = writeJsonl(
+      join(brainDir, "conv-two-match", ".system_generated", "logs", "transcript.jsonl"),
+      twoMatchNow,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-two-1",
+            name: "run_command",
+            args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(`echo ${twoMatchNonce}`) },
+          },
+        ],
+      },
+      {
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-two-1",
+        name: "run_command",
+        output: `${twoMatchNonce}\n`,
+      },
+    );
+    const claudeTwoMatchPath = writeJsonl(
+      join(claudeDir, "proj", "second-matching-claude.jsonl"),
+      twoMatchNow - 2_000,
+      {
+        type: "assistant",
+        uuid: "c-two-1",
+        cwd: workspaceDir,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "c-two-tool-1", name: "Bash", input: { command: `echo ${twoMatchNonce}` } }],
+        },
+      },
+      {
+        type: "user",
+        uuid: "c-two-2",
+        cwd: workspaceDir,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "c-two-tool-1", content: `${twoMatchNonce}\n` }],
+        },
+      },
+    );
+    const claudeTwoMatchStat = lstatSync(claudeTwoMatchPath);
+
+    const grantSkip = storeA.grant("antigravity", brainDir);
+    // Positive control: without revocation, two matches throw AmbiguousBindNonceError.
+    await expect(
+      findSessionByBindNonce(twoMatchNonce, {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        consentStore: storeA,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      }),
+    ).rejects.toBeInstanceOf(AmbiguousBindNonceError);
+
+    // Under "skip" via findSessionByBindNonce: revoking Antigravity while reading Claude returns Claude.
+    let revokedTwoMatchSkip = false;
+    const skipMatch = await findSessionByBindNonce(twoMatchNonce, {
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      consentStore: storeA,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+      fsOps: {
+        readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+          const st = fs.fstatSync(fd);
+          if (!revokedTwoMatchSkip && st.ino === claudeTwoMatchStat.ino && st.dev === claudeTwoMatchStat.dev) {
+            revokedTwoMatchSkip = true;
+            expect(storeB.revoke(grantSkip.id)?.id).toBe(grantSkip.id);
+          }
+          return fs.readSync(fd, buffer, offset, length, position);
+        }) as typeof fs.readSync,
+      },
+    });
+    expect(revokedTwoMatchSkip).toBe(true);
+    expect(skipMatch?.agent).toBe("claude");
+    expect(skipMatch?.sourceLocation).toBe(claudeTwoMatchPath);
+
+    // Under "throw" via scanCandidatesForBindNonce: revoking Antigravity while reading Claude throws BindConsentRevokedError.
+    const grantThrow = storeA.grant("antigravity", brainDir);
+    let revokedTwoMatchThrow = false;
+    expect(() =>
+      scanCandidatesForBindNonce(
+        twoMatchNonce,
+        [
+          { sourceLocation: agTwoMatchPath, agent: "antigravity" },
+          { sourceLocation: claudeTwoMatchPath, agent: "claude" },
+        ],
+        undefined,
+        {
+          readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+            const st = fs.fstatSync(fd);
+            if (!revokedTwoMatchThrow && st.ino === claudeTwoMatchStat.ino && st.dev === claudeTwoMatchStat.dev) {
+              revokedTwoMatchThrow = true;
+              expect(storeB.revoke(grantThrow.id)?.id).toBe(grantThrow.id);
+            }
+            return fs.readSync(fd, buffer, offset, length, position);
+          }) as typeof fs.readSync,
+        },
+        { consentStore: storeA, onRevokedConsent: "throw" },
+      ),
+    ).toThrow(BindConsentRevokedError);
+    expect(revokedTwoMatchThrow).toBe(true);
+
+    // Under consent I/O error during Claude read with two matches: fails closed with IncompleteBindScanError.
+    storeA.grant("antigravity", brainDir);
+    let brokeConsentTwoMatch = false;
+    try {
+      await expect(
+        findSessionByBindNonce(twoMatchNonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          consentStore: storeA,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+          fsOps: {
+            readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+              const st = fs.fstatSync(fd);
+              if (!brokeConsentTwoMatch && st.ino === claudeTwoMatchStat.ino && st.dev === claudeTwoMatchStat.dev) {
+                brokeConsentTwoMatch = true;
+                chmodSync(consentsFile, 0o644);
+              }
+              return fs.readSync(fd, buffer, offset, length, position);
+            }) as typeof fs.readSync,
+          },
+        }),
+      ).rejects.toBeInstanceOf(IncompleteBindScanError);
+      expect(brokeConsentTwoMatch).toBe(true);
+    } finally {
+      chmodSync(consentsFile, 0o600);
+    }
   });
 
   test("launcher GET /api/launcher/bind/:nonce revalidates Antigravity consent before reading each candidate and before returning a match", async () => {
@@ -6742,6 +7084,66 @@ describe("consents.ts hardening", () => {
         readSpy2.mockRestore();
       }
       expect(revokedAfterAgMatch).toBe(true);
+
+      // Subcase 3 (two-match late revocation under launcher "throw" policy): Antigravity is scanned 1st
+      // and matches, Claude is scanned 2nd and ALSO matches, while Antigravity's grant is revoked during
+      // Claude's read -> launcher MUST report 409 consent_revoked (NOT ambiguous_bind_nonce).
+      const grant3 = launcherConsentStore.grant("antigravity", brainDir);
+      const thirdNow = Date.now() + 20_000;
+      utimesSync(agPath, thirdNow / 1000, thirdNow / 1000);
+      utimesSync(claudePath, (thirdNow - 2_000) / 1000, (thirdNow - 2_000) / 1000);
+
+      const bind3 = await createAmbiguousBind();
+      appendAgBindExecution(agPath, bind3.nonce, "ag-bind-3");
+      fs.appendFileSync(
+        claudePath,
+        [
+          {
+            type: "assistant",
+            uuid: "lc-bind-3a",
+            cwd: workspaceDir,
+            message: {
+              role: "assistant",
+              content: [{ type: "tool_use", id: "lc-tool-3", name: "Bash", input: { command: `echo ${bind3.nonce}` } }],
+            },
+          },
+          {
+            type: "user",
+            uuid: "lc-bind-3b",
+            cwd: workspaceDir,
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "lc-tool-3", content: `${bind3.nonce}\n` }],
+            },
+          },
+        ]
+          .map((record) => JSON.stringify(record) + "\n")
+          .join(""),
+      );
+      utimesSync(agPath, thirdNow / 1000, thirdNow / 1000);
+      utimesSync(claudePath, (thirdNow - 2_000) / 1000, (thirdNow - 2_000) / 1000);
+
+      let revokedDuringTwoMatchRead = false;
+      const readSpy3 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        if (!revokedDuringTwoMatchRead && typeof position === "number") {
+          const st = fs.fstatSync(fd);
+          if (st.ino === claudeStat.ino && st.dev === claudeStat.dev) {
+            revokedDuringTwoMatchRead = true;
+            expect(externalConsentStore.revoke(grant3.id)?.id).toBe(grant3.id);
+          }
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      });
+      try {
+        const poll3 = await fetch(`${started.localUrl}/api/launcher/bind/${encodeURIComponent(bind3.nonce)}`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(poll3.status).toBe(409);
+        expect(await poll3.json()).toEqual({ error: "consent_revoked" });
+      } finally {
+        readSpy3.mockRestore();
+      }
+      expect(revokedDuringTwoMatchRead).toBe(true);
     } finally {
       await launcher.close();
     }
@@ -6833,6 +7235,82 @@ describe("consents.ts hardening", () => {
         homeDir: root,
       }),
     ).rejects.toThrow(IncompleteBindScanError);
+
+    // Manual path resolution (resolveExplicitSourcePath & launcher POST /api/launcher/resolve-path)
+    // must ALSO refuse to certify a workspace match or issue a pin for an indeterminate transcript.
+    await expect(
+      resolveExplicitSourcePath(mixedTranscriptPath, {
+        workspaceDir,
+        consentStore,
+        homeDir: root,
+      }),
+    ).rejects.toThrow(/verify.*workspace|not inspected/i);
+
+    const smallVerifiedPath = join(brainDir, "conv-small-verified", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(smallVerifiedPath), { recursive: true });
+    writeFileSync(smallVerifiedPath, planner({ Cwd: workspaceDir, Path: wsFile }));
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      },
+      consentStore,
+      controlFilePath: join(root, "launcher-mixed-prefix", "launcher.json"),
+      renderHtml: () => "<html><body>ok</body></html>",
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+    try {
+      const started = await launcher.start();
+      const { sessionBearer } = (await (
+        await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        })
+      ).json()) as { sessionBearer: string };
+
+      const indeterminateRes = await fetch(`${started.localUrl}/api/launcher/resolve-path`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ path: mixedTranscriptPath }),
+      });
+      expect(indeterminateRes.status).toBe(422);
+      const indeterminateBody = (await indeterminateRes.json()) as { error?: string; session?: unknown };
+      expect(indeterminateBody.error).toMatch(/verify.*workspace|not inspected/i);
+      expect(indeterminateBody.session).toBeUndefined();
+
+      // Positive control: a fully inspected (<= 1 MiB) Antigravity transcript naming only workspaceDir
+      // resolves cleanly and receives a verified pin.
+      const verifiedRes = await fetch(`${started.localUrl}/api/launcher/resolve-path`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ path: smallVerifiedPath }),
+      });
+      expect(verifiedRes.status).toBe(200);
+      const verifiedBody = (await verifiedRes.json()) as { session?: { pin?: string; matchesWorkspace?: boolean } };
+      expect(verifiedBody.session?.matchesWorkspace).toBe(true);
+      expect(typeof verifiedBody.session?.pin).toBe("string");
+      expect(verifiedBody.session?.pin?.length).toBeGreaterThan(0);
+    } finally {
+      await launcher.close();
+    }
 
     // Control: a >1 MiB Antigravity transcript whose tail ALREADY proves it is out-of-workspace (foreignDir only)
     // does NOT falsely poison discovery truncation for workspaceDir.

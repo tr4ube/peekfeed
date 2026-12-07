@@ -189,9 +189,13 @@ describe("Antigravity discovery", () => {
     mkdirSync(brain);
     writeFileSync(join(workspaceDir, ".env"), "DUMMY_SECRET=synthetic-antigravity-root\n");
     const source = join(brain, "agreed.jsonl");
+    const oversizedMixed = join(brain, "oversized-mixed-prefix.jsonl");
     const file = join(nested, "index.ts");
     writeFileSync(file, "");
     writeFileSync(source,
+      planner({ Path: JSON.stringify(file) }) + planner({ Cwd: nested, Path: join(nested, "deleted.ts") }),
+    );
+    writeFileSync(oversizedMixed,
       planner({ Cwd: foreign }) + JSON.stringify({ padding: "x".repeat(1024 * 1024) }) + "\n" +
       planner({ Path: JSON.stringify(file) }) + planner({ Cwd: nested, Path: join(nested, "deleted.ts") }),
     );
@@ -208,16 +212,19 @@ describe("Antigravity discovery", () => {
     const sessions = await discoverSessions(options);
     const workspaceStat = lstatSync(workspaceDir);
     const fileStat = lstatSync(source);
-    expect(sessions).toHaveLength(3);
-    expect(sessions[0]).toMatchObject({
+    expect(sessions).toHaveLength(4);
+    const agreedSession = sessions.find((s) => s.sourceLocation === source);
+    expect(agreedSession).toMatchObject({
       sourceLocation: source, resolvable: true, matchesWorkspace: true, resolvedWorkspaceDir: workspaceDir,
       dev: fileStat.dev, ino: fileStat.ino, wsDev: workspaceStat.dev, wsIno: workspaceStat.ino,
     });
-    for (const session of sessions.slice(1)) {
+    for (const conflictName of ["conflict.jsonl", "conflict-across-lines.jsonl"]) {
+      const session = sessions.find((s) => s.sourceLocation === join(brain, conflictName));
       expect(session).toMatchObject({ resolvable: false, matchesWorkspace: false });
-      expect(session.resolvedWorkspaceDir).toBeUndefined();
+      expect(session?.resolvedWorkspaceDir).toBeUndefined();
     }
-    expect(await resolveExplicitSourcePath(source, options)).toEqual(sessions[0]);
+    expect(await resolveExplicitSourcePath(source, options)).toEqual(agreedSession!);
+    await expect(resolveExplicitSourcePath(oversizedMixed, options)).rejects.toThrow(/verify.*workspace/i);
     await expect(resolveExplicitSourcePath(join(brain, "conflict.jsonl"), options)).rejects.toThrow(/verify.*workspace/i);
     consentStore.revoke(grant.id);
     expect(await discoverSessions(options)).toEqual([]);

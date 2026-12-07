@@ -1887,11 +1887,12 @@ export class PeekfeedLauncherServer {
           resolved = await resolveExplicitSourcePath(rawPath, {
             workspaceDir: this.workspaceDir,
             consentStore: this.consentStore,
+            homeDir: this.options.discoverOptions?.homeDir,
           });
         } catch (err) {
           throw new HttpError(422, err instanceof Error ? err.message : "Unable to resolve path");
         }
-        if (resolved.resolvable === false || !resolved.resolvedWorkspaceDir) {
+        if (resolved.resolvable === false || !resolved.resolvedWorkspaceDir || !resolved.matchesWorkspace) {
           throw new HttpError(422, "Cannot verify workspace boundary for this path");
         }
         const snapshotId = `explicit-${randomBytes(6).toString("hex")}`;

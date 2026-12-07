@@ -345,12 +345,11 @@ export async function resolveAutoDetectedShareSession(options: {
     codexSessionsDir: options.codexSessionsDir,
     genericDirs: options.genericDirs,
     includeDefaultAgentDirs: options.includeDefaultAgentDirs,
-    ...(scopedAgent !== undefined
-      ? {
-          agents: [scopedAgent],
-          sessionFilter: (session) => session.agent === scopedAgent,
-        }
-      : {}),
+    ...(scopedAgent !== undefined ? { agents: [scopedAgent] } : {}),
+    sessionFilter: (session) =>
+      session.matchesWorkspace &&
+      session.resolvable !== false &&
+      (scopedAgent === undefined || session.agent === scopedAgent),
   });
   if (discovered.truncated) {
     throw new Error(

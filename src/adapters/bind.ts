@@ -2104,15 +2104,17 @@ function scanCandidateListForBindNonce<
       unreadableCandidates += 1;
     }
   }
+  // Revalidate every retained Antigravity match after all candidates finish scanning so a
+  // revocation occurring during a later candidate's scan is handled per onRevokedConsent
+  // before counting matches or reporting ambiguity.
+  for (const [sourceLocation, candidate] of [...matches.entries()]) {
+    if (candidate.agent === "antigravity" && !verifyAntigravityConsent(sourceLocation)) {
+      matches.delete(sourceLocation);
+    }
+  }
   if (matches.size > 1) throw new AmbiguousBindNonceError();
 
-  // Revalidate the final matched Antigravity session after all candidates finish scanning so a
-  // revocation occurring during a later candidate's scan can never return a revoked match.
-  let [match] = matches.values();
-  if (match && match.agent === "antigravity" && !verifyAntigravityConsent(match.sourceLocation)) {
-    matches.delete(match.sourceLocation);
-    match = undefined;
-  }
+  const [match] = matches.values();
 
   const discoveryTruncated = options.discoveryTruncated || consentSnapshotErrored;
   if (
