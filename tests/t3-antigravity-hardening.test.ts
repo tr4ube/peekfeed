@@ -7482,4 +7482,255 @@ describe("Antigravity transcript adapter hardening", () => {
       { kind: "file_change", filePath: "foo", changeType: "modify" },
     ]);
   });
+
+  test("t3-thread watch() retains pre-share suppression for 2 MiB capped undated messages arriving inline while cursor is pinned", async () => {
+    const prefix = "SYNTHETIC-PRE-SHARE-CAPPED-PREFIX|";
+    const fullLength = MAX_HYDRATION_TOTAL_BYTES + 1; // 2,097,153 chars
+    const tail = "x".repeat(fullLength - prefix.length);
+    const fullInlineText = prefix + tail;
+    expect(fullInlineText.length).toBe(2_097_153);
+
+    // 1. With sinceTs set: Poll 1 caps hydration at 2 MiB, Poll 2 hits alreadyCapped while
+    //    earlier running item pins cursor, Poll 3 delivers the exact same undated message inline
+    //    at 2,097,153 chars, Poll 4 replays it inline unchanged alongside a live message, and
+    //    Poll 5 completes the pinning item so the replay window advances and prunes cleanly.
+    const sinceTs = Date.now() - 5_000;
+    let polls = 0;
+    let continuationCalls = 0;
+    const seenAfterPositions: number[] = [];
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-capped-preshare-inline",
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: async (req) => {
+        if (req.itemId === "pre-capped-inline") {
+          continuationCalls += 1;
+          return {
+            threadId: "synthetic-capped-preshare-inline",
+            items: [
+              threadItem(2, {
+                itemId: "pre-capped-inline",
+                type: "assistant_message",
+                status: "completed",
+                createdAt: undefined,
+                updatedAt: undefined,
+                text: tail,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+
+        polls += 1;
+        const after = req.afterPosition ?? -1;
+        seenAfterPositions.push(after);
+
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "pin-running",
+            type: "assistant_message",
+            status: polls <= 4 ? "running" : "completed",
+            createdAt: undefined,
+            updatedAt: undefined,
+            text: "Pinned pre-share running item",
+            textTruncated: false,
+            nextTextOffset: null,
+          }),
+          threadItem(2, {
+            itemId: "pre-capped-inline",
+            type: "assistant_message",
+            status: "completed",
+            createdAt: undefined,
+            updatedAt: undefined,
+            text: polls <= 2 ? prefix : fullInlineText,
+            textTruncated: polls <= 2,
+            nextTextOffset: polls <= 2 ? prefix.length : null,
+          }),
+        ];
+        if (polls >= 4) {
+          all.push(
+            threadItem(3, {
+              itemId: "post-share-live",
+              type: "assistant_message",
+              status: "completed",
+              updatedAt: new Date(Date.now() + 1_000).toISOString(),
+              text: "Genuine post-share message",
+            }),
+          );
+        }
+
+        const delta = all.filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-capped-preshare-inline",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+
+    const [session] = await adapter.discoverSessions();
+    const emitted: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => emitted.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => polls >= 6 && emitted.length >= 1, 3_000);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(continuationCalls).toBe(1);
+      expect(emitted.some((ev) => ev.id === "pre-capped-inline")).toBe(false);
+      for (const ev of emitted) {
+        if (ev.kind === "message") {
+          expect(ev.text).not.toContain("SYNTHETIC-PRE-SHARE-CAPPED-PREFIX");
+        }
+      }
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]).toMatchObject({
+        id: "post-share-live",
+        kind: "message",
+        text: "Genuine post-share message",
+      });
+      // Cursor stays pinned at 0 through polls 2..5 while pin-running is running, then advances past pos 3.
+      expect(seenAfterPositions.slice(0, 6)).toEqual([-1, 0, 0, 0, 0, 3]);
+    } finally {
+      stop();
+    }
+
+    // 2. Fresh watch without sinceTs: Poll 1 caps immediately, Poll 2 arrives inline at 2,097,153
+    //    chars (must NOT emit), Poll 3 receives a genuine post-share edit (MUST emit).
+    let noSincePolls = 0;
+    let noSinceContCalls = 0;
+    const noSinceAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-capped-preshare-nosince",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "pre-capped-nosince") {
+          noSinceContCalls += 1;
+          return {
+            threadId: "synthetic-capped-preshare-nosince",
+            items: [
+              threadItem(2, {
+                itemId: "pre-capped-nosince",
+                type: "assistant_message",
+                status: "completed",
+                createdAt: undefined,
+                updatedAt: undefined,
+                text: tail,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+
+        noSincePolls += 1;
+        const after = req.afterPosition ?? -1;
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "pin-running-nosince",
+            type: "assistant_message",
+            status: noSincePolls <= 3 ? "running" : "completed",
+            createdAt: undefined,
+            updatedAt: undefined,
+            text: "Pinned running item",
+          }),
+          threadItem(2, {
+            itemId: "pre-capped-nosince",
+            type: "assistant_message",
+            status: "completed",
+            createdAt: undefined,
+            updatedAt: undefined,
+            text:
+              noSincePolls === 1
+                ? prefix
+                : noSincePolls === 2
+                  ? fullInlineText
+                  : "Genuine post-share replacement edit",
+            textTruncated: noSincePolls === 1,
+            nextTextOffset: noSincePolls === 1 ? prefix.length : null,
+          }),
+        ];
+        const delta = all.filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-capped-preshare-nosince",
+          items: delta,
+          hasMore: false,
+          nextPosition: delta.at(-1)?.position ?? null,
+        };
+      },
+    });
+
+    const [noSinceSession] = await noSinceAdapter.discoverSessions();
+    const noSinceEvents: RawAgentEvent[] = [];
+    const noSinceErrors: Error[] = [];
+    const stopNoSince = await noSinceAdapter.watch(
+      noSinceSession!,
+      (ev) => noSinceEvents.push(ev),
+      (err) => noSinceErrors.push(err),
+    );
+    try {
+      await until(() => noSincePolls >= 4 && noSinceEvents.length >= 1, 3_000);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(noSinceErrors).toEqual([]);
+      expect(noSinceContCalls).toBe(1);
+      expect(noSinceEvents).toHaveLength(1);
+      expect(noSinceEvents[0]).toMatchObject({
+        id: "pre-capped-nosince",
+        kind: "message",
+        text: "Genuine post-share replacement edit",
+      });
+    } finally {
+      stopNoSince();
+    }
+  });
+
+  test("t3-thread classifyDiffSections does not let an unrelated single diff section determine target file changeType", () => {
+    const singleNewFilePatch = [
+      "diff --git a/src/new.ts b/src/new.ts",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/src/new.ts",
+      "@@ -0,0 +1 @@",
+      "+export const created = true;",
+    ].join("\n");
+
+    const headerOnlySingleNewFilePatch = [
+      "--- /dev/null",
+      "+++ b/src/new.ts",
+      "@@ -0,0 +1 @@",
+      "+export const created = true;",
+    ].join("\n");
+
+    const events = parseT3ThreadItems([
+      // Targeted item whose path does not match the single new-file section must stay "modify".
+      threadItem(940, { type: "file_change", filePath: "docs/guide.md", text: singleNewFilePatch }),
+      threadItem(941, { type: "file_change", filePath: "docs/guide.md", text: headerOnlySingleNewFilePatch }),
+      // Leading path line targeting an unrelated file must also stay "modify".
+      threadItem(942, { type: "file_change", text: `docs/guide.md\n${singleNewFilePatch}` }),
+      // Targetless single new-file diffs still classify as "create".
+      threadItem(943, { type: "file_change", text: singleNewFilePatch }),
+      threadItem(944, { type: "file_change", text: headerOnlySingleNewFilePatch }),
+      // Matching targeted single new-file diff still classifies as "create".
+      threadItem(945, { type: "file_change", filePath: "src/new.ts", text: singleNewFilePatch }),
+    ]);
+
+    expect(events).toMatchObject([
+      { kind: "file_change", filePath: "docs/guide.md", changeType: "modify" },
+      { kind: "file_change", filePath: "docs/guide.md", changeType: "modify" },
+      { kind: "file_change", filePath: "docs/guide.md", changeType: "modify" },
+      { kind: "file_change", changeType: "create" },
+      { kind: "file_change", changeType: "create" },
+      { kind: "file_change", filePath: "src/new.ts", changeType: "create" },
+    ]);
+  });
 });

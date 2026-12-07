@@ -325,11 +325,27 @@ function classifyDiffSections(
     if (bestSuffixMatches.length > 0) {
       return classifyMatchingSections(bestSuffixMatches);
     }
+    return "modify";
   }
   if (populated.length === 1) {
     return classifyDiffSection(populated[0]!);
   }
   return "modify";
+}
+
+function isDiffHeaderLine(line: string): boolean {
+  return (
+    line.startsWith("diff --git ") ||
+    line.startsWith("--- ") ||
+    line.startsWith("+++ ") ||
+    NEW_FILE_MODE_RE.test(line) ||
+    DELETED_FILE_MODE_RE.test(line) ||
+    line.startsWith("rename from ") ||
+    line.startsWith("rename to ") ||
+    line.startsWith("copy from ") ||
+    line.startsWith("copy to ") ||
+    HUNK_HEADER_RE.test(line)
+  );
 }
 
 function recordDiffPaths(
@@ -837,11 +853,14 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
     case "file_change": {
       const text = typeof item.text === "string" ? item.text : "";
       const firstLine = text.split(/\r?\n/, 1)[0]?.trim();
+      const explicitFilePath = nonEmptyString(item.filePath);
+      const targetFilePath =
+        explicitFilePath ?? (firstLine && !isDiffHeaderLine(firstLine) ? firstLine : undefined);
       const filePath = nonEmptyString(item.filePath ?? firstLine);
       if (!filePath || referencesBlockedArtifact([filePath, item.title])) {
         return;
       }
-      const diffInspection = inspectDiffHeaders(text, filePath);
+      const diffInspection = inspectDiffHeaders(text, targetFilePath);
       if (diffInspection.blocked) {
         return;
       }
@@ -2387,7 +2406,16 @@ export class T3ThreadAdapter implements PublisherAdapter {
             // exact base item: avoid restarting hydration or emitting a shorter baseText when an
             // earlier running item pins the cursor.
             hydrations.delete(key);
-            suppressedPreShare.delete(key);
+            if (alreadyHydrated) {
+              suppressedPreShare.delete(key);
+            } else if (suppressedPreShare.has(key)) {
+              // Capped pre-share items only have the capped revision in baseline; retain
+              // pre-share suppression until the item leaves the replay window so a later
+              // inline arrival of the full pre-share text is still suppressed.
+              const retained = suppressedPreShare.get(key)!;
+              suppressedPreShare.delete(key);
+              suppressedPreShare.set(key, retained);
+            }
             positions.delete(key);
             positions.set(key, item.position);
             skipDeltaIndices.add(outIdx);
@@ -2436,14 +2464,15 @@ export class T3ThreadAdapter implements PublisherAdapter {
                 }
               }
             }
+            const hydrationFullyCompleted =
+              hydratedFingerprints.get(key) === effectiveBaseFingerprint;
+            const hydrationCapped =
+              cappedHydrationFingerprints.get(key) === effectiveBaseFingerprint;
             if (hydrated.skipDelta) {
               skipDeltaIndices.add(outIdx);
               if (isSuppressedPreShare) {
                 suppressedOnThisPage.add(key);
-                if (
-                  hydratedFingerprints.get(key) === effectiveBaseFingerprint ||
-                  cappedHydrationFingerprints.get(key) === effectiveBaseFingerprint
-                ) {
+                if (hydrationFullyCompleted) {
                   suppressedPreShare.delete(key);
                 } else {
                   suppressedPreShare.delete(key);
@@ -2455,16 +2484,16 @@ export class T3ThreadAdapter implements PublisherAdapter {
             } else if (isSuppressedPreShare) {
               suppressedOnThisPage.add(key);
               if (
-                hydratedFingerprints.get(key) === effectiveBaseFingerprint ||
-                cappedHydrationFingerprints.get(key) === effectiveBaseFingerprint ||
-                (!isRunningItem(hydrated.item) && hydrated.item.textTruncated !== true)
+                hydrationFullyCompleted ||
+                (!hydrationCapped && !isRunningItem(hydrated.item) && hydrated.item.textTruncated !== true)
               ) {
-                // Hydration settled (or reread base is already complete inline); fingerprint/baseline
-                // now suppress future polls.
+                // Hydration fully completed (not capped), or reread base is already complete
+                // inline; fingerprint/baseline now suppress future polls.
                 suppressedPreShare.delete(key);
               } else {
-                // Hydration spans another poll (or reread base is running); remember suppression so
-                // finishing later never emits pre-share history.
+                // Hydration spans another poll, hit the 2 MiB cap, or reread base is running;
+                // retain suppression so finishing or arriving inline later never emits pre-share
+                // history.
                 suppressedPreShare.delete(key);
                 suppressedPreShare.set(key, createPreShareSuppression(effectiveBaseItem, eff.value));
               }
@@ -2491,6 +2520,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           if (matchesSuppressedPreShareInlineExpansion(existingPreShare, item, eff.value)) {
             suppressedOnThisPage.add(key);
             if (item.textTruncated === true) {
+              suppressedPreShare.delete(key);
               suppressedPreShare.set(key, createPreShareSuppression(item, eff.value));
               positions.delete(key);
               positions.set(key, item.position);
@@ -2504,6 +2534,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             if (options?.suppressPreShare && isPreShareInitialItem(item, options.sinceTs)) {
               suppressedOnThisPage.add(key);
               if (isHydratableItemType(item.type) && item.textTruncated === true) {
+                suppressedPreShare.delete(key);
                 suppressedPreShare.set(key, createPreShareSuppression(item, eff.value));
                 positions.delete(key);
                 positions.set(key, item.position);
