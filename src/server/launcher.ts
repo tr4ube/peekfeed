@@ -493,7 +493,7 @@ function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
         if (!ctxCheck.allowed) return ctxCheck;
         const rawEvidence = extractCodexRawLinePathEvidence(
           rawLine,
-          parser.currentContext.repoPath,
+          parser.activeSessionDirs,
         );
         if (rawEvidence.overflowed) {
           return {
@@ -2546,14 +2546,27 @@ export class PeekfeedLauncherServer {
         }
         const baselines = new Map<string, BindCandidateBaseline>();
         for (const c of candidates) {
+          // Revalidate consent immediately before opening/hashing each Antigravity transcript
+          // and again before retaining its baseline so a mid-loop revocation never reads or retains it.
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
           const baseline = captureCandidateBaseline({
             sourceLocation: c.session.sourceLocation,
             agent: c.session.agent,
             dev: c.session.dev,
             ino: c.session.ino,
           });
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
+          }
           if (baseline) {
             baselines.set(c.session.sourceLocation, baseline);
+          }
+        }
+        for (const c of candidates) {
+          if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+            throw new HttpError(409, "consent_revoked", "consent_revoked");
           }
         }
         const nonce = generateBindNonce();

@@ -353,12 +353,13 @@ export interface CodexRawLinePathEvidence {
 
 /**
  * Extract all populated directory and file-path aliases from a raw Codex rollout JSONL line,
- * anchoring relative paths against every populated directory on the record (or the active session
- * repoPath) so contradictory/escaping aliases cannot be masked by field-precedence selection.
+ * anchoring relative paths against every populated directory on the record (or every active
+ * session directory alias) so contradictory/escaping aliases cannot be masked by field-precedence
+ * selection.
  */
 export function extractCodexRawLinePathEvidence(
   rawLine: string,
-  sessionRepoPath?: string,
+  sessionDirs?: string | readonly string[],
 ): CodexRawLinePathEvidence {
   let parsed: unknown;
   try {
@@ -393,6 +394,24 @@ export function extractCodexRawLinePathEvidence(
     return { paths, overflowed };
   }
 
+  const activeSessionDirs: string[] = [];
+  const seenSessionDirs = new Set<string>();
+  const rawSessionDirs =
+    typeof sessionDirs === "string"
+      ? [sessionDirs]
+      : Array.isArray(sessionDirs)
+        ? sessionDirs
+        : [];
+  for (const dir of rawSessionDirs) {
+    if (typeof dir !== "string" || dir.trim() === "" || seenSessionDirs.has(dir)) continue;
+    if (activeSessionDirs.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+      overflowed = true;
+      break;
+    }
+    seenSessionDirs.add(dir);
+    activeSessionDirs.push(dir);
+  }
+
   const action = asObject(payload?.action);
   const args = parseJsonSafe(payload?.arguments ?? payload?.input);
   const rawDirs = [
@@ -403,21 +422,27 @@ export function extractCodexRawLinePathEvidence(
   ];
   const resolvedDirs: string[] = [];
   const seenDirs = new Set<string>();
-  for (const rawDir of rawDirs) {
-    const resolved = resolveCallDir(rawDir, sessionRepoPath) ?? rawDir;
+  const addResolvedDir = (resolved: string) => {
     addPath(resolved);
-    if (!seenDirs.has(resolved) && resolvedDirs.length < MAX_OBSERVED_PATHS_PER_CALL) {
-      seenDirs.add(resolved);
-      resolvedDirs.push(resolved);
+    if (seenDirs.has(resolved)) return;
+    if (resolvedDirs.length >= MAX_OBSERVED_PATHS_PER_CALL) {
+      overflowed = true;
+      return;
+    }
+    seenDirs.add(resolved);
+    resolvedDirs.push(resolved);
+  };
+  for (const rawDir of rawDirs) {
+    if (isAbsolute(rawDir) || activeSessionDirs.length === 0) {
+      addResolvedDir(rawDir);
+    } else {
+      for (const baseDir of activeSessionDirs) {
+        addResolvedDir(resolveCallDir(rawDir, baseDir) ?? rawDir);
+      }
     }
   }
 
-  const effectiveDirs =
-    resolvedDirs.length > 0
-      ? resolvedDirs
-      : sessionRepoPath !== undefined && sessionRepoPath.trim() !== ""
-        ? [sessionRepoPath]
-        : [];
+  const effectiveDirs = resolvedDirs.length > 0 ? resolvedDirs : activeSessionDirs;
 
   const rawFiles = [
     ...collectObjectStrings(args, CODEX_FILE_PATH_KEYS),
@@ -562,6 +587,18 @@ export class CodexSessionParser {
     return cloneContext(this.context);
   }
 
+  /** All distinct active session directory aliases (primary `repoPath` plus alternate `extraPaths`). */
+  get activeSessionDirs(): string[] {
+    const dirs: string[] = [];
+    if (this.context.repoPath !== undefined) dirs.push(this.context.repoPath);
+    if (this.context.extraPaths) {
+      for (const dir of this.context.extraPaths) {
+        if (!dirs.includes(dir)) dirs.push(dir);
+      }
+    }
+    return dirs;
+  }
+
   get retainedStateCounts(): {
     pendingCalls: number;
     pendingSubagents: number;
@@ -600,35 +637,41 @@ export class CodexSessionParser {
     observedDirs: string[];
     overflowed: boolean;
   } {
+    const sessionDirs = this.activeSessionDirs;
     const resolvedDirs: string[] = [];
     const seen = new Set<string>();
-    let overflowed = false;
-    for (const value of dirs) {
-      if (typeof value !== "string" || value.trim() === "") continue;
-      const resolved = resolveCallDir(value, this.context.repoPath);
-      if (resolved === undefined || seen.has(resolved)) continue;
+    let overflowed = Boolean(this.context.observedPathsOverflowed);
+    const addResolvedDir = (candidate: string | undefined) => {
+      if (candidate === undefined || seen.has(candidate)) return;
       if (resolvedDirs.length >= MAX_OBSERVED_PATHS_PER_CALL) {
         overflowed = true;
-        continue;
+        return;
       }
-      seen.add(resolved);
-      resolvedDirs.push(resolved);
+      seen.add(candidate);
+      resolvedDirs.push(candidate);
+    };
+    for (const value of dirs) {
+      if (typeof value !== "string" || value.trim() === "") continue;
+      if (isAbsolute(value) || sessionDirs.length === 0) {
+        addResolvedDir(value);
+      } else {
+        for (const baseDir of sessionDirs) {
+          addResolvedDir(resolveCallDir(value, baseDir));
+        }
+      }
     }
     const base = cloneContext(this.context);
     if (resolvedDirs.length === 0) {
-      const observedDirs = base.repoPath !== undefined ? [base.repoPath] : [];
       return {
         context: base,
         explicitDir: false,
-        observedDirs,
-        overflowed: overflowed || Boolean(base.observedPathsOverflowed),
+        observedDirs: sessionDirs,
+        overflowed,
       };
     }
     const primaryDir = resolvedDirs[0]!;
     const context: EventContext = { ...base, repoPath: primaryDir };
-    if (resolvedDirs.length > 1) {
-      appendExtraPaths(context, resolvedDirs.slice(1));
-    }
+    appendExtraPaths(context, resolvedDirs.slice(1));
     if (overflowed) context.observedPathsOverflowed = true;
     return {
       context,
@@ -1274,7 +1317,7 @@ export class CodexCliAdapter implements PublisherAdapter {
             }
             const rawEvidence = extractCodexRawLinePathEvidence(
               trimmed,
-              parser.currentContext.repoPath,
+              parser.activeSessionDirs,
             );
             if (rawEvidence.overflowed) {
               throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);
@@ -1466,7 +1509,7 @@ export class CodexCliAdapter implements PublisherAdapter {
           }
           const rawEvidence = extractCodexRawLinePathEvidence(
             line,
-            parser.currentContext.repoPath,
+            parser.activeSessionDirs,
           );
           if (rawEvidence.overflowed) {
             fail(new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH));

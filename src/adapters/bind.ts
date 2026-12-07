@@ -1907,6 +1907,17 @@ function parseSha256Hex(value: string | undefined): Buffer | undefined {
   return buf.length === 32 ? buf : undefined;
 }
 
+function readStatTimestamp(
+  stat: { ctimeNs?: unknown; mtimeNs?: unknown; ctimeMs?: unknown; mtimeMs?: unknown },
+  field: "ctime" | "mtime",
+): bigint | number | undefined {
+  const ns = field === "ctime" ? stat.ctimeNs : stat.mtimeNs;
+  if (typeof ns === "bigint") return ns;
+  const ms = field === "ctime" ? stat.ctimeMs : stat.mtimeMs;
+  if (typeof ms === "number" && Number.isFinite(ms)) return ms;
+  return undefined;
+}
+
 function readExactFdRange(
   fd: number,
   buffer: Buffer,
@@ -2021,13 +2032,17 @@ export function captureCandidateBaseline(
     const statDev = parseExactStatId(stat.dev);
     const statIno = parseExactStatId(stat.ino);
     const statSize = parseExactStatSize(stat.size);
+    const statCtime = readStatTimestamp(stat, "ctime");
+    const statMtime = readStatTimestamp(stat, "mtime");
     if (
       !stat.isFile() ||
       stat.nlink === 0n ||
       stat.nlink === (0 as unknown as bigint) ||
       statDev === undefined ||
       statIno === undefined ||
-      statSize === undefined
+      statSize === undefined ||
+      statCtime === undefined ||
+      statMtime === undefined
     ) {
       return undefined;
     }
@@ -2075,6 +2090,36 @@ export function captureCandidateBaseline(
       fsRealpathSync(candidate.sourceLocation) !== candidate.sourceLocation
     ) {
       return undefined;
+    }
+
+    const postFdStat = fsFstatSync(fd, { bigint: true });
+    const postDev = parseExactStatId(postFdStat.dev);
+    const postIno = parseExactStatId(postFdStat.ino);
+    const postSize = parseExactStatSize(postFdStat.size);
+    const postCtime = readStatTimestamp(postFdStat, "ctime");
+    const postMtime = readStatTimestamp(postFdStat, "mtime");
+    if (
+      !postFdStat.isFile() ||
+      postFdStat.nlink === 0n ||
+      postFdStat.nlink === (0 as unknown as bigint) ||
+      postDev === undefined ||
+      postIno === undefined ||
+      postSize === undefined ||
+      postDev !== statDev ||
+      postIno !== statIno
+    ) {
+      return undefined;
+    }
+    if (
+      postSize !== statSize ||
+      postCtime === undefined ||
+      postMtime === undefined ||
+      postCtime !== statCtime ||
+      postMtime !== statMtime
+    ) {
+      offset = 0;
+      prefixSha256 = undefined;
+      incomplete = true;
     }
 
     return {
@@ -2141,7 +2186,23 @@ export async function captureBindBaseline(options: BindSearchOptions = {}): Prom
     maxScanBytes,
     maxBaselinePrefixBytes,
   };
+  let consentSnapshot: DirectoryConsentSnapshot | undefined;
+  const isAntigravityAuthorized = (sourceLocation: string): boolean => {
+    if (!discoverOptions.consentStore) return false;
+    const checked = checkAntigravityCandidateConsent(
+      discoverOptions.consentStore,
+      consentSnapshot,
+      sourceLocation,
+      discoverOptions.antigravityBrainDir,
+    );
+    consentSnapshot = checked.snapshot;
+    return checked.status === "valid";
+  };
+
   for (const session of sessions) {
+    if (session.agent === "antigravity" && !isAntigravityAuthorized(session.sourceLocation)) {
+      continue;
+    }
     const entry = captureCandidateBaseline(
       {
         sourceLocation: session.sourceLocation,
@@ -2152,8 +2213,15 @@ export async function captureBindBaseline(options: BindSearchOptions = {}): Prom
       fsOps,
       captureOptions,
     );
-    if (entry) {
-      baselines.set(session.sourceLocation, entry);
+    if (!entry) continue;
+    if (session.agent === "antigravity" && !isAntigravityAuthorized(session.sourceLocation)) {
+      continue;
+    }
+    baselines.set(session.sourceLocation, entry);
+  }
+  for (const [sourceLocation, entry] of [...baselines.entries()]) {
+    if (entry.agent === "antigravity" && !isAntigravityAuthorized(sourceLocation)) {
+      baselines.delete(sourceLocation);
     }
   }
   return baselines;
@@ -2200,13 +2268,17 @@ function scanFileTailForBindExecution(
     const statDev = parseExactStatId(stat.dev);
     const statIno = parseExactStatId(stat.ino);
     const statSize = parseExactStatSize(stat.size);
+    const statCtime = readStatTimestamp(stat, "ctime");
+    const statMtime = readStatTimestamp(stat, "mtime");
     if (
       !stat.isFile() ||
       stat.nlink === 0n ||
       stat.nlink === (0 as unknown as bigint) ||
       statDev === undefined ||
       statIno === undefined ||
-      statSize === undefined
+      statSize === undefined ||
+      statCtime === undefined ||
+      statMtime === undefined
     ) {
       return "unreadable";
     }
@@ -2234,8 +2306,42 @@ function scanFileTailForBindExecution(
       return true;
     };
 
+    const verifyPostReadState = (): "ok" | "mutated" | "unreadable" => {
+      if (!verifyPostReadPathIdentity()) return "unreadable";
+      const postFdStat = fsFstatSync(fd!, { bigint: true });
+      const postDev = parseExactStatId(postFdStat.dev);
+      const postIno = parseExactStatId(postFdStat.ino);
+      const postSize = parseExactStatSize(postFdStat.size);
+      const postCtime = readStatTimestamp(postFdStat, "ctime");
+      const postMtime = readStatTimestamp(postFdStat, "mtime");
+      if (
+        !postFdStat.isFile() ||
+        postFdStat.nlink === 0n ||
+        postFdStat.nlink === (0 as unknown as bigint) ||
+        postDev === undefined ||
+        postIno === undefined ||
+        postSize === undefined ||
+        postDev !== statDev ||
+        postIno !== statIno
+      ) {
+        return "unreadable";
+      }
+      if (
+        postSize !== statSize ||
+        postCtime === undefined ||
+        postMtime === undefined ||
+        postCtime !== statCtime ||
+        postMtime !== statMtime
+      ) {
+        return "mutated";
+      }
+      return "ok";
+    };
+
     if (statSize === 0) {
-      return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
+      const postState = verifyPostReadState();
+      if (postState === "unreadable") return "unreadable";
+      return postState === "mutated" ? "incomplete" : "no_match";
     }
 
     const rawBaseline = expectedIdentity?.baselineOffset;
@@ -2285,7 +2391,10 @@ function scanFileTailForBindExecution(
     }
 
     if (statSize === intervalStart) {
-      return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
+      const postState = verifyPostReadState();
+      if (postState === "unreadable") return "unreadable";
+      if (postState === "mutated") return "incomplete";
+      return intervalTruncated ? "incomplete" : "no_match";
     }
 
     const intervalBytes = statSize - intervalStart;
@@ -2302,9 +2411,12 @@ function scanFileTailForBindExecution(
     if (!readExactFdRange(fd, buffer, readLength, readStart, fsReadSync)) {
       return "unreadable";
     }
-    // Recheck candidate pathname identity while fd is still open so an unlinked, symlink-swapped,
-    // or replaced transcript mid-read is never accepted as either `"match"` or `"no_match"`.
-    if (!verifyPostReadPathIdentity()) return "unreadable";
+    // Recheck candidate pathname identity and descriptor metadata (size, ctimeNs, mtimeNs) while
+    // fd is still open so an unlinked/replaced transcript is `"unreadable"` and any concurrent
+    // same-inode rewrite during hashing or tail reading fails closed as `"incomplete"`.
+    const postState = verifyPostReadState();
+    if (postState === "unreadable") return "unreadable";
+    if (postState === "mutated") return "incomplete";
 
     const startsAtLineBoundary = !hasPrecedingByte || buffer[0] === 0x0a;
     let haystack = hasPrecedingByte ? buffer.subarray(1, readLength) : buffer.subarray(0, readLength);

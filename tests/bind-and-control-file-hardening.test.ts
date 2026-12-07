@@ -22,6 +22,7 @@ import {
   symlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -6370,6 +6371,214 @@ describe("control-file.ts hardening", () => {
         expect(err).toBeInstanceOf(IncompleteBindScanError);
         expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
       }
+    } finally {
+      rmSync(bindRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("concurrent same-inode rewrite of an already-hashed chunk during prefix hashing fails closed instead of producing a false unique bind", async () => {
+    const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-midhash-rewrite-")));
+    try {
+      const ws = join(bindRoot, "repo");
+      const claudeDir = join(bindRoot, "claude-projects");
+      mkdirSync(ws, { recursive: true });
+      mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+      const candA = join(claudeDir, "proj", "cand-midhash-a.jsonl");
+      const candB = join(claudeDir, "proj", "cand-midhash-b.jsonl");
+      const maxScanBytes = 2048;
+
+      const makePaddingLine = (id: string, padLen: number) =>
+        JSON.stringify({
+          type: "assistant",
+          uuid: id,
+          cwd: ws,
+          message: { content: "p".repeat(padLen) },
+        }) + "\n";
+
+      // Make Candidate A larger than BASELINE_IO_CHUNK_BYTES (64 KiB) using normal-sized JSONL
+      // lines (so discovery resolves cwd within its metadata header window) while ensuring
+      // hashOpenFdPrefix reads >= 2 chunks.
+      const chunk0HeaderLine = makePaddingLine("a-chunk0-head", 1024);
+      const chunk0Rest = Array.from({ length: 68 }, (_, i) => makePaddingLine(`a-c0-${i}`, 1024)).join("");
+      const chunk0Part = chunk0HeaderLine + chunk0Rest;
+      const chunk1Part = Array.from({ length: 30 }, (_, i) => makePaddingLine(`a-c1-${i}`, 1024)).join("");
+      const initialPrefixA = chunk0Part + chunk1Part;
+      const initialPrefixABytes = Buffer.byteLength(initialPrefixA, "utf8");
+      expect(Buffer.byteLength(chunk0Part, "utf8")).toBeGreaterThan(64 * 1024);
+      expect(initialPrefixABytes).toBeGreaterThan(96 * 1024);
+
+      writeFileSync(candA, initialPrefixA);
+      writeFileSync(candB, makePaddingLine("b0", 128));
+      const candAReal = realpathSync(candA);
+      const candBReal = realpathSync(candB);
+      const originalStatA = lstatSync(candAReal, { bigint: true });
+
+      const searchOpts = {
+        workspaceDir: ws,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        maxScanBytes,
+      };
+      const baseline = await captureBindBaseline(searchOpts);
+      const baseA = baseline.get(candAReal)!;
+      const baseB = baseline.get(candBReal)!;
+      expect(baseA.offset).toBe(initialPrefixABytes);
+      expect(baseA.prefixSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(baseA.incomplete).toBeUndefined();
+
+      const nonce = generateBindNonce();
+      const makeBindPair = (prefix: string) =>
+        JSON.stringify({
+          type: "assistant",
+          uuid: `${prefix}-exec`,
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_use", id: `${prefix}-tu`, name: "Bash", input: { command: formatBindCommand(nonce) } }],
+          },
+        }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: `${prefix}-res`,
+          cwd: ws,
+          message: {
+            content: [{ type: "tool_result", tool_use_id: `${prefix}-tu`, content: `${nonce}\n` }],
+          },
+        }) +
+        "\n";
+
+      // Candidate B executes the bind nonce.
+      appendFileSync(candB, makeBindPair("b"));
+
+      // Positive control: without any concurrent mutation, Candidate B is selected uniquely.
+      const cleanMatch = await findSessionByBindNonce(nonce, { ...searchOpts, baseline });
+      expect(cleanMatch?.sourceLocation).toBe(candBReal);
+
+      // Build an exact-same-length replacement for the start of chunk 0 containing a bind execution,
+      // preserving exact byte length, inode, and the final boundary LF at offset initialPrefixABytes - 1.
+      const bindPairA = makeBindPair("a");
+      const bindPairABytes = Buffer.byteLength(bindPairA, "utf8");
+      const chunk0HeadLines = chunk0HeaderLine + makePaddingLine("a-c0-0", 1024);
+      const chunk0HeadBytes = Buffer.byteLength(chunk0HeadLines, "utf8");
+      const fillerTemplate = makePaddingLine("a-fill", 0);
+      const fillerPadLen = chunk0HeadBytes - bindPairABytes - Buffer.byteLength(fillerTemplate, "utf8");
+      expect(fillerPadLen).toBeGreaterThan(0);
+      const rewrittenChunk0 = Buffer.from(bindPairA + makePaddingLine("a-fill", fillerPadLen), "utf8");
+      expect(rewrittenChunk0.length).toBe(chunk0HeadBytes);
+      expect(rewrittenChunk0[rewrittenChunk0.length - 1]).toBe(0x0a);
+
+      // Ensure subsequent in-place write advances ctimeNs/mtimeNs even on coarse filesystem clocks.
+      await Bun.sleep(20);
+
+      // Case 1 (statSize === intervalStart, zero tail): mutate chunk 0 IN PLACE right after chunk 0
+      // has already been read by hashOpenFdPrefix. The hash still matches and boundary LF is intact,
+      // so only descriptor metadata (size/ctimeNs/mtimeNs) catches the mid-scan rewrite.
+      const runMidHashRewriteScan = (mode: "find" | "direct") => {
+        const candAFds = new Set<number>();
+        let candAChunkReads = 0;
+        let mutated = false;
+        const hookOps = {
+          openSync: ((
+            p: Parameters<typeof openSync>[0],
+            flags: Parameters<typeof openSync>[1],
+            openMode?: Parameters<typeof openSync>[2],
+          ) => {
+            const fd = openSync(p, flags, openMode);
+            if (String(p) === candAReal) candAFds.add(fd);
+            return fd;
+          }) as typeof openSync,
+          readSync: ((
+            fd: number,
+            buffer: NodeJS.ArrayBufferView,
+            offset: number,
+            length: number,
+            position: number | null,
+          ) => {
+            const n = readSync(fd, buffer, offset, length, position);
+            if (candAFds.has(fd) && position === 0) {
+              candAChunkReads += 1;
+              if (!mutated) {
+                mutated = true;
+                // Overwrite already-hashed chunk 0 in place on the SAME inode, preserving file size and boundary LF.
+                const wfd = openSync(candAReal, "r+");
+                try {
+                  writeSync(wfd, rewrittenChunk0, 0, rewrittenChunk0.length, 0);
+                } finally {
+                  closeSync(wfd);
+                }
+              }
+            }
+            return n;
+          }) as typeof readSync,
+          closeSync: ((fd: number) => {
+            candAFds.delete(fd);
+            closeSync(fd);
+          }) as typeof closeSync,
+        };
+        const invoke = () =>
+          mode === "find"
+            ? findSessionByBindNonce(nonce, { ...searchOpts, baseline, fsOps: hookOps })
+            : Promise.resolve().then(() =>
+                scanCandidatesForBindNonce(
+                  nonce,
+                  [
+                    { sourceLocation: candAReal, agent: "claude", dev: baseA.dev, ino: baseA.ino, baseline: baseA },
+                    { sourceLocation: candBReal, agent: "claude", dev: baseB.dev, ino: baseB.ino, baseline: baseB },
+                  ],
+                  maxScanBytes,
+                  hookOps,
+                ),
+              );
+        return { invoke, didMutate: () => mutated, getChunk0Reads: () => candAChunkReads };
+      };
+
+      const case1 = runMidHashRewriteScan("find");
+      try {
+        await case1.invoke();
+        throw new Error("Expected IncompleteBindScanError on mid-hash chunk rewrite (zero tail)");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+      expect(case1.didMutate()).toBe(true);
+      expect(case1.getChunk0Reads()).toBeGreaterThanOrEqual(1);
+      const afterCase1Stat = lstatSync(candAReal, { bigint: true });
+      expect(afterCase1Stat.ino).toBe(originalStatA.ino);
+      expect(afterCase1Stat.size).toBe(originalStatA.size);
+      expect(readFileSync(candAReal)[initialPrefixABytes - 1]).toBe(0x0a);
+
+      // Case 2 (statSize > intervalStart, non-empty benign tail): restore initial prefix on same inode,
+      // append a small benign tail (< maxScanBytes), sleep so timestamps advance, then mutate chunk 0
+      // during hashing while leaving the benign tail and boundary LF untouched.
+      const restoreFd = openSync(candAReal, "r+");
+      try {
+        const origChunk0Buf = Buffer.from(chunk0HeadLines, "utf8");
+        writeSync(restoreFd, origChunk0Buf, 0, origChunk0Buf.length, 0);
+      } finally {
+        closeSync(restoreFd);
+      }
+      appendFileSync(candA, makePaddingLine("a-benign-tail", 64));
+      const withTailStatA = lstatSync(candAReal, { bigint: true });
+      expect(withTailStatA.ino).toBe(originalStatA.ino);
+      expect(Number(withTailStatA.size)).toBeGreaterThan(initialPrefixABytes);
+      expect(Number(withTailStatA.size) - initialPrefixABytes).toBeLessThan(maxScanBytes);
+
+      await Bun.sleep(20);
+
+      const case2 = runMidHashRewriteScan("direct");
+      try {
+        await case2.invoke();
+        throw new Error("Expected IncompleteBindScanError on mid-hash chunk rewrite (non-empty tail)");
+      } catch (err) {
+        expect(err).toBeInstanceOf(IncompleteBindScanError);
+        expect((err as IncompleteBindScanError).unverifiedCandidates).toBe(1);
+      }
+      expect(case2.didMutate()).toBe(true);
+      const afterCase2Stat = lstatSync(candAReal, { bigint: true });
+      expect(afterCase2Stat.ino).toBe(withTailStatA.ino);
+      expect(afterCase2Stat.size).toBe(withTailStatA.size);
+      expect(readFileSync(candAReal)[initialPrefixABytes - 1]).toBe(0x0a);
     } finally {
       rmSync(bindRoot, { recursive: true, force: true });
     }

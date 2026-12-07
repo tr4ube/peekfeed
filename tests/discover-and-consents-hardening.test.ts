@@ -10,7 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  AmbiguousBindNonceError, BindConsentRevokedError, captureCandidateBaseline, findSessionByBindNonce, generateBindNonce,
+  AmbiguousBindNonceError, BindConsentRevokedError, captureBindBaseline, captureCandidateBaseline, findSessionByBindNonce, generateBindNonce,
   IncompleteBindScanError, scanCandidatesForBindNonce, waitForBindNonce,
 } from "../src/adapters/bind.ts";
 import {
@@ -7607,5 +7607,290 @@ describe("consents.ts hardening", () => {
     });
     expect(foreignMeta.sessions[0]?.resolvedWorkspaceDir).toBeUndefined();
     expect(foreignMeta.sessions[0]?.workspaceHint).toBeUndefined();
+  });
+
+  test("captureBindBaseline and launcher POST /api/launcher/bind revalidate Antigravity consent before each baseline read and before retaining results", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-baseline-consent-revoke");
+    const brainDir1 = join(root, "ag-brain-1");
+    const brainDir2 = join(root, "ag-brain-2");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir1, { recursive: true });
+    mkdirSync(brainDir2, { recursive: true });
+
+    const now = Date.now();
+    // Candidate 1 is newer (captured 1st); Candidate 2 is older (captured 2nd).
+    const ag1Path = writeJsonl(
+      join(brainDir1, "conv-ag-first", ".system_generated", "logs", "transcript.jsonl"),
+      now,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [{ id: "ag1-init", name: "run_command", args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify("pwd") } }],
+      },
+    );
+    const ag2Path = writeJsonl(
+      join(brainDir2, "conv-ag-second", ".system_generated", "logs", "transcript.jsonl"),
+      now - 2_000,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [{ id: "ag2-init", name: "run_command", args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify("ls") } }],
+      },
+    );
+    const ag1Real = realpathSync(ag1Path);
+    const ag2Real = realpathSync(ag2Path);
+    const ag1Stat = lstatSync(ag1Real, { bigint: true });
+    const ag2Stat = lstatSync(ag2Real, { bigint: true });
+
+    const storeA = createConsentStore({ configDir });
+    const storeB = createConsentStore({ configDir });
+    const realOpenSync = fs.openSync;
+    const realReadSync = fs.readSync;
+
+    // 1. captureBindBaseline: revoking Candidate 2's grant during Candidate 1's baseline read
+    // must prevent Candidate 2 from ever being opened or retained.
+    let grant1 = storeA.grant("antigravity", brainDir1);
+    let grant2 = storeA.grant("antigravity", brainDir2);
+    {
+      const openedPaths: string[] = [];
+      let revokedSecondDuringFirst = false;
+      const baselines = await captureBindBaseline({
+        workspaceDir,
+        consentStore: storeA,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+        fsOps: {
+          openSync: ((path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+            openedPaths.push(String(path));
+            return realOpenSync(path, flags, mode);
+          }) as typeof fs.openSync,
+          readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+            if (!revokedSecondDuringFirst) {
+              const st = fs.fstatSync(fd, { bigint: true });
+              if (st.ino === ag1Stat.ino && st.dev === ag1Stat.dev) {
+                revokedSecondDuringFirst = true;
+                expect(storeB.revoke(grant2.id)?.id).toBe(grant2.id);
+              }
+            }
+            return realReadSync(fd, buffer, offset, length, position);
+          }) as typeof fs.readSync,
+        },
+      });
+      expect(revokedSecondDuringFirst).toBe(true);
+      expect(openedPaths).toContain(ag1Real);
+      expect(openedPaths).not.toContain(ag2Real);
+      expect(baselines.has(ag1Real)).toBe(true);
+      expect(baselines.has(ag2Real)).toBe(false);
+    }
+
+    // 2. captureBindBaseline: revoking Candidate 1's grant during its OWN read must not retain its baseline.
+    grant2 = storeA.grant("antigravity", brainDir2);
+    {
+      let revokedFirstDuringSelf = false;
+      const baselines = await captureBindBaseline({
+        workspaceDir,
+        consentStore: storeA,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+        fsOps: {
+          readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+            if (!revokedFirstDuringSelf) {
+              const st = fs.fstatSync(fd, { bigint: true });
+              if (st.ino === ag1Stat.ino && st.dev === ag1Stat.dev) {
+                revokedFirstDuringSelf = true;
+                expect(storeB.revoke(grant1.id)?.id).toBe(grant1.id);
+              }
+            }
+            return realReadSync(fd, buffer, offset, length, position);
+          }) as typeof fs.readSync,
+        },
+      });
+      expect(revokedFirstDuringSelf).toBe(true);
+      expect(baselines.has(ag1Real)).toBe(false);
+      expect(baselines.has(ag2Real)).toBe(true);
+    }
+
+    // 3. captureBindBaseline: revoking Candidate 1's grant during Candidate 2's read purges Candidate 1 before return.
+    grant1 = storeA.grant("antigravity", brainDir1);
+    {
+      let revokedFirstDuringSecond = false;
+      const baselines = await captureBindBaseline({
+        workspaceDir,
+        consentStore: storeA,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+        fsOps: {
+          readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+            if (!revokedFirstDuringSecond) {
+              const st = fs.fstatSync(fd, { bigint: true });
+              if (st.ino === ag2Stat.ino && st.dev === ag2Stat.dev) {
+                revokedFirstDuringSecond = true;
+                expect(storeB.revoke(grant1.id)?.id).toBe(grant1.id);
+              }
+            }
+            return realReadSync(fd, buffer, offset, length, position);
+          }) as typeof fs.readSync,
+        },
+      });
+      expect(revokedFirstDuringSecond).toBe(true);
+      expect(baselines.has(ag1Real)).toBe(false);
+      expect(baselines.has(ag2Real)).toBe(true);
+    }
+
+    // 4. Launcher POST /api/launcher/bind: revoking Candidate 2's grant during Candidate 1's baseline read
+    // must abort with 409 consent_revoked WITHOUT ever opening Candidate 2.
+    grant1 = storeA.grant("antigravity", brainDir1);
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      },
+      consentStore: storeA,
+      controlFilePath: join(root, "launcher-baseline-revoke", "launcher.json"),
+      renderHtml: () => "<html><body>ok</body></html>",
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+    try {
+      const started = await launcher.start();
+      const { sessionBearer } = (await (
+        await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        })
+      ).json()) as { sessionBearer: string };
+
+      const getAmbiguousSnap = async () => {
+        const snapRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(snapRes.status).toBe(200);
+        const snap = (await snapRes.json()) as { snapshotId: string; ambiguous: boolean; ambiguousPins: string[] };
+        expect(snap.ambiguous).toBe(true);
+        expect(snap.ambiguousPins).toHaveLength(2);
+        return snap;
+      };
+
+      // Subcase 4a: revoke Candidate 2 while hashing Candidate 1 -> 409 consent_revoked, Candidate 2 NEVER opened.
+      const snap1 = await getAmbiguousSnap();
+      const openedDuringBind1: string[] = [];
+      let revokedSecondInLauncher = false;
+      const openSpy1 = spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+        openedDuringBind1.push(String(path));
+        return realOpenSync(path, flags as fs.OpenMode, mode);
+      });
+      const readSpy1 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        if (!revokedSecondInLauncher && typeof position === "number") {
+          const st = fs.fstatSync(fd, { bigint: true });
+          if (st.ino === ag1Stat.ino && st.dev === ag1Stat.dev) {
+            revokedSecondInLauncher = true;
+            expect(storeB.revoke(grant2.id)?.id).toBe(grant2.id);
+          }
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      });
+      try {
+        const bindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ snapshotId: snap1.snapshotId, pins: snap1.ambiguousPins }),
+        });
+        expect(bindRes.status).toBe(409);
+        expect(await bindRes.json()).toMatchObject({ code: "consent_revoked" });
+      } finally {
+        openSpy1.mockRestore();
+        readSpy1.mockRestore();
+      }
+      expect(revokedSecondInLauncher).toBe(true);
+      expect(openedDuringBind1).toContain(ag1Real);
+      expect(openedDuringBind1).not.toContain(ag2Real);
+
+      // Subcase 4b: revoke Candidate 1 while hashing Candidate 1 -> 409 consent_revoked before retaining or opening Candidate 2.
+      grant2 = storeA.grant("antigravity", brainDir2);
+      const snap2 = await getAmbiguousSnap();
+      const openedDuringBind2: string[] = [];
+      let revokedFirstSelfInLauncher = false;
+      const openSpy2 = spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+        openedDuringBind2.push(String(path));
+        return realOpenSync(path, flags as fs.OpenMode, mode);
+      });
+      const readSpy2 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        if (!revokedFirstSelfInLauncher && typeof position === "number") {
+          const st = fs.fstatSync(fd, { bigint: true });
+          if (st.ino === ag1Stat.ino && st.dev === ag1Stat.dev) {
+            revokedFirstSelfInLauncher = true;
+            expect(storeB.revoke(grant1.id)?.id).toBe(grant1.id);
+          }
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      });
+      try {
+        const bindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ snapshotId: snap2.snapshotId, pins: snap2.ambiguousPins }),
+        });
+        expect(bindRes.status).toBe(409);
+        expect(await bindRes.json()).toMatchObject({ code: "consent_revoked" });
+      } finally {
+        openSpy2.mockRestore();
+        readSpy2.mockRestore();
+      }
+      expect(revokedFirstSelfInLauncher).toBe(true);
+      expect(openedDuringBind2).toContain(ag1Real);
+      expect(openedDuringBind2).not.toContain(ag2Real);
+
+      // Subcase 4c: revoke Candidate 1 while hashing Candidate 2 -> 409 consent_revoked before storing active bind.
+      grant1 = storeA.grant("antigravity", brainDir1);
+      const snap3 = await getAmbiguousSnap();
+      let revokedFirstDuringSecondInLauncher = false;
+      const readSpy3 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        if (!revokedFirstDuringSecondInLauncher && typeof position === "number") {
+          const st = fs.fstatSync(fd, { bigint: true });
+          if (st.ino === ag2Stat.ino && st.dev === ag2Stat.dev) {
+            revokedFirstDuringSecondInLauncher = true;
+            expect(storeB.revoke(grant1.id)?.id).toBe(grant1.id);
+          }
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      });
+      try {
+        const bindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ snapshotId: snap3.snapshotId, pins: snap3.ambiguousPins }),
+        });
+        expect(bindRes.status).toBe(409);
+        expect(await bindRes.json()).toMatchObject({ code: "consent_revoked" });
+      } finally {
+        readSpy3.mockRestore();
+      }
+      expect(revokedFirstDuringSecondInLauncher).toBe(true);
+    } finally {
+      await launcher.close();
+    }
   });
 });
