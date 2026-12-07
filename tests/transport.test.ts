@@ -372,20 +372,25 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     expect(killed).toEqual([]);
   });
 
-  test("leader alive + taskkill failure falls back to child.kill() and still rejects with unconfirmed tree termination", async () => {
+  test("leader alive + taskkill failure keeps shell leader alive (no child.kill()) so retry can re-invoke taskkill", async () => {
     const { child, killed } = fakeChild(false);
     await expect(
       terminate(child, () => false, win(async () => ({ code: null, error: new Error("boom") }))),
-    ).rejects.toThrow(/process tree.*descendants may still be running/i);
-    expect(killed).toEqual(["kill"]);
+    ).rejects.toThrow(/process tree.*leaving shell leader alive/i);
+    expect(killed).toEqual([]);
+    expect(child.exitCode).toBeNull();
+    // Subsequent retry succeeds once taskkill recovers because the leader still owns the PID.
+    await terminate(child, () => false, win(async () => ({ code: 0 })));
+    expect(killed).toEqual([]);
   });
 
-  test("leader alive + taskkill non-zero exit falls back to child.kill() and rejects", async () => {
+  test("leader alive + taskkill non-zero exit keeps shell leader alive and rejects", async () => {
     const { child, killed } = fakeChild(false);
     await expect(
       terminate(child, () => false, win(async () => ({ code: 1 }))),
-    ).rejects.toThrow(/taskkill exit code 1.*descendants may still be running/i);
-    expect(killed).toEqual(["kill"]);
+    ).rejects.toThrow(/taskkill exit code 1.*leaving shell leader alive/i);
+    expect(killed).toEqual([]);
+    expect(child.exitCode).toBeNull();
   });
 
   test("leader alive + exits before taskkill runs (code 128) still rejects because descendants are unconfirmed", async () => {

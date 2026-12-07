@@ -12,6 +12,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -1785,10 +1786,11 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     expect(fake.hasExited()).toBe(true);
     expect(handle.close()).toBe(retryPromise);
 
-    // Case B: Windows taskkill failure when leader stays alive (fallback kill did not exit it) ->
-    // rejects and evicts cache so retry can safely re-invoke taskkill while leader still owns the PID.
+    // Case B: Windows transient taskkill failure when leader is alive MUST NOT fall back to
+    // leader-only child.kill() (even when child.kill() would immediately exit the shell), so
+    // the leader stays alive and a subsequent close() retry can safely re-invoke taskkill /T.
     let liveTaskkillCalls = 0;
-    const fakeWinLive = createControlledFakeChild({ pid: 7777, exitOnTermDelayMs: null });
+    const fakeWinLive = createControlledFakeChild({ pid: 7777, exitOnTermDelayMs: 0 });
     const winLiveAdapter = new CommandTunnelAdapter({
       commandTemplate: "synthetic-tunnel --port {port}",
       startupTimeoutMs: 2000,
@@ -1809,15 +1811,18 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
       },
     });
     const winLiveHandle = await winLiveAdapter.start({ localPort: 4173, streamId: "s-win-retry-live" });
-    await expect(winLiveHandle.close()).rejects.toThrow(/fallback leader kill did not confirm exit/i);
+    await expect(winLiveHandle.close()).rejects.toThrow(/leaving shell leader alive/i);
     expect(liveTaskkillCalls).toBe(1);
-    expect(fakeWinLive.signals).toEqual(["SIGTERM"]);
+    expect(fakeWinLive.signals).toEqual([]);
     expect(fakeWinLive.hasExited()).toBe(false);
+    expect(fakeWinLive.stdout.destroyed).toBe(false);
 
     await winLiveHandle.close();
     expect(liveTaskkillCalls).toBe(2);
+    expect(fakeWinLive.signals).toEqual([]);
+    expect(fakeWinLive.stdout.destroyed).toBe(true);
 
-    // Case C: Windows taskkill failure where fallback child.kill() exits the shell leader ->
+    // Case C: Windows taskkill failure where the shell leader exits ON ITS OWN during taskkill ->
     // rejects, and subsequent retry MUST NOT invoke taskkill a second time against a potentially reassigned PID.
     let exitedTaskkillCalls = 0;
     const fakeWinExited = createControlledFakeChild({ pid: 7778, exitOnTermDelayMs: 0 });
@@ -1833,14 +1838,15 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
         termGraceMs: 50,
         taskkill: async () => {
           exitedTaskkillCalls += 1;
+          fakeWinExited.emitExit(0, null);
           return { code: 1 };
         },
       },
     });
     const winExitedHandle = await winExitedAdapter.start({ localPort: 4173, streamId: "s-win-retry-exited" });
-    await expect(winExitedHandle.close()).rejects.toThrow(/process tree.*descendants may still be running/i);
+    await expect(winExitedHandle.close()).rejects.toThrow(/taskkill exit code 1/i);
     expect(exitedTaskkillCalls).toBe(1);
-    expect(fakeWinExited.signals).toEqual(["SIGTERM"]);
+    expect(fakeWinExited.signals).toEqual([]);
     expect(fakeWinExited.hasExited()).toBe(true);
 
     await expect(winExitedHandle.close()).rejects.toThrow(/already exited on Windows.*reassigned PID/i);
@@ -5957,11 +5963,17 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         expect(resolvedBare).toBe(resolve(cwdDir, "cloudflared"));
         expect(isAbsolute(resolvedBare!)).toBe(true);
 
-        // (a2) Relative PATH entry (".") also resolves to an absolute path.
-        process.env.PATH = `.:${pathDir}`;
+        // (a2) Relative PATH entries (".", "./sub", empty "") are REJECTED during automatic
+        // binary lookup so cwd/workspace-supplied binaries cannot hijack lookup; falls through
+        // to the absolute PATH entry (pathDir) instead.
+        process.env.PATH = `.:./sub::${pathDir}`;
         const resolvedFromRelPath = resolveCloudflaredBinary({ workspaceDir: emptyWs });
-        expect(resolvedFromRelPath).toBe(resolve(cwdDir, "cloudflared"));
+        expect(resolvedFromRelPath).toBe(resolve(pathDir, "cloudflared"));
         expect(isAbsolute(resolvedFromRelPath!)).toBe(true);
+
+        // When PATH contains ONLY relative/empty entries, automatic lookup returns undefined.
+        process.env.PATH = ".:./sub:";
+        expect(resolveCloudflaredBinary({ workspaceDir: emptyWs })).toBeUndefined();
 
         // (a3) Restore PATH with pathDir ahead of everything: real CloudflareTunnelAdapter.start({ binaryPath: "cloudflared" })
         // MUST launch the absolute cwd binary (cwd-pinned-binary), NOT pathDir/cloudflared (wrong-path-binary)!
@@ -7535,4 +7547,244 @@ describe("Guest HTTP client redirect rejection (307/308 cross-origin protection)
       }
     });
   }
+});
+
+describe("Astra review regression tests (Windows taskkill retryability, relative PATH rejection, bounded lock read, quoted URL punctuation)", () => {
+  test("Windows startup teardown failure on transient taskkill error preserves shell leader and succeeds on retryCleanup", async () => {
+    let taskkillCalls = 0;
+    const fake = createControlledFakeChild({ pid: 8881, exitOnTermDelayMs: 0 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 40,
+      spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: true,
+        termGraceMs: 25,
+        taskkill: async (pid) => {
+          expect(pid).toBe(8881);
+          taskkillCalls += 1;
+          if (taskkillCalls === 1) {
+            return { code: null, error: new Error("EAGAIN: transient taskkill spawn error") };
+          }
+          return { code: 0 };
+        },
+      },
+    });
+
+    let caught: TransportTeardownError | undefined;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-win-startup-retry" });
+    } catch (err) {
+      caught = err as TransportTeardownError;
+    }
+
+    expect(caught).toBeDefined();
+    expect(caught?.teardownFailed).toBe(true);
+    expect(typeof caught?.retryCleanup).toBe("function");
+    expect(caught?.message).toMatch(/Timed out/i);
+    expect(caught?.message).toMatch(/leaving shell leader alive/i);
+    // Must NOT have called leader-only child.kill(), keeping PID ownership pinned for retry.
+    expect(taskkillCalls).toBe(1);
+    expect(fake.signals).toEqual([]);
+    expect(fake.hasExited()).toBe(false);
+    expect(fake.stdout.destroyed).toBe(false);
+
+    // Retrying cleanup re-invokes taskkill /T on the still-alive leader and succeeds cleanly.
+    await caught!.retryCleanup!();
+    expect(taskkillCalls).toBe(2);
+    expect(fake.signals).toEqual([]);
+    expect(fake.stdout.destroyed).toBe(true);
+  });
+
+  test("resolveCloudflaredBinary skips relative and empty PATH entries ('.', './bin', '../bin', '') in favor of absolute PATH entries", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-cf-relpath-"));
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+
+    try {
+      const workspaceDir = join(tempRoot, "workspace");
+      const relSubBinDir = join(workspaceDir, "bin");
+      const siblingBinDir = join(tempRoot, "sibling-bin");
+      const trustedRoot = join(tempRoot, "trusted-root");
+      const absPathDir = join(tempRoot, "abs-bin");
+      mkdirSync(relSubBinDir, { recursive: true });
+      mkdirSync(siblingBinDir, { recursive: true });
+      mkdirSync(trustedRoot, { recursive: true });
+      mkdirSync(absPathDir, { recursive: true });
+
+      const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
+      const makeExec = (dir: string) => {
+        const p = join(dir, binName);
+        writeFileSync(p, "#!/bin/sh\nexit 0\n", "utf8");
+        if (process.platform !== "win32") {
+          chmodSync(p, 0o755);
+        }
+        return p;
+      };
+
+      makeExec(workspaceDir);
+      makeExec(relSubBinDir);
+      makeExec(siblingBinDir);
+      const absBin = makeExec(absPathDir);
+
+      process.chdir(workspaceDir);
+      const sep = process.platform === "win32" ? ";" : ":";
+
+      // Only relative / empty PATH entries -> MUST NOT select any workspace/cwd binary.
+      process.env.PATH = ["", ".", "./bin", "../sibling-bin", "bin", ""].join(sep);
+      expect(resolveCloudflaredBinary({ workspaceDir: trustedRoot })).toBeUndefined();
+
+      // Relative entries before an absolute entry -> MUST skip all relative entries and pick absBin.
+      process.env.PATH = ["", ".", "./bin", "../sibling-bin", absPathDir].join(sep);
+      expect(resolveCloudflaredBinary({ workspaceDir: trustedRoot })).toBe(resolve(absBin));
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = prevPath;
+      }
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("publishHostMetadata bounds host.json.lock reads and rejects oversized or huge sparse lock files without OOM", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-lock-bounded-"));
+    try {
+      const peekfeedDir = join(tempRoot, ".peekfeed");
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+      const lockPath = join(peekfeedDir, "host.json.lock");
+
+      const sampleMeta = {
+        localUrl: "http://127.0.0.1:4173",
+        hostToken: "syn-host-token-bounded-lock",
+        ingestUrl: "http://127.0.0.1:4173/api/ingest",
+        t3IngestUrl: "http://127.0.0.1:4173/api/ingest/t3",
+        shareUrl: "https://bounded-lock.example.test",
+        startedAt: Date.now(),
+      };
+
+      // Case A: Lock file just above the 4 KiB cap (4097 bytes) is rejected immediately without unlinking.
+      writeFileSync(lockPath, "x".repeat(4097), "utf8");
+      const startSmall = Date.now();
+      expect(() =>
+        publishHostMetadata(sampleMeta, tempRoot, { lockTimeoutMs: 2000, staleLockMs: 1 }),
+      ).toThrow(/oversized host metadata lock/i);
+      expect(Date.now() - startSmall).toBeLessThan(1000);
+      expect(existsSync(lockPath)).toBe(true);
+
+      // Case B: Huge 2 GiB sparse lock file is rejected immediately via fstatSync size check with zero large allocation.
+      writeFileSync(lockPath, "", "utf8");
+      truncateSync(lockPath, 2 * 1024 * 1024 * 1024);
+      const startHuge = Date.now();
+      expect(() =>
+        publishHostMetadata(sampleMeta, tempRoot, { lockTimeoutMs: 2000, staleLockMs: 1 }),
+      ).toThrow(/oversized host metadata lock/i);
+      expect(Date.now() - startHuge).toBeLessThan(1000);
+      expect(statSync(lockPath).size).toBe(2 * 1024 * 1024 * 1024);
+
+      // Case C: Normal small stale lock file (well under 4 KiB) is still inspected and reclaimed normally.
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: 999_999_991, owner: "dead", token: "tok", createdAt: 1 })}\n`,
+        "utf8",
+      );
+      const cleanup = publishHostMetadata(sampleMeta, tempRoot, {
+        lockTimeoutMs: 1000,
+        staleLockMs: 50,
+      });
+      try {
+        expect(existsSync(cleanup.hostMetaPath)).toBe(true);
+      } finally {
+        cleanup();
+      }
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("CommandTunnelAdapter preserves trailing URL punctuation inside quote-delimited URLs while still trimming unquoted framing", async () => {
+    const cases: Array<{
+      id: string;
+      chunks: string[];
+      expected: string;
+      urlPattern?: RegExp;
+    }> = [
+      {
+        id: "s-dq-bang",
+        chunks: ['"https://demo.example.test/?route=blue!"\n'],
+        expected: "https://demo.example.test?route=blue!",
+      },
+      {
+        id: "s-json-bang",
+        chunks: ['{"url":"https://demo.example.test/prefix?route=blue!"}'],
+        expected: "https://demo.example.test/prefix?route=blue!",
+      },
+      {
+        id: "s-sq-bang",
+        chunks: ["URL='https://demo.example.test/?route=blue!'\n"],
+        expected: "https://demo.example.test?route=blue!",
+      },
+      {
+        id: "s-bt-bang",
+        chunks: ["Ready: `https://demo.example.test/?route=blue!`\n"],
+        expected: "https://demo.example.test?route=blue!",
+      },
+      {
+        id: "s-dq-trailing-punct-set",
+        chunks: ['{"url":"https://demo.example.test/live?msg=done."}'],
+        expected: "https://demo.example.test/live?msg=done.",
+      },
+      {
+        id: "s-dq-trailing-comma",
+        chunks: ['{"url":"https://demo.example.test/live?items=a,b,"}'],
+        expected: "https://demo.example.test/live?items=a,b,",
+      },
+      {
+        id: "s-dq-chunk-split-before-close-quote",
+        chunks: ['{"url":"https://demo.example.test/?route=blue!', '"}'],
+        expected: "https://demo.example.test?route=blue!",
+      },
+      {
+        id: "s-dq-chunk-split-before-bang",
+        chunks: ['{"url":"https://demo.example.test/?route=blue', '!"}'],
+        expected: "https://demo.example.test?route=blue!",
+      },
+      {
+        id: "s-dq-custom-pattern-consuming-quote",
+        chunks: ['"https://demo.example.test/?route=blue!"\n'],
+        expected: "https://demo.example.test?route=blue!",
+        urlPattern: /https:\/\/\S+/,
+      },
+      {
+        id: "s-unquoted-sentence-bang-still-trimmed",
+        chunks: ["Visit https://demo.example.test/?route=blue!\n"],
+        expected: "https://demo.example.test?route=blue",
+      },
+      {
+        id: "s-quoted-sentence-not-quoted-url-still-trimmed",
+        chunks: ['"Visit https://demo.example.test/live."\n'],
+        expected: "https://demo.example.test/live",
+      },
+    ];
+
+    for (const { id, chunks, expected, urlPattern } of cases) {
+      const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2000,
+        urlPattern,
+        spawnImpl: (() => {
+          chunks.forEach((chunk, idx) => {
+            setTimeout(() => fake.stdout.write(chunk), 5 + idx * 15);
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: id });
+      expect(handle.publicUrl).toBe(expected);
+      await handle.close();
+    }
+  });
 });

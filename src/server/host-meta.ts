@@ -12,7 +12,7 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
-  readFileSync,
+  readSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -32,7 +32,32 @@ const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 const DEFAULT_STALE_LOCK_MS = 10_000;
 const LOCK_RETRY_MS = 10;
 const RECLAIM_STALE_MS = 5000;
+const MAX_LOCK_FILE_BYTES = 4096;
+const MAX_HOST_META_BYTES = 64 * 1024;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function readBoundedFdUtf8(
+  fd: number,
+  maxBytes: number,
+  statSize?: number,
+): { content: string; oversized: boolean } {
+  if (statSize !== undefined && statSize > maxBytes) {
+    return { content: "", oversized: true };
+  }
+  const buf = Buffer.allocUnsafe(maxBytes + 1);
+  let total = 0;
+  while (total < buf.length) {
+    const bytesRead = readSync(fd, buf, total, buf.length - total, null);
+    if (bytesRead <= 0) {
+      break;
+    }
+    total += bytesRead;
+  }
+  if (total > maxBytes) {
+    return { content: "", oversized: true };
+  }
+  return { content: buf.subarray(0, total).toString("utf8"), oversized: false };
+}
 
 function sleepSync(ms: number): void {
   Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, ms));
@@ -202,7 +227,13 @@ function inspectLockFile(lockPath: string, staleLockMs: number): LockInspection 
     if (!stat.isFile()) {
       throw new Error(`Refusing to use symlinked or non-file host metadata lock: ${lockPath}`);
     }
-    raw = readFileSync(fd, "utf8");
+    const { content, oversized } = readBoundedFdUtf8(fd, MAX_LOCK_FILE_BYTES, stat.size);
+    if (oversized) {
+      throw new Error(
+        `Refusing to use oversized host metadata lock (exceeds ${MAX_LOCK_FILE_BYTES} bytes): ${lockPath}`,
+      );
+    }
+    raw = content;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -667,6 +698,12 @@ export function publishHostMetadata(
     }
   };
 
+  const serializedMetadata = `${JSON.stringify(metadata)}\n`;
+  const maxCleanupMetaBytes = Math.max(
+    MAX_HOST_META_BYTES,
+    Buffer.byteLength(serializedMetadata, "utf8"),
+  );
+
   ensureValidDirectory();
   const publishedIno = withHostMetadataLock(
     directory,
@@ -675,7 +712,7 @@ export function publishHostMetadata(
       const temporaryDirectory = mkdtempSync(resolve(directory, "host-"));
       try {
         const temporaryFile = resolve(temporaryDirectory, "host.json");
-        writeFileSync(temporaryFile, `${JSON.stringify(metadata)}\n`, { mode: 0o600 });
+        writeFileSync(temporaryFile, serializedMetadata, { mode: 0o600 });
         chmodSync(temporaryFile, 0o600);
         const ino = lstatSync(temporaryFile).ino;
         renameSync(temporaryFile, hostMetaPath);
@@ -723,14 +760,35 @@ export function publishHostMetadata(
         }
 
         let raw: string;
+        let fd: number | undefined;
         try {
-          raw = readFileSync(hostMetaPath, "utf8");
+          fd = openSync(hostMetaPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          const fdStat = fstatSync(fd);
+          if (!fdStat.isFile()) {
+            return;
+          }
+          if (publishedIno !== undefined && fdStat.ino !== publishedIno) {
+            return;
+          }
+          const { content, oversized } = readBoundedFdUtf8(fd, maxCleanupMetaBytes, fdStat.size);
+          if (oversized) {
+            return;
+          }
+          raw = content;
         } catch (err) {
           const code = (err as NodeJS.ErrnoException)?.code;
-          if (code === "ENOENT" || code === "ENOTDIR") {
+          if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
             return;
           }
           throw err;
+        } finally {
+          if (fd !== undefined) {
+            try {
+              closeSync(fd);
+            } catch {
+              // ignore close errors
+            }
+          }
         }
 
         let current: { hostToken?: unknown } | null;

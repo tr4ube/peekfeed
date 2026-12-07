@@ -12,7 +12,7 @@ import {
   statSync,
   writeSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { TunnelDiagnosticLog } from "./diagnostics.ts";
 import type {
@@ -100,6 +100,21 @@ export function getLocalCloudflaredPath(workspaceDir = process.cwd()): string {
   return resolve(workspaceDir, ".peekfeed", "bin", `cloudflared${ext}`);
 }
 
+function isAbsolutePathEntry(
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!dir) {
+    return false;
+  }
+  if (platform === "win32") {
+    // Require a drive-qualified path (e.g. C:\...) or UNC path (\\server\share);
+    // reject relative entries (., .\bin, C:bin) and drive-relative roots (\bin).
+    return /^[A-Za-z]:[\\/]/.test(dir) || /^\\\\[^\\]+[\\/][^\\]+/.test(dir);
+  }
+  return isAbsolute(dir);
+}
+
 export function resolveCloudflaredBinary(options: {
   binaryPath?: string;
   workspaceDir?: string;
@@ -121,7 +136,9 @@ export function resolveCloudflaredBinary(options: {
   const sep = process.platform === "win32" ? ";" : ":";
   const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
   for (const dir of pathEnv.split(sep)) {
-    if (!dir) continue;
+    // Reject empty and relative PATH entries (e.g. ".", "./bin") so automatic lookup
+    // cannot select a cwd/workspace-supplied binary.
+    if (!isAbsolutePathEntry(dir)) continue;
     const candidate = resolve(dir, binName);
     if (isExecutableFile(candidate)) {
       return candidate;

@@ -14,6 +14,7 @@ const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_URL_CANDIDATE_CHARS = 4096;
 const MAX_STREAM_CARRY_CHARS = MAX_URL_CANDIDATE_CHARS + 256;
 const TRAILING_ALWAYS_TRIM = new Set(['"', "'", "`", "<", ">", "|", ",", ";", ".", "!", "?", ":"]);
+const QUOTE_DELIMITERS = new Set(['"', "'", "`"]);
 /**
  * Characters that cleanly delimit the end of a URL match in CLI output:
  * hard token boundaries (whitespace/newline, quotes/backtick, angle/curly brackets, pipe,
@@ -325,23 +326,13 @@ export async function terminate(
         if (res.code !== 0) {
           const detail = res.error ? `error: ${res.error.message}` : `exit code ${res.code}`;
           // Re-read leader state: it may have exited while taskkill was running.
-          const leaderGone = isLeaderGone();
-          if (!leaderGone) {
-            // Best-effort fallback to stop the leader itself, but still reject because
-            // leader-only termination cannot confirm descendants were terminated.
-            try {
-              child.kill();
-            } catch {
-              // ignore
-            }
-            await waitForExit(child, termGraceMs);
-            if (child.exitCode === null && !child.signalCode) {
-              throw new Error(
-                `Failed to confirm tunnel process tree termination (taskkill ${detail}); fallback leader kill did not confirm exit`,
-              );
-            }
+          if (!isLeaderGone()) {
+            // Do NOT fall back to leader-only child.kill(): killing only the shell child
+            // orphans surviving tunnel descendants and releases `pid` so subsequent retries
+            // would refuse to re-invoke taskkill against a potentially reassigned PID.
+            // Keep the shell leader alive and fail closed so callers can safely retry taskkill.
             throw new Error(
-              `Failed to confirm tunnel process tree termination (taskkill ${detail}); fallback only killed leader so descendants may still be running`,
+              `Failed to confirm tunnel process tree termination (taskkill ${detail}); leaving shell leader alive so cleanup can be retried safely`,
             );
           }
           throw new Error(
@@ -480,9 +471,9 @@ export async function terminate(
       teardownConfirmed = true;
     }
   } finally {
-    // Keep supervisor stdin intact on failed teardown while the supervisor is still alive
-    // so PGID ownership stays pinned for a subsequent retry.
-    if (teardownConfirmed || !opts.supervisorHold || isLeaderGone()) {
+    // Keep supervisor / Windows shell leader stdio intact on failed teardown while the
+    // leader is still alive so PGID/PID ownership stays pinned for a subsequent retry.
+    if (teardownConfirmed || (!opts.supervisorHold && !isWindows) || isLeaderGone()) {
       destroyStdio(child);
     }
   }
@@ -822,7 +813,28 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             if (!m[0] || m.index === undefined) continue;
             const oversized = m[0].length > MAX_URL_CANDIDATE_CHARS;
             const boundedRaw = oversized ? m[0].slice(0, MAX_URL_CANDIDATE_CHARS) : m[0];
-            const trimmed = trimTrailingUrlPunctuation(boundedRaw);
+            const leadingQuote =
+              m.index > 0 && QUOTE_DELIMITERS.has(searchText[m.index - 1]!)
+                ? searchText[m.index - 1]!
+                : undefined;
+
+            let trimmed: string;
+            if (leadingQuote !== undefined) {
+              const innerQuoteIdx = boundedRaw.indexOf(leadingQuote);
+              if (innerQuoteIdx !== -1) {
+                // Custom urlPattern consumed the closing quote; stop at the quote boundary
+                // without stripping valid trailing URL punctuation from inside the quotes.
+                trimmed = boundedRaw.slice(0, innerQuoteIdx);
+              } else if (!oversized && searchText[m.index + boundedRaw.length] === leadingQuote) {
+                // Explicitly quote-delimited URL ("...", '...', `...`): respect the quote
+                // boundary and preserve trailing URL characters inside the quotes.
+                trimmed = boundedRaw;
+              } else {
+                trimmed = trimTrailingUrlPunctuation(boundedRaw);
+              }
+            } else {
+              trimmed = trimTrailingUrlPunctuation(boundedRaw);
+            }
             if (oversized && trimmed.length === MAX_URL_CANDIDATE_CHARS) continue;
             if (!isValidCandidateUrl(trimmed)) continue;
             const candidate = normalizeBaseUrl(trimmed);
