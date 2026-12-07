@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync, type ChildProcess, type spawn } from "node:child_process";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
@@ -784,7 +784,9 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
     expect(terminateCalls).toBe(2);
   });
 
-  test("Windows Job Object supervisor builder emits valid Win32 Job Object C# monitor contract", () => {
+  test(
+    "Windows Job Object supervisor builder emits valid Win32 Job Object C# monitor contract",
+    () => {
     let capturedExe = "";
     let capturedArgs: string[] = [];
     let capturedEnv: NodeJS.ProcessEnv = {};
@@ -852,85 +854,356 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
     expect(monitorSection).not.toContain("waitRes == 0u && IsJobEmpty(hJob)");
 
     // Optional real C# compilation check when a C# compiler (mcs, csc, or dotnet SDK) is installed.
-    const tryCompileCSharp = (source: string): { compiled: boolean; ok: boolean; output: string } => {
-      const dir = mkdtempSync(join(tmpdir(), "peekfeed-winjob-cs-"));
-      try {
-        const csPath = join(dir, "PeekfeedWinJob.cs");
-        const dllPath = join(dir, "PeekfeedWinJob.dll");
-        writeFileSync(csPath, source, "utf8");
-
-        const mcsCheck = spawnSync("mcs", ["--version"], { encoding: "utf8" });
-        if (!mcsCheck.error && mcsCheck.status === 0) {
-          const res = spawnSync("mcs", ["-target:library", `-out:${dllPath}`, csPath], {
-            encoding: "utf8",
-          });
-          return {
-            compiled: true,
-            ok: !res.error && res.status === 0,
-            output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim(),
-          };
+    const resolveCSharpCompiler = ():
+      | ((source: string) => { ok: boolean; output: string })
+      | null => {
+      const formatSpawnOutput = (res: ReturnType<typeof spawnSync>): string =>
+        [res.stdout, res.stderr, res.error?.message]
+          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+          .join("\n")
+          .trim();
+      const compareDotnetVersions = (a: string, b: string): number => {
+        const parse = (v: string) => {
+          const [core = "", pre = ""] = v.split("-", 2);
+          return { nums: core.split(".").map((n) => Number(n) || 0), pre };
+        };
+        const pa = parse(a);
+        const pb = parse(b);
+        const len = Math.max(pa.nums.length, pb.nums.length);
+        for (let i = 0; i < len; i++) {
+          const diff = (pa.nums[i] ?? 0) - (pb.nums[i] ?? 0);
+          if (diff !== 0) return diff;
         }
+        if (pa.pre === pb.pre) return 0;
+        if (!pa.pre) return 1;
+        if (!pb.pre) return -1;
+        return pa.pre.localeCompare(pb.pre);
+      };
+      const quoteRspArg = (arg: string): string => `"${arg.replace(/(\\*)"/g, '$1$1\\"')}"`;
 
-        const cscCheck = spawnSync("csc", ["-version"], { encoding: "utf8" });
-        if (!cscCheck.error && cscCheck.status === 0) {
-          const res = spawnSync("csc", ["-nologo", "-target:library", `-out:${dllPath}`, csPath], {
-            encoding: "utf8",
-          });
-          return {
-            compiled: true,
-            ok: !res.error && res.status === 0,
-            output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim(),
-          };
-        }
-
-        const sdkCheck = spawnSync("dotnet", ["--list-sdks"], { encoding: "utf8" });
-        const hasSdk =
-          !sdkCheck.error &&
-          sdkCheck.status === 0 &&
-          typeof sdkCheck.stdout === "string" &&
-          sdkCheck.stdout.trim().length > 0;
-        if (hasSdk) {
-          const major = sdkCheck.stdout.trim().split(/\r?\n/)[0]?.match(/^(\d+)\./)?.[1] ?? "8";
-          const csprojPath = join(dir, "PeekfeedWinJob.csproj");
-          writeFileSync(
-            csprojPath,
-            [
-              '<Project Sdk="Microsoft.NET.Sdk">',
-              "  <PropertyGroup>",
-              `    <TargetFramework>net${major}.0</TargetFramework>`,
-              "    <OutputType>Library</OutputType>",
-              "    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>",
-              "  </PropertyGroup>",
-              "  <ItemGroup>",
-              '    <Compile Include="PeekfeedWinJob.cs" />',
-              "  </ItemGroup>",
-              "</Project>",
-            ].join("\n"),
-            "utf8",
-          );
-          const res = spawnSync("dotnet", ["build", "--nologo", csprojPath], {
-            cwd: dir,
-            encoding: "utf8",
-          });
-          return {
-            compiled: true,
-            ok: !res.error && res.status === 0,
-            output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim(),
-          };
-        }
-
-        return { compiled: false, ok: true, output: "" };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
+      const mcsCheck = spawnSync("mcs", ["--version"], { encoding: "utf8", timeout: 10_000 });
+      if (!mcsCheck.error && mcsCheck.status === 0) {
+        return (source: string) => {
+          const dir = mkdtempSync(join(tmpdir(), "peekfeed-winjob-cs-"));
+          try {
+            const csPath = join(dir, "PeekfeedWinJob.cs");
+            const dllPath = join(dir, "PeekfeedWinJob.dll");
+            writeFileSync(csPath, source, "utf8");
+            const res = spawnSync("mcs", ["-target:library", `-out:${dllPath}`, csPath], {
+              encoding: "utf8",
+              timeout: 20_000,
+            });
+            return {
+              ok: !res.error && res.status === 0 && existsSync(dllPath),
+              output: formatSpawnOutput(res),
+            };
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        };
       }
+
+      const cscCheck = spawnSync("csc", ["-version"], { encoding: "utf8", timeout: 10_000 });
+      if (!cscCheck.error && cscCheck.status === 0) {
+        return (source: string) => {
+          const dir = mkdtempSync(join(tmpdir(), "peekfeed-winjob-cs-"));
+          try {
+            const csPath = join(dir, "PeekfeedWinJob.cs");
+            const dllPath = join(dir, "PeekfeedWinJob.dll");
+            writeFileSync(csPath, source, "utf8");
+            const res = spawnSync("csc", ["-nologo", "-target:library", `-out:${dllPath}`, csPath], {
+              encoding: "utf8",
+              timeout: 20_000,
+            });
+            return {
+              ok: !res.error && res.status === 0 && existsSync(dllPath),
+              output: formatSpawnOutput(res),
+            };
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        };
+      }
+
+      const probeHome = mkdtempSync(join(tmpdir(), "peekfeed-dotnet-probe-"));
+      let sdks: Array<{ version: string; sdkBaseDir: string }> = [];
+      let cscTarget: { cscDll: string; refDlls: string[] } | null = null;
+      try {
+        const probeEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1",
+          DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1",
+          DOTNET_NOLOGO: "1",
+          DOTNET_CLI_HOME: probeHome,
+        };
+        const sdkCheck = spawnSync("dotnet", ["--list-sdks"], {
+          encoding: "utf8",
+          env: probeEnv,
+          timeout: 15_000,
+        });
+        sdks =
+          !sdkCheck.error && sdkCheck.status === 0 && typeof sdkCheck.stdout === "string"
+            ? sdkCheck.stdout
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .map((line) => /^(\S+)\s+\[(.+)\]$/.exec(line))
+                .filter((m): m is RegExpExecArray => m !== null)
+                .map((m) => ({ version: m[1]!, sdkBaseDir: m[2]! }))
+                .sort((a, b) => compareDotnetVersions(b.version, a.version))
+            : [];
+
+        const findRefDllsForSdk = (sdkVersion: string, sdkBaseDir: string): string[] => {
+          const majorMinor = sdkVersion.match(/^(\d+\.\d+)/)?.[1] ?? "";
+          const dotnetRoot = dirname(sdkBaseDir);
+          const refPackRoot = join(dotnetRoot, "packs", "Microsoft.NETCore.App.Ref");
+          if (existsSync(refPackRoot)) {
+            let refVersions: string[] = [];
+            try {
+              refVersions = readdirSync(refPackRoot, { withFileTypes: true })
+                .filter((d) => d.isDirectory() || d.isSymbolicLink())
+                .map((d) => d.name)
+                .sort((a, b) => compareDotnetVersions(b, a));
+            } catch {
+              refVersions = [];
+            }
+            const orderedRefVersions = majorMinor
+              ? [
+                  ...refVersions.filter((v) => v.startsWith(`${majorMinor}.`)),
+                  ...refVersions.filter((v) => !v.startsWith(`${majorMinor}.`)),
+                ]
+              : refVersions;
+            for (const refVer of orderedRefVersions) {
+              const refParent = join(refPackRoot, refVer, "ref");
+              if (!existsSync(refParent)) continue;
+              let tfms: string[] = [];
+              try {
+                tfms = readdirSync(refParent, { withFileTypes: true })
+                  .filter((d) => d.isDirectory() || d.isSymbolicLink())
+                  .map((d) => d.name)
+                  .sort((a, b) => b.localeCompare(a));
+              } catch {
+                continue;
+              }
+              const preferredTfm = majorMinor ? `net${majorMinor}` : "";
+              const orderedTfms = preferredTfm
+                ? [
+                    ...tfms.filter((t) => t === preferredTfm),
+                    ...tfms.filter((t) => t !== preferredTfm),
+                  ]
+                : tfms;
+              for (const tfm of orderedTfms) {
+                const tfmDir = join(refParent, tfm);
+                let dlls: string[] = [];
+                try {
+                  dlls = readdirSync(tfmDir, { withFileTypes: true })
+                    .filter(
+                      (f) => (f.isFile() || f.isSymbolicLink()) && f.name.toLowerCase().endsWith(".dll"),
+                    )
+                    .map((f) => join(tfmDir, f.name));
+                } catch {
+                  continue;
+                }
+                if (dlls.some((p) => p.toLowerCase().endsWith("system.runtime.dll"))) {
+                  return dlls;
+                }
+              }
+            }
+          }
+
+          // Fallback to installed Microsoft.NETCore.App runtime assemblies if targeting pack is absent.
+          const runtimeCheck = spawnSync("dotnet", ["--list-runtimes"], {
+            encoding: "utf8",
+            env: probeEnv,
+            timeout: 10_000,
+          });
+          const runtimes =
+            !runtimeCheck.error &&
+            runtimeCheck.status === 0 &&
+            typeof runtimeCheck.stdout === "string"
+              ? runtimeCheck.stdout
+                  .split(/\r?\n/)
+                  .map((line) => line.trim())
+                  .map((line) => /^Microsoft\.NETCore\.App\s+(\S+)\s+\[(.+)\]$/.exec(line))
+                  .filter((m): m is RegExpExecArray => m !== null)
+                  .map((m) => ({ version: m[1]!, baseDir: m[2]! }))
+                  .sort((a, b) => compareDotnetVersions(b.version, a.version))
+              : [];
+          const orderedRuntimes = majorMinor
+            ? [
+                ...runtimes.filter((r) => r.version.startsWith(`${majorMinor}.`)),
+                ...runtimes.filter((r) => !r.version.startsWith(`${majorMinor}.`)),
+              ]
+            : runtimes;
+          const runtimeDllNames = [
+            "System.Private.CoreLib.dll",
+            "System.Runtime.dll",
+            "System.Console.dll",
+            "System.Runtime.InteropServices.dll",
+            "System.Threading.Thread.dll",
+            "System.Threading.dll",
+          ];
+          for (const rt of orderedRuntimes) {
+            const rtDir = join(rt.baseDir, rt.version);
+            const dlls = runtimeDllNames
+              .map((name) => join(rtDir, name))
+              .filter((p) => existsSync(p));
+            if (
+              dlls.some((p) => p.endsWith("System.Private.CoreLib.dll")) &&
+              dlls.some((p) => p.endsWith("System.Console.dll"))
+            ) {
+              return dlls;
+            }
+          }
+          return [];
+        };
+
+        for (const sdk of sdks) {
+          const cscDll = join(sdk.sdkBaseDir, sdk.version, "Roslyn", "bincore", "csc.dll");
+          if (!existsSync(cscDll)) continue;
+          const refDlls = findRefDllsForSdk(sdk.version, sdk.sdkBaseDir);
+          if (refDlls.length > 0) {
+            cscTarget = { cscDll, refDlls };
+            break;
+          }
+        }
+      } finally {
+        rmSync(probeHome, { recursive: true, force: true });
+      }
+
+      if (cscTarget) {
+        const { cscDll, refDlls } = cscTarget;
+        // Fast, completely offline Roslyn compilation via `dotnet exec csc.dll` (zero MSBuild/NuGet restore).
+        return (source: string) => {
+          const dir = mkdtempSync(join(tmpdir(), "peekfeed-winjob-cs-"));
+          try {
+            const csPath = join(dir, "PeekfeedWinJob.cs");
+            const dllPath = join(dir, "PeekfeedWinJob.dll");
+            const rspPath = join(dir, "compile.rsp");
+            writeFileSync(csPath, source, "utf8");
+            const rspLines = [
+              "-nologo",
+              "-noconfig",
+              "-nostdlib+",
+              "-target:library",
+              `-out:${quoteRspArg(dllPath)}`,
+              ...refDlls.map((refDll) => `-r:${quoteRspArg(refDll)}`),
+              quoteRspArg(csPath),
+            ];
+            writeFileSync(rspPath, `${rspLines.join("\n")}\n`, "utf8");
+            const res = spawnSync("dotnet", ["exec", cscDll, `@${rspPath}`], {
+              cwd: dir,
+              env: {
+                ...process.env,
+                DOTNET_CLI_TELEMETRY_OPTOUT: "1",
+                DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1",
+                DOTNET_NOLOGO: "1",
+                DOTNET_CLI_HOME: dir,
+              },
+              encoding: "utf8",
+              timeout: 20_000,
+            });
+            return {
+              ok: !res.error && res.status === 0 && existsSync(dllPath),
+              output: formatSpawnOutput(res),
+            };
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        };
+      }
+
+      if (sdks.length > 0) {
+        const latestSdk = sdks[0]!;
+        const tfmMatch = latestSdk.version.match(/^(\d+)\.(\d+)/);
+        const tfm = tfmMatch ? `net${tfmMatch[1]}.${tfmMatch[2]}` : "net8.0";
+        return (source: string) => {
+          const dir = mkdtempSync(join(tmpdir(), "peekfeed-winjob-cs-"));
+          try {
+            const csPath = join(dir, "PeekfeedWinJob.cs");
+            const csprojPath = join(dir, "PeekfeedWinJob.csproj");
+            writeFileSync(csPath, source, "utf8");
+            writeFileSync(
+              join(dir, "NuGet.Config"),
+              [
+                '<?xml version="1.0" encoding="utf-8"?>',
+                "<configuration>",
+                "  <packageSources>",
+                "    <clear />",
+                "  </packageSources>",
+                "</configuration>",
+              ].join("\n"),
+              "utf8",
+            );
+            writeFileSync(
+              csprojPath,
+              [
+                '<Project Sdk="Microsoft.NET.Sdk">',
+                "  <PropertyGroup>",
+                `    <TargetFramework>${tfm}</TargetFramework>`,
+                "    <OutputType>Library</OutputType>",
+                "    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>",
+                "    <NuGetAudit>false</NuGetAudit>",
+                "  </PropertyGroup>",
+                "  <ItemGroup>",
+                '    <Compile Include="PeekfeedWinJob.cs" />',
+                "  </ItemGroup>",
+                "</Project>",
+              ].join("\n"),
+              "utf8",
+            );
+            const res = spawnSync(
+              "dotnet",
+              [
+                "build",
+                "--nologo",
+                "--disable-build-servers",
+                "-v:q",
+                "-m:1",
+                `/p:BaseIntermediateOutputPath=${join(dir, "obj")}/`,
+                `/p:BaseOutputPath=${join(dir, "bin")}/`,
+                "/p:RestoreIgnoreFailedSources=true",
+                csprojPath,
+              ],
+              {
+                cwd: dir,
+                env: {
+                  ...process.env,
+                  DOTNET_CLI_TELEMETRY_OPTOUT: "1",
+                  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1",
+                  DOTNET_NOLOGO: "1",
+                  DOTNET_CLI_HOME: dir,
+                  NUGET_PACKAGES: join(dir, "nuget-packages"),
+                },
+                encoding: "utf8",
+                timeout: 25_000,
+              },
+            );
+            return {
+              ok: !res.error && res.status === 0,
+              output: formatSpawnOutput(res),
+            };
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        };
+      }
+
+      return null;
     };
 
-    const compileResult = tryCompileCSharp(csSource);
-    if (compileResult.compiled) {
-      expect(compileResult.output, compileResult.output).toBeDefined();
+    const compileCSharp = resolveCSharpCompiler();
+    if (compileCSharp) {
+      const compileResult = compileCSharp(csSource);
+      if (!compileResult.ok) {
+        throw new Error(`Windows Job Object C# monitor failed to compile:\n${compileResult.output}`);
+      }
       expect(compileResult.ok).toBe(true);
+
+      // Verify genuine C# syntax/type errors still fail compilation.
+      const invalidResult = compileCSharp("public static class PeekfeedBroken { int x = ; }");
+      expect(invalidResult.ok).toBe(false);
     }
-  });
+  }, 30_000);
 
   winTest("Windows Job Object supervisor executes real shell/child lifecycle, preserves shell exit code, and terminates lingering children", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peekfeed-winjob-live-"));
