@@ -593,6 +593,264 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(closed.text).toBe('password="[REDACTED:SECRET]" mode=fast');
   });
 
+  test("redacts multiline quoted JSON secret values completely while still handling unterminated single-line truncation", () => {
+    const twoLineLf = '{"username": "alice", "password": "synthetic-line-one\nsynthetic-line-two", "role": "guest"}';
+    const resLf = scrubSecretsAndPii(twoLineLf, { redactHighEntropy: false });
+    expect(resLf.text).toBe('{"username": "alice", "password": "[REDACTED:SECRET]", "role": "guest"}');
+    expect(resLf.text).not.toContain("synthetic-line-one");
+    expect(resLf.text).not.toContain("synthetic-line-two");
+    expect(resLf.categories).toContain("secret_field");
+
+    const twoLineCrlf = '{"api_key": "line-one-secret\r\nline-two-secret"}';
+    const resCrlf = scrubSecretsAndPii(twoLineCrlf, { redactHighEntropy: false });
+    expect(resCrlf.text).toBe('{"api_key": "[REDACTED:SECRET]"}');
+    expect(resCrlf.text).not.toContain("line-one-secret");
+    expect(resCrlf.text).not.toContain("line-two-secret");
+
+    const escapedMultiline = '{"client_secret": "part \\"quoted\\"\\\npart-two-secret"}';
+    const resEscaped = scrubSecretsAndPii(escapedMultiline, { redactHighEntropy: false });
+    expect(resEscaped.text).toBe('{"client_secret": "[REDACTED:SECRET]"}');
+    expect(resEscaped.text).not.toContain("part-two-secret");
+
+    // Unterminated truncated single-line JSON secret still redacts cleanly without leaking.
+    const truncated = scrubSecretsAndPii('{"token":"synthetic-truncated-secret', { redactHighEntropy: false });
+    expect(truncated.text).toBe('{"token":"[REDACTED:SECRET]');
+    expect(truncated.text).not.toContain("synthetic-truncated-secret");
+
+    // Unterminated JSON secret reaching EOF fails closed across trailing lines so truncated
+    // multiline secret values never expose subsequent lines to guests.
+    const truncatedFollowed = scrubSecretsAndPii(
+      '{"token":"synthetic-truncated-secret\nnext_key: visible',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedFollowed.text).toBe('{"token":"[REDACTED:SECRET]');
+    expect(truncatedFollowed.text).not.toContain("synthetic-truncated-secret");
+    expect(truncatedFollowed.text).not.toContain("next_key: visible");
+
+    // Truncated multiline JSON secrets without a closing quote redact through EOF (LF, CRLF,
+    // empty first line, escaped newlines/quotes, and stray quotes) and stay idempotent.
+    const truncatedMultilineCases = [
+      '{"password": "synthetic-line1-secret\nsynthetic-line2-secret\nsynthetic-line3-secret',
+      '{"api_key": "synthetic-crlf-one\r\nsynthetic-crlf-two\r\nsynthetic-crlf-three',
+      '{"password": "\nsynthetic-empty-first-line2\nsynthetic-empty-first-line3',
+      '{"client_secret": "line1 \\"inner\\"\\\nsynthetic-escaped-line2\nsynthetic-escaped-line3',
+      '{"password": "line1-stray\nline2 "quoted" tail\nsynthetic-stray-line3',
+    ];
+    for (const input of truncatedMultilineCases) {
+      const scrubbed = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(scrubbed.text).toMatch(/^\{".+?": "\[REDACTED:SECRET\]$/);
+      expect(scrubbed.text).not.toContain("synthetic-");
+      expect(scrubbed.count).toBe(1);
+      expect(scrubSecretsAndPii(scrubbed.text, { redactHighEntropy: false })).toEqual({
+        text: scrubbed.text,
+        count: 0,
+        categories: [],
+      });
+    }
+
+    // Truncated multi-line secret followed by a new JSON object, JSON key, or KV secret line
+    // redacts ALL preceding secret lines while still scanning/preserving the next field boundary.
+    const multiLineBeforeJsonObj = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\nml-secret-2\n{"token": "ml-secret-3"}',
+      { redactHighEntropy: false },
+    );
+    expect(multiLineBeforeJsonObj.text).toBe(
+      '{"password": "[REDACTED:SECRET]\n{"token": "[REDACTED:SECRET]"}',
+    );
+    expect(multiLineBeforeJsonObj.text).not.toContain("ml-secret-");
+    expect(multiLineBeforeJsonObj.count).toBe(2);
+
+    const multiLineBeforeVisibleKey = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\nml-secret-2\n  "username": "alice"}',
+      { redactHighEntropy: false },
+    );
+    expect(multiLineBeforeVisibleKey.text).toBe(
+      '{"password": "[REDACTED:SECRET]\n  "username": "alice"}',
+    );
+    expect(multiLineBeforeVisibleKey.text).not.toContain("ml-secret-");
+
+    const multiLineWithInlinePrefixBeforeKey = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\nml-secret-2 "token": "ml-secret-3"}',
+      { redactHighEntropy: false },
+    );
+    expect(multiLineWithInlinePrefixBeforeKey.text).not.toContain("ml-secret-1");
+    expect(multiLineWithInlinePrefixBeforeKey.text).not.toContain("ml-secret-2");
+    expect(multiLineWithInlinePrefixBeforeKey.text).not.toContain("ml-secret-3");
+
+    const multiLineBeforeKvSecret = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\nml-secret-2\ntoken="ml-kv-secret"',
+      { redactHighEntropy: false },
+    );
+    expect(multiLineBeforeKvSecret.text).toBe(
+      '{"password": "[REDACTED:SECRET]\ntoken="[REDACTED:SECRET]"',
+    );
+    expect(multiLineBeforeKvSecret.text).not.toContain("ml-secret-");
+    expect(multiLineBeforeKvSecret.text).not.toContain("ml-kv-secret");
+
+    // Unterminated JSON password on line 1 followed by a separate JSON object with token on line 2
+    // must redact BOTH secrets without consuming the opening quote of `"token"`.
+    const truncatedBeforeJsonObj = scrubSecretsAndPii(
+      '{"password": "truncated-pass\n{"token": "synthetic-secret-val"}',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeJsonObj.text).toBe(
+      '{"password": "[REDACTED:SECRET]\n{"token": "[REDACTED:SECRET]"}',
+    );
+    expect(truncatedBeforeJsonObj.text).not.toContain("truncated-pass");
+    expect(truncatedBeforeJsonObj.text).not.toContain("synthetic-secret-val");
+    expect(truncatedBeforeJsonObj.count).toBe(2);
+    expect(scrubSecretsAndPii(truncatedBeforeJsonObj.text, { redactHighEntropy: false })).toEqual({
+      text: truncatedBeforeJsonObj.text,
+      count: 0,
+      categories: [],
+    });
+
+    // Unterminated `"password": "part1` on line 1 followed by `"token": "part2"` on line 2 (LF and CRLF).
+    const truncatedBeforeJsonKey = scrubSecretsAndPii(
+      '"password": "part1\n"token": "part2"',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeJsonKey.text).toBe('"password": "[REDACTED:SECRET]\n"token": "[REDACTED:SECRET]"');
+    expect(truncatedBeforeJsonKey.text).not.toContain("part1");
+    expect(truncatedBeforeJsonKey.text).not.toContain("part2");
+
+    const truncatedBeforeJsonKeyCrlf = scrubSecretsAndPii(
+      '{"password": "truncated-crlf\r\n  "token": "synthetic-crlf-val"}',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeJsonKeyCrlf.text).toBe(
+      '{"password": "[REDACTED:SECRET]\r\n  "token": "[REDACTED:SECRET]"}',
+    );
+    expect(truncatedBeforeJsonKeyCrlf.text).not.toContain("truncated-crlf");
+    expect(truncatedBeforeJsonKeyCrlf.text).not.toContain("synthetic-crlf-val");
+
+    // Unterminated JSON secret on line 1 followed by a quoted KV secret on line 2 must redact both.
+    const truncatedBeforeKv = scrubSecretsAndPii(
+      '{"password": "truncated-pass\ntoken="synthetic-kv-val"',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeKv.text).toBe('{"password": "[REDACTED:SECRET]\ntoken="[REDACTED:SECRET]"');
+    expect(truncatedBeforeKv.text).not.toContain("truncated-pass");
+    expect(truncatedBeforeKv.text).not.toContain("synthetic-kv-val");
+
+    // Single-line truncated JSON secret before another JSON key on the same line redacts both,
+    // even when the second field uses single quotes (handled by scrubKvSecretFields).
+    const truncatedSameLine = scrubSecretsAndPii(
+      '{"password": "truncated-same, "token": "same-line-secret"}',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedSameLine.text).not.toContain("truncated-same");
+    expect(truncatedSameLine.text).not.toContain("same-line-secret");
+
+    const truncatedSameLineMixedQuote = scrubSecretsAndPii(
+      `{"password": "truncated-same, "token": 'single-quoted-secret'}`,
+      { redactHighEntropy: false },
+    );
+    expect(truncatedSameLineMixedQuote.text).not.toContain("truncated-same");
+    expect(truncatedSameLineMixedQuote.text).not.toContain("single-quoted-secret");
+    expect(truncatedSameLineMixedQuote.count).toBe(2);
+
+    // Indented quoted YAML/JSON keys and comma-prefixed KV values after an unterminated quoted
+    // secret must never have their opening quote consumed by YAML multiline continuation scanning.
+    const yamlSingleBeforeIndentedKey = scrubSecretsAndPii(
+      "password: 'unclosed_secret\n  'token': 'indented-single-secret'",
+      { redactHighEntropy: false },
+    );
+    expect(yamlSingleBeforeIndentedKey.text).toBe(
+      "password: '[REDACTED:SECRET]\n  'token': '[REDACTED:SECRET]'",
+    );
+    expect(yamlSingleBeforeIndentedKey.count).toBe(2);
+    expect(scrubSecretsAndPii(yamlSingleBeforeIndentedKey.text, { redactHighEntropy: false }).count).toBe(0);
+
+    const truncatedBeforeCommaKv = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\ntoken=",ml-comma-secret"',
+      { redactHighEntropy: false },
+    );
+    expect(truncatedBeforeCommaKv.text).toBe(
+      '{"password": "[REDACTED:SECRET]\ntoken="[REDACTED:SECRET]"',
+    );
+    expect(truncatedBeforeCommaKv.text).not.toContain("ml-secret-1");
+    expect(truncatedBeforeCommaKv.text).not.toContain("ml-comma-secret");
+    expect(truncatedBeforeCommaKv.count).toBe(2);
+    expect(scrubSecretsAndPii(truncatedBeforeCommaKv.text, { redactHighEntropy: false }).count).toBe(0);
+
+    // Multiline double-quoted secret with a trailing YAML comment on the closing line preserves the next key.
+    const multilineWithComment = scrubSecretsAndPii(
+      '"password": "line-one-secret\n  line-two-secret" # comment\nnext_key: visible',
+      { redactHighEntropy: false },
+    );
+    expect(multilineWithComment.text).toBe('"password": "[REDACTED:SECRET]" # comment\nnext_key: visible');
+    expect(multilineWithComment.count).toBe(1);
+
+    // Multiline single- and double-quoted YAML secrets whose closing quote is followed by whitespace
+    // and another log field (`mode=live`) must redact ALL continuation lines without leaking tail text.
+    const multilineDoubleWithLogField = scrubSecretsAndPii(
+      'password: "dummy-first\n  dummy-last" mode=live',
+      { redactHighEntropy: false },
+    );
+    expect(multilineDoubleWithLogField.text).toBe('password: "[REDACTED:SECRET]" mode=live');
+    expect(multilineDoubleWithLogField.text).not.toContain("dummy-first");
+    expect(multilineDoubleWithLogField.text).not.toContain("dummy-last");
+    expect(multilineDoubleWithLogField.count).toBe(1);
+    expect(
+      scrubSecretsAndPii(multilineDoubleWithLogField.text, { redactHighEntropy: false }).count,
+    ).toBe(0);
+
+    const multilineSingleWithLogField = scrubSecretsAndPii(
+      "password: 'dummy-first\n  dummy-last' mode=live",
+      { redactHighEntropy: false },
+    );
+    expect(multilineSingleWithLogField.text).toBe("password: '[REDACTED:SECRET]' mode=live");
+    expect(multilineSingleWithLogField.text).not.toContain("dummy-first");
+    expect(multilineSingleWithLogField.text).not.toContain("dummy-last");
+    expect(multilineSingleWithLogField.count).toBe(1);
+    expect(
+      scrubSecretsAndPii(multilineSingleWithLogField.text, { redactHighEntropy: false }).count,
+    ).toBe(0);
+
+    // Closing quote followed by another secret log field redacts both secrets.
+    const multilineFollowedBySecretField = scrubSecretsAndPii(
+      'password: "dummy-first\n  dummy-last" token="dummy-second"',
+      { redactHighEntropy: false },
+    );
+    expect(multilineFollowedBySecretField.text).toBe(
+      'password: "[REDACTED:SECRET]" token="[REDACTED:SECRET]"',
+    );
+    expect(multilineFollowedBySecretField.count).toBe(2);
+
+    // Indented next-field KV opener (`mode="live"` or `token="secret"`) after an unclosed secret
+    // must still be distinguished from a closing quote.
+    const unclosedBeforeIndentedKvSecret = scrubSecretsAndPii(
+      'password: "dummy-first\n  token="dummy-second"',
+      { redactHighEntropy: false },
+    );
+    expect(unclosedBeforeIndentedKvSecret.text).toBe(
+      'password: "[REDACTED:SECRET]\n  token="[REDACTED:SECRET]"',
+    );
+    expect(unclosedBeforeIndentedKvSecret.count).toBe(2);
+
+    // Linear-time guard on large adversarial unterminated inputs (many escapes, stray quotes, and repeated truncated lines).
+    const largeUnterminated = '{"password": "' + "\\a".repeat(25_000);
+    const start = performance.now();
+    const resLarge = scrubSecretsAndPii(largeUnterminated, { redactHighEntropy: false });
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(resLarge.text).toBe('{"password": "[REDACTED:SECRET]');
+
+    const manyStrayQuotes = '{"password": "line1\n' + 'x"'.repeat(25_000) + "tail";
+    const startStray = performance.now();
+    const resStray = scrubSecretsAndPii(manyStrayQuotes, { redactHighEntropy: false });
+    expect(performance.now() - startStray).toBeLessThan(200);
+    expect(resStray.text).toBe('{"password": "[REDACTED:SECRET]');
+
+    const repeatedTruncated = '{"password": "truncated-pass\n'.repeat(10_000) + '{"token": "final-secret"}';
+    const startRepeated = performance.now();
+    const resRepeated = scrubSecretsAndPii(repeatedTruncated, { redactHighEntropy: false });
+    expect(performance.now() - startRepeated).toBeLessThan(500);
+    expect(resRepeated.text).not.toContain("truncated-pass");
+    expect(resRepeated.text).not.toContain("final-secret");
+    expect(resRepeated.count).toBe(10_001);
+  });
+
   test("redacts every credential URL in comma- and semicolon-separated lists", () => {
     const input =
       "https://user:dummy-pass-1@a.example,redis://default:dummy-secret-2@b.example;postgres://svc:dummy-pass-3@c.example:5432/db";
@@ -629,5 +887,645 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(multiWord.text).not.toContain("beta");
     expect(multiWord.text).toContain("[REDACTED:SECRET]");
     expect(multiWord.text).toContain("next_key: visible");
+  });
+
+  test("redacts explicit YAML mapping keys (? key / : value) across block, flow, quoted, indented, and multiline forms", () => {
+    const cases: Array<{ label: string; input: string; preserve?: string[] }> = [
+      {
+        label: "basic explicit mapping",
+        input: "? password\n: dummy marker",
+      },
+      {
+        label: "CRLF explicit mapping with sibling key",
+        input: "? password\r\n: dummy marker\r\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "indented explicit mapping",
+        input: "config:\n  ? password\n  : dummy marker\n  user: alice",
+        preserve: ["user: alice"],
+      },
+      {
+        label: "sequence-prefixed explicit mapping",
+        input: "items:\n  - ? password\n    : dummy marker\n  - ? user\n    : alice",
+        preserve: ["alice"],
+      },
+      {
+        label: "double-quoted explicit key with extra spacing",
+        input: '?   "password"\n:   dummy marker',
+      },
+      {
+        label: "single-quoted explicit key with comments and blank lines",
+        input: "? 'password' # key comment\n# middle comment\n\n: dummy marker",
+      },
+      {
+        label: "next-line indented key after ?",
+        input: "?\n  # key comment\n  password\n: dummy marker",
+      },
+      {
+        label: "extra spaces before colon",
+        input: "? password\n  : dummy marker",
+      },
+      {
+        label: "node properties on explicit key and value",
+        input: "? &k !!str\n  password\n: &v !!str\n  dummy marker",
+      },
+      {
+        label: "block scalar explicit key",
+        input: "? |-\n  password\n: dummy marker",
+      },
+      {
+        label: "folded double-quoted explicit key",
+        input: '? "pass\\\n  word"\n: dummy marker',
+      },
+      {
+        label: "block scalar value (literal)",
+        input: "? password\n: |\n  dummy\n  marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "block scalar value (folded strip with explicit indent)",
+        input: "? password\n: >2-\n    dummy\n\n    marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "next-line block scalar value",
+        input: "? password\n:\n  |\n    dummy\n    marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "multiline double-quoted value",
+        input: '? password\n: "dummy\n  marker"\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "multiline single-quoted value",
+        input: "? password\n: 'dummy\n  marker'\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "multiline plain scalar value",
+        input: "? password\n: dummy\n  marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "next-line indented value after colon and comment",
+        input: "? password\n: # value comment\n  dummy marker\nnext_key: visible",
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "flow mapping explicit key across newline",
+        input: "{\n  ? password\n  : dummy marker,\n  user: alice\n}",
+        preserve: ["user: alice"],
+      },
+      {
+        label: "flow sequence single-pair explicit mapping",
+        input: "[? \"password\"\n: dummy marker]",
+      },
+      {
+        label: "single-line block explicit key with spaces",
+        input: "? password : dummy marker",
+      },
+      {
+        label: "other sensitive field names",
+        input: [
+          "? secret\n: dummy marker",
+          "? token\n: dummy marker",
+          "? api_key\n: dummy marker",
+          "? private_key\n: dummy marker",
+          "? client_secret\n: dummy marker",
+          "? access_token\n: dummy marker",
+        ].join("\n"),
+      },
+    ];
+
+    for (const c of cases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      expect(res.text, c.label).not.toContain("dummy");
+      expect(res.text, c.label).not.toContain("marker");
+      expect(res.text, c.label).toContain("[REDACTED:SECRET]");
+      expect(res.count, c.label).toBeGreaterThan(0);
+      expect(res.categories, c.label).toContain("secret_field");
+      for (const keep of c.preserve ?? []) {
+        expect(res.text, `${c.label} preserve ${keep}`).toContain(keep);
+      }
+      // Idempotency check
+      const res2 = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(res2.count, `${c.label} idempotent`).toBe(0);
+      expect(res2.text, `${c.label} idempotent text`).toBe(res.text);
+    }
+
+    // Non-sensitive explicit YAML keys, empty explicit keys, bare tags, and prose stay intact.
+    const benign = [
+      "? user\n: alice",
+      "? password\n? user\n: alice",
+      "? password\n: !!str",
+      "? password\n: # empty\nnext_key: visible",
+      "Did you check your password?\n: yes indeed",
+    ];
+    for (const input of benign) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(input);
+      expect(res.count).toBe(0);
+    }
+
+    // Linear-time guard on adversarial comment/question-mark floods.
+    const flood = "? password\n" + "# ? comment\n".repeat(25_000) + "next_key: visible";
+    const start = performance.now();
+    const floodRes = scrubSecretsAndPii(flood, { redactHighEntropy: false });
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(floodRes.count).toBe(0);
+  });
+
+  test("redacts credentials in YAML inline/intervening comments and 8-digit \\U Unicode escapes in quoted keys", () => {
+    const commentCases: Array<{ label: string; input: string; forbidden: string[]; preserve?: string[] }> = [
+      {
+        label: "explicit key inline comment credential",
+        input: "? password # token=dummycomment\n: dummy marker\nnext_key: visible",
+        forbidden: ["dummycomment", "dummy", "marker"],
+        preserve: ["next_key: visible", "# token=[REDACTED:SECRET]", ": [REDACTED:SECRET]"],
+      },
+      {
+        label: "explicit key intervening comment line credential",
+        input: "? password\n# api_key=dummycomment\n: dummy marker\nnext_key: visible",
+        forbidden: ["dummycomment", "dummy", "marker"],
+        preserve: ["next_key: visible", "# api_key=[REDACTED:SECRET]", ": [REDACTED:SECRET]"],
+      },
+      {
+        label: "explicit key with comments before key, on key, between key and colon, and on block scalar header",
+        input: [
+          "? # secret=dummycomment1",
+          "  password # token=dummycomment2",
+          "# api_key=dummycomment3",
+          ": | # pwd=dummycomment4",
+          "  dummy marker body",
+          "next_key: visible",
+        ].join("\n"),
+        forbidden: [
+          "dummycomment1",
+          "dummycomment2",
+          "dummycomment3",
+          "dummycomment4",
+          "dummy",
+          "marker",
+        ],
+        preserve: [
+          "# secret=[REDACTED:SECRET]",
+          "# token=[REDACTED:SECRET]",
+          "# api_key=[REDACTED:SECRET]",
+          ": | # pwd=[REDACTED:SECRET]",
+          "next_key: visible",
+        ],
+      },
+      {
+        label: "regular key inline and intervening comment credentials before indented value",
+        input: "password: # token=dummycomment1\n  # api_key=dummycomment2\n  dummy marker\nnext_key: visible",
+        forbidden: ["dummycomment1", "dummycomment2", "dummy", "marker"],
+        preserve: [
+          "# token=[REDACTED:SECRET]",
+          "# api_key=[REDACTED:SECRET]",
+          "next_key: visible",
+        ],
+      },
+      {
+        label: "regular block scalar header inline comment credential",
+        input: "password: | # token=dummycomment\n  dummy marker\nnext_key: visible",
+        forbidden: ["dummycomment", "dummy", "marker"],
+        preserve: ["password: | # token=[REDACTED:SECRET]", "next_key: visible"],
+      },
+      {
+        label: "explicit key inline header comment credential beginning with brace",
+        input: "? password # api_key={DUMMY}\n: dummyvalue\nnext_key: visible",
+        forbidden: ["{DUMMY}", "DUMMY", "dummyvalue"],
+        preserve: ["# api_key=[REDACTED:SECRET]", ": [REDACTED:SECRET]", "next_key: visible"],
+      },
+      {
+        label: "header comment credentials with brace, bracket, and paren tokens",
+        input: [
+          "? password # api_key={DUMMY VAL} safe_after=1",
+          "# token={DUMMY_A,DUMMY_B}, keep_note",
+          "# secret={DUMMY_UNCLOSED keep_tail",
+          "# auth_token=pre{DUMMY_MID}post [ok]",
+          "# {passwd: DUMMY_INSIDE_BRACE}",
+          "# client_secret=[DUMMY_BRACKET] access_token=(DUMMY_PAREN)",
+          ": dummyvalue",
+          "next_key: visible",
+        ].join("\n"),
+        forbidden: [
+          "DUMMY VAL",
+          "DUMMY_A",
+          "DUMMY_B",
+          "DUMMY_UNCLOSED",
+          "DUMMY_MID",
+          "DUMMY_INSIDE_BRACE",
+          "DUMMY_BRACKET",
+          "DUMMY_PAREN",
+          "dummyvalue",
+        ],
+        preserve: [
+          "# api_key=[REDACTED:SECRET] safe_after=1",
+          "# token=[REDACTED:SECRET], keep_note",
+          "# secret=[REDACTED:SECRET] keep_tail",
+          "# auth_token=[REDACTED:SECRET] [ok]",
+          "# {passwd: [REDACTED:SECRET]}",
+          "# client_secret=[REDACTED:SECRET] access_token=[REDACTED:SECRET]",
+          ": [REDACTED:SECRET]",
+          "next_key: visible",
+        ],
+      },
+      {
+        label: "standalone header line with brace-delimited comment credential scrubbed in isolation",
+        input: "? password # api_key={DUMMY}",
+        forbidden: ["{DUMMY}", "DUMMY"],
+        preserve: ["? password # api_key=[REDACTED:SECRET]"],
+      },
+      {
+        label: "single-line comment with brace-delimited credential",
+        input: "# api_key={DUMMY} safe_after=1",
+        forbidden: ["{DUMMY}", "DUMMY"],
+        preserve: ["# api_key=[REDACTED:SECRET] safe_after=1"],
+      },
+    ];
+
+    for (const c of commentCases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      for (const bad of c.forbidden) {
+        expect(res.text, `${c.label} forbid ${bad}`).not.toContain(bad);
+      }
+      for (const keep of c.preserve ?? []) {
+        expect(res.text, `${c.label} preserve ${keep}`).toContain(keep);
+      }
+      const res2 = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(res2.count, `${c.label} idempotent`).toBe(0);
+      expect(res2.text, `${c.label} idempotent text`).toBe(res.text);
+    }
+
+    const unicodeKeyCases: Array<{ label: string; input: string; preserve?: string[] }> = [
+      {
+        label: "explicit double-quoted key with \\UXXXXXXXX escape",
+        input: '? "pass\\U00000077ord"\n: dummy marker\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "explicit double-quoted key with \\UXXXXXXXX escape and block scalar value",
+        input: '? "pass\\U00000077ord"\n: |\n  dummy marker\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "regular double-quoted key with \\UXXXXXXXX escape",
+        input: '"pass\\U00000077ord": dummy marker\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "regular double-quoted key with \\UXXXXXXXX escape and block scalar value",
+        input: '"pass\\U00000077ord": |\n  dummy marker\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "flow explicit and regular double-quoted keys with \\UXXXXXXXX escape",
+        input: '{? "pass\\U00000077ord" : dummy marker, "api_\\U0000006bey": "dummy2", ok: safe}',
+        preserve: ["ok: safe"],
+      },
+    ];
+
+    for (const c of unicodeKeyCases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      expect(res.text, c.label).not.toContain("dummy");
+      expect(res.text, c.label).not.toContain("marker");
+      expect(res.text, c.label).toContain("[REDACTED:SECRET]");
+      for (const keep of c.preserve ?? []) {
+        expect(res.text, `${c.label} preserve ${keep}`).toContain(keep);
+      }
+      const res2 = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(res2.count, `${c.label} idempotent`).toBe(0);
+      expect(res2.text, `${c.label} idempotent text`).toBe(res.text);
+    }
+
+    // Invalid Unicode scalar escapes (surrogates 0xD800..0xDFFF and > 0x10FFFF) are rejected safely.
+    const invalidEscapes = [
+      '? "pass\\U0000D800ord"\n: keep_value',
+      '? "pass\\U00110000ord"\n: keep_value',
+      '"pass\\U0000DFFFord": keep_value',
+      '"pass\\U00110000ord": keep_value',
+    ];
+    for (const input of invalidEscapes) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(input);
+      expect(res.count).toBe(0);
+    }
+  });
+
+  test("redacts same-indent and indented YAML block sequences under secret keys without swallowing sibling keys", () => {
+    const seqCases: Array<{
+      label: string;
+      input: string;
+      forbidden: string[];
+      preserve: string[];
+    }> = [
+      {
+        label: "explicit YAML key with same-indent sequence value",
+        input: "? password\n:\n- dummy marker\nnext_key: visible",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        preserve: ["? password", "next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "explicit YAML key with multiple same-indent sequence items",
+        input: "? password\n:\n- dummy marker\n- second secret\n  continuation secret\nnext_key: visible",
+        forbidden: ["dummy marker", "second secret", "continuation secret"],
+        preserve: ["? password", "next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "regular YAML key with same-indent sequence value",
+        input: "password:\n- dummy marker\n- second secret\nsafe: visible",
+        forbidden: ["dummy marker", "second secret"],
+        preserve: ["password:", "safe: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "nested mapping with same-indent sequence under explicit key",
+        input: "config:\n  ? password\n  :\n  - dummy marker\n  - second secret\n  safe: visible",
+        forbidden: ["dummy marker", "second secret"],
+        preserve: ["config:", "safe: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "sequence-nested secret key redacts child sequence without swallowing outer sibling item",
+        input: "items:\n- password:\n  - dummy marker\n- safe: visible",
+        forbidden: ["dummy marker"],
+        preserve: ["items:", "- safe: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "same-indent sequence containing block scalar item under explicit secret key",
+        input: "? password\n:\n- dummy marker\n- |\n  block item secret\nnext_key: visible",
+        forbidden: ["dummy marker", "block item secret"],
+        preserve: ["next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "secret sequence containing nested block scalar (token: |) followed by same-indent item",
+        input: "password:\n- token: |\n    inner\n- DUMMY\nnext_key: visible",
+        forbidden: ["inner", "DUMMY"],
+        preserve: ["next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "indented secret sequence containing nested block scalar followed by same-indent item",
+        input: "password:\n  - token: |\n      inner\n  - DUMMY\nnext_key: visible",
+        forbidden: ["inner", "DUMMY"],
+        preserve: ["next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "explicit secret key sequence containing nested block scalar followed by same-indent item",
+        input: "? password\n:\n-\n  token: |\n    inner\n- DUMMY\nnext_key: visible",
+        forbidden: ["inner", "DUMMY"],
+        preserve: ["next_key: visible", "[REDACTED:SECRET]"],
+      },
+    ];
+
+    for (const c of seqCases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      for (const bad of c.forbidden) {
+        expect(res.text, `${c.label} forbid ${bad}`).not.toContain(bad);
+      }
+      for (const keep of c.preserve) {
+        expect(res.text, `${c.label} preserve ${keep}`).toContain(keep);
+      }
+      const res2 = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(res2.count, `${c.label} idempotent`).toBe(0);
+      expect(res2.text, `${c.label} idempotent text`).toBe(res.text);
+    }
+  });
+
+  test("redacts YAML flow sequences under secret keys while preserving sibling keys and nested flow mappings", () => {
+    const flowSeqCases: Array<{
+      label: string;
+      input: string;
+      expected: string;
+      count: number;
+      forbidden: string[];
+    }> = [
+      {
+        label: "basic flow sequence inside flow mapping",
+        input: "{password: [one, two], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "nested flow sequences inside flow mapping",
+        input: "{password: [one, [two, [three, four]], five], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two", "three", "four", "five"],
+      },
+      {
+        label: "quoted commas, brackets, escaped quotes, and doubled apostrophes inside flow sequence",
+        input: `{password: ["a, b", "c]d", "e\\"f]g", "trail\\\\", 'h'' ] i', 'trail\\'], ok: keep}`,
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["a, b", "c]d", "trail"],
+      },
+      {
+        label: "plain scalar with apostrophe inside flow sequence",
+        input: "{password: [it's secret, two], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["it's", "secret", "two"],
+      },
+      {
+        label: "flow mappings nested inside secret flow sequence",
+        input: '{password: [{a: secret1}, {b: "val]2"}], ok: keep}',
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["secret1", "val]2"],
+      },
+      {
+        label: "multiple flow sequence secrets in one flow mapping",
+        input: "{password: [one, two], api_key: [three, four], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], api_key: [REDACTED:SECRET], ok: keep}",
+        count: 2,
+        forbidden: ["one", "two", "three", "four"],
+      },
+      {
+        label: "JSON array value under secret key",
+        input: '{"password": ["one", "two"], "ok": "keep"}',
+        expected: '{"password": [REDACTED:SECRET], "ok": "keep"}',
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "block mapping with inline flow sequence",
+        input: "password: [one, two]\nok: keep",
+        expected: "password: [REDACTED:SECRET]\nok: keep",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "block mapping with multiline flow sequence",
+        input: "password: [\n  one,\n  two\n]\nok: keep",
+        expected: "password: [REDACTED:SECRET]\nok: keep",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "block mapping with next-line indented flow sequence",
+        input: "password:\n  [one, two]\nok: keep",
+        expected: "password:\n  [REDACTED:SECRET]\nok: keep",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "flow mapping with zero-indent next-line flow sequence",
+        input: "{\npassword:\n[one, two],\nok: keep\n}",
+        expected: "{\npassword:\n[REDACTED:SECRET],\nok: keep\n}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "tagged flow sequence inside flow mapping",
+        input: "{password: !!seq [one, two], ok: keep}",
+        expected: "{password: !!seq [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "explicit YAML key with flow sequence inside flow mapping",
+        input: "{? password : [one, two], ok: keep}",
+        expected: "{? password : [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "multiline flow sequence with inline comment containing closing bracket",
+        input: "{password: [one, # comment with ]\n  two], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "flow sequence containing verbatim tag with closing bracket",
+        input: "{password: [!<tag:example.org:a]b> secretval], ok: keep}",
+        expected: "{password: [REDACTED:SECRET], ok: keep}",
+        count: 1,
+        forbidden: ["secretval"],
+      },
+      {
+        label: "flow mapping nested under secret key preserves non-secret sibling while redacting nested secret flow sequence",
+        input: "{password: {api_key: [one, two], host: app.example}, ok: keep}",
+        expected: "{password: {api_key: [REDACTED:SECRET], host: app.example}, ok: keep}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "anchored flow mapping under block secret key still recurses into nested secret keys",
+        input: "password: &a {api_key: dummy value, host: app.example}",
+        expected: "password: &a {api_key: [REDACTED:SECRET], host: app.example}",
+        count: 1,
+        forbidden: ["dummy", "value"],
+      },
+      {
+        label: "unclosed flow sequence inside flow mapping fails closed without swallowing outer closing brace",
+        input: "{password: [one, two}",
+        expected: "{password: [REDACTED:SECRET]}",
+        count: 1,
+        forbidden: ["one", "two"],
+      },
+      {
+        label: "empty flow sequence stays unredacted",
+        input: "{password: [], ok: keep}",
+        expected: "{password: [], ok: keep}",
+        count: 0,
+        forbidden: [],
+      },
+      {
+        label: "whitespace-only flow sequence stays unredacted",
+        input: "{password: [   ], ok: keep}",
+        expected: "{password: [   ], ok: keep}",
+        count: 0,
+        forbidden: [],
+      },
+    ];
+
+    for (const c of flowSeqCases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      expect(res.text, c.label).toBe(c.expected);
+      expect(res.count, `${c.label} count`).toBe(c.count);
+      for (const bad of c.forbidden) {
+        expect(res.text, `${c.label} forbid ${bad}`).not.toContain(bad);
+      }
+      // Verify idempotency on second pass
+      const again = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(again.text, `${c.label} idempotent text`).toBe(res.text);
+      expect(again.count, `${c.label} idempotent count`).toBe(0);
+    }
+
+    // Adversarial O(n) check on repeated unclosed flow sequences
+    const repeatedUnclosed = "password: [".repeat(10_000);
+    const t0 = performance.now();
+    const advRes = scrubSecretsAndPii(repeatedUnclosed, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(performance.now() - t0).toBeLessThan(250);
+    expect(advRes.text).toBe("password: [REDACTED:SECRET]");
+    expect(advRes.count).toBe(1);
+
+    // Depth-boundary regression: >1,024 nested flow brackets under a secret key must fail closed
+    // and never terminate early to expose trailing secret values.
+    const deepOverflow = `password: [${"[".repeat(1_030)}inner_dummy_val${"]".repeat(1_030)}, trailing_dummy_secret_value]`;
+    const deepOverflowRes = scrubSecretsAndPii(deepOverflow, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(deepOverflowRes.text).toBe("password: [REDACTED:SECRET]");
+    expect(deepOverflowRes.text).not.toContain("inner_dummy_val");
+    expect(deepOverflowRes.text).not.toContain("trailing_dummy_secret_value");
+    expect(deepOverflowRes.count).toBe(1);
+
+    // Also verify deeply nested flow sequence inside an outer flow mapping fails closed
+    const deepInFlowMap = `{password: [${"[".repeat(1_030)}nested_dummy${"]".repeat(1_030)}, trailing_dummy_secret_value], ok: keep}`;
+    const deepInFlowMapRes = scrubSecretsAndPii(deepInFlowMap, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(deepInFlowMapRes.text).not.toContain("nested_dummy");
+    expect(deepInFlowMapRes.text).not.toContain("trailing_dummy_secret_value");
+    expect(deepInFlowMapRes.count).toBe(1);
+
+    // Exact 1,024 depth (1 outer + 1,023 inner) still closes cleanly and preserves sibling keys
+    const exactBound = `{password: [${"[".repeat(1_023)}bound_dummy${"]".repeat(1_023)}, trailing_dummy_secret_value], ok: keep}`;
+    const exactBoundRes = scrubSecretsAndPii(exactBound, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    expect(exactBoundRes.text).toBe("{password: [REDACTED:SECRET], ok: keep}");
+    expect(exactBoundRes.text).not.toContain("bound_dummy");
+    expect(exactBoundRes.text).not.toContain("trailing_dummy_secret_value");
+    expect(exactBoundRes.count).toBe(1);
+  });
+
+  test("scans many uncommented YAML secret block-scalar headers in linear time (no O(N^2) # lookup)", () => {
+    const regularMany = "password: |\n  dummy_val\n".repeat(10_000);
+    const t0 = performance.now();
+    const regularRes = scrubSecretsAndPii(regularMany, { redactHighEntropy: false });
+    const regularElapsedMs = performance.now() - t0;
+    expect(regularElapsedMs).toBeLessThan(1_000);
+    expect(regularRes.text).not.toContain("dummy_val");
+    expect(regularRes.count).toBeGreaterThanOrEqual(10_000);
+
+    const explicitMany = "? |\n  password\n: dummy_val\n".repeat(10_000);
+    const t1 = performance.now();
+    const explicitRes = scrubSecretsAndPii(explicitMany, { redactHighEntropy: false });
+    const explicitElapsedMs = performance.now() - t1;
+    expect(explicitElapsedMs).toBeLessThan(1_000);
+    expect(explicitRes.text).not.toContain("dummy_val");
+    expect(explicitRes.count).toBeGreaterThanOrEqual(10_000);
+
+    const explicitNonSecretMany = "? |\n  notsecret\n".repeat(15_000);
+    const t2 = performance.now();
+    const nonSecretRes = scrubSecretsAndPii(explicitNonSecretMany, { redactHighEntropy: false });
+    const nonSecretElapsedMs = performance.now() - t2;
+    expect(nonSecretElapsedMs).toBeLessThan(1_000);
+    expect(nonSecretRes.count).toBe(0);
   });
 });

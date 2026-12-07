@@ -10,17 +10,17 @@ describe("formatDiscordShareMessage", () => {
     const longGoal =
       "Refactor payment retry queue with sk-test-DUMMYKEY0123456789ABCDEF and notify dummy.user@example.test about the rollout status across staging workers";
     const msg = formatDiscordShareMessage({
-      shareUrl: "https://demo.example.test///",
+      shareUrl: "https://demo.example.test/",
       goal: longGoal,
       admissionMode: "auto",
     });
 
-    expect(msg).toContain("https://demo.example.test");
-    expect(msg).not.toContain("https://demo.example.test///");
+    expect(msg).toContain("閲覧: <https://demo.example.test>");
+    expect(msg).not.toContain("<https://demo.example.test/>");
     expect(msg).toContain(
       "`この共有セッションを読んで今の作業状況を教えて: https://demo.example.test/context.md`",
     );
-    expect(msg).toContain("[REDACTED:API_KEY]");
+    expect(msg).toContain("\\[REDACTED:API\\_KEY\\]");
     expect(msg).not.toContain("sk-test-DUMMYKEY0123456789ABCDEF");
     expect(msg).not.toContain("dummy.user@example.test");
 
@@ -68,6 +68,50 @@ describe("formatDiscordShareMessage", () => {
       expect(msg).not.toContain("Private goal");
       expect(msg).not.toContain("https://demo.example.test");
       expect(msg).toContain("終了");
+    }
+  });
+
+  test("scrubs explicit YAML mapping secrets completely before collapsing whitespace in Discord and OG output", () => {
+    const payloads = [
+      "? password\n: dummy marker",
+      "? password\r\n: dummy marker",
+      '  ? "password"\n  : dummy marker',
+      "? 'api_key'\n: dummy marker",
+      "?\n  secret\n: dummy marker",
+      "? token # comment\n# blank next\n\n: dummy marker",
+      "? password\n: |\n  dummy\n  marker",
+      '? password\n: "dummy\n  marker"',
+      "? password\n: 'dummy\n  marker'",
+      "? private_key\n  : dummy marker",
+      "{? password\n: dummy marker}",
+      '? "pass\\U00000077ord"\n: dummy marker',
+      '"pass\\U00000077ord": dummy marker',
+      "? password # token=dummycomment\n: dummy marker",
+      "? password\n# api_key=dummycomment\n: dummy marker",
+    ];
+
+    for (const payload of payloads) {
+      const msg = formatDiscordShareMessage({
+        shareUrl: "https://demo.example.test",
+        goal: payload,
+        admissionMode: "auto",
+      });
+      expect(msg, payload).not.toContain("dummy");
+      expect(msg, payload).not.toContain("marker");
+      expect(msg, payload).not.toContain("dummycomment");
+      expect(msg, payload).toContain("\\[REDACTED:SECRET\\]");
+
+      const og = renderOpenGraphMetaTags({
+        shareUrl: "https://demo.example.test",
+        title: payload,
+        goal: payload,
+        admissionMode: "auto",
+        state: "active",
+      });
+      expect(og, payload).not.toContain("dummy");
+      expect(og, payload).not.toContain("marker");
+      expect(og, payload).not.toContain("dummycomment");
+      expect(og, payload).toContain("[REDACTED:SECRET]");
     }
   });
 });
