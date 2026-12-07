@@ -3744,11 +3744,8 @@ ${SHARED_VIEWER_JS}
       }
       return false;
     }
-    function stopLiveBackgroundTasks(opts) {
-      const preserveApprovalPoll = Boolean(opts && opts.preserveApprovalPoll);
-      if (!preserveApprovalPoll) {
-        cancelApprovalPoll();
-      }
+    function stopLiveBackgroundTasks() {
+      cancelApprovalPoll();
       clearDisclosureResyncRetry();
       clearSseReconnectTimer();
       abortActiveResync();
@@ -3773,6 +3770,9 @@ ${SHARED_VIEWER_JS}
       }
     }
 
+    // Defer teardown to pagehide rather than beforeunload: a canceled navigation
+    // fires beforeunload with no subsequent pagehide/pageshow, which would
+    // otherwise freeze an already-approved guest's EventSource and timers.
     window.addEventListener("pagehide", (event) => {
       const isExplicitNonPersisted = Boolean(event && event.persisted === false);
       let suspendedAuth = null;
@@ -3786,9 +3786,6 @@ ${SHARED_VIEWER_JS}
       }
       stopLiveBackgroundTasks();
       approvalPollSuspendedByPagehide = suspendedAuth;
-    });
-    window.addEventListener("beforeunload", () => {
-      stopLiveBackgroundTasks({ preserveApprovalPoll: true });
     });
     window.addEventListener("pageshow", (event) => {
       const isPersisted = Boolean(event && event.persisted);

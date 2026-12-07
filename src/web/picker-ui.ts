@@ -1226,6 +1226,13 @@ const PICKER_SCRIPT = `
     const NONCE_POLL_TIMEOUT_MS = 5000;
     const LAUNCHER_READ_TIMEOUT_MS = 8000;
     const LIVE_ADJUST_TIMEOUT_MS = 8000;
+    const TTL_RECONCILE_TOLERANCE_MS = 10000;
+    const LIVE_TTL_PRESET_MATCH_TOLERANCE_MS = 3 * 60 * 1000;
+    const LIVE_TTL_PRESETS = [
+      { label: "30m", ms: 30 * 60 * 1000 },
+      { label: "1h", ms: 60 * 60 * 1000 },
+      { label: "4h", ms: 4 * 60 * 60 * 1000 },
+    ];
     const activeReadTimeouts = new Set();
     const activeMutationTimeouts = new Set();
     const activeShareReadTimeouts = new Set();
@@ -1417,9 +1424,59 @@ const PICKER_SCRIPT = `
       return Math.floor(diff / 86400000) + "日前";
     }
 
+    function parseExpiresAtMs(expiresAt) {
+      if (typeof expiresAt === "number") {
+        return Number.isFinite(expiresAt) ? expiresAt : NaN;
+      }
+      if (expiresAt == null || expiresAt === "") return NaN;
+      return Date.parse(String(expiresAt));
+    }
+
+    function parseTtlDurationMs(durationOrBody) {
+      let raw = durationOrBody;
+      if (raw && typeof raw === "object") {
+        if (typeof raw.ttlMs === "number" && Number.isFinite(raw.ttlMs) && raw.ttlMs > 0) {
+          return raw.ttlMs;
+        }
+        raw = raw.duration;
+      }
+      if (typeof raw !== "string") return null;
+      const trimmed = raw.trim().toLowerCase();
+      const match = trimmed.match(/^(\\d+(?:\\.\\d+)?)\\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs)?$/);
+      if (!match) return null;
+      const value = Number(match[1]);
+      if (!Number.isFinite(value) || value <= 0) return null;
+      const unit = match[2] || "m";
+      let ms;
+      if (unit === "ms") ms = Math.round(value);
+      else if (unit.startsWith("s")) ms = Math.round(value * 1000);
+      else if (unit.startsWith("h")) ms = Math.round(value * 60 * 60 * 1000);
+      else ms = Math.round(value * 60 * 1000);
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+
+    function resolveActiveShareTtlPreset(share, nowMs) {
+      if (!share) return "";
+      const expMs = parseExpiresAtMs(share.expiresAt);
+      if (!Number.isFinite(expMs)) return "";
+      const refNow = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+      const remMs = expMs - refNow;
+      if (remMs <= 0) return "";
+      let bestLabel = "";
+      let bestDiff = Infinity;
+      for (let i = 0; i < LIVE_TTL_PRESETS.length; i += 1) {
+        const diff = Math.abs(remMs - LIVE_TTL_PRESETS[i].ms);
+        if (diff <= LIVE_TTL_PRESET_MATCH_TOLERANCE_MS && diff < bestDiff) {
+          bestDiff = diff;
+          bestLabel = LIVE_TTL_PRESETS[i].label;
+        }
+      }
+      return bestLabel;
+    }
+
     function formatRemainingTime(expiresAt) {
       if (expiresAt == null) return "";
-      const expMs = typeof expiresAt === "number" ? expiresAt : Date.parse(String(expiresAt));
+      const expMs = parseExpiresAtMs(expiresAt);
       if (!Number.isFinite(expMs)) return "";
       const rem = expMs - Date.now();
       if (rem <= 0) return "期限終了";
@@ -1715,6 +1772,9 @@ const PICKER_SCRIPT = `
     function syncOptionButtons() {
       const effectiveLevel = activeShare && activeShare.disclosureLevel ? activeShare.disclosureLevel : selectedOptions.level;
       const effectiveAdm = activeShare && activeShare.admissionMode ? activeShare.admissionMode : selectedOptions.admissionMode;
+      const effectiveTtl = activeShare
+        ? resolveActiveShareTtlPreset(activeShare)
+        : (selectedOptions.ttl || "4h");
       const effectiveOnline = selectedOptions.online && tunnelAvailable;
 
       document.querySelectorAll("[data-online]").forEach((btn) => {
@@ -1738,7 +1798,7 @@ const PICKER_SCRIPT = `
         btn.disabled = isBusy;
       });
       document.querySelectorAll("[data-ttl]").forEach((btn) => {
-        const active = btn.getAttribute("data-ttl") === selectedOptions.ttl;
+        const active = Boolean(effectiveTtl) && btn.getAttribute("data-ttl") === effectiveTtl;
         btn.classList.toggle("active", active);
         btn.setAttribute("aria-pressed", active ? "true" : "false");
         btn.disabled = isBusy;
@@ -2602,6 +2662,9 @@ const PICKER_SCRIPT = `
           : (activeShare && Array.isArray(activeShare.pendingKnocks) ? activeShare.pendingKnocks : []);
         if (!activeShare) {
           clipboardRecoveryNeeded = false;
+          if (!selectedOptions.ttl) {
+            selectedOptions.ttl = "4h";
+          }
         }
         renderAll();
         return true;
@@ -2813,7 +2876,7 @@ const PICKER_SCRIPT = `
         online: willUseTunnel,
         level: selectedOptions.level,
         admissionMode: selectedOptions.admissionMode,
-        ttl: selectedOptions.ttl,
+        ttl: selectedOptions.ttl || "4h",
         shareAll: Boolean(selectedOptions.shareAll),
       };
       if (payload.shareAll && approvedPreviewId) {
@@ -2889,6 +2952,9 @@ const PICKER_SCRIPT = `
         pendingKnocks = [];
         clipboardRecoveryNeeded = false;
         liveAdjustOpen = false;
+        if (!selectedOptions.ttl) {
+          selectedOptions.ttl = "4h";
+        }
         renderAll();
       } catch {
         showBanner("共有の停止中に通信エラーが発生しました", "error");
@@ -2953,7 +3019,15 @@ const PICKER_SCRIPT = `
       }
     }
 
-    function isLiveShareOptionApplied(kind, body, currentShare, expectedShareId, prevExpiresAt) {
+    function isLiveShareOptionApplied(
+      kind,
+      body,
+      currentShare,
+      expectedShareId,
+      prevExpiresAt,
+      requestStartedAt,
+      reconciledAt,
+    ) {
       if (!currentShare || String(currentShare.shareId || "") !== expectedShareId) {
         return false;
       }
@@ -2963,18 +3037,30 @@ const PICKER_SCRIPT = `
       if (kind === "admission" && body && typeof body.mode === "string") {
         return currentShare.admissionMode === body.mode;
       }
-      if (kind === "ttl" && body && typeof body.duration === "string") {
-        const curExp =
-          typeof currentShare.expiresAt === "number"
-            ? currentShare.expiresAt
-            : Date.parse(String(currentShare.expiresAt || ""));
-        const prevExp =
-          typeof prevExpiresAt === "number"
-            ? prevExpiresAt
-            : Date.parse(String(prevExpiresAt || ""));
-        if (Number.isFinite(curExp)) {
-          return !Number.isFinite(prevExp) || curExp !== prevExp;
+      if (kind === "ttl") {
+        const requestedMs = parseTtlDurationMs(body);
+        if (!requestedMs) return false;
+        const curExp = parseExpiresAtMs(currentShare.expiresAt);
+        if (!Number.isFinite(curExp)) return false;
+        const prevExp = parseExpiresAtMs(prevExpiresAt);
+        if (Number.isFinite(prevExp) && curExp === prevExp) {
+          return false;
         }
+        const endMs =
+          typeof reconciledAt === "number" && Number.isFinite(reconciledAt)
+            ? reconciledAt
+            : Date.now();
+        const startMs =
+          typeof requestStartedAt === "number" && Number.isFinite(requestStartedAt)
+            ? Math.min(requestStartedAt, endMs)
+            : endMs;
+        const toleranceMs = Math.min(
+          TTL_RECONCILE_TOLERANCE_MS,
+          Math.max(2000, Math.floor(requestedMs * 0.1)),
+        );
+        const minExpectedExp = startMs + requestedMs - toleranceMs;
+        const maxExpectedExp = endMs + requestedMs + toleranceMs;
+        return curExp >= minExpectedExp && curExp <= maxExpectedExp;
       }
       return false;
     }
@@ -2983,6 +3069,7 @@ const PICKER_SCRIPT = `
       if (!activeShare || !activeShare.shareId || isBusy || authState !== "ready") return;
       const targetShareId = String(activeShare.shareId);
       const prevExpiresAt = activeShare.expiresAt;
+      const requestStartedAt = Date.now();
       showBanner("");
       isBusy = true;
       invalidateActiveShareReads("Live share option update started");
@@ -3009,11 +3096,17 @@ const PICKER_SCRIPT = `
         if (res.status === 409) {
           showBanner("共有状態が切り替わりました。最新状態を読み込みます。", "info");
           await fetchActiveShare();
+          if (kind === "ttl" && activeShare) {
+            selectedOptions.ttl = resolveActiveShareTtlPreset(activeShare);
+          }
           return;
         }
         if (!res.ok) {
           showBanner("設定の変更に失敗しました (" + res.status + ")", "error");
           await fetchActiveShare();
+          if (kind === "ttl" && activeShare) {
+            selectedOptions.ttl = resolveActiveShareTtlPreset(activeShare);
+          }
           return;
         }
         applyConfirmedLiveOption(kind, body);
@@ -3023,11 +3116,22 @@ const PICKER_SCRIPT = `
         if (authState !== "ready") return;
         const timedOut = mutationTimeout.isTimedOut();
         const reconciled = await fetchActiveShare();
+        const reconciledAt = Date.now();
         if (authState !== "ready") return;
         if (reconciled) {
           if (!activeShare || String(activeShare.shareId || "") !== targetShareId) {
             showBanner("共有状態が切り替わりました。最新の状態を表示しています。", "info");
-          } else if (isLiveShareOptionApplied(kind, body, activeShare, targetShareId, prevExpiresAt)) {
+          } else if (
+            isLiveShareOptionApplied(
+              kind,
+              body,
+              activeShare,
+              targetShareId,
+              prevExpiresAt,
+              requestStartedAt,
+              reconciledAt,
+            )
+          ) {
             applyConfirmedLiveOption(kind, body);
             showBanner(
               timedOut
@@ -3036,6 +3140,9 @@ const PICKER_SCRIPT = `
               "info",
             );
           } else {
+            if (kind === "ttl" && activeShare) {
+              selectedOptions.ttl = resolveActiveShareTtlPreset(activeShare, reconciledAt);
+            }
             showBanner(
               timedOut
                 ? "設定変更の応答がタイムアウトしました。現在の共有状態を再取得しました。"

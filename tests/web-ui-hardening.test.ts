@@ -153,6 +153,7 @@ interface PickerHarnessOptions {
   hash?: string;
   useFakeTimeouts?: boolean;
   disableAbortController?: boolean;
+  trackTtlButtons?: boolean;
   fetchImpl: (url: string, init?: RequestInit) => Promise<{
     ok: boolean;
     status: number;
@@ -207,11 +208,25 @@ function createPickerHarness(opts: PickerHarnessOptions) {
   let nextIntervalId = 1;
   let nextTimeoutId = 1;
 
+  const ttlButtons: FakeEl[] = opts.trackTtlButtons
+    ? ["4h", "1h", "30m"].map((preset) => {
+        const btn = makeFakeEl("button");
+        btn.setAttribute("data-ttl", preset);
+        if (preset === "4h") {
+          btn.classList.add("active");
+          btn.setAttribute("aria-pressed", "true");
+        } else {
+          btn.setAttribute("aria-pressed", "false");
+        }
+        return btn;
+      })
+    : [];
+
   const fakeDoc = {
     visibilityState: "visible",
     body: { dataset },
     getElementById: (id: string) => getEl(id),
-    querySelectorAll: () => [],
+    querySelectorAll: (sel: string) => (sel === "[data-ttl]" ? ttlButtons : []),
     createElement: (tag: string) => {
       const el = makeFakeEl(tag);
       if (tag.toLowerCase() === "img") createdImages.push(el);
@@ -368,6 +383,7 @@ function createPickerHarness(opts: PickerHarnessOptions) {
   return {
     api,
     getEl,
+    ttlButtons,
     intervalCallbacks,
     timeoutCallbacks,
     dispatchDocClick: (target: FakeEl) => {
@@ -9878,8 +9894,9 @@ describe("Web UI Hardening regressions", () => {
       expect(h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared), stallMode).toHaveLength(0);
     }
 
-    // Part B: Page teardown (pagehide and beforeunload) aborts an in-flight long poll and clears timers
-    for (const teardownEvent of ["pagehide", "beforeunload"] as const) {
+    // Part B: Page teardown (pagehide, with or without preceding beforeunload) aborts an in-flight long poll and clears timers,
+    // while beforeunload alone does NOT prematurely abort the live poll (navigation may be canceled).
+    for (const teardownMode of ["pagehide", "beforeunload_then_pagehide"] as const) {
       let inFlightSignal: AbortSignal | undefined;
 
       const h = createGuestHarness({
@@ -9923,22 +9940,30 @@ describe("Web UI Hardening regressions", () => {
       h.scheduledTimeouts.length = 0;
 
       const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
-      expect(pollInterval, teardownEvent).toBeDefined();
+      expect(pollInterval, teardownMode).toBeDefined();
       pollInterval!.fn();
       for (let i = 0; i < 20 && !inFlightSignal; i += 1) {
         await new Promise((r) => setTimeout(r, 5));
       }
-      expect(h.api.getState().pollInFlight, teardownEvent).toBe(true);
-      expect(inFlightSignal!.aborted, teardownEvent).toBe(false);
+      expect(h.api.getState().pollInFlight, teardownMode).toBe(true);
+      expect(inFlightSignal!.aborted, teardownMode).toBe(false);
 
-      h.dispatchWinEvent(teardownEvent);
+      if (teardownMode === "beforeunload_then_pagehide") {
+        h.dispatchWinEvent("beforeunload");
+        await new Promise((r) => setTimeout(r, 10));
+        expect(inFlightSignal!.aborted, teardownMode).toBe(false);
+        expect(h.api.getState().pollInFlight, teardownMode).toBe(true);
+        expect(h.api.getState().fallbackPollTimer, teardownMode).not.toBeNull();
+      }
+
+      h.dispatchWinEvent("pagehide", { persisted: false });
       await new Promise((r) => setTimeout(r, 15));
 
-      expect(inFlightSignal!.aborted, teardownEvent).toBe(true);
-      expect(h.api.getState().pollInFlight, teardownEvent).toBe(false);
-      expect(h.api.getState().fallbackPollTimer, teardownEvent).toBeNull();
-      expect(h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared), teardownEvent).toHaveLength(0);
-      expect(h.scheduledTimeouts.filter((t) => t.ms === 50 && !t.cleared), teardownEvent).toHaveLength(0);
+      expect(inFlightSignal!.aborted, teardownMode).toBe(true);
+      expect(h.api.getState().pollInFlight, teardownMode).toBe(false);
+      expect(h.api.getState().fallbackPollTimer, teardownMode).toBeNull();
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared), teardownMode).toHaveLength(0);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 50 && !t.cleared), teardownMode).toHaveLength(0);
     }
   });
 
@@ -10033,8 +10058,8 @@ describe("Web UI Hardening regressions", () => {
       expect(h.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared), label).toHaveLength(0);
     }
 
-    // Part B: Page teardown (pagehide and beforeunload) aborts an in-flight terminal /api/info lookup while pollInFlight is already false
-    for (const teardownEvent of ["pagehide", "beforeunload"] as const) {
+    // Part B: Page teardown (pagehide, with or without preceding beforeunload) aborts an in-flight terminal /api/info lookup while pollInFlight is already false
+    for (const teardownMode of ["pagehide", "beforeunload_then_pagehide"] as const) {
       let infoSignal: AbortSignal | undefined;
       let infoCalls = 0;
 
@@ -10087,20 +10112,26 @@ describe("Web UI Hardening regressions", () => {
       h.scheduledTimeouts.length = 0;
 
       const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
-      expect(pollInterval, teardownEvent).toBeDefined();
+      expect(pollInterval, teardownMode).toBeDefined();
       pollInterval!.fn();
       for (let i = 0; i < 20 && infoCalls < 1; i += 1) {
         await new Promise((r) => setTimeout(r, 5));
       }
-      expect(h.api.getState().pollInFlight, teardownEvent).toBe(false);
-      expect(infoSignal!.aborted, teardownEvent).toBe(false);
+      expect(h.api.getState().pollInFlight, teardownMode).toBe(false);
+      expect(infoSignal!.aborted, teardownMode).toBe(false);
 
-      h.dispatchWinEvent(teardownEvent);
+      if (teardownMode === "beforeunload_then_pagehide") {
+        h.dispatchWinEvent("beforeunload");
+        await new Promise((r) => setTimeout(r, 10));
+        expect(infoSignal!.aborted, teardownMode).toBe(false);
+      }
+
+      h.dispatchWinEvent("pagehide", { persisted: false });
       await new Promise((r) => setTimeout(r, 15));
 
-      expect(infoSignal!.aborted, teardownEvent).toBe(true);
-      expect(h.api.getState().pollInFlight, teardownEvent).toBe(false);
-      expect(h.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared), teardownEvent).toHaveLength(0);
+      expect(infoSignal!.aborted, teardownMode).toBe(true);
+      expect(h.api.getState().pollInFlight, teardownMode).toBe(false);
+      expect(h.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared), teardownMode).toHaveLength(0);
     }
   });
 
@@ -15321,9 +15352,203 @@ describe("Web UI Hardening regressions", () => {
       expect(h.api.getState().selectedOptions.ttl).toBe("1h");
       expect(h.getEl("status-banner").classList.contains("info")).toBe(true);
     }
+
+    // Case 4: 4h share -> request 1h POST times out before reaching server while concurrent host extends expiry beyond 4h (to 5h).
+    // Must NOT falsely confirm 1h or report success; displays authoritative 5h expiry and clears stale preset selection.
+    {
+      let activeCalls = 0;
+      let stopCalls = 0;
+      const initialExpiresAt = Date.now() + 4 * 60 * 60 * 1000;
+      const extendedExpiresAt = initialExpiresAt + 60 * 60 * 1000; // concurrent host extends +1h -> 5h total
+      let serverExpiresAt = initialExpiresAt;
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_stall_4",
+        useFakeTimeouts: true,
+        trackTtlButtons: true,
+        fetchImpl: async (url) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ sessionBearer: "bearer_stall_4", expiresAt: Date.now() + 600_000 }),
+            };
+          }
+          if (url === "/api/launcher/sessions") {
+            return { ok: true, status: 200, json: async () => ({ sessions: [], ambiguous: false }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+          }
+          if (url === "/api/launcher/active") {
+            activeCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                active: true,
+                share: {
+                  shareId: "shr_stall_4",
+                  title: "Synthetic Session 4",
+                  agent: "claude",
+                  disclosureLevel: "activity_plus_chat",
+                  admissionMode: "manual",
+                  expiresAt: serverExpiresAt,
+                  pendingKnocks: [],
+                },
+                pendingKnocks: [],
+              }),
+            };
+          }
+          if (url === "/api/host/shares/shr_stall_4/ttl") {
+            // POST never reaches server / times out; meanwhile another host control extends share beyond 4h
+            serverExpiresAt = extendedExpiresAt;
+            return await new Promise<never>(() => {});
+          }
+          if (url === "/api/host/shares/shr_stall_4/stop") {
+            stopCalls += 1;
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      for (let i = 0; i < 20 && activeCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(h.api.getState().activeShare?.expiresAt).toBe(initialExpiresAt);
+      expect(h.ttlButtons.find((b) => b.getAttribute("data-ttl") === "4h")?.classList.contains("active")).toBe(true);
+
+      const ttlBtn = makeFakeEl("button");
+      ttlBtn.setAttribute("data-ttl", "1h");
+      h.dispatchDocClick(ttlBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.api.getState().isBusy).toBe(true);
+
+      const timeoutEntries = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 8000);
+      expect(timeoutEntries.length).toBe(1);
+      const [tid, timeoutEntry] = timeoutEntries[0]!;
+      h.timeoutCallbacks.delete(tid);
+      timeoutEntry.fn();
+
+      for (let i = 0; i < 30 && h.api.getState().isBusy; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      expect(h.api.getState().isBusy).toBe(false);
+      // Authoritative 5h expiry is loaded and displayed
+      expect(h.api.getState().activeShare?.expiresAt).toBe(extendedExpiresAt);
+      expect(h.getEl("active-remaining").textContent).toContain("5時間");
+      // Must NOT falsely confirm 1h or keep stale 4h selection
+      expect(h.api.getState().selectedOptions.ttl).toBe("");
+      for (const preset of ["4h", "1h", "30m"] as const) {
+        const btn = h.ttlButtons.find((b) => b.getAttribute("data-ttl") === preset)!;
+        expect(btn.classList.contains("active"), preset).toBe(false);
+        expect(btn.getAttribute("aria-pressed"), preset).toBe("false");
+      }
+      // Banner reports timeout error (NOT info / success confirmation)
+      expect(h.getEl("status-banner").classList.contains("hidden")).toBe(false);
+      expect(h.getEl("status-banner").classList.contains("info")).toBe(false);
+      expect(h.getEl("status-banner-text").textContent).toContain("タイムアウト");
+      expect(h.getEl("status-banner-text").textContent).not.toContain("反映されていました");
+
+      // Stopping the share restores default pre-start TTL ("4h") cleanly
+      await h.api.stopShare();
+      expect(stopCalls).toBe(1);
+      expect(h.api.getState().activeShare).toBeNull();
+      expect(h.api.getState().selectedOptions.ttl).toBe("4h");
+    }
+
+    // Case 5: 4h share -> request 1h POST times out while concurrent host sets TTL to 30m.
+    // Must NOT confirm 1h as applied; reflects authoritative 30m expiry and reports timeout error.
+    {
+      let activeCalls = 0;
+      const initialExpiresAt = Date.now() + 4 * 60 * 60 * 1000;
+      let serverExpiresAt = initialExpiresAt;
+      let thirtyMinExpiresAt = 0;
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_stall_5",
+        useFakeTimeouts: true,
+        trackTtlButtons: true,
+        fetchImpl: async (url) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ sessionBearer: "bearer_stall_5", expiresAt: Date.now() + 600_000 }),
+            };
+          }
+          if (url === "/api/launcher/sessions") {
+            return { ok: true, status: 200, json: async () => ({ sessions: [], ambiguous: false }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+          }
+          if (url === "/api/launcher/active") {
+            activeCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                active: true,
+                share: {
+                  shareId: "shr_stall_5",
+                  title: "Synthetic Session 5",
+                  agent: "claude",
+                  disclosureLevel: "activity_plus_chat",
+                  admissionMode: "manual",
+                  expiresAt: serverExpiresAt,
+                  pendingKnocks: [],
+                },
+                pendingKnocks: [],
+              }),
+            };
+          }
+          if (url === "/api/host/shares/shr_stall_5/ttl") {
+            thirtyMinExpiresAt = Date.now() + 30 * 60 * 1000;
+            serverExpiresAt = thirtyMinExpiresAt;
+            return await new Promise<never>(() => {});
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      for (let i = 0; i < 20 && activeCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      const ttlBtn = makeFakeEl("button");
+      ttlBtn.setAttribute("data-ttl", "1h");
+      h.dispatchDocClick(ttlBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const timeoutEntries = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 8000);
+      expect(timeoutEntries.length).toBe(1);
+      const [tid, timeoutEntry] = timeoutEntries[0]!;
+      h.timeoutCallbacks.delete(tid);
+      timeoutEntry.fn();
+
+      for (let i = 0; i < 30 && h.api.getState().isBusy; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      expect(h.api.getState().isBusy).toBe(false);
+      expect(h.api.getState().activeShare?.expiresAt).toBe(thirtyMinExpiresAt);
+      expect(h.api.getState().selectedOptions.ttl).toBe("30m");
+      expect(h.ttlButtons.find((b) => b.getAttribute("data-ttl") === "1h")?.classList.contains("active")).toBe(false);
+      expect(h.ttlButtons.find((b) => b.getAttribute("data-ttl") === "4h")?.classList.contains("active")).toBe(false);
+      expect(h.ttlButtons.find((b) => b.getAttribute("data-ttl") === "30m")?.classList.contains("active")).toBe(true);
+      expect(h.getEl("status-banner").classList.contains("hidden")).toBe(false);
+      expect(h.getEl("status-banner").classList.contains("info")).toBe(false);
+    }
   });
 
-  test("Astra PR19-2: canceled navigation (beforeunload without pagehide) keeps pending guest approval poll alive until host approval", async () => {
+  test("Astra PR19-2: canceled navigation (beforeunload without pagehide) keeps pending approval poll AND approved live guest stream/timers alive", async () => {
     // Case 1: In-flight approval poll survives canceled navigation (beforeunload without pagehide) and succeeds on host approval
     {
       let statusCalls = 0;
@@ -15450,6 +15675,168 @@ describe("Web UI Hardening regressions", () => {
       expect(h.api.getState().liveStarted).toBe(true);
       expect(h.getEl("knock-view").classList.contains("hidden")).toBe(true);
       expect(h.getEl("live-view").classList.contains("hidden")).toBe(false);
+    }
+
+    // Case 3: Already-approved LIVE guest survives canceled navigation (beforeunload without pagehide/pageshow)
+    // and continues receiving SSE events, disclosure updates, and TTL/fallback timers, while actual pagehide/pageshow still tears down & restores.
+    {
+      let currentLevel: "activity_plus_chat" | "activity_only" = "activity_plus_chat";
+      let currentRev = 1;
+      let resyncEventsCalls = 0;
+
+      const initialAct = {
+        id: "ev_live_1",
+        seq: 1,
+        kind: "activity",
+        ts: 1001,
+        disclosureRevision: 1,
+        payload: { toolName: "bash", summary: "Initial step", suppressedFields: [] },
+        redactions: { count: 0, categories: [] },
+      };
+      const postCancelChat = {
+        id: "ev_live_2",
+        seq: 2,
+        kind: "chat",
+        ts: 1002,
+        disclosureRevision: 1,
+        payload: {
+          role: "assistant",
+          speaker: { name: "Assistant", kind: "agent" },
+          text: "Post-cancel live chat message",
+        },
+        redactions: { count: 0, categories: [] },
+      };
+      const postDisclosureGoal = {
+        id: "ev_live_3",
+        seq: 3,
+        kind: "goal_update",
+        ts: 1003,
+        disclosureRevision: 2,
+        payload: { goal: "Post-disclosure narrowed goal" },
+        redactions: { count: 0, categories: [] },
+      };
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                remainingMs: 3_600_000,
+                disclosure: { level: currentLevel, includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: currentLevel === "activity_only" ? ["activity_only"] : ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            resyncEventsCalls += 1;
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const allEvents =
+              currentRev >= 2
+                ? [
+                    { ...initialAct, disclosureRevision: 2 },
+                    postDisclosureGoal,
+                  ]
+                : [initialAct];
+            const events = allEvents.filter((e) => e.seq > afterSeq);
+            const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                disclosureLevel: currentLevel,
+                disclosure: { level: currentLevel, includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: currentLevel === "activity_only" ? ["activity_only"] : ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "active" }) };
+        },
+      });
+
+      h.api.setGuestAuth("g_live_stay", "tok_live_stay");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(h.api.getState().liveStarted).toBe(true);
+      expect(h.getEl("g-status-text").textContent).toBe("LIVE");
+      expect(h.createdEventSources.length).toBe(1);
+      const liveEs = h.createdEventSources[0]!;
+      expect(liveEs.closed).toBe(false);
+
+      const emitSse = (es: typeof liveEs, type: string, data: unknown) => {
+        const list = es.listeners.get(type) ?? [];
+        for (const fn of list) fn({ data: JSON.stringify(data) });
+      };
+
+      // Confirm initial SSE disclosure revision 1 (matching real server replaySseBacklog)
+      emitSse(liveEs, "disclosure", {
+        level: "activity_plus_chat",
+        disclosureRevision: 1,
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const activeIntervalsBefore = h.scheduledIntervals.filter((iv) => !iv.cleared);
+      expect(activeIntervalsBefore.some((iv) => iv.ms === 1000)).toBe(true); // fallback poll & TTL timers active
+
+      // Canceled navigation: beforeunload fires with NO subsequent pagehide or pageshow
+      h.dispatchWinEvent("beforeunload");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Live EventSource and timers MUST remain alive (not frozen!)
+      expect(liveEs.closed).toBe(false);
+      expect(h.api.getState().fallbackPollTimer).not.toBeNull();
+      expect(activeIntervalsBefore.every((iv) => !iv.cleared)).toBe(true);
+
+      // Next live event arrives over the still-open EventSource
+      emitSse(liveEs, "stream_event", postCancelChat);
+      await Promise.resolve();
+      expect(h.api.getState().received.some((e) => e.id === "ev_live_2")).toBe(true);
+      expect(h.getEl("g-feed").innerHTML).toContain("Post-cancel live chat message");
+
+      // Subsequent disclosure update arrives over the still-open EventSource and triggers resync
+      const resyncCallsBefore = resyncEventsCalls;
+      currentLevel = "activity_only";
+      currentRev = 2;
+      emitSse(liveEs, "disclosure", {
+        level: "activity_only",
+        disclosureRevision: 2,
+        allowedGuestViews: ["activity_only"],
+      });
+      for (let i = 0; i < 30 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(resyncEventsCalls).toBeGreaterThan(resyncCallsBefore);
+      expect(h.api.getState().disclosureLevel).toBe("activity_only");
+      expect(h.api.getState().received.some((e) => e.id === "ev_live_2")).toBe(false);
+      expect(h.getEl("g-feed").innerHTML).not.toContain("Post-cancel live chat message");
+      expect(h.api.getState().received.some((e) => e.id === "ev_live_3")).toBe(true);
+      expect(h.getEl("g-goal").innerHTML).toContain("Post-disclosure narrowed goal");
+
+      // Actual bfcache pagehide ({ persisted: true }) DOES tear down EventSource & timers,
+      // and pageshow ({ persisted: true }) reconnects SSE and resyncs cleanly.
+      h.dispatchWinEvent("pagehide", { persisted: true });
+      await Promise.resolve();
+      expect(liveEs.closed).toBe(true);
+      expect(h.api.getState().fallbackPollTimer).toBeNull();
+
+      h.dispatchWinEvent("pageshow", { persisted: true });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(h.createdEventSources.length).toBe(2);
+      expect(h.createdEventSources[1]!.closed).toBe(false);
+      expect(h.api.getState().fallbackPollTimer).not.toBeNull();
     }
   });
 });
