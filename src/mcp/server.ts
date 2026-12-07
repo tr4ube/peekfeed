@@ -1869,8 +1869,10 @@ export function serveJsonRpcOverStdio(
     }
   };
 
+  const hasPendingOutputError = () => (output as { errored?: unknown }).errored != null;
+
   const maybeDetachOutputLifecycleListeners = () => {
-    if (closed && unflushedWrites === 0 && !awaitingOutputError) {
+    if (closed && unflushedWrites === 0 && !awaitingOutputError && !hasPendingOutputError()) {
       detachOutputLifecycleListeners();
     }
   };

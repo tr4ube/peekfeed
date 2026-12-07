@@ -1108,6 +1108,58 @@ describe("MCP JSON-RPC hardening: async output errors, fallback error IDs, and E
       );
     });
 
+    test(`${label} explicit handle.close() + output.destroy(err) keeps error listener until queued error fires even if pending write callback succeeds first`, async () => {
+      const input = new PassThrough();
+      const pendingWriteCallbacks: Array<(err?: Error | null) => void> = [];
+      let uncaught: unknown;
+      const onUncaught = (err: unknown) => {
+        uncaught = err;
+      };
+
+      const erroredOutput = new Writable({
+        highWaterMark: 1,
+        write(_chunk, _enc, cb) {
+          pendingWriteCallbacks.push(cb);
+        },
+      });
+
+      process.on("uncaughtException", onUncaught);
+      try {
+        const handle = startServer(input, erroredOutput);
+        input.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+        await waitUntil(() => pendingWriteCallbacks.length === 1);
+
+        // Close explicitly while the write is still in flight.
+        handle.close();
+        expect(input.listenerCount("data")).toBe(0);
+        expect(input.listenerCount("end")).toBe(0);
+        expect(erroredOutput.listenerCount("drain")).toBe(0);
+        expect(erroredOutput.listenerCount("error")).toBe(1);
+
+        // Destroy the output with an error (sets output.errored synchronously and queues 'error').
+        erroredOutput.destroy(new Error("synthetic destroy-err before write cb"));
+        expect(erroredOutput.errored).toBeInstanceOf(Error);
+
+        // Complete the pending write callback with err = null BEFORE the queued 'error' event fires.
+        // The error listener MUST stay attached until the queued 'error' event is handled.
+        pendingWriteCallbacks.shift()!(null);
+        expect(erroredOutput.listenerCount("error")).toBe(1);
+
+        // Allow the queued 'error' and 'close' events to fire; no uncaught error may escape,
+        // and all retained lifecycle listeners must detach cleanly afterward.
+        await waitUntil(
+          () =>
+            erroredOutput.listenerCount("error") === 0 &&
+            erroredOutput.listenerCount("close") === 0 &&
+            erroredOutput.listenerCount("drain") === 0,
+        );
+        await waitTick(20);
+        expect(uncaught).toBeUndefined();
+      } finally {
+        process.off("uncaughtException", onUncaught);
+      }
+    });
+
     test(`${label} rejects too-small or invalid maxResponseFrameBytes explicitly`, () => {
       const invalidCaps = [
         32,

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_process";
@@ -1016,12 +1016,35 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       let childPid = 0;
       let pgid = 0;
 
-      const groupAlive = (targetPgid: number): boolean => {
+      const groupHasLiveMembers = (targetPgid: number): boolean => {
         try {
           process.kill(-targetPgid, 0);
-          return true;
         } catch (err) {
           return (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+        }
+        if (process.platform !== "linux") {
+          return true;
+        }
+        try {
+          for (const entry of readdirSync("/proc")) {
+            if (!/^\d+$/.test(entry)) continue;
+            try {
+              const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+              const closeParen = stat.lastIndexOf(")");
+              if (closeParen === -1) continue;
+              const fields = stat.slice(closeParen + 2).split(" ");
+              const state = fields[0];
+              const pgrp = Number.parseInt(fields[2] ?? "", 10);
+              if (pgrp === targetPgid && state !== "Z" && state !== "X") {
+                return true;
+              }
+            } catch {
+              // Process exited while scanning /proc.
+            }
+          }
+          return false;
+        } catch {
+          return true;
         }
       };
 
@@ -1083,7 +1106,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
         expect(pidAlive(parentProc.pid!)).toBe(true);
         expect(pidAlive(wrapperPid)).toBe(true);
         expect(pidAlive(childPid)).toBe(true);
-        expect(groupAlive(pgid)).toBe(true);
+        expect(groupHasLiveMembers(pgid)).toBe(true);
 
         // Abruptly kill the parent process with SIGKILL (no JS cleanup or close() can run).
         const parentExited = new Promise<void>((resolveExit) => {
@@ -1097,10 +1120,11 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
         await parentExited;
 
         // The supervisor must observe parent-control pipe EOF concurrently while the tunnel is
-        // still running and terminate the entire owned process group promptly (no orphan helpers).
+        // still running and terminate the entire owned process group promptly (no live members
+        // remain; zombies left by a non-reaping container PID 1 do not count as live).
         expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
         expect(await waitFor(() => !pidAlive(wrapperPid), 3000)).toBe(true);
-        expect(await waitFor(() => !groupAlive(pgid), 3000)).toBe(true);
+        expect(await waitFor(() => !groupHasLiveMembers(pgid), 3000)).toBe(true);
         expect(pidAlive(pgid)).toBe(false);
       } finally {
         if (parentProc?.pid && pidAlive(parentProc.pid)) {
@@ -1124,7 +1148,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
             // ignore
           }
         }
-        if (pgid && groupAlive(pgid)) {
+        if (pgid && groupHasLiveMembers(pgid)) {
           try {
             process.kill(-pgid, "SIGKILL");
           } catch {
@@ -1132,6 +1156,146 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
           }
         }
         rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  posixTest(
+    "POSIX orderly close() reaps EOF watcher and inner command cleanly with no orphan zombie in PGID even under a non-reaping subreaper",
+    async () => {
+      const commandModulePath = resolve(import.meta.dir, "../src/transport/command.ts");
+
+      if (process.platform === "linux") {
+        // Run inside a dedicated Linux child with PR_SET_CHILD_SUBREAPER enabled (acting as a
+        // non-reaping PID 1) so any un-reaped orphan watcher/command zombie would remain in the
+        // PGID and cause process.kill(-pgid, 0) to keep succeeding and close() to fail.
+        const workerScript = `
+          const { CommandTunnelAdapter } = await import(process.argv[1]);
+          const { readFileSync, mkdtempSync, rmSync } = await import("node:fs");
+          const { tmpdir } = await import("node:os");
+          const { join } = await import("node:path");
+          const dir = mkdtempSync(join(tmpdir(), "peekfeed-subreaper-orderly-"));
+          try {
+            const scenarios = [
+              {
+                name: "cooperative",
+                cmd: (pgidFile) => "ps -o pgid= -p $$ > '" + pgidFile + "'; echo https://orderly-coop.example.test; exec sleep 30",
+                delayBeforeCloseMs: 0,
+              },
+              {
+                name: "stubborn-sigterm",
+                cmd: (pgidFile) => "trap '' TERM; ps -o pgid= -p $$ > '" + pgidFile + "'; echo https://orderly-stubborn.example.test; exec sleep 30",
+                delayBeforeCloseMs: 0,
+              },
+              {
+                name: "early-exit",
+                cmd: (pgidFile) => "ps -o pgid= -p $$ > '" + pgidFile + "'; echo https://orderly-early.example.test",
+                delayBeforeCloseMs: 100,
+              },
+            ];
+            for (const s of scenarios) {
+              const pgidFile = join(dir, s.name + ".pgid");
+              const adapter = new CommandTunnelAdapter({
+                commandTemplate: s.cmd(pgidFile),
+                startupTimeoutMs: 5000,
+                termGraceMs: 150,
+                killWaitMs: 300,
+              });
+              const handle = await adapter.start({ localPort: 4173, streamId: "s-" + s.name });
+              const pgid = Number.parseInt(readFileSync(pgidFile, "utf8").trim(), 10);
+              if (!Number.isInteger(pgid) || pgid <= 0) {
+                throw new Error("Invalid pgid for " + s.name);
+              }
+              if (s.delayBeforeCloseMs > 0) {
+                await new Promise((r) => setTimeout(r, s.delayBeforeCloseMs));
+              }
+              await handle.close();
+              let esrch = false;
+              try {
+                process.kill(-pgid, 0);
+              } catch (err) {
+                esrch = err?.code === "ESRCH";
+              }
+              if (!esrch) {
+                throw new Error("PGID " + pgid + " still present (orphan zombie) after close() for " + s.name);
+              }
+              process.stdout.write("OK:" + s.name + "\\n");
+            }
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        `;
+
+        const subreaperScript = `
+          const { dlopen, FFIType } = await import("bun:ffi");
+          const { spawn } = await import("node:child_process");
+          const PR_SET_CHILD_SUBREAPER = 36;
+          let prctlOk = false;
+          for (const lib of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"]) {
+            try {
+              const libc = dlopen(lib, {
+                prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+              });
+              if (libc.symbols.prctl(PR_SET_CHILD_SUBREAPER, 1n, 0n, 0n, 0n) === 0) {
+                prctlOk = true;
+                break;
+              }
+            } catch {}
+          }
+          if (!prctlOk) {
+            process.stderr.write("PR_SET_CHILD_SUBREAPER unavailable\\n");
+            process.exit(2);
+          }
+          // Deliberately do NOT reap reparented orphans while the child worker runs!
+          const child = spawn(process.execPath, ["--no-env-file", "-e", process.argv[1], process.argv[2]], {
+            stdio: ["ignore", "inherit", "inherit"],
+          });
+          const code = await new Promise((resolveCode) => {
+            child.once("exit", (c, sig) => resolveCode(c ?? (sig ? 1 : 0)));
+          });
+          process.exit(code);
+        `;
+
+        const subreaper = nodeSpawn(
+          process.execPath,
+          ["--no-env-file", "-e", subreaperScript, workerScript, commandModulePath],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let out = "";
+        let err = "";
+        subreaper.stdout?.on("data", (c: Buffer | string) => {
+          out += typeof c === "string" ? c : c.toString("utf8");
+        });
+        subreaper.stderr?.on("data", (c: Buffer | string) => {
+          err += typeof c === "string" ? c : c.toString("utf8");
+        });
+        const exitCode = await new Promise<number | null>((resolveExit) => {
+          subreaper.once("exit", (code) => resolveExit(code));
+        });
+        expect(err).toBe("");
+        expect(exitCode).toBe(0);
+        expect(out).toContain("OK:cooperative");
+        expect(out).toContain("OK:stubborn-sigterm");
+        expect(out).toContain("OK:early-exit");
+      } else {
+        // Non-Linux POSIX fallback: verify cooperative orderly close() leaves ESRCH on PGID.
+        const dir = mkdtempSync(join(tmpdir(), "peekfeed-orderly-posix-"));
+        const pgidFile = join(dir, "pgid.txt");
+        try {
+          const adapter = new CommandTunnelAdapter({
+            commandTemplate: `ps -o pgid= -p $$ > '${pgidFile}'; echo https://orderly-posix.example.test; exec sleep 30`,
+            startupTimeoutMs: 5000,
+            termGraceMs: 200,
+            killWaitMs: 300,
+          });
+          const handle = await adapter.start({ localPort: 4173, streamId: "s-orderly-posix" });
+          const pgid = readPid(pgidFile);
+          expect(pgid).toBeGreaterThan(0);
+          await handle.close();
+          expect(signalGroup(pgid, 0)).toBe(false);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     },
   );
@@ -2667,28 +2831,128 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
     expect(loopIdx).toBeGreaterThan(startReaderIdx);
   });
 
-  test.skipIf(process.platform !== "win32")(
-    "PR #28 Astra Finding 3 (win32): Windows Job Object supervisor reports an immediately exiting child without timing out while stdin remains open",
-    async () => {
+  test("PR #28 Astra Finding 3: Windows Job Object supervisor preserves unsigned uint32 high-bit exit codes (e.g. 0xC0000005) without signed [int] overflow", async () => {
+    // 1. Static script checks: $childCode stays [uint32] throughout and never narrows to signed [int].
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).not.toMatch(/\$childCode\s*=\s*\[int\]/);
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("$childCode = [uint32]0");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("$childCode = [uint32]$code");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("Write-SupervisorStatus ('CHILD_EXITED:' + $childCode)");
+
+    const highBitExitCode = 0xc0000005; // 3221225477 (STATUS_ACCESS_VIOLATION)
+
+    // 2. Synthetic startup exit with unsigned high-bit exit code 0xC0000005 (3221225477):
+    //    reports exact unsigned code without misclassifying as unconfirmed_active/orphan.
+    {
+      const fake = createFakePosixChild(6510, false);
+      let capturedToken = "";
       const adapter = new CommandTunnelAdapter({
-        commandTemplate: "exit /b 7",
-        startupTimeoutMs: 12_000,
-        killWaitMs: 500,
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: true,
+        useWindowsJobSupervisor: true,
+        killWaitMs: 25,
+        spawnImpl: ((_cmd: string, _args?: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          capturedToken = opts?.env?.PEEKFEED_SUPERVISOR_TOKEN ?? "";
+          queueMicrotask(() => {
+            fake.stderr.write("synthetic access violation\n");
+            fake.stderr.write(`__PEEKFEED_WIN_SUPERVISOR__:${capturedToken}:CHILD_EXITED:${highBitExitCode}\n`);
+            fake.stderr.end();
+            fake.markExited(0, null);
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
       });
 
-      const startedAt = Date.now();
-      let caught: Error | undefined;
+      let caught: TransportErrorWithPendingHandle | undefined;
       try {
-        await adapter.start({ localPort: 4173, streamId: "s-win-early-exit-open-stdin" });
+        await adapter.start({ localPort: 4173, streamId: "s-win-highbit-startup" });
       } catch (err) {
-        caught = err as Error;
+        caught = err as TransportErrorWithPendingHandle;
       }
-      const elapsedMs = Date.now() - startedAt;
 
       expect(caught).toBeInstanceOf(Error);
-      expect(caught!.message).toContain("Tunnel command exited early (code=7)");
-      expect(caught!.message).not.toMatch(/timed out/i);
-      expect(elapsedMs).toBeLessThan(10_000);
+      expect(caught!.message).toContain(`Tunnel command exited early (code=${highBitExitCode})`);
+      expect(caught!.message).not.toMatch(/active tunnel processes|unassigned child process/i);
+      expect(caught!.message).not.toContain(capturedToken);
+      expect(caught!.pendingHandle).toBeUndefined();
+    }
+
+    // 3. Synthetic post-startup exit with unsigned high-bit exit code 0xC0000005 (3221225477):
+    //    handle.close() resolves cleanly without misclassifying cleanup failure.
+    {
+      const fake = createFakePosixChild(6511, false);
+      let capturedToken = "";
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: true,
+        useWindowsJobSupervisor: true,
+        killWaitMs: 25,
+        spawnImpl: ((_cmd: string, _args?: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          capturedToken = opts?.env?.PEEKFEED_SUPERVISOR_TOKEN ?? "";
+          queueMicrotask(() => {
+            fake.stderr.write("https://win-highbit.example.test/share\n");
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-win-highbit-running" });
+      expect(handle.publicUrl).toBe("https://win-highbit.example.test/share");
+      fake.stderr.write(`__PEEKFEED_WIN_SUPERVISOR__:${capturedToken}:CHILD_EXITED:${highBitExitCode}\n`);
+      fake.stderr.end();
+      fake.markExited(0, null);
+      await expect(handle.close()).resolves.toBeUndefined();
+    }
+  });
+
+  test.skipIf(process.platform !== "win32")(
+    "PR #28 Astra Finding 3 (win32): Windows Job Object supervisor reports an immediately exiting child (including high-bit 0xC0000005) without timing out or overflowing while stdin remains open",
+    async () => {
+      // 1. Standard low exit code (7)
+      {
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: "exit /b 7",
+          startupTimeoutMs: 12_000,
+          killWaitMs: 500,
+        });
+
+        const startedAt = Date.now();
+        let caught: Error | undefined;
+        try {
+          await adapter.start({ localPort: 4173, streamId: "s-win-early-exit-open-stdin" });
+        } catch (err) {
+          caught = err as Error;
+        }
+        const elapsedMs = Date.now() - startedAt;
+
+        expect(caught).toBeInstanceOf(Error);
+        expect(caught!.message).toContain("Tunnel command exited early (code=7)");
+        expect(caught!.message).not.toMatch(/timed out/i);
+        expect(elapsedMs).toBeLessThan(10_000);
+      }
+
+      // 2. High-bit unsigned exit code 0xC0000005 (3221225477, signed -1073741819 in cmd.exe)
+      {
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: "exit /b -1073741819",
+          startupTimeoutMs: 12_000,
+          killWaitMs: 500,
+        });
+
+        const startedAt = Date.now();
+        let caught: TransportErrorWithPendingHandle | undefined;
+        try {
+          await adapter.start({ localPort: 4173, streamId: "s-win-highbit-exit-open-stdin" });
+        } catch (err) {
+          caught = err as TransportErrorWithPendingHandle;
+        }
+        const elapsedMs = Date.now() - startedAt;
+
+        expect(caught).toBeInstanceOf(Error);
+        expect(caught!.message).toContain("Tunnel command exited early (code=3221225477)");
+        expect(caught!.message).not.toMatch(/timed out|active tunnel processes|unassigned child process/i);
+        expect(caught!.pendingHandle).toBeUndefined();
+        expect(elapsedMs).toBeLessThan(10_000);
+      }
     },
   );
 });

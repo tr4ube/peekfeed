@@ -1810,8 +1810,11 @@ const PINNED_IDLE_GRACE_MS = 50;
  * - If the parent dies unexpectedly (`SIGKILL` / crash) while the tunnel is running, fd 0 hits
  *   EOF immediately and the watcher terminates the owned process group (`SIGTERM`, brief grace,
  *   then `SIGKILL` to `0`) so the tunnel cannot stay public and no orphan helpers remain.
- * - While the parent stays alive, the supervisor reports the inner shell's exit code on fd 3 and
- *   waits on the watcher so the PGID stays pinned until teardown sends `SIGKILL` to `-pgid`.
+ * - Once the inner command exits (or `SIGUSR1` asks the supervisor to `SIGKILL` a stubborn inner
+ *   command), the supervisor immediately kills and reaps its watcher child BEFORE reporting the
+ *   exit code on fd 3 and closing fd 3, then blocks directly on fd 5 with zero child processes.
+ *   That guarantees orderly `close()` never leaves an un-reaped watcher zombie in the PGID under
+ *   a non-reaping PID 1 while still keeping PGID pinned (and watching parent EOF) until teardown.
  */
 const POSIX_SUPERVISOR_SCRIPT = [
   'trap ":" TERM',
@@ -1826,12 +1829,19 @@ const POSIX_SUPERVISOR_SCRIPT = [
   "  kill -KILL 0 2>/dev/null || true",
   ") <&5 3>&- 5<&- &",
   "watcher_pid=$!",
-  "exec 5<&-",
+  'trap \'kill -KILL "$cmd_pid" 2>/dev/null || true\' USR1',
   'wait "$cmd_pid"',
   "code=$?",
+  'trap "" USR1',
+  'wait "$cmd_pid" 2>/dev/null || true',
+  'kill -KILL "$watcher_pid" 2>/dev/null || true',
+  'wait "$watcher_pid" 2>/dev/null || true',
   'printf "%s\\n" "$code" >&3 2>/dev/null || true',
   "exec 3>&-",
-  'wait "$watcher_pid" 2>/dev/null || true',
+  "while IFS= read -r _ <&5; do :; done",
+  "kill -TERM 0 2>/dev/null || true",
+  "sleep 0.2 2>/dev/null || sleep 1 2>/dev/null || true",
+  "kill -KILL 0 2>/dev/null || true",
   'exit "$code"',
 ].join("\n");
 
@@ -2101,7 +2111,7 @@ if ([PeekfeedWinJob]::ResumeThread($pi.hThread) -eq [uint32]::MaxValue) {
 
 [PeekfeedWinJob]::StartStdinReader()
 $childExited = $false
-$childCode = 0
+$childCode = [uint32]0
 
 while ($true) {
   $shouldTerminate = $false
@@ -2141,7 +2151,7 @@ while ($true) {
     if ($wait -eq 0) {
       $code = [uint32]0
       [PeekfeedWinJob]::GetExitCodeProcess($pi.hProcess, [ref]$code) | Out-Null
-      $childCode = [int]$code
+      $childCode = [uint32]$code
       $childExited = $true
     }
   } else {
@@ -2770,9 +2780,9 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       });
     }
 
-    const waitForConditionOrExit = (
+    const waitForConditionsOrExit = (
       isDone: () => boolean,
-      waiters: Set<() => void>,
+      waiterSets: ReadonlyArray<Set<() => void>>,
       timeoutMs: number,
     ): Promise<void> =>
       new Promise((resolveDone) => {
@@ -2780,15 +2790,28 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           resolveDone();
           return;
         }
-        const done = () => {
+        const cleanup = () => {
           clearTimeout(timer);
-          waiters.delete(done);
-          child.off?.("exit", done);
+          for (const waiters of waiterSets) {
+            waiters.delete(check);
+          }
+          child.off?.("exit", onExit);
+        };
+        const onExit = () => {
+          cleanup();
           resolveDone();
         };
-        const timer = setTimeout(done, timeoutMs);
-        waiters.add(done);
-        child.once("exit", done);
+        const check = () => {
+          if (isDone() || child.exitCode !== null || child.signalCode) {
+            cleanup();
+            resolveDone();
+          }
+        };
+        const timer = setTimeout(onExit, timeoutMs);
+        for (const waiters of waiterSets) {
+          waiters.add(check);
+        }
+        child.once("exit", onExit);
       });
 
     const effectiveTerminateImpl =
@@ -2811,14 +2834,36 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           termGraceMs: this.options.termGraceMs,
           killWaitMs: this.options.killWaitMs,
           pinnedPosixSupervisor: true,
-          waitForDescendantsGone: (graceMs: number) => {
-            if (!pipeAlreadyClosed) {
-              return waitForConditionOrExit(() => descendantPipeClosed, descendantPipeWaiters, graceMs);
+          waitForDescendantsGone: async (graceMs: number) => {
+            if (!pipeAlreadyClosed || !innerAlreadyExited) {
+              await waitForConditionsOrExit(
+                () => descendantPipeClosed && innerExited,
+                [descendantPipeWaiters, innerExitWaiters],
+                graceMs,
+              );
+            } else {
+              await waitForExit(targetChild, Math.min(PINNED_IDLE_GRACE_MS, graceMs));
             }
-            if (!innerAlreadyExited) {
-              return waitForConditionOrExit(() => innerExited, innerExitWaiters, graceMs);
+            if (
+              !innerExited &&
+              targetChild.pid !== undefined &&
+              targetChild.exitCode === null &&
+              !targetChild.signalCode
+            ) {
+              // Inner shell ignored SIGTERM; ask the supervisor to SIGKILL and reap its direct
+              // children (inner shell + EOF watcher) before terminate() kills the supervisor so
+              // no un-reaped watcher/shell zombies linger under a non-reaping PID 1.
+              try {
+                killFn(targetChild.pid, "SIGUSR1");
+              } catch {
+                // Best-effort pre-reap; authoritative SIGKILL -pgid runs next in terminate().
+              }
+              await waitForConditionsOrExit(
+                () => innerExited,
+                [innerExitWaiters],
+                Math.min(this.options.killWaitMs ?? KILL_WAIT_MS, 250),
+              );
             }
-            return waitForExit(targetChild, Math.min(PINNED_IDLE_GRACE_MS, graceMs));
           },
         });
       });
