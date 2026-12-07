@@ -76,7 +76,7 @@ class RedactionAccumulator {
 
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const FALLBACK_MIME_TYPE = "application/octet-stream";
-const GENERATED_ID_SUFFIX_RE = /^(.*-id)(_*[0-9a-f]{8})$/;
+const GENERATED_ID_SUFFIX_RE = /(-id)(_*[0-9a-f]{8})$/;
 const RFC6838_MIME_RE =
   /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}$/;
 const STANDARD_MIME_TOP_LEVEL_TYPES = new Set([

@@ -5877,4 +5877,489 @@ describe("Astra security & correctness regression hardening", () => {
       ),
     ).toEqual({ status: "dropped", reason: "blocked_path" });
   });
+
+  test("38. multiline child IDs are bijectively escaped and cannot bypass subagent track isolation", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/work/demo-repo" });
+    const collapsedDisclosure = { ...DEFAULT_DISCLOSURE_CONFIG, includeSubagentLogs: false };
+
+    const multilineCases = [
+      {
+        label: "LF + API key",
+        rawChildA: "track-a\nsk-proj-syntheticMultilineKey1234567890",
+        expectedPattern: /^track-a\n\[REDACTED:API_KEY\]-id[0-9a-f]{8}$/,
+      },
+      {
+        label: "CRLF + email",
+        rawChildA: "track-b\r\nalice@example.test",
+        expectedPattern: /^track-b\r\n\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/,
+      },
+      {
+        label: "Unicode LS + API key",
+        rawChildA: "track-c\u2028sk-proj-syntheticUnicodeKey1234567890",
+        expectedPattern: /^track-c\u2028\[REDACTED:API_KEY\]-id[0-9a-f]{8}$/,
+      },
+    ];
+
+    for (const tc of multilineCases) {
+      const initialA = pipeline.project(
+        {
+          id: `ml-a-${tc.label}`,
+          ts: 100,
+          kind: "subagent_event",
+          parentEventId: "ml-parent",
+          childId: tc.rawChildA,
+          title: "Multiline Child A",
+          status: "running",
+        },
+        1,
+        collapsedDisclosure,
+      );
+      expect(initialA.status).toBe("emitted");
+      if (initialA.status !== "emitted" || initialA.event.kind !== "subagent_summary") {
+        throw new Error("Expected emitted subagent_summary for multiline child A");
+      }
+      const projectedA = initialA.event.payload.childId;
+      expect(projectedA).toMatch(tc.expectedPattern);
+
+      // Child B's literal raw ID equals Child A's multiline projected ID.
+      const rawChildB = projectedA;
+      const initialB = pipeline.project(
+        {
+          id: `ml-b-${tc.label}`,
+          ts: 101,
+          kind: "subagent_event",
+          parentEventId: "ml-parent",
+          childId: rawChildB,
+          title: "Multiline Child B",
+          status: "running",
+        },
+        2,
+        collapsedDisclosure,
+      );
+      expect(initialB.status).toBe("emitted");
+      if (initialB.status !== "emitted" || initialB.event.kind !== "subagent_summary") {
+        throw new Error("Expected emitted subagent_summary for multiline child B");
+      }
+      const projectedB = initialB.event.payload.childId;
+
+      // Child C's literal raw ID equals Child B's escaped projected ID.
+      const rawChildC = projectedB;
+      const initialC = pipeline.project(
+        {
+          id: `ml-c-${tc.label}`,
+          ts: 102,
+          kind: "subagent_event",
+          parentEventId: "ml-parent",
+          childId: rawChildC,
+          title: "Multiline Child C",
+          status: "running",
+        },
+        3,
+        collapsedDisclosure,
+      );
+      expect(initialC.status).toBe("emitted");
+      if (initialC.status !== "emitted" || initialC.event.kind !== "subagent_summary") {
+        throw new Error("Expected emitted subagent_summary for multiline child C");
+      }
+      const projectedC = initialC.event.payload.childId;
+
+      expect(projectedB).not.toBe(projectedA);
+      expect(projectedC).not.toBe(projectedA);
+      expect(projectedC).not.toBe(projectedB);
+      expect(projectedB).toMatch(/-id_[0-9a-f]{8}$/);
+      expect(projectedC).toMatch(/-id__[0-9a-f]{8}$/);
+
+      // Expanding Child A must expose ONLY Child A's transcript/tool log, never Child B's or Child C's.
+      const expandedOnlyA = new Set([projectedA]);
+      const checkIsolated = (rawId: string, marker: string) => {
+        const res = pipeline.project(
+          {
+            id: `ml-done-${tc.label}-${marker}`,
+            ts: 200,
+            kind: "subagent_event",
+            parentEventId: "ml-parent",
+            childId: rawId,
+            title: marker,
+            status: "done",
+            rawTranscript: `TRANSCRIPT_${marker}`,
+            rawToolLog: `TOOLLOG_${marker}`,
+          },
+          10,
+          collapsedDisclosure,
+          { expandedSubagentIds: expandedOnlyA },
+        );
+        if (res.status !== "emitted" || res.event.kind !== "subagent_summary") {
+          throw new Error("Expected emitted subagent_summary");
+        }
+        return res.event.payload;
+      };
+
+      const aDone = checkIsolated(tc.rawChildA, "A");
+      const bDone = checkIsolated(rawChildB, "B");
+      const cDone = checkIsolated(rawChildC, "C");
+      expect(aDone.logsHidden).toBe(false);
+      expect(aDone.transcript).toBe("TRANSCRIPT_A");
+      expect(aDone.toolLog).toBe("TOOLLOG_A");
+      expect(bDone.logsHidden).toBe(true);
+      expect(bDone.transcript).toBeUndefined();
+      expect(bDone.toolLog).toBeUndefined();
+      expect(cDone.logsHidden).toBe(true);
+      expect(cDone.transcript).toBeUndefined();
+      expect(cDone.toolLog).toBeUndefined();
+    }
+
+    // End-to-end SharedStreamSession check with multiline child A (line break + secret) and colliding child B.
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "multiline-subagent-isolation" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { redactPii: true, includeSubagentLogs: false },
+      clock: () => 1_000,
+    });
+    const rawA = "worker-alpha\nsk-proj-syntheticSessionSecret1234567890";
+    const startA = session.ingest({
+      id: "ml-sess-a-1",
+      ts: 1_000,
+      kind: "subagent_event",
+      parentEventId: "ml-sess-parent",
+      childId: rawA,
+      title: "Alpha",
+      status: "running",
+    });
+    if (startA.status !== "emitted" || startA.event.kind !== "subagent_summary") {
+      throw new Error("Expected emitted multiline child A");
+    }
+    const projA = startA.event.payload.childId;
+    expect(projA).toMatch(/^worker-alpha\n\[REDACTED:API_KEY\]-id[0-9a-f]{8}$/);
+
+    const startB = session.ingest({
+      id: "ml-sess-b-1",
+      ts: 1_010,
+      kind: "subagent_event",
+      parentEventId: "ml-sess-parent",
+      childId: projA, // literally equals Child A's multiline projected ID
+      title: "Beta",
+      status: "running",
+    });
+    if (startB.status !== "emitted" || startB.event.kind !== "subagent_summary") {
+      throw new Error("Expected emitted multiline child B");
+    }
+    const projB = startB.event.payload.childId;
+    expect(projB).not.toBe(projA);
+    expect(projB).toMatch(/-id_[0-9a-f]{8}$/);
+
+    session.expandSubagent(projA);
+    const doneA = session.ingest({
+      id: "ml-sess-a-2",
+      ts: 1_020,
+      kind: "subagent_event",
+      parentEventId: "ml-sess-parent",
+      childId: rawA,
+      title: "Alpha",
+      status: "done",
+      rawTranscript: "ALPHA_TRANSCRIPT_VISIBLE",
+      rawToolLog: "ALPHA_TOOLLOG_VISIBLE",
+    });
+    const doneB = session.ingest({
+      id: "ml-sess-b-2",
+      ts: 1_030,
+      kind: "subagent_event",
+      parentEventId: "ml-sess-parent",
+      childId: projA,
+      title: "Beta",
+      status: "done",
+      rawTranscript: "BETA_TRANSCRIPT_MUST_STAY_HIDDEN",
+      rawToolLog: "BETA_TOOLLOG_MUST_STAY_HIDDEN",
+    });
+    if (
+      doneA.status !== "emitted" ||
+      doneA.event.kind !== "subagent_summary" ||
+      doneB.status !== "emitted" ||
+      doneB.event.kind !== "subagent_summary"
+    ) {
+      throw new Error("Expected emitted done events");
+    }
+    expect(doneA.event.payload.logsHidden).toBe(false);
+    expect(doneA.event.payload.transcript).toBe("ALPHA_TRANSCRIPT_VISIBLE");
+    expect(doneA.event.payload.toolLog).toBe("ALPHA_TOOLLOG_VISIBLE");
+    expect(doneB.event.payload.logsHidden).toBe(true);
+    expect(doneB.event.payload.transcript).toBeUndefined();
+    expect(doneB.event.payload.toolLog).toBeUndefined();
+    expect(session.getHostPreviewStatus().subagents).toHaveLength(2);
+    expect(session.getHostPreviewStatus().subagents.map((s) => s.childId)).toEqual([projA, projB]);
+  });
+
+  test("39. repeated PII off/on disclosure cycles keep overlapping raw and escaped projected event, speaker, and subagent IDs distinct", () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "rescrub-double-lookup-regression" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { redactPii: false, includeSubagentLogs: false },
+      clock: () => 2_000,
+    });
+
+    // Event A has raw ID ending in `-id<8-hex>`, so projection escapes it to `-id_<8-hex>`.
+    // Event B's raw ID literally equals Event A's escaped projected ID (`-id_<8-hex>`),
+    // so Event B projects to `-id__<8-hex>`.
+    const rawEventA = "evt-overlap-id12345678";
+    const expectedProjA = "evt-overlap-id_12345678";
+    const rawEventB = expectedProjA;
+    const expectedProjB = "evt-overlap-id__12345678";
+
+    const rawSpeakerA = "spk-overlap-id87654321";
+    const expectedSpeakerProjA = "spk-overlap-id_87654321";
+    const rawSpeakerB = expectedSpeakerProjA;
+    const expectedSpeakerProjB = "spk-overlap-id__87654321";
+
+    const rawSubA = "sub-overlap-idaabbccdd";
+    const expectedSubProjA = "sub-overlap-id_aabbccdd";
+    const rawSubB = expectedSubProjA;
+    const expectedSubProjB = "sub-overlap-id__aabbccdd";
+
+    const resA = session.ingest({
+      id: rawEventA,
+      ts: 2_001,
+      kind: "message",
+      role: "assistant",
+      speaker: { name: "agent-a", kind: "agent", id: rawSpeakerA },
+      text: "Parent event A",
+    });
+    const resB = session.ingest({
+      id: rawEventB,
+      ts: 2_002,
+      kind: "message",
+      role: "assistant",
+      speaker: { name: "agent-b", kind: "agent", id: rawSpeakerB },
+      text: "Parent event B",
+    });
+    const resSubA = session.ingest({
+      id: "evt-sub-child-a",
+      ts: 2_003,
+      kind: "subagent_event",
+      parentEventId: rawEventA,
+      childId: rawSubA,
+      title: "Subagent for A",
+      status: "running",
+    });
+    const resSubB = session.ingest({
+      id: "evt-sub-child-b",
+      ts: 2_004,
+      kind: "subagent_event",
+      parentEventId: rawEventB,
+      childId: rawSubB,
+      title: "Subagent for B",
+      status: "running",
+    });
+
+    expect(resA.status).toBe("emitted");
+    expect(resB.status).toBe("emitted");
+    expect(resSubA.status).toBe("emitted");
+    expect(resSubB.status).toBe("emitted");
+
+    const assertStateIntact = (stage: string) => {
+      const events = session.getHostPreviewEvents();
+      expect(events, stage).toHaveLength(4);
+      const [evA, evB, evSubA, evSubB] = events;
+      expect(evA!.id, `${stage}: evA.id`).toBe(expectedProjA);
+      expect(evB!.id, `${stage}: evB.id`).toBe(expectedProjB);
+      expect(evA!.id, `${stage}: evA !== evB`).not.toBe(evB!.id);
+
+      if (evA!.kind !== "chat" || evB!.kind !== "chat") {
+        throw new Error(`Expected chat events at ${stage}`);
+      }
+      expect(evA.payload.speaker.id, `${stage}: speakerA`).toBe(expectedSpeakerProjA);
+      expect(evB.payload.speaker.id, `${stage}: speakerB`).toBe(expectedSpeakerProjB);
+
+      if (evSubA!.kind !== "subagent_summary" || evSubB!.kind !== "subagent_summary") {
+        throw new Error(`Expected subagent_summary events at ${stage}`);
+      }
+      expect(evSubA.payload.parentEventId, `${stage}: subA.parentEventId`).toBe(expectedProjA);
+      expect(evSubB.payload.parentEventId, `${stage}: subB.parentEventId`).toBe(expectedProjB);
+      expect(evSubA.payload.childId, `${stage}: subA.childId`).toBe(expectedSubProjA);
+      expect(evSubB.payload.childId, `${stage}: subB.childId`).toBe(expectedSubProjB);
+
+      const tracks = session.getHostPreviewStatus().subagents;
+      expect(tracks, `${stage}: subagent track count`).toHaveLength(2);
+      expect(tracks[0]!.childId, `${stage}: track[0].childId`).toBe(expectedSubProjA);
+      expect(tracks[0]!.parentEventId, `${stage}: track[0].parentEventId`).toBe(expectedProjA);
+      expect(tracks[1]!.childId, `${stage}: track[1].childId`).toBe(expectedSubProjB);
+      expect(tracks[1]!.parentEventId, `${stage}: track[1].parentEventId`).toBe(expectedProjB);
+    };
+
+    assertStateIntact("initial redactPii=false");
+
+    // Cycle 1: off -> on -> off
+    session.setDisclosure({ redactPii: true });
+    assertStateIntact("cycle 1 redactPii=true");
+    session.setDisclosure({ redactPii: false });
+    assertStateIntact("cycle 1 redactPii=false");
+
+    // Cycle 2: off -> on -> off -> on (previously merged Event B into Event A on second rescrub)
+    session.setDisclosure({ redactPii: true });
+    assertStateIntact("cycle 2 redactPii=true");
+    session.setDisclosure({ redactPii: false });
+    assertStateIntact("cycle 2 redactPii=false");
+    session.setDisclosure({ redactPii: true });
+    assertStateIntact("cycle 3 redactPii=true");
+  });
+
+  test("40. generic JSONL history with omitted ts is admitted under --share-all / mode: all & last_n, rejected under from_now/time_window, while malformed ts and HTTP missing ts stay rejected", async () => {
+    const fixedNow = 1_700_000_000_000;
+    const dir = createFixtureDir();
+    const jsonlPath = join(dir, "generic-history-omitted-ts.jsonl");
+    writeFileSync(
+      jsonlPath,
+      [
+        JSON.stringify({ id: "hist-omitted-1", kind: "goal_update", goal: "Ship omitted-ts support" }),
+        JSON.stringify({ id: "hist-omitted-2", kind: "message", role: "assistant", text: "Omitted ts history note" }),
+        JSON.stringify({ id: "hist-valid", ts: fixedNow - 5_000, kind: "file_change", filePath: "src/app.ts", changeType: "modify" }),
+        JSON.stringify({ id: "hist-bad-null", ts: null, kind: "message", role: "assistant", text: "Null ts must drop" }),
+        JSON.stringify({ id: "hist-bad-str", ts: "bad", kind: "message", role: "assistant", text: "String ts must drop" }),
+        JSON.stringify({ id: "hist-bad-spoof", ts: "bad", tsOmitted: true, kind: "message", role: "assistant", text: "Spoofed tsOmitted must drop" }),
+        JSON.stringify({ id: "hist-bad-oor", ts: 1e20, tsOmitted: true, kind: "message", role: "assistant", text: "Out-of-range ts must drop" }),
+        JSON.stringify({ id: "hist-fresh", ts: fixedNow + 500, kind: "message", role: "assistant", text: "Fresh event" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const adapter = new GenericJsonlAdapter({ filePath: jsonlPath });
+    const [desc] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(desc!);
+    expect(history).toHaveLength(8);
+    expect(Number.isNaN(history[0]!.ts)).toBe(true);
+    expect(history[0]!.tsOmitted).toBe(true);
+    expect(Number.isNaN(history[1]!.ts)).toBe(true);
+    expect(history[1]!.tsOmitted).toBe(true);
+    expect(history[2]!.ts).toBe(fixedNow - 5_000);
+    expect(history[2]!.tsOmitted).toBeUndefined();
+    // Explicitly invalid ts lines (including spoofed tsOmitted: true in JSON) must NOT carry tsOmitted.
+    for (const badEv of [history[3]!, history[4]!, history[5]!, history[6]!]) {
+      expect(Number.isNaN(badEv.ts)).toBe(true);
+      expect(badEv.tsOmitted).toBeUndefined();
+    }
+
+    // 1. Under --share-all (`mode: "all"`), omitted-ts history records are admitted with finite display ts,
+    // while explicitly malformed ts records are rejected with `invalid_timestamp`.
+    const allSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "generic-share-all" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => fixedNow,
+    });
+    const allResults = history.map((ev) => allSession.ingest(ev));
+    expect(allResults[0]!.status).toBe("emitted");
+    expect(allResults[1]!.status).toBe("emitted");
+    expect(allResults[2]!.status).toBe("emitted");
+    expect(allResults[3]).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(allResults[4]).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(allResults[5]).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(allResults[6]).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(allResults[7]!.status).toBe("emitted");
+
+    const admittedAll = allSession.getHostPreviewEvents();
+    expect(admittedAll.map((e) => e.id)).toEqual([
+      "hist-omitted-1",
+      "hist-omitted-2",
+      "hist-valid",
+      "hist-fresh",
+    ]);
+    for (const ev of admittedAll) {
+      expect(Number.isFinite(ev.ts)).toBe(true);
+      expect("tsOmitted" in ev).toBe(false);
+    }
+    expect(admittedAll[0]!.ts).toBe(fixedNow);
+    expect(admittedAll[1]!.ts).toBe(fixedNow);
+    const md = allSession.renderMarkdownContext();
+    expect(md).toContain("Ship omitted-ts support");
+    expect(md).toContain("Omitted ts history note");
+    expect(md).not.toContain("[unknown]");
+    expect(md).not.toContain("must drop");
+
+    // previewEvent under mode: "all" also assigns a finite display ts for omitted-ts records.
+    const previewOmitted = allSession.previewEvent(history[0]!);
+    expect(previewOmitted.status).toBe("emitted");
+    if (previewOmitted.status !== "emitted") throw new Error("Expected emitted preview");
+    expect(previewOmitted.event.ts).toBe(fixedNow);
+
+    // 2. Under `mode: "last_n"`, omitted-ts history records are admitted with finite display ts.
+    const lastNSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "generic-last-n" },
+      scope: { kind: "session", cutoff: { mode: "last_n", count: 2 } },
+      clock: () => fixedNow,
+    });
+    lastNSession.ingestBatch([history[0]!, history[1]!]);
+    const admittedLastN = lastNSession.getHostPreviewEvents();
+    expect(admittedLastN.map((e) => e.id)).toEqual(["hist-omitted-1", "hist-omitted-2"]);
+    expect(admittedLastN.every((e) => e.ts === fixedNow)).toBe(true);
+
+    // 3. Under `mode: "from_now"` and `mode: "time_window"`, omitted-ts history records MUST be rejected.
+    for (const timeScope of [
+      { kind: "session" as const, cutoff: { mode: "from_now" as const, sinceTs: fixedNow } },
+      {
+        kind: "session" as const,
+        cutoff: { mode: "time_window" as const, sinceTs: fixedNow - 1_000, untilTs: fixedNow + 1_000 },
+      },
+    ]) {
+      const timeSession = new SharedStreamSession({
+        publisher: { kind: "custom", sessionId: `generic-${timeScope.cutoff.mode}` },
+        scope: timeScope,
+        clock: () => fixedNow,
+      });
+      expect(timeSession.ingest(history[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(timeSession.ingest(history[1]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(timeSession.ingest(history[3]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+      timeSession.ingestBatch(history);
+      expect(timeSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["hist-fresh"]);
+    }
+
+    // 4. Direct malformed ts (NaN without tsOmitted, Infinity, -Infinity, null, "bad") still drops under mode: "all".
+    for (const badTs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null, "bad"]) {
+      expect(
+        allSession.ingest({
+          id: `direct-bad-${String(badTs)}`,
+          ts: badTs as number,
+          kind: "goal_update",
+          goal: "Should drop",
+        }),
+      ).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    }
+
+    // 5. HTTP /api/host/ingest and /api/host/ingest-batch STILL strictly reject missing ts
+    // (with or without tsOmitted: true) with HTTP 400.
+    const httpSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "http-strict-ts" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => fixedNow,
+    });
+    const sidecar = new PeekfeedSidecarServer({ session: httpSession, port: 0 });
+    const { localUrl } = await sidecar.start();
+    try {
+      const hostHeaders = {
+        Authorization: `Bearer ${sidecar.hostToken}`,
+        "Content-Type": "application/json",
+      };
+      const rejectedPayloads = [
+        { id: "http-missing-ts", kind: "goal_update", goal: "No ts" },
+        { id: "http-omitted-flag", kind: "goal_update", goal: "No ts with flag", tsOmitted: true },
+        { id: "http-valid-ts-with-flag", ts: fixedNow, tsOmitted: true, kind: "goal_update", goal: "Flagged" },
+        { id: "http-null-ts", ts: null, kind: "goal_update", goal: "Null ts" },
+        { id: "http-str-ts", ts: "bad", kind: "goal_update", goal: "String ts" },
+      ];
+      for (const payload of rejectedPayloads) {
+        const singleRes = await fetch(`${localUrl}/api/host/ingest`, {
+          method: "POST",
+          headers: hostHeaders,
+          body: JSON.stringify(payload),
+        });
+        expect(singleRes.status).toBe(400);
+
+        const batchRes = await fetch(`${localUrl}/api/host/ingest-batch`, {
+          method: "POST",
+          headers: hostHeaders,
+          body: JSON.stringify({ events: [payload] }),
+        });
+        expect(batchRes.status).toBe(400);
+      }
+      expect(httpSession.getHostPreviewEvents()).toHaveLength(0);
+    } finally {
+      await sidecar.close();
+    }
+  });
 });

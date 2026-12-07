@@ -24,8 +24,10 @@ interface MutableSubagentNode {
 export class SubagentTracker {
   private readonly nodes = new Map<string, MutableSubagentNode>();
   private readonly parentEventIdToRaw = new Map<string, string>();
+  private readonly rawParentEventIdToRaw = new Map<string, string>();
   private readonly rawChildIdToRaw = new Map<string, string>();
   private readonly parentChildIdToRaw = new Map<string, string>();
+  private readonly rawParentChildIdToRaw = new Map<string, string>();
 
   applyProjectedEvent(event: ProjectedStreamEvent, rawIdentifiers?: SubagentRawIdentifiers): void {
     if (event.kind !== "subagent_summary") {
@@ -72,7 +74,10 @@ export class SubagentTracker {
   }
 
   getCanonicalRawParentEventId(parentEventId: string): string | undefined {
-    return this.parentEventIdToRaw.get(parentEventId);
+    return (
+      this.parentEventIdToRaw.get(parentEventId) ??
+      this.rawParentEventIdToRaw.get(parentEventId)
+    );
   }
 
   getCanonicalRawChildId(childId: string): string | undefined {
@@ -80,15 +85,23 @@ export class SubagentTracker {
     if (direct) {
       return direct.rawChildId;
     }
-    return this.rawChildIdToRaw.get(childId) ?? this.parentChildIdToRaw.get(childId);
+    return (
+      this.parentChildIdToRaw.get(childId) ??
+      this.rawChildIdToRaw.get(childId) ??
+      this.rawParentChildIdToRaw.get(childId)
+    );
+  }
+
+  hasProjectedChildId(childId: string): boolean {
+    return this.nodes.has(childId) || this.parentChildIdToRaw.has(childId);
   }
 
   private indexNode(node: MutableSubagentNode): void {
     if (!this.parentEventIdToRaw.has(node.parentEventId)) {
       this.parentEventIdToRaw.set(node.parentEventId, node.rawParentEventId);
     }
-    if (!this.parentEventIdToRaw.has(node.rawParentEventId)) {
-      this.parentEventIdToRaw.set(node.rawParentEventId, node.rawParentEventId);
+    if (!this.rawParentEventIdToRaw.has(node.rawParentEventId)) {
+      this.rawParentEventIdToRaw.set(node.rawParentEventId, node.rawParentEventId);
     }
     if (!this.rawChildIdToRaw.has(node.rawChildId)) {
       this.rawChildIdToRaw.set(node.rawChildId, node.rawChildId);
@@ -97,16 +110,18 @@ export class SubagentTracker {
       if (node.parentChildId !== undefined && !this.parentChildIdToRaw.has(node.parentChildId)) {
         this.parentChildIdToRaw.set(node.parentChildId, node.rawParentChildId);
       }
-      if (!this.parentChildIdToRaw.has(node.rawParentChildId)) {
-        this.parentChildIdToRaw.set(node.rawParentChildId, node.rawParentChildId);
+      if (!this.rawParentChildIdToRaw.has(node.rawParentChildId)) {
+        this.rawParentChildIdToRaw.set(node.rawParentChildId, node.rawParentChildId);
       }
     }
   }
 
   private rebuildIndexes(): void {
     this.parentEventIdToRaw.clear();
+    this.rawParentEventIdToRaw.clear();
     this.rawChildIdToRaw.clear();
     this.parentChildIdToRaw.clear();
+    this.rawParentChildIdToRaw.clear();
     for (const node of this.nodes.values()) {
       this.indexNode(node);
     }

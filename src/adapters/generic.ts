@@ -19,9 +19,13 @@ const VALID_KINDS = new Set([
  *
  * When `ts` is omitted (`undefined`), `fallbackTs` (default `Date.now()`) is used when it is a
  * valid JavaScript `Date`-representable timestamp (`|ts| <= 8_640_000_000_000_000`).
+ * When `fallbackTs` is `NaN` (used by `readHistory` so historical lines never receive a fabricated
+ * `Date.now()`), `ts` is `NaN` and `tsOmitted: true` is set so time-based cutoffs (`from_now`,
+ * `time_window`) reject the record while non-time-based cutoffs (`all`, `last_n`, `since_event`)
+ * can admit it with a fallback display timestamp.
  * When `ts` is explicitly defined but not a finite `Date`-representable number (e.g. `"unknown"`,
- * `null`, `1e20`, or `-1e20`), `NaN` is preserved so cutoff checks (`from_now`, `time_window`)
- * fail closed instead of fabricating a fresh timestamp or passing out-of-range future values.
+ * `null`, `1e20`, or `-1e20`), `NaN` is preserved without `tsOmitted` (and any JSON-supplied
+ * `tsOmitted` is stripped) so ingestion fails closed under every cutoff mode.
  */
 export function parseGenericEventLine(
   rawLine: string,
@@ -44,15 +48,27 @@ export function parseGenericEventLine(
     return null;
   }
   const id = typeof obj.id === "string" && obj.id ? obj.id : `generic-${fallbackSeq}`;
+  // Strip any untrusted JSON-supplied tsOmitted so invalid-ts lines can never spoof it.
+  const { tsOmitted: _ignoredTsOmitted, ...rest } = obj;
   let ts: number;
+  let tsOmitted: true | undefined;
   if (obj.ts === undefined) {
-    ts = isValidDateTimestamp(fallbackTs) ? fallbackTs : Number.NaN;
+    if (isValidDateTimestamp(fallbackTs)) {
+      ts = fallbackTs;
+    } else {
+      ts = Number.NaN;
+      if (Number.isNaN(fallbackTs)) {
+        tsOmitted = true;
+      }
+    }
   } else if (isValidDateTimestamp(obj.ts)) {
     ts = obj.ts;
   } else {
     ts = Number.NaN;
   }
-  return { ...obj, id, ts } as unknown as RawAgentEvent;
+  return (
+    tsOmitted ? { ...rest, id, ts, tsOmitted } : { ...rest, id, ts }
+  ) as unknown as RawAgentEvent;
 }
 
 export class GenericJsonlAdapter implements PublisherAdapter {
