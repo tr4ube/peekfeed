@@ -134,6 +134,17 @@ export function isWithin(
   path: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
+  if (platform === "win32") {
+    // Compare Win32 canonical path components case-sensitively (normalizing only drive-letter
+    // casing and separators) so per-directory case-sensitive NTFS siblings (e.g. `Repo` vs `repo`)
+    // are never conflated.
+    const parsedRoot = parseAndResolvePath(root, "win32");
+    const parsedPath = parseAndResolvePath(path, "win32");
+    if (!parsedRoot || !parsedPath) {
+      return false;
+    }
+    return isResolvedWithin(parsedPath, parsedRoot, false);
+  }
   const pathApi = getPathApi(platform);
   const remainder = pathApi.relative(root, path);
   return (
@@ -645,24 +656,33 @@ function formatResolvedPath(resolved: ResolvedPath): string {
   return `${resolved.root}${joined}`;
 }
 
-function isResolvedWithin(target: ResolvedPath, base: ResolvedPath): boolean {
+function isResolvedWithin(
+  target: ResolvedPath,
+  base: ResolvedPath,
+  caseInsensitive = false,
+): boolean {
   return (
     target.root === base.root &&
     target.segments.length >= base.segments.length &&
-    base.segments.every((segment, idx) => target.segments[idx] === segment)
+    base.segments.every((segment, idx) =>
+      caseInsensitive
+        ? target.segments[idx]!.toLowerCase() === segment.toLowerCase()
+        : target.segments[idx] === segment,
+    )
   );
 }
 
 function computeContainmentFloor(
   anchor: ResolvedPath,
   containmentBases?: readonly (ResolvedPath | undefined)[],
+  caseInsensitive = false,
 ): number {
   if (!containmentBases) {
     return 0;
   }
   let floor = 0;
   for (const base of containmentBases) {
-    if (base && isResolvedWithin(anchor, base) && base.segments.length > floor) {
+    if (base && isResolvedWithin(anchor, base, caseInsensitive) && base.segments.length > floor) {
       floor = base.segments.length;
     }
   }
@@ -738,6 +758,7 @@ function resolveAnchored(
   input: string,
   relativeTo: string | undefined,
   containmentBases?: readonly (ResolvedPath | undefined)[],
+  caseInsensitive = false,
 ): ResolvedPath | null {
   // Absolute inputs carry their own flavor; the relative-flavor argument only matters otherwise.
   const parsed = parseAndResolvePath(input, "posix");
@@ -751,7 +772,7 @@ function resolveAnchored(
   if (!base || base.root === "") {
     return null;
   }
-  const floor = computeContainmentFloor(base, containmentBases);
+  const floor = computeContainmentFloor(base, containmentBases, caseInsensitive);
   return resolveRelativeAgainstAnchor(input, base, floor);
 }
 
@@ -1035,6 +1056,8 @@ export function isPathWithin(
     wsRoot: string,
     parsedWs: ResolvedPath,
   ): { target: ResolvedPath | null; rawTargetFs: string | null } | null => {
+    const lexicalCaseInsensitive =
+      platform === "win32" && isLocalAbsolutePath(effectiveBase, effectiveBaseRawFs, platform);
     const parsedTargetAbs = parseAndResolvePath(effectiveTargetPath, "posix");
     if (parsedTargetAbs && parsedTargetAbs.root !== "") {
       return {
@@ -1044,7 +1067,12 @@ export function isPathWithin(
     }
     if (effectiveRelativeTo === undefined) {
       return {
-        target: resolveAnchored(effectiveTargetPath, wsRoot, [parsedWs, effectiveBase]),
+        target: resolveAnchored(
+          effectiveTargetPath,
+          wsRoot,
+          [parsedWs, effectiveBase],
+          lexicalCaseInsensitive,
+        ),
         rawTargetFs: pathApi.isAbsolute(wsRoot)
           ? joinPreservingSegments(wsRoot, effectiveTargetPath, platform)
           : null,
@@ -1053,7 +1081,12 @@ export function isPathWithin(
     const parsedRelAnchorAbs = parseAndResolvePath(effectiveRelativeTo, "posix");
     if (parsedRelAnchorAbs && parsedRelAnchorAbs.root !== "") {
       return {
-        target: resolveAnchored(effectiveTargetPath, effectiveRelativeTo, [parsedWs, effectiveBase]),
+        target: resolveAnchored(
+          effectiveTargetPath,
+          effectiveRelativeTo,
+          [parsedWs, effectiveBase],
+          lexicalCaseInsensitive,
+        ),
         rawTargetFs: pathApi.isAbsolute(effectiveRelativeTo)
           ? joinPreservingSegments(effectiveRelativeTo, effectiveTargetPath, platform)
           : null,
@@ -1067,7 +1100,11 @@ export function isPathWithin(
     if (!anchoredRelBase) {
       return null;
     }
-    const floor = computeContainmentFloor(anchoredRelBase, [parsedWs, effectiveBase]);
+    const floor = computeContainmentFloor(
+      anchoredRelBase,
+      [parsedWs, effectiveBase],
+      lexicalCaseInsensitive,
+    );
     const resolvedTarget = resolveRelativeAgainstAnchor(effectiveTargetPath, anchoredRelBase, floor);
     if (!resolvedTarget) {
       return null;
@@ -1174,7 +1211,14 @@ export function isPathWithin(
       }
     }
   } else {
-    target = resolveAnchored(effectiveTargetPath, effectiveRelativeTo, [effectiveBase]);
+    const lexicalCaseInsensitive =
+      platform === "win32" && isLocalAbsolutePath(effectiveBase, effectiveBaseRawFs, platform);
+    target = resolveAnchored(
+      effectiveTargetPath,
+      effectiveRelativeTo,
+      [effectiveBase],
+      lexicalCaseInsensitive,
+    );
     rawTargetFs = pathApi.isAbsolute(effectiveTargetPath)
       ? effectiveTargetPath
       : effectiveRelativeTo !== undefined && pathApi.isAbsolute(effectiveRelativeTo)
@@ -1182,14 +1226,16 @@ export function isPathWithin(
         : null;
   }
 
-  if (!target || !isResolvedWithin(target, effectiveBase)) {
+  const isLocalBase = isLocalAbsolutePath(effectiveBase, effectiveBaseRawFs, platform);
+  if (!target || !isResolvedWithin(target, effectiveBase, platform === "win32" && isLocalBase)) {
     return false;
   }
 
   // For local absolute paths (including prospective or deleted directories beneath an existing
   // ancestor), resolve the nearest existing ancestor of both the filter base and the target path
-  // and enforce canonical containment against both the workspace root and the project filter.
-  if (isLocalAbsolutePath(effectiveBase, effectiveBaseRawFs, platform)) {
+  // and enforce case-sensitive canonical containment against both the workspace root and the
+  // project filter.
+  if (isLocalBase) {
     const baseCanon: CanonicalLocalPathResult =
       precomputedBaseCheck !== null
         ? { status: "ok", canonical: precomputedBaseCheck.canonical, exists: precomputedBaseCheck.exists }
@@ -1211,7 +1257,12 @@ export function isPathWithin(
       if (!isWithin(baseCanon.canonical, targetCanon.canonical, platform)) {
         return false;
       }
-    } else if (baseCanon.exists || wsCheckCanonical !== null || effectiveBase.flavor === "posix") {
+    } else if (
+      baseCanon.exists ||
+      wsCheckCanonical !== null ||
+      effectiveBase.flavor === "posix" ||
+      platform === "win32"
+    ) {
       return false;
     }
   }

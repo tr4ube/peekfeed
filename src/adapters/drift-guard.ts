@@ -63,6 +63,9 @@ function getRelativeBaseDepth(
   relativeBase: string,
   platform: NodeJS.Platform,
 ): number | null {
+  if (!isWithin(canonicalWorkspaceRoot, relativeBase, platform)) {
+    return null;
+  }
   const pathApi = platform === "win32" ? win32 : posix;
   const rel = pathApi.relative(canonicalWorkspaceRoot, relativeBase);
   if (rel === "" || rel === ".") {
@@ -221,6 +224,35 @@ function isWithinOrWorkspaceAncestor(
     return { allowed: true, insideWorkspace: false };
   }
   return { allowed: false, insideWorkspace: false };
+}
+
+function isWin32CaseInsensitiveWithin(root: string, candidate: string): boolean {
+  const remainder = win32.relative(root, candidate);
+  return (
+    remainder !== ".." &&
+    !remainder.startsWith("..\\") &&
+    !win32.isAbsolute(remainder)
+  );
+}
+
+/**
+ * Pre-step lexical ancestor gate for uncanonicalized Win32 input segments: allows alternate-case
+ * spellings (e.g. `C:\work\REPO\src\main.ts` when the canonical root is `C:\work\Repo`) to reach
+ * `stepComponent`, where `GetFinalPathNameByHandleW` returns the exact on-disk casing and
+ * `checkCurrentPosition()` subsequently enforces strict case-sensitive canonical containment.
+ */
+function isWin32LexicalPreStepAllowed(
+  candidate: string,
+  canonicalWorkspaceRoot: string,
+  enteredWorkspace: boolean,
+): boolean {
+  if (isWin32CaseInsensitiveWithin(canonicalWorkspaceRoot, candidate)) {
+    return true;
+  }
+  if (!enteredWorkspace && isWin32CaseInsensitiveWithin(candidate, canonicalWorkspaceRoot)) {
+    return true;
+  }
+  return false;
 }
 
 function walkPosixSegmentsContained(
@@ -522,13 +554,7 @@ function walkWin32SegmentsContained(
     }
 
     const nextCandidate = win32.join(currentCanonical, segment);
-    const nextCheck = isWithinOrWorkspaceAncestor(
-      nextCandidate,
-      canonicalWorkspaceRoot,
-      enteredWorkspace,
-      "win32",
-    );
-    if (!nextCheck.allowed) {
+    if (!isWin32LexicalPreStepAllowed(nextCandidate, canonicalWorkspaceRoot, enteredWorkspace)) {
       return null;
     }
 
@@ -656,7 +682,7 @@ function walkWin32SegmentsContained(
       if (!resolvedTarget || !resolvedTarget.exists) {
         return null;
       }
-      if (nextCheck.insideWorkspace) {
+      if (isWithin(canonicalWorkspaceRoot, nextCandidate, "win32")) {
         enteredWorkspace = true;
       }
       stack = resolvedTarget.state.stack;

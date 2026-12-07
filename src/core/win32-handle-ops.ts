@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import type {
   Win32HandleStepResult,
@@ -26,6 +27,15 @@ export const WIN32_CONSTANTS = {
   MAXIMUM_REPARSE_DATA_BUFFER_SIZE: 16384,
   FILE_NAME_NORMALIZED: 0x00000000,
   VOLUME_NAME_DOS: 0x00000000,
+  DRIVE_UNKNOWN: 0,
+  DRIVE_NO_ROOT_DIR: 1,
+  DRIVE_REMOVABLE: 2,
+  DRIVE_FIXED: 3,
+  DRIVE_REMOTE: 4,
+  DRIVE_CDROM: 5,
+  DRIVE_RAMDISK: 6,
+  ERROR_FILE_NOT_FOUND: 2,
+  ERROR_INSUFFICIENT_BUFFER: 122,
   STATUS_SUCCESS: 0x00000000,
   STATUS_NO_SUCH_FILE: 0xc000000f,
   STATUS_ACCESS_DENIED: 0xc0000022,
@@ -68,6 +78,13 @@ export interface Win32NativeOpenRefs {
 export interface Win32NativeBackend {
   pointerSize: 4 | 8;
   addressOf: (buffer: Uint8Array) => bigint;
+  queryDosDeviceW: (
+    deviceNameBuf: Uint8Array,
+    targetPathBuf: Uint8Array,
+    ucchMax: number,
+  ) => number;
+  getDriveTypeW: (rootPathBuf: Uint8Array) => number;
+  getLastError?: () => number;
   ntOpenFile: (
     outHandleBuf: Uint8Array,
     desiredAccess: number,
@@ -442,6 +459,143 @@ function validateStepSegmentInput(segment: string): boolean {
   );
 }
 
+const MAX_SUBST_HOPS = 8;
+const QUERY_DOS_DEVICE_SIZES = [512, 4096, 32768] as const;
+
+const ALLOWED_LOCAL_DOS_DEVICE_PATTERNS: readonly RegExp[] = [
+  /^\\Device\\HarddiskVolume[0-9]+$/i,
+  /^\\Device\\Harddisk[0-9]+\\(?:Partition[0-9]+|DP\([^\\]+\))$/i,
+  /^\\Device\\HarddiskDmVolumes\\[^\\]+\\[^\\]+$/i,
+  /^\\Device\\Volume\{[0-9a-fA-F-]+\}$/i,
+  /^\\Device\\Floppy[0-9]+$/i,
+  /^\\Device\\Ramdisk(?:[0-9]+|\\[^\\]+)?$/i,
+  /^\\Device\\(?:True|Vera)CryptVolume[A-Za-z0-9_]+$/i,
+];
+
+/**
+ * Extracts the target drive letter if a `QueryDosDeviceW` target is a local `subst` mapping
+ * (e.g. `\??\C:\work` or `\??\C:`). Rejects `\??\UNC\...` and all other non-drive targets.
+ */
+export function parseSubstDosDeviceDrive(target: string): string | null {
+  if (!target || target.includes("\0")) {
+    return null;
+  }
+  const match = /^\\\?\?\\([A-Za-z]):(?:\\.*)?$/s.exec(target);
+  return match ? match[1]!.toUpperCase() : null;
+}
+
+/**
+ * Returns true only when a `QueryDosDeviceW` NT device target identifies a local disk/volume
+ * device (never `\Device\LanmanRedirector\...`, `\Device\Mup\...`, `\Device\WebDavRedirector\...`,
+ * or any other network/virtual redirector).
+ */
+export function isAllowedLocalWin32DosDeviceTarget(target: string): boolean {
+  if (!target || target.includes("\0")) {
+    return false;
+  }
+  return ALLOWED_LOCAL_DOS_DEVICE_PATTERNS.some((pattern) => pattern.test(target));
+}
+
+export function isAllowedLocalWin32DriveType(driveType: number): boolean {
+  return (
+    driveType === WIN32_CONSTANTS.DRIVE_FIXED ||
+    driveType === WIN32_CONSTANTS.DRIVE_REMOVABLE ||
+    driveType === WIN32_CONSTANTS.DRIVE_RAMDISK
+  );
+}
+
+function queryFirstDosDeviceTargetFromBackend(
+  backend: Win32NativeBackend,
+  driveLetter: string,
+): { kind: "ok"; target: string } | { kind: "missing" } | { kind: "error"; code: string } {
+  const deviceNameBuf = encodeUtf16LeWithNull(`${driveLetter}:`);
+  for (const cch of QUERY_DOS_DEVICE_SIZES) {
+    const targetBuf = new Uint8Array(cch * 2);
+    const written = backend.queryDosDeviceW(deviceNameBuf, targetBuf, cch);
+    if (written > 0) {
+      const limit = Math.min(written, cch);
+      const view = new DataView(targetBuf.buffer, targetBuf.byteOffset, targetBuf.byteLength);
+      let firstLen = 0;
+      while (firstLen < limit && view.getUint16(firstLen * 2, true) !== 0) {
+        firstLen += 1;
+      }
+      if (firstLen === 0) {
+        return { kind: "error", code: "NON_LOCAL_ROOT" };
+      }
+      return { kind: "ok", target: decodeUtf16Le(targetBuf, 0, firstLen * 2) };
+    }
+    const lastError = backend.getLastError?.() ?? WIN32_CONSTANTS.ERROR_FILE_NOT_FOUND;
+    if (lastError === WIN32_CONSTANTS.ERROR_FILE_NOT_FOUND) {
+      return { kind: "missing" };
+    }
+    if (lastError !== WIN32_CONSTANTS.ERROR_INSUFFICIENT_BUFFER) {
+      return { kind: "error", code: "NON_LOCAL_ROOT" };
+    }
+  }
+  return { kind: "error", code: "NON_LOCAL_ROOT" };
+}
+
+function verifyLocalDriveBeforeOpen(
+  backend: Win32NativeBackend,
+  driveLetter: string,
+): { kind: "ok" } | { kind: "missing" } | { kind: "error"; code: string } {
+  const visited = new Set<string>();
+  let currentDrive = driveLetter;
+  let resolvedLocalDevice = false;
+
+  for (let hop = 0; hop < MAX_SUBST_HOPS; hop += 1) {
+    if (visited.has(currentDrive)) {
+      return { kind: "error", code: "NON_LOCAL_ROOT" };
+    }
+    visited.add(currentDrive);
+
+    const dosRes = queryFirstDosDeviceTargetFromBackend(backend, currentDrive);
+    if (dosRes.kind !== "ok") {
+      return dosRes;
+    }
+
+    const substDrive = parseSubstDosDeviceDrive(dosRes.target);
+    if (substDrive !== null) {
+      currentDrive = substDrive;
+      continue;
+    }
+
+    if (!isAllowedLocalWin32DosDeviceTarget(dosRes.target)) {
+      return { kind: "error", code: "NON_LOCAL_ROOT" };
+    }
+    resolvedLocalDevice = true;
+    break;
+  }
+
+  if (!resolvedLocalDevice) {
+    return { kind: "error", code: "NON_LOCAL_ROOT" };
+  }
+
+  const checkDriveType = (letter: string): { kind: "ok" } | { kind: "missing" } | { kind: "error"; code: string } => {
+    const driveType = backend.getDriveTypeW(encodeUtf16LeWithNull(`${letter}:\\`));
+    if (driveType === WIN32_CONSTANTS.DRIVE_NO_ROOT_DIR) {
+      return { kind: "missing" };
+    }
+    if (!isAllowedLocalWin32DriveType(driveType)) {
+      return { kind: "error", code: "NON_LOCAL_ROOT" };
+    }
+    return { kind: "ok" };
+  };
+
+  const primaryType = checkDriveType(driveLetter);
+  if (primaryType.kind !== "ok") {
+    return primaryType;
+  }
+  if (currentDrive !== driveLetter) {
+    const targetType = checkDriveType(currentDrive);
+    if (targetType.kind !== "ok") {
+      return targetType;
+    }
+  }
+
+  return { kind: "ok" };
+}
+
 /**
  * Builds a `Win32HandleTraversalOps` implementation over a low-level `Win32NativeBackend`
  * using handle-relative `NtOpenFile(..., FILE_OPEN_REPARSE_POINT)` traversal.
@@ -469,7 +623,14 @@ export function createWin32HandleOpsFromNativeBackend(
       if (!match) {
         return { kind: "error", code: "INVALID_DRIVE_ROOT" };
       }
-      const ntRootPath = `\\??\\${match[1]!.toUpperCase()}:\\`;
+      const driveLetter = match[1]!.toUpperCase();
+      // Verify the drive resolves to a local device BEFORE NtOpenFile so mapped SMB/WebDAV
+      // drives can never trigger outbound network I/O.
+      const localCheck = verifyLocalDriveBeforeOpen(backend, driveLetter);
+      if (localCheck.kind !== "ok") {
+        return localCheck;
+      }
+      const ntRootPath = `\\??\\${driveLetter}:\\`;
       const encodedName = encodeUnicodeString(ntRootPath, backend.addressOf, pointerSize);
       if (!encodedName) {
         return { kind: "error", code: "ENAMETOOLONG" };
@@ -668,6 +829,18 @@ function createBunFfiWin32Backend(): Win32NativeBackend | undefined {
     });
 
     const kernel32 = ffi.dlopen("kernel32.dll", {
+      QueryDosDeviceW: {
+        args: [ptrType, ptrType, u32Type],
+        returns: u32Type,
+      },
+      GetDriveTypeW: {
+        args: [ptrType],
+        returns: u32Type,
+      },
+      GetLastError: {
+        args: [],
+        returns: u32Type,
+      },
       GetFileInformationByHandle: {
         args: [handleType, ptrType],
         returns: i32Type,
@@ -685,9 +858,26 @@ function createBunFfiWin32Backend(): Win32NativeBackend | undefined {
     const toHandleArg = (handle: bigint): bigint | number =>
       pointerSize === 8 ? handle : Number(handle & 0xffffffffn);
 
+    let lastQueryDosDeviceError = 0;
+
     return {
       pointerSize,
       addressOf: (buffer: Uint8Array): bigint => BigInt(ffi.ptr(buffer)),
+      queryDosDeviceW: (deviceNameBuf, targetPathBuf, ucchMax): number => {
+        const res =
+          Number(
+            kernel32.symbols.QueryDosDeviceW!(
+              ffi.ptr(deviceNameBuf),
+              ffi.ptr(targetPathBuf),
+              ucchMax >>> 0,
+            ),
+          ) >>> 0;
+        lastQueryDosDeviceError = res === 0 ? Number(kernel32.symbols.GetLastError!()) >>> 0 : 0;
+        return res;
+      },
+      getDriveTypeW: (rootPathBuf): number =>
+        Number(kernel32.symbols.GetDriveTypeW!(ffi.ptr(rootPathBuf))) >>> 0,
+      getLastError: (): number => lastQueryDosDeviceError,
       ntOpenFile: (
         outHandleBuf,
         desiredAccess,
@@ -746,7 +936,7 @@ function createBunFfiWin32Backend(): Win32NativeBackend | undefined {
   }
 }
 
-const POWERSHELL_BRIDGE_SCRIPT = [
+export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "$code = @'",
   "using System;",
@@ -767,12 +957,125 @@ const POWERSHELL_BRIDGE_SCRIPT = [
   "  public struct BY_HANDLE_FILE_INFORMATION { public uint FileAttributes; public FILETIME CreationTime; public FILETIME LastAccessTime; public FILETIME LastWriteTime; public uint VolumeSerialNumber; public uint FileSizeHigh; public uint FileSizeLow; public uint NumberOfLinks; public uint FileIndexHigh; public uint FileIndexLow; }",
   "  [DllImport(\"ntdll.dll\")] public static extern uint NtOpenFile(out IntPtr handle, uint access, ref OBJECT_ATTRIBUTES oa, out IO_STATUS_BLOCK iosb, uint share, uint options);",
   "  [DllImport(\"ntdll.dll\")] public static extern uint NtClose(IntPtr handle);",
+  "  [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);",
+  "  [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode)] public static extern uint GetDriveTypeW(string lpRootPathName);",
   "  [DllImport(\"kernel32.dll\", SetLastError=true)] public static extern bool GetFileInformationByHandle(IntPtr handle, out BY_HANDLE_FILE_INFORMATION info);",
   "  [DllImport(\"kernel32.dll\", SetLastError=true)] public static extern bool DeviceIoControl(IntPtr handle, uint code, IntPtr inBuf, uint inSize, byte[] outBuf, uint outSize, out uint returned, IntPtr overlapped);",
   "  [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint GetFinalPathNameByHandleW(IntPtr handle, StringBuilder buf, uint cch, uint flags);",
   "  private static readonly Dictionary<long, IntPtr> Handles = new Dictionary<long, IntPtr>();",
   "  private static long NextId = 1;",
   "  private static bool IsInvalidHandle(IntPtr h) { return h == IntPtr.Zero || h == new IntPtr(-1); }",
+  "  private static bool IsAsciiDigits(string s, int start, int end) {",
+  "    if (end <= start) return false;",
+  "    for (int i = start; i < end; i++) { if (s[i] < '0' || s[i] > '9') return false; }",
+  "    return true;",
+  "  }",
+  "  private static bool IsAsciiAlnumUnderscore(string s, int start, int end) {",
+  "    if (end <= start) return false;",
+  "    for (int i = start; i < end; i++) {",
+  "      char c = s[i];",
+  "      bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';",
+  "      if (!ok) return false;",
+  "    }",
+  "    return true;",
+  "  }",
+  "  private static bool TryParseSubstDrive(string target, out char drive) {",
+  "    drive = '\\0';",
+  "    if (target == null || target.Length < 6 || target.IndexOf('\\0') >= 0) return false;",
+  "    if (!target.StartsWith(\"\\\\??\\\\\", StringComparison.Ordinal)) return false;",
+  "    char c = target[4];",
+  "    bool isLetter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');",
+  "    if (!isLetter || target[5] != ':') return false;",
+  "    if (target.Length > 6 && target[6] != '\\\\') return false;",
+  "    drive = char.ToUpperInvariant(c);",
+  "    return true;",
+  "  }",
+  "  private static bool IsAllowedLocalDosDevice(string target) {",
+  "    if (string.IsNullOrEmpty(target) || target.IndexOf('\\0') >= 0) return false;",
+  "    if (target.StartsWith(\"\\\\Device\\\\HarddiskVolume\", StringComparison.OrdinalIgnoreCase))",
+  "      return IsAsciiDigits(target, 22, target.Length);",
+  "    if (target.StartsWith(\"\\\\Device\\\\HarddiskDmVolumes\\\\\", StringComparison.OrdinalIgnoreCase)) {",
+  "      int sep = target.IndexOf('\\\\', 26);",
+  "      return sep > 26 && sep + 1 < target.Length && target.IndexOf('\\\\', sep + 1) < 0;",
+  "    }",
+  "    if (target.StartsWith(\"\\\\Device\\\\Harddisk\", StringComparison.OrdinalIgnoreCase)) {",
+  "      int sep = target.IndexOf('\\\\', 16);",
+  "      if (sep <= 16 || !IsAsciiDigits(target, 16, sep)) return false;",
+  "      string rest = target.Substring(sep + 1);",
+  "      if (rest.StartsWith(\"Partition\", StringComparison.OrdinalIgnoreCase)) return IsAsciiDigits(rest, 9, rest.Length);",
+  "      if (rest.StartsWith(\"DP(\", StringComparison.OrdinalIgnoreCase) && rest.EndsWith(\")\", StringComparison.Ordinal) && rest.Length > 4 && rest.IndexOf('\\\\') < 0) return true;",
+  "      return false;",
+  "    }",
+  "    if (target.StartsWith(\"\\\\Device\\\\Volume{\", StringComparison.OrdinalIgnoreCase) && target.EndsWith(\"}\", StringComparison.Ordinal) && target.Length >= 17) {",
+  "      for (int i = 15; i < target.Length - 1; i++) {",
+  "        char c = target[i];",
+  "        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '-';",
+  "        if (!ok) return false;",
+  "      }",
+  "      return true;",
+  "    }",
+  "    if (target.StartsWith(\"\\\\Device\\\\Floppy\", StringComparison.OrdinalIgnoreCase))",
+  "      return IsAsciiDigits(target, 14, target.Length);",
+  "    if (target.StartsWith(\"\\\\Device\\\\Ramdisk\", StringComparison.OrdinalIgnoreCase)) {",
+  "      if (target.Length == 15) return true;",
+  "      if (target[15] == '\\\\') return target.Length > 16 && target.IndexOf('\\\\', 16) < 0;",
+  "      return IsAsciiDigits(target, 15, target.Length);",
+  "    }",
+  "    if (target.StartsWith(\"\\\\Device\\\\TrueCryptVolume\", StringComparison.OrdinalIgnoreCase))",
+  "      return IsAsciiAlnumUnderscore(target, 23, target.Length);",
+  "    if (target.StartsWith(\"\\\\Device\\\\VeraCryptVolume\", StringComparison.OrdinalIgnoreCase))",
+  "      return IsAsciiAlnumUnderscore(target, 23, target.Length);",
+  "    return false;",
+  "  }",
+  "  private static int QueryFirstDosDeviceTarget(char driveLetter, out string target) {",
+  "    target = null;",
+  "    int[] sizes = new int[] { 512, 4096, 32768 };",
+  "    string dev = driveLetter.ToString() + \":\";",
+  "    for (int i = 0; i < sizes.Length; i++) {",
+  "      char[] buf = new char[sizes[i]];",
+  "      uint n = QueryDosDeviceW(dev, buf, (uint)buf.Length);",
+  "      if (n > 0) {",
+  "        int limit = (int)Math.Min(n, (uint)buf.Length);",
+  "        int len = 0;",
+  "        while (len < limit && buf[len] != '\\0') len++;",
+  "        if (len == 0) return -1;",
+  "        target = new string(buf, 0, len);",
+  "        return 0;",
+  "      }",
+  "      int err = Marshal.GetLastWin32Error();",
+  "      if (err == 2) return 1;",
+  "      if (err != 122) return -1;",
+  "    }",
+  "    return -1;",
+  "  }",
+  "  private static int ValidateLocalDrive(char driveLetter) {",
+  "    int visited = 0;",
+  "    char cur = char.ToUpperInvariant(driveLetter);",
+  "    bool resolvedLocal = false;",
+  "    for (int hop = 0; hop < 8; hop++) {",
+  "      int bit = 1 << (cur - 'A');",
+  "      if ((visited & bit) != 0) return -1;",
+  "      visited |= bit;",
+  "      string target;",
+  "      int q = QueryFirstDosDeviceTarget(cur, out target);",
+  "      if (q != 0) return q;",
+  "      char nextDrive;",
+  "      if (TryParseSubstDrive(target, out nextDrive)) { cur = nextDrive; continue; }",
+  "      if (!IsAllowedLocalDosDevice(target)) return -1;",
+  "      resolvedLocal = true;",
+  "      break;",
+  "    }",
+  "    if (!resolvedLocal) return -1;",
+  "    uint dt = GetDriveTypeW(driveLetter.ToString() + \":\\\\\");",
+  "    if (dt == 1u) return 1;",
+  "    if (dt != 2u && dt != 3u && dt != 6u) return -1;",
+  "    if (cur != driveLetter) {",
+  "      uint dt2 = GetDriveTypeW(cur.ToString() + \":\\\\\");",
+  "      if (dt2 == 1u) return 1;",
+  "      if (dt2 != 2u && dt2 != 3u && dt2 != 6u) return -1;",
+  "    }",
+  "    return 0;",
+  "  }",
   "  private static string QueryFinalPath(IntPtr h) {",
   "    int cch = 512;",
   "    for (int i = 0; i < 2; i++) {",
@@ -806,6 +1109,14 @@ const POWERSHELL_BRIDGE_SCRIPT = [
   "    }",
   "  }",
   "  public static Hashtable OpenRoot(string ntPath) {",
+  "    if (ntPath == null || ntPath.Length != 7 || !ntPath.StartsWith(\"\\\\??\\\\\", StringComparison.Ordinal) || ntPath[5] != ':' || ntPath[6] != '\\\\')",
+  "      return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_DRIVE_ROOT\"} };",
+  "    char dl = ntPath[4];",
+  "    if (!((dl >= 'A' && dl <= 'Z') || (dl >= 'a' && dl <= 'z')))",
+  "      return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_DRIVE_ROOT\"} };",
+  "    int localCheck = ValidateLocalDrive(char.ToUpperInvariant(dl));",
+  "    if (localCheck == 1) return new Hashtable { {\"ok\", false}, {\"status\", 0xC0000034u} };",
+  "    if (localCheck != 0) return new Hashtable { {\"ok\", false}, {\"code\", \"NON_LOCAL_ROOT\"} };",
   "    IntPtr h;",
   "    uint st = OpenRelative(IntPtr.Zero, ntPath, 0x00204021u, out h);",
   "    if ((int)st < 0) return new Hashtable { {\"ok\", false}, {\"status\", st} };",
@@ -866,8 +1177,10 @@ const POWERSHELL_BRIDGE_SCRIPT = [
   "try {",
   "  while (($line = [Console]::In.ReadLine()) -ne $null) {",
   "    if ($line.Length -eq 0) { continue }",
+  "    $reqId = $null",
   "    try {",
   "      $req = ConvertFrom-Json -InputObject $line",
+  "      $reqId = $req.id",
   "      if ($req.op -eq 'openRoot') {",
   "        $res = [PeekfeedWin32HandleBridge]::OpenRoot([string]$req.ntPath)",
   "      } elseif ($req.op -eq 'step') {",
@@ -881,68 +1194,180 @@ const POWERSHELL_BRIDGE_SCRIPT = [
   "    } catch {",
   "      $res = @{ ok = $false; code = 'BRIDGE_EXCEPTION' }",
   "    }",
+  "    if ($null -ne $reqId) { $res['id'] = $reqId }",
   "    [Console]::Out.WriteLine((ConvertTo-Json -InputObject $res -Compress))",
   "    [Console]::Out.Flush()",
   "  }",
   "} finally { [PeekfeedWin32HandleBridge]::CloseAll() }",
 ].join("\n");
 
+function readEnvCaseInsensitive(
+  env: NodeJS.ProcessEnv,
+  name: string,
+): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(env, name)) {
+    return env[name];
+  }
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) {
+      return env[key];
+    }
+  }
+  return undefined;
+}
+
+function normalizeTrustedWindowsSystemRoot(rawValue: string | undefined): string | null {
+  if (typeof rawValue !== "string" || rawValue.length === 0) {
+    return null;
+  }
+  if (rawValue.includes("\0") || rawValue.trim() !== rawValue) {
+    return null;
+  }
+  const trimmedTrailing = rawValue.replace(/\\+$/, "");
+  if (!/^[A-Za-z]:\\(?:[^\\/:*?"<>|\x00-\x1f]+\\)*[^\\/:*?"<>|\x00-\x1f]+$/.test(trimmedTrailing)) {
+    return null;
+  }
+  const segments = trimmedTrailing.slice(3).split("\\");
+  if (segments.length === 0) {
+    return null;
+  }
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      segment === "." ||
+      segment === ".." ||
+      segment.endsWith(" ") ||
+      segment.endsWith(".")
+    ) {
+      return null;
+    }
+  }
+  return `${trimmedTrailing[0]!.toUpperCase()}${trimmedTrailing.slice(1)}`;
+}
+
+export interface TrustedWindowsPowerShellLaunch {
+  executablePath: string;
+  cwd: string;
+}
+
+/**
+ * Resolves the trusted absolute Windows PowerShell executable path and safe working directory
+ * strictly from `SystemRoot` / `WINDIR`. Never uses `PATH`, caller `cwd`, or bare executable
+ * names (`powershell.exe` / `pwsh.exe`), failing closed (`null`) if unavailable or invalid.
+ */
+export function resolveTrustedWindowsPowerShellLaunch(
+  env: NodeJS.ProcessEnv = process.env,
+  existsSyncFn?: (filePath: string) => boolean,
+): TrustedWindowsPowerShellLaunch | null {
+  const rawSystemRoot =
+    readEnvCaseInsensitive(env, "SystemRoot") ?? readEnvCaseInsensitive(env, "WINDIR");
+  const systemRoot = normalizeTrustedWindowsSystemRoot(rawSystemRoot);
+  if (!systemRoot) {
+    return null;
+  }
+  const executablePath = `${systemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  if (existsSyncFn && !existsSyncFn(executablePath)) {
+    return null;
+  }
+  return {
+    executablePath,
+    cwd: systemRoot,
+  };
+}
+
 const NODE_PS_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
-const ctrl = new Int32Array(workerData.ctrlBuf);
-const dataBuf = new Uint8Array(workerData.dataBuf);
-const script = workerData.script;
+const executablePath = workerData.executablePath;
+const launchArgs = Array.isArray(workerData.args) ? workerData.args : [];
+const launchCwd = workerData.cwd;
+const script = typeof workerData.script === "string" ? workerData.script : "";
 
 let child = null;
 let ready = false;
 let dead = false;
 let lineBuf = "";
-const pending = [];
+const pending = new Map();
 
-function writeResponse(obj) {
-  const encoded = Buffer.from(JSON.stringify(obj), "utf8");
-  if (encoded.byteLength > dataBuf.byteLength) {
-    const fallback = Buffer.from(JSON.stringify({ ok: false, code: "RESPONSE_TOO_LARGE" }), "utf8");
-    dataBuf.set(fallback, 0);
-    Atomics.store(ctrl, 1, fallback.byteLength);
-  } else {
-    dataBuf.set(encoded, 0);
-    Atomics.store(ctrl, 1, encoded.byteLength);
-  }
-  Atomics.store(ctrl, 0, 1);
-  Atomics.notify(ctrl, 0, 1);
-}
-
-function failPending(code) {
-  dead = true;
-  while (pending.length > 0) {
-    pending.shift();
-    writeResponse({ ok: false, code });
+function closeOrphanedHandle(handle) {
+  if (typeof handle === "number" && Number.isSafeInteger(handle) && handle > 0 && child && child.stdin && child.stdin.writable) {
+    try {
+      child.stdin.write(JSON.stringify({ id: -1, op: "close", handle }) + "\\n");
+    } catch {}
   }
 }
 
-function startShell(executables, idx) {
-  if (idx >= executables.length) {
-    failPending("POWERSHELL_UNAVAILABLE");
+function deliverToSlot(entry, obj) {
+  if (Atomics.load(entry.ctrl, 0) !== 0) {
+    if (obj && obj.ok && typeof obj.handle === "number") {
+      closeOrphanedHandle(obj.handle);
+    }
     return;
   }
-  const exe = executables[idx];
-  const proc = spawn(exe, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"], {
-    stdio: ["pipe", "pipe", "ignore"],
-    windowsHide: true,
-  });
+  const encoded = Buffer.from(JSON.stringify(obj), "utf8");
+  if (encoded.byteLength > entry.dataBuf.byteLength) {
+    const fallback = Buffer.from(JSON.stringify({ id: entry.reqId, ok: false, code: "RESPONSE_TOO_LARGE" }), "utf8");
+    entry.dataBuf.set(fallback, 0);
+    Atomics.store(entry.ctrl, 1, fallback.byteLength);
+  } else {
+    entry.dataBuf.set(encoded, 0);
+    Atomics.store(entry.ctrl, 1, encoded.byteLength);
+  }
+  if (Atomics.compareExchange(entry.ctrl, 0, 0, 1) === 0) {
+    Atomics.notify(entry.ctrl, 0, 1);
+  } else if (obj && obj.ok && typeof obj.handle === "number") {
+    closeOrphanedHandle(obj.handle);
+  }
+}
+
+function failAllPending(code) {
+  dead = true;
+  for (const entry of pending.values()) {
+    deliverToSlot(entry, { id: entry.reqId, ok: false, code });
+  }
+  pending.clear();
+}
+
+function terminateChild() {
+  if (!child) return;
+  const proc = child;
+  child = null;
+  try {
+    if (proc.stdin && !proc.stdin.destroyed) {
+      proc.stdin.end();
+    }
+  } catch {}
+  try {
+    proc.kill();
+  } catch {}
+}
+
+function startShell() {
+  if (typeof executablePath !== "string" || executablePath.length === 0) {
+    failAllPending("POWERSHELL_UNAVAILABLE");
+    return;
+  }
+  let proc;
+  try {
+    proc = spawn(executablePath, launchArgs, {
+      cwd: launchCwd,
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true,
+      shell: false,
+    });
+  } catch {
+    failAllPending("POWERSHELL_UNAVAILABLE");
+    return;
+  }
+  child = proc;
   let started = false;
   proc.once("error", () => {
-    if (!started) {
-      startShell(executables, idx + 1);
-    } else {
-      failPending("BRIDGE_EXITED");
-    }
+    failAllPending(started ? "BRIDGE_EXITED" : "POWERSHELL_UNAVAILABLE");
   });
   proc.once("exit", () => {
-    if (proc === child) {
-      failPending("BRIDGE_EXITED");
+    if (proc === child || !dead) {
+      failAllPending("BRIDGE_EXITED");
     }
   });
   proc.stdout.setEncoding("utf8");
@@ -962,37 +1387,72 @@ function startShell(executables, idx) {
       if (!ready && parsed && parsed.ready === true) {
         started = true;
         ready = true;
-        child = proc;
-        for (const msg of pending) {
-          child.stdin.write(msg + "\\n");
+        if (!dead && proc.stdin && proc.stdin.writable) {
+          for (const entry of pending.values()) {
+            if (Atomics.load(entry.ctrl, 0) === 0) {
+              proc.stdin.write(entry.line + "\\n");
+            }
+          }
         }
         continue;
       }
-      if (pending.length > 0) {
-        pending.shift();
-        writeResponse(parsed);
+      if (!parsed || typeof parsed.id !== "number") {
+        failAllPending("BRIDGE_PROTOCOL_ERROR");
+        terminateChild();
+        return;
       }
+      if (parsed.id < 0) {
+        continue;
+      }
+      const entry = pending.get(parsed.id);
+      if (!entry) {
+        if (parsed.ok && typeof parsed.handle === "number") {
+          closeOrphanedHandle(parsed.handle);
+        }
+        continue;
+      }
+      pending.delete(parsed.id);
+      deliverToSlot(entry, parsed);
     }
   });
-  proc.stdin.write(script + "\\n");
+  if (script.length > 0 && proc.stdin && proc.stdin.writable) {
+    proc.stdin.write(script + "\\n");
+  }
 }
 
-startShell(["powershell.exe", "pwsh.exe"], 0);
+startShell();
 
 parentPort.on("message", (msg) => {
-  if (dead) {
-    writeResponse({ ok: false, code: "BRIDGE_DEAD" });
+  if (msg && msg.type === "shutdown") {
+    failAllPending("BRIDGE_SHUTDOWN");
+    terminateChild();
+    try {
+      parentPort.close();
+    } catch {}
     return;
   }
-  const line = JSON.stringify(msg);
-  pending.push(line);
-  if (ready && child && child.stdin.writable) {
-    child.stdin.write(line + "\\n");
+  if (!msg || msg.type !== "request" || typeof msg.reqId !== "number" || !msg.ctrlBuf || !msg.dataBuf) {
+    return;
+  }
+  const entry = {
+    reqId: msg.reqId,
+    line: JSON.stringify(msg.payload),
+    ctrl: new Int32Array(msg.ctrlBuf),
+    dataBuf: new Uint8Array(msg.dataBuf),
+  };
+  if (dead) {
+    deliverToSlot(entry, { id: entry.reqId, ok: false, code: "BRIDGE_DEAD" });
+    return;
+  }
+  pending.set(entry.reqId, entry);
+  if (ready && child && child.stdin && child.stdin.writable) {
+    child.stdin.write(entry.line + "\\n");
   }
 });
 `;
 
 interface PowerShellBridgeResponse {
+  id?: number;
   ok?: boolean;
   kind?: string;
   handle?: number;
@@ -1002,61 +1462,201 @@ interface PowerShellBridgeResponse {
   code?: string;
 }
 
-function createNodePowerShellWin32HandleOps(): Win32HandleTraversalOps | undefined {
+interface WorkerBridgeHandle {
+  readonly __win32BridgeGen: number;
+  readonly id: number;
+}
+
+function isWorkerBridgeHandle(value: unknown): value is WorkerBridgeHandle {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.__win32BridgeGen === "number" &&
+    Number.isSafeInteger(rec.__win32BridgeGen) &&
+    rec.__win32BridgeGen > 0 &&
+    typeof rec.id === "number" &&
+    Number.isSafeInteger(rec.id) &&
+    rec.id > 0
+  );
+}
+
+export interface SyncWorkerWin32BridgeOptions {
+  executablePath: string;
+  args: readonly string[];
+  cwd: string;
+  script?: string;
+  initTimeoutMs?: number;
+  callTimeoutMs?: number;
+  /**
+   * Defaults to `true` (production behavior): permanently retire and tear down the bridge worker
+   * and child process on timeout so late replies can never leak handles or confuse future calls.
+   */
+  retireOnTimeout?: boolean;
+}
+
+interface ActiveWorkerBridge {
+  generation: number;
+  worker: {
+    postMessage: (msg: unknown) => void;
+    unref: () => void;
+    terminate: () => Promise<number>;
+  };
+  initialized: boolean;
+  retired: boolean;
+  nextReqId: number;
+}
+
+/**
+ * Builds a synchronous `Win32HandleTraversalOps` over a background `worker_threads` bridge using
+ * per-request correlation IDs, per-request `SharedArrayBuffer` response slots, and permanent
+ * bridge retirement/teardown on timeout or protocol error.
+ */
+export function createSyncWorkerWin32HandleOps(
+  options: SyncWorkerWin32BridgeOptions,
+): (Win32HandleTraversalOps & { shutdown: () => void }) | undefined {
   if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined") {
     return undefined;
   }
+  const initTimeoutMs = options.initTimeoutMs ?? 15_000;
+  const callTimeoutMs = options.callTimeoutMs ?? 5_000;
+  const retireOnTimeout = options.retireOnTimeout ?? true;
+
   try {
     const req = createRequire(import.meta.url);
     const workerThreads = req("node:worker_threads") as {
       Worker: new (
         code: string,
-        options: { eval: boolean; workerData: unknown },
-      ) => {
-        postMessage: (msg: unknown) => void;
-        unref: () => void;
-        terminate: () => Promise<number>;
-      };
+        opts: { eval: boolean; workerData: unknown },
+      ) => ActiveWorkerBridge["worker"];
     };
-    const ctrlBuf = new SharedArrayBuffer(8);
-    const ctrl = new Int32Array(ctrlBuf);
-    const dataBuf = new SharedArrayBuffer(65536);
-    const dataView = new Uint8Array(dataBuf);
-    const worker = new workerThreads.Worker(NODE_PS_WORKER_SOURCE, {
-      eval: true,
-      workerData: {
-        ctrlBuf,
-        dataBuf,
-        script: POWERSHELL_BRIDGE_SCRIPT,
-      },
-    });
-    worker.unref();
+
+    let activeBridge: ActiveWorkerBridge | null = null;
+    let nextGeneration = 0;
+
+    const retireBridge = (bridge: ActiveWorkerBridge | null): void => {
+      if (!bridge || bridge.retired) {
+        return;
+      }
+      bridge.retired = true;
+      if (activeBridge === bridge) {
+        activeBridge = null;
+      }
+      try {
+        bridge.worker.postMessage({ type: "shutdown" });
+      } catch {
+        // Worker may already be gone.
+      }
+      const timer = setTimeout(() => {
+        void bridge.worker.terminate();
+      }, 300);
+      if (typeof timer.unref === "function") {
+        timer.unref();
+      }
+    };
+
+    const startBridge = (): ActiveWorkerBridge => {
+      const generation = ++nextGeneration;
+      const worker = new workerThreads.Worker(NODE_PS_WORKER_SOURCE, {
+        eval: true,
+        workerData: {
+          executablePath: options.executablePath,
+          args: [...options.args],
+          cwd: options.cwd,
+          script: options.script ?? "",
+        },
+      });
+      worker.unref();
+      const bridge: ActiveWorkerBridge = {
+        generation,
+        worker,
+        initialized: false,
+        retired: false,
+        nextReqId: 0,
+      };
+      activeBridge = bridge;
+      return bridge;
+    };
+
+    const getOrStartBridge = (): ActiveWorkerBridge => {
+      if (activeBridge && !activeBridge.retired) {
+        return activeBridge;
+      }
+      return startBridge();
+    };
+
     process.once("exit", () => {
-      void worker.terminate();
+      retireBridge(activeBridge);
     });
 
-    let initialized = false;
-    const callBridge = (payload: Record<string, unknown>): PowerShellBridgeResponse | null => {
-      Atomics.store(ctrl, 0, 0);
-      Atomics.store(ctrl, 1, 0);
-      worker.postMessage(payload);
-      const timeoutMs = initialized ? 5_000 : 15_000;
-      const waitRes = Atomics.wait(ctrl, 0, 0, timeoutMs);
-      if (waitRes === "timed-out") {
+    const callBridge = (
+      bridge: ActiveWorkerBridge,
+      payload: Record<string, unknown>,
+    ): PowerShellBridgeResponse | null => {
+      if (bridge.retired) {
         return null;
       }
-      initialized = true;
+      const reqId = ++bridge.nextReqId;
+      const ctrlBuf = new SharedArrayBuffer(8);
+      const ctrl = new Int32Array(ctrlBuf);
+      const dataBuf = new SharedArrayBuffer(65536);
+      const dataView = new Uint8Array(dataBuf);
+      try {
+        bridge.worker.postMessage({
+          type: "request",
+          reqId,
+          payload: { ...payload, id: reqId },
+          ctrlBuf,
+          dataBuf,
+        });
+      } catch {
+        retireBridge(bridge);
+        return null;
+      }
+      const timeoutMs = bridge.initialized ? callTimeoutMs : initTimeoutMs;
+      const waitRes = Atomics.wait(ctrl, 0, 0, timeoutMs);
+      if (waitRes === "timed-out") {
+        // Atomically mark slot as TIMED_OUT (2) so any late reply in the worker is discarded
+        // and any late directory handle is closed rather than leaked.
+        Atomics.compareExchange(ctrl, 0, 0, 2);
+        if (retireOnTimeout) {
+          retireBridge(bridge);
+        }
+        return null;
+      }
+      const slotState = Atomics.load(ctrl, 0);
       const len = Atomics.load(ctrl, 1);
-      if (len <= 0 || len > dataView.byteLength) {
+      if (slotState !== 1 || len <= 0 || len > dataView.byteLength) {
+        retireBridge(bridge);
         return null;
       }
       const copy = new Uint8Array(len);
       copy.set(dataView.subarray(0, len));
+      let parsed: PowerShellBridgeResponse;
       try {
-        return JSON.parse(Buffer.from(copy).toString("utf8")) as PowerShellBridgeResponse;
+        parsed = JSON.parse(Buffer.from(copy).toString("utf8")) as PowerShellBridgeResponse;
       } catch {
+        retireBridge(bridge);
         return null;
       }
+      if (!parsed || parsed.id !== reqId) {
+        retireBridge(bridge);
+        return null;
+      }
+      if (
+        !parsed.ok &&
+        (parsed.code === "POWERSHELL_UNAVAILABLE" ||
+          parsed.code === "BRIDGE_EXITED" ||
+          parsed.code === "BRIDGE_DEAD" ||
+          parsed.code === "BRIDGE_SHUTDOWN" ||
+          parsed.code === "BRIDGE_PROTOCOL_ERROR")
+      ) {
+        retireBridge(bridge);
+        return parsed;
+      }
+      bridge.initialized = true;
+      return parsed;
     };
 
     return {
@@ -1066,7 +1666,8 @@ function createNodePowerShellWin32HandleOps(): Win32HandleTraversalOps | undefin
           return { kind: "error", code: "INVALID_DRIVE_ROOT" };
         }
         const ntPath = `\\??\\${match[1]!.toUpperCase()}:\\`;
-        const res = callBridge({ op: "openRoot", ntPath });
+        const bridge = getOrStartBridge();
+        const res = callBridge(bridge, { op: "openRoot", ntPath });
         if (!res) {
           return { kind: "error", code: "BRIDGE_TIMEOUT" };
         }
@@ -1079,26 +1680,36 @@ function createNodePowerShellWin32HandleOps(): Win32HandleTraversalOps | undefin
         if (
           res.kind !== "dir" ||
           typeof res.handle !== "number" ||
+          !Number.isSafeInteger(res.handle) ||
+          res.handle <= 0 ||
           typeof res.finalPath !== "string"
         ) {
           return { kind: "error", code: "BRIDGE_PROTOCOL_ERROR" };
         }
         const canonicalPath = extractCanonicalDriveRootFromFinalPath(res.finalPath);
         if (!canonicalPath) {
-          callBridge({ op: "close", handle: res.handle });
+          callBridge(bridge, { op: "close", handle: res.handle });
           return { kind: "error", code: "NON_LOCAL_ROOT" };
         }
-        return { kind: "dir", handle: res.handle, canonicalPath };
+        const taggedHandle: WorkerBridgeHandle = Object.freeze({
+          __win32BridgeGen: bridge.generation,
+          id: res.handle,
+        });
+        return { kind: "dir", handle: taggedHandle, canonicalPath };
       },
 
       stepComponent(dirHandle: unknown, segment: string): Win32HandleStepResult {
-        if (typeof dirHandle !== "number" || !Number.isSafeInteger(dirHandle) || dirHandle <= 0) {
+        if (!isWorkerBridgeHandle(dirHandle)) {
           return { kind: "error", code: "INVALID_HANDLE" };
         }
         if (!validateStepSegmentInput(segment)) {
           return { kind: "error", code: "EINVAL" };
         }
-        const res = callBridge({ op: "step", handle: dirHandle, segment });
+        const bridge = activeBridge;
+        if (!bridge || bridge.retired || bridge.generation !== dirHandle.__win32BridgeGen) {
+          return { kind: "error", code: "INVALID_HANDLE" };
+        }
+        const res = callBridge(bridge, { op: "step", handle: dirHandle.id, segment });
         if (!res) {
           return { kind: "error", code: "BRIDGE_TIMEOUT" };
         }
@@ -1118,12 +1729,21 @@ function createNodePowerShellWin32HandleOps(): Win32HandleTraversalOps | undefin
         const canonicalName = extractCanonicalSegmentFromFinalPath(res.finalPath);
         if (!canonicalName) {
           if (res.kind === "dir" && typeof res.handle === "number") {
-            callBridge({ op: "close", handle: res.handle });
+            callBridge(bridge, { op: "close", handle: res.handle });
           }
           return { kind: "error", code: "INVALID_CANONICAL_NAME" };
         }
-        if (res.kind === "dir" && typeof res.handle === "number") {
-          return { kind: "dir", handle: res.handle, canonicalName };
+        if (
+          res.kind === "dir" &&
+          typeof res.handle === "number" &&
+          Number.isSafeInteger(res.handle) &&
+          res.handle > 0
+        ) {
+          const taggedHandle: WorkerBridgeHandle = Object.freeze({
+            __win32BridgeGen: bridge.generation,
+            id: res.handle,
+          });
+          return { kind: "dir", handle: taggedHandle, canonicalName };
         }
         if (res.kind === "file") {
           return { kind: "file", canonicalName };
@@ -1132,15 +1752,39 @@ function createNodePowerShellWin32HandleOps(): Win32HandleTraversalOps | undefin
       },
 
       closeHandle(handle: unknown): void {
-        if (typeof handle !== "number" || !Number.isSafeInteger(handle) || handle <= 0) {
+        if (!isWorkerBridgeHandle(handle)) {
           return;
         }
-        callBridge({ op: "close", handle });
+        const bridge = activeBridge;
+        if (!bridge || bridge.retired || bridge.generation !== handle.__win32BridgeGen) {
+          return;
+        }
+        callBridge(bridge, { op: "close", handle: handle.id });
+      },
+
+      shutdown(): void {
+        retireBridge(activeBridge);
       },
     };
   } catch {
     return undefined;
   }
+}
+
+function createNodePowerShellWin32HandleOps(): Win32HandleTraversalOps | undefined {
+  const launch = resolveTrustedWindowsPowerShellLaunch(process.env, existsSync);
+  if (!launch) {
+    return undefined;
+  }
+  return createSyncWorkerWin32HandleOps({
+    executablePath: launch.executablePath,
+    args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+    cwd: launch.cwd,
+    script: WIN32_POWERSHELL_BRIDGE_SCRIPT,
+    initTimeoutMs: 15_000,
+    callTimeoutMs: 5_000,
+    retireOnTimeout: true,
+  });
 }
 
 let cachedDefaultWin32HandleOps: Win32HandleTraversalOps | undefined;

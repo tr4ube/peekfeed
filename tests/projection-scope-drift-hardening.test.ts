@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import {
@@ -19,6 +19,7 @@ import {
   canonicalizePath,
   evaluateScope,
   isPathWithin,
+  isWithin,
   MAX_ATTACHMENTS_PER_EVENT,
   sliceEventsForScope,
   type ScopeFsOps,
@@ -28,13 +29,18 @@ import {
 } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import {
+  createSyncWorkerWin32HandleOps,
   createWin32HandleOpsFromNativeBackend,
   decodeUtf16Le,
   encodeUtf16LeWithNull,
   getDefaultWin32HandleOps,
+  isAllowedLocalWin32DosDeviceTarget,
+  parseSubstDosDeviceDrive,
   parseWin32ReparseDataBuffer,
+  resolveTrustedWindowsPowerShellLaunch,
   setDefaultWin32HandleOpsProviderForTesting,
   WIN32_CONSTANTS,
+  WIN32_POWERSHELL_BRIDGE_SCRIPT,
   type Win32NativeBackend,
 } from "../src/core/win32-handle-ops.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
@@ -8418,6 +8424,33 @@ describe("Astra security & correctness regression hardening", () => {
       const openHandles = new Map<bigint, { key: string; node: FakeNode }>();
       let nextHandle = 0x100n;
       let observedResizeRetry = false;
+      const dosDevices = new Map<string, string>([
+        ["C:", "\\Device\\HarddiskVolume3"],
+        ["R:", "\\Device\\HarddiskVolume4"],
+        ["Z:", "\\Device\\LanmanRedirector\\;Z:00000000\\evil-smb\\share"],
+        ["X:", "\\Device\\HarddiskVolume5"],
+      ]);
+      const driveTypes = new Map<string, number>([
+        ["C:\\", WIN32_CONSTANTS.DRIVE_FIXED],
+        ["R:\\", WIN32_CONSTANTS.DRIVE_FIXED],
+        ["Z:\\", WIN32_CONSTANTS.DRIVE_REMOTE],
+        ["X:\\", WIN32_CONSTANTS.DRIVE_FIXED],
+      ]);
+      nodes.set("\\??\\x:\\", {
+        attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY,
+        finalPath: "\\\\?\\UNC\\evil-smb\\share\\",
+      });
+      let lastWin32Err = 0;
+      const ntOpenCalls: string[] = [];
+
+      const readNullTermUtf16 = (buf: Uint8Array): string => {
+        const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        let chars = 0;
+        while (chars * 2 + 1 < buf.byteLength && view.getUint16(chars * 2, true) !== 0) {
+          chars += 1;
+        }
+        return decodeUtf16Le(buf, 0, chars * 2);
+      };
 
       const backend: Win32NativeBackend = {
         pointerSize,
@@ -8429,6 +8462,34 @@ describe("Astra security & correctness regression hardening", () => {
             addrMap.set(buf, addr);
           }
           return addr;
+        },
+        queryDosDeviceW(deviceNameBuf, targetPathBuf, ucchMax) {
+          const dev = readNullTermUtf16(deviceNameBuf).toUpperCase();
+          const target = dosDevices.get(dev);
+          if (!target) {
+            lastWin32Err = WIN32_CONSTANTS.ERROR_FILE_NOT_FOUND;
+            return 0;
+          }
+          if (target.length + 2 > ucchMax) {
+            lastWin32Err = WIN32_CONSTANTS.ERROR_INSUFFICIENT_BUFFER;
+            return 0;
+          }
+          const encoded = encodeUtf16LeWithNull(target);
+          targetPathBuf.set(encoded, 0);
+          new DataView(targetPathBuf.buffer, targetPathBuf.byteOffset, targetPathBuf.byteLength).setUint16(
+            encoded.byteLength,
+            0,
+            true,
+          );
+          lastWin32Err = 0;
+          return target.length + 2;
+        },
+        getDriveTypeW(rootPathBuf) {
+          const root = readNullTermUtf16(rootPathBuf).toUpperCase();
+          return driveTypes.get(root) ?? WIN32_CONSTANTS.DRIVE_NO_ROOT_DIR;
+        },
+        getLastError() {
+          return lastWin32Err;
         },
         ntOpenFile(outHandleBuf, desiredAccess, oaBuf, _iosb, shareAccess, openOptions, refs) {
           expect(desiredAccess).toBe(WIN32_CONSTANTS.FILE_READ_ATTRIBUTES | WIN32_CONSTANTS.SYNCHRONIZE);
@@ -8452,6 +8513,7 @@ describe("Astra security & correctness regression hardening", () => {
           expect(nameMaxLen).toBe(nameByteLen + 2);
           expect(namePtr).toBe(backend.addressOf(refs.nameUtf16Buf));
           const name = decodeUtf16Le(refs.nameUtf16Buf, 0, nameByteLen);
+          ntOpenCalls.push(name);
 
           let lookupKey: string;
           if (rootHandle === 0n) {
@@ -8539,8 +8601,10 @@ describe("Astra security & correctness regression hardening", () => {
 
       const ops = createWin32HandleOpsFromNativeBackend(backend);
 
-      // Network-mapped Z:\ and reparse root R:\ fail closed and auto-close handles.
+      // Network-mapped Z:\ is rejected BEFORE NtOpenFile; post-open UNC finalPath X:\ and reparse root R:\ fail closed and auto-close handles.
       expect(ops.openRootDir("Z:\\")).toEqual({ kind: "error", code: "NON_LOCAL_ROOT" });
+      expect(ntOpenCalls).toEqual([]);
+      expect(ops.openRootDir("X:\\")).toEqual({ kind: "error", code: "NON_LOCAL_ROOT" });
       expect(ops.openRootDir("R:\\")).toEqual({ kind: "error", code: "REPARSE_ROOT" });
       expect(ops.openRootDir("Q:\\")).toEqual({ kind: "missing" });
       expect(ops.openRootDir("\\\\server\\share")).toEqual({ kind: "error", code: "INVALID_DRIVE_ROOT" });
@@ -8764,4 +8828,837 @@ describe("Astra security & correctness regression hardening", () => {
       ).toEqual({ allowed: true });
     }
   });
+
+  test("55. Windows worker bridge isolates delayed replies after timeout via per-request correlation/slots, retires timed-out bridges, and prevents handle leaks or confusion", async () => {
+    const dir = createFixtureDir();
+
+    // Part A: Same-worker late-reply race (`retireOnTimeout: false`):
+    // The child deliberately holds the first `step` reply (returning directory handle 42) until
+    // the second `step` request arrives and is actively waiting, then emits reply #1 BEFORE reply #2.
+    // The second call MUST NOT receive reply #1, and orphaned handle 42 MUST be closed automatically.
+    const raceTracePath = join(dir, "race-trace.jsonl");
+    const raceChildPath = join(dir, "race-child.cjs");
+    writeFileSync(
+      raceChildPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const tracePath = ${JSON.stringify(raceTracePath)};`,
+        'const log = (entry) => fs.appendFileSync(tracePath, JSON.stringify(entry) + "\\n");',
+        'let heldSlowReq = null;',
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  log({ recv: req });',
+        '  if (req.op === "openRoot") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 1, finalPath: "\\\\\\\\?\\\\C:\\\\" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.segment === "slow-dir") {',
+        '    heldSlowReq = req;',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.segment === "fast-file") {',
+        '    if (heldSlowReq) {',
+        '      const slow = heldSlowReq;',
+        '      heldSlowReq = null;',
+        '      process.stdout.write(JSON.stringify({ id: slow.id, ok: true, kind: "dir", handle: 42, finalPath: "\\\\\\\\?\\\\C:\\\\slow-dir" }) + "\\n");',
+        '    }',
+        '    setTimeout(() => {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\fast-file" }) + "\\n");',
+        '    }, 10);',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    log({ closed: req.handle });',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n");',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const raceOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [raceChildPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 80,
+      retireOnTimeout: false,
+    });
+    expect(raceOps).toBeDefined();
+    try {
+      const rootRes = raceOps!.openRootDir("C:\\");
+      expect(rootRes.kind).toBe("dir");
+      if (rootRes.kind !== "dir") throw new Error("expected dir");
+
+      // First call times out while child holds reply #1.
+      expect(raceOps!.stepComponent(rootRes.handle, "slow-dir")).toEqual({
+        kind: "error",
+        code: "BRIDGE_TIMEOUT",
+      });
+
+      // Second call triggers reply #1 FIRST while waiting, then reply #2.
+      // It MUST receive reply #2 ("fast-file"), NEVER reply #1 ("slow-dir" dir handle 42).
+      expect(raceOps!.stepComponent(rootRes.handle, "fast-file")).toEqual({
+        kind: "file",
+        canonicalName: "fast-file",
+      });
+
+      raceOps!.closeHandle(rootRes.handle);
+    } finally {
+      raceOps!.shutdown();
+    }
+
+    // Wait briefly for trace flush and confirm orphaned late handle 42 was auto-closed.
+    let closedHandles: number[] = [];
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      if (existsSyncSafe(raceTracePath)) {
+        const rows = readFileSync(raceTracePath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as { closed?: number });
+        closedHandles = rows.filter((r) => typeof r.closed === "number").map((r) => r.closed!);
+        if (closedHandles.includes(42)) break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(closedHandles).toContain(42);
+    expect(closedHandles).toContain(1);
+
+    // Part B: Production default (`retireOnTimeout: true`):
+    // Timeout permanently retires generation 1, invalidates generation 1 handles (so old handles
+    // cannot collide with generation 2's same numeric ID 1), and shuts down child 1 cleanly.
+    const retireTracePath = join(dir, "retire-trace.jsonl");
+    const retireChildPath = join(dir, "retire-child.cjs");
+    writeFileSync(
+      retireChildPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const tracePath = ${JSON.stringify(retireTracePath)};`,
+        'const pid = process.pid;',
+        'const log = (entry) => fs.appendFileSync(tracePath, JSON.stringify({ pid, ...entry }) + "\\n");',
+        'const handles = new Set();',
+        'let nextH = 1;',
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  if (req.op === "openRoot") {',
+        '    const h = nextH++;',
+        '    handles.add(h);',
+        '    const drive = req.ntPath.slice(4, 6);',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: h, finalPath: "\\\\\\\\?\\\\" + drive + "\\\\" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step") {',
+        '    if (!handles.has(req.handle)) {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: false, code: "INVALID_HANDLE" }) + "\\n");',
+        '      return;',
+        '    }',
+        '    if (req.segment === "slow-dir") {',
+        '      setTimeout(() => {',
+        '        const h = nextH++;',
+        '        handles.add(h);',
+        '        process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: h, finalPath: "\\\\\\\\?\\\\C:\\\\slow-dir" }) + "\\n");',
+        '      }, 180);',
+        '      return;',
+        '    }',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\D:\\\\" + req.segment }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    handles.delete(req.handle);',
+        '    log({ closed: req.handle });',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n");',
+        '  }',
+        '});',
+        'rl.on("close", () => { log({ closedAll: handles.size }); handles.clear(); });',
+        'process.on("SIGTERM", () => { log({ closedAll: handles.size }); handles.clear(); process.exit(0); });',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const retireOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [retireChildPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 70,
+      retireOnTimeout: true,
+    });
+    expect(retireOps).toBeDefined();
+    try {
+      const gen1Root = retireOps!.openRootDir("C:\\");
+      expect(gen1Root.kind).toBe("dir");
+      if (gen1Root.kind !== "dir") throw new Error("expected gen1 dir");
+
+      // Call 1 times out and retires generation 1.
+      expect(retireOps!.stepComponent(gen1Root.handle, "slow-dir")).toEqual({
+        kind: "error",
+        code: "BRIDGE_TIMEOUT",
+      });
+      // Reusing retired generation 1 handle immediately fails closed.
+      expect(retireOps!.stepComponent(gen1Root.handle, "fast.txt")).toEqual({
+        kind: "error",
+        code: "INVALID_HANDLE",
+      });
+
+      // A new root open starts fresh generation 2 (whose first handle also has internal numeric id 1).
+      const gen2Root = retireOps!.openRootDir("D:\\");
+      expect(gen2Root.kind).toBe("dir");
+      if (gen2Root.kind !== "dir") throw new Error("expected gen2 dir");
+      expect(gen2Root.canonicalPath).toBe("D:\\");
+
+      // Closing the stale gen1Root handle MUST NOT close gen2Root's handle!
+      retireOps!.closeHandle(gen1Root.handle);
+      expect(retireOps!.stepComponent(gen2Root.handle, "still-valid.txt")).toEqual({
+        kind: "file",
+        canonicalName: "still-valid.txt",
+      });
+      retireOps!.closeHandle(gen2Root.handle);
+    } finally {
+      retireOps!.shutdown();
+    }
+
+    // Confirm retired child 1 tore down and closed all handles.
+    let sawClosedAll = false;
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      if (existsSyncSafe(retireTracePath)) {
+        const rows = readFileSync(retireTracePath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as { closedAll?: number });
+        if (rows.some((r) => typeof r.closedAll === "number")) {
+          sawClosedAll = true;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(sawClosedAll).toBe(true);
+  });
+
+  test("56. Windows PowerShell fallback resolves only trusted absolute SystemRoot path with safe cwd, never workspace-local or PATH executables", () => {
+    const dir = createFixtureDir();
+    const fakeWorkspace = join(dir, "untrusted-repo");
+    const fakePathDir = join(dir, "poisoned-path");
+    mkdirSync(fakeWorkspace, { recursive: true });
+    mkdirSync(fakePathDir, { recursive: true });
+    writeFileSync(join(fakeWorkspace, "powershell.exe"), "malicious-cwd-binary", "utf8");
+    writeFileSync(join(fakeWorkspace, "pwsh.exe"), "malicious-cwd-pwsh", "utf8");
+    writeFileSync(join(fakePathDir, "powershell.exe"), "malicious-path-binary", "utf8");
+    writeFileSync(join(fakePathDir, "pwsh.exe"), "malicious-path-pwsh", "utf8");
+
+    const trustedExe = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const existsOnlyTrusted = (p: string): boolean => p === trustedExe;
+
+    // Poisoned PATH and attacker cwd files are ignored; only trusted SystemRoot executable + safe cwd are returned.
+    const launch = resolveTrustedWindowsPowerShellLaunch(
+      {
+        SystemRoot: "C:\\Windows",
+        PATH: `${fakePathDir};${fakeWorkspace}`,
+      },
+      existsOnlyTrusted,
+    );
+    expect(launch).toEqual({
+      executablePath: trustedExe,
+      cwd: "C:\\Windows",
+    });
+
+    // Case-insensitive WINDIR fallback with trailing backslash normalizes drive letter and strips trailing slash.
+    const windirExe = "D:\\WinNT\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    expect(
+      resolveTrustedWindowsPowerShellLaunch(
+        { windir: "d:\\WinNT\\", PATH: fakePathDir },
+        (p) => p === windirExe,
+      ),
+    ).toEqual({
+      executablePath: windirExe,
+      cwd: "D:\\WinNT",
+    });
+
+    // When trusted PowerShell is missing at SystemRoot, fail closed (NEVER fall back to workspace/PATH powershell.exe or pwsh.exe).
+    expect(
+      resolveTrustedWindowsPowerShellLaunch(
+        { SystemRoot: "C:\\Windows", PATH: `${fakePathDir};${fakeWorkspace}` },
+        () => false,
+      ),
+    ).toBeNull();
+
+    // Missing, relative, UNC, device, drive-relative, forward-slash, traversal, or control-char SystemRoot values fail closed.
+    const badEnvCases: NodeJS.ProcessEnv[] = [
+      { PATH: `${fakePathDir};${fakeWorkspace}` },
+      { SystemRoot: "", WINDIR: "" },
+      { SystemRoot: "Windows" },
+      { SystemRoot: ".\\Windows" },
+      { SystemRoot: "\\\\evil-smb\\share\\Windows" },
+      { SystemRoot: "\\\\?\\C:\\Windows" },
+      { SystemRoot: "C:Windows" },
+      { SystemRoot: "C:\\" },
+      { SystemRoot: "C:\\Windows\\..\\evil" },
+      { SystemRoot: "C:\\Windows\\." },
+      { SystemRoot: "C:/Windows" },
+      { SystemRoot: " C:\\Windows " },
+      { SystemRoot: "C:\\Windows\0" },
+      { SystemRoot: "C:\\Windows " },
+    ];
+    for (const badEnv of badEnvCases) {
+      expect(
+        resolveTrustedWindowsPowerShellLaunch(badEnv, () => true),
+        `badEnv=${JSON.stringify(badEnv)}`,
+      ).toBeNull();
+    }
+  });
+
+  test("57. mapped network drives and non-local devices are rejected BEFORE NtOpenFile in both native FFI and PowerShell bridge backends", () => {
+    // Part A: Pure DOS device target classifier checks.
+    expect(isAllowedLocalWin32DosDeviceTarget("\\Device\\HarddiskVolume3")).toBe(true);
+    expect(isAllowedLocalWin32DosDeviceTarget("\\Device\\Harddisk0\\Partition1")).toBe(true);
+    expect(isAllowedLocalWin32DosDeviceTarget("\\Device\\Volume{12345678-1234-1234-1234-1234567890ab}")).toBe(true);
+    expect(isAllowedLocalWin32DosDeviceTarget("\\Device\\Ramdisk0")).toBe(true);
+    expect(isAllowedLocalWin32DosDeviceTarget("\\Device\\LanmanRedirector\\;Z:00000000\\evil-smb\\share")).toBe(false);
+    expect(isAllowedLocalWin32DosDeviceTarget("\\Device\\Mup\\evil-smb\\share")).toBe(false);
+    expect(isAllowedLocalWin32DosDeviceTarget("\\Device\\WebDavRedirector\\evil\\share")).toBe(false);
+    expect(isAllowedLocalWin32DosDeviceTarget("\\Device\\VBoxMiniRdr\\share")).toBe(false);
+    expect(isAllowedLocalWin32DosDeviceTarget("\\??\\UNC\\evil-smb\\share")).toBe(false);
+    expect(parseSubstDosDeviceDrive("\\??\\C:\\work")).toBe("C");
+    expect(parseSubstDosDeviceDrive("\\??\\z:")).toBe("Z");
+    expect(parseSubstDosDeviceDrive("\\??\\UNC\\evil-smb\\share")).toBeNull();
+
+    // Part B: Native/FFI backend rejects mapped, MUP, WebDAV, UNC-subst, chained-remote-subst,
+    // cyclic-subst, and DRIVE_REMOTE drives BEFORE NtOpenFile is ever reached.
+    const dosDevices = new Map<string, string>([
+      ["C:", "\\Device\\HarddiskVolume3"],
+      ["L:", "\\??\\C:\\work"],
+      ["Z:", "\\Device\\LanmanRedirector\\;Z:00000000\\evil-smb\\share"],
+      ["M:", "\\Device\\Mup\\evil-smb\\share"],
+      ["W:", "\\Device\\WebDavRedirector\\evil\\share"],
+      ["U:", "\\??\\UNC\\evil-smb\\share"],
+      ["S:", "\\??\\Z:\\subdir"],
+      ["A:", "\\??\\B:\\"],
+      ["B:", "\\??\\A:\\"],
+      ["R:", "\\Device\\HarddiskVolume9"],
+      ["N:", "\\Device\\HarddiskVolume10"],
+      ["V:", `\\??\\C:\\${"x".repeat(600)}`],
+    ]);
+    const driveTypes = new Map<string, number>([
+      ["C:\\", WIN32_CONSTANTS.DRIVE_FIXED],
+      ["L:\\", WIN32_CONSTANTS.DRIVE_FIXED],
+      ["R:\\", WIN32_CONSTANTS.DRIVE_REMOTE],
+      ["N:\\", WIN32_CONSTANTS.DRIVE_UNKNOWN],
+      ["V:\\", WIN32_CONSTANTS.DRIVE_FIXED],
+    ]);
+    const ntOpenCalls: string[] = [];
+    const driveTypeCalls: string[] = [];
+    let lastErr = 0;
+    let observedDosResize = false;
+    const addrMap = new WeakMap<Uint8Array, bigint>();
+    let nextAddr = 0x20000n;
+    const openHandles = new Set<bigint>();
+    let nextHandle = 0x200n;
+
+    const readNullTermUtf16 = (buf: Uint8Array): string => {
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      let chars = 0;
+      while (chars * 2 + 1 < buf.byteLength && view.getUint16(chars * 2, true) !== 0) {
+        chars += 1;
+      }
+      return decodeUtf16Le(buf, 0, chars * 2);
+    };
+
+    const backend: Win32NativeBackend = {
+      pointerSize: 8,
+      addressOf(buf) {
+        let addr = addrMap.get(buf);
+        if (addr === undefined) {
+          addr = nextAddr;
+          nextAddr += 0x1000n;
+          addrMap.set(buf, addr);
+        }
+        return addr;
+      },
+      queryDosDeviceW(deviceNameBuf, targetPathBuf, ucchMax) {
+        const dev = readNullTermUtf16(deviceNameBuf).toUpperCase();
+        const target = dosDevices.get(dev);
+        if (!target) {
+          lastErr = WIN32_CONSTANTS.ERROR_FILE_NOT_FOUND;
+          return 0;
+        }
+        if (target.length + 2 > ucchMax) {
+          observedDosResize = true;
+          lastErr = WIN32_CONSTANTS.ERROR_INSUFFICIENT_BUFFER;
+          return 0;
+        }
+        const encoded = encodeUtf16LeWithNull(target);
+        targetPathBuf.set(encoded, 0);
+        new DataView(targetPathBuf.buffer, targetPathBuf.byteOffset, targetPathBuf.byteLength).setUint16(
+          encoded.byteLength,
+          0,
+          true,
+        );
+        lastErr = 0;
+        return target.length + 2;
+      },
+      getDriveTypeW(rootPathBuf) {
+        const root = readNullTermUtf16(rootPathBuf).toUpperCase();
+        driveTypeCalls.push(root);
+        return driveTypes.get(root) ?? WIN32_CONSTANTS.DRIVE_NO_ROOT_DIR;
+      },
+      getLastError() {
+        return lastErr;
+      },
+      ntOpenFile(outHandleBuf, _access, _oa, _iosb, _share, _options, refs) {
+        const name = readNullTermUtf16(refs.nameUtf16Buf);
+        ntOpenCalls.push(name);
+        const h = nextHandle;
+        nextHandle += 4n;
+        openHandles.add(h);
+        new DataView(outHandleBuf.buffer, outHandleBuf.byteOffset, outHandleBuf.byteLength).setBigUint64(0, h, true);
+        return WIN32_CONSTANTS.STATUS_SUCCESS;
+      },
+      getFileInformationByHandle(_handle, fileInfoBuf) {
+        new DataView(fileInfoBuf.buffer, fileInfoBuf.byteOffset, fileInfoBuf.byteLength).setUint32(
+          0,
+          WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY,
+          true,
+        );
+        return 1;
+      },
+      deviceIoControlGetReparsePoint() {
+        return 0;
+      },
+      getFinalPathNameByHandleW(_handle, outBuf, cch) {
+        const fp = "\\\\?\\C:\\";
+        if (fp.length >= cch) return fp.length + 1;
+        outBuf.set(encodeUtf16LeWithNull(fp), 0);
+        return fp.length;
+      },
+      closeHandle(handle) {
+        openHandles.delete(handle);
+      },
+    };
+
+    const ops = createWin32HandleOpsFromNativeBackend(backend);
+
+    // Every remote/mapped/redirector/chained-remote/cyclic drive MUST fail BEFORE NtOpenFile AND BEFORE GetDriveTypeW.
+    for (const remoteDrive of ["Z:\\", "M:\\", "W:\\", "U:\\", "S:\\", "A:\\"]) {
+      expect(ops.openRootDir(remoteDrive), `remoteDrive=${remoteDrive}`).toEqual({
+        kind: "error",
+        code: "NON_LOCAL_ROOT",
+      });
+    }
+    expect(driveTypeCalls).toEqual([]);
+    expect(ntOpenCalls).toEqual([]);
+
+    // Drives whose GetDriveTypeW reports DRIVE_REMOTE or DRIVE_UNKNOWN MUST fail BEFORE NtOpenFile.
+    expect(ops.openRootDir("R:\\")).toEqual({ kind: "error", code: "NON_LOCAL_ROOT" });
+    expect(ops.openRootDir("N:\\")).toEqual({ kind: "error", code: "NON_LOCAL_ROOT" });
+    expect(driveTypeCalls).toEqual(["R:\\", "N:\\"]);
+    expect(ntOpenCalls).toEqual([]);
+
+    // Missing drive letter returns missing BEFORE NtOpenFile.
+    expect(ops.openRootDir("Q:\\")).toEqual({ kind: "missing" });
+    expect(ntOpenCalls).toEqual([]);
+
+    // Local drive C:\, local subst L:\ -> C:\work, and long subst V:\ (triggering buffer resize) succeed.
+    for (const localDrive of ["C:\\", "L:\\", "V:\\"]) {
+      const res = ops.openRootDir(localDrive);
+      expect(res.kind, `localDrive=${localDrive}`).toBe("dir");
+      if (res.kind === "dir") {
+        ops.closeHandle(res.handle);
+      }
+    }
+    expect(observedDosResize).toBe(true);
+    expect(ntOpenCalls).toEqual(["\\??\\C:\\", "\\??\\L:\\", "\\??\\V:\\"]);
+    expect(openHandles.size).toBe(0);
+
+    // Part C: PowerShell backend pre-open check verification (both C# bridge script ordering
+    // and worker-bridge end-to-end rejection before root open).
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("QueryDosDeviceW");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("GetDriveTypeW");
+    const openRootStart = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("public static Hashtable OpenRoot(string ntPath)");
+    const validateIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("ValidateLocalDrive(", openRootStart);
+    const openRelativeIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("OpenRelative(", openRootStart);
+    expect(openRootStart).toBeGreaterThan(-1);
+    expect(validateIdx).toBeGreaterThan(openRootStart);
+    expect(openRelativeIdx).toBeGreaterThan(validateIdx);
+
+    const dir = createFixtureDir();
+    const psTracePath = join(dir, "ps-mapped-trace.jsonl");
+    const psSimChildPath = join(dir, "ps-mapped-child.cjs");
+    writeFileSync(
+      psSimChildPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const tracePath = ${JSON.stringify(psTracePath)};`,
+        'const log = (entry) => fs.appendFileSync(tracePath, JSON.stringify(entry) + "\\n");',
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  if (req.op === "openRoot") {',
+        '    const drive = req.ntPath.slice(4, 5).toUpperCase();',
+        '    if (drive === "Z") {',
+        '      log({ op: "precheck_reject", drive });',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: false, code: "NON_LOCAL_ROOT" }) + "\\n");',
+        '      return;',
+        '    }',
+        '    log({ op: "ntOpenFile", ntPath: req.ntPath });',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 1, finalPath: "\\\\\\\\?\\\\" + drive + ":\\\\" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n");',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+    const psBridgeOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [psSimChildPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 2_000,
+    });
+    expect(psBridgeOps).toBeDefined();
+    try {
+      expect(psBridgeOps!.openRootDir("Z:\\")).toEqual({ kind: "error", code: "NON_LOCAL_ROOT" });
+      const okRoot = psBridgeOps!.openRootDir("C:\\");
+      expect(okRoot.kind).toBe("dir");
+      if (okRoot.kind === "dir") {
+        psBridgeOps!.closeHandle(okRoot.handle);
+      }
+    } finally {
+      psBridgeOps!.shutdown();
+    }
+    const psEvents = readFileSync(psTracePath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { op: string; drive?: string; ntPath?: string });
+    expect(psEvents).toEqual([
+      { op: "precheck_reject", drive: "Z" },
+      { op: "ntOpenFile", ntPath: "\\??\\C:\\" },
+    ]);
+  });
+
+  test("58. Windows canonical containment rejects case-sensitive NTFS sibling escapes while allowing alternate-case spellings of the same case-insensitive directory", () => {
+    // Direct case-sensitive isWithin checks for canonical Win32 paths.
+    expect(isWithin("C:\\work\\Repo", "C:\\work\\Repo\\src\\main.ts", "win32")).toBe(true);
+    expect(isWithin("C:\\work\\Repo", "c:\\work\\Repo\\src\\main.ts", "win32")).toBe(true);
+    expect(isWithin("C:\\work\\Repo", "C:\\work\\repo", "win32")).toBe(false);
+    expect(isWithin("C:\\work\\Repo", "C:\\work\\repo\\secret.txt", "win32")).toBe(false);
+
+    // Part A: Case-sensitive parent `C:\work` containing distinct siblings `Repo` and `repo`,
+    // with junction `C:\work\Repo\junc` pointing to `C:\work\repo`.
+    const createCaseAwareWin32Fs = (params: {
+      caseSensitiveParents: ReadonlySet<string>;
+      dirs: readonly string[];
+      files: readonly string[];
+      reparsePoints?: ReadonlyMap<string, string>;
+    }): ScopeFsOps => {
+      const openHandles = new Map<number, string>();
+      let nextId = 1;
+      const reparse = params.reparsePoints ?? new Map<string, string>();
+
+      const resolveChild = (
+        parentPath: string,
+        segment: string,
+      ): { kind: "dir" | "file" | "reparse"; fullPath: string; canonicalName: string; target?: string } | null => {
+        const cs = params.caseSensitiveParents.has(parentPath);
+        const matches = (entry: string): boolean => {
+          const idx = entry.lastIndexOf("\\");
+          if (idx < 0) return false;
+          const entryParent = idx === 2 ? entry.slice(0, 3) : entry.slice(0, idx);
+          if (entryParent !== parentPath) return false;
+          const entryName = entry.slice(idx + 1);
+          return cs ? entryName === segment : entryName.toLowerCase() === segment.toLowerCase();
+        };
+        for (const [linkPath, target] of reparse) {
+          if (matches(linkPath)) {
+            const name = linkPath.slice(linkPath.lastIndexOf("\\") + 1);
+            return { kind: "reparse", fullPath: linkPath, canonicalName: name, target };
+          }
+        }
+        for (const dirPath of params.dirs) {
+          if (matches(dirPath)) {
+            const name = dirPath.slice(dirPath.lastIndexOf("\\") + 1);
+            return { kind: "dir", fullPath: dirPath, canonicalName: name };
+          }
+        }
+        for (const filePath of params.files) {
+          if (matches(filePath)) {
+            const name = filePath.slice(filePath.lastIndexOf("\\") + 1);
+            return { kind: "file", fullPath: filePath, canonicalName: name };
+          }
+        }
+        return null;
+      };
+
+      const win32HandleOps: Win32HandleTraversalOps = {
+        openRootDir(driveRoot) {
+          const upper = `${driveRoot[0]!.toUpperCase()}:\\`;
+          if (!params.dirs.includes(upper)) return { kind: "missing" };
+          const id = nextId++;
+          openHandles.set(id, upper);
+          return { kind: "dir", handle: id, canonicalPath: upper };
+        },
+        stepComponent(dirHandle, segment) {
+          const parentPath = openHandles.get(dirHandle as number);
+          if (!parentPath) return { kind: "error", code: "INVALID_HANDLE" };
+          const child = resolveChild(parentPath, segment);
+          if (!child) return { kind: "missing" };
+          if (child.kind === "reparse") {
+            return { kind: "reparse", target: child.target! };
+          }
+          if (child.kind === "file") {
+            return { kind: "file", canonicalName: child.canonicalName };
+          }
+          const id = nextId++;
+          openHandles.set(id, child.fullPath);
+          return { kind: "dir", handle: id, canonicalName: child.canonicalName };
+        },
+        closeHandle(handle) {
+          openHandles.delete(handle as number);
+        },
+      };
+
+      return {
+        realpathSync: () => {
+          throw new Error("Win32 walker must not call realpathSync");
+        },
+        lstatSync: () => {
+          throw new Error("Win32 walker must not call lstatSync");
+        },
+        readlinkSync: () => {
+          throw new Error("Win32 walker must not call readlinkSync");
+        },
+        win32HandleOps,
+      };
+    };
+
+    const caseSensitiveFs = createCaseAwareWin32Fs({
+      caseSensitiveParents: new Set(["C:\\work"]),
+      dirs: ["C:\\", "C:\\work", "C:\\work\\Repo", "C:\\work\\Repo\\src", "C:\\work\\repo"],
+      files: ["C:\\work\\Repo\\src\\main.ts", "C:\\work\\repo\\secret.txt"],
+      reparsePoints: new Map([["C:\\work\\Repo\\junc", "C:\\work\\repo"]]),
+    });
+    const csOpts = { platform: "win32" as const, fsOps: caseSensitiveFs };
+
+    expect(canonicalizePath("C:\\work\\Repo\\junc\\secret.txt", csOpts)).toBe("C:\\work\\repo\\secret.txt");
+    expect(isPathWithin("C:\\work\\Repo\\junc\\secret.txt", "C:\\work\\Repo", undefined, "C:\\work\\Repo", csOpts)).toBe(false);
+    expect(isPathWithin("junc\\secret.txt", "C:\\work\\Repo", "C:\\work\\Repo", "C:\\work\\Repo", csOpts)).toBe(false);
+    expect(isPathWithin("C:\\work\\repo\\secret.txt", "C:\\work\\Repo", undefined, "C:\\work\\Repo", csOpts)).toBe(false);
+    expect(isPathWithin("C:\\work\\Repo\\src\\main.ts", "C:\\work\\Repo", undefined, "C:\\work\\Repo", csOpts)).toBe(true);
+
+    const repoScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "C:\\work\\Repo" },
+    };
+    for (const escapingPath of [
+      "C:\\work\\Repo\\junc\\secret.txt",
+      "junc\\secret.txt",
+      "C:\\work\\repo\\secret.txt",
+    ]) {
+      const ev: RawAgentEvent = {
+        id: `cs-escape-${escapingPath}`,
+        ts: 100,
+        kind: "file_change",
+        filePath: escapingPath,
+        changeType: "modify",
+        context: { repoPath: "C:\\work\\Repo" },
+      };
+      expect(evaluateScope(ev, repoScope, { ...csOpts, workspaceRoot: "C:\\work\\Repo" })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(verifyEventWorkspaceContainment(ev, "C:\\work\\Repo", csOpts)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: escapingPath,
+      });
+    }
+
+    const okInRepoEv: RawAgentEvent = {
+      id: "cs-ok",
+      ts: 101,
+      kind: "file_change",
+      filePath: "C:\\work\\Repo\\src\\main.ts",
+      changeType: "modify",
+    };
+    expect(evaluateScope(okInRepoEv, repoScope, { ...csOpts, workspaceRoot: "C:\\work\\Repo" })).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(okInRepoEv, "C:\\work\\Repo", csOpts)).toEqual({
+      allowed: true,
+    });
+
+    // Part B: Ordinary case-insensitive NTFS directory `C:\work\Repo`, where alternate-case
+    // spelling `C:\work\REPO\src\main.ts` canonicalizes to `C:\work\Repo\src\main.ts` -> MUST ALLOW.
+    const caseInsensitiveFs = createCaseAwareWin32Fs({
+      caseSensitiveParents: new Set(),
+      dirs: ["C:\\", "C:\\work", "C:\\work\\Repo", "C:\\work\\Repo\\src"],
+      files: ["C:\\work\\Repo\\src\\main.ts"],
+    });
+    const ciOpts = { platform: "win32" as const, fsOps: caseInsensitiveFs };
+
+    expect(canonicalizePath("C:\\work\\REPO\\src\\main.ts", ciOpts)).toBe("C:\\work\\Repo\\src\\main.ts");
+    expect(isPathWithin("C:\\work\\REPO\\src\\main.ts", "C:\\work\\Repo", undefined, "C:\\work\\Repo", ciOpts)).toBe(true);
+    expect(isPathWithin("C:\\work\\REPO\\SRC\\MAIN.TS", "C:\\work\\Repo", undefined, "C:\\work\\Repo", ciOpts)).toBe(true);
+    expect(isPathWithin("C:\\work\\REPO\\src\\new.ts", "C:\\work\\Repo", undefined, "C:\\work\\Repo", ciOpts)).toBe(true);
+    expect(isPathWithin("C:\\work\\Repo\\src\\main.ts", "C:\\work\\REPO", undefined, "C:\\work\\REPO", ciOpts)).toBe(true);
+
+    const altCaseEv: RawAgentEvent = {
+      id: "ci-alt-case",
+      ts: 200,
+      kind: "file_change",
+      filePath: "C:\\work\\REPO\\src\\main.ts",
+      changeType: "modify",
+    };
+    expect(evaluateScope(altCaseEv, repoScope, { ...ciOpts, workspaceRoot: "C:\\work\\Repo" })).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(altCaseEv, "C:\\work\\Repo", ciOpts)).toEqual({
+      allowed: true,
+    });
+
+    const altCaseRelEv: RawAgentEvent = {
+      id: "ci-alt-case-rel",
+      ts: 201,
+      kind: "file_change",
+      filePath: "src\\main.ts",
+      changeType: "modify",
+      context: { repoPath: "C:\\work\\REPO" },
+    };
+    expect(evaluateScope(altCaseRelEv, repoScope, { ...ciOpts, workspaceRoot: "C:\\work\\Repo" })).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(altCaseRelEv, "C:\\work\\Repo", ciOpts)).toEqual({
+      allowed: true,
+    });
+  });
+
+  test("59. redactProjectedEvent preserves already-projected event, speaker, and subagent IDs across repeated passes without optional resolver", () => {
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/work/demo" });
+
+    // Event ID ending in reserved `-id<8hex>` suffix: projected once to `task-id_12345678`,
+    // then rescrubbed twice WITHOUT optional resolver -> MUST remain `task-id_12345678` (never double-escaped).
+    const rawChat: RawMessageEvent = {
+      id: "task-id12345678",
+      ts: 1_000,
+      kind: "message",
+      role: "assistant",
+      speaker: { name: "helper", kind: "bot", id: "speaker-idabcdef01" },
+      text: "Working on task",
+    };
+    const projChat = pipeline.project(rawChat, 1, DEFAULT_DISCLOSURE_CONFIG);
+    expect(projChat.status).toBe("emitted");
+    if (projChat.status !== "emitted" || projChat.event.kind !== "chat") {
+      throw new Error("Expected projected chat event");
+    }
+    expect(projChat.event.id).toBe("task-id_12345678");
+    expect(projChat.event.payload.speaker.id).toBe("speaker-id_abcdef01");
+
+    const pass1 = pipeline.redactProjectedEvent(projChat.event, DEFAULT_DISCLOSURE_CONFIG);
+    const pass2 = pipeline.redactProjectedEvent(pass1, DEFAULT_DISCLOSURE_CONFIG);
+    expect(pass1.id).toBe("task-id_12345678");
+    expect(pass2.id).toBe("task-id_12345678");
+    if (pass1.kind !== "chat" || pass2.kind !== "chat") {
+      throw new Error("Expected chat event");
+    }
+    expect(pass1.payload.speaker.id).toBe("speaker-id_abcdef01");
+    expect(pass2.payload.speaker.id).toBe("speaker-id_abcdef01");
+
+    // Also verify HMAC-hashed projected IDs (from PII redaction) remain stable across repeated passes without resolver.
+    const rawPiiChat: RawMessageEvent = {
+      id: "alice@example.test",
+      ts: 1_001,
+      kind: "message",
+      role: "user",
+      speaker: { name: "alice", kind: "human", id: "alice@example.test" },
+      text: "Hello",
+    };
+    const projPii = pipeline.project(rawPiiChat, 2, DEFAULT_DISCLOSURE_CONFIG);
+    expect(projPii.status).toBe("emitted");
+    if (projPii.status !== "emitted" || projPii.event.kind !== "chat") {
+      throw new Error("Expected projected PII chat event");
+    }
+    expect(projPii.event.id).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
+    const piiPass1 = pipeline.redactProjectedEvent(projPii.event, DEFAULT_DISCLOSURE_CONFIG);
+    const piiPass2 = pipeline.redactProjectedEvent(piiPass1, DEFAULT_DISCLOSURE_CONFIG);
+    expect(piiPass1.id).toBe(projPii.event.id);
+    expect(piiPass2.id).toBe(projPii.event.id);
+    if (piiPass1.kind !== "chat" || piiPass2.kind !== "chat") {
+      throw new Error("Expected chat event");
+    }
+    expect(piiPass1.payload.speaker.id).toBe(projPii.event.payload.speaker.id);
+    expect(piiPass2.payload.speaker.id).toBe(projPii.event.payload.speaker.id);
+
+    // Subagent summary IDs also stay stable across repeated passes without resolver.
+    const rawSub: RawAgentEvent = {
+      id: "subev-id11223344",
+      ts: 1_002,
+      kind: "subagent_event",
+      parentEventId: "parent-id55667788",
+      parentChildId: "pchild-id99aabbcc",
+      childId: "child-idddeeff00",
+      title: "Worker",
+      status: "running",
+      touchedFiles: [],
+    };
+    const projSub = pipeline.project(rawSub, 3, DEFAULT_DISCLOSURE_CONFIG);
+    expect(projSub.status).toBe("emitted");
+    if (projSub.status !== "emitted" || projSub.event.kind !== "subagent_summary") {
+      throw new Error("Expected subagent_summary");
+    }
+    const subPass1 = pipeline.redactProjectedEvent(projSub.event, DEFAULT_DISCLOSURE_CONFIG);
+    const subPass2 = pipeline.redactProjectedEvent(subPass1, DEFAULT_DISCLOSURE_CONFIG);
+    expect(subPass1.id).toBe("subev-id_11223344");
+    expect(subPass2.id).toBe("subev-id_11223344");
+    if (subPass1.kind !== "subagent_summary" || subPass2.kind !== "subagent_summary") {
+      throw new Error("Expected subagent_summary");
+    }
+    expect(subPass1.payload.parentEventId).toBe("parent-id_55667788");
+    expect(subPass2.payload.parentEventId).toBe("parent-id_55667788");
+    expect(subPass1.payload.parentChildId).toBe("pchild-id_99aabbcc");
+    expect(subPass2.payload.parentChildId).toBe("pchild-id_99aabbcc");
+    expect(subPass1.payload.childId).toBe("child-id_ddeeff00");
+    expect(subPass2.payload.childId).toBe("child-id_ddeeff00");
+
+    // With explicit canonical raw resolver, both same-disclosure and PII-toggling work identically.
+    const rawMap = new Map<string, string>([
+      [projChat.event.id, rawChat.id],
+      [projPii.event.id, rawPiiChat.id],
+    ]);
+    const withResolver = pipeline.redactProjectedEvent(projChat.event, DEFAULT_DISCLOSURE_CONFIG, {
+      resolveRawIdentifier: (id) => rawMap.get(id),
+    });
+    expect(withResolver.id).toBe("task-id_12345678");
+    const piiToggledOff = pipeline.redactProjectedEvent(
+      projPii.event,
+      { ...DEFAULT_DISCLOSURE_CONFIG, redactPii: false },
+      { resolveRawIdentifier: (id) => rawMap.get(id) },
+    );
+    expect(piiToggledOff.id).toBe("alice@example.test");
+  });
 });
+
+function existsSyncSafe(filePath: string): boolean {
+  try {
+    readFileSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}

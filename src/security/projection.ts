@@ -115,7 +115,7 @@ export interface RedactProjectedEventOptions {
    * When provided, identifier redaction hashes the canonical raw identity instead of
    * re-hashing an already-projected identifier.
    */
-  resolveRawIdentifier?: (id: string, kind: ProjectedIdentifierKind) => string;
+  resolveRawIdentifier?: (id: string, kind: ProjectedIdentifierKind) => string | undefined;
 }
 
 export class RedactionPipeline {
@@ -173,12 +173,21 @@ export class RedactionPipeline {
     disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
     acc?: RedactionAccumulator,
   ): string {
+    return this.redactIdentifierInternal(input, disclosure, acc, true);
+  }
+
+  private redactIdentifierInternal(
+    input: string,
+    disclosure: DisclosureConfig,
+    acc: RedactionAccumulator | undefined,
+    escapeGeneratedSuffix: boolean,
+  ): string {
     if (typeof input !== "string" || !input) {
       return "";
     }
     const scrubbed = this.redactText(input, disclosure, acc);
     if (scrubbed === input) {
-      if (GENERATED_ID_SUFFIX_RE.test(input)) {
+      if (escapeGeneratedSuffix && GENERATED_ID_SUFFIX_RE.test(input)) {
         return input.replace(GENERATED_ID_SUFFIX_RE, "$1_$2");
       }
       return input;
@@ -568,8 +577,11 @@ export class RedactionPipeline {
     const acc = new RedactionAccumulator();
     acc.merge(event.redactions.count, event.redactions.categories);
     const redactId = (id: string, kind: ProjectedIdentifierKind): string => {
-      const canonicalRaw = options?.resolveRawIdentifier?.(id, kind) ?? id;
-      return this.redactIdentifier(canonicalRaw, disclosure, acc);
+      const canonicalRaw = options?.resolveRawIdentifier?.(id, kind);
+      if (canonicalRaw !== undefined && canonicalRaw !== id) {
+        return this.redactIdentifierInternal(canonicalRaw, disclosure, acc, true);
+      }
+      return this.redactIdentifierInternal(id, disclosure, acc, false);
     };
     const safeEventId = redactId(event.id, "event");
     const clean = (value: string | undefined): string | undefined =>
