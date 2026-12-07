@@ -339,6 +339,7 @@ function buildHoldPrefixMatcher(holdPrefixes: readonly string[]): HoldPrefixMatc
 
 function buildMultilineLiteralMatcher(
   allLiterals: readonly string[] | null,
+  unifiedSpanMatcher: EnvLiteralMasker | null = null,
 ): MultilineLiteralMatcher | null {
   if (!allLiterals || allLiterals.length === 0) {
     return null;
@@ -371,7 +372,10 @@ function buildMultilineLiteralMatcher(
     }
   }
   return {
-    spanMatcher: EnvLiteralMasker.fromExactLiterals(multilineLiterals),
+    // Match both multiline and single-line literals on the original unredacted window so
+    // single-line secrets overlapping a multiline prefix/suffix merge into one span before
+    // any replacement can destroy the shared characters.
+    spanMatcher: unifiedSpanMatcher ?? EnvLiteralMasker.fromExactLiterals(allLiterals),
     holdPrefixMatcher: buildHoldPrefixMatcher(Array.from(holdPrefixSet)),
     hasSingleLineTrailingNewlineLiteral,
     maxLiteralChars,
@@ -2752,24 +2756,74 @@ interface ActiveCrossingMatch {
   replayedState: StructuralState;
 }
 
-function mergeWithActiveMatch(
+function mergeAdjacentWithActiveMatch(
   rawMatches: readonly TextSpan[],
   activeMatch: ActiveCrossingMatch | null,
 ): TextSpan[] {
-  if (activeMatch === null) {
-    return rawMatches as TextSpan[];
+  const merged: TextSpan[] = [];
+  if (activeMatch !== null) {
+    merged.push({ start: 0, end: activeMatch.coveredChars });
   }
-  const merged: TextSpan[] = [{ start: 0, end: activeMatch.coveredChars }];
   for (const m of rawMatches) {
-    if (m.start <= merged[0]!.end) {
-      if (m.end > merged[0]!.end) {
-        merged[0]!.end = m.end;
+    const prev = merged.length > 0 ? merged[merged.length - 1]! : null;
+    if (prev !== null && m.start <= prev.end) {
+      if (m.end > prev.end) {
+        prev.end = m.end;
       }
     } else {
-      merged.push(m);
+      merged.push({ start: m.start, end: m.end });
     }
   }
   return merged;
+}
+
+/**
+ * Selects only spans that cross/consume a newline or continue `activeMatch` from the
+ * unified (multiline + single-line) strictly-overlapping match list.
+ *
+ * Because `rawMatches` already merged every single-line literal that strictly overlaps
+ * a multiline literal on the original unredacted window, any remaining span that contains
+ * no newline and does not strictly overlap `activeMatch` is completely disjoint from all
+ * cross-line replacements and is deferred to per-line `scrubDiagnosticLine()` so URI/URL/
+ * CLI/field parsers still see intact single-line syntax before literal masking.
+ */
+function selectCrossLineSpans(
+  rawMatches: readonly TextSpan[],
+  lineEnds: readonly number[],
+  activeMatch: ActiveCrossingMatch | null,
+): TextSpan[] {
+  const selected: TextSpan[] = [];
+  let lineIdx = 0;
+
+  if (activeMatch !== null) {
+    selected.push({ start: 0, end: activeMatch.coveredChars });
+  }
+
+  for (const m of rawMatches) {
+    if (activeMatch !== null && m.start < selected[0]!.end) {
+      if (m.end > selected[0]!.end) {
+        selected[0]!.end = m.end;
+      }
+      continue;
+    }
+    while (lineIdx < lineEnds.length && lineEnds[lineIdx]! < m.start) {
+      lineIdx += 1;
+    }
+    const containsNewline = lineIdx < lineEnds.length && lineEnds[lineIdx]! < m.end;
+    if (!containsNewline) {
+      continue;
+    }
+    const prev = selected.length > 0 ? selected[selected.length - 1]! : null;
+    if (prev !== null && m.start <= prev.end) {
+      if (m.end > prev.end) {
+        prev.end = m.end;
+      }
+    } else {
+      selected.push({ start: m.start, end: m.end });
+    }
+  }
+
+  return selected;
 }
 
 /**
@@ -2810,7 +2864,10 @@ export class TunnelDiagnosticLog {
       extractedLiterals && extractedLiterals.length > 0
         ? EnvLiteralMasker.fromExactLiterals(extractedLiterals)
         : null;
-    this.multilineMatcher = buildMultilineLiteralMatcher(extractedLiterals);
+    this.multilineMatcher = buildMultilineLiteralMatcher(
+      extractedLiterals,
+      this.literalSpanMatcher,
+    );
   }
 
   createStreamCollector(): TunnelStreamDiagnosticCollector {
@@ -3204,19 +3261,20 @@ export class TunnelDiagnosticLog {
         heldChars,
       );
       const earliestHoldPos = rawWithNl.length - longestHoldLen;
-      const rawMatches = matcher.spanMatcher.findSpans(rawWithNl, { mergeAdjacent: true });
-      const spans = mergeWithActiveMatch(rawMatches, activeMatch);
-      if (spans.length === 0) {
+      const rawMatches = matcher.spanMatcher.findSpans(rawWithNl);
+      const coverageSpans = mergeAdjacentWithActiveMatch(rawMatches, activeMatch);
+      if (coverageSpans.length === 0) {
         return null;
       }
-      const lastSpan = spans[spans.length - 1]!;
+      const lastCoverage = coverageSpans[coverageSpans.length - 1]!;
       // Only release held lines at flush/format when every character of the held multiline-secret
-      // prefix is already completely covered by a shorter complete multiline secret match.
+      // prefix is already completely covered by complete literal secret match(es).
       // Unmatched partial prefixes stay withheld so truncated secrets never leak.
-      if (lastSpan.start > earliestHoldPos || lastSpan.end < rawWithNl.length - 1) {
+      if (lastCoverage.start > earliestHoldPos || lastCoverage.end < rawWithNl.length - 1) {
         return null;
       }
       const { ends } = computeLineBounds(heldLines);
+      const spans = selectCrossLineSpans(rawMatches, ends, activeMatch);
       return { rawWithNl, lineEnds: ends, spans };
     };
 
@@ -3303,8 +3361,8 @@ export class TunnelDiagnosticLog {
         activeMatch = null;
         const { ends } = computeLineBounds(toFlush);
         const rawWithNl = `${toFlush.join("\n")}\n`;
-        const rawMatches = matcher.spanMatcher.findSpans(rawWithNl, { mergeAdjacent: true });
-        const spans = mergeWithActiveMatch(rawMatches, leadingMatch);
+        const rawMatches = matcher.spanMatcher.findSpans(rawWithNl);
+        const spans = selectCrossLineSpans(rawMatches, ends, leadingMatch);
         commitLinesSlice(toFlush, ends, rawWithNl, spans, leadingMatch, defaultSink);
         return;
       }
@@ -3331,8 +3389,8 @@ export class TunnelDiagnosticLog {
       // keeping `heldLines[holdFromIdx..]` unredacted for future longer matches.
       const splitPos = lineStarts[holdFromIdx]!;
       const rawWithNl = `${heldLines.join("\n")}\n`;
-      const rawMatches = matcher.spanMatcher.findSpans(rawWithNl, { mergeAdjacent: true });
-      const spans = mergeWithActiveMatch(rawMatches, activeMatch);
+      const rawMatches = matcher.spanMatcher.findSpans(rawWithNl);
+      const spans = selectCrossLineSpans(rawMatches, lineEnds, activeMatch);
 
       let crossingIdx = -1;
       let beforeSplitSpanCount = 0;

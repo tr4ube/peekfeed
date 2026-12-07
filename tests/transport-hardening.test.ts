@@ -16411,4 +16411,154 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
     longNestedLog.createStreamCollector().push(`${longLine}\nbravo\ncharlie\n`);
     expect(longNestedLog.format()).toBe("[REDACTED:ENV]");
   });
+
+  test("PR26 Astra Re-review Finding 5: TunnelDiagnosticLog merges overlapping multiline and single-line secrets without leaking prefix or suffix", () => {
+    // 1. Exact reproduction: multiline secret overlapped by a single-line suffix secret.
+    const suffixMasker = new EnvLiteralMasker(["alpha\nbravo", "bravotail"]);
+    const suffixSingleLog = new TunnelDiagnosticLog({ literalSecretMasker: suffixMasker });
+    suffixSingleLog.createStreamCollector().push("alpha\nbravotail\n");
+    expect(suffixSingleLog.format()).toBe("[REDACTED:ENV]");
+    expect(suffixSingleLog.format()).not.toContain("tail");
+
+    // 1b. Chunk-split delivery (including mid-word, mid-CRLF, and per-character splits).
+    const suffixChunkedLog = new TunnelDiagnosticLog({ literalSecretMasker: suffixMasker });
+    const suffixChunked = suffixChunkedLog.createStreamCollector();
+    for (const chunk of ["lead al", "pha\r", "\nbra", "vo", "tail end\r\n"]) {
+      suffixChunked.push(chunk);
+    }
+    suffixChunked.flush();
+    expect(suffixChunkedLog.format()).toBe("lead [REDACTED:ENV] end");
+    expect(suffixChunkedLog.format()).not.toContain("alpha");
+    expect(suffixChunkedLog.format()).not.toContain("bravo");
+    expect(suffixChunkedLog.format()).not.toContain("tail");
+
+    // 2. Single-line secret overlapping a multiline prefix (`headalpha` + `alpha\nbravo`).
+    const prefixMasker = new EnvLiteralMasker(["headalpha", "alpha\nbravo"]);
+    const prefixLog = new TunnelDiagnosticLog({ literalSecretMasker: prefixMasker });
+    const prefixCollector = prefixLog.createStreamCollector();
+    for (const chunk of ["lead head", "alpha\n", "bra", "vo end\n"]) {
+      prefixCollector.push(chunk);
+    }
+    prefixCollector.flush();
+    expect(prefixLog.format()).toBe("lead [REDACTED:ENV] end");
+    expect(prefixLog.format()).not.toContain("head");
+    expect(prefixLog.format()).not.toContain("alpha");
+    expect(prefixLog.format()).not.toContain("bravo");
+
+    // 3. Chained overlaps: single-line -> multiline -> single-line, including multi-hop chains.
+    const chainMasker = new EnvLiteralMasker([
+      "seg111",
+      "111headalpha",
+      "alpha\nbravo",
+      "bravotail",
+      "tail222",
+    ]);
+    const chainLog = new TunnelDiagnosticLog({ literalSecretMasker: chainMasker });
+    const chainCollector = chainLog.createStreamCollector();
+    for (const chunk of ["x seg", "111head", "alpha\nbra", "votail", "222 y\n"]) {
+      chainCollector.push(chunk);
+    }
+    chainCollector.flush();
+    expect(chainLog.format()).toBe("x [REDACTED:ENV] y");
+
+    // 4. Chained overlaps across activeMatch crossing split boundaries.
+    const crossingMasker = new EnvLiteralMasker([
+      "headalpha",
+      "alpha\nbravo",
+      "bravo\ncharlie",
+      "charlietail",
+    ]);
+    const crossingLog = new TunnelDiagnosticLog({ literalSecretMasker: crossingMasker });
+    const crossingCollector = crossingLog.createStreamCollector();
+    crossingCollector.push("lead headalpha\n");
+    crossingCollector.push("bravo\n");
+    crossingCollector.push("charlietail end\n");
+    crossingCollector.flush();
+    expect(crossingLog.format()).toBe("lead [REDACTED:ENV] end");
+
+    // 4b. Single-line overlap bridging crossing span into the next hold prefix (`tail\nnext`).
+    const bridgeMasker = new EnvLiteralMasker([
+      "alpha\nbravo",
+      "bravotail",
+      "tail\nnext",
+      "next_extra",
+    ]);
+    const bridgeFullLog = new TunnelDiagnosticLog({ literalSecretMasker: bridgeMasker });
+    const bridgeFull = bridgeFullLog.createStreamCollector();
+    bridgeFull.push("alpha\n");
+    bridgeFull.push("bravotail\n");
+    // Mid-stream preview: both `alpha\nbravo` and `bravotail` cover the held window cleanly.
+    expect(bridgeFullLog.format()).toBe("[REDACTED:ENV]");
+    bridgeFull.push("next_extra\n");
+    bridgeFull.flush();
+    expect(bridgeFullLog.format()).toBe("[REDACTED:ENV]");
+
+    const bridgeDivergeLog = new TunnelDiagnosticLog({ literalSecretMasker: bridgeMasker });
+    bridgeDivergeLog.createStreamCollector().push("alpha\nbravotail\nother\n");
+    expect(bridgeDivergeLog.format()).toBe("[REDACTED:ENV]\nother");
+
+    // 5. Held longer prefix fully covered by overlapping multiline + single-line secrets at EOF.
+    const nestedOverlapMasker = new EnvLiteralMasker([
+      "alpha\nbravo",
+      "bravotail",
+      "alpha\nbravotail\ncharlie",
+    ]);
+    const nestedEofLog = new TunnelDiagnosticLog({ literalSecretMasker: nestedOverlapMasker });
+    const nestedEof = nestedEofLog.createStreamCollector();
+    nestedEof.push("alpha\nbravotail\n");
+    expect(nestedEofLog.format()).toBe("[REDACTED:ENV]");
+    nestedEof.flush();
+    expect(nestedEofLog.format()).toBe("[REDACTED:ENV]");
+
+    const nestedExtendLog = new TunnelDiagnosticLog({ literalSecretMasker: nestedOverlapMasker });
+    const nestedExtend = nestedExtendLog.createStreamCollector();
+    nestedExtend.push("alpha\nbravotail\n");
+    expect(nestedExtendLog.format()).toBe("[REDACTED:ENV]");
+    nestedExtend.push("charlie\n");
+    expect(nestedExtendLog.format()).toBe("[REDACTED:ENV]");
+
+    // 6. Single-line secret overlapping a trailing-newline literal (`headsecret` + `secret\n`).
+    const trailingNlMasker = new EnvLiteralMasker(["headsecret", "secret\n"]);
+    const trailingNlLog = new TunnelDiagnosticLog({ literalSecretMasker: trailingNlMasker });
+    trailingNlLog.createStreamCollector().push("lead headsecret\nnext\n");
+    expect(trailingNlLog.format()).toBe("lead [REDACTED:ENV]\nnext");
+
+    // 7. Non-overlapping / adjacent single-line literals remain deferred to per-line structural
+    // scrubbing so URI credentials and query params are never exposed.
+    const adjacentUriMasker = new EnvLiteralMasker(["alpha\nbravo ", "http"]);
+    const adjacentUriLog = new TunnelDiagnosticLog({ literalSecretMasker: adjacentUriMasker });
+    adjacentUriLog
+      .createStreamCollector()
+      .push("alpha\nbravo https://user_lit:pass_secret@example.com/path?tok=val\n");
+    const adjacentUriOut = adjacentUriLog.format();
+    expect(adjacentUriOut).not.toContain("alpha");
+    expect(adjacentUriOut).not.toContain("bravo");
+    expect(adjacentUriOut).not.toContain("http");
+    expect(adjacentUriOut).not.toContain("user_lit");
+    expect(adjacentUriOut).not.toContain("pass_secret");
+    expect(adjacentUriOut).not.toContain("tok=val");
+    expect(adjacentUriOut).toContain("[REDACTED:CREDENTIALS]");
+    expect(adjacentUriOut).toContain("[REDACTED:QUERY]");
+
+    const heldUriMasker = new EnvLiteralMasker(["alpha\nbravo", "user_lit"]);
+    const heldUriLog = new TunnelDiagnosticLog({ literalSecretMasker: heldUriMasker });
+    heldUriLog
+      .createStreamCollector()
+      .push("https://user_lit:other_pass@example.com alpha\nfoo alpha\nother\n");
+    const heldUriOut = heldUriLog.format();
+    expect(heldUriOut).not.toContain("user_lit");
+    expect(heldUriOut).not.toContain("other_pass");
+    expect(heldUriOut).toContain("[REDACTED:CREDENTIALS]");
+
+    // 8. Long (>512 char direct-scanned) multiline literal overlapping short single-line secrets.
+    const longBody = "y".repeat(600);
+    const directOverlapMasker = new EnvLiteralMasker([
+      "headprefix",
+      `prefix${longBody}\nbravo`,
+      "bravotail",
+    ]);
+    const directOverlapLog = new TunnelDiagnosticLog({ literalSecretMasker: directOverlapMasker });
+    directOverlapLog.createStreamCollector().push(`lead headprefix${longBody}\nbravotail end\n`);
+    expect(directOverlapLog.format()).toBe("lead [REDACTED:ENV] end");
+  });
 });
