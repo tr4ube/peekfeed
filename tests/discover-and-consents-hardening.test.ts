@@ -566,6 +566,105 @@ describe("consents.ts hardening", () => {
     expect(probeGrant(cycleHome, join(cycleHome, ".config", "peekfeed")).ok).toBe(true);
   });
 
+  test("resolves symlinks after missing-segment .. traversal in both agent dirs and configDir", () => {
+    const root = fixture();
+    const brain = join(root, "brain");
+    mkdirSync(brain);
+
+    const consentsModule = fileURLToPath(new URL("../src/adapters/consents.ts", import.meta.url));
+    const probeGrant = (homeValue: string, configDir: string) => {
+      const script = [
+        `import { DirectoryConsentStore } from ${JSON.stringify(consentsModule)};`,
+        `try {`,
+        `  const store = new DirectoryConsentStore({ configDir: process.env.TEST_CONFIG_DIR });`,
+        `  const grant = store.grant("antigravity", process.env.TEST_BRAIN_DIR);`,
+        `  console.log(JSON.stringify({ ok: true, id: grant.id }));`,
+        `} catch (error) {`,
+        `  console.log(JSON.stringify({ ok: false, message: error instanceof Error ? error.message : String(error) }));`,
+        `}`,
+      ].join("\n");
+      const result = spawnSync(process.execPath, ["-e", script], {
+        env: { ...process.env, HOME: homeValue, TEST_CONFIG_DIR: configDir, TEST_BRAIN_DIR: brain },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      expect(result.status).toBe(0);
+      return JSON.parse(result.stdout.trim()) as { ok: boolean; message?: string; id?: string };
+    };
+
+    // Direction 1: Agent dir traverses a non-existent segment followed by `..` back into an existing
+    // directory and then hits a symlink:
+    //   <home>/.claude -> missing/../alias/agent        (`missing` does NOT exist)
+    //   <home>/.gemini -> missing-a/missing-b/../../alias/agent-deep
+    //   <home>/alias   -> <root>/real-target            (exists; `agent` subdir does NOT exist yet)
+    const agentHome = join(root, "missing-dotdot-agent-home");
+    const realTarget = join(root, "real-target");
+    const missingDir = join(agentHome, "missing");
+    const missingDeepDir = join(agentHome, "missing-a");
+    mkdirSync(agentHome, { recursive: true });
+    mkdirSync(realTarget, { recursive: true });
+    symlinkSync(realTarget, join(agentHome, "alias"), "dir");
+    symlinkSync("missing/../alias/agent", join(agentHome, ".claude"), "dir");
+    symlinkSync("missing-a/missing-b/../../alias/agent-deep", join(agentHome, ".gemini"), "dir");
+
+    for (const candidate of [
+      join(realTarget, "agent", "peekfeed"),
+      join(realTarget, "agent"),
+      join(realTarget, "agent-deep", "peekfeed"),
+      join(agentHome, "alias", "agent", "peekfeed"),
+    ]) {
+      const res = probeGrant(agentHome, candidate);
+      expect(res.ok).toBe(false);
+      expect(res.message).toMatch(/agent config/i);
+      expect(existsSync(missingDir)).toBe(false);
+      expect(existsSync(missingDeepDir)).toBe(false);
+      expect(existsSync(join(realTarget, "agent"))).toBe(false);
+      expect(existsSync(join(realTarget, "agent-deep"))).toBe(false);
+    }
+
+    // Sibling path outside the resolved symlink target still succeeds without creating missing dirs.
+    expect(probeGrant(agentHome, join(realTarget, "agent-unrelated", "peekfeed")).ok).toBe(true);
+    expect(existsSync(missingDir)).toBe(false);
+    expect(existsSync(join(realTarget, "agent"))).toBe(false);
+
+    // Direction 2: configDir traverses a non-existent segment followed by `..` into an agent dir
+    // (both directly in configDir and via a symlink expanded during resolution):
+    //   <home>/alias-claude -> .claude
+    //   <home>/cfg-link     -> missing/../alias-claude   (`missing` does NOT exist)
+    //   <home>/cfg-deep     -> missing-a/missing-b/../../alias-claude
+    //   <home>/missing-loop -> missing/../missing-loop
+    const configHome = join(root, "missing-dotdot-config-home");
+    const configMissing = join(configHome, "missing");
+    const configMissingDeep = join(configHome, "missing-a");
+    mkdirSync(configHome, { recursive: true });
+    symlinkSync(".claude", join(configHome, "alias-claude"), "dir");
+    symlinkSync("missing/../alias-claude", join(configHome, "cfg-link"), "dir");
+    symlinkSync("missing-a/missing-b/../../alias-claude", join(configHome, "cfg-deep"), "dir");
+    symlinkSync("missing/../missing-loop", join(configHome, "missing-loop"), "dir");
+
+    for (const candidate of [
+      `${configHome}/missing/../.claude/peekfeed`,
+      `${configHome}/missing/../alias-claude/peekfeed`,
+      join(configHome, "cfg-link", "peekfeed"),
+      join(configHome, "cfg-deep", "peekfeed"),
+    ]) {
+      const res = probeGrant(configHome, candidate);
+      expect(res.ok).toBe(false);
+      expect(res.message).toMatch(/agent config/i);
+      expect(existsSync(configMissing)).toBe(false);
+      expect(existsSync(configMissingDeep)).toBe(false);
+    }
+
+    // A symlink cycle traversing missing/.. terminates cleanly and is rejected.
+    const loopRes = probeGrant(configHome, join(configHome, "missing-loop", "peekfeed"));
+    expect(loopRes.ok).toBe(false);
+    expect(loopRes.message).toMatch(/symlink/i);
+    expect(existsSync(configMissing)).toBe(false);
+
+    // Legitimate configDir still succeeds.
+    expect(probeGrant(configHome, join(configHome, ".config", "peekfeed")).ok).toBe(true);
+  });
+
   test("validates agent at runtime in grant() and cleans up all duplicate entries for a realpath", () => {
     const root = fixture();
     const configDir = join(root, "config", "peekfeed");

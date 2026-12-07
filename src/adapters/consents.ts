@@ -92,22 +92,40 @@ function resolvePathCandidates(target: string): ResolvedPathCandidates {
   let current = parse(initial).root;
   const queue = splitPathSegments(initial.slice(current.length));
   let hops = 0;
+  let missingDepth = 0;
 
   while (queue.length > 0) {
     const segment = queue.shift()!;
     if (segment === ".") continue;
     if (segment === "..") {
-      current = dirname(current);
+      const parent = dirname(current);
+      if (parent !== current) {
+        current = parent;
+        if (missingDepth > 0) {
+          missingDepth--;
+        }
+      }
       continue;
     }
 
     const next = join(current, segment);
+    if (missingDepth > 0) {
+      current = next;
+      missingDepth++;
+      continue;
+    }
+
     let stat;
     try {
       stat = lstatSync(next);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR" || !queue.includes("..")) {
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        current = next;
+        missingDepth = 1;
+        continue;
+      }
+      if (!queue.includes("..")) {
         paths.add(resolve(next, ...queue));
       }
       return { paths: [...paths], loopExceeded: false };
