@@ -150,6 +150,7 @@ interface PickerHarnessOptions {
   html: string;
   hash?: string;
   useFakeTimeouts?: boolean;
+  disableAbortController?: boolean;
   fetchImpl: (url: string, init?: RequestInit) => Promise<{
     ok: boolean;
     status: number;
@@ -239,6 +240,7 @@ function createPickerHarness(opts: PickerHarnessOptions) {
     "URL",
     "URLSearchParams",
     "crypto",
+    "AbortController",
     `${scriptBody}
     return {
       fetchSessions,
@@ -311,6 +313,7 @@ function createPickerHarness(opts: PickerHarnessOptions) {
     URL,
     URLSearchParams,
     crypto,
+    opts.disableAbortController ? undefined : AbortController,
   ) as {
     fetchSessions: () => Promise<boolean>;
     fetchActiveShare: () => Promise<boolean>;
@@ -552,6 +555,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
         guestToken,
         liveStarted,
         pollInFlight,
+        statusRefreshInFlight,
         fallbackPollTimer,
         received: received.slice(),
         maxSeenSeq,
@@ -640,6 +644,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
       guestToken: string | null;
       liveStarted: boolean;
       pollInFlight: boolean;
+      statusRefreshInFlight: boolean;
       fallbackPollTimer: number | null;
       received: Array<Record<string, unknown>>;
       maxSeenSeq: number;
@@ -11046,5 +11051,759 @@ describe("Web UI Hardening regressions", () => {
     expect(h.getEl("consents-list").children.length).toBe(0);
     expect(h.getEl("consent-suggestions").children.length).toBe(1);
     expect(h.getEl("consent-suggestions").children[0]!.children[0]!.textContent).toBe(dirA);
+  });
+
+  test("Astra R20-1: terminal 403/410 with stalled error body immediately exits LIVE and releases poll/status state, refines on body, and bounds hangs/teardown", async () => {
+    // Part A: pollIncrementalEvents receives 403 whose headers resolve immediately while res.json() stalls
+    let resolvePollBodyA!: (val: unknown) => void;
+    let infoCallsA = 0;
+    const hA = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url === "/api/info") {
+          infoCallsA += 1;
+          return { ok: true, status: 200, json: async () => ({ state: "stopped", remainingMs: 0 }) };
+        }
+        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          return {
+            ok: false,
+            status: 403,
+            json: () =>
+              new Promise((resolve) => {
+                resolvePollBodyA = resolve;
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: [],
+            nextCursor: 0,
+            disclosureLevel: "activity_plus_chat",
+            disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+            disclosureRevision: 1,
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      },
+    });
+
+    hA.api.setGuestAuth("g_r20_1a", "tok_r20_1a");
+    hA.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(hA.api.getState().streamState).toBe("active");
+    expect(hA.getEl("g-status-text").textContent).toBe("LIVE");
+    const liveEsA = hA.createdEventSources[hA.createdEventSources.length - 1]!;
+    expect(liveEsA.closed).toBe(false);
+
+    hA.api.setSseErrored(true);
+    hA.scheduledTimeouts.length = 0;
+
+    // Awaiting pollIncrementalEvents MUST settle immediately while res.json() is still stalled
+    await hA.api.pollIncrementalEvents({ waitMs: 20000 });
+
+    expect(hA.api.getState().pollInFlight).toBe(false);
+    expect(hA.api.getState().streamState).toBe("stopped");
+    expect(hA.getEl("g-status-text").textContent).toBe("STOPPED");
+    expect(hA.getEl("g-wait").textContent).toBe("切断されました");
+    expect(liveEsA.closed).toBe(true);
+    expect(hA.scheduledIntervals.filter((iv) => !iv.cleared)).toHaveLength(0);
+    expect(hA.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared)).toHaveLength(0);
+    expect(hA.scheduledTimeouts.filter((t) => t.ms === 10000 && !t.cleared)).toHaveLength(1);
+    expect(infoCallsA).toBe(0);
+
+    // Once the stalled 403 error body resolves with STREAM_EXPIRED, state refines cleanly to EXPIRED
+    resolvePollBodyA({ code: "STREAM_EXPIRED", reason: "stream_expired" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(hA.api.getState().streamState).toBe("expired");
+    expect(hA.getEl("g-status-text").textContent).toBe("EXPIRED");
+    expect(hA.getEl("g-wait").textContent).toBe("共有期限が終了しました");
+    expect(hA.scheduledTimeouts.filter((t) => (t.ms === 10000 || t.ms === 30000) && !t.cleared)).toHaveLength(0);
+    expect(infoCallsA).toBe(0);
+
+    // Part B: pollIncrementalEvents 403 body hangs past the 10s refinement deadline -> bounded, aborted, stays STOPPED
+    let resolvePollBodyB!: (val: unknown) => void;
+    let pollSignalB: AbortSignal | undefined;
+    let infoCallsB = 0;
+    const hB = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        if (url === "/api/info") {
+          infoCallsB += 1;
+          return { ok: true, status: 200, json: async () => ({ state: "expired", remainingMs: 0 }) };
+        }
+        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          pollSignalB = init?.signal ?? undefined;
+          return {
+            ok: false,
+            status: 403,
+            json: () =>
+              new Promise((resolve) => {
+                resolvePollBodyB = resolve;
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: [],
+            nextCursor: 0,
+            disclosureLevel: "activity_plus_chat",
+            disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+            disclosureRevision: 1,
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      },
+    });
+
+    hB.api.setGuestAuth("g_r20_1b", "tok_r20_1b");
+    hB.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    hB.api.setSseErrored(true);
+    hB.scheduledTimeouts.length = 0;
+
+    await hB.api.pollIncrementalEvents({ waitMs: 20000 });
+    expect(hB.api.getState().pollInFlight).toBe(false);
+    expect(hB.api.getState().streamState).toBe("stopped");
+    expect(pollSignalB?.aborted).toBe(false);
+    const refineTimersB = hB.scheduledTimeouts.filter((t) => t.ms === 10000 && !t.cleared);
+    expect(refineTimersB).toHaveLength(1);
+
+    // Fire the 10s refinement timeout while body is still stalled
+    refineTimersB[0]!.cleared = true;
+    refineTimersB[0]!.fn();
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(pollSignalB?.aborted).toBe(true);
+    expect(infoCallsB).toBe(0);
+    expect(hB.api.getState().streamState).toBe("stopped");
+    expect(hB.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
+
+    // Late body resolution after timeout MUST be ignored
+    resolvePollBodyB({ code: "STREAM_EXPIRED", reason: "stream_expired" });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(hB.api.getState().streamState).toBe("stopped");
+    expect(hB.getEl("g-status-text").textContent).toBe("STOPPED");
+
+    // Part C: refreshStatus receives 403 whose headers resolve immediately while res.json() stalls
+    let statusCallsC = 0;
+    let resolveStatusBodyC!: (val: unknown) => void;
+    let longPollSignalC: AbortSignal | undefined;
+    const hC = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/stream/status") {
+          statusCallsC += 1;
+          if (statusCallsC === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          return {
+            ok: false,
+            status: 403,
+            json: () =>
+              new Promise((resolve) => {
+                resolveStatusBodyC = resolve;
+              }),
+          };
+        }
+        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          longPollSignalC = init?.signal ?? undefined;
+          return await new Promise(() => {});
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: [],
+            nextCursor: 0,
+            disclosureLevel: "activity_plus_chat",
+            disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+            disclosureRevision: 1,
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      },
+    });
+
+    hC.api.setGuestAuth("g_r20_1c", "tok_r20_1c");
+    hC.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    hC.api.setSseErrored(true);
+
+    const pollPromiseC = hC.api.pollIncrementalEvents({ waitMs: 20000 });
+    for (let i = 0; i < 20 && !longPollSignalC; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(hC.api.getState().pollInFlight).toBe(true);
+    hC.scheduledTimeouts.length = 0;
+
+    const statusPromiseC = hC.api.refreshStatus();
+    await pollPromiseC;
+    await new Promise((r) => setTimeout(r, 10));
+
+    // BEFORE status res.json() resolves: viewer is ALREADY stopped, statusRefreshInFlight & pollInFlight are released
+    expect(hC.api.getState().streamState).toBe("stopped");
+    expect(hC.getEl("g-status-text").textContent).toBe("STOPPED");
+    expect(hC.api.getState().statusRefreshInFlight).toBe(false);
+    expect(hC.api.getState().pollInFlight).toBe(false);
+    expect(longPollSignalC?.aborted).toBe(true);
+    expect(hC.createdEventSources[hC.createdEventSources.length - 1]!.closed).toBe(true);
+    expect(hC.scheduledTimeouts.filter((t) => t.ms === 10000 && !t.cleared)).toHaveLength(1);
+
+    // Resolving the stalled status error body refines STOPPED -> EXPIRED
+    resolveStatusBodyC({ code: "STREAM_EXPIRED", reason: "stream_expired" });
+    await statusPromiseC;
+    expect(hC.api.getState().streamState).toBe("expired");
+    expect(hC.getEl("g-status-text").textContent).toBe("EXPIRED");
+    expect(hC.getEl("g-wait").textContent).toBe("共有期限が終了しました");
+    expect(hC.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
+
+    // Part D: pagehide teardown while refreshStatus 403 body is stalled aborts body & ignores late resolution
+    let statusCallsD = 0;
+    let statusSignalD: AbortSignal | undefined;
+    let resolveStatusBodyD!: (val: unknown) => void;
+    const hD = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/stream/status") {
+          statusCallsD += 1;
+          if (statusCallsD === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          statusSignalD = init?.signal ?? undefined;
+          return {
+            ok: false,
+            status: 403,
+            json: () =>
+              new Promise((resolve) => {
+                resolveStatusBodyD = resolve;
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: [],
+            nextCursor: 0,
+            disclosureLevel: "activity_plus_chat",
+            disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+            disclosureRevision: 1,
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      },
+    });
+
+    hD.api.setGuestAuth("g_r20_1d", "tok_r20_1d");
+    hD.api.enterLive();
+    await new Promise((r) => setTimeout(r, 15));
+    hD.scheduledTimeouts.length = 0;
+
+    const statusPromiseD = hD.api.refreshStatus();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hD.api.getState().streamState).toBe("stopped");
+    expect(statusSignalD?.aborted).toBe(false);
+
+    hD.dispatchWinEvent("pagehide");
+    await statusPromiseD;
+    expect(statusSignalD?.aborted).toBe(true);
+    expect(hD.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
+
+    resolveStatusBodyD({ code: "STREAM_EXPIRED", reason: "stream_expired" });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(hD.api.getState().streamState).toBe("stopped");
+    expect(hD.getEl("g-status-text").textContent).toBe("STOPPED");
+  });
+
+  test("Astra R20-2: superseded fetchConsents and fetchSessions awaiting a non-rotating bearer refresh after 401 never force reauth (including without AbortController)", async () => {
+    for (const disableAbortController of [false, true]) {
+      for (const target of ["consents", "sessions"] as const) {
+        let targetCalls = 0;
+        let resolveStaleRead!: (res: unknown) => void;
+        let resolveRefresh!: (res: unknown) => void;
+        let refreshCalls = 0;
+
+        const freshConsent = { id: "c-fresh", agent: "antigravity", path: "/synthetic/fresh-dir", grantedAt: 2000 };
+        const freshSession = {
+          id: "sess-fresh",
+          pin: "pin-fresh",
+          agent: "claude",
+          title: "Fresh Session",
+          matchesWorkspace: true,
+        };
+
+        const html = renderLauncherPickerHtml({
+          workspaceName: "synthetic-ws",
+          tunnelAvailable: true,
+        });
+        const h = createPickerHarness({
+          html,
+          hash: `#bootstrap=boot_r20_2_${target}_${disableAbortController}`,
+          disableAbortController,
+          fetchImpl: async (url) => {
+            if (url === "/api/launcher/bootstrap") {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  sessionBearer: "bearer_r20_2_initial",
+                  expiresAt: Date.now() + 600_000,
+                }),
+              };
+            }
+            if (url === "/api/launcher/refresh") {
+              refreshCalls += 1;
+              return await new Promise((resolve) => {
+                resolveRefresh = resolve;
+              });
+            }
+            if (url === "/api/launcher/active") {
+              return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+            }
+            if (url === "/api/launcher/consents") {
+              if (target === "consents") {
+                targetCalls += 1;
+                if (targetCalls === 1) {
+                  return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+                }
+                if (targetCalls === 2) {
+                  return await new Promise((resolve) => {
+                    resolveStaleRead = resolve;
+                  });
+                }
+                return { ok: true, status: 200, json: async () => ({ consents: [freshConsent], suggestions: [] }) };
+              }
+              return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+            }
+            if (url === "/api/launcher/sessions") {
+              if (target === "sessions") {
+                targetCalls += 1;
+                if (targetCalls === 1) {
+                  return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ snapshotId: "snap-init", focus: "none", ambiguous: false, sessions: [] }),
+                  };
+                }
+                if (targetCalls === 2) {
+                  return await new Promise((resolve) => {
+                    resolveStaleRead = resolve;
+                  });
+                }
+                return {
+                  ok: true,
+                  status: 200,
+                  json: async () => ({
+                    snapshotId: "snap-fresh",
+                    focus: "single",
+                    ambiguous: false,
+                    sessions: [freshSession],
+                  }),
+                };
+              }
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({ snapshotId: "snap-1", focus: "none", ambiguous: false, sessions: [] }),
+              };
+            }
+            return { ok: false, status: 404, json: async () => ({}) };
+          },
+        });
+
+        await new Promise((r) => setTimeout(r, 20));
+        expect(h.api.getState().authState).toBe("ready");
+        expect(targetCalls).toBe(1);
+
+        // Start read #2 (will receive 401 while bearer refresh is active)
+        const stalePromise = target === "consents" ? h.api.fetchConsents() : h.api.fetchSessions();
+        await new Promise((r) => setTimeout(r, 10));
+        expect(targetCalls).toBe(2);
+
+        // Start an in-flight bearer refresh that will NOT rotate the bearer (503)
+        h.api.setBearerExpiresAt(Date.now() + 10_000);
+        const refreshPromise = h.api.maybeRefreshBearer();
+        await new Promise((r) => setTimeout(r, 10));
+        expect(refreshCalls).toBe(1);
+
+        // Resolve stale read #2 with 401 -> authenticatedFetch awaits bearerRefreshPromise
+        resolveStaleRead({ ok: false, status: 401, json: async () => ({ error: "unauthorized" }) });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(h.api.getState().authState).toBe("ready");
+
+        // Supersede read #2 with a fresh read #3 BEFORE the bearer refresh finishes
+        const freshPromise = target === "consents" ? h.api.fetchConsents() : h.api.fetchSessions();
+        await new Promise((r) => setTimeout(r, 10));
+
+        // Finish bearer refresh with 503 (non-rotating: bearerGeneration and sessionBearer unchanged)
+        resolveRefresh({ ok: false, status: 503, json: async () => ({ error: "temporary_unavailable" }) });
+        await refreshPromise;
+
+        const [staleOk, freshOk] = await Promise.all([stalePromise, freshPromise]);
+        expect(staleOk).toBe(false);
+        expect(freshOk).toBe(true);
+
+        // CRITICAL: Superseded read #2 MUST NOT call enterReauthState()
+        expect(h.api.getState().authState).toBe("ready");
+        expect(h.api.getState().sessionBearer).toBe("bearer_r20_2_initial");
+        expect(targetCalls).toBe(3);
+        if (target === "consents") {
+          expect(h.api.getState().consentsList).toEqual([freshConsent]);
+        } else {
+          expect(h.api.getState().currentSnapshotId).toBe("snap-fresh");
+          expect(h.api.getState().pinnedSessionKey).toBe("pin-fresh");
+        }
+      }
+    }
+  });
+
+  test("Astra R20-3: confirmed grantConsent and revokeConsent update consentsList and rendered DOM even when follow-up fetchConsents GET fails or times out", async () => {
+    const dirA = "/synthetic/antigravity/brain-a";
+    const dirB = "/synthetic/antigravity/brain-b";
+    const consentA = { id: "c-a", agent: "antigravity", path: dirA, grantedAt: 1000 };
+    const consentB = { id: "c-b", agent: "antigravity", path: dirB, grantedAt: 2000 };
+    const suggestionA = { agent: "antigravity", path: dirA, reason: "detected" };
+
+    // Part A: grantConsent succeeds (201) followed by failed 500 fetchConsents() GET
+    let consentsGetsA = 0;
+    const html = renderLauncherPickerHtml({
+      workspaceName: "synthetic-ws",
+      tunnelAvailable: true,
+    });
+    const hGrant = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_r20_3_grant",
+      fetchImpl: async (url, init) => {
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: "bearer_r20_3_a", expiresAt: Date.now() + 600_000 }),
+          };
+        }
+        if (url === "/api/launcher/active") {
+          return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+        }
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ snapshotId: "snap-1", focus: "none", ambiguous: false, sessions: [] }),
+          };
+        }
+        if (url === "/api/launcher/consents" && init?.method === "POST") {
+          return { ok: true, status: 201, json: async () => ({ consent: consentA }) };
+        }
+        if (url === "/api/launcher/consents") {
+          consentsGetsA += 1;
+          if (consentsGetsA === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ consents: [consentB], suggestions: [suggestionA] }),
+            };
+          }
+          // Follow-up GET fails with 500
+          return { ok: false, status: 500, json: async () => ({ error: "internal_error" }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hGrant.api.getState().consentsList).toEqual([consentB]);
+    expect(hGrant.api.getState().consentSuggestions).toEqual([suggestionA]);
+    expect(hGrant.getEl("consents-list").children.length).toBe(1);
+    expect(hGrant.getEl("consent-suggestions").children.length).toBe(1);
+
+    await hGrant.api.grantConsent(dirA);
+    expect(consentsGetsA).toBe(2);
+    expect(hGrant.api.getState().consentsList).toEqual([consentB, consentA]);
+    expect(hGrant.api.getState().consentSuggestions).toEqual([]);
+    expect(hGrant.getEl("consents-list").children.length).toBe(2);
+    expect(hGrant.getEl("consents-list").children[0]!.children[0]!.textContent).toBe(dirB);
+    expect(hGrant.getEl("consents-list").children[1]!.children[0]!.textContent).toBe(dirA);
+    expect(hGrant.getEl("consents-list").children[1]!.children[1]!.getAttribute("data-revoke-consent")).toBe("c-a");
+    expect(hGrant.getEl("consents-list").children[1]!.children[1]!.disabled).toBe(false);
+    expect(hGrant.getEl("consent-suggestions").children.length).toBe(0);
+
+    // Part B: revokeConsent succeeds (200) followed by timed-out fetchConsents() GET
+    let consentsGetsB = 0;
+    const hRevoke = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_r20_3_revoke",
+      useFakeTimeouts: true,
+      fetchImpl: async (url, init) => {
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: "bearer_r20_3_b", expiresAt: Date.now() + 600_000 }),
+          };
+        }
+        if (url === "/api/launcher/active") {
+          return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+        }
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ snapshotId: "snap-1", focus: "none", ambiguous: false, sessions: [] }),
+          };
+        }
+        if (url === "/api/launcher/consents/c-a" && init?.method === "DELETE") {
+          return { ok: true, status: 200, json: async () => ({ revoked: true, id: "c-a" }) };
+        }
+        if (url === "/api/launcher/consents") {
+          consentsGetsB += 1;
+          if (consentsGetsB === 1) {
+            return { ok: true, status: 200, json: async () => ({ consents: [consentA, consentB], suggestions: [] }) };
+          }
+          // Follow-up GET stalls indefinitely until timeout
+          return await new Promise(() => {});
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hRevoke.api.getState().consentsList).toEqual([consentA, consentB]);
+    expect(hRevoke.getEl("consents-list").children.length).toBe(2);
+
+    const revokePromise = hRevoke.api.revokeConsent("c-a");
+    for (let i = 0; i < 20 && consentsGetsB < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(consentsGetsB).toBe(2);
+
+    // Even BEFORE the stalled GET times out, local state & DOM already dropped c-a
+    expect(hRevoke.api.getState().consentsList).toEqual([consentB]);
+    expect(hRevoke.getEl("consents-list").children.length).toBe(1);
+    expect(hRevoke.getEl("consents-list").children[0]!.children[0]!.textContent).toBe(dirB);
+
+    // Trigger the 8s launcher read timeout so fetchConsents() returns false
+    const timeoutEntries = Array.from(hRevoke.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 8000);
+    expect(timeoutEntries.length).toBeGreaterThanOrEqual(1);
+    for (const [id, entry] of timeoutEntries) {
+      hRevoke.timeoutCallbacks.delete(id);
+      entry.fn();
+    }
+    await revokePromise;
+
+    expect(hRevoke.api.getState().consentsList).toEqual([consentB]);
+    expect(hRevoke.getEl("consents-list").children.length).toBe(1);
+    expect(hRevoke.getEl("consents-list").children[0]!.children[0]!.textContent).toBe(dirB);
+    expect(hRevoke.getEl("consents-list").children[0]!.children[1]!.getAttribute("data-revoke-consent")).toBe("c-b");
+    expect(hRevoke.getEl("consents-list").children[0]!.children[1]!.disabled).toBe(false);
+  });
+
+  test("Astra R20-4: pollNonceBind distinguishes 409 incomplete_bind_scan, ambiguous_bind_nonce/ambiguous_bind, consent_revoked, and malformed/timed-out 409 bodies while stopping polling", async () => {
+    const html = renderLauncherPickerHtml({
+      workspaceName: "synthetic-ws",
+      tunnelAvailable: true,
+    });
+
+    type CaseSpec = {
+      name: string;
+      jsonImpl: () => Promise<unknown>;
+      triggerTimeout?: boolean;
+    };
+
+    const cases: CaseSpec[] = [
+      {
+        name: "incomplete_bind_scan",
+        jsonImpl: async () => ({ error: "incomplete_bind_scan" }),
+      },
+      {
+        name: "ambiguous_bind_nonce",
+        jsonImpl: async () => ({ error: "ambiguous_bind_nonce" }),
+      },
+      {
+        name: "ambiguous_bind",
+        jsonImpl: async () => ({ error: "ambiguous_bind" }),
+      },
+      {
+        name: "consent_revoked",
+        jsonImpl: async () => ({ error: "consent_revoked" }),
+      },
+      {
+        name: "malformed_json",
+        jsonImpl: async () => {
+          throw new SyntaxError("Unexpected token < in JSON");
+        },
+      },
+      {
+        name: "stalled_409_body_timeout",
+        jsonImpl: () => new Promise(() => {}),
+        triggerTimeout: true,
+      },
+    ];
+
+    const messages = new Map<string, string>();
+
+    for (const c of cases) {
+      let pollCalls = 0;
+      let bodyReadStarted = false;
+      const h = createPickerHarness({
+        html,
+        hash: `#bootstrap=boot_r20_4_${c.name}`,
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ sessionBearer: `bearer_${c.name}`, expiresAt: Date.now() + 600_000 }),
+            };
+          }
+          if (url === "/api/launcher/active") {
+            return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+          }
+          if (url === "/api/launcher/sessions") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                snapshotId: "snap-ambig",
+                focus: "ambiguous",
+                ambiguous: true,
+                sessions: [
+                  { id: "s1", pin: "pin_1", agent: "claude", title: "S1", matchesWorkspace: true },
+                  { id: "s2", pin: "pin_2", agent: "claude", title: "S2", matchesWorkspace: true },
+                ],
+              }),
+            };
+          }
+          if (url === "/api/launcher/bind" && init?.method === "POST") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                nonce: `pf-bind-${c.name}`,
+                command: `echo pf-bind-${c.name}`,
+                expiresAt: Date.now() + 60_000,
+              }),
+            };
+          }
+          if (url === `/api/launcher/bind/pf-bind-${c.name}`) {
+            pollCalls += 1;
+            return {
+              ok: false,
+              status: 409,
+              json: () => {
+                bodyReadStarted = true;
+                return c.jsonImpl();
+              },
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      h.getEl("btn-nonce-bind").click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(h.api.getState().activeNonce).toBe(`pf-bind-${c.name}`);
+
+      // Clear the scheduled 1500ms timer and invoke pollNonceBind directly
+      for (const [id, entry] of Array.from(h.timeoutCallbacks.entries())) {
+        if (entry.ms === 1500) h.timeoutCallbacks.delete(id);
+      }
+
+      const pollPromise = h.api.pollNonceBind();
+      if (c.triggerTimeout) {
+        for (let i = 0; i < 20 && !bodyReadStarted; i += 1) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        expect(bodyReadStarted).toBe(true);
+        const pollTimeoutEntries = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 5000);
+        expect(pollTimeoutEntries).toHaveLength(1);
+        const [tid, entry] = pollTimeoutEntries[0]!;
+        h.timeoutCallbacks.delete(tid);
+        entry.fn();
+      }
+      await pollPromise;
+
+      expect(pollCalls).toBe(1);
+      // Polling MUST be completely stopped in every 409 case
+      expect(h.api.getState().activeNonce).toBeNull();
+      expect(h.api.getState().noncePollTimer).toBeNull();
+      expect(h.api.getState().noncePollInFlightGen).toBeNull();
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 1500)).toHaveLength(0);
+
+      const statusText = h.api.getState().nonceStatusText;
+      expect(statusText.length).toBeGreaterThan(0);
+      expect(h.getEl("nonce-status-text").textContent).toBe(statusText);
+      messages.set(c.name, statusText);
+    }
+
+    // Verify distinct, accurate user-facing messages
+    const incompleteMsg = messages.get("incomplete_bind_scan")!;
+    const ambiguousNonceMsg = messages.get("ambiguous_bind_nonce")!;
+    const ambiguousMsg = messages.get("ambiguous_bind")!;
+    const revokedMsg = messages.get("consent_revoked")!;
+    const malformedMsg = messages.get("malformed_json")!;
+    const timedOutMsg = messages.get("stalled_409_body_timeout")!;
+
+    expect(ambiguousNonceMsg).toContain("複数セッションで一致");
+    expect(ambiguousMsg).toBe(ambiguousNonceMsg);
+
+    expect(incompleteMsg).not.toContain("複数セッションで一致");
+    expect(revokedMsg).not.toContain("複数セッションで一致");
+    expect(malformedMsg).not.toContain("複数セッションで一致");
+    expect(timedOutMsg).toBe(malformedMsg);
+
+    // All four categories are mutually distinct
+    expect(new Set([incompleteMsg, ambiguousNonceMsg, revokedMsg, malformedMsg]).size).toBe(4);
   });
 });

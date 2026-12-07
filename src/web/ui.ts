@@ -4031,6 +4031,179 @@ ${SHARED_VIEWER_JS}
       return status === 401 || status === 403 || status === 410;
     }
 
+    function applyTerminalStreamResponse(res, activeEpoch, opts) {
+      if (!res || !isTerminalStreamStatus(res.status)) return Promise.resolve();
+      if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return Promise.resolve();
+      if (streamState !== "active") return Promise.resolve();
+      const status = res.status;
+      clearDisclosureResyncState();
+
+      // Immediately transition out of LIVE and stop all live background activity on terminal headers.
+      if (status === 410) {
+        applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
+      } else {
+        setHeaderState("stopped");
+        const waitEl = document.getElementById("g-wait");
+        if (waitEl) waitEl.textContent = "切断されました";
+      }
+
+      const stoppedEpoch = syncEpoch;
+      const options = opts && typeof opts === "object" ? opts : {};
+      const externalSignal = options.signal;
+      const abortResponse = typeof options.abortResponse === "function" ? options.abortResponse : null;
+      const timeoutMs =
+        typeof options.timeoutMs === "number" && options.timeoutMs > 0
+          ? options.timeoutMs
+          : DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS;
+
+      if (externalSignal && externalSignal.aborted) {
+        if (abortResponse) {
+          try { abortResponse(); } catch {}
+        }
+        return Promise.resolve();
+      }
+
+      let abortedByTeardown = false;
+      const refineController = typeof AbortController === "function" ? new AbortController() : null;
+      let refineTimeout = null;
+      const abortTrackedRefinement = () => {
+        if (refineController && !refineController.signal.aborted) {
+          try { refineController.abort(); } catch {}
+        }
+        if (refineTimeout && typeof refineTimeout.abort === "function") {
+          try { refineTimeout.abort(); } catch {}
+        }
+      };
+      const teardownHandle = {
+        _markTeardown: () => {
+          abortedByTeardown = true;
+        },
+        abort: abortTrackedRefinement,
+      };
+      activeTerminalInfoAbortControllers.add(teardownHandle);
+
+      const onExternalAbort = () => {
+        abortTrackedRefinement();
+      };
+      if (externalSignal && typeof externalSignal.addEventListener === "function") {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+
+      refineTimeout = createFetchTimeout(
+        timeoutMs,
+        refineController ? refineController.signal : externalSignal,
+      );
+
+      let cleanedUp = false;
+      const cleanupRefinement = (shouldAbortBody) => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        refineTimeout.cleanup();
+        if (externalSignal && typeof externalSignal.removeEventListener === "function") {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+        activeTerminalInfoAbortControllers.delete(teardownHandle);
+        if (shouldAbortBody && abortResponse) {
+          try { abortResponse(); } catch {}
+        }
+      };
+
+      const isStillCurrent = () =>
+        !abortedByTeardown &&
+        syncEpoch === stoppedEpoch &&
+        streamState === "stopped" &&
+        (!externalSignal || !externalSignal.aborted);
+
+      const finishWithBody = (errBody, bodyAbortedOrTimedOut) => {
+        if (!isStillCurrent()) {
+          cleanupRefinement(bodyAbortedOrTimedOut);
+          return Promise.resolve();
+        }
+        const code = errBody && typeof errBody.code === "string" ? errBody.code : "";
+        const reason =
+          errBody && typeof (errBody.reason || errBody.error) === "string"
+            ? String(errBody.reason || errBody.error)
+            : "";
+        const lowerReason = reason.toLowerCase();
+
+        if (code === "STREAM_EXPIRED" || lowerReason.indexOf("expired") !== -1) {
+          cleanupRefinement(false);
+          applyLifetimeSnapshot({ state: "expired", remainingMs: 0 });
+          return Promise.resolve();
+        }
+        if (status === 410) {
+          cleanupRefinement(bodyAbortedOrTimedOut);
+          return Promise.resolve();
+        }
+        if (code === "STREAM_STOPPED") {
+          cleanupRefinement(false);
+          applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
+          return Promise.resolve();
+        }
+        if (code === "GUEST_NOT_APPROVED" || bodyAbortedOrTimedOut || refineTimeout.isTimedOut()) {
+          cleanupRefinement(bodyAbortedOrTimedOut || refineTimeout.isTimedOut());
+          return Promise.resolve();
+        }
+
+        const infoFetchOpts = refineTimeout.signal ? { signal: refineTimeout.signal } : {};
+        let infoFetchPromise;
+        try {
+          infoFetchPromise = fetch("/api/info", infoFetchOpts);
+        } catch {
+          cleanupRefinement(false);
+          return Promise.resolve();
+        }
+        return refineTimeout.race(infoFetchPromise)
+          .then((infoRes) => {
+            if (!isStillCurrent()) return null;
+            if (!infoRes || !infoRes.ok || typeof infoRes.json !== "function") return null;
+            return refineTimeout.race(infoRes.json());
+          })
+          .then((info) => {
+            if (!isStillCurrent()) return;
+            if (info && (info.state === "expired" || info.state === "stopped")) {
+              cleanupRefinement(false);
+              applyLifetimeSnapshot({ state: info.state, remainingMs: 0 });
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            cleanupRefinement(false);
+          });
+      };
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = (errBody, bodyAbortedOrTimedOut) => {
+          if (settled) return;
+          settled = true;
+          if (bodyAbortedOrTimedOut && abortResponse) {
+            try { abortResponse(); } catch {}
+          }
+          Promise.resolve(finishWithBody(errBody, bodyAbortedOrTimedOut)).then(resolve, resolve);
+        };
+
+        let bodyPromise = null;
+        try {
+          bodyPromise = typeof res.json === "function" ? Promise.resolve(res.json()) : null;
+        } catch {
+          bodyPromise = null;
+        }
+        if (!bodyPromise) {
+          done(null, false);
+          return;
+        }
+
+        bodyPromise.then(
+          (val) => done(val, false),
+          () => done(null, abortedByTeardown || refineTimeout.isTimedOut()),
+        );
+        refineTimeout.race(new Promise(() => {})).catch(() => {
+          done(null, true);
+        });
+      });
+    }
+
     async function applyTerminalStreamStatus(status, errBody, activeEpoch, opts) {
       if (typeof activeEpoch === "number" && activeEpoch !== syncEpoch) return;
       if (streamState !== "active") return;
@@ -4323,6 +4496,9 @@ ${SHARED_VIEWER_JS}
         },
         isTimedOut() {
           return timedOut;
+        },
+        abort(reason) {
+          triggerAbort(reason || new Error("Request aborted"));
         },
         cleanup() {
           if (timerId !== null) {
@@ -5938,19 +6114,27 @@ ${SHARED_VIEWER_JS}
         return;
       }
       statusRefreshInFlight = true;
+      let statusReleased = false;
       const epoch = syncEpoch;
       const statusTimeout = createFetchTimeout(DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS);
+      const releaseStatusRefresh = () => {
+        if (statusReleased) return;
+        statusReleased = true;
+        statusTimeout.cleanup();
+        statusRefreshInFlight = false;
+      };
       try {
         const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
         if (statusTimeout.signal) fetchOpts.signal = statusTimeout.signal;
         const res = await statusTimeout.race(fetch("/api/stream/status", fetchOpts));
+        if (epoch !== syncEpoch || streamState !== "active") return;
         if (isTerminalStreamStatus(res.status)) {
-          let errBody = null;
-          try { errBody = await statusTimeout.race(res.json()); } catch {}
-          if (epoch !== syncEpoch || streamState !== "active") return;
-          await applyTerminalStreamStatus(res.status, errBody, epoch, {
-            signal: statusTimeout.signal,
+          releaseStatusRefresh();
+          await applyTerminalStreamResponse(res, epoch, {
             timeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+            abortResponse: () => {
+              statusTimeout.abort(new Error("Terminal status body timed out"));
+            },
           });
           return;
         }
@@ -5960,8 +6144,7 @@ ${SHARED_VIEWER_JS}
         lastStatusRefreshAt = Date.now();
         applyStatusSnapshot(st);
       } catch {} finally {
-        statusTimeout.cleanup();
-        statusRefreshInFlight = false;
+        releaseStatusRefresh();
         if (statusRefreshQueued && streamState === "active") {
           statusRefreshQueued = false;
           scheduleRefreshStatus(800);
@@ -6038,12 +6221,15 @@ ${SHARED_VIEWER_JS}
         if (streamState !== "active") return;
         if (pollTimeout.signal && pollTimeout.signal.aborted) return;
         if (isTerminalStreamStatus(res.status)) {
-          let errBody = null;
-          try { errBody = await pollTimeout.race(res.json()); } catch {}
-          if (activeEpoch !== syncEpoch || streamState !== "active" || (pollController && pollController.signal.aborted)) return;
           releasePoll();
-          void applyTerminalStreamStatus(res.status, errBody, activeEpoch, {
+          void applyTerminalStreamResponse(res, activeEpoch, {
             timeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+            abortResponse: () => {
+              if (pollController && !pollController.signal.aborted) {
+                try { pollController.abort(); } catch {}
+              }
+              pollTimeout.abort(new Error("Terminal poll body timed out"));
+            },
           }).catch(() => {});
           return;
         }
