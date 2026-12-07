@@ -1414,12 +1414,26 @@ export function attachBoundedStdioLineReader(
       : MAX_MCP_STDIO_REQUEST_BYTES;
   const chunks: Buffer[] = [];
   let bufferedBytes = 0;
+  // Tracks a single trailing CR right after an exact-limit payload, valid only if immediately followed by LF.
+  let pendingTrailingCr = false;
   let discarding = false;
   let closed = false;
 
-  const emitLine = (lineBuf: Buffer) => {
+  const resetBuffer = () => {
+    chunks.length = 0;
+    bufferedBytes = 0;
+    pendingTrailingCr = false;
+  };
+
+  const takeBufferedLine = (): Buffer => {
+    const lineBuf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bufferedBytes);
+    resetBuffer();
+    return lineBuf;
+  };
+
+  const emitLine = (lineBuf: Buffer, stripTrailingCr: boolean) => {
     const stripped =
-      lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+      stripTrailingCr && lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
         ? lineBuf.subarray(0, lineBuf.length - 1)
         : lineBuf;
     options.onLine(stripped.toString("utf8"));
@@ -1438,45 +1452,81 @@ export function attachBoundedStdioLineReader(
     let offset = 0;
     while (offset < buf.length && !closed) {
       const nlIdx = buf.indexOf(0x0a, offset);
+
+      if (discarding) {
+        if (nlIdx === -1) {
+          break;
+        }
+        discarding = false;
+        offset = nlIdx + 1;
+        continue;
+      }
+
+      if (pendingTrailingCr) {
+        if (buf[offset] === 0x0a) {
+          const lineBuf = takeBufferedLine();
+          offset += 1;
+          emitLine(lineBuf, false);
+          continue;
+        }
+        resetBuffer();
+        if (nlIdx === -1) {
+          discarding = true;
+          options.onOversizedLine(maxLineBytes);
+          break;
+        }
+        offset = nlIdx + 1;
+        options.onOversizedLine(maxLineBytes);
+        continue;
+      }
+
       if (nlIdx === -1) {
         const remaining = buf.length - offset;
-        if (!discarding) {
-          if (bufferedBytes + remaining > maxLineBytes) {
-            chunks.length = 0;
-            bufferedBytes = 0;
+        const nextTotal = bufferedBytes + remaining;
+        if (nextTotal > maxLineBytes) {
+          if (nextTotal === maxLineBytes + 1 && buf[buf.length - 1] === 0x0d) {
+            const payloadRemaining = remaining - 1;
+            if (payloadRemaining > 0) {
+              // Copy slice so a small tail cannot retain a much larger backing chunk buffer.
+              chunks.push(Buffer.from(buf.subarray(offset, buf.length - 1)));
+              bufferedBytes += payloadRemaining;
+            }
+            pendingTrailingCr = true;
+          } else {
+            resetBuffer();
             discarding = true;
             options.onOversizedLine(maxLineBytes);
-          } else if (remaining > 0) {
-            // Copy slice so a small tail cannot retain a much larger backing chunk buffer.
-            chunks.push(Buffer.from(buf.subarray(offset)));
-            bufferedBytes += remaining;
           }
+        } else if (remaining > 0) {
+          // Copy slice so a small tail cannot retain a much larger backing chunk buffer.
+          chunks.push(Buffer.from(buf.subarray(offset)));
+          bufferedBytes += remaining;
         }
         break;
       }
 
       const segmentLen = nlIdx - offset;
-      if (discarding) {
-        discarding = false;
-      } else if (bufferedBytes + segmentLen > maxLineBytes) {
-        chunks.length = 0;
-        bufferedBytes = 0;
+      const hasTrailingCrInBuf = segmentLen > 0 && buf[nlIdx - 1] === 0x0d;
+      const effectiveSegmentLen = hasTrailingCrInBuf ? segmentLen - 1 : segmentLen;
+      if (bufferedBytes + effectiveSegmentLen > maxLineBytes) {
+        resetBuffer();
+        offset = nlIdx + 1;
         options.onOversizedLine(maxLineBytes);
-      } else {
-        let lineBuf: Buffer;
-        if (chunks.length === 0) {
-          lineBuf = buf.subarray(offset, nlIdx);
-        } else {
-          if (segmentLen > 0) {
-            chunks.push(buf.subarray(offset, nlIdx));
-          }
-          lineBuf = Buffer.concat(chunks, bufferedBytes + segmentLen);
-        }
-        chunks.length = 0;
-        bufferedBytes = 0;
-        emitLine(lineBuf);
+        continue;
       }
+
+      let lineBuf: Buffer;
+      if (chunks.length === 0) {
+        lineBuf = buf.subarray(offset, offset + effectiveSegmentLen);
+      } else {
+        if (effectiveSegmentLen > 0) {
+          chunks.push(buf.subarray(offset, offset + effectiveSegmentLen));
+        }
+        lineBuf = Buffer.concat(chunks, bufferedBytes + effectiveSegmentLen);
+      }
+      resetBuffer();
       offset = nlIdx + 1;
+      emitLine(lineBuf, segmentLen === 0);
     }
   };
 
@@ -1484,14 +1534,14 @@ export function attachBoundedStdioLineReader(
     if (closed) {
       return;
     }
-    if (!discarding && bufferedBytes > 0) {
-      const lineBuf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bufferedBytes);
-      chunks.length = 0;
-      bufferedBytes = 0;
-      emitLine(lineBuf);
+    if (!discarding && pendingTrailingCr) {
+      resetBuffer();
+      options.onOversizedLine(maxLineBytes);
+    } else if (!discarding && bufferedBytes > 0) {
+      const lineBuf = takeBufferedLine();
+      emitLine(lineBuf, true);
     } else {
-      chunks.length = 0;
-      bufferedBytes = 0;
+      resetBuffer();
       discarding = false;
     }
   };
@@ -1505,8 +1555,7 @@ export function attachBoundedStdioLineReader(
         return;
       }
       closed = true;
-      chunks.length = 0;
-      bufferedBytes = 0;
+      resetBuffer();
       discarding = false;
       input.off("data", onData);
       input.off("end", onEnd);

@@ -150,6 +150,42 @@ export function formatShareCliCommands(
   };
 }
 
+export function formatShareMcpOutputLines(
+  safeCommands: ShareCliCommands,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const lines: string[] = [];
+  if (!safeCommands.needsShellQuoting) {
+    lines.push(`  ${safeCommands.mcpCommand ?? safeCommands.posix.mcpCommand}`);
+  } else if (platform === "win32") {
+    if (safeCommands.commandShell === "windows" && safeCommands.mcpCommand) {
+      lines.push(`  ${safeCommands.mcpCommand}`);
+    } else {
+      if (safeCommands.powershell) {
+        lines.push(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
+      }
+      if (safeCommands.cmd) {
+        lines.push(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
+      }
+      if (!safeCommands.powershell && !safeCommands.cmd) {
+        lines.push(
+          "  (Paste-ready Windows shell command suppressed due to unsafe characters; pass the URL directly.)",
+        );
+      }
+    }
+    lines.push(`  POSIX sh        : ${safeCommands.posix.mcpCommand}`);
+  } else {
+    lines.push(`  ${safeCommands.mcpCommand ?? safeCommands.posix.mcpCommand}`);
+    if (safeCommands.powershell) {
+      lines.push(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
+    }
+    if (safeCommands.cmd) {
+      lines.push(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
+    }
+  }
+  return lines;
+}
+
 export function formatBindAnnouncement(bound: { agent: string; title: string }): string {
   const safeAgent = sanitizeTerminalText(bound.agent).trim() || "session";
   const safeTitle = sanitizeTerminalText(bound.title).trim();
@@ -1408,31 +1444,8 @@ export async function runShare(flags: Record<string, string | boolean>): Promise
     console.log(`\nPass to ANY agent (simplest):`);
     console.log(`  ${safeGuestAgentPrompt}`);
     console.log(`\nOr connect via Read-only MCP:`);
-    if (!safeCommands.needsShellQuoting) {
-      console.log(`  ${safeCommands.mcpCommand}`);
-    } else if (process.platform === "win32") {
-      if (safeCommands.commandShell === "windows" && safeCommands.mcpCommand) {
-        console.log(`  ${safeCommands.mcpCommand}`);
-      } else {
-        if (safeCommands.powershell) {
-          console.log(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
-        }
-        if (safeCommands.cmd) {
-          console.log(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
-        }
-        if (!safeCommands.powershell && !safeCommands.cmd) {
-          console.log(
-            "  (Paste-ready Windows shell command suppressed due to unsafe characters; pass the URL directly.)",
-          );
-        }
-      }
-      console.log(`  POSIX sh        : ${safeCommands.posix.mcpCommand}`);
-    } else {
-      console.log(`  ${safeCommands.mcpCommand}`);
-      console.log(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
-      if (safeCommands.cmd) {
-        console.log(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
-      }
+    for (const line of formatShareMcpOutputLines(safeCommands)) {
+      console.log(line);
     }
   } catch (err) {
     if (

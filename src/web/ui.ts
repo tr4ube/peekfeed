@@ -3556,7 +3556,7 @@ ${SHARED_VIEWER_JS}
                 ? shellQuoteCmd
                 : shellQuotePowerShell;
           const quotedBaseUrl = quoteFn(baseUrl);
-          const tokenFlag = guestToken ? " --token " + quoteFn(guestToken) : "";
+          const tokenFlag = usesToken && guestToken ? " --token " + quoteFn(guestToken) : "";
           const cmds = {
             claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
             codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,

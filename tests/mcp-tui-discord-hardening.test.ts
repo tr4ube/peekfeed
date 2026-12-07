@@ -15,6 +15,7 @@ import {
   fetchWatchEventsAdaptive,
   formatRedactedShareUrlForLog,
   formatShareCliCommands,
+  formatShareMcpOutputLines,
   formatWatchEventLine,
   knockAndWaitForApproval,
   stringifySafeJsonLine,
@@ -10477,6 +10478,39 @@ describe("PR #28 Astra re-review round 2: launcher host state, picker retryable 
     const cursorUi = runGuestUiOnWin(plainUrl, asciiQuoteToken, "cursor");
     expect(cursorUi.cmd).toContain(`Authorization: Bearer ${asciiQuoteToken}`);
     expect(cursorUi.copyDisabled).toBe(false);
+
+    // CLI watch tab does not use guestToken, so it stays usable on Windows even when guestToken contains ASCII ".
+    const cliUi = runGuestUiOnWin(plainUrl, asciiQuoteToken, "cli");
+    expect(cliUi.cmd).toBe(`bun run src/cli.ts watch ${plainUrl} --json`);
+    expect(cliUi.copyDisabled).toBe(false);
+    expect(cliUi.shellBarHidden).toBe(true);
+
+    // CLI watch tab with a URL requiring Windows shell quoting also ignores unsafe guestToken characters.
+    const pctUrl = "https://host.example/share?path=%2Froom&sig=abc";
+    const cliPctUi = runGuestUiOnWin(pctUrl, asciiQuoteToken, "cli");
+    expect(cliPctUi.cmd).toBe(`bun run src/cli.ts watch '${pctUrl}' --json`);
+    expect(cliPctUi.copyDisabled).toBe(false);
+    expect(cliPctUi.shellBarHidden).toBe(false);
+
+    // POSIX CLI share output null-guards safeCommands.powershell (both when cmd is also null and when cmd is non-null).
+    const posixUnsafeBoth = formatShareCliCommands('https://host.example/share?raw="1"', {
+      platform: "linux",
+    });
+    expect(posixUnsafeBoth.powershell).toBeNull();
+    expect(posixUnsafeBoth.cmd).toBeNull();
+    const posixLinesBothNull = formatShareMcpOutputLines(posixUnsafeBoth, "linux");
+    expect(posixLinesBothNull).toEqual([`  ${posixUnsafeBoth.posix.mcpCommand}`]);
+
+    const posixUnsafePsOnly = formatShareCliCommands("https://host.example/share?q=hello world\\", {
+      platform: "linux",
+    });
+    expect(posixUnsafePsOnly.powershell).toBeNull();
+    expect(posixUnsafePsOnly.cmd).not.toBeNull();
+    const posixLinesPsNull = formatShareMcpOutputLines(posixUnsafePsOnly, "linux");
+    expect(posixLinesPsNull).toEqual([
+      `  ${posixUnsafePsOnly.posix.mcpCommand}`,
+      `  cmd.exe         : ${posixUnsafePsOnly.cmd!.mcpCommand}`,
+    ]);
 
     // If baseUrl itself contains ASCII " on Windows, getGuestAgentCopyMeta suppresses paste-ready copy too.
     const unsafeUrlUi = runGuestUiOnWin('https://host.example/share?raw="1"', "tok_ok", "cli");

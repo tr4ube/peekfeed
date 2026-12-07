@@ -123,6 +123,7 @@ describe("MCP JSON-RPC hardening: bounded chunked stdio frame limits", () => {
   async function runChunkedStdio(
     serve: (input: PassThrough, output: PassThrough) => { close: () => void },
     chunks: Array<string | Buffer>,
+    options?: { endInput?: boolean },
   ): Promise<Record<string, unknown>[]> {
     const input = new PassThrough();
     const output = new PassThrough();
@@ -135,6 +136,9 @@ describe("MCP JSON-RPC hardening: bounded chunked stdio frame limits", () => {
       for (const chunk of chunks) {
         input.write(chunk);
         await new Promise((r) => setTimeout(r, 5));
+      }
+      if (options?.endInput) {
+        input.end();
       }
       await new Promise((r) => setTimeout(r, 60));
     } finally {
@@ -244,6 +248,71 @@ describe("MCP JSON-RPC hardening: bounded chunked stdio frame limits", () => {
         },
         { jsonrpc: "2.0", id: "テスト", result: {} },
       ]);
+    });
+
+    test(`${label} accepts exact-limit CRLF frames (single-chunk and split) and rejects non-LF bytes after trailing CR`, async () => {
+      const makeExactPayload = (id: number): string => {
+        const json = `{"jsonrpc":"2.0","id":${id},"method":"ping"}`;
+        const pad = " ".repeat(MAX_MCP_STDIO_REQUEST_BYTES - Buffer.byteLength(json, "utf8"));
+        return `${json}${pad}`;
+      };
+      const oversizedError = {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: `Request frame exceeded ${MAX_MCP_STDIO_REQUEST_BYTES} byte limit`,
+        },
+      };
+
+      // 1. Exact-limit payload + \r\n in one chunk succeeds.
+      const singleChunkCrlf = `${makeExactPayload(10)}\r\n`;
+      // 2. Exact-limit payload + \r at end of chunk 1 and \n at start of chunk 2 succeeds.
+      const splitCrlfChunk1 = `${makeExactPayload(11)}\r`;
+      const splitCrlfChunk2 = "\n";
+      // 3. Exact-limit payload, then \r, then \n across 3 chunks succeeds.
+      const threeChunkPayload = makeExactPayload(12);
+      // 4. Exact-limit payload + \r followed by x\n (single chunk and split) is rejected with -32600.
+      const crThenXSingle = `${makeExactPayload(13)}\rx\n`;
+      const crThenXSplit1 = `${makeExactPayload(14)}\r`;
+      const crThenXSplit2 = "x\n";
+      // 5. Exact-limit payload + \r\r\n (single chunk and split) is rejected with -32600.
+      const crCrLfSingle = `${makeExactPayload(15)}\r\r\n`;
+      const crCrLfSplit1 = `${makeExactPayload(16)}\r`;
+      const crCrLfSplit2 = "\r\n";
+      // 6. Subsequent valid frame still succeeds after rejections.
+      const followUp = '{"jsonrpc":"2.0","id":17,"method":"ping"}\r\n';
+
+      const responses = await runChunkedStdio(serve, [
+        singleChunkCrlf,
+        splitCrlfChunk1,
+        splitCrlfChunk2,
+        threeChunkPayload,
+        "\r",
+        "\n",
+        crThenXSingle,
+        crThenXSplit1,
+        crThenXSplit2,
+        crCrLfSingle,
+        crCrLfSplit1,
+        crCrLfSplit2,
+        followUp,
+      ]);
+
+      expect(responses).toEqual([
+        { jsonrpc: "2.0", id: 10, result: {} },
+        { jsonrpc: "2.0", id: 11, result: {} },
+        { jsonrpc: "2.0", id: 12, result: {} },
+        oversizedError,
+        oversizedError,
+        oversizedError,
+        oversizedError,
+        { jsonrpc: "2.0", id: 17, result: {} },
+      ]);
+
+      // 7. Exact-limit payload + dangling \r at EOF (never followed by \n) is rejected with -32600.
+      const eofResponses = await runChunkedStdio(serve, [`${makeExactPayload(18)}\r`], { endInput: true });
+      expect(eofResponses).toEqual([oversizedError]);
     });
   }
 });
