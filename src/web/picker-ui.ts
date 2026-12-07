@@ -1224,6 +1224,8 @@ const PICKER_SCRIPT = `
     // Closure-only bearer token (held strictly in JS memory)
     const BEARER_REFRESH_TIMEOUT_MS = 5000;
     const NONCE_POLL_TIMEOUT_MS = 5000;
+    const LAUNCHER_READ_TIMEOUT_MS = 8000;
+    const activeReadTimeouts = new Set();
     let sessionBearer = "";
     let bearerExpiresAt = 0;
     let bearerGeneration = 0;
@@ -1550,6 +1552,11 @@ const PICKER_SCRIPT = `
 
     function enterReauthState() {
       stopNoncePolling();
+      for (const reqTimeout of Array.from(activeReadTimeouts)) {
+        activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error("Reauth required")); } catch {}
+        reqTimeout.cleanup();
+      }
       if (bearerRefreshAbort) {
         try { bearerRefreshAbort.abort(new Error("Reauth required")); } catch {}
         bearerRefreshAbort = null;
@@ -2509,11 +2516,15 @@ const PICKER_SCRIPT = `
 
     async function fetchActiveShare() {
       if (authState !== "ready") return false;
+      const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Active share fetch");
+      activeReadTimeouts.add(reqTimeout);
       try {
-        const res = await authenticatedFetch("/api/launcher/active", {}, false);
-        if (!res) return false;
+        const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
+        const res = await reqTimeout.race(authenticatedFetch("/api/launcher/active", fetchOpts, false));
+        if (!res || authState !== "ready" || reqTimeout.isAborted()) return false;
         if (!res.ok) return false;
-        const data = await res.json();
+        const data = await reqTimeout.race(res.json());
+        if (authState !== "ready" || reqTimeout.isAborted()) return false;
         activeShare = data && data.active && data.share ? data.share : null;
         pendingKnocks = Array.isArray(data && data.pendingKnocks)
           ? data.pendingKnocks
@@ -2525,41 +2536,60 @@ const PICKER_SCRIPT = `
         return true;
       } catch {
         return false;
+      } finally {
+        activeReadTimeouts.delete(reqTimeout);
+        reqTimeout.cleanup();
       }
     }
 
     async function fetchSessions() {
       if (authState !== "ready") return false;
+      const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Sessions fetch");
+      activeReadTimeouts.add(reqTimeout);
       try {
-        const res = await authenticatedFetch("/api/launcher/sessions", {}, false);
-        if (!res) return false;
+        const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
+        const res = await reqTimeout.race(authenticatedFetch("/api/launcher/sessions", fetchOpts, false));
+        if (!res || authState !== "ready" || reqTimeout.isAborted()) return false;
         if (!res.ok) {
           showBanner("セッション一覧の取得に失敗しました (" + res.status + ")", "error");
           return false;
         }
-        const data = await res.json();
+        const data = await reqTimeout.race(res.json());
+        if (authState !== "ready" || reqTimeout.isAborted()) return false;
         reconcilePinnedSelection(data);
         renderAll();
         return true;
       } catch {
-        showBanner("ローカルサーバーに接続できませんでした", "error");
+        if (authState === "ready") {
+          showBanner("ローカルサーバーに接続できませんでした", "error");
+        }
         return false;
+      } finally {
+        activeReadTimeouts.delete(reqTimeout);
+        reqTimeout.cleanup();
       }
     }
 
     async function fetchConsents() {
       if (authState !== "ready") return false;
+      const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Consents fetch");
+      activeReadTimeouts.add(reqTimeout);
       try {
-        const res = await authenticatedFetch("/api/launcher/consents", {}, false);
-        if (!res) return false;
+        const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
+        const res = await reqTimeout.race(authenticatedFetch("/api/launcher/consents", fetchOpts, false));
+        if (!res || authState !== "ready" || reqTimeout.isAborted()) return false;
         if (!res.ok) return false;
-        const data = await res.json();
+        const data = await reqTimeout.race(res.json());
+        if (authState !== "ready" || reqTimeout.isAborted()) return false;
         consentsList = Array.isArray(data && data.consents) ? data.consents : [];
         consentSuggestions = Array.isArray(data && data.suggestions) ? data.suggestions : [];
         renderConsentsSection();
         return true;
       } catch {
         return false;
+      } finally {
+        activeReadTimeouts.delete(reqTimeout);
+        reqTimeout.cleanup();
       }
     }
 
@@ -3512,7 +3542,7 @@ const PICKER_SCRIPT = `
       void startShare(buildDiscoveredTarget(pinnedSessionObj), "shutter");
     });
 
-    let intervalInFlight = false;
+    let refreshAllInFlight = false;
     setInterval(() => {
       if (authState !== "ready") return;
       if (activeShare) {
@@ -3522,18 +3552,17 @@ const PICKER_SCRIPT = `
           if (rem) remEl.textContent = rem;
         }
       }
-      if (intervalInFlight || isBusy) return;
-      intervalInFlight = true;
+      if (isBusy) return;
       void (async () => {
+        if (authState !== "ready" || isBusy) return;
+        await maybeRefreshBearer();
+        if (authState !== "ready" || isBusy) return;
+        if (document.visibilityState === "hidden" || refreshAllInFlight) return;
+        refreshAllInFlight = true;
         try {
-          if (authState !== "ready" || isBusy) return;
-          await maybeRefreshBearer();
-          if (authState !== "ready" || isBusy) return;
-          if (document.visibilityState !== "hidden") {
-            await refreshAll();
-          }
+          await refreshAll();
         } finally {
-          intervalInFlight = false;
+          refreshAllInFlight = false;
         }
       })();
     }, 10000);

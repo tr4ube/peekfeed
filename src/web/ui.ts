@@ -4385,6 +4385,44 @@ ${SHARED_VIEWER_JS}
       }
     }
 
+    function isValidStreamEventsPage(payload, requestedCursor) {
+      const isPlainObject =
+        Boolean(payload) &&
+        typeof payload === "object" &&
+        !Array.isArray(payload) &&
+        Object.prototype.toString.call(payload) === "[object Object]";
+      if (!isPlainObject) return false;
+      if (!Object.prototype.hasOwnProperty.call(payload, "events") || !Array.isArray(payload.events)) {
+        return false;
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(payload, "nextCursor") ||
+        typeof payload.nextCursor !== "number" ||
+        !Number.isSafeInteger(payload.nextCursor) ||
+        payload.nextCursor < 0
+      ) {
+        return false;
+      }
+      if (payload.events.length === 0) {
+        return payload.nextCursor === requestedCursor;
+      }
+      if (payload.nextCursor <= requestedCursor) {
+        return false;
+      }
+      let prevSeq = requestedCursor;
+      for (let i = 0; i < payload.events.length; i += 1) {
+        const ev = payload.events[i];
+        if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+          return false;
+        }
+        if (typeof ev.seq !== "number" || !Number.isSafeInteger(ev.seq) || ev.seq <= prevSeq) {
+          return false;
+        }
+        prevSeq = ev.seq;
+      }
+      return payload.nextCursor === prevSeq;
+    }
+
     async function fetchAuthorizedBacklog(activeEpoch, opts) {
       const options = opts || {};
       const authoritative = Boolean(options.authoritative);
@@ -4516,25 +4554,7 @@ ${SHARED_VIEWER_JS}
           }
 
           const prevCursor = cursor;
-          const isPlainObject =
-            Boolean(payload) &&
-            typeof payload === "object" &&
-            !Array.isArray(payload) &&
-            Object.prototype.toString.call(payload) === "[object Object]";
-          const hasValidHistoryPage =
-            isPlainObject &&
-            Object.prototype.hasOwnProperty.call(payload, "events") &&
-            Array.isArray(payload.events) &&
-            Object.prototype.hasOwnProperty.call(payload, "nextCursor") &&
-            typeof payload.nextCursor === "number" &&
-            Number.isInteger(payload.nextCursor) &&
-            payload.nextCursor >= 0;
-          const hasValidCursorProgress =
-            hasValidHistoryPage &&
-            (payload.events.length > 0
-              ? payload.nextCursor > prevCursor
-              : payload.nextCursor >= prevCursor);
-          if (!hasValidCursorProgress) {
+          if (!isValidStreamEventsPage(payload, prevCursor)) {
             return {
               aborted: !rebuildSnapshot,
               complete: false,
@@ -5681,6 +5701,7 @@ ${SHARED_VIEWER_JS}
       let pollSucceeded = false;
       const activeEpoch = syncEpoch;
       try {
+        const requestedCursor = getMaxSeq();
         const res = await fetch(
           "/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200" + waitParam,
           { headers: { "Authorization": "Bearer " + guestToken } },
@@ -5698,6 +5719,7 @@ ${SHARED_VIEWER_JS}
         const payload = await res.json();
         if (activeEpoch !== syncEpoch) return;
         if (streamState !== "active") return;
+        if (!isValidStreamEventsPage(payload, requestedCursor)) return;
         pollSucceeded = true;
 
         const pollCfg = extractDisclosureConfig(payload);
@@ -5754,7 +5776,7 @@ ${SHARED_VIEWER_JS}
         ) {
           recordDisclosurePolicy(payload, nextPollLevel || disclosureLevel);
         }
-        const freshEvents = Array.isArray(payload.events) ? payload.events : [];
+        const freshEvents = payload.events;
         const wasNearBottom = isNearBottom();
         let addedAny = false;
         let addedVisible = 0;

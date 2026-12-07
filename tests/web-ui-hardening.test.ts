@@ -7073,4 +7073,430 @@ describe("Web UI Hardening regressions", () => {
     expect(hEmpty.api.getState().received.length).toBe(500);
     expect(hEmpty.api.getState().received[499]?.id).toBe("p1_rep_500");
   });
+
+  test("Astra R11-1: stalled picker read (hanging body or hanging headers) never starves bearer refresh and recovers cleanly after read timeout", async () => {
+    const html = renderLauncherPickerHtml({
+      bootstrapMode: true,
+      workspaceName: "stalled-picker-read-ws",
+      tunnelAvailable: false,
+    });
+
+    for (const stallMode of ["hanging_body", "hanging_headers"] as const) {
+      let currentValidBearer = "bearer_r11_v1";
+      let refreshCount = 0;
+      let sessionsCalls = 0;
+      let stallNextSessions = false;
+      let capturedStalledSignal: AbortSignal | undefined;
+      let resolveLateBody: ((val: unknown) => void) | null = null;
+      let resolveLateHeaders: ((val: unknown) => void) | null = null;
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_r11_1",
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          const authHeader = (init?.headers as Record<string, string> | undefined)?.["Authorization"] ?? "";
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                sessionBearer: currentValidBearer,
+                expiresAt: Date.now() + 30_000, // Within 120s refresh window
+              }),
+            };
+          }
+          if (authHeader !== `Bearer ${currentValidBearer}`) {
+            return { ok: false, status: 401, json: async () => ({ error: "Unauthorized" }) };
+          }
+          if (url === "/api/launcher/refresh") {
+            refreshCount += 1;
+            currentValidBearer = `bearer_r11_v${refreshCount + 1}`;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                sessionBearer: currentValidBearer,
+                expiresAt: Date.now() + 30_000, // Keep eligible for subsequent tick renewal
+              }),
+            };
+          }
+          if (url === "/api/launcher/active") {
+            return { ok: true, status: 200, json: async () => ({ active: false }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+          }
+          if (url === "/api/launcher/sessions") {
+            sessionsCalls += 1;
+            if (stallNextSessions) {
+              stallNextSessions = false;
+              capturedStalledSignal = init?.signal ?? undefined;
+              if (stallMode === "hanging_headers") {
+                return (await new Promise((resolve) => {
+                  resolveLateHeaders = resolve;
+                })) as { ok: boolean; status: number; json: () => Promise<unknown> };
+              }
+              return {
+                ok: true,
+                status: 200,
+                json: () =>
+                  new Promise((resolve) => {
+                    resolveLateBody = resolve;
+                  }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                sessions: [
+                  {
+                    id: `sess_recovered_${sessionsCalls}`,
+                    pin: `pin_recovered_${sessionsCalls}`,
+                    identityHash: `id_hash_${sessionsCalls}`,
+                    agent: "claude",
+                    title: `Recovered Session ${sessionsCalls}`,
+                    matchesWorkspace: true,
+                    updatedAt: Date.now(),
+                  },
+                ],
+                ambiguous: false,
+                ambiguousPins: [],
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      // Wait for initial bootstrap + initial refreshAll() to finish
+      for (let i = 0; i < 20 && sessionsCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(h.api.getState().authState, stallMode).toBe("ready");
+      expect(h.api.getState().sessionBearer, stallMode).toBe("bearer_r11_v1");
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 8000), stallMode).toHaveLength(0);
+
+      const tick = h.intervalCallbacks.find((c) => c.ms === 10000);
+      expect(tick, stallMode).toBeDefined();
+
+      // Tick 1: refreshes bearer_r11_v1 -> bearer_r11_v2, then starts refreshAll() whose /sessions stalls
+      stallNextSessions = true;
+      tick!.fn();
+      for (let i = 0; i < 20 && sessionsCalls < 2; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(refreshCount, stallMode).toBe(1);
+      expect(h.api.getState().sessionBearer, stallMode).toBe("bearer_r11_v2");
+      expect(capturedStalledSignal, stallMode).toBeDefined();
+      expect(capturedStalledSignal!.aborted, stallMode).toBe(false);
+      const stalledReadTimers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 8000);
+      expect(stalledReadTimers, stallMode).toHaveLength(1);
+
+      // Tick 2 fires WHILE Tick 1's /sessions read is STILL stalled:
+      // Bearer MUST STILL renew (bearer_r11_v2 -> bearer_r11_v3) without starting a duplicate refreshAll()!
+      tick!.fn();
+      for (let i = 0; i < 20 && h.api.getState().sessionBearer !== "bearer_r11_v3"; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(refreshCount, stallMode).toBe(2);
+      expect(h.api.getState().authState, stallMode).toBe("ready");
+      expect(h.api.getState().sessionBearer, stallMode).toBe("bearer_r11_v3");
+      expect(sessionsCalls, stallMode).toBe(2);
+
+      // Now fire the 8000ms read deadline timer -> aborts the stalled read and unblocks future refreshAll() ticks
+      const [timerId, timerEntry] = stalledReadTimers[0]!;
+      h.timeoutCallbacks.delete(timerId);
+      timerEntry.fn();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(capturedStalledSignal!.aborted, stallMode).toBe(true);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 8000), stallMode).toHaveLength(0);
+      expect(h.api.getState().authState, stallMode).toBe("ready");
+
+      // Late completion (including a late 401 on the already-aborted read) MUST NOT trigger reauth or unhandled errors
+      if (resolveLateBody) {
+        resolveLateBody({ sessions: [] });
+      }
+      if (resolveLateHeaders) {
+        resolveLateHeaders({ ok: false, status: 401, json: async () => ({ error: "late_401" }) });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      expect(h.api.getState().authState, stallMode).toBe("ready");
+      expect(h.api.getState().sessionBearer, stallMode).toBe("bearer_r11_v3");
+
+      // Tick 3: bearer renews again AND refreshAll() recovers cleanly with the new bearer
+      tick!.fn();
+      for (let i = 0; i < 20 && (sessionsCalls < 3 || h.api.getState().sessionBearer !== "bearer_r11_v4"); i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      expect(refreshCount, stallMode).toBe(3);
+      expect(h.api.getState().sessionBearer, stallMode).toBe("bearer_r11_v4");
+      expect(sessionsCalls, stallMode).toBe(3);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 8000), stallMode).toHaveLength(0);
+    }
+  });
+
+  test("Astra R11-2: pollIncrementalEvents and fetchAuthorizedBacklog reject malformed or inconsistent event pages without advancing maxSeenSeq and recover on retry", async () => {
+    const makeEv = (seq: number) => ({
+      id: `r11_ev_${seq}`,
+      seq,
+      kind: "activity",
+      ts: 30_000 + seq,
+      payload: { toolName: "bash", summary: `Step ${seq}` },
+      redactions: { count: 0, categories: [] },
+    });
+    const page1Events = Array.from({ length: 500 }, (_, i) => makeEv(i + 1));
+    const page2Events = [501, 502, 503, 504].map((seq) => makeEv(seq));
+
+    const malformedPollPages: Array<{ label: string; body: unknown }> = [
+      { label: "missing events with advancing nextCursor (exact Astra repro)", body: { nextCursor: 504 } },
+      { label: "non-array events with advancing nextCursor", body: { events: "corrupt", nextCursor: 504 } },
+      { label: "empty events jumping nextCursor forward", body: { events: [], nextCursor: 504 } },
+      { label: "empty events moving nextCursor backwards", body: { events: [], nextCursor: 499 } },
+      { label: "nonempty page repeating requested cursor", body: { events: [makeEv(500)], nextCursor: 500 } },
+      { label: "nonempty page with nextCursor ahead of last event seq", body: { events: [makeEv(501)], nextCursor: 504 } },
+      { label: "nonempty page with nextCursor behind last event seq", body: { events: [makeEv(501), makeEv(502)], nextCursor: 501 } },
+      { label: "nonempty page with non-monotonic event seqs", body: { events: [makeEv(502), makeEv(501)], nextCursor: 501 } },
+      { label: "nonempty page with null event element", body: { events: [null], nextCursor: 501 } },
+      { label: "nonempty page missing nextCursor", body: { events: [makeEv(501)] } },
+    ];
+
+    // Part A: pollIncrementalEvents() rejects every malformed/inconsistent page without advancing maxSeenSeq or re-arming 50ms loop,
+    // then recovers events 501..504 on the next poll from afterSeq=500.
+    for (const tc of malformedPollPages) {
+      let serveMalformed = true;
+      const requestedAfterSeqs: number[] = [];
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const m = /afterSeq=(\d+)/.exec(url);
+            const afterSeq = m ? Number(m[1]) : 0;
+            requestedAfterSeqs.push(afterSeq);
+            if (afterSeq === 0) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: page1Events,
+                  nextCursor: 500,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            if (afterSeq === 500 && !url.includes("waitMs=")) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: [],
+                  nextCursor: 500,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            if (serveMalformed) {
+              return { ok: true, status: 200, json: async () => tc.body };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: page2Events,
+                nextCursor: 504,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r11_poll", "tok_r11_poll");
+      h.api.setDisclosureLevel("activity_plus_chat");
+      const initRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch);
+      expect(initRes.complete, tc.label).toBe(true);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(500);
+      expect(h.api.getState().received.length, tc.label).toBe(500);
+
+      h.api.setSseErrored(true);
+      requestedAfterSeqs.length = 0;
+      h.scheduledTimeouts.length = 0;
+
+      // Poll #1 receives malformed page -> MUST NOT advance maxSeenSeq, MUST NOT apply partial rows, MUST NOT 50ms-rearm
+      await h.api.pollIncrementalEvents({ waitMs: 20000 });
+      expect(requestedAfterSeqs, tc.label).toEqual([500]);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(500);
+      expect(h.api.getState().received.length, tc.label).toBe(500);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 50).length, tc.label).toBe(0);
+
+      // Poll #2 from prior cursor 500 recovers events 501..504 cleanly and advances maxSeenSeq to 504
+      serveMalformed = false;
+      await h.api.pollIncrementalEvents({ waitMs: 20000 });
+      expect(requestedAfterSeqs, tc.label).toEqual([500, 500]);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(504);
+      expect(h.api.getState().received.length, tc.label).toBe(504);
+      expect(h.api.getState().received.slice(-4).map((e) => e.seq), tc.label).toEqual([501, 502, 503, 504]);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 50).length, tc.label).toBe(1);
+    }
+
+    // Part B: fetchAuthorizedBacklog() also rejects nextCursor mismatch with last event seq, empty forward jump, and non-monotonic seqs
+    const inconsistentBacklogPages: Array<{ label: string; body: Record<string, unknown> }> = [
+      {
+        label: "nonempty page with nextCursor ahead of last event seq (501 vs 504)",
+        body: {
+          events: [makeEv(501)],
+          nextCursor: 504,
+          disclosureLevel: "activity_plus_chat",
+          disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+          disclosureRevision: 2,
+          allowedGuestViews: ["all", "chat_only", "activity_only"],
+        },
+      },
+      {
+        label: "empty page jumping nextCursor forward from 500 to 504",
+        body: {
+          events: [],
+          nextCursor: 504,
+          disclosureLevel: "activity_plus_chat",
+          disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+          disclosureRevision: 2,
+          allowedGuestViews: ["all", "chat_only", "activity_only"],
+        },
+      },
+      {
+        label: "nonempty page with non-monotonic event seqs",
+        body: {
+          events: [makeEv(503), makeEv(502)],
+          nextCursor: 502,
+          disclosureLevel: "activity_plus_chat",
+          disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+          disclosureRevision: 2,
+          allowedGuestViews: ["all", "chat_only", "activity_only"],
+        },
+      },
+    ];
+
+    for (const tc of inconsistentBacklogPages) {
+      let serveBadPage2 = true;
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (url.includes("afterSeq=0")) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: page1Events,
+                  nextCursor: 500,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 2,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            if (url.includes("afterSeq=500")) {
+              if (serveBadPage2) {
+                return { ok: true, status: 200, json: async () => tc.body };
+              }
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: page2Events,
+                  nextCursor: 504,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 2,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [],
+                nextCursor: 504,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r11_backlog", "tok_r11_backlog");
+      h.api.setDisclosureLevel("activity_plus_chat");
+
+      // Snapshot mode rejects without committing or advancing maxSeenSeq
+      const snapRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch, {
+        rebuildSnapshot: true,
+        replaceSameSeq: true,
+      });
+      expect(snapRes.complete, tc.label).toBe(false);
+      expect(snapRes.failed, tc.label).toBe(true);
+      expect(snapRes.invalidPage, tc.label).toBe(true);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(0);
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+
+      // End-to-end resync retries cleanly once page 2 becomes valid
+      h.scheduledTimeouts.length = 0;
+      await h.api.resyncAfterDisclosureChange();
+      expect(h.api.getState().disclosureResyncPending, tc.label).toBe(true);
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+
+      const retryTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 300);
+      expect(retryTimer, tc.label).toBeDefined();
+      serveBadPage2 = false;
+      retryTimer!.fn();
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(h.api.getState().disclosureResyncPending, tc.label).toBe(false);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(504);
+      expect(h.api.getState().received.length, tc.label).toBe(504);
+    }
+  });
 });

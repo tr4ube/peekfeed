@@ -3327,10 +3327,10 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
           limit,
           direction: "forward",
         });
-        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
         if (simulateEvictedGoals) {
           events = events.filter((ev) => ev.kind !== "goal_update");
         }
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
         return {
           ok: true,
           status: 200,
