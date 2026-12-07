@@ -80,6 +80,64 @@ export function quotePowerShellArg(value: string): string {
 }
 
 /**
+ * Encodes `value` as a PowerShell string expression containing no `!`, `%`, `$`, `` ` ``,
+ * `"`, `^`, `\r`, `\n`, or Unicode smart single quotes so it can be embedded inside
+ * `powershell -NoProfile -Command "& ..."` and executed identically under Windows
+ * `cmd.exe` (`/V:OFF`), `cmd.exe /V:ON` (delayed expansion), Windows PowerShell 5.1, and
+ * PowerShell 7 (`pwsh`) without any shell variable expansion or character mutation.
+ */
+export function formatPowerShellStringExpr(value: string): string {
+  if (value.length === 0) {
+    return "''";
+  }
+  const parts: string[] = [];
+  let literal = "";
+  let hasEncodedChar = false;
+  const flushLiteral = () => {
+    if (literal.length > 0) {
+      parts.push(`'${literal}'`);
+      literal = "";
+    }
+  };
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    const code = value.charCodeAt(i);
+    if (ch === "'") {
+      literal += "''";
+    } else if (
+      ch === "!" ||
+      ch === '"' ||
+      ch === "$" ||
+      ch === "%" ||
+      ch === "^" ||
+      ch === "`" ||
+      ch === "\r" ||
+      ch === "\n" ||
+      code === 0x2018 ||
+      code === 0x2019 ||
+      code === 0x201a ||
+      code === 0x201b
+    ) {
+      flushLiteral();
+      parts.push(`[char]${code}`);
+      hasEncodedChar = true;
+    } else {
+      literal += ch;
+    }
+  }
+  flushLiteral();
+  if (!hasEncodedChar) {
+    return parts[0]!;
+  }
+  // Ensure the leftmost operand is always a System.String so PowerShell `+` always performs
+  // string concatenation (never `[char] + [char]` integer addition or `[char] + string` cast).
+  if (!parts[0]!.startsWith("'")) {
+    parts.unshift("''");
+  }
+  return `(${parts.join(" + ")})`;
+}
+
+/**
  * Quotes an argument for interactive Windows Command Prompt (`cmd.exe`) + Win32
  * `CommandLineToArgvW` / CRT argv parsing:
  * - Wraps content in double quotes `"..."` so `&`, `|`, `<`, `>`, `^`, `?`, `=`, `(`, `)`,
@@ -90,6 +148,12 @@ export function quotePowerShellArg(value: string): string {
  * - Breaks out around `"` as `\^"` (doubling any preceding trailing backslashes inside the
  *   closing quote) so `cmd.exe` never toggles out of quoted mode early and the child process
  *   receives a literal `"`.
+ *
+ * Note on delayed expansion (`cmd /V:ON`): `cmd.exe` has no single raw argument sequence
+ * that produces a literal `!` identically under both `/V:OFF` and `/V:ON`. Callers building
+ * complete `cmd.exe` commands should use `formatCmdCommand` / `buildShellCommands`, which
+ * automatically switches to a delayed-expansion-safe `powershell -NoProfile -Command`
+ * wrapper whenever any command argument contains `!`.
  */
 export function quoteCmdShellArg(value: string): string {
   if (value.length === 0) {
@@ -143,8 +207,40 @@ export function formatShellArg(value: string, shell: ShellKind = "posix"): strin
   return quotePosixShellArg(value);
 }
 
+function hasUserPowerShellModulePath(env: NodeJS.ProcessEnv): boolean {
+  const raw = env.PSModulePath;
+  if (!raw) {
+    return false;
+  }
+  const userProfile = env.USERPROFILE?.trim().replace(/[\\/]+$/, "").toLowerCase();
+  for (const entry of raw.split(";")) {
+    const trimmed = entry.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (/[\\/]Documents[\\/](?:Windows)?PowerShell[\\/]Modules(?:[\\/]|$)/i.test(trimmed)) {
+      return true;
+    }
+    if (
+      userProfile &&
+      trimmed.toLowerCase().startsWith(`${userProfile}\\`) &&
+      /[\\/](?:Windows)?PowerShell[\\/]Modules(?:[\\/]|$)/i.test(trimmed)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Detects the host's active shell family for CLI command formatting.
+ *
+ * On Windows, Windows PowerShell 5.1 frequently lacks `POWERSHELL_DISTRIBUTION_CHANNEL`
+ * (which is only set by PowerShell 7+). Interactive `cmd.exe` sets `PROMPT`, whereas
+ * Windows PowerShell 5.1 does not (or adds a user-profile `WindowsPowerShell\Modules`
+ * segment to `PSModulePath` when launched from `cmd.exe`). When Windows shell detection is
+ * ambiguous, this defaults to `"powershell"` so single-quoted URLs never suffer `$name`
+ * variable expansion in Windows PowerShell 5.1.
  */
 export function detectHostShell(
   platform: NodeJS.Platform = process.platform,
@@ -159,10 +255,67 @@ export function detectHostShell(
   ) {
     return "posix";
   }
-  if (env.POWERSHELL_DISTRIBUTION_CHANNEL) {
+  if (
+    env.POWERSHELL_DISTRIBUTION_CHANNEL ||
+    env.PSExecutionPolicyPreference ||
+    env.__PSLockdownPolicy ||
+    hasUserPowerShellModulePath(env)
+  ) {
     return "powershell";
   }
-  return "cmd";
+  if (typeof env.PROMPT === "string" && env.PROMPT.trim().length > 0) {
+    return "cmd";
+  }
+  return "powershell";
+}
+
+function formatPowerShellTokenForCmdWrapper(token: string, isDynamicArg: boolean): string {
+  if (!isDynamicArg) {
+    if (token === "--") {
+      return "'--'";
+    }
+    if (isCrossShellSafeArg(token)) {
+      return token;
+    }
+  }
+  if (isCrossShellSafeArg(token)) {
+    return token;
+  }
+  return formatPowerShellStringExpr(token);
+}
+
+/**
+ * Builds a Windows `cmd.exe` command string that is safe under both default `cmd.exe`
+ * (`/V:OFF`) and delayed expansion (`cmd /V:ON`).
+ *
+ * When `arg` contains `!` (which `cmd /V:ON` expands or strips even inside double quotes),
+ * delegates execution via `powershell -NoProfile -Command` using `[char]` concatenation so
+ * zero `!`, `%`, `$`, `` ` ``, `^`, or inner `"` characters appear on the `cmd.exe` line.
+ */
+export function formatCmdCommand(prefix: string, arg: string, suffix = ""): string {
+  const tail = suffix ? ` ${suffix}` : "";
+  if (isCrossShellSafeArg(arg) && !prefix.includes("!") && !suffix.includes("!")) {
+    return `${prefix} ${arg}${tail}`;
+  }
+  if (!arg.includes("!") && !prefix.includes("!") && !suffix.includes("!")) {
+    return `${prefix} ${quoteCmdShellArg(arg)}${tail}`;
+  }
+  const prefixTokens = prefix
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => formatPowerShellTokenForCmdWrapper(tok, false));
+  const suffixTokens = suffix
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => formatPowerShellTokenForCmdWrapper(tok, false));
+  const innerParts = [
+    ...prefixTokens,
+    formatPowerShellTokenForCmdWrapper(arg, true),
+    ...suffixTokens,
+  ];
+  return `powershell -NoProfile -Command "& ${innerParts.join(" ")}"`;
 }
 
 /**
@@ -177,7 +330,7 @@ export function buildShellCommands(
   return {
     posix: `${prefix} ${formatShellArg(arg, "posix")}${tail}`,
     powershell: `${prefix} ${formatShellArg(arg, "powershell")}${tail}`,
-    cmd: `${prefix} ${formatShellArg(arg, "cmd")}${tail}`,
+    cmd: formatCmdCommand(prefix, arg, suffix),
   };
 }
 

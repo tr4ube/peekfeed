@@ -11,8 +11,7 @@ const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i;
 const PEM_END_RE = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/i;
 const PEM_SINGLE_LINE_RE =
   /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/gi;
-const GENERIC_URI_CREDS_RE =
-  /\b([a-z][a-z0-9+.-]{1,15}):\/\/([^\s/?#"'`<>(),;\\{}]+)@([^\s/?#"'`<>@,;()\\{}]*)/gi;
+const ALREADY_REDACTED_URI_USERINFO_RE = /^\[REDACTED:[A-Z0-9_]+\]@/;
 const AUTH_HEADER_RE = /\b((?:Proxy-)?Authorization["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
 const AUTH_SCHEME_PREFIX_RE =
   /^(Basic|Bearer|Digest|Token|ApiKey|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM|HOBA|Mutual|SCRAM-SHA-256|SCRAM-SHA-1|VAPID|DPoP)[ \t]+/i;
@@ -859,22 +858,180 @@ function redactCliSecretFlags(
   return { text: out + text.slice(chunkStart), pendingArraySecretValue, inArrayBlockComment };
 }
 
+function isUriSchemeStartCharCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isUriSchemeCharCode(code: number): boolean {
+  return (
+    isUriSchemeStartCharCode(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 || // +
+    code === 45 || // -
+    code === 46 // .
+  );
+}
+
+function isWordCharCode(code: number): boolean {
+  return (
+    isUriSchemeStartCharCode(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 // _
+  );
+}
+
+/**
+ * Returns true for characters valid in RFC 3986 `userinfo` (`unreserved / pct-encoded /
+ * sub-delims / ":"`), plus `@` for unencoded `@` inside passwords (e.g. `user:p@ss@host`)
+ * and non-ASCII non-whitespace characters. Explicitly rejects whitespace, `/`, `?`, `#`,
+ * quotes (`"`, `` ` ``, and `'` when closing a single-quoted URI wrapper), brackets
+ * (`<`, `>`, `[`, `]`, `{`, `}`), backslash (`\`), pipe (`|`), and caret (`^`).
+ */
+function isUriUserinfoChar(ch: string, code: number, stopOnSingleQuote: boolean): boolean {
+  if (code <= 0x20 || code === 0x7f) {
+    return false;
+  }
+  if (code >= 0x80) {
+    return !/\s/.test(ch);
+  }
+  if (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) // 0-9
+  ) {
+    return true;
+  }
+  if (code === 39) {
+    return !stopOnSingleQuote;
+  }
+  switch (code) {
+    case 45: // -
+    case 46: // .
+    case 95: // _
+    case 126: // ~
+    case 37: // %
+    case 33: // !
+    case 36: // $
+    case 38: // &
+    case 40: // (
+    case 41: // )
+    case 42: // *
+    case 43: // +
+    case 44: // ,
+    case 59: // ;
+    case 61: // =
+    case 58: // :
+    case 64: // @
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Linear-time (ReDoS-free) scanner that redacts complete RFC 3986 URI userinfo
+ * (`scheme://userinfo@host`, with or without `:password`, including commas and all
+ * RFC 3986 sub-delims `! $ & ' ( ) * + , ; =`) without over-matching across whitespace,
+ * quotes, or brackets.
+ */
+function redactUriCredentials(text: string): string {
+  const len = text.length;
+  let searchFrom = 0;
+  let chunkStart = 0;
+  let out = "";
+
+  while (searchFrom < len) {
+    const schemeSep = text.indexOf("://", searchFrom);
+    if (schemeSep === -1) {
+      break;
+    }
+
+    let schemeStart = schemeSep;
+    while (schemeStart > 0 && isUriSchemeCharCode(text.charCodeAt(schemeStart - 1))) {
+      schemeStart -= 1;
+    }
+    const schemeLen = schemeSep - schemeStart;
+    const validScheme =
+      schemeLen >= 2 &&
+      schemeLen <= 16 &&
+      isUriSchemeStartCharCode(text.charCodeAt(schemeStart)) &&
+      (schemeStart === 0 || !isWordCharCode(text.charCodeAt(schemeStart - 1)));
+
+    const authStart = schemeSep + 3;
+    if (!validScheme || authStart >= len) {
+      searchFrom = authStart;
+      continue;
+    }
+
+    if (text.startsWith("[REDACTED:", authStart)) {
+      const alreadyMatch = ALREADY_REDACTED_URI_USERINFO_RE.exec(
+        text.slice(authStart, authStart + 64),
+      );
+      if (alreadyMatch) {
+        searchFrom = authStart + alreadyMatch[0].length;
+        continue;
+      }
+    }
+
+    const prevChar = schemeStart > 0 ? text[schemeStart - 1]! : "";
+    const stopOnSingleQuote = prevChar === "'";
+    const wrappedInParens = prevChar === "(";
+    let parenDepth = 0;
+    let lastAt = -1;
+    let i = authStart;
+
+    while (i < len) {
+      const ch = text[i]!;
+      const code = text.charCodeAt(i);
+      if (wrappedInParens) {
+        if (ch === "(") {
+          parenDepth += 1;
+          i += 1;
+          continue;
+        }
+        if (ch === ")") {
+          if (parenDepth === 0) {
+            break;
+          }
+          parenDepth -= 1;
+          i += 1;
+          continue;
+        }
+      }
+      if (!isUriUserinfoChar(ch, code, stopOnSingleQuote)) {
+        break;
+      }
+      if (ch === "@") {
+        lastAt = i;
+      }
+      i += 1;
+    }
+
+    if (lastAt > authStart) {
+      out += text.slice(chunkStart, authStart) + "[REDACTED:CREDENTIALS]";
+      chunkStart = lastAt;
+      searchFrom = lastAt + 1;
+    } else {
+      // Back up by 1 char when stopped at `/` so an adjacent `,socks5://` after a
+      // credential-less URI is never skipped.
+      searchFrom = Math.max(authStart, i - 1);
+    }
+  }
+
+  if (chunkStart === 0) {
+    return text;
+  }
+  return out + text.slice(chunkStart);
+}
+
 function scrubDiagnosticLine(
   cleanLine: string,
   workspaceRoot?: string,
 ): { text: string; pendingArraySecretValue: boolean; inArrayBlockComment: boolean } {
-  // Redact arbitrary scheme://userinfo@host URIs (with or without `:password`, e.g.
-  // http://token@localhost:8080/ or socks5://user:pass@host) BEFORE scrubSecretsAndPii
-  // so user-only credentials never leak and EMAIL_RE cannot eat `pass@host` leaving `user`.
-  let text = cleanLine.replace(
-    GENERIC_URI_CREDS_RE,
-    (full, scheme: string, userinfo: string, host: string) => {
-      if (isAlreadyRedactedToken(userinfo)) {
-        return full;
-      }
-      return `${scheme}://[REDACTED:CREDENTIALS]@${host}`;
-    },
-  );
+  // Redact arbitrary scheme://userinfo@host URIs (with or without `:password`, including
+  // commas and all RFC 3986 sub-delims) BEFORE scrubSecretsAndPii so user-only credentials
+  // never leak and EMAIL_RE cannot eat `pass@host` leaving `user`.
+  let text = redactUriCredentials(cleanLine);
 
   text = text.replace(URL_QUERY_OR_HASH_RE, (full, base: string, suffix: string) => {
     const marker = suffix.startsWith("#") ? "#[REDACTED:FRAGMENT]" : "?[REDACTED:QUERY]";

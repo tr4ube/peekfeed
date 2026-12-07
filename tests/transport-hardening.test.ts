@@ -2,8 +2,11 @@ import { describe, expect, jest, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -16,6 +19,7 @@ import {
   unlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -37,7 +41,9 @@ import {
   appendUrlPath,
   buildShellCommands,
   detectHostShell,
+  formatCmdCommand,
   formatLabeledShellCommands,
+  formatPowerShellStringExpr,
   formatSafeUrlForLog,
   formatShellArg,
   isCrossShellSafeArg,
@@ -10158,6 +10164,11 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     const collector = log.createStreamCollector();
 
     collector.push("proxy: http://dummy-access@localhost:8080/\n");
+    collector.push("comma-user: http://dummy,access@localhost:8080/\n");
+    collector.push("subdelims-full: http://u!$&'()*+,;=:p!$&'()*+,;=@localhost:8080/api?token=synth-sd\n");
+    collector.push("subdelims-useronly: socks5://tok!$&()*+,;=@127.0.0.1:1080\n");
+    collector.push("paren-wrapped-cred: (http://user(1),access@localhost:8080/)\n");
+    collector.push("ipv6-comma: http://dummy,ipv6@[::1]:8080/health\n");
     collector.push("upstream: https://dummy-tok-99@proxy.example.test:8443/api?token=synth-q\n");
     collector.push("socks: socks5://dummy-socks-tok@127.0.0.1:1080\n");
     collector.push("ipv6: http://dummy-ipv6-tok@[::1]:8080/health\n");
@@ -10167,18 +10178,30 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     collector.push("multi: http://dummy-multi-a@host1:8080,socks5://dummy-multi-b@host2:1080\n");
     // Split across writes to verify line buffering still redacts user-only userinfo.
     collector.push("split: http://dummy-spl");
-    collector.push("it-access@localhost:8080/\n");
+    collector.push("it,access@localhost:8080/\n");
     // Non-userinfo `@` cases that must NOT be falsely rewritten as URL credentials.
     collector.push("path-at: https://example.test/@publicuser/post\n");
     collector.push("query-at: https://example.test/users?email=alice@example.test\n");
     collector.push("hash-at: https://example.test#section@1\n");
     collector.push("bare-email: Contact support@example.test for help\n");
     collector.push("adjacent: (https://example.test)(other@example.test)\n");
+    collector.push("brackets-sq: [https://example.test][other@example.test]\n");
+    collector.push("brackets-curly: {https://example.test}{other@example.test}\n");
+    collector.push("brackets-angle: <https://example.test><other@example.test>\n");
+    collector.push("quoted-single: 'https://example.test','other@example.test'\n");
+    collector.push('quoted-double: "https://example.test","other@example.test"\n');
     collector.push("already: http://[REDACTED:CREDENTIALS]@localhost:8080/\n");
 
     const formatted = log.format();
     const forbidden = [
       "dummy-access",
+      "dummy,access",
+      "u!$&'()*+,;=",
+      "p!$&'()*+,;=",
+      "synth-sd",
+      "tok!$&()*+,;=",
+      "user(1),access",
+      "dummy,ipv6",
       "dummy-tok-99",
       "dummy-socks-tok",
       "dummy-ipv6-tok",
@@ -10188,7 +10211,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       "dummy-empty-user",
       "dummy-multi-a",
       "dummy-multi-b",
-      "dummy-split-access",
+      "dummy-split,access",
       "synth-q",
     ];
     for (const secret of forbidden) {
@@ -10196,6 +10219,13 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     }
 
     expect(formatted).toContain("proxy: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(formatted).toContain("comma-user: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(formatted).toContain(
+      "subdelims-full: http://[REDACTED:CREDENTIALS]@localhost:8080/api?[REDACTED:QUERY]",
+    );
+    expect(formatted).toContain("subdelims-useronly: socks5://[REDACTED:CREDENTIALS]@127.0.0.1:1080");
+    expect(formatted).toContain("paren-wrapped-cred: (http://[REDACTED:CREDENTIALS]@localhost:8080/)");
+    expect(formatted).toContain("ipv6-comma: http://[REDACTED:CREDENTIALS]@[::1]:8080/health");
     expect(formatted).toContain(
       "upstream: https://[REDACTED:CREDENTIALS]@proxy.example.test:8443/api?[REDACTED:QUERY]",
     );
@@ -10213,7 +10243,21 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     expect(formatted).toContain("hash-at: https://example.test#[REDACTED:FRAGMENT]");
     expect(formatted).toContain("bare-email: Contact [REDACTED:EMAIL] for help");
     expect(formatted).toContain("adjacent: (https://example.test)([REDACTED:EMAIL])");
+    expect(formatted).toContain("brackets-sq: [https://example.test][[REDACTED:EMAIL]]");
+    expect(formatted).toContain("brackets-curly: {https://example.test}{[REDACTED:EMAIL]}");
+    expect(formatted).toContain("brackets-angle: <https://example.test><[REDACTED:EMAIL]>");
+    expect(formatted).toContain("quoted-single: 'https://example.test','[REDACTED:EMAIL]'");
+    expect(formatted).toContain('quoted-double: "https://example.test","[REDACTED:EMAIL]"');
     expect(formatted).toContain("already: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+
+    // ReDoS sanity check: adversarial long input with repeated schemes/sub-delims/`@` stays linear.
+    const redosLog = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    const redosCollector = redosLog.createStreamCollector();
+    const tRedosStart = Date.now();
+    redosCollector.push(`http://${"a,b;c!d$e&f'g(h)i*j+k=l@".repeat(400)}host.example.test/\n`);
+    redosCollector.push(`${"http://a,b,c,".repeat(600)}\n`);
+    expect(Date.now() - tRedosStart).toBeLessThan(500);
+    expect(redosLog.format()).toContain("http://[REDACTED:CREDENTIALS]@host.example.test/");
 
     // End-to-end early-exit error test through CommandTunnelAdapter.
     const fakeCmd = createControlledFakeChild({ exitOnTermDelayMs: 5 });
@@ -10223,6 +10267,8 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       spawnImpl: (() => {
         setTimeout(() => {
           fakeCmd.stderr.write("proxy: http://dummy-access@localhost:8080/\n");
+          fakeCmd.stderr.write("proxy-comma: http://dummy,access@localhost:8080/\n");
+          fakeCmd.stderr.write("proxy-subdelim: https://u!$&'()*+,;=:p!$&'()*+,;=@proxy.example.test:8443/\n");
           fakeCmd.stderr.write("fallback: socks5://dummy-useronly@127.0.0.1:1080\n");
           fakeCmd.emitExit(1, null);
         }, 10);
@@ -10238,8 +10284,13 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     expect(cmdErr).toBeInstanceOf(Error);
     const cmdMsg = (cmdErr as Error).message;
     expect(cmdMsg).not.toContain("dummy-access");
+    expect(cmdMsg).not.toContain("dummy,access");
+    expect(cmdMsg).not.toContain("u!$&'()*+,;=");
+    expect(cmdMsg).not.toContain("p!$&'()*+,;=");
     expect(cmdMsg).not.toContain("dummy-useronly");
     expect(cmdMsg).toContain("proxy: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(cmdMsg).toContain("proxy-comma: http://[REDACTED:CREDENTIALS]@localhost:8080/");
+    expect(cmdMsg).toContain("proxy-subdelim: https://[REDACTED:CREDENTIALS]@proxy.example.test:8443/");
     expect(cmdMsg).toContain("fallback: socks5://[REDACTED:CREDENTIALS]@127.0.0.1:1080");
 
     // End-to-end early-exit error test through CloudflareTunnelAdapter.
@@ -10269,16 +10320,179 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
 
   test("Finding 2: cross-shell CLI command generation works in POSIX sh, PowerShell, and Windows cmd.exe across url.ts, cli.ts, ui.ts, discord.ts, and http.ts", async () => {
     /**
-     * Simulates interactive Windows `cmd.exe` parsing (Phase 1 `%VAR%` expansion,
-     * Phase 2 quote toggling / unquoted `&|<>` operator splitting / unquoted `^` escapes)
-     * followed by Win32 `CommandLineToArgvW` / MS CRT argv splitting.
-     * Throws if an unquoted command separator (`&`, `|`, `<`, `>`) splits the command.
+     * Simulates PowerShell argument & expression evaluation for commands with unquoted,
+     * single-quoted, double-quoted (with `$var` expansion and backtick escapes), and
+     * parenthesized string concatenation expressions (`('a' + [char]33 + 'b')`), including
+     * `& <cmd> ...` call operator and `powershell -NoProfile -Command "..."` delegation.
+     */
+    function simulatePowerShellArgv(
+      commandLine: string,
+      env: Record<string, string> = {},
+    ): string[] {
+      const envLower = new Map<string, string>();
+      for (const [k, v] of Object.entries(env)) {
+        envLower.set(k.toLowerCase(), v);
+      }
+
+      const readSingleQuoted = (src: string, start: number): { value: string; next: number } => {
+        let i = start + 1;
+        let out = "";
+        while (i < src.length) {
+          if (src[i] === "'") {
+            if (i + 1 < src.length && src[i + 1] === "'") {
+              out += "'";
+              i += 2;
+              continue;
+            }
+            return { value: out, next: i + 1 };
+          }
+          out += src[i]!;
+          i += 1;
+        }
+        throw new Error(`Unterminated PowerShell single-quoted string in: ${src}`);
+      };
+
+      const readDoubleQuoted = (src: string, start: number): { value: string; next: number } => {
+        let i = start + 1;
+        let out = "";
+        while (i < src.length) {
+          const ch = src[i]!;
+          if (ch === "`" && i + 1 < src.length) {
+            out += src[i + 1]!;
+            i += 2;
+            continue;
+          }
+          if (ch === '"') {
+            return { value: out, next: i + 1 };
+          }
+          if (ch === "$") {
+            const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(src.slice(i + 1));
+            if (match) {
+              out += envLower.get(match[0].toLowerCase()) ?? "";
+              i += 1 + match[0].length;
+              continue;
+            }
+          }
+          out += ch;
+          i += 1;
+        }
+        throw new Error(`Unterminated PowerShell double-quoted string in: ${src}`);
+      };
+
+      const evalParenStringExpr = (src: string, start: number): { value: string; next: number } => {
+        let i = start + 1;
+        let result: string | number | undefined;
+        let expectOperand = true;
+        while (i < src.length) {
+          while (i < src.length && /\s/.test(src[i]!)) i += 1;
+          if (src[i] === ")") {
+            if (expectOperand || result === undefined) {
+              throw new Error(`Malformed PowerShell parenthesized expression in: ${src}`);
+            }
+            return { value: String(result), next: i + 1 };
+          }
+          if (!expectOperand) {
+            if (src[i] !== "+") {
+              throw new Error(`Expected '+' in PowerShell expression in: ${src}`);
+            }
+            i += 1;
+            expectOperand = true;
+            continue;
+          }
+          let operand: { kind: "string"; val: string } | { kind: "char"; code: number };
+          if (src[i] === "'") {
+            const parsed = readSingleQuoted(src, i);
+            operand = { kind: "string", val: parsed.value };
+            i = parsed.next;
+          } else if (src.slice(i, i + 6).toLowerCase() === "[char]") {
+            const numMatch = /^\d+/.exec(src.slice(i + 6));
+            if (!numMatch) {
+              throw new Error(`Invalid [char] literal in: ${src}`);
+            }
+            operand = { kind: "char", code: Number(numMatch[0]) };
+            i += 6 + numMatch[0].length;
+          } else {
+            throw new Error(`Unsupported operand in PowerShell expression at ${i}: ${src}`);
+          }
+          if (result === undefined) {
+            result = operand.kind === "string" ? operand.val : operand.code;
+          } else if (typeof result === "string") {
+            result += operand.kind === "string" ? operand.val : String.fromCharCode(operand.code);
+          } else {
+            // Replicates real PowerShell: `[char] + [char]` does integer addition and
+            // `[char] + 'str'` fails conversion unless LHS is a System.String.
+            if (operand.kind === "char") {
+              result += operand.code;
+            } else {
+              throw new Error(`PowerShell cannot add string to [char] LHS without string LHS in: ${src}`);
+            }
+          }
+          expectOperand = false;
+        }
+        throw new Error(`Unterminated PowerShell '(' expression in: ${src}`);
+      };
+
+      const argv: string[] = [];
+      let i = 0;
+      const len = commandLine.length;
+      while (i < len) {
+        while (i < len && /\s/.test(commandLine[i]!)) i += 1;
+        if (i >= len) break;
+        if (argv.length === 0 && commandLine[i] === "&" && (i + 1 >= len || /\s/.test(commandLine[i + 1]!))) {
+          i += 1;
+          continue;
+        }
+        if (commandLine[i] === "'") {
+          const parsed = readSingleQuoted(commandLine, i);
+          argv.push(parsed.value);
+          i = parsed.next;
+        } else if (commandLine[i] === '"') {
+          const parsed = readDoubleQuoted(commandLine, i);
+          argv.push(parsed.value);
+          i = parsed.next;
+        } else if (commandLine[i] === "(") {
+          const parsed = evalParenStringExpr(commandLine, i);
+          argv.push(parsed.value);
+          i = parsed.next;
+        } else {
+          let arg = "";
+          while (i < len && !/\s/.test(commandLine[i]!)) {
+            const ch = commandLine[i]!;
+            if (ch === "&" || ch === "|" || ch === ";" || ch === "`" || ch === "$") {
+              throw new Error(`PowerShell unquoted metacharacter '${ch}' in: ${commandLine}`);
+            }
+            arg += ch;
+            i += 1;
+          }
+          argv.push(arg);
+        }
+      }
+      if (
+        argv.length === 4 &&
+        argv[0]!.toLowerCase() === "powershell" &&
+        argv[1]!.toLowerCase() === "-noprofile" &&
+        argv[2]!.toLowerCase() === "-command"
+      ) {
+        return simulatePowerShellArgv(argv[3]!, env);
+      }
+      return argv;
+    }
+
+    /**
+     * Simulates interactive Windows `cmd.exe` parsing:
+     * - Phase 1: `%VAR%` expansion (case-insensitive lookup; unmatched left literal).
+     * - Phase 2: quote toggling / unquoted `&|<>` operator splitting / unquoted `^` escapes.
+     * - Phase 5 (when `delayedExpansion: true`, i.e. `cmd /V:ON`): delayed `!VAR!` expansion
+     *   EVEN INSIDE DOUBLE QUOTES (undefined `!VAR!` and lone `!` are stripped; `^!` emits `!`).
+     * - Phase 3: Win32 `CommandLineToArgvW` / MS CRT argv splitting.
+     * When the resulting command invokes `powershell -NoProfile -Command <script>`, also
+     * evaluates `<script>` through `simulatePowerShellArgv` so the final target argv is verified.
      */
     function simulateCmdExeSingleCommandArgv(
       commandLine: string,
       env: Record<string, string>,
+      opts: { delayedExpansion?: boolean } = {},
     ): string[] {
-      // Phase 1: Interactive cmd.exe %VAR% expansion (case-insensitive lookup; unmatched left literal).
       const envUpper = new Map<string, string>();
       for (const [k, v] of Object.entries(env)) {
         envUpper.set(k.toUpperCase(), v);
@@ -10301,7 +10515,6 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
         i += 1;
       }
 
-      // Phase 2: cmd.exe quote toggling, unquoted operator checks, and unquoted `^` escape stripping.
       let passedToCreateProcess = "";
       let inQuotes = false;
       for (let i = 0; i < expanded.length; i += 1) {
@@ -10319,7 +10532,33 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
         }
       }
 
-      // Phase 3: Win32 CommandLineToArgvW / MS CRT argv splitting.
+      if (opts.delayedExpansion && passedToCreateProcess.includes("!")) {
+        let delayed = "";
+        for (let i = 0; i < passedToCreateProcess.length; ) {
+          const ch = passedToCreateProcess[i]!;
+          if (ch === "^" && i + 1 < passedToCreateProcess.length) {
+            delayed += passedToCreateProcess[i + 1]!;
+            i += 2;
+            continue;
+          }
+          if (ch === "!") {
+            const close = passedToCreateProcess.indexOf("!", i + 1);
+            if (close !== -1) {
+              const name = passedToCreateProcess.slice(i + 1, close);
+              delayed += envUpper.get(name.toUpperCase()) ?? "";
+              i = close + 1;
+              continue;
+            }
+            // Lone unescaped `!` is stripped under cmd /V:ON delayed expansion.
+            i += 1;
+            continue;
+          }
+          delayed += ch;
+          i += 1;
+        }
+        passedToCreateProcess = delayed;
+      }
+
       const argv: string[] = [];
       let i = 0;
       const len = passedToCreateProcess.length;
@@ -10362,48 +10601,13 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
         }
         argv.push(arg);
       }
-      return argv;
-    }
-
-    /**
-     * Simulates PowerShell argument tokenization for simple commands with unquoted or single-quoted args.
-     */
-    function simulatePowerShellArgv(commandLine: string): string[] {
-      const argv: string[] = [];
-      let i = 0;
-      const len = commandLine.length;
-      while (i < len) {
-        while (i < len && /\s/.test(commandLine[i]!)) i += 1;
-        if (i >= len) break;
-        if (commandLine[i] === "'") {
-          i += 1;
-          let arg = "";
-          while (i < len) {
-            if (commandLine[i] === "'") {
-              if (i + 1 < len && commandLine[i + 1] === "'") {
-                arg += "'";
-                i += 2;
-                continue;
-              }
-              i += 1;
-              break;
-            }
-            arg += commandLine[i]!;
-            i += 1;
-          }
-          argv.push(arg);
-        } else {
-          let arg = "";
-          while (i < len && !/\s/.test(commandLine[i]!)) {
-            const ch = commandLine[i]!;
-            if (ch === "&" || ch === "|" || ch === ";" || ch === "`" || ch === "$") {
-              throw new Error(`PowerShell unquoted metacharacter '${ch}' in: ${commandLine}`);
-            }
-            arg += ch;
-            i += 1;
-          }
-          argv.push(arg);
-        }
+      if (
+        argv.length === 4 &&
+        argv[0]!.toLowerCase() === "powershell" &&
+        argv[1]!.toLowerCase() === "-noprofile" &&
+        argv[2]!.toLowerCase() === "-command"
+      ) {
+        return simulatePowerShellArgv(argv[3]!, env);
       }
       return argv;
     }
@@ -10428,6 +10632,8 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       TEMP: "C:\\Temp",
       OS: "Windows_NT",
       "2F": "SHOULD_NOT_EXPAND",
+      PF_ROUTE: "EXPANDED_DELAYED_WRONG",
+      name: "EXPANDED_PS_WRONG",
     };
 
     const testValues = [
@@ -10435,8 +10641,11 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       "https://demo.example.test/prefix/share",
       "https://demo.example.test/share?r=a&sig=b",
       "https://demo.example.test/share?r=a%2Fb&sig=c%20d&env=%PATH%",
-      "https://demo.example.test/share?team=o'reilly&r=a&sig=b%2Fc",
-      `tok'special&1%PATH%"x\\`,
+      "https://demo.example.test/share?route=!PF_ROUTE!",
+      "https://demo.example.test/share?route=!PF_ROUTE!&user=$name&env=%PATH%",
+      "https://demo.example.test/share?team=o'reilly&route=!PF_ROUTE!&user=$name&r=a%2Fb",
+      "!PF_ROUTE!",
+      `tok'special&1%PATH%!PF_ROUTE!$name"x\\`,
     ];
 
     // 1. Unit tests on url.ts cross-shell helpers across all shells.
@@ -10444,6 +10653,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     expect(isCrossShellSafeArg("https://demo.example.test/prefix/share")).toBe(true);
     expect(isCrossShellSafeArg("https://demo.example.test/share?r=a&sig=b")).toBe(false);
     expect(isCrossShellSafeArg("https://demo.example.test/share?r=a%2Fb")).toBe(false);
+    expect(isCrossShellSafeArg("https://demo.example.test/share?route=!PF_ROUTE!")).toBe(false);
 
     // Plain URLs stay unquoted across all shells so cmd.exe never receives literal single quotes.
     expect(formatShellArg("https://demo.example.test", "posix")).toBe("https://demo.example.test");
@@ -10456,23 +10666,91 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     expect(detectHostShell("linux", {})).toBe("posix");
     expect(detectHostShell("darwin", {})).toBe("posix");
     expect(detectHostShell("win32", { PROMPT: "$P$G" })).toBe("cmd");
+    expect(
+      detectHostShell("win32", {
+        PROMPT: "$P$G",
+        PSModulePath:
+          "C:\\Program Files\\WindowsPowerShell\\Modules;C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\Modules",
+      }),
+    ).toBe("cmd");
     expect(detectHostShell("win32", { POWERSHELL_DISTRIBUTION_CHANNEL: "MSI:Windows 10" })).toBe("powershell");
+    // Windows PowerShell 5.1 lacks POWERSHELL_DISTRIBUTION_CHANNEL and PROMPT (or adds user
+    // Documents\WindowsPowerShell\Modules when launched from cmd.exe): must select PowerShell,
+    // never silently picking cmd double-quoting that expands `$name`!
+    expect(detectHostShell("win32", {})).toBe("powershell");
+    expect(detectHostShell("win32", { ComSpec: "C:\\Windows\\System32\\cmd.exe" })).toBe("powershell");
+    expect(
+      detectHostShell("win32", {
+        PROMPT: "$P$G",
+        PSModulePath:
+          "C:\\Users\\demo\\Documents\\WindowsPowerShell\\Modules;C:\\Program Files\\WindowsPowerShell\\Modules",
+      }),
+    ).toBe("powershell");
     expect(detectHostShell("win32", { MSYSTEM: "MINGW64" })).toBe("posix");
+
+    // Prove PowerShell 5.1 ambiguous-env detection preserves literal `$name` in URLs.
+    const ps51Shell = detectHostShell("win32", { ComSpec: "C:\\Windows\\System32\\cmd.exe" });
+    expect(ps51Shell).toBe("powershell");
+    const dollarUrl = "https://demo.example.test/share?user=$name&route=!PF_ROUTE!";
+    const dollarCmds = buildShellCommands("bun run src/cli.ts mcp", dollarUrl);
+    expect(simulatePowerShellArgv(dollarCmds[ps51Shell], syntheticWinEnv)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      dollarUrl,
+    ]);
+    // Prove cmd /V:ON simulator genuinely catches raw unescaped `!PF_ROUTE!` in double quotes.
+    expect(
+      simulateCmdExeSingleCommandArgv(
+        'bun run src/cli.ts mcp "https://demo.example.test/share?route=!PF_ROUTE!"',
+        syntheticWinEnv,
+        { delayedExpansion: true },
+      )[4],
+    ).toBe("https://demo.example.test/share?route=EXPANDED_DELAYED_WRONG");
+    // Prove PowerShell simulator genuinely catches raw double-quoted `$name` expansion.
+    expect(
+      simulatePowerShellArgv(
+        'bun run src/cli.ts mcp "https://demo.example.test/share?user=$name"',
+        syntheticWinEnv,
+      )[4],
+    ).toBe("https://demo.example.test/share?user=EXPANDED_PS_WRONG");
 
     for (const val of testValues) {
       const cmds = buildShellCommands("bun run src/cli.ts mcp", val);
       // Real POSIX sh execution on Linux.
       const posixArgs = parseWithRealPosixSh(cmds.posix);
       expect(posixArgs).toEqual(["mcp", val]);
-      // PowerShell parsing simulation.
-      const psArgs = simulatePowerShellArgv(cmds.powershell);
+      // PowerShell parsing simulation (with `$name` defined in env).
+      const psArgs = simulatePowerShellArgv(cmds.powershell, syntheticWinEnv);
       expect(psArgs).toEqual(["bun", "run", "src/cli.ts", "mcp", val]);
-      // Windows cmd.exe + CommandLineToArgvW simulation.
-      const cmdArgs = simulateCmdExeSingleCommandArgv(cmds.cmd, syntheticWinEnv);
-      expect(cmdArgs).toEqual(["bun", "run", "src/cli.ts", "mcp", val]);
+      // Windows cmd.exe /V:OFF simulation.
+      const cmdOffArgs = simulateCmdExeSingleCommandArgv(cmds.cmd, syntheticWinEnv, {
+        delayedExpansion: false,
+      });
+      expect(cmdOffArgs).toEqual(["bun", "run", "src/cli.ts", "mcp", val]);
+      // Windows cmd.exe /V:ON (delayed expansion) simulation.
+      const cmdOnArgs = simulateCmdExeSingleCommandArgv(cmds.cmd, syntheticWinEnv, {
+        delayedExpansion: true,
+      });
+      expect(cmdOnArgs).toEqual(["bun", "run", "src/cli.ts", "mcp", val]);
+      // When `cmds.cmd` uses the powershell wrapper (for `!`), pasting it into PowerShell
+      // must also preserve `$name`, `!PF_ROUTE!`, and `%PATH%` verbatim.
+      if (val.includes("!")) {
+        expect(cmds.cmd).not.toContain("!");
+        expect(cmds.cmd).not.toContain("%");
+        expect(cmds.cmd).not.toContain("$");
+        expect(simulatePowerShellArgv(cmds.cmd, syntheticWinEnv)).toEqual([
+          "bun",
+          "run",
+          "src/cli.ts",
+          "mcp",
+          val,
+        ]);
+      }
     }
 
-    // Explicit edge-case checks for quoteCmdShellArg & quotePowerShellArg.
+    // Explicit edge-case checks for quoteCmdShellArg, quotePowerShellArg, formatPowerShellStringExpr, formatCmdCommand.
     expect(quoteCmdShellArg("https://demo.example.test/share?r=a&sig=b")).toBe(
       '"https://demo.example.test/share?r=a&sig=b"',
     );
@@ -10480,6 +10758,10 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       '"https://demo.example.test/share?r=a"^%"2Fb&env="^%"PATH"^%',
     );
     expect(quotePowerShellArg("tok'special&1")).toBe("'tok''special&1'");
+    expect(formatPowerShellStringExpr("!PF_ROUTE!")).toBe("('' + [char]33 + 'PF_ROUTE' + [char]33)");
+    expect(formatCmdCommand("bun run src/cli.ts mcp", "https://demo.example.test/?route=!PF_ROUTE!")).toBe(
+      "powershell -NoProfile -Command \"& bun run src/cli.ts mcp ('https://demo.example.test/?route=' + [char]33 + 'PF_ROUTE' + [char]33)\"",
+    );
 
     // 2. CLI integration test (--json AND non-TUI banner) for plain URL + multi-param percent-encoded URL.
     const repoRoot = resolve(import.meta.dir, "..");
@@ -10744,9 +11026,10 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       };
     };
 
-    // 3a. Plain URL in Guest UI: no single quotes in any shell!
+    // 3a. Plain URL in Guest UI: defaults to PowerShell on Windows (never expanding `$name`),
+    //     and emits no single quotes for plain URLs in any shell!
     const plainGuest = evalGuestUiCommands({ shareUrl: "https://demo.example.test", platform: "Win32" });
-    expect(plainGuest.getActiveShell()).toBe("cmd");
+    expect(plainGuest.getActiveShell()).toBe("powershell");
     expect(plainGuest.buildGuestAgentCopyText()).toBe("bun run src/cli.ts mcp https://demo.example.test");
     for (const shell of ["posix", "powershell", "cmd"]) {
       plainGuest.setActiveShell(shell);
@@ -10766,7 +11049,8 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       guestToken: guestTok,
       platform: "Win32",
     });
-    expect(complexGuest.getActiveShell()).toBe("cmd");
+    expect(complexGuest.getActiveShell()).toBe("powershell");
+    complexGuest.setActiveShell("cmd");
     expect(simulateCmdExeSingleCommandArgv(complexGuest.buildGuestAgentCopyText(), syntheticWinEnv)).toEqual([
       "bun",
       "run",
@@ -10793,7 +11077,7 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
 
     complexGuest.setActiveShell("powershell");
     complexGuest.updateAgentSheet();
-    expect(simulatePowerShellArgv(complexGuest.getCmdText())).toEqual([
+    expect(simulatePowerShellArgv(complexGuest.getCmdText(), syntheticWinEnv)).toEqual([
       "claude",
       "mcp",
       "add",
@@ -10812,6 +11096,83 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
     complexGuest.setActiveTab("cli");
     complexGuest.updateAgentSheet();
     expect(parseWithRealPosixSh(complexGuest.getCmdText())).toEqual(["watch", guestUrl, "--json"]);
+
+    // 3c. Guest UI with delayed-expansion `!PF_ROUTE!` and PowerShell `$name` in URL + token.
+    const delayedUrl = "https://demo.example.test/share?route=!PF_ROUTE!&user=$name&env=%PATH%";
+    const delayedTok = "tok!PF_ROUTE!$name'1";
+    const delayedGuest = evalGuestUiCommands({
+      shareUrl: delayedUrl,
+      guestToken: delayedTok,
+      platform: "Win32",
+    });
+    // Default Windows shell in Guest UI is PowerShell so `$name` and `!PF_ROUTE!` stay literal.
+    expect(delayedGuest.getActiveShell()).toBe("powershell");
+    expect(simulatePowerShellArgv(delayedGuest.buildGuestAgentCopyText(), syntheticWinEnv)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      delayedUrl,
+    ]);
+    delayedGuest.setActiveShell("cmd");
+    expect(
+      simulateCmdExeSingleCommandArgv(delayedGuest.buildGuestAgentCopyText(), syntheticWinEnv, {
+        delayedExpansion: true,
+      }),
+    ).toEqual(["bun", "run", "src/cli.ts", "mcp", delayedUrl]);
+    expect(
+      simulateCmdExeSingleCommandArgv(delayedGuest.buildGuestAgentCopyText(), syntheticWinEnv, {
+        delayedExpansion: false,
+      }),
+    ).toEqual(["bun", "run", "src/cli.ts", "mcp", delayedUrl]);
+    delayedGuest.setActiveTab("claude");
+    delayedGuest.updateAgentSheet();
+    const delayedClaudeCmd = delayedGuest.getCmdText();
+    expect(delayedClaudeCmd).not.toContain("!");
+    expect(delayedClaudeCmd).not.toContain("$");
+    expect(
+      simulateCmdExeSingleCommandArgv(delayedClaudeCmd, syntheticWinEnv, {
+        delayedExpansion: true,
+      }),
+    ).toEqual([
+      "claude",
+      "mcp",
+      "add",
+      "peekfeed",
+      "--",
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      delayedUrl,
+      "--token",
+      delayedTok,
+    ]);
+    expect(
+      simulateCmdExeSingleCommandArgv(delayedClaudeCmd, syntheticWinEnv, {
+        delayedExpansion: false,
+      }),
+    ).toEqual([
+      "claude",
+      "mcp",
+      "add",
+      "peekfeed",
+      "--",
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      delayedUrl,
+      "--token",
+      delayedTok,
+    ]);
+    delayedGuest.setActiveTab("cli");
+    delayedGuest.updateAgentSheet();
+    expect(
+      simulateCmdExeSingleCommandArgv(delayedGuest.getCmdText(), syntheticWinEnv, {
+        delayedExpansion: true,
+      }),
+    ).toEqual(["bun", "run", "src/cli.ts", "watch", delayedUrl, "--json"]);
 
     // 4. Discord manual message & HTTP /context.md 403 body.
     const discordComplex = formatDiscordShareMessage({
@@ -11032,6 +11393,532 @@ describe("Astra PR #26 review regression tests (URL userinfo redaction, cross-sh
       expect(readdirSync(peekfeedDir)).toEqual([]);
     } finally {
       rmSync(reclaimRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 3 (re-review): hard-link fallback preserves strict mutual exclusion when writer pauses before writing PID past staleLockMs and under pending empty-dir reclaim races", async () => {
+    const repoRoot = resolve(import.meta.dir, "..");
+    const hostMetaModulePath = resolve(repoRoot, "src", "server", "host-meta.ts");
+    const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
+    const sleepMs = (ms: number) => {
+      Atomics.wait(waitBuffer, 0, 0, Math.max(1, ms));
+    };
+    const waitForFileSync = (filePath: string, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!existsSync(filePath)) {
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for sentinel file: ${filePath}`);
+        }
+        sleepMs(5);
+      }
+    };
+    const makeHardLinkUnsupported = (code: string) =>
+      (() => {
+        const err = new Error(`synthetic ${code} on linkSync`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      }) as unknown as typeof import("node:fs").linkSync;
+
+    // Interleaving A: Writer A pauses BEFORE writing PID past staleLockMs.
+    // Because the fallback publishes a pre-populated directory atomically via renameSync
+    // (never creating an empty lock at host.json.lock), Contender B never sees an empty lock,
+    // acquires the lock cleanly, holds the critical section, and when Writer A resumes,
+    // Writer A's renameSync fails atomically with ENOTEMPTY and waits until B exits!
+    const rootA = mkdtempSync(join(tmpdir(), "peekfeed-nolink-race-a-"));
+    try {
+      const peekfeedDir = join(rootA, ".peekfeed");
+      const eventLog = join(rootA, "events.log");
+      const bInCsSentinel = join(rootA, "b-in-cs");
+      const aContendedSentinel = join(rootA, "a-contended");
+      const childScript = join(rootA, "writer-b.ts");
+      writeFileSync(
+        childScript,
+        `
+        import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+        import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+        const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+        const linkErr = () => {
+          const e = new Error("synthetic EOPNOTSUPP") as NodeJS.ErrnoException;
+          e.code = "EOPNOTSUPP";
+          throw e;
+        };
+        publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:4173",
+            hostToken: "tok-writer-b",
+            ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+            shareUrl: "https://writer-b.example.test",
+            startedAt: Date.now(),
+          },
+          ${JSON.stringify(rootA)},
+          {
+            linkSyncImpl: linkErr as unknown as typeof import("node:fs").linkSync,
+            staleLockMs: 30,
+            lockTimeoutMs: 5000,
+            onInCriticalSection: () => {
+              appendFileSync(${JSON.stringify(eventLog)}, "enter:B\\n");
+              writeFileSync(${JSON.stringify(bInCsSentinel)}, "1");
+              const deadline = Date.now() + 5000;
+              while (!existsSync(${JSON.stringify(aContendedSentinel)}) && Date.now() < deadline) {
+                Atomics.wait(waitBuf, 0, 0, 5);
+              }
+              appendFileSync(${JSON.stringify(eventLog)}, "exit:B\\n");
+            },
+          },
+        );
+        `,
+        "utf8",
+      );
+
+      let pausedOnce = false;
+      let childB: ReturnType<typeof realSpawn> | undefined;
+      let contendedOnce = false;
+      const cleanupA = publishHostMetadata(
+        {
+          localUrl: "http://127.0.0.1:4173",
+          hostToken: "tok-writer-a",
+          ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+          t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+          shareUrl: "https://writer-a.example.test",
+          startedAt: Date.now(),
+        },
+        rootA,
+        {
+          linkSyncImpl: makeHardLinkUnsupported("EOPNOTSUPP"),
+          staleLockMs: 30,
+          lockTimeoutMs: 5000,
+          onBeforeLockPayloadWrite: () => {
+            if (pausedOnce) return;
+            pausedOnce = true;
+            // Pause past staleLockMs BEFORE writing PID/ownership metadata.
+            sleepMs(45);
+            // Critical invariant: no empty lock file or dir is exposed at host.json.lock!
+            expect(existsSync(join(peekfeedDir, "host.json.lock"))).toBe(false);
+            childB = realSpawn(process.execPath, ["run", childScript], {
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            waitForFileSync(bInCsSentinel);
+          },
+          onLockContended: () => {
+            if (!contendedOnce) {
+              contendedOnce = true;
+              writeFileSync(aContendedSentinel, "1");
+            }
+          },
+          onInCriticalSection: () => {
+            appendFileSync(eventLog, "enter:A\n");
+            appendFileSync(eventLog, "exit:A\n");
+          },
+        },
+      );
+      if (childB) {
+        await new Promise<void>((resolveExit) => {
+          if (childB!.exitCode !== null) return resolveExit();
+          childB!.once("exit", () => resolveExit());
+        });
+        expect(childB.exitCode).toBe(0);
+      }
+      expect(pausedOnce).toBe(true);
+      expect(contendedOnce).toBe(true);
+      // Strict serial order: B entered and exited completely before A ever entered!
+      expect(readFileSync(eventLog, "utf8").trim().split("\n")).toEqual([
+        "enter:B",
+        "exit:B",
+        "enter:A",
+        "exit:A",
+      ]);
+      expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+      cleanupA();
+      expect(readdirSync(peekfeedDir)).toEqual([]);
+    } finally {
+      rmSync(rootA, { recursive: true, force: true });
+    }
+
+    // Interleaving B: Pre-existing stale empty directory at host.json.lock.
+    // Contender B inspects empty lock, acquires reclaim g0, and pauses right before its pending
+    // rmdirSync. Writer A atomically replaces the empty directory with its populated lock dir and
+    // enters the critical section. When Contender B resumes its pending rmdirSync, rmdirSync
+    // atomically fails with ENOTEMPTY — Writer A's lock stays intact and mutual exclusion holds!
+    const rootB = mkdtempSync(join(tmpdir(), "peekfeed-nolink-race-b-"));
+    try {
+      const peekfeedDir = join(rootB, ".peekfeed");
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+      const lockPath = join(peekfeedDir, "host.json.lock");
+      mkdirSync(lockPath, { mode: 0o700 });
+      const pastDate = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, pastDate, pastDate);
+
+      const eventLog = join(rootB, "events.log");
+      const aInCsSentinel = join(rootB, "a-in-cs");
+      const bContendedSentinel = join(rootB, "b-contended");
+      const childScript = join(rootB, "writer-a.ts");
+      writeFileSync(
+        childScript,
+        `
+        import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+        import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+        const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+        const linkErr = () => {
+          const e = new Error("synthetic EOPNOTSUPP") as NodeJS.ErrnoException;
+          e.code = "EOPNOTSUPP";
+          throw e;
+        };
+        publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:4173",
+            hostToken: "tok-writer-a-empty",
+            ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+            shareUrl: "https://writer-a-empty.example.test",
+            startedAt: Date.now(),
+          },
+          ${JSON.stringify(rootB)},
+          {
+            linkSyncImpl: linkErr as unknown as typeof import("node:fs").linkSync,
+            staleLockMs: 30,
+            lockTimeoutMs: 5000,
+            onInCriticalSection: () => {
+              appendFileSync(${JSON.stringify(eventLog)}, "enter:A\\n");
+              writeFileSync(${JSON.stringify(aInCsSentinel)}, "1");
+              const deadline = Date.now() + 5000;
+              while (!existsSync(${JSON.stringify(bContendedSentinel)}) && Date.now() < deadline) {
+                Atomics.wait(waitBuf, 0, 0, 5);
+              }
+              appendFileSync(${JSON.stringify(eventLog)}, "exit:A\\n");
+            },
+          },
+        );
+        `,
+        "utf8",
+      );
+
+      let childA: ReturnType<typeof realSpawn> | undefined;
+      let hitBeforeUnlink = false;
+      let bContended = false;
+      const cleanupB = publishHostMetadata(
+        {
+          localUrl: "http://127.0.0.1:4173",
+          hostToken: "tok-writer-b-empty",
+          ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+          t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+          shareUrl: "https://writer-b-empty.example.test",
+          startedAt: Date.now(),
+        },
+        rootB,
+        {
+          // Start with EEXIST on first renameSync (simulate Windows/contender that reached reclaim)
+          // by passing a linkSyncImpl that returns EEXIST first? No — on Linux, renameSync replaces
+          // empty dir directly on attempt 1, so let's exercise reclaim via normal linkSync on Contender B
+          // (where linkSync gets EEXIST on the existing empty dir) while Writer A uses dir-rename fallback!
+          staleLockMs: 30,
+          lockTimeoutMs: 5000,
+          onReclaimPhase: (ev) => {
+            if (ev.phase === "before-unlink-primary" && !hitBeforeUnlink) {
+              hitBeforeUnlink = true;
+              childA = realSpawn(process.execPath, ["run", childScript], {
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              waitForFileSync(aInCsSentinel);
+            }
+          },
+          onLockContended: () => {
+            if (!bContended) {
+              bContended = true;
+              writeFileSync(bContendedSentinel, "1");
+            }
+          },
+          onInCriticalSection: () => {
+            appendFileSync(eventLog, "enter:B\n");
+            appendFileSync(eventLog, "exit:B\n");
+          },
+        },
+      );
+      if (childA) {
+        await new Promise<void>((resolveExit) => {
+          if (childA!.exitCode !== null) return resolveExit();
+          childA!.once("exit", () => resolveExit());
+        });
+        expect(childA.exitCode).toBe(0);
+      }
+      expect(hitBeforeUnlink).toBe(true);
+      expect(bContended).toBe(true);
+      expect(readFileSync(eventLog, "utf8").trim().split("\n")).toEqual([
+        "enter:A",
+        "exit:A",
+        "enter:B",
+        "exit:B",
+      ]);
+      expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+      cleanupB();
+      expect(readdirSync(peekfeedDir)).toEqual([]);
+    } finally {
+      rmSync(rootB, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 4: publishHostMetadata verifies effective private permissions before writing host token and tolerates EPERM on private temp lock fchmodSync", () => {
+    const makeErrno = (code: string, msg: string) => {
+      const err = new Error(msg) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    const withFakeMode = <T extends ReturnType<typeof lstatSync>>(stat: T, fakePerm: number): T =>
+      new Proxy(stat, {
+        get(target, prop, receiver) {
+          if (prop === "mode") {
+            return (target.mode & ~0o777) | fakePerm;
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+    // Case 1: Fixed 0755 directory mount (both ignored chmodSync and unsupported EPERM/ENOTSUP/ENOSYS/EINVAL)
+    // must fail cleanly before writing hostToken or publishing host.json.
+    for (const modeChangeBehavior of ["ignored", "EPERM", "ENOTSUP", "ENOSYS", "EINVAL"] as const) {
+      const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-dir-${modeChangeBehavior.toLowerCase()}-`));
+      try {
+        const hostToken = `tok-fixed-dir-${modeChangeBehavior}`;
+        const writtenChunks: string[] = [];
+        const chmodMock = ((_p: Parameters<typeof chmodSync>[0], _m: Parameters<typeof chmodSync>[1]) => {
+          if (modeChangeBehavior !== "ignored") {
+            throw makeErrno(modeChangeBehavior, `synthetic ${modeChangeBehavior} chmodSync`);
+          }
+        }) as typeof chmodSync;
+        const lstatMock = ((p: Parameters<typeof lstatSync>[0]) => {
+          const real = lstatSync(p);
+          if (real.isDirectory()) {
+            return withFakeMode(real, 0o755);
+          }
+          return real;
+        }) as typeof lstatSync;
+        const writeMock = ((
+          fd: number,
+          buf: NodeJS.ArrayBufferView,
+          offset?: number,
+          length?: number,
+          position?: number | null,
+        ) => {
+          const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
+          writtenChunks.push(slice.toString("utf8"));
+          return writeSync(fd, buf, offset, length, position);
+        }) as unknown as typeof writeSync;
+
+        expect(() =>
+          publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:4173",
+              hostToken,
+              ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+              shareUrl: "https://fixed-dir.example.test",
+              startedAt: Date.now(),
+            },
+            root,
+            {
+              chmodSyncImpl: chmodMock,
+              lstatSyncImpl: lstatMock,
+              writeSyncImpl: writeMock,
+            },
+          ),
+        ).toThrow(/Refusing to use non-private directory permissions \(mode=0755\)/);
+
+        expect(writtenChunks.join("")).not.toContain(hostToken);
+        expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // Case 2: Private 0700 directory + fixed 0644 file mount (both ignored fchmodSync and
+    // unsupported EPERM/ENOTSUP/ENOSYS/EINVAL) must fail cleanly BEFORE writing a single byte
+    // of hostToken and without publishing host.json.
+    for (const modeChangeBehavior of ["ignored", "EPERM", "ENOTSUP", "ENOSYS", "EINVAL"] as const) {
+      const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-file-${modeChangeBehavior.toLowerCase()}-`));
+      try {
+        const hostToken = `tok-fixed-file-${modeChangeBehavior}`;
+        const writtenChunks: string[] = [];
+        let hostMetaTempFdOpened = false;
+        const fchmodMock = ((_fd: number, _mode: number) => {
+          if (modeChangeBehavior !== "ignored") {
+            throw makeErrno(modeChangeBehavior, `synthetic ${modeChangeBehavior} fchmodSync`);
+          }
+        }) as typeof fchmodSync;
+        const fstatMock = ((fd: number) => {
+          const real = fstatSync(fd);
+          if (real.isFile()) {
+            // Simulate a mount where lock files or host.json temp files are exposed as 0644.
+            hostMetaTempFdOpened = true;
+            return withFakeMode(real, 0o644);
+          }
+          return real;
+        }) as typeof fstatSync;
+        const writeMock = ((
+          fd: number,
+          buf: NodeJS.ArrayBufferView,
+          offset?: number,
+          length?: number,
+          position?: number | null,
+        ) => {
+          const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
+          writtenChunks.push(slice.toString("utf8"));
+          return writeSync(fd, buf, offset, length, position);
+        }) as unknown as typeof writeSync;
+
+        expect(() =>
+          publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:4173",
+              hostToken,
+              ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+              shareUrl: "https://fixed-file.example.test",
+              startedAt: Date.now(),
+            },
+            root,
+            {
+              fchmodSyncImpl: fchmodMock,
+              fstatSyncImpl: fstatMock,
+              writeSyncImpl: writeMock,
+            },
+          ),
+        ).toThrow(/Refusing to use non-private file permissions \(mode=0644\)/);
+
+        expect(hostMetaTempFdOpened).toBe(true);
+        expect(writtenChunks.join("")).not.toContain(hostToken);
+        expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
+        expect(readdirSync(join(root, ".peekfeed"))).toEqual([]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // Case 2b: Even when lock files are private (0600) so lock acquisition succeeds, if the
+    // temporary host.json file itself has fixed 0644 permissions, publication MUST fail BEFORE
+    // writing hostToken to disk and without renaming host.json into place.
+    {
+      const root = mkdtempSync(join(tmpdir(), "peekfeed-perm-hostfile-only-"));
+      try {
+        const hostToken = "tok-never-written-on-0644-hostjson";
+        const writtenChunks: string[] = [];
+        let insideCriticalSection = false;
+        const fstatMock = ((fd: number) => {
+          const real = fstatSync(fd);
+          if (insideCriticalSection && real.isFile()) {
+            return withFakeMode(real, 0o644);
+          }
+          return real;
+        }) as typeof fstatSync;
+        const fchmodMock = (() => {
+          // Silently ignored by fixed-mode mount.
+        }) as unknown as typeof fchmodSync;
+        const writeMock = ((
+          fd: number,
+          buf: NodeJS.ArrayBufferView,
+          offset?: number,
+          length?: number,
+          position?: number | null,
+        ) => {
+          const slice = Buffer.from(buf.buffer, buf.byteOffset + (offset ?? 0), length ?? buf.byteLength);
+          writtenChunks.push(slice.toString("utf8"));
+          return writeSync(fd, buf, offset, length, position);
+        }) as unknown as typeof writeSync;
+
+        expect(() =>
+          publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:4173",
+              hostToken,
+              ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+              shareUrl: "https://fixed-hostfile.example.test",
+              startedAt: Date.now(),
+            },
+            root,
+            {
+              onInCriticalSection: () => {
+                insideCriticalSection = true;
+              },
+              fchmodSyncImpl: fchmodMock,
+              fstatSyncImpl: fstatMock,
+              writeSyncImpl: writeMock,
+            },
+          ),
+        ).toThrow(/Refusing to use non-private file permissions \(mode=0644\)/);
+
+        expect(insideCriticalSection).toBe(true);
+        expect(writtenChunks.join("")).not.toContain(hostToken);
+        expect(existsSync(join(root, ".peekfeed", "host.json"))).toBe(false);
+        expect(readdirSync(join(root, ".peekfeed"))).toEqual([]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // Case 3: Private mount (0700 dirs, 0600 files) where fchmodSync and chmodSync return EPERM
+    // (including on the initial temp lock BEFORE linkSync) and linkSync returns EPERM/EOPNOTSUPP:
+    // must tolerate EPERM because effective modes are verified private, reach the directory-rename
+    // fallback cleanly, publish host.json, and clean up cleanly!
+    for (const linkCode of ["EPERM", "EOPNOTSUPP"] as const) {
+      const root = mkdtempSync(join(tmpdir(), `peekfeed-perm-private-eperm-${linkCode.toLowerCase()}-`));
+      try {
+        let fchmodEpermCount = 0;
+        let chmodEpermCount = 0;
+        let linkCalls = 0;
+        const cleanup = publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:4173",
+            hostToken: `tok-private-eperm-${linkCode}`,
+            ingestUrl: "http://127.0.0.1:4173/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:4173/api/host/ingest/t3",
+            shareUrl: "https://private-eperm.example.test",
+            startedAt: Date.now(),
+          },
+          root,
+          {
+            chmodSyncImpl: (() => {
+              chmodEpermCount += 1;
+              throw makeErrno("EPERM", "synthetic EPERM chmodSync");
+            }) as unknown as typeof chmodSync,
+            fchmodSyncImpl: (() => {
+              fchmodEpermCount += 1;
+              throw makeErrno("EPERM", "synthetic EPERM fchmodSync");
+            }) as unknown as typeof fchmodSync,
+            lstatSyncImpl: ((p: Parameters<typeof lstatSync>[0]) => {
+              const real = lstatSync(p);
+              if (real.isDirectory()) return withFakeMode(real, 0o700);
+              if (real.isFile()) return withFakeMode(real, 0o600);
+              return real;
+            }) as typeof lstatSync,
+            fstatSyncImpl: ((fd: number) => {
+              const real = fstatSync(fd);
+              if (real.isFile()) return withFakeMode(real, 0o600);
+              return real;
+            }) as typeof fstatSync,
+            linkSyncImpl: (() => {
+              linkCalls += 1;
+              throw makeErrno(linkCode, `synthetic ${linkCode} linkSync`);
+            }) as unknown as typeof linkSync,
+          },
+        );
+
+        expect(chmodEpermCount).toBeGreaterThanOrEqual(2);
+        expect(fchmodEpermCount).toBeGreaterThanOrEqual(3); // initial temp lock + fallback owner.json + temp host.json
+        expect(linkCalls).toBe(1);
+        expect(existsSync(cleanup.hostMetaPath)).toBe(true);
+        const published = JSON.parse(readFileSync(cleanup.hostMetaPath, "utf8")) as { hostToken: string };
+        expect(published.hostToken).toBe(`tok-private-eperm-${linkCode}`);
+        expect(readdirSync(join(root, ".peekfeed"))).toEqual(["host.json"]);
+
+        cleanup();
+        expect(existsSync(cleanup.hostMetaPath)).toBe(false);
+        expect(readdirSync(join(root, ".peekfeed"))).toEqual([]);
+        expect(linkCalls).toBe(1);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     }
   });
 });

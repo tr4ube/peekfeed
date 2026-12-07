@@ -2959,6 +2959,50 @@ ${SHARED_VIEWER_JS}
       return "'" + String(val).replace(/['\\u2018\\u2019\\u201a\\u201b]/g, "$&$&") + "'";
     }
 
+    function formatPowerShellStringExpr(val) {
+      const s = String(val);
+      if (s.length === 0) return "''";
+      const parts = [];
+      let literal = "";
+      let hasEncodedChar = false;
+      const flushLiteral = () => {
+        if (literal.length > 0) {
+          parts.push("'" + literal + "'");
+          literal = "";
+        }
+      };
+      for (let i = 0; i < s.length; i += 1) {
+        const ch = s[i];
+        const code = s.charCodeAt(i);
+        if (ch === "'") {
+          literal += "''";
+        } else if (
+          ch === "!" ||
+          ch === '"' ||
+          ch === "$" ||
+          ch === "%" ||
+          ch === "^" ||
+          ch === "\`" ||
+          ch === "\\r" ||
+          ch === "\\n" ||
+          code === 0x2018 ||
+          code === 0x2019 ||
+          code === 0x201a ||
+          code === 0x201b
+        ) {
+          flushLiteral();
+          parts.push("[char]" + code);
+          hasEncodedChar = true;
+        } else {
+          literal += ch;
+        }
+      }
+      flushLiteral();
+      if (!hasEncodedChar) return parts[0];
+      if (!parts[0].startsWith("'")) parts.unshift("''");
+      return "(" + parts.join(" + ") + ")";
+    }
+
     function quoteCmdShellArg(val) {
       const s = String(val);
       if (s.length === 0) return '""';
@@ -2997,10 +3041,30 @@ ${SHARED_VIEWER_JS}
       return quotePosixShellArg(s);
     }
 
+    function formatShellCommand(parts, shell) {
+      if (shell === "cmd" && parts.some((p) => String(p.value).includes("!"))) {
+        const inner = [];
+        for (const p of parts) {
+          const s = String(p.value);
+          if (p.isArg) {
+            inner.push(SAFE_UNQUOTED_SHELL_ARG_RE.test(s) ? s : formatPowerShellStringExpr(s));
+          } else {
+            for (const tok of s.trim().split(/\\s+/).filter(Boolean)) {
+              if (tok === "--") inner.push("'--'");
+              else if (SAFE_UNQUOTED_SHELL_ARG_RE.test(tok)) inner.push(tok);
+              else inner.push(formatPowerShellStringExpr(tok));
+            }
+          }
+        }
+        return 'powershell -NoProfile -Command "& ' + inner.join(" ") + '"';
+      }
+      return parts.map((p) => (p.isArg ? formatShellArg(p.value, shell) : String(p.value))).join("");
+    }
+
     function detectBrowserShell() {
       try {
         const platform = (navigator && ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent)) || "";
-        if (/win/i.test(String(platform))) return "cmd";
+        if (/win/i.test(String(platform))) return "powershell";
       } catch {}
       return "posix";
     }
@@ -3317,7 +3381,10 @@ ${SHARED_VIEWER_JS}
       if (admissionMode === "auto") {
         return "この共有セッションを読んで今の作業状況を教えて: " + appendSharePath(baseUrl, "/context.md");
       }
-      return "bun run src/cli.ts mcp " + formatShellArg(baseUrl, activeShell);
+      return formatShellCommand(
+        [{ value: "bun run src/cli.ts mcp " }, { value: baseUrl, isArg: true }],
+        activeShell,
+      );
     }
 
     function updateAgentSheet() {
@@ -3328,13 +3395,24 @@ ${SHARED_VIEWER_JS}
         "この共有セッションを読んで今の作業状況を教えて: " + ctxUrl;
       document.getElementById("qr-url").textContent = baseUrl;
 
-      const quotedBaseUrl = formatShellArg(baseUrl, activeShell);
-      const tokenFlag = guestToken ? " --token " + formatShellArg(guestToken, activeShell) : "";
+      const mcpTailParts = [{ value: baseUrl, isArg: true }];
+      if (guestToken) {
+        mcpTailParts.push({ value: " --token " }, { value: guestToken, isArg: true });
+      }
       const cmds = {
-        claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
-        codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
+        claude: formatShellCommand(
+          [{ value: "claude mcp add peekfeed -- bun run src/cli.ts mcp " }, ...mcpTailParts],
+          activeShell,
+        ),
+        codex: formatShellCommand(
+          [{ value: "codex mcp add peekfeed -- bun run src/cli.ts mcp " }, ...mcpTailParts],
+          activeShell,
+        ),
         cursor: "POST " + appendSharePath(baseUrl, "/mcp") + "\\nAuthorization: Bearer " + (guestToken || "<token>"),
-        cli: "bun run src/cli.ts watch " + quotedBaseUrl + " --json"
+        cli: formatShellCommand(
+          [{ value: "bun run src/cli.ts watch " }, { value: baseUrl, isArg: true }, { value: " --json" }],
+          activeShell,
+        ),
       };
       document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];
       document.querySelectorAll(".mcp-tabs button").forEach((b) => {
