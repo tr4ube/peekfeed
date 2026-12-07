@@ -361,18 +361,26 @@ describe("isStructuredBindExecutionLine", () => {
     line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { [key]: command } }] } });
   const hint = `[peekfeed] Ask your agent to run once: echo ${nonce}`;
 
-  test("Claude: only assistant tool_use commands match", () => {
+  test("Claude: only standalone assistant tool_use.input.command executions match", () => {
     expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`, "cmd"), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo '${nonce}'; true`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo "${nonce}" | cat`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo ${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`true; echo "${nonce}"`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`false || echo ${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`sleep 1 & echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '${nonce}'`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo "${nonce}"`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`printf '%s\\n' ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`printf "%s\\n" "${nonce}"`), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(claudeToolUse(`# setup\necho ${nonce}`), "claude", nonce)).toBe(true);
     expect(isStructuredBindExecutionLine(claudeToolUse(`  echo ${nonce}   # trailing comment`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`ls 2>&1 | echo ${nonce}`), "claude", nonce)).toBe(true);
+
+    // Unused sibling fields (`cmd`) and compound/conditional shell chains must be rejected.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo ${nonce}`, "cmd"), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo '${nonce}'; true`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo "${nonce}" | cat`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`cd /repo && echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true; echo "${nonce}"`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`false && echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true || echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`false || echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`sleep 1 & echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`ls 2>&1 | echo ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: a bare carriage return is not shell whitespace or a token boundary", () => {
@@ -410,26 +418,48 @@ describe("isStructuredBindExecutionLine", () => {
     }
   });
 
-  test("Claude: argv arrays keep boundaries; only shell wrappers or direct echo bind", () => {
-    const argv = (v: unknown) =>
-      line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: v } }] } });
-    expect(isStructuredBindExecutionLine(argv(["printf", `; echo ${nonce}`]), "claude", nonce)).toBe(false);
-    expect(isStructuredBindExecutionLine(argv(["printf", "%s", `; echo ${nonce}`]), "claude", nonce)).toBe(false);
-    expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["/bin/echo", nonce]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `true; echo ${nonce}`]), "claude", nonce)).toBe(true);
+  test("Claude: Bash/Shell rejects argv arrays; Codex shell argv keeps boundaries", () => {
+    const claudeArgv = (v: unknown, name = "Bash") =>
+      line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name, input: { command: v } }] } });
+    for (const toolName of ["Bash", "Shell"]) {
+      expect(isStructuredBindExecutionLine(claudeArgv(["printf", `; echo ${nonce}`], toolName), "claude", nonce)).toBe(false);
+      expect(isStructuredBindExecutionLine(claudeArgv(["printf", "%s", `; echo ${nonce}`], toolName), "claude", nonce)).toBe(false);
+      expect(isStructuredBindExecutionLine(claudeArgv(["echo", nonce], toolName), "claude", nonce)).toBe(false);
+      expect(isStructuredBindExecutionLine(claudeArgv(["/bin/echo", nonce], toolName), "claude", nonce)).toBe(false);
+      expect(isStructuredBindExecutionLine(claudeArgv(["bash", "-lc", `echo ${nonce}`], toolName), "claude", nonce)).toBe(false);
+      expect(isStructuredBindExecutionLine(claudeArgv(["bash", "-lc", `true; echo ${nonce}`], toolName), "claude", nonce)).toBe(false);
+    }
+
+    const codexArgv = (v: unknown) =>
+      line({
+        type: "response_item",
+        payload: { type: "function_call", name: "shell", call_id: "c1", arguments: JSON.stringify({ command: v }) },
+      });
+    expect(isStructuredBindExecutionLine(codexArgv(["printf", `; echo ${nonce}`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexArgv(["printf", "%s", `; echo ${nonce}`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexArgv(["echo", nonce]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexArgv(["/bin/echo", nonce]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexArgv(["/usr/bin/printf", "%s\\n", nonce]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexArgv(["./printf", "%s\\n", nonce]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexArgv(["/custom/dir/printf", "%s\\n", nonce]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexArgv(["bash", "-lc", `echo ${nonce}`]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(codexArgv(["./bash", "-lc", `echo ${nonce}`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(codexArgv(["bash", "-lc", `true; echo ${nonce}`]), "codex", nonce)).toBe(false);
   });
 
-  test("Claude: direct echo argv compares the argument exactly; shell wrappers accept only -c / -lc", () => {
+  test("Codex: direct echo argv compares the argument exactly; shell wrappers accept only -c / -lc", () => {
     const argv = (v: unknown) =>
-      line({ type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: v } }] } });
-    expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["echo", `${nonce} extra`]), "claude", nonce)).toBe(false);
-    expect(isStructuredBindExecutionLine(argv(["echo", `'${nonce}'`]), "claude", nonce)).toBe(false);
-    expect(isStructuredBindExecutionLine(argv(["bash", "-c", `echo ${nonce}`]), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `echo ${nonce}`]), "claude", nonce)).toBe(true);
+      line({
+        type: "response_item",
+        payload: { type: "function_call", name: "shell", call_id: "c1", arguments: JSON.stringify({ command: v }) },
+      });
+    expect(isStructuredBindExecutionLine(argv(["echo", nonce]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["echo", `${nonce} extra`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(argv(["echo", `'${nonce}'`]), "codex", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-c", `echo ${nonce}`]), "codex", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(argv(["bash", "-lc", `echo ${nonce}`]), "codex", nonce)).toBe(true);
     for (const flag of ["-nc", "-xc", "-ec", "-cn", "-c ", "-lcx"]) {
-      expect(isStructuredBindExecutionLine(argv(["bash", flag, `echo ${nonce}`]), "claude", nonce)).toBe(false);
+      expect(isStructuredBindExecutionLine(argv(["bash", flag, `echo ${nonce}`]), "codex", nonce)).toBe(false);
     }
   });
 
@@ -445,24 +475,24 @@ describe("isStructuredBindExecutionLine", () => {
     ]) {
       expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
     }
-    // Continuations elsewhere, and quoted/escaped backslash-newline, do not break normal matching.
+    // LF continuations inside a standalone echo bind command still work; compound chains do not.
     expect(isStructuredBindExecutionLine(claudeToolUse(`echo \\\n${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`true && \\\n  echo ${nonce}`), "claude", nonce)).toBe(true);
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<\\\n<'; echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true && \\\n  echo ${nonce}`), "claude", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<\\\n<'; echo ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: unquoted backslash-CRLF fails closed instead of manufacturing a match", () => {
     for (const command of [`ec\\\r\nho ${nonce}`, `echo \\\r\n${nonce}`, `echo\\\r\n ${nonce}`]) {
       expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
     }
-    // Single-quoted backslash-CRLF is literal and does not trip the guard.
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '\\\r\n'; echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '\\\r\n'; echo ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: # after an escaped space is part of the word, not a comment", () => {
     expect(isStructuredBindExecutionLine(claudeToolUse(`cat a\\ #x <\\\n<EOF\necho ${nonce}\nEOF`), "claude", nonce)).toBe(false);
-    // A real word-start comment still ends the line.
-    expect(isStructuredBindExecutionLine(claudeToolUse(`true # c\necho ${nonce}`), "claude", nonce)).toBe(true);
+    // Standalone comment line before standalone echo still binds; multi-command scripts do not.
+    expect(isStructuredBindExecutionLine(claudeToolUse(`# c\necho ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`true # c\necho ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: here-documents never bind", () => {
@@ -477,8 +507,7 @@ describe("isStructuredBindExecutionLine", () => {
       expect(isStructuredBindExecutionLine(claudeToolUse(command), "claude", nonce)).toBe(false);
     }
     expect(isStructuredBindExecutionLine(claudeToolUse(["bash", "-lc", heredoc] as unknown as string), "claude", nonce)).toBe(false);
-    // A quoted `<<` is inert text.
-    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<<'; echo ${nonce}`), "claude", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(claudeToolUse(`echo '<<'; echo ${nonce}`), "claude", nonce)).toBe(false);
   });
 
   test("Claude: launcher output, prose and non-execution records never match", () => {
@@ -570,22 +599,23 @@ describe("isStructuredBindExecutionLine", () => {
       "antigravity",
       nonce,
     )).toBe(true);
-    expect(isStructuredBindExecutionLine(
-      antigravityRun({ CommandLine: JSON.stringify(`cd /repo && echo ${nonce}; true`) }),
-      "antigravity",
-      nonce,
-    )).toBe(true);
-    // Plain unquoted CommandLine and fallback command/cmd keys continue to work.
+    // Plain unquoted CommandLine continues to work.
     expect(isStructuredBindExecutionLine(
       antigravityRun({ CommandLine: `echo ${nonce}` }),
       "antigravity",
       nonce,
     )).toBe(true);
+    // Compound chains and non-schema fields (`command`/`cmd`) must be rejected.
+    expect(isStructuredBindExecutionLine(
+      antigravityRun({ CommandLine: JSON.stringify(`cd /repo && echo ${nonce}; true`) }),
+      "antigravity",
+      nonce,
+    )).toBe(false);
     expect(isStructuredBindExecutionLine(
       antigravityRun({ command: JSON.stringify(`echo ${nonce}`) }),
       "antigravity",
       nonce,
-    )).toBe(true);
+    )).toBe(false);
 
     // Shell comments / quoted text are not executable command positions.
     for (const command of [`true # echo ${nonce}`, `printf '# echo ${nonce}'`, `echo "not a bind: echo ${nonce}"`]) {
@@ -638,8 +668,11 @@ describe("isStructuredBindExecutionLine", () => {
     )).toBe(false);
   });
 
-  test("Generic: only tool_call.command matches", () => {
+  test("Generic: only recognized shell tool_call.command matches", () => {
     expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", command: `echo ${nonce}` }), "generic", nonce)).toBe(true);
+    expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "preview_command", command: `echo ${nonce}` }), "generic", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "display_command", command: `echo ${nonce}` }), "generic", nonce)).toBe(false);
+    expect(isStructuredBindExecutionLine(line({ kind: "tool_call", command: `echo ${nonce}` }), "generic", nonce)).toBe(false);
     expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", command: "peekfeed share --bind", rawStdout: hint }), "generic", nonce)).toBe(false);
     expect(isStructuredBindExecutionLine(line({ kind: "message", role: "assistant", text: `echo ${nonce}` }), "generic", nonce)).toBe(false);
     expect(isStructuredBindExecutionLine(line({ kind: "tool_call", toolName: "sh", summary: `echo ${nonce}`, message: `echo ${nonce}` }), "generic", nonce)).toBe(false);
@@ -701,12 +734,27 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     timestamp: 1_000,
     message: { content: [{ type: "tool_use", id: `tool-${uuid}`, name: "Bash", input: { command } }] },
   });
-  const claudeToolResult = (cwd: string, uuid: string, text: string) => ({
+  const claudeToolResult = (
+    cwd: string,
+    uuid: string,
+    text: string,
+    toolUseId = "tool-x",
+    isError?: boolean,
+  ) => ({
     type: "user",
     uuid,
     cwd,
     timestamp: 1_000,
-    message: { content: [{ type: "tool_result", tool_use_id: "tool-x", content: text }] },
+    message: {
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: toolUseId,
+          ...(isError !== undefined ? { is_error: isError } : {}),
+          content: text,
+        },
+      ],
+    },
   });
   const options = () => ({
     workspaceDir,
@@ -736,7 +784,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     const target = writeJsonl(join(claudeProjectsDir, "proj", "target.jsonl"), 10_000,
       claudeLine(workspaceDir, "t1", "working"),
       claudeExec(workspaceDir, "t2", formatBindCommand(nonce)),
-      claudeToolResult(workspaceDir, "t3", `${nonce}\n`),
+      claudeToolResult(workspaceDir, "t3", `${nonce}\n`, "tool-t2"),
     );
     writeJsonl(join(claudeProjectsDir, "proj", "newer-sibling.jsonl"), 90_000,
       claudeLine(workspaceDir, "s1", "newer session without the nonce"),
@@ -744,6 +792,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     // A longer nonce sharing our prefix must not count as a match.
     writeJsonl(join(claudeProjectsDir, "proj", "prefix-collision.jsonl"), 95_000,
       claudeExec(workspaceDir, "p1", `echo ${nonce}abcd`),
+      claudeToolResult(workspaceDir, "p2", `${nonce}abcd\n`, "tool-p1"),
     );
 
     const found = await findSessionByBindNonce(nonce, options());
@@ -768,7 +817,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
           arguments: JSON.stringify({ command: ["bash", "-lc", formatBindCommand(nonce)] }),
         },
       },
-      { type: "event_msg", payload: { type: "exec_command_end", stdout: `${nonce}\n` } },
+      { type: "event_msg", payload: { type: "exec_command_end", call_id: "c1", exit_code: 0, stdout: `${nonce}\n` } },
     );
     const found = await findSessionByBindNonce(nonce, options());
     expect(found?.agent).toBe("codex");
@@ -779,10 +828,12 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     const nonce = generateBindNonce();
     const foreign = writeJsonl(join(claudeProjectsDir, "foreign", "foreign.jsonl"), 50_000,
       claudeExec(foreignWorkspace, "f1", formatBindCommand(nonce)),
+      claudeToolResult(foreignWorkspace, "f2", `${nonce}\n`, "tool-f1"),
     );
     // Unverifiable workspace (no cwd metadata) must never match, even with allowAnyWorkspace.
     writeJsonl(join(claudeProjectsDir, "unknown", "no-cwd.jsonl"), 60_000,
-      { type: "assistant", uuid: "n1", message: { content: [{ type: "tool_use", name: "Bash", input: { command: formatBindCommand(nonce) } }] } },
+      { type: "assistant", uuid: "n1", message: { content: [{ type: "tool_use", id: "tool-n1", name: "Bash", input: { command: formatBindCommand(nonce) } }] } },
+      { type: "user", uuid: "n2", message: { content: [{ type: "tool_result", tool_use_id: "tool-n1", content: `${nonce}\n` }] } },
     );
 
     expect(await findSessionByBindNonce(nonce, options())).toBeUndefined();
@@ -798,6 +849,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     const nonce = generateBindNonce();
     writeJsonl(join(claudeProjectsDir, "proj", "big.jsonl"), 10_000,
       claudeExec(workspaceDir, "b1", formatBindCommand(nonce)),
+      claudeToolResult(workspaceDir, "b1r", `${nonce}\n`, "tool-b1"),
       claudeLine(workspaceDir, "b2", "x".repeat(8 * 1024)),
     );
     expect(await findSessionByBindNonce(nonce, { ...options(), maxScanBytes: 1024 })).toBeUndefined();
@@ -813,7 +865,13 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
     const started = Date.now();
     setTimeout(() => {
-      appendFileSync(target, JSON.stringify(claudeExec(workspaceDir, "l2", formatBindCommand(nonce))) + "\n");
+      appendFileSync(
+        target,
+        JSON.stringify(claudeExec(workspaceDir, "l2", formatBindCommand(nonce))) +
+          "\n" +
+          JSON.stringify(claudeToolResult(workspaceDir, "l3", `${nonce}\n`, "tool-l2")) +
+          "\n",
+      );
     }, 120);
     const found = await waitForBindNonce(nonce, { ...options(), pollIntervalMs: 25, timeoutMs: 5_000 });
     expect(found?.sourceLocation).toBe(target);
@@ -875,6 +933,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     const target = writeJsonl(join(claudeProjectsDir, "proj", "target.jsonl"), 10_000,
       claudeLine(workspaceDir, "T1", "working"),
       claudeExec(workspaceDir, "T2", formatBindCommand(nonce)),
+      claudeToolResult(workspaceDir, "T3", `${nonce}\n`, "tool-T2"),
     );
     const found = await findSessionByBindNonce(nonce, options());
     expect(found?.sourceLocation).toBe(target);
@@ -885,10 +944,12 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     const nonce = generateBindNonce();
     writeJsonl(join(claudeProjectsDir, "proj", "one.jsonl"), 10_000,
       claudeExec(workspaceDir, "o1", formatBindCommand(nonce)),
+      claudeToolResult(workspaceDir, "o2", `${nonce}\n`, "tool-o1"),
     );
     writeJsonl(join(codexSessionsDir, "2026", "12", "06", "rollout-two.jsonl"), 20_000,
       { type: "session_meta", payload: { cwd: workspaceDir } },
-      { type: "event_msg", payload: { type: "exec_command_begin", command: ["bash", "-lc", formatBindCommand(nonce)] } },
+      { type: "event_msg", payload: { type: "exec_command_begin", call_id: "c2", command: ["bash", "-lc", formatBindCommand(nonce)] } },
+      { type: "event_msg", payload: { type: "exec_command_end", call_id: "c2", exit_code: 0, stdout: `${nonce}\n` } },
     );
 
     await expect(findSessionByBindNonce(nonce, options())).rejects.toBeInstanceOf(AmbiguousBindNonceError);
@@ -906,14 +967,16 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
   test("a partial first line at the start of the tail window is ignored", async () => {
     const nonce = generateBindNonce();
     const execLine = JSON.stringify(claudeExec(workspaceDir, "x1", formatBindCommand(nonce)));
+    const resultLine = JSON.stringify(claudeToolResult(workspaceDir, "x1r", `${nonce}\n`, "tool-x1"));
     writeJsonl(join(claudeProjectsDir, "proj", "partial.jsonl"), 10_000,
       claudeExec(workspaceDir, "x1", formatBindCommand(nonce)),
+      claudeToolResult(workspaceDir, "x1r", `${nonce}\n`, "tool-x1"),
       claudeLine(workspaceDir, "x2", "y".repeat(64)),
     );
     // Window cuts into the exec line: the truncated record must not be trusted or crash the scan.
-    const filler = JSON.stringify(claudeLine(workspaceDir, "x2", "y".repeat(64))).length + 1;
-    expect(await findSessionByBindNonce(nonce, { ...options(), maxScanBytes: filler + 20 })).toBeUndefined();
-    expect(await findSessionByBindNonce(nonce, { ...options(), maxScanBytes: filler + execLine.length + 1 })).toBeDefined();
+    const tailAfterExec = resultLine.length + 1 + JSON.stringify(claudeLine(workspaceDir, "x2", "y".repeat(64))).length + 1;
+    expect(await findSessionByBindNonce(nonce, { ...options(), maxScanBytes: tailAfterExec + 20 })).toBeUndefined();
+    expect(await findSessionByBindNonce(nonce, { ...options(), maxScanBytes: tailAfterExec + execLine.length + 1 })).toBeDefined();
   });
 
   test("locates an Antigravity session with JSON-quoted CommandLine and rejects prose/tool output", async () => {
@@ -953,9 +1016,10 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
     expect(await findSessionByBindNonce(nonce, options())).toBeUndefined();
 
-    // Real target Antigravity session with JSON-quoted CommandLine and workspace Cwd.
+    // Pending Antigravity PLANNER_RESPONSE alone (without execution result) MUST NOT bind.
+    const targetFile = join(antigravityBrainDir, "conv-target", ".system_generated", "logs", "transcript.jsonl");
     const targetPath = writeJsonl(
-      join(antigravityBrainDir, "conv-target", ".system_generated", "logs", "transcript.jsonl"),
+      targetFile,
       20_000,
       {
         type: "PLANNER_RESPONSE",
@@ -963,6 +1027,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
         content: "Binding session.",
         tool_calls: [
           {
+            id: "ag-bind-1",
             name: "run_command",
             args: {
               Cwd: JSON.stringify(workspaceDir),
@@ -971,6 +1036,19 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
           },
         ],
       },
+    );
+    expect(await findSessionByBindNonce(nonce, options())).toBeUndefined();
+
+    // Once the correlated non-error tool response with clean nonce output lands, it binds.
+    appendFileSync(
+      targetPath,
+      `${JSON.stringify({
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-bind-1",
+        name: "run_command",
+        output: `${nonce}\n`,
+      })}\n`,
     );
 
     const found = await findSessionByBindNonce(nonce, options());
@@ -983,20 +1061,30 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
   test("findSessionByBindNonce enforces the (dev, ino) pinned at discovery when the file is replaced", async () => {
     const nonce = generateBindNonce();
-    const record = {
-      type: "PLANNER_RESPONSE",
-      step_index: 1,
-      tool_calls: [
-        {
-          name: "run_command",
-          args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(formatBindCommand(nonce)) },
-        },
-      ],
-    };
+    const records = [
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-swap-1",
+            name: "run_command",
+            args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(formatBindCommand(nonce)) },
+          },
+        ],
+      },
+      {
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-swap-1",
+        name: "run_command",
+        output: `${nonce}\n`,
+      },
+    ];
     const targetPath = writeJsonl(
       join(antigravityBrainDir, "conv-swap", ".system_generated", "logs", "transcript.jsonl"),
       20_000,
-      record,
+      ...records,
     );
 
     // Control: with no swap the session binds, so the failure below is attributable to the swap only.
@@ -1014,7 +1102,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
         expect(candidates.map((c) => c.sourceLocation)).toEqual([targetPath]);
         expect(candidates[0]?.ino).toBe(pinnedIno);
         const replacementPath = `${targetPath}.replacement`;
-        writeJsonl(replacementPath, 30_000, record);
+        writeJsonl(replacementPath, 30_000, ...records);
         expect(lstatSync(replacementPath).ino).not.toBe(pinnedIno);
         renameSync(replacementPath, targetPath);
       },
@@ -1031,23 +1119,33 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
   test("scanCandidatesForBindNonce fails closed when pinned (dev, ino) no longer matches after inode replacement", () => {
     const nonce = generateBindNonce();
-    const record = {
-      type: "PLANNER_RESPONSE",
-      step_index: 1,
-      tool_calls: [
-        {
-          name: "run_command",
-          args: {
-            Cwd: JSON.stringify(workspaceDir),
-            CommandLine: JSON.stringify(formatBindCommand(nonce)),
+    const records = [
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-pin-1",
+            name: "run_command",
+            args: {
+              Cwd: JSON.stringify(workspaceDir),
+              CommandLine: JSON.stringify(formatBindCommand(nonce)),
+            },
           },
-        },
-      ],
-    };
+        ],
+      },
+      {
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-pin-1",
+        name: "run_command",
+        output: `${nonce}\n`,
+      },
+    ];
     const targetPath = writeJsonl(
       join(antigravityBrainDir, "conv-pin", ".system_generated", "logs", "transcript.jsonl"),
       20_000,
-      record,
+      ...records,
     );
     const originalStat = lstatSync(targetPath);
     const pinnedCandidate = {
@@ -1067,7 +1165,7 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
 
     // Create a replacement file while original still exists to guarantee a distinct inode, then swap atomically.
     const replacementPath = `${targetPath}.replacement`;
-    writeJsonl(replacementPath, 30_000, record);
+    writeJsonl(replacementPath, 30_000, ...records);
     const replacementStat = lstatSync(replacementPath);
     expect(replacementStat.ino).not.toBe(originalStat.ino);
     renameSync(replacementPath, targetPath);

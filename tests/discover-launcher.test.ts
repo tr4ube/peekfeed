@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -14,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { request } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -159,7 +161,7 @@ let data: ReturnType<typeof fixture>;
 let launcher: PeekfeedLauncherServer | undefined;
 
 beforeEach(() => {
-  root = mkdtempSync(fileURLToPath(new URL("../.test-discover-launcher-", import.meta.url)));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-discover-launcher-")));
   data = fixture(root);
 });
 
@@ -616,7 +618,9 @@ describe("launcher HTTP server", () => {
     );
     expect(t3Share.hostMetaPath).toBe(".peekfeed/host.json");
     expect(existsSync(hostMetaPath)).toBe(true);
-    expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
+    }
     const publishedMeta = JSON.parse(readFileSync(hostMetaPath, "utf8"));
     expect(publishedMeta.localUrl).toBe(localUrl);
     expect(publishedMeta.t3IngestUrl).toBe(t3Share.t3IngestUrl);

@@ -318,6 +318,9 @@ describe("CLI bind announcement sanitization", () => {
               kind: "tool_call",
               toolName: "Bash",
               command: `echo ${nonce}`,
+              status: "completed",
+              exitCode: 0,
+              rawStdout: `${nonce}\n`,
               summary: "bind",
             });
             writeFileSync(join(peekfeedDir, maliciousFilename), `${record}\n`, "utf8");

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { AntigravitySessionParser } from "../adapters/antigravity.ts";
 import {
   AmbiguousBindNonceError,
+  IncompleteBindScanError,
   formatBindCommand,
   generateBindNonce,
   scanCandidatesForBindNonce,
@@ -2031,6 +2032,11 @@ export class PeekfeedLauncherServer {
           if (err instanceof AmbiguousBindNonceError) {
             this.activeBinds.delete(nonce);
             sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+            return;
+          }
+          if (err instanceof IncompleteBindScanError) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "incomplete_bind_scan" });
             return;
           }
           throw err;
