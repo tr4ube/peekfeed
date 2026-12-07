@@ -878,6 +878,145 @@ describe("CodexCliAdapter readHistory() -> watch() parser & byte-offset handoff"
     }
   });
 
+  test.each(["absolute", "relative"])(
+    "anchors completion files to an explicit %s working_dir in history and live",
+    async (directoryForm) => {
+      const root = mkdtempSync(join(tmpdir(), "peekfeed-codex-working-dir-"));
+      const workspaceRoot = join(root, "workspace");
+      const src = join(workspaceRoot, "src");
+      const outside = join(root, "outside.ts");
+      const rollout = join(root, "rollout-working-dir.jsonl");
+      const cwd = directoryForm === "absolute" ? src : "src";
+      const call_id = "synthetic-working-dir";
+      const line = (ts: number, payload: object) =>
+        JSON.stringify({ type: "event_msg", timestamp: ts, payload }) + "\n";
+      const start = line(1_000, { type: "exec_command_begin", call_id, cwd });
+      const end = line(1_001, {
+        type: "exec_command_end",
+        call_id,
+        working_dir: cwd,
+        file_path: "main.ts",
+        touched_files: ["result.ts"],
+      });
+
+      try {
+        mkdirSync(src, { recursive: true });
+        writeFileSync(outside, "synthetic outside");
+        for (const file of ["main.ts", "result.ts"]) symlinkSync(outside, join(workspaceRoot, file));
+        const session = { ...CodexCliAdapter.descriptorForFile(rollout), workspaceRoot };
+
+        for (const escapingFile of [undefined, "main.ts", "result.ts"]) {
+          for (const file of ["main.ts", "result.ts"]) {
+            const path = join(src, file);
+            rmSync(path, { force: true });
+            if (file === escapingFile) symlinkSync(outside, path);
+            else writeFileSync(path, "synthetic inside");
+          }
+
+          const adapter = new CodexCliAdapter({ pollIntervalMs: 10 });
+          const drift = { code: "workspace_drift", offendingPath: join(cwd, escapingFile ?? "") };
+          writeFileSync(rollout, start + end);
+          if (escapingFile) {
+            await expect(adapter.readHistory(session)).rejects.toMatchObject(drift);
+          } else {
+            expect((await adapter.readHistory(session)).at(-1)?.id).toBe("codex-2:out");
+          }
+
+          writeFileSync(rollout, start);
+          await adapter.readHistory(session);
+          const events: RawAgentEvent[] = [];
+          const errors: Error[] = [];
+          const stop = await adapter.watch(session, (ev) => events.push(ev), (err) => errors.push(err));
+          try {
+            appendFileSync(rollout, end);
+            await waitFor(() => events.length + errors.length > 0);
+            if (escapingFile) {
+              expect(errors).toMatchObject([drift]);
+              expect(events).toEqual([]);
+            } else {
+              expect(errors).toEqual([]);
+              expect(events.map((ev) => ev.id)).toEqual(["codex-2:out"]);
+            }
+          } finally {
+            await stop();
+          }
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.each(["touched_files", "touchedFiles"])(
+    "checks %s on unmatched exec completions in history and live",
+    async (alias) => {
+      const root = mkdtempSync(join(tmpdir(), "peekfeed-codex-unmatched-completion-"));
+      const workspaceRoot = join(root, "workspace");
+      const src = join(workspaceRoot, "src");
+      const outside = join(root, "outside.ts");
+      const rollout = join(root, "rollout-unmatched-completion.jsonl");
+      const meta = JSON.stringify({ type: "session_meta", payload: { cwd: src } }) + "\n";
+      const end = JSON.stringify({
+        type: "event_msg",
+        timestamp: 1_001,
+        payload: { type: "exec_command_end", call_id: "synthetic-unmatched", [alias]: ["result.ts"] },
+      }) + "\n";
+
+      try {
+        mkdirSync(src, { recursive: true });
+        writeFileSync(outside, "synthetic outside");
+        writeFileSync(join(src, "result.ts"), "synthetic inside");
+        symlinkSync(outside, join(workspaceRoot, "result.ts"));
+        const session = { ...CodexCliAdapter.descriptorForFile(rollout), workspaceRoot };
+        const adapter = new CodexCliAdapter({ pollIntervalMs: 10 });
+        const drift = { code: "workspace_drift", offendingPath: "result.ts" };
+
+        writeFileSync(rollout, meta + end);
+        await expect(adapter.readHistory(session)).rejects.toMatchObject(drift);
+
+        writeFileSync(rollout, meta);
+        await adapter.readHistory(session);
+        const events: RawAgentEvent[] = [];
+        const errors: Error[] = [];
+        const stop = await adapter.watch(session, (ev) => events.push(ev), (err) => errors.push(err));
+        try {
+          appendFileSync(rollout, end);
+          await waitFor(() => errors.length > 0);
+          expect(errors).toMatchObject([drift]);
+          expect(events).toEqual([]);
+        } finally {
+          await stop();
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("rejects conflicting explicit directory aliases on an unmatched completion", async () => {
+    const root = mkdtempSync(join(tmpdir(), "peekfeed-codex-completion-aliases-"));
+    const workspaceRoot = join(root, "workspace");
+    const rollout = join(root, "rollout-completion-aliases.jsonl");
+    const end = (working_dir: string) => JSON.stringify({
+      type: "event_msg",
+      timestamp: 1_001,
+      payload: { type: "exec_command_end", call_id: "synthetic-unmatched", cwd: "src", working_dir },
+    }) + "\n";
+
+    try {
+      mkdirSync(join(workspaceRoot, "src"), { recursive: true });
+      mkdirSync(join(workspaceRoot, "other"));
+      const session = { ...CodexCliAdapter.descriptorForFile(rollout), workspaceRoot };
+      const adapter = new CodexCliAdapter();
+      writeFileSync(rollout, end("src"));
+      expect(await adapter.readHistory(session)).toEqual([]);
+      writeFileSync(rollout, end("other"));
+      await expect(adapter.readHistory(session)).rejects.toMatchObject({ code: "workspace_drift" });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("preserves session_meta, pending call/subagent state, seq counter, and lines appended between readHistory and watch", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-handoff-"));
     const rolloutFile = join(tempDir, "rollout-handoff.jsonl");

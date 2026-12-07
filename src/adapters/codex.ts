@@ -287,6 +287,7 @@ const CODEX_SESSION_DIR_KEYS = [
   "dir",
   "directory",
 ] as const;
+const CODEX_RAW_DIR_KEYS = [...new Set([...CODEX_SESSION_DIR_KEYS, ...CODEX_DIR_KEYS])];
 const CODEX_FILE_PATH_KEYS = [
   "path",
   "file_path",
@@ -303,6 +304,7 @@ const CODEX_FILE_PATH_KEYS = [
   "new_path",
   "Path",
 ] as const;
+const CODEX_TOUCHED_FILE_KEYS = ["touchedFiles", "touched_files"] as const;
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -846,7 +848,7 @@ function extractCompletionProvenance(payload?: Record<string, unknown>): Complet
     }
   }
 
-  for (const key of ["touchedFiles", "touched_files"] as const) {
+  for (const key of CODEX_TOUCHED_FILE_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
     const value = payload[key];
     if (!Array.isArray(value)) {
@@ -1129,8 +1131,8 @@ export interface CodexRawLinePathEvidence {
 
 /**
  * Extract all populated directory and file-path aliases from a raw Codex rollout JSONL line,
- * anchoring relative paths against every populated directory on the record, or falling back to
- * the matched call's retained base and the active session directory aliases.
+ * anchoring relative paths against explicit directories when available. For completions,
+ * check the retained call base or the workspace root alongside active session directories.
  */
 export function extractCodexRawLinePathEvidence(
   rawLine: string,
@@ -1190,12 +1192,25 @@ export function extractCodexRawLinePathEvidence(
 
   const action = asObject(payload?.action);
   const args = parseJsonSafe(payload?.arguments ?? payload?.input);
+  const isCompletion =
+    (record.type === "event_msg" && payload?.type === "exec_command_end") ||
+    (record.type === "response_item" &&
+      (payload?.type === "function_call_output" || payload?.type === "custom_tool_call_output"));
   const rawDirs = [
     ...collectObjectStrings(action, CODEX_DIR_KEYS),
     ...collectObjectStrings(args, CODEX_DIR_KEYS),
-    ...collectObjectStrings(payload, CODEX_SESSION_DIR_KEYS),
-    ...collectObjectStrings(record, CODEX_SESSION_DIR_KEYS),
+    ...collectObjectStrings(payload, CODEX_RAW_DIR_KEYS),
+    ...collectObjectStrings(record, CODEX_RAW_DIR_KEYS),
   ];
+  if (isCompletion && rawDirs.length > 1) {
+    const bases = activeSessionDirs.length > 0 ? activeSessionDirs : [undefined];
+    overflowed ||= bases.some((base) => {
+      const explicitDirs = new Set(rawDirs.map((dir) =>
+        normalizeDirForCompare(resolveCallDir(dir, base) ?? dir),
+      ));
+      return explicitDirs.size > 1;
+    });
+  }
   const resolvedDirs: string[] = [];
   const seenDirs = new Set<string>();
   const addResolvedDir = (resolved: string) => {
@@ -1219,14 +1234,13 @@ export function extractCodexRawLinePathEvidence(
   }
 
   addPath(retainedCompletionBase);
-  const useRetainedBase =
-    retainedCompletionBase !== undefined &&
-    resolvedDirs.length === 0 &&
-    !isValidCodexCwd(payload?.working_dir);
-  if (useRetainedBase) {
-    if (!seenSessionDirs.has(retainedCompletionBase)) activeSessionDirs.unshift(retainedCompletionBase);
+  if (retainedCompletionBase !== undefined && !seenSessionDirs.has(retainedCompletionBase)) {
+    activeSessionDirs.unshift(retainedCompletionBase);
   }
-  const effectiveDirs = resolvedDirs.length > 0 ? resolvedDirs : activeSessionDirs;
+  const fallbackDirs = isCompletion && retainedCompletionBase === undefined
+    ? [undefined, ...activeSessionDirs]
+    : activeSessionDirs;
+  const effectiveDirs = resolvedDirs.length > 0 ? resolvedDirs : fallbackDirs;
 
   const addFile = (rawFile: string): void => {
     if (isAbsolute(rawFile) || effectiveDirs.length === 0) {
@@ -1244,13 +1258,12 @@ export function extractCodexRawLinePathEvidence(
   ]) {
     addFile(rawFile);
   }
-  if (useRetainedBase) {
-    for (const files of [payload?.touchedFiles, payload?.touched_files]) {
-      if (!Array.isArray(files)) continue;
-      for (const file of files) {
-        if (typeof file === "string" && file.trim() !== "") addFile(file);
-        if (overflowed) break;
-      }
+  for (const key of CODEX_TOUCHED_FILE_KEYS) {
+    const files = payload?.[key];
+    if (!Array.isArray(files)) continue;
+    for (const file of files) {
+      if (typeof file === "string" && file.trim() !== "") addFile(file);
+      if (overflowed) break;
     }
   }
 
@@ -2400,8 +2413,19 @@ export class CodexSessionParser {
     const knownDirs = [...new Set([...startDirs, ...currentDirs])];
     let firstEndDir: string | undefined;
     for (const rawDir of provenance.dirs) {
-      const base = retainedDir ?? this.context.repoPath;
-      if (!isAbsolute(rawDir) && (!base || !isAbsolute(base))) track.overflowed = true;
+      // With no session cwd, an explicit start and completion can repeat the same
+      // workspace-relative directory.
+      const repeatsRelativeStart =
+        !this.cwdTainted &&
+        currentDirs.length === 0 &&
+        startDirs.length === 1 &&
+        track.firstExplicitDir !== undefined &&
+        !isAbsolute(rawDir) &&
+        normalizeDirForCompare(rawDir) === normalizeDirForCompare(track.firstExplicitDir);
+      const base = repeatsRelativeStart ? undefined : retainedDir ?? this.context.repoPath;
+      if (!repeatsRelativeStart && !isAbsolute(rawDir) && (!base || !isAbsolute(base))) {
+        track.overflowed = true;
+      }
       const dir = resolveCallDir(rawDir, base) ?? rawDir;
       if (firstEndDir !== undefined && normalizeDirForCompare(firstEndDir) !== normalizeDirForCompare(dir)) {
         track.overflowed = true;
@@ -2411,7 +2435,7 @@ export class CodexSessionParser {
         (startDir) => normalizeDirForCompare(startDir) === normalizeDirForCompare(dir),
       )) track.overflowed = true;
       recordObserved(track, track.observedDirs, dir);
-      if (!isAbsolute(rawDir)) {
+      if (!repeatsRelativeStart && !isAbsolute(rawDir)) {
         for (const alt of knownDirs) {
           if (!isAbsolute(alt)) track.overflowed = true;
           const resolved = resolveCallDir(rawDir, alt);
