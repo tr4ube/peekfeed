@@ -2,10 +2,16 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
+  constants,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -14,7 +20,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
-import { JsonlFileTailer } from "../src/adapters/jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  SourceLostError,
+  streamCompleteJsonlLinesFromFd,
+} from "../src/adapters/jsonl-tailer.ts";
 import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
 import { PeekfeedPublisherMcpServer } from "../src/mcp/publisher-server.ts";
 import {
@@ -400,8 +410,9 @@ describe("launcher shared history + live parser state", () => {
     expect(liveRead!.payload.filePath).toBe("sub/app.ts");
   });
 
-  test("Codex shareAll=false (from_now) primes pre-cutoff state: emits live completion and detects drift on out-of-workspace pre-cutoff call", async () => {
+  test("Codex shareAll=false (from_now) primes pre-cutoff state: sanitizes pre-cutoff command text, preserves blocklist, and detects drift on out-of-workspace pre-cutoff call", async () => {
     const now = Date.now();
+    const preCutoffMarker = "PRE_CUTOFF_SYNTHETIC_CMD_MARKER_9412";
     const inWsRollout = writeJsonl(
       join(codexDir, "2026", "12", "06", "rollout-from-now-ok.jsonl"),
       now,
@@ -417,7 +428,17 @@ describe("launcher shared history + live parser state", () => {
           type: "function_call",
           call_id: "call-pre-ok",
           name: "shell",
-          arguments: JSON.stringify({ command: "echo ready" }),
+          arguments: JSON.stringify({ command: `echo ${preCutoffMarker}` }),
+        },
+      },
+      {
+        timestamp: now - 19_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-pre-env",
+          name: "shell",
+          arguments: JSON.stringify({ command: "cat .env" }),
         },
       },
     );
@@ -450,7 +471,7 @@ describe("launcher shared history + live parser state", () => {
     // Pre-cutoff history must not be emitted
     expect(await fetchGuestEvents(share.localUrl, guestToken)).toHaveLength(0);
 
-    // Append live completion for pre-cutoff call + live relative file call
+    // Append live completions for pre-cutoff calls (normal + .env blocked) + live relative file call
     appendFileSync(
       inWsRollout,
       [
@@ -458,6 +479,11 @@ describe("launcher shared history + live parser state", () => {
           timestamp: Date.now() + 200,
           type: "response_item",
           payload: { type: "function_call_output", call_id: "call-pre-ok", output: "ready" },
+        },
+        {
+          timestamp: Date.now() + 250,
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-pre-env", output: "SECRET=1" },
         },
         {
           timestamp: Date.now() + 300,
@@ -481,7 +507,14 @@ describe("launcher shared history + live parser state", () => {
       return events.some((e) => e.kind === "activity" && e.payload.toolName === "read_file");
     });
 
-    expect(events.some((e) => e.kind === "activity" && e.payload.summary.includes("echo ready") && e.payload.summary.includes("completed"))).toBe(true);
+    // Live completion of pre-cutoff call is emitted with generic summary and NO pre-cutoff command/marker
+    const preCompletion = events.find((e) => e.kind === "activity" && e.payload.toolName === "shell");
+    expect(preCompletion).toBeDefined();
+    expect(preCompletion!.payload.summary).toBe("shell (completed)");
+    expect(preCompletion!.payload.command).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain(preCutoffMarker);
+    // Pre-cutoff `cat .env` completion must still be blocked by PathSourceBlocklist (only 1 shell completion)
+    expect(events.filter((e) => e.kind === "activity" && e.payload.toolName === "shell")).toHaveLength(1);
     const liveRead = events.find((e) => e.kind === "activity" && e.payload.toolName === "read_file");
     expect(liveRead?.payload.filePath).toBe("sub/live.ts");
 
@@ -489,7 +522,7 @@ describe("launcher shared history + live parser state", () => {
     launcher = undefined;
 
     // Now test pre-cutoff out-of-workspace call completing live -> must NOT trip drift on start,
-    // and MUST trip workspace_drift when the live completion arrives.
+    // and MUST trip workspace_drift when the live completion arrives (even though its command would be sanitized).
     const driftCodexDir = join(root, "codex-drift");
     const driftRollout = writeJsonl(
       join(driftCodexDir, "2026", "12", "06", "rollout-from-now-drift.jsonl"),
@@ -506,7 +539,10 @@ describe("launcher shared history + live parser state", () => {
           type: "function_call",
           call_id: "call-pre-outside",
           name: "shell",
-          arguments: JSON.stringify({ command: "ls", workdir: otherWorkspaceDir }),
+          arguments: JSON.stringify({
+            command: "echo PRE_CUTOFF_OUTSIDE_MARKER_7731",
+            workdir: otherWorkspaceDir,
+          }),
         },
       },
     );
@@ -565,10 +601,132 @@ describe("launcher shared history + live parser state", () => {
     expect(await fetchGuestEvents(driftShare.localUrl, driftGuest)).toHaveLength(0);
   });
 
-  test("Codex shareAll=false primes session_meta from the first 64 KiB even when file exceeds maxPreviewBytes", async () => {
-    const largeCodexDir = join(root, "codex-large");
+  test("Claude shareAll=false (from_now) strips pre-cutoff tool command/description and subagent title on live completion", async () => {
     const now = Date.now();
-    const padding = "x".repeat(400);
+    const preCmdMarker = "CLAUDE_PRE_CUTOFF_CMD_MARKER_5521";
+    const preDescMarker = "CLAUDE_PRE_CUTOFF_DESC_MARKER_8832";
+    const preSubMarker = "CLAUDE_PRE_CUTOFF_SUB_TITLE_4410";
+    const sessPath = writeJsonl(
+      join(claudeDir, "proj-alpha", "claude-from-now-sanitize.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "pre-u1",
+        cwd: workspaceDir,
+        timestamp: now - 10_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-pre-bash",
+              name: "Bash",
+              input: { command: `echo ${preCmdMarker}`, description: preDescMarker },
+            },
+            {
+              type: "tool_use",
+              id: "tu-pre-sub",
+              name: "Task",
+              input: { description: preSubMarker, prompt: "Pre-cutoff hidden prompt" },
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const claudeSess = sessions.find((s) => s.agent === "claude");
+    expect(claudeSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: claudeSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Append live tool_use + live tool_results completing both pre-cutoff and post-cutoff calls
+    appendFileSync(
+      sessPath,
+      [
+        {
+          type: "assistant",
+          uuid: "live-u1",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 100,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "tu-live-bash",
+                name: "Bash",
+                input: { command: "echo LIVE_OK", description: "Live visible step" },
+              },
+            ],
+          },
+        },
+        {
+          type: "user",
+          uuid: "live-u2",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "tu-pre-bash", content: "pre done" },
+              { type: "tool_result", tool_use_id: "tu-pre-sub", content: "sub done" },
+              { type: "tool_result", tool_use_id: "tu-live-bash", content: "live done" },
+            ],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "activity" && e.payload.summary.includes("Live visible step") && e.payload.summary.includes("completed"));
+    });
+
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(preCmdMarker);
+    expect(serialized).not.toContain(preDescMarker);
+    expect(serialized).not.toContain(preSubMarker);
+
+    const preBashDone = events.find((e) => e.id === "live-u2:res:1" && e.kind === "activity");
+    expect(preBashDone).toBeDefined();
+    expect(preBashDone!.kind === "activity" && preBashDone!.payload.summary).toBe("Bash (completed)");
+    expect(preBashDone!.kind === "activity" && preBashDone!.payload.command).toBeUndefined();
+
+    const preSubDone = events.find((e) => e.id === "live-u2:subdone:2" && e.kind === "subagent_summary");
+    expect(preSubDone).toBeDefined();
+    expect(preSubDone!.kind === "subagent_summary" && preSubDone!.payload.title).toBe("Subagent");
+
+    // Post-cutoff live call still retains its live summary/command
+    const liveBashDone = events.find((e) => e.id === "live-u2:res:3" && e.kind === "activity");
+    expect(liveBashDone).toBeDefined();
+    expect(liveBashDone!.kind === "activity" && liveBashDone!.payload.summary).toContain("Live visible step");
+  });
+
+  test("Codex shareAll=false streams past byte 65,536 to pick up late turn_context cwd drift and fails closed when exceeding maxPrimeBytes", async () => {
+    const largeCodexDir = join(root, "codex-large-drift");
+    const now = Date.now();
+    const padding = "x".repeat(1024);
     const records: unknown[] = [
       {
         timestamp: now - 30_000,
@@ -576,20 +734,33 @@ describe("launcher shared history + live parser state", () => {
         payload: { cwd: workspaceDir, git: { branch: "feat/large-prime" } },
       },
     ];
-    for (let i = 0; i < 20; i += 1) {
+    // Push > 75 KiB of pre-cutoff records so the turn_context cwd change sits strictly after byte 65,536.
+    for (let i = 0; i < 75; i += 1) {
       records.push({
-        timestamp: now - 20_000 + i,
+        timestamp: now - 25_000 + i,
         type: "response_item",
-        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `pad-${i}-${padding}` }] },
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: `pad-${i}-${padding}` }],
+        },
       });
     }
+    // Late turn_context after byte 65,536 switches session cwd outside workspaceDir.
+    records.push({
+      timestamp: now - 1_000,
+      type: "turn_context",
+      payload: { cwd: otherWorkspaceDir },
+    });
+
     const rolloutPath = writeJsonl(
-      join(largeCodexDir, "2026", "12", "06", "rollout-large.jsonl"),
+      join(largeCodexDir, "2026", "12", "06", "rollout-large-drift.jsonl"),
       now,
       ...records,
     );
+    expect(statSync(rolloutPath).size).toBeGreaterThan(70 * 1024);
 
-    // Set maxPreviewBytes smaller than the rollout file (> 8 KiB) to exercise the bounded prefix-priming path.
+    // Set maxPreviewBytes smaller than the rollout file to confirm from_now streams beyond both maxPreviewBytes and 64 KiB.
     const started = await createLauncher({
       maxPreviewBytes: 2048,
       discoverOptions: {
@@ -617,8 +788,10 @@ describe("launcher shared history + live parser state", () => {
     });
     expect(startRes.status).toBe(200);
     const share = (await startRes.json()) as ActiveShareSummary;
+    expect(share.paused).toBe(false);
     const guestToken = await knockGuest(share.localUrl);
 
+    // Live relative-path call inherits the post-64KiB turn_context cwd (otherWorkspaceDir) -> MUST trigger workspace_drift!
     appendFileSync(
       rolloutPath,
       JSON.stringify({
@@ -626,22 +799,73 @@ describe("launcher shared history + live parser state", () => {
         type: "response_item",
         payload: {
           type: "function_call",
-          call_id: "call-large-live",
+          call_id: "call-late-rel",
           name: "read_file",
-          arguments: JSON.stringify({ workdir: "sub", file_path: "primed.ts" }),
+          arguments: JSON.stringify({ file_path: "outside.ts" }),
         },
       }) + "\n",
       "utf8",
     );
 
-    let events: ProjectedStreamEvent[] = [];
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
     await waitFor(async () => {
-      events = await fetchGuestEvents(share.localUrl, guestToken);
-      return events.some((e) => e.kind === "activity" && e.payload.toolName === "read_file");
+      activeState = (await (
+        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+      ).json()) as { active: boolean; share?: ActiveShareSummary };
+      return activeState.share?.paused === true;
     });
 
-    const liveRead = events.find((e) => e.kind === "activity" && e.payload.toolName === "read_file");
-    expect(liveRead?.payload.filePath).toBe("sub/primed.ts");
+    expect(activeState.share?.pauseReason).toBe("workspace_drift");
+    // Drifted live event must NEVER have reached guests
+    expect(await fetchGuestEvents(share.localUrl, guestToken)).toHaveLength(0);
+
+    await launcher!.close();
+    launcher = undefined;
+
+    // Now test exceeding maxPrimeBytes -> fails closed (paused on start, no live delivery).
+    const cappedStarted = await createLauncher({
+      maxPrimeBytes: 4096,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty"),
+        codexSessionsDir: largeCodexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    }).start();
+    const cappedAuth = await bootstrapLauncher(cappedStarted);
+    const cappedSessions = (await (
+      await fetch(`${cappedStarted.localUrl}/api/launcher/sessions`, { headers: cappedAuth.getHeaders })
+    ).json()) as { sessions: Array<{ pin: string }> };
+
+    const cappedStartRes = await fetch(`${cappedStarted.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: cappedAuth.postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: cappedSessions.sessions[0]!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(cappedStartRes.status).toBe(200);
+    const cappedShare = (await cappedStartRes.json()) as ActiveShareSummary;
+    expect(cappedShare.paused).toBe(true);
+    expect(cappedShare.pauseReason).toBe("workspace_drift");
+    const cappedGuest = await knockGuest(cappedShare.localUrl);
+
+    // Even appending an in-workspace live event must never publish while paused fail-closed
+    appendFileSync(
+      rolloutPath,
+      JSON.stringify({
+        timestamp: Date.now() + 300,
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Should stay paused" }] },
+      }) + "\n",
+      "utf8",
+    );
+    await new Promise((r) => setTimeout(r, 180));
+    expect(await fetchGuestEvents(cappedShare.localUrl, cappedGuest)).toHaveLength(0);
   });
 });
 
@@ -796,6 +1020,328 @@ describe("adapter readHistory() -> watch() handoff", () => {
     } finally {
       await stopExplicit();
     }
+  });
+
+  test("ClaudeCodeAdapter preserves a record split mid-UTF-8 multibyte character across readHistory() -> watch()", async () => {
+    const sessPath = join(root, "claude-split-utf8.jsonl");
+    const completeLine =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-before",
+        timestamp: 1000,
+        message: { role: "assistant", content: "Complete history line" },
+      }) + "\n";
+    const splitPayloadText = "Split 🚀 日本語 record intact";
+    const splitLineBuf = Buffer.from(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-split",
+        timestamp: 1001,
+        message: { role: "assistant", content: splitPayloadText },
+      }) + "\n",
+      "utf8",
+    );
+    const rocketBytes = Buffer.from("🚀", "utf8");
+    const rocketIdx = splitLineBuf.indexOf(rocketBytes);
+    expect(rocketIdx).toBeGreaterThan(0);
+    // Split RIGHT in the middle of the 4-byte UTF-8 sequence for 🚀 (after byte 2 of 4)
+    const firstHalf = splitLineBuf.subarray(0, rocketIdx + 2);
+    const secondHalf = splitLineBuf.subarray(rocketIdx + 2);
+
+    writeFileSync(sessPath, Buffer.concat([Buffer.from(completeLine, "utf8"), firstHalf]));
+
+    const adapter = new ClaudeCodeAdapter({ pollIntervalMs: 25 });
+    const desc = ClaudeCodeAdapter.descriptorForFile(sessPath);
+    const history = await adapter.readHistory(desc);
+    // Incomplete trailing line must NOT be consumed or corrupted during readHistory
+    expect(history).toHaveLength(1);
+    expect(history[0]!.id).toBe("u-before:asst");
+
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc, (ev) => live.push(ev));
+    try {
+      // Finish writing the remaining UTF-8 bytes + newline
+      appendFileSync(sessPath, secondHalf);
+      await waitFor(() => live.length >= 1);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(live).toHaveLength(1);
+      expect(live[0]!.kind).toBe("message");
+      expect(live[0]!.kind === "message" && live[0]!.text).toBe(splitPayloadText);
+      expect(live[0]!.kind === "message" && live[0]!.text).not.toContain("\ufffd");
+    } finally {
+      await stop();
+    }
+  });
+
+  test("GenericJsonlAdapter preserves a record split mid-UTF-8 multibyte character across readHistory() -> watch()", async () => {
+    const logPath = join(root, "generic-split-utf8.jsonl");
+    const completeLine =
+      JSON.stringify({ ts: 1000, kind: "goal_update", goal: "Initial goal" }) + "\n";
+    const splitText = "Generic 🚀 マルチバイト line";
+    const splitLineBuf = Buffer.from(
+      JSON.stringify({ ts: 1001, kind: "message", role: "assistant", text: splitText }) + "\n",
+      "utf8",
+    );
+    const rocketBytes = Buffer.from("🚀", "utf8");
+    const rocketIdx = splitLineBuf.indexOf(rocketBytes);
+    expect(rocketIdx).toBeGreaterThan(0);
+    const firstHalf = splitLineBuf.subarray(0, rocketIdx + 2);
+    const secondHalf = splitLineBuf.subarray(rocketIdx + 2);
+
+    writeFileSync(logPath, Buffer.concat([Buffer.from(completeLine, "utf8"), firstHalf]));
+
+    const adapter = new GenericJsonlAdapter({ filePath: logPath, pollIntervalMs: 25 });
+    const desc = GenericJsonlAdapter.descriptorForFile(logPath);
+    const history = await adapter.readHistory(desc);
+    expect(history.map((e) => e.id)).toEqual(["generic-1"]);
+
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc, (ev) => live.push(ev));
+    try {
+      appendFileSync(logPath, secondHalf);
+      await waitFor(() => live.length >= 1);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(live).toHaveLength(1);
+      expect(live[0]!.id).toBe("generic-2");
+      expect(live[0]!.kind).toBe("message");
+      expect(live[0]!.kind === "message" && live[0]!.text).toBe(splitText);
+      expect(live[0]!.kind === "message" && live[0]!.text).not.toContain("\ufffd");
+    } finally {
+      await stop();
+    }
+  });
+
+  test("ClaudeCodeAdapter validates pins in readHistory() and never combines stale handoff with a rotated larger inode", async () => {
+    const sessPath = join(root, "claude-rotate.jsonl");
+    writeFileSync(
+      sessPath,
+      [
+        { type: "assistant", timestamp: 1000, message: { role: "assistant", content: "Old file msg" } },
+        {
+          type: "assistant",
+          uuid: "u-old-tool",
+          timestamp: 1001,
+          message: {
+            role: "assistant",
+            content: [
+              { type: "tool_use", id: "tu-old-only", name: "Bash", input: { command: "echo OLD_INODE_SECRET" } },
+            ],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+    const oldStat = lstatSync(sessPath);
+    const adapter = new ClaudeCodeAdapter({ pollIntervalMs: 25 });
+    const baseDesc = ClaudeCodeAdapter.descriptorForFile(sessPath);
+
+    // Mismatched explicit pin in readHistory() must reject BEFORE reading history
+    await expect(
+      adapter.readHistory({ ...baseDesc, pinnedDev: oldStat.dev, pinnedIno: oldStat.ino + 99999 }),
+    ).rejects.toThrow(SourceLostError);
+    await expect(
+      adapter.readHistory({ ...baseDesc, pinnedDev: oldStat.dev + 1, pinnedIno: oldStat.ino }),
+    ).rejects.toThrow(SourceLostError);
+
+    // Matching pin succeeds and caches handoff for old inode (pending tool tu-old-only, lineSeq=2)
+    const history = await adapter.readHistory({
+      ...baseDesc,
+      pinnedDev: oldStat.dev,
+      pinnedIno: oldStat.ino,
+    });
+    expect(history).toHaveLength(2);
+
+    // Rotate to a replacement file at least as large as the old file (so shrink detection cannot mask stale handoff)
+    const tmpReplacement = join(root, "claude-rotate.replacement.jsonl");
+    writeFileSync(
+      tmpReplacement,
+      [
+        {
+          type: "assistant",
+          uuid: "u-new-pre",
+          timestamp: 2000,
+          message: { role: "assistant", content: "Replacement file padding ".repeat(20) },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+    renameSync(tmpReplacement, sessPath);
+    const newStat = lstatSync(sessPath);
+    expect(newStat.ino).not.toBe(oldStat.ino);
+    expect(newStat.size).toBeGreaterThanOrEqual(oldStat.size);
+
+    // Watch with explicit pin for the NEW inode: must discard stale handoff (no tu-old-only, fresh lineSeq, start at new EOF)
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(
+      { ...baseDesc, pinnedDev: newStat.dev, pinnedIno: newStat.ino },
+      (ev) => live.push(ev),
+    );
+    try {
+      appendFileSync(
+        sessPath,
+        [
+          // If stale parser state had leaked across rotation, this tool_result would emit OLD_INODE_SECRET!
+          {
+            type: "user",
+            uuid: "u-new-res",
+            timestamp: 2001,
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "tu-old-only", content: "should be ignored" }],
+            },
+          },
+          // UUID-less message must get fresh claude-2:asst (line 1 was u-new-res, line 2 is this message), not claude-4:asst!
+          { type: "assistant", timestamp: 2002, message: { role: "assistant", content: "Fresh inode msg" } },
+        ]
+          .map((r) => JSON.stringify(r) + "\n")
+          .join(""),
+        "utf8",
+      );
+      await waitFor(() => live.some((e) => e.kind === "message" && e.text === "Fresh inode msg"));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(live).toHaveLength(1);
+      expect(live[0]!.id).toBe("claude-2:asst");
+      expect(JSON.stringify(live)).not.toContain("OLD_INODE_SECRET");
+    } finally {
+      await stop();
+    }
+
+    // Also verify rotation without explicit pins in watch() discards stale handoff instead of reusing old parser/offset
+    const history2 = await adapter.readHistory(baseDesc);
+    expect(history2.length).toBeGreaterThanOrEqual(2);
+    const tmpReplacement2 = join(root, "claude-rotate.replacement2.jsonl");
+    writeFileSync(
+      tmpReplacement2,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-new-pre-2",
+        timestamp: 3000,
+        message: { role: "assistant", content: "Second replacement padding ".repeat(40) },
+      }) + "\n",
+      "utf8",
+    );
+    renameSync(tmpReplacement2, sessPath);
+    expect(lstatSync(sessPath).size).toBeGreaterThanOrEqual(newStat.size);
+
+    const liveNoPin: RawAgentEvent[] = [];
+    const stopNoPin = await adapter.watch(baseDesc, (ev) => liveNoPin.push(ev));
+    try {
+      appendFileSync(
+        sessPath,
+        JSON.stringify({ type: "assistant", timestamp: 3001, message: { role: "assistant", content: "No-pin fresh" } }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => liveNoPin.length >= 1);
+      expect(liveNoPin).toHaveLength(1);
+      expect(liveNoPin[0]!.id).toBe("claude-1:asst");
+    } finally {
+      await stopNoPin();
+    }
+  });
+
+  test("GenericJsonlAdapter validates pins in readHistory() and never combines stale handoff with a rotated larger inode", async () => {
+    const logPath = join(root, "generic-rotate.jsonl");
+    writeFileSync(
+      logPath,
+      [
+        { ts: 1000, kind: "goal_update", goal: "Old 1" },
+        { ts: 1001, kind: "message", role: "assistant", text: "Old 2" },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+    const oldStat = lstatSync(logPath);
+    const adapter = new GenericJsonlAdapter({ filePath: logPath, pollIntervalMs: 25 });
+    const baseDesc = GenericJsonlAdapter.descriptorForFile(logPath);
+
+    // Mismatched explicit pin in readHistory() must reject BEFORE reading
+    await expect(
+      adapter.readHistory({ ...baseDesc, pinnedDev: oldStat.dev, pinnedIno: oldStat.ino + 99999 }),
+    ).rejects.toThrow(SourceLostError);
+
+    expect(
+      (await adapter.readHistory({ ...baseDesc, pinnedDev: oldStat.dev, pinnedIno: oldStat.ino })).map((e) => e.id),
+    ).toEqual(["generic-1", "generic-2"]);
+
+    // Rotate to a replacement file at least as large as old file
+    const tmpReplacement = join(root, "generic-rotate.replacement.jsonl");
+    writeFileSync(
+      tmpReplacement,
+      JSON.stringify({
+        ts: 2000,
+        kind: "message",
+        role: "assistant",
+        text: "Replacement padding ".repeat(20),
+      }) + "\n",
+      "utf8",
+    );
+    renameSync(tmpReplacement, logPath);
+    const newStat = lstatSync(logPath);
+    expect(newStat.ino).not.toBe(oldStat.ino);
+    expect(newStat.size).toBeGreaterThanOrEqual(oldStat.size);
+
+    // Watch with explicit pin for the NEW inode -> stale offset & seq=2 must NOT be applied to new inode
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(
+      { ...baseDesc, pinnedDev: newStat.dev, pinnedIno: newStat.ino },
+      (ev) => live.push(ev),
+    );
+    try {
+      appendFileSync(
+        logPath,
+        JSON.stringify({ ts: 2001, kind: "message", role: "assistant", text: "Fresh generic live" }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => live.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(live).toHaveLength(1);
+      expect(live[0]!.id).toBe("generic-1");
+    } finally {
+      await stop();
+    }
+  });
+
+  test("streamCompleteJsonlLinesFromFd bounds reads strictly to snapshot maxBytes and handles multi-chunk UTF-8 boundaries", async () => {
+    const filePath = join(root, "bounded-stream.jsonl");
+    // Construct a > 70 KiB file where a multibyte UTF-8 character straddles a 64 KiB chunk boundary
+    const prefixPad = "a".repeat(65_500);
+    const line1 = JSON.stringify({ id: "l1", ts: 1000, kind: "message", role: "assistant", text: `${prefixPad}🚀日本語` }) + "\n";
+    const line2 = JSON.stringify({ id: "l2", ts: 1001, kind: "message", role: "assistant", text: "Beyond snapshot" }) + "\n";
+    const line1Bytes = Buffer.byteLength(line1, "utf8");
+    writeFileSync(filePath, line1 + line2, "utf8");
+
+    const fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const received: string[] = [];
+    try {
+      // Bound strictly to line1Bytes -> line2 MUST NOT be read even though it is already on disk
+      const res = streamCompleteJsonlLinesFromFd(fd, (line) => received.push(line), {
+        maxBytes: line1Bytes,
+        chunkSize: 64 * 1024,
+      });
+      expect(res.bytesRead).toBe(line1Bytes);
+      expect(res.consumedOffset).toBe(line1Bytes);
+      expect(res.hasTrailingIncomplete).toBe(false);
+      expect(res.eofEarly).toBe(false);
+    } finally {
+      closeSync(fd);
+    }
+
+    expect(received).toHaveLength(1);
+    const parsed = JSON.parse(received[0]!) as { text: string };
+    expect(parsed.text).toBe(`${prefixPad}🚀日本語`);
+    expect(parsed.text).not.toContain("\ufffd");
+
+    // Verify GenericJsonlAdapter also parses multi-chunk > 64 KiB history cleanly
+    const adapter = new GenericJsonlAdapter({ filePath, pollIntervalMs: 25 });
+    const history = await adapter.readHistory(GenericJsonlAdapter.descriptorForFile(filePath));
+    expect(history).toHaveLength(2);
+    expect(history[0]!.kind === "message" && history[0]!.text).toBe(`${prefixPad}🚀日本語`);
+    expect(history[1]!.kind === "message" && history[1]!.text).toBe("Beyond snapshot");
   });
 });
 

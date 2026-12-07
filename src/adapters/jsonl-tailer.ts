@@ -9,6 +9,122 @@ export class SourceLostError extends Error {
   }
 }
 
+export interface StreamJsonlOptions {
+  /** Snapshot byte upper bound (e.g. initial `fstatSync(fd).size`). Reads strictly at most `maxBytes`. */
+  maxBytes: number;
+  /** Chunk size in bytes (default: 64 KiB). */
+  chunkSize?: number;
+  /** Optional safety cap on a single line in bytes; throws if exceeded. */
+  maxLineBytes?: number;
+}
+
+export interface StreamJsonlResult {
+  /** Total bytes read from the open fd (`<= maxBytes`). */
+  bytesRead: number;
+  /** Exact byte offset immediately after the last consumed `0x0a`-terminated line (`<= bytesRead`). */
+  consumedOffset: number;
+  /** True when bytes remain after the last `0x0a` (an incomplete trailing record). */
+  hasTrailingIncomplete: boolean;
+  /** True when `readSync` reached EOF before `maxBytes` (file shrunk during read). */
+  eofEarly: boolean;
+}
+
+/**
+ * Streams complete `0x0a`-delimited JSONL lines from an already-open file descriptor up to a
+ * fixed `maxBytes` snapshot boundary, chunk by chunk, without buffering the full file in memory.
+ * Splits on raw `0x0a` bytes so UTF-8 multibyte characters spanning chunk boundaries stay intact,
+ * and leaves any incomplete trailing line unconsumed so a handoff tailer can re-read it cleanly
+ * from `consumedOffset` once completed.
+ */
+export function streamCompleteJsonlLinesFromFd(
+  fd: number,
+  onLine: (line: string) => void,
+  options: StreamJsonlOptions,
+): StreamJsonlResult {
+  const maxBytes = Math.max(0, options.maxBytes);
+  if (maxBytes === 0) {
+    return { bytesRead: 0, consumedOffset: 0, hasTrailingIncomplete: false, eofEarly: false };
+  }
+  const chunkSize = Math.max(1, options.chunkSize ?? 64 * 1024);
+  const maxLineBytes = options.maxLineBytes;
+  const readBuf = Buffer.allocUnsafe(Math.min(chunkSize, maxBytes));
+
+  let bytesRead = 0;
+  let consumedOffset = 0;
+  let pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
+  let eofEarly = false;
+
+  while (bytesRead < maxBytes) {
+    const toRead = Math.min(readBuf.length, maxBytes - bytesRead);
+    const n = readSync(fd, readBuf, 0, toRead, bytesRead);
+    if (n <= 0) {
+      eofEarly = bytesRead < maxBytes;
+      break;
+    }
+    const chunkStartOffset = bytesRead;
+    bytesRead += n;
+    const incoming = readBuf.subarray(0, n);
+
+    let cursor = 0;
+    let nlIdx = incoming.indexOf(0x0a, cursor);
+    while (nlIdx !== -1) {
+      let lineBuf: Buffer;
+      if (pendingChunks.length > 0) {
+        const segment = incoming.subarray(cursor, nlIdx);
+        if (maxLineBytes !== undefined && pendingBytes + segment.length > maxLineBytes) {
+          throw new Error(`JSONL line exceeded maxLineBytes (${maxLineBytes})`);
+        }
+        if (segment.length > 0) {
+          pendingChunks.push(segment);
+          pendingBytes += segment.length;
+        }
+        lineBuf =
+          pendingChunks.length === 1
+            ? pendingChunks[0]!
+            : Buffer.concat(pendingChunks, pendingBytes);
+        pendingChunks = [];
+        pendingBytes = 0;
+      } else {
+        lineBuf = incoming.subarray(cursor, nlIdx);
+        if (maxLineBytes !== undefined && lineBuf.length > maxLineBytes) {
+          throw new Error(`JSONL line exceeded maxLineBytes (${maxLineBytes})`);
+        }
+      }
+
+      let lineEnd = lineBuf.length;
+      if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+        lineEnd -= 1;
+      }
+      const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
+      consumedOffset = chunkStartOffset + nlIdx + 1;
+      if (trimmed) {
+        onLine(trimmed);
+      }
+
+      cursor = nlIdx + 1;
+      nlIdx = incoming.indexOf(0x0a, cursor);
+    }
+
+    if (cursor < incoming.length) {
+      const tailLen = incoming.length - cursor;
+      if (maxLineBytes !== undefined && pendingBytes + tailLen > maxLineBytes) {
+        throw new Error(`JSONL line exceeded maxLineBytes (${maxLineBytes})`);
+      }
+      // Copy out of reused readBuf before the next readSync overwrites it.
+      pendingChunks.push(Buffer.from(incoming.subarray(cursor)));
+      pendingBytes += tailLen;
+    }
+  }
+
+  return {
+    bytesRead,
+    consumedOffset,
+    hasTrailingIncomplete: pendingBytes > 0,
+    eofEarly,
+  };
+}
+
 export interface JsonlTailerOptions {
   /** Start reading from byte 0 ("start") or current EOF ("end"). Defaults to "end". */
   startFrom?: "start" | "end";

@@ -24,11 +24,23 @@ import {
 } from "../adapters/discover.ts";
 import { isWithin, verifyEventWorkspaceContainment } from "../adapters/drift-guard.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
-import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  SourceLostError,
+  streamCompleteJsonlLinesFromFd,
+} from "../adapters/jsonl-tailer.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
-import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
+import type {
+  AdmissionMode,
+  DisclosureLevel,
+  RawAgentEvent,
+  RawSubagentEvent,
+  RawToolCallEvent,
+  StreamFreshness,
+} from "../core/model.ts";
 import { SharedStreamSession } from "../core/stream.ts";
+import { PathSourceBlocklist } from "../security/blocklist.ts";
 import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
@@ -60,6 +72,8 @@ const PIN_TTL_MS = 10 * 60_000;
 const MAX_PIN_GENERATIONS = 3;
 const PREVIEW_TTL_MS = 5 * 60_000;
 const MAX_PREVIEW_BYTES = 8 * 1024 * 1024;
+const MAX_PRIME_BYTES = 128 * 1024 * 1024;
+const MAX_PRIME_LINE_BYTES = 16 * 1024 * 1024;
 const BIND_TTL_MS = 60_000;
 const COMPLETED_START_TTL_MS = 5 * 60_000;
 const MAX_COMPLETED_STARTS = 32;
@@ -98,6 +112,8 @@ export interface LauncherServerOptions {
   bootstrapTtlMs?: number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
+  /** Optional override for max from_now priming byte cap (default 128 MiB). */
+  maxPrimeBytes?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -415,6 +431,300 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
+const CLAUDE_SUBAGENT_TOOLS = new Set(["Task", "Agent", "dispatch_agent", "invoke_subagent"]);
+
+function pickNonEmptyString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return undefined;
+}
+
+/**
+ * Tracks tool calls and subagents that were started BEFORE a `from_now` cutoff so that when they
+ * complete live after sharing starts:
+ * 1. Drift containment runs first on the raw parser output (preserving all pre-cutoff paths), and
+ * 2. Historical pre-cutoff command arguments, summaries, file paths, and subagent titles are
+ *    stripped before guest ingestion (while preserving path/command blocklist enforcement).
+ */
+class PreCutoffPendingTracker {
+  private readonly agent: DiscoveredAgentKind;
+  private readonly pendingToolIds = new Set<string>();
+  private readonly pendingSubagentIds = new Set<string>();
+  private readonly blocklist = new PathSourceBlocklist();
+  private claudeLineSeq = 0;
+
+  constructor(agent: DiscoveredAgentKind) {
+    this.agent = agent;
+  }
+
+  observePreCutoffLine(rawLine: string): void {
+    if (this.agent !== "codex" && this.agent !== "claude") return;
+    let record: Record<string, unknown> | undefined;
+    try {
+      record = asRecord(JSON.parse(rawLine));
+    } catch {
+      return;
+    }
+    if (!record) return;
+
+    if (this.agent === "codex") {
+      const payload = asRecord(record.payload);
+      if (!payload) return;
+      const payloadType = typeof payload.type === "string" ? payload.type : "";
+      if (record.type === "response_item") {
+        if (payloadType === "function_call" || payloadType === "custom_tool_call") {
+          if (typeof payload.call_id !== "string") return;
+          const name = typeof payload.name === "string" ? payload.name : "tool";
+          if (name === "spawn_agent" || name === "subagent") {
+            this.pendingSubagentIds.add(payload.call_id);
+          } else if (name !== "apply_patch") {
+            this.pendingToolIds.add(payload.call_id);
+          }
+        } else if (payloadType === "local_shell_call") {
+          const callId = pickNonEmptyString(payload.call_id, payload.id);
+          if (callId !== undefined) {
+            this.pendingToolIds.add(callId);
+          }
+        } else if (payloadType === "function_call_output" || payloadType === "custom_tool_call_output") {
+          if (typeof payload.call_id === "string") {
+            this.pendingToolIds.delete(payload.call_id);
+            this.pendingSubagentIds.delete(payload.call_id);
+          }
+        }
+      } else if (record.type === "event_msg") {
+        if (payloadType === "exec_command_begin") {
+          if (typeof payload.call_id === "string") {
+            this.pendingToolIds.add(payload.call_id);
+          }
+        } else if (payloadType === "exec_command_end") {
+          if (typeof payload.call_id === "string") {
+            this.pendingToolIds.delete(payload.call_id);
+          }
+        }
+      }
+      return;
+    }
+
+    // Claude
+    this.claudeLineSeq += 1;
+    if (record.isSidechain) return;
+    const message = asRecord(record.message);
+    if (!Array.isArray(message?.content)) return;
+    const baseId = typeof record.uuid === "string" ? record.uuid : `claude-${this.claudeLineSeq}`;
+
+    if (record.type === "assistant") {
+      let blockIdx = 0;
+      for (const block of message.content) {
+        blockIdx += 1;
+        const rec = asRecord(block);
+        if (rec?.type === "tool_use" && typeof rec.name === "string") {
+          const toolUseId = typeof rec.id === "string" ? rec.id : `${baseId}:tool:${blockIdx}`;
+          if (CLAUDE_SUBAGENT_TOOLS.has(rec.name)) {
+            this.pendingSubagentIds.add(toolUseId);
+          } else {
+            this.pendingToolIds.add(toolUseId);
+          }
+        }
+      }
+    } else if (record.type === "user") {
+      for (const block of message.content) {
+        const rec = asRecord(block);
+        if (rec?.type === "tool_result" && typeof rec.tool_use_id === "string") {
+          this.pendingToolIds.delete(rec.tool_use_id);
+          this.pendingSubagentIds.delete(rec.tool_use_id);
+        }
+      }
+    }
+  }
+
+  private sanitizePreCutoffToolEvent(
+    ev: RawToolCallEvent,
+    kind: "completed" | "error" | "call",
+  ): RawToolCallEvent | null {
+    // Preserve blocklist enforcement on the original pre-cutoff command before stripping it.
+    if (ev.command && this.blocklist.containsBlockedPathReference(ev.command)) {
+      return null;
+    }
+    // Keep pre-cutoff filePath in internal-only extraPaths so blocklist checks still see it,
+    // without exposing pre-cutoff path/command/summary text to guests.
+    const nextContext = ev.context ? { ...ev.context } : {};
+    if (ev.filePath !== undefined) {
+      const extraPaths = nextContext.extraPaths ? [...nextContext.extraPaths] : [];
+      if (!extraPaths.includes(ev.filePath)) {
+        extraPaths.push(ev.filePath);
+      }
+      nextContext.extraPaths = extraPaths;
+    }
+    const { command: _omitCommand, filePath: _omitFilePath, ...rest } = ev;
+    return {
+      ...rest,
+      summary: kind === "call" ? `${ev.toolName} call` : `${ev.toolName} (${kind})`,
+      context: nextContext,
+    };
+  }
+
+  private sanitizePreCutoffSubagentEvent(ev: RawSubagentEvent): RawSubagentEvent {
+    return {
+      ...ev,
+      title: "Subagent",
+    };
+  }
+
+  sanitizeLiveEvents(rawLine: string, events: readonly RawAgentEvent[]): RawAgentEvent[] {
+    if (
+      events.length === 0 ||
+      (this.pendingToolIds.size === 0 && this.pendingSubagentIds.size === 0)
+    ) {
+      return [...events];
+    }
+    let record: Record<string, unknown> | undefined;
+    try {
+      record = asRecord(JSON.parse(rawLine));
+    } catch {
+      return [...events];
+    }
+    if (!record) return [...events];
+
+    if (this.agent === "codex") {
+      const payload = asRecord(record.payload);
+      if (!payload) return [...events];
+      const payloadType = typeof payload.type === "string" ? payload.type : "";
+
+      if (
+        record.type === "response_item" &&
+        (payloadType === "function_call_output" || payloadType === "custom_tool_call_output")
+      ) {
+        const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+        if (callId !== undefined) {
+          if (this.pendingSubagentIds.has(callId)) {
+            this.pendingSubagentIds.delete(callId);
+            return events.map((ev) =>
+              ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
+            );
+          }
+          if (this.pendingToolIds.has(callId)) {
+            this.pendingToolIds.delete(callId);
+            const out: RawAgentEvent[] = [];
+            for (const ev of events) {
+              if (ev.kind === "tool_call") {
+                const clean = this.sanitizePreCutoffToolEvent(ev, "completed");
+                if (clean) out.push(clean);
+              } else {
+                out.push(ev);
+              }
+            }
+            return out;
+          }
+        }
+        return [...events];
+      }
+
+      if (record.type === "event_msg" && payloadType === "exec_command_end") {
+        const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+        if (callId !== undefined && this.pendingToolIds.has(callId)) {
+          this.pendingToolIds.delete(callId);
+          const out: RawAgentEvent[] = [];
+          for (const ev of events) {
+            if (ev.kind === "tool_call") {
+              const clean = this.sanitizePreCutoffToolEvent(ev, "completed");
+              if (clean) out.push(clean);
+            } else {
+              out.push(ev);
+            }
+          }
+          return out;
+        }
+        return [...events];
+      }
+
+      // Mirrored start for an already-pending pre-cutoff call_id must not republish pre-cutoff command text.
+      let mirroredCallId: string | undefined;
+      if (
+        record.type === "response_item" &&
+        (payloadType === "function_call" || payloadType === "custom_tool_call")
+      ) {
+        mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+      } else if (record.type === "response_item" && payloadType === "local_shell_call") {
+        mirroredCallId = pickNonEmptyString(payload.call_id, payload.id);
+      } else if (record.type === "event_msg" && payloadType === "exec_command_begin") {
+        mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+      }
+      if (mirroredCallId !== undefined && this.pendingToolIds.has(mirroredCallId)) {
+        const out: RawAgentEvent[] = [];
+        for (const ev of events) {
+          if (ev.kind === "tool_call") {
+            const clean = this.sanitizePreCutoffToolEvent(ev, "call");
+            if (clean) out.push(clean);
+          } else {
+            out.push(ev);
+          }
+        }
+        return out;
+      }
+
+      return [...events];
+    }
+
+    if (this.agent === "claude" && record.type === "user" && !record.isSidechain) {
+      const message = asRecord(record.message);
+      if (!Array.isArray(message?.content)) return [...events];
+      const toolSuffixes = new Map<string, "completed" | "error">();
+      const subagentSuffixes = new Set<string>();
+      let blockIdx = 0;
+      for (const block of message.content) {
+        blockIdx += 1;
+        const rec = asRecord(block);
+        if (rec?.type === "tool_result" && typeof rec.tool_use_id === "string") {
+          if (this.pendingSubagentIds.has(rec.tool_use_id)) {
+            this.pendingSubagentIds.delete(rec.tool_use_id);
+            subagentSuffixes.add(`:subdone:${blockIdx}`);
+          } else if (this.pendingToolIds.has(rec.tool_use_id)) {
+            this.pendingToolIds.delete(rec.tool_use_id);
+            toolSuffixes.set(`:res:${blockIdx}`, rec.is_error ? "error" : "completed");
+          }
+        }
+      }
+      if (toolSuffixes.size === 0 && subagentSuffixes.size === 0) {
+        return [...events];
+      }
+      const out: RawAgentEvent[] = [];
+      for (const ev of events) {
+        if (ev.kind === "tool_call") {
+          let matchedStatus: "completed" | "error" | undefined;
+          for (const [suffix, status] of toolSuffixes) {
+            if (ev.id.endsWith(suffix)) {
+              matchedStatus = status;
+              break;
+            }
+          }
+          if (matchedStatus) {
+            const clean = this.sanitizePreCutoffToolEvent(ev, matchedStatus);
+            if (clean) out.push(clean);
+            continue;
+          }
+        } else if (ev.kind === "subagent_event") {
+          let matched = false;
+          for (const suffix of subagentSuffixes) {
+            if (ev.id.endsWith(suffix)) {
+              matched = true;
+              break;
+            }
+          }
+          if (matched) {
+            out.push(this.sanitizePreCutoffSubagentEvent(ev));
+            continue;
+          }
+        }
+        out.push(ev);
+      }
+      return out;
+    }
+
+    return [...events];
+  }
+}
+
 function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAgentEvent[] {
   if (agent === "claude") {
     const parser = new ClaudeSessionParser();
@@ -567,6 +877,7 @@ export class PeekfeedLauncherServer {
   private readonly bootstrapTtlMs: number;
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
+  private readonly maxPrimeBytes: number;
 
   private server?: Server;
   private boundPort = 0;
@@ -623,6 +934,7 @@ export class PeekfeedLauncherServer {
     this.bootstrapTtlMs = options.bootstrapTtlMs ?? BOOTSTRAP_TTL_MS;
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
+    this.maxPrimeBytes = options.maxPrimeBytes ?? MAX_PRIME_BYTES;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
 
@@ -1216,6 +1528,7 @@ export class PeekfeedLauncherServer {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
         const recordParser = createRecordParser(discovered.agent);
+        let preCutoffTracker: PreCutoffPendingTracker | undefined;
         try {
           if (shareAll && boundPreview) {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
@@ -1250,21 +1563,38 @@ export class PeekfeedLauncherServer {
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
             }
           } else if (verifiedInfo.size > 0) {
-            // Prime parser state (session_meta, turn_context, pending calls/subagents, seq counters)
-            // without emitting pre-cutoff events or tripping drift on pre-cutoff history.
-            const primeBytes =
-              verifiedInfo.size <= this.maxPreviewBytes
-                ? verifiedInfo.size
-                : Math.min(verifiedInfo.size, 64 * 1024);
-            const { raw, bytesRead } = readBoundedFromOpenFd(openFd, primeBytes);
-            const lines = raw.split(/\r?\n/);
-            if (bytesRead < verifiedInfo.size) {
-              lines.pop();
-            }
-            for (const rawLine of lines) {
-              const trimmed = rawLine.trim();
-              if (!trimmed) continue;
-              recordParser(trimmed);
+            // Stream complete records through the verified snapshot cutoff to prime parser state
+            // (session_meta, turn_context, pending calls/subagents, seq counters) without buffering
+            // the full file in memory. Exceeding maxPrimeBytes or failing to reach the verified
+            // cutoff fails closed (pauses publication) rather than starting with stale context.
+            if (verifiedInfo.size > this.maxPrimeBytes) {
+              prepared.paused = true;
+              prepared.pauseReason = "workspace_drift";
+            } else {
+              preCutoffTracker = new PreCutoffPendingTracker(discovered.agent);
+              try {
+                const primed = streamCompleteJsonlLinesFromFd(
+                  openFd,
+                  (trimmed) => {
+                    recordParser(trimmed);
+                    preCutoffTracker!.observePreCutoffLine(trimmed);
+                  },
+                  {
+                    maxBytes: verifiedInfo.size,
+                    chunkSize: 64 * 1024,
+                    maxLineBytes: MAX_PRIME_LINE_BYTES,
+                  },
+                );
+                if (primed.eofEarly) {
+                  prepared.paused = true;
+                  prepared.pauseReason = "source_lost";
+                } else {
+                  initialOffset = primed.consumedOffset;
+                }
+              } catch {
+                prepared.paused = true;
+                prepared.pauseReason = "workspace_drift";
+              }
             }
           }
         } finally {
@@ -1293,7 +1623,10 @@ export class PeekfeedLauncherServer {
                 tailer.stop();
                 return;
               }
-              for (const ev of recordEvents) {
+              const eventsToIngest = preCutoffTracker
+                ? preCutoffTracker.sanitizeLiveEvents(line, recordEvents)
+                : recordEvents;
+              for (const ev of eventsToIngest) {
                 if (prepared.paused) break;
                 session.ingest(ev);
               }

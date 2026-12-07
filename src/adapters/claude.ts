@@ -1,8 +1,12 @@
-import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  SourceLostError,
+  streamCompleteJsonlLinesFromFd,
+} from "./jsonl-tailer.ts";
 
 export interface ClaudeAdapterOptions {
   /**
@@ -629,31 +633,44 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     this.lastHistoryState = undefined;
+    const pathStat = lstatSync(session.sourceLocation);
+    if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+      throw new SourceLostError(`Session source is a symlink or non-file: ${session.sourceLocation}`);
+    }
     const fd = openSync(
       session.sourceLocation,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
     );
+    const parser = new ClaudeSessionParser();
+    const events: RawAgentEvent[] = [];
     let dev: number;
     let ino: number;
-    let bytesRead = 0;
-    let raw: string;
+    let consumedOffset = 0;
     try {
       const st = fstatSync(fd);
-      if (!st.isFile()) {
-        throw new Error(`Session source is not a regular file: ${session.sourceLocation}`);
+      if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
+        throw new SourceLostError(`Session source identity changed during open: ${session.sourceLocation}`);
+      }
+      if (st.nlink === 0) {
+        throw new SourceLostError(`Session source has been unlinked: ${session.sourceLocation}`);
+      }
+      if (session.pinnedDev !== undefined && st.dev !== session.pinnedDev) {
+        throw new SourceLostError("Source file device does not match pin");
+      }
+      if (session.pinnedIno !== undefined && st.ino !== session.pinnedIno) {
+        throw new SourceLostError("Source file inode does not match pin");
       }
       dev = st.dev;
       ino = st.ino;
-      const chunks: Buffer[] = [];
-      const chunkSize = 64 * 1024;
-      while (true) {
-        const buf = Buffer.alloc(chunkSize);
-        const n = readSync(fd, buf, 0, chunkSize, bytesRead);
-        if (n <= 0) break;
-        chunks.push(n === chunkSize ? buf : buf.subarray(0, n));
-        bytesRead += n;
-      }
-      raw = Buffer.concat(chunks, bytesRead).toString("utf8");
+      const targetSize = st.size;
+      const result = streamCompleteJsonlLinesFromFd(
+        fd,
+        (trimmed) => {
+          events.push(...parser.parseLine(trimmed));
+        },
+        { maxBytes: targetSize },
+      );
+      consumedOffset = result.consumedOffset;
     } finally {
       try {
         closeSync(fd);
@@ -662,18 +679,9 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       }
     }
 
-    const parser = new ClaudeSessionParser();
-    const events: RawAgentEvent[] = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
-      }
-      events.push(...parser.parseLine(trimmed));
-    }
     this.lastHistoryState = {
       sourceLocation: session.sourceLocation,
-      offset: bytesRead,
+      offset: consumedOffset,
       dev,
       ino,
       parser,
@@ -686,12 +694,27 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    const handoff =
+    let handoff: typeof this.lastHistoryState;
+    if (
       session.startOffset === undefined &&
       this.lastHistoryState?.sourceLocation === session.sourceLocation
-        ? this.lastHistoryState
-        : undefined;
-    if (handoff) {
+    ) {
+      const candidate = this.lastHistoryState;
+      const pinMatches =
+        (session.pinnedDev === undefined || session.pinnedDev === candidate.dev) &&
+        (session.pinnedIno === undefined || session.pinnedIno === candidate.ino);
+      let currentFileMatches = false;
+      if (pinMatches) {
+        try {
+          const st = lstatSync(session.sourceLocation);
+          currentFileMatches = st.isFile() && st.dev === candidate.dev && st.ino === candidate.ino;
+        } catch {
+          currentFileMatches = false;
+        }
+      }
+      if (pinMatches && currentFileMatches) {
+        handoff = candidate;
+      }
       this.lastHistoryState = undefined;
     }
     const parser = handoff?.parser ?? new ClaudeSessionParser();

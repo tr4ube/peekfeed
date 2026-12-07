@@ -1,8 +1,12 @@
-import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import {
+  JsonlFileTailer,
+  SourceLostError,
+  streamCompleteJsonlLinesFromFd,
+} from "./jsonl-tailer.ts";
 
 const VALID_KINDS = new Set([
   "goal_update",
@@ -75,31 +79,48 @@ export class GenericJsonlAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     this.lastHistoryState = undefined;
+    const pathStat = lstatSync(session.sourceLocation);
+    if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+      throw new SourceLostError(`Session source is a symlink or non-file: ${session.sourceLocation}`);
+    }
     const fd = openSync(
       session.sourceLocation,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
     );
+    const events: RawAgentEvent[] = [];
+    let seq = 0;
     let dev: number;
     let ino: number;
-    let bytesRead = 0;
-    let raw: string;
+    let consumedOffset = 0;
     try {
       const st = fstatSync(fd);
-      if (!st.isFile()) {
-        throw new Error(`Session source is not a regular file: ${session.sourceLocation}`);
+      if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
+        throw new SourceLostError(`Session source identity changed during open: ${session.sourceLocation}`);
+      }
+      if (st.nlink === 0) {
+        throw new SourceLostError(`Session source has been unlinked: ${session.sourceLocation}`);
+      }
+      if (session.pinnedDev !== undefined && st.dev !== session.pinnedDev) {
+        throw new SourceLostError("Source file device does not match pin");
+      }
+      if (session.pinnedIno !== undefined && st.ino !== session.pinnedIno) {
+        throw new SourceLostError("Source file inode does not match pin");
       }
       dev = st.dev;
       ino = st.ino;
-      const chunks: Buffer[] = [];
-      const chunkSize = 64 * 1024;
-      while (true) {
-        const buf = Buffer.alloc(chunkSize);
-        const n = readSync(fd, buf, 0, chunkSize, bytesRead);
-        if (n <= 0) break;
-        chunks.push(n === chunkSize ? buf : buf.subarray(0, n));
-        bytesRead += n;
-      }
-      raw = Buffer.concat(chunks, bytesRead).toString("utf8");
+      const targetSize = st.size;
+      const result = streamCompleteJsonlLinesFromFd(
+        fd,
+        (trimmed) => {
+          seq += 1;
+          const ev = parseGenericEventLine(trimmed, seq);
+          if (ev) {
+            events.push(ev);
+          }
+        },
+        { maxBytes: targetSize },
+      );
+      consumedOffset = result.consumedOffset;
     } finally {
       try {
         closeSync(fd);
@@ -108,22 +129,9 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       }
     }
 
-    const events: RawAgentEvent[] = [];
-    let seq = 0;
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
-      }
-      seq += 1;
-      const ev = parseGenericEventLine(trimmed, seq);
-      if (ev) {
-        events.push(ev);
-      }
-    }
     this.lastHistoryState = {
       sourceLocation: session.sourceLocation,
-      offset: bytesRead,
+      offset: consumedOffset,
       dev,
       ino,
       seq,
@@ -136,12 +144,27 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    const handoff =
+    let handoff: typeof this.lastHistoryState;
+    if (
       session.startOffset === undefined &&
       this.lastHistoryState?.sourceLocation === session.sourceLocation
-        ? this.lastHistoryState
-        : undefined;
-    if (handoff) {
+    ) {
+      const candidate = this.lastHistoryState;
+      const pinMatches =
+        (session.pinnedDev === undefined || session.pinnedDev === candidate.dev) &&
+        (session.pinnedIno === undefined || session.pinnedIno === candidate.ino);
+      let currentFileMatches = false;
+      if (pinMatches) {
+        try {
+          const st = lstatSync(session.sourceLocation);
+          currentFileMatches = st.isFile() && st.dev === candidate.dev && st.ino === candidate.ino;
+        } catch {
+          currentFileMatches = false;
+        }
+      }
+      if (pinMatches && currentFileMatches) {
+        handoff = candidate;
+      }
       this.lastHistoryState = undefined;
     }
     let seq = handoff?.seq ?? 0;
