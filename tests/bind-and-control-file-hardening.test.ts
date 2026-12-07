@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -25,6 +26,7 @@ import {
   ensurePrivateDirNoSymlink,
   readLauncherControlFile,
   removeLauncherControlFile,
+  verifyWindowsPrivateAcl,
   writeLauncherControlFile,
   type ControlFileFsDeps,
   type LauncherControlRecord,
@@ -526,24 +528,53 @@ describe("control-file.ts hardening", () => {
   describe("Windows (win32) ACL enforcement", () => {
     const syntheticAccount = "SYNTHHOST\\alice";
     const syntheticSid = "S-1-5-21-1000-2000-3000-1001";
+    const otherSid = "S-1-5-21-1000-2000-3000-500";
+    let savedSystemRoot: string | undefined;
+    let savedSystemRootUpper: string | undefined;
+    let savedWindir: string | undefined;
+    let savedWindirLower: string | undefined;
+
+    beforeEach(() => {
+      savedSystemRoot = process.env.SystemRoot;
+      savedSystemRootUpper = process.env.SYSTEMROOT;
+      savedWindir = process.env.WINDIR;
+      savedWindirLower = process.env.windir;
+      process.env.SystemRoot = "C:\\Windows";
+      delete process.env.SYSTEMROOT;
+      delete process.env.WINDIR;
+      delete process.env.windir;
+    });
+
+    afterEach(() => {
+      if (savedSystemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = savedSystemRoot;
+      if (savedSystemRootUpper === undefined) delete process.env.SYSTEMROOT;
+      else process.env.SYSTEMROOT = savedSystemRootUpper;
+      if (savedWindir === undefined) delete process.env.WINDIR;
+      else process.env.WINDIR = savedWindir;
+      if (savedWindirLower === undefined) delete process.env.windir;
+      else process.env.windir = savedWindirLower;
+    });
 
     const createMockWindowsExecFile = (options: {
       whoamiOutput?: string;
       whoamiError?: Error;
       icaclsGrantError?: Error;
       icaclsQueryOutput?: (targetPath: string, isDir: boolean) => string;
-      calls?: Array<{ file: string; args: string[] }>;
+      ownerSidOutput?: (targetPath: string, isDir: boolean) => string;
+      ownerSidError?: Error | ((targetPath: string) => Error | undefined);
+      calls?: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }>;
     } = {}): typeof execFileSync => {
       const granted = new Map<string, boolean>();
-      return ((file: string, args: readonly string[] = []) => {
+      return ((file: string, args: readonly string[] = [], execOpts?: { env?: NodeJS.ProcessEnv }) => {
         const argList = [...args];
-        options.calls?.push({ file, args: argList });
+        options.calls?.push({ file, args: argList, env: execOpts?.env });
         const lowerFile = file.toLowerCase();
-        if (lowerFile.endsWith("whoami") || lowerFile.endsWith("whoami.exe")) {
+        if (lowerFile === "c:\\windows\\system32\\whoami.exe") {
           if (options.whoamiError) throw options.whoamiError;
           return options.whoamiOutput ?? `"${syntheticAccount}","${syntheticSid}"\r\n`;
         }
-        if (lowerFile.endsWith("icacls") || lowerFile.endsWith("icacls.exe")) {
+        if (lowerFile === "c:\\windows\\system32\\icacls.exe") {
           const targetPath = argList[0] ?? "";
           if (argList.includes("/inheritance:r")) {
             if (options.icaclsGrantError) throw options.icaclsGrantError;
@@ -557,6 +588,22 @@ describe("control-file.ts hardening", () => {
           }
           const perms = isDir ? "(OI)(CI)(F)" : "(F)";
           return `${targetPath} ${syntheticAccount}:${perms}\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
+        }
+        if (lowerFile === "c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe") {
+          const targetPath = execOpts?.env?.PEEKFEED_ACL_PATH ?? "";
+          if (!targetPath) {
+            throw new Error("Missing PEEKFEED_ACL_PATH env var for owner SID check");
+          }
+          if (options.ownerSidError) {
+            const err =
+              typeof options.ownerSidError === "function" ? options.ownerSidError(targetPath) : options.ownerSidError;
+            if (err) throw err;
+          }
+          const isDir = granted.get(targetPath) ?? false;
+          if (options.ownerSidOutput) {
+            return options.ownerSidOutput(targetPath, isDir);
+          }
+          return `${syntheticSid}\r\n`;
         }
         throw new Error(`Unexpected Windows tool invocation: ${file}`);
       }) as typeof execFileSync;
@@ -816,6 +863,252 @@ describe("control-file.ts hardening", () => {
       expect(secretWrittenAfterSwap).toBe(false);
       expect(readdirSync(victimDir)).toEqual([]);
       expect(readdirSync(movedDir)).toEqual([]);
+    });
+
+    test("win32 rejects mismatched owner SID even when icacls DACL contains only the current user", () => {
+      const ctlDir = join(root, "win-owner-mismatch");
+      mkdirSync(ctlDir, { mode: 0o700 });
+      const ctlPath = join(ctlDir, "launcher.json");
+      const record = makeRecord({ controlSecret: "o".repeat(48) });
+      writeFileSync(ctlPath, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+
+      const calls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const dirOwnedByOtherExec = createMockWindowsExecFile({
+        calls,
+        icaclsQueryOutput: (targetPath) => {
+          const perms = targetPath === ctlDir ? "(OI)(CI)(F)" : "(F)";
+          return `${targetPath} ${syntheticAccount}:${perms}\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
+        },
+        ownerSidOutput: () => `${otherSid}\r\n`,
+      });
+
+      // 1. Direct verifyWindowsPrivateAcl rejects both directory and file when owner SID mismatches.
+      expect(() => verifyWindowsPrivateAcl(ctlDir, { isDirectory: true }, dirOwnedByOtherExec)).toThrow(
+        /non-current windows sid/i,
+      );
+      expect(() => verifyWindowsPrivateAcl(ctlPath, { isDirectory: false }, dirOwnedByOtherExec)).toThrow(
+        /non-current windows sid/i,
+      );
+
+      // Confirm icacls DACL query ran AND powershell received target path via PEEKFEED_ACL_PATH env var.
+      const psCall = calls.find((c) => c.file.toLowerCase().endsWith("powershell.exe"));
+      expect(psCall).toBeDefined();
+      expect(psCall!.args.slice(0, 3)).toEqual(["-NoProfile", "-NonInteractive", "-Command"]);
+      expect(psCall!.args[3]).toContain("ReparsePoint");
+      expect(psCall!.env?.PEEKFEED_ACL_PATH).toBe(ctlDir);
+
+      // 2. ensurePrivateDirNoSymlink rejects directory owned by another SID.
+      expect(() =>
+        ensurePrivateDirNoSymlink(ctlDir, { platform: "win32", execFileSync: dirOwnedByOtherExec }),
+      ).toThrow(/non-current windows sid/i);
+
+      // 3. writeLauncherControlFile rejects directory owned by another SID before opening staging or writing secrets.
+      let stagingOpened = false;
+      let secretWritten = false;
+      expect(() =>
+        writeLauncherControlFile(join(ctlDir, "other.json"), record, {
+          platform: "win32",
+          execFileSync: dirOwnedByOtherExec,
+          openSync: ((p, flags, mode) => {
+            stagingOpened = true;
+            return openSync(p, flags, mode);
+          }) as typeof openSync,
+          writeFileSync: ((fd, data, opts) => {
+            secretWritten = true;
+            return writeFileSync(fd, data, opts);
+          }) as typeof writeFileSync,
+        }),
+      ).toThrow(/non-current windows sid/i);
+      expect(stagingOpened).toBe(false);
+      expect(secretWritten).toBe(false);
+
+      // 4. writeLauncherControlFile also rejects when dir owner matches but staging file owner mismatches.
+      const fileOwnedByOtherExec = createMockWindowsExecFile({
+        icaclsQueryOutput: (targetPath) => {
+          const perms = targetPath === ctlDir ? "(OI)(CI)(F)" : "(F)";
+          return `${targetPath} ${syntheticAccount}:${perms}\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
+        },
+        ownerSidOutput: (targetPath) => (targetPath === ctlDir ? `${syntheticSid}\r\n` : `${otherSid}\r\n`),
+      });
+      let secretWrittenOnFileMismatch = false;
+      expect(() =>
+        writeLauncherControlFile(join(ctlDir, "new-launcher.json"), record, {
+          platform: "win32",
+          execFileSync: fileOwnedByOtherExec,
+          writeFileSync: ((fd, data, opts) => {
+            secretWrittenOnFileMismatch = true;
+            return writeFileSync(fd, data, opts);
+          }) as typeof writeFileSync,
+        }),
+      ).toThrow(/non-current windows sid/i);
+      expect(secretWrittenOnFileMismatch).toBe(false);
+
+      // 5. readLauncherControlFile returns undefined (fails closed) when dir OR file owner SID mismatches.
+      expect(readLauncherControlFile(ctlPath, { platform: "win32", execFileSync: dirOwnedByOtherExec })).toBeUndefined();
+      expect(readLauncherControlFile(ctlPath, { platform: "win32", execFileSync: fileOwnedByOtherExec })).toBeUndefined();
+
+      // 6. ReparsePoint/error exit or malformed owner SID output also fail closed.
+      const reparseErrExec = createMockWindowsExecFile({
+        icaclsQueryOutput: (targetPath) =>
+          `${targetPath} ${syntheticAccount}:(OI)(CI)(F)\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`,
+        ownerSidError: new Error("powershell exited with status 2"),
+      });
+      expect(() => verifyWindowsPrivateAcl(ctlDir, { isDirectory: true }, reparseErrExec)).toThrow(
+        /failed to verify windows owner sid/i,
+      );
+
+      const malformedOwnerExec = createMockWindowsExecFile({
+        icaclsQueryOutput: (targetPath) =>
+          `${targetPath} ${syntheticAccount}:(OI)(CI)(F)\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`,
+        ownerSidOutput: () => "not-a-valid-sid\r\n",
+      });
+      expect(() => verifyWindowsPrivateAcl(ctlDir, { isDirectory: true }, malformedOwnerExec)).toThrow(
+        /unexpected owner sid output/i,
+      );
+
+      // 7. Case-insensitive matching SID succeeds when DACL is valid.
+      const lowercaseMatchExec = createMockWindowsExecFile({
+        icaclsQueryOutput: (targetPath) =>
+          `${targetPath} ${syntheticAccount}:(OI)(CI)(F)\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`,
+        ownerSidOutput: () => `${syntheticSid.toLowerCase()}\r\n`,
+      });
+      expect(() => verifyWindowsPrivateAcl(ctlDir, { isDirectory: true }, lowercaseMatchExec)).not.toThrow();
+    });
+
+    test("win32 reclamation aborts without unlinking existing control file when destination ACL verification fails", () => {
+      const ctlDir = join(root, "win-reclaim-acl-fail");
+      mkdirSync(ctlDir, { mode: 0o700 });
+      const ctlPath = join(ctlDir, "launcher.json");
+
+      // Seed an existing live launcher's control file (distinct live PID so clobbering it would be a live takeover).
+      const liveOtherPid = process.ppid > 0 && process.ppid !== process.pid ? process.ppid : 1;
+      const existingRecord = makeRecord({
+        pid: liveOtherPid,
+        port: 43255,
+        localUrl: "http://127.0.0.1:43255",
+        controlSecret: "e".repeat(48),
+      });
+      const existingRaw = `${JSON.stringify(existingRecord)}\n`;
+      writeFileSync(ctlPath, existingRaw, { mode: 0o600 });
+      const beforeStat = lstatSync(ctlPath);
+
+      // Case A: verifyWindowsPrivateAcl fails ONLY for the existing destination ctlPath (dir & staging pass).
+      const replacementRecord = makeRecord({
+        port: 43256,
+        localUrl: "http://127.0.0.1:43256",
+        controlSecret: "n".repeat(48),
+      });
+      expect(() =>
+        writeLauncherControlFile(ctlPath, replacementRecord, {
+          platform: "win32",
+          enforceWindowsPrivateAcl: () => {
+            // Dir and staging file enforcement succeed.
+          },
+          verifyWindowsPrivateAcl: (targetPath) => {
+            if (targetPath === ctlPath) {
+              throw new Error(`Simulated destination ACL verification failure: ${targetPath}`);
+            }
+          },
+        }),
+      ).toThrow(/simulated destination acl verification failure/i);
+
+      // Existing destination file MUST survive with the exact same inode and byte-for-byte contents,
+      // and no staging or reclaim-lock artifacts may remain.
+      expect(existsSync(ctlPath)).toBe(true);
+      const afterStatA = lstatSync(ctlPath);
+      expect(afterStatA.dev).toBe(beforeStat.dev);
+      expect(afterStatA.ino).toBe(beforeStat.ino);
+      expect(readFileSync(ctlPath, "utf8")).toBe(existingRaw);
+      expect(readdirSync(ctlDir)).toEqual(["launcher.json"]);
+
+      // Case B: Full execFileSync path where dir & staging pass DACL + owner SID,
+      // but existing ctlPath fails owner SID verification during reclamation.
+      const destOwnerFailExec = createMockWindowsExecFile({
+        ownerSidOutput: (targetPath) => (targetPath === ctlPath ? `${otherSid}\r\n` : `${syntheticSid}\r\n`),
+      });
+      expect(() =>
+        writeLauncherControlFile(ctlPath, replacementRecord, {
+          platform: "win32",
+          execFileSync: destOwnerFailExec,
+        }),
+      ).toThrow(/non-current windows sid/i);
+
+      const afterStatB = lstatSync(ctlPath);
+      expect(afterStatB.dev).toBe(beforeStat.dev);
+      expect(afterStatB.ino).toBe(beforeStat.ino);
+      expect(readFileSync(ctlPath, "utf8")).toBe(existingRaw);
+      expect(readdirSync(ctlDir)).toEqual(["launcher.json"]);
+    });
+
+    test("win32 fails closed when SystemRoot and WINDIR are unset, relative, or contain traversal without invoking bare PATH tools", () => {
+      const ctlDir = join(root, "win-bad-systemroot");
+      mkdirSync(ctlDir, { mode: 0o700 });
+      const ctlPath = join(ctlDir, "launcher.json");
+      const record = makeRecord({ controlSecret: "p".repeat(48) });
+
+      const invalidEnvCases: Array<{
+        label: string;
+        SystemRoot?: string;
+        WINDIR?: string;
+      }> = [
+        { label: "both unset" },
+        { label: "empty strings", SystemRoot: "", WINDIR: "" },
+        { label: "relative SystemRoot", SystemRoot: "Windows" },
+        { label: "relative WINDIR", WINDIR: "Windows" },
+        { label: "drive-relative SystemRoot", SystemRoot: "C:Windows" },
+        { label: "UNC SystemRoot", SystemRoot: "\\\\attacker\\share\\Windows" },
+        { label: "dot-dot traversal in SystemRoot", SystemRoot: "C:\\Windows\\..\\Evil" },
+        { label: "dot-dot traversal in WINDIR", WINDIR: "C:\\Windows\\..\\Evil" },
+        { label: "bare drive root", SystemRoot: "C:\\" },
+        { label: "invalid SystemRoot does not fall back to valid WINDIR", SystemRoot: "Windows", WINDIR: "C:\\Windows" },
+      ];
+
+      for (const tc of invalidEnvCases) {
+        delete process.env.SystemRoot;
+        delete process.env.SYSTEMROOT;
+        delete process.env.WINDIR;
+        delete process.env.windir;
+        if (tc.SystemRoot !== undefined) process.env.SystemRoot = tc.SystemRoot;
+        if (tc.WINDIR !== undefined) process.env.WINDIR = tc.WINDIR;
+
+        const invokedTools: string[] = [];
+        const spyExec = ((file: string) => {
+          invokedTools.push(file);
+          throw new Error(`execFileSync should never be called for invalid SystemRoot (${tc.label}): ${file}`);
+        }) as typeof execFileSync;
+
+        expect(() => verifyWindowsPrivateAcl(ctlDir, { isDirectory: true }, spyExec)).toThrow(
+          /cannot resolve trusted windows system tool/i,
+        );
+        expect(() => ensurePrivateDirNoSymlink(ctlDir, { platform: "win32", execFileSync: spyExec })).toThrow(
+          /cannot resolve trusted windows system tool/i,
+        );
+        expect(() =>
+          writeLauncherControlFile(ctlPath, record, { platform: "win32", execFileSync: spyExec }),
+        ).toThrow(/cannot resolve trusted windows system tool/i);
+        expect(readLauncherControlFile(ctlPath, { platform: "win32", execFileSync: spyExec })).toBeUndefined();
+
+        // Crucial: execFileSync must NEVER have been invoked with bare "whoami", "icacls", or "powershell.exe".
+        expect(invokedTools).toEqual([]);
+      }
+
+      // Valid WINDIR when SystemRoot is unset resolves trusted absolute System32 paths for all three tools.
+      delete process.env.SystemRoot;
+      delete process.env.SYSTEMROOT;
+      delete process.env.windir;
+      process.env.WINDIR = "C:/Windows/";
+      const validCalls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const mockExec = createMockWindowsExecFile({
+        calls: validCalls,
+        icaclsQueryOutput: (targetPath) =>
+          `${targetPath} ${syntheticAccount}:(OI)(CI)(F)\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`,
+      });
+      expect(() => verifyWindowsPrivateAcl(ctlDir, { isDirectory: true }, mockExec)).not.toThrow();
+      expect(validCalls.map((c) => c.file)).toEqual([
+        "C:\\Windows\\System32\\whoami.exe",
+        "C:\\Windows\\System32\\icacls.exe",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      ]);
     });
   });
 });

@@ -65,8 +65,23 @@ function assertNoSymlinkAncestors(dirPath: string, lstatFn: typeof lstatSync = l
   }
 }
 
-const WINDOWS_SID_RE = /^S-\d+-\d+(?:-\d+)+$/;
+const WINDOWS_SID_RE = /^S-\d+-\d+(?:-\d+)+$/i;
 const WINDOWS_CSV_PAIR_RE = /^"((?:[^"]|"")*)","((?:[^"]|"")*)"$/;
+const WINDOWS_OWNER_SID_ENV_VAR = "PEEKFEED_ACL_PATH";
+const WINDOWS_OWNER_SID_PS_SCRIPT = [
+  "$ErrorActionPreference = 'Stop';",
+  `$item = Get-Item -LiteralPath $env:${WINDOWS_OWNER_SID_ENV_VAR} -Force;`,
+  "if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 2 };",
+  "$item.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier]).Value",
+].join(" ");
+
+const WINDOWS_SYSTEM_TOOL_REL_PATHS = {
+  icacls: "System32\\icacls.exe",
+  whoami: "System32\\whoami.exe",
+  powershell: "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+} as const;
+
+type WindowsSystemTool = keyof typeof WINDOWS_SYSTEM_TOOL_REL_PATHS;
 
 export interface WindowsPrivateAclOptions {
   /** True for a directory (`(OI)(CI)F`), false for a single file (`F`). */
@@ -78,18 +93,39 @@ interface WindowsCurrentUser {
   sid: string;
 }
 
-function windowsSystemToolPath(tool: "icacls" | "whoami"): string {
-  const systemRoot = process.env.SystemRoot || process.env.WINDIR;
-  if (systemRoot && /^[A-Za-z]:[\\/]/.test(systemRoot)) {
-    return `${systemRoot.replace(/[\\/]+$/, "")}\\System32\\${tool}.exe`;
+function parseTrustedWindowsSystemRoot(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || /[\r\n]/.test(trimmed)) return undefined;
+  if (!/^[A-Za-z]:[\\/]/.test(trimmed)) return undefined;
+  const drive = trimmed.slice(0, 2);
+  const rest = trimmed.slice(2);
+  const segments = rest.split(/[\\/]+/).filter((seg) => seg.length > 0);
+  if (segments.length === 0) return undefined;
+  if (segments.some((seg) => seg === "." || seg === "..")) return undefined;
+  return `${drive}\\${segments.join("\\")}`;
+}
+
+function windowsSystemToolPath(tool: WindowsSystemTool, env: NodeJS.ProcessEnv = process.env): string {
+  const rawRoot =
+    env.SystemRoot?.trim() ||
+    env.SYSTEMROOT?.trim() ||
+    env.WINDIR?.trim() ||
+    env.windir?.trim();
+  const trustedRoot = parseTrustedWindowsSystemRoot(rawRoot);
+  if (!trustedRoot) {
+    throw new Error(
+      `Cannot resolve trusted Windows system tool "${tool}": SystemRoot/WINDIR must be an absolute Windows drive path without traversal segments`,
+    );
   }
-  return tool;
+  return `${trustedRoot}\\${WINDOWS_SYSTEM_TOOL_REL_PATHS[tool]}`;
 }
 
 function resolveWindowsCurrentUser(execFile: typeof execFileSync = execFileSync): WindowsCurrentUser {
+  const whoamiPath = windowsSystemToolPath("whoami");
   let raw: string | Buffer;
   try {
-    raw = execFile(windowsSystemToolPath("whoami"), ["/user", "/fo", "csv", "/nh"], {
+    raw = execFile(whoamiPath, ["/user", "/fo", "csv", "/nh"], {
       encoding: "utf8",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -163,6 +199,49 @@ function parseIcaclsOutput(output: string, targetPath: string): Array<{ principa
   return entries;
 }
 
+function verifyWindowsOwnerSid(
+  targetPath: string,
+  user: WindowsCurrentUser,
+  execFile: typeof execFileSync = execFileSync,
+): void {
+  const powershellPath = windowsSystemToolPath("powershell");
+  let raw: string | Buffer;
+  try {
+    raw = execFile(
+      powershellPath,
+      ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_OWNER_SID_PS_SCRIPT],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          [WINDOWS_OWNER_SID_ENV_VAR]: targetPath,
+        },
+      },
+    );
+  } catch (err) {
+    throw new Error(
+      `Failed to verify Windows owner SID on ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const lines = String(raw)
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length !== 1 || !WINDOWS_SID_RE.test(lines[0]!)) {
+    throw new Error(`Failed to verify Windows owner SID on ${targetPath}: unexpected owner SID output`);
+  }
+  const ownerSid = lines[0]!;
+  if (ownerSid.toLowerCase() !== user.sid.toLowerCase()) {
+    throw new Error(
+      `Refusing control path owned by non-current Windows SID "${ownerSid}" (expected "${user.sid}"): ${targetPath}`,
+    );
+  }
+}
+
 function verifyWindowsPrivateAclDefault(
   targetPath: string,
   options: WindowsPrivateAclOptions,
@@ -173,9 +252,10 @@ function verifyWindowsPrivateAclDefault(
     throw new Error("Invalid Windows control path for ACL verification");
   }
   const user = resolvedUser ?? resolveWindowsCurrentUser(execFile);
+  const icaclsPath = windowsSystemToolPath("icacls");
   let output: string | Buffer;
   try {
-    output = execFile(windowsSystemToolPath("icacls"), [targetPath, "/L"], {
+    output = execFile(icaclsPath, [targetPath, "/L"], {
       encoding: "utf8",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -216,6 +296,16 @@ function verifyWindowsPrivateAclDefault(
   if (!hasRequiredGrant) {
     throw new Error(`Control path Windows ACL missing required current-user full-control grant: ${targetPath}`);
   }
+
+  verifyWindowsOwnerSid(targetPath, user, execFile);
+}
+
+export function verifyWindowsPrivateAcl(
+  targetPath: string,
+  options: WindowsPrivateAclOptions,
+  execFile: typeof execFileSync = execFileSync,
+): void {
+  verifyWindowsPrivateAclDefault(targetPath, options, execFile);
 }
 
 function enforceWindowsPrivateAclDefault(
@@ -227,9 +317,10 @@ function enforceWindowsPrivateAclDefault(
     throw new Error("Invalid Windows control path for ACL enforcement");
   }
   const user = resolveWindowsCurrentUser(execFile);
+  const icaclsPath = windowsSystemToolPath("icacls");
   const grantSpec = options.isDirectory ? `*${user.sid}:(OI)(CI)F` : `*${user.sid}:F`;
   try {
-    execFile(windowsSystemToolPath("icacls"), [targetPath, "/L", "/inheritance:r", "/grant:r", grantSpec], {
+    execFile(icaclsPath, [targetPath, "/L", "/inheritance:r", "/grant:r", grantSpec], {
       encoding: "utf8",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -463,13 +554,18 @@ function inspectExistingFile(
   }
   let fd: number | undefined;
   try {
-    fd = fsOpen(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    try {
+      fd = fsOpen(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+      throw err;
+    }
     const fdStat = fsFstat(fd);
     if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
-      throw new Error("Control file changed during inspection");
+      throw new Error(`Control file changed during inspection: ${filePath}`);
     }
     if (platform !== "win32" && uid !== undefined && fdStat.uid !== uid) {
-      throw new Error("Control file owner mismatch");
+      throw new Error(`Control file owner mismatch: ${filePath}`);
     }
     if (platform === "win32") {
       winVerifyAcl(filePath, { isDirectory: false });
@@ -480,16 +576,19 @@ function inspectExistingFile(
         postAclStat.dev !== fdStat.dev ||
         postAclStat.ino !== fdStat.ino
       ) {
-        throw new Error("Control file changed during ACL verification");
+        throw new Error(`Control file changed during ACL verification: ${filePath}`);
       }
     } else if ((fdStat.mode & 0o777) !== 0o600) {
-      return { stat: fdStat };
+      throw new Error(`Refusing control file without mode 0600: ${filePath}`);
     }
     const raw = readFileSync(fd, "utf8");
-    const parsed: unknown = JSON.parse(raw);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { stat: fdStat };
+    }
     return { stat: fdStat, record: isValidRecord(parsed) ? parsed : undefined };
-  } catch {
-    return { stat: pathStat };
   } finally {
     if (fd !== undefined) {
       try {
