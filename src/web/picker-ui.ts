@@ -2470,23 +2470,28 @@ const PICKER_SCRIPT = `
       renderAll();
     }
 
-    function findSessionByPinOrIdentity(pin, identityHash) {
-      if (pin) {
-        for (let i = 0; i < currentSessions.length; i += 1) {
-          const s = currentSessions[i];
-          if (s && typeof s.pin === "string" && s.pin === pin) {
-            if (
-              identityHash &&
-              typeof s.identityHash === "string" &&
-              s.identityHash &&
-              s.identityHash !== identityHash
-            ) {
-              continue;
-            }
-            return s;
+    function findSessionByExactPin(pin, identityHash) {
+      if (!pin) return null;
+      for (let i = 0; i < currentSessions.length; i += 1) {
+        const s = currentSessions[i];
+        if (s && typeof s.pin === "string" && s.pin === pin) {
+          if (
+            identityHash &&
+            typeof s.identityHash === "string" &&
+            s.identityHash &&
+            s.identityHash !== identityHash
+          ) {
+            continue;
           }
+          return s;
         }
       }
+      return null;
+    }
+
+    function findSessionByPinOrIdentity(pin, identityHash) {
+      const exact = findSessionByExactPin(pin, identityHash);
+      if (exact) return exact;
       if (identityHash) {
         for (let i = 0; i < currentSessions.length; i += 1) {
           const s = currentSessions[i];
@@ -3058,12 +3063,22 @@ const PICKER_SCRIPT = `
           ) {
             return;
           }
-          const errCode =
-            errData && typeof errData.error === "string"
-              ? errData.error.trim().toLowerCase()
-              : (errData && typeof errData.code === "string" ? errData.code.trim().toLowerCase() : "");
+          const errError = errData && typeof errData.error === "string" ? errData.error.trim().toLowerCase() : "";
+          const errCodeField = errData && typeof errData.code === "string" ? errData.code.trim().toLowerCase() : "";
+          const errCode = errError || errCodeField;
           stopNoncePolling();
-          if (errCode === "incomplete_bind_scan") {
+          if (errError === "stale_selection" || errCodeField === "stale_selection") {
+            const staleGen = bindGeneration;
+            nonceStatusText = "セッション一覧の有効期限が切れました。最新の一覧を取得しています...";
+            renderAll();
+            const refreshed = await fetchSessions();
+            if (authState !== "ready" || bindGeneration !== staleGen) return;
+            nonceStatusText = refreshed
+              ? "セッション一覧を更新しました。一覧から選択するか、再度コマンドを発行してください。"
+              : "セッション一覧の有効期限が切れました。一覧を更新して再度お試しください。";
+            renderAll();
+            return;
+          } else if (errCode === "incomplete_bind_scan") {
             nonceStatusText = "一部の候補セッションを読み取れなかったため特定を中断しました。一覧から手動で選択するか、再度コマンドを発行してください。";
           } else if (errCode === "consent_revoked") {
             nonceStatusText = "対象フォルダの許可が解除されたため特定を中断しました。許可を確認して再度お試しください。";
@@ -3105,13 +3120,26 @@ const PICKER_SCRIPT = `
             typeof data.identityHash === "string" && data.identityHash.trim()
               ? data.identityHash.trim()
               : "";
+          const matchedSnapshotId =
+            typeof data.snapshotId === "string" && data.snapshotId.trim()
+              ? data.snapshotId.trim()
+              : "";
+          const pinRefreshed = Boolean(data.pinRefreshed);
           stopNoncePolling();
           const matchGen = bindGeneration;
-          let matchedSession = findSessionByPinOrIdentity(matchedPin, matchedIdentityHash);
+          // Only adopt directly from the local cache on an exact current-snapshot pin match;
+          // if the server rotated/refreshed the pin or snapshot, always refresh from /api/launcher/sessions
+          // instead of adopting an expired local entry by identityHash alone.
+          let matchedSession =
+            !pinRefreshed && (!matchedSnapshotId || !currentSnapshotId || matchedSnapshotId === currentSnapshotId)
+              ? findSessionByExactPin(matchedPin, matchedIdentityHash)
+              : null;
           if (!matchedSession) {
-            await fetchSessions();
+            const refreshed = await fetchSessions();
             if (authState !== "ready" || bindGeneration !== matchGen) return;
-            matchedSession = findSessionByPinOrIdentity(matchedPin, matchedIdentityHash);
+            if (refreshed) {
+              matchedSession = findSessionByPinOrIdentity(matchedPin, matchedIdentityHash);
+            }
           }
           if (authState !== "ready" || bindGeneration !== matchGen) return;
           if (matchedSession) {

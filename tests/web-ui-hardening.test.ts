@@ -273,6 +273,7 @@ function createPickerHarness(opts: PickerHarnessOptions) {
         consentsList: consentsList.slice(),
         consentSuggestions: consentSuggestions.slice(),
         currentSnapshotId,
+        currentSessions: currentSessions.slice(),
         pinnedSessionKey,
         explicitlySelectedKey,
         pinnedSessionObj,
@@ -345,6 +346,7 @@ function createPickerHarness(opts: PickerHarnessOptions) {
       consentsList: Array<Record<string, unknown>>;
       consentSuggestions: Array<Record<string, unknown>>;
       currentSnapshotId: string;
+      currentSessions: Array<Record<string, unknown>>;
       pinnedSessionKey: string;
       explicitlySelectedKey: string;
       pinnedSessionObj: Record<string, unknown> | null;
@@ -11805,5 +11807,533 @@ describe("Web UI Hardening regressions", () => {
 
     // All four categories are mutually distinct
     expect(new Set([incompleteMsg, ambiguousNonceMsg, revokedMsg, malformedMsg]).size).toBe(4);
+  });
+
+  test("Astra R21-2: bind retry after snapshot expiry refreshes to a usable pin and picker refreshes stale local cache before starting share", async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-expired-pin-"));
+    const workspaceDir = join(tmpRoot, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
+
+    const claudeDir = join(tmpRoot, "claude-projects");
+    const claudeRec = (uuid: string, text: string) => ({
+      type: "assistant",
+      uuid,
+      cwd: workspaceDir,
+      timestamp: new Date().toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+    const writeJsonl = (filePath: string, mtimeMs: number, ...records: unknown[]) => {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      const t = new Date(mtimeMs);
+      utimesSync(filePath, t, t);
+      return filePath;
+    };
+    const now = Date.now();
+    const s1 = writeJsonl(join(claudeDir, "proj", "exp-1.jsonl"), now, claudeRec("e1", "Session One"));
+    writeJsonl(join(claudeDir, "proj", "exp-2.jsonl"), now - 4_000, claudeRec("e2", "Session Two"));
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentConfigDir: join(tmpRoot, "consents"),
+      pinTtlMs: 220,
+      bindTtlMs: 30_000,
+      discoverOptions: {
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: join(tmpRoot, "empty-codex"),
+        antigravityBrainDir: join(tmpRoot, "empty-ag"),
+        includeDefaultAgentDirs: false,
+      },
+    });
+    activeLauncher = launcher;
+    const addr = await launcher.start();
+    const html = await (await fetch(`${addr.localUrl}/`)).text();
+
+    let sessionsFetchCount = 0;
+    let firstSnapshotId = "";
+    let oldPin1 = "";
+    let identityHash1 = "";
+    let bindPollAttempts = 0;
+    let poll1Status = 0;
+    let poll2Status = 0;
+    let poll2Body: {
+      pin?: string;
+      identityHash?: string;
+      snapshotId?: string;
+      pinRefreshed?: boolean;
+    } | null = null;
+    let startStatus = 0;
+    let startSentPin = "";
+    let bearerHeader = "";
+    let issuedNonce = "";
+    let issuedCommand = "";
+    const stalledPoll1Body = new Promise<unknown>(() => {});
+
+    const h = createPickerHarness({
+      html,
+      hash: `#bootstrap=${encodeURIComponent(addr.bootstrapToken)}`,
+      useFakeTimeouts: true,
+      fetchImpl: async (url, init) => {
+        const hdrs: Record<string, string> = {
+          Origin: addr.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+          ...((init?.headers as Record<string, string>) ?? {}),
+        };
+        if (hdrs.Authorization) bearerHeader = hdrs.Authorization;
+        if (url === "/api/launcher/start" && typeof init?.body === "string") {
+          const parsed = JSON.parse(init.body) as { target?: { pin?: string } };
+          startSentPin = parsed.target?.pin ?? "";
+        }
+        const res = await fetch(`${addr.localUrl}${url}`, {
+          method: init?.method ?? "GET",
+          headers: hdrs,
+          body: init?.body,
+        });
+        const realBody = await res.json();
+        if (url === "/api/launcher/sessions" && res.ok) {
+          sessionsFetchCount += 1;
+          if (sessionsFetchCount === 1) {
+            const snap = realBody as {
+              snapshotId: string;
+              sessions: Array<{ pin: string; identityHash: string; title: string }>;
+            };
+            firstSnapshotId = snap.snapshotId;
+            const first = snap.sessions.find((s) => s.title.includes("Session One")) ?? snap.sessions[0]!;
+            oldPin1 = first.pin;
+            identityHash1 = first.identityHash;
+          }
+        }
+        if (url === "/api/launcher/bind" && res.ok) {
+          issuedNonce = String((realBody as { nonce: string }).nonce);
+          issuedCommand = String((realBody as { command: string }).command);
+        }
+        if (url.startsWith("/api/launcher/bind/")) {
+          bindPollAttempts += 1;
+          if (bindPollAttempts === 1) {
+            poll1Status = res.status;
+            // Simulate lost first 200 response so server caches record.matched with oldPin1 while picker times out.
+            return {
+              ok: res.ok,
+              status: res.status,
+              json: () => stalledPoll1Body,
+            };
+          }
+          poll2Status = res.status;
+          poll2Body = realBody as typeof poll2Body;
+        }
+        if (url === "/api/launcher/start") {
+          startStatus = res.status;
+        }
+        return {
+          ok: res.ok,
+          status: res.status,
+          json: async () => realBody,
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(h.api.getState().authState).toBe("ready");
+    expect(sessionsFetchCount).toBe(1);
+    expect(oldPin1.length).toBeGreaterThan(0);
+
+    // Start bind while snapshot S1 is still valid
+    h.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(issuedNonce).toMatch(/^pf-bind-/);
+
+    // Execute bind command in s1 and run poll #1 (matches on server, response lost on client)
+    appendFileSync(
+      s1,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-exp-bind-call",
+        cwd: workspaceDir,
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "call-exp-1", name: "Bash", input: { command: issuedCommand } }],
+        },
+      }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: "u-exp-bind-res",
+          cwd: workspaceDir,
+          timestamp: new Date().toISOString(),
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "call-exp-1", content: issuedNonce }],
+          },
+        }) +
+        "\n",
+    );
+
+    const poll1Timers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+    expect(poll1Timers).toHaveLength(1);
+    h.timeoutCallbacks.delete(poll1Timers[0]![0]);
+    poll1Timers[0]![1].fn();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(bindPollAttempts).toBe(1);
+    expect(poll1Status).toBe(200);
+
+    // Abort stalled poll #1 via its 5000ms deadline timer -> schedules 1500ms retry
+    const deadlineTimers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 5000);
+    expect(deadlineTimers).toHaveLength(1);
+    h.timeoutCallbacks.delete(deadlineTimers[0]![0]);
+    deadlineTimers[0]![1].fn();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Wait past pinTtlMs so snapshot S1 is now expired while bind nonce (30s) is still active.
+    // Confirm oldPin1 is genuinely rejected with 409 stale_selection by /api/launcher/start.
+    await new Promise((r) => setTimeout(r, 260));
+    const staleStartRes = await fetch(`${addr.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: {
+        Origin: addr.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+        Authorization: bearerHeader,
+      },
+      body: JSON.stringify({
+        clientRequestId: "00000000-0000-4000-8000-000000000212",
+        target: { kind: "discovered", pin: oldPin1 },
+        online: false,
+        level: "activity_plus_chat",
+        admissionMode: "manual",
+        ttl: "1h",
+        shareAll: false,
+      }),
+    });
+    expect(staleStartRes.status).toBe(409);
+    expect(await staleStartRes.json()).toMatchObject({ error: "stale_selection" });
+
+    // Confirm picker cache still holds the expired pin before retry
+    expect(h.api.getState().currentSessions.some((s: { pin?: string }) => s.pin === oldPin1)).toBe(true);
+
+    // Trigger poll #2 retry: server must resolve to a fresh accepted pin and picker MUST refresh sessions
+    const poll2Timers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 1500);
+    expect(poll2Timers).toHaveLength(1);
+    h.timeoutCallbacks.delete(poll2Timers[0]![0]);
+    poll2Timers[0]![1].fn();
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(bindPollAttempts).toBe(2);
+    expect(poll2Status).toBe(200);
+    expect(poll2Body?.pinRefreshed).toBe(true);
+    expect(poll2Body?.identityHash).toBe(identityHash1);
+    expect(poll2Body?.snapshotId).not.toBe(firstSnapshotId);
+    const freshPin1 = poll2Body?.pin ?? "";
+    expect(freshPin1.length).toBeGreaterThan(0);
+    expect(freshPin1).not.toBe(oldPin1);
+
+    // Picker refreshed /api/launcher/sessions and selected the fresh pin (NOT the expired cached pin)
+    expect(sessionsFetchCount).toBe(2);
+    expect(h.api.getState().pinnedSessionKey).toBe(freshPin1);
+    expect(h.api.getState().explicitlySelectedKey).toBe(freshPin1);
+    expect(h.getEl("btn-ambiguous-start").disabled).toBe(false);
+
+    // A 3rd retry before start still succeeds with freshPin1 (no false ambiguous_bind_nonce)
+    const poll3Res = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(issuedNonce)}`, {
+      headers: {
+        Origin: addr.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        Authorization: bearerHeader,
+      },
+    });
+    expect(poll3Res.status).toBe(200);
+    expect(await poll3Res.json()).toMatchObject({
+      status: "matched",
+      matched: true,
+      pin: freshPin1,
+      identityHash: identityHash1,
+      pinRefreshed: true,
+    });
+
+    // Switch to local mode and start the share via the picker -> succeeds with HTTP 200 using freshPin1!
+    h.api.getState().selectedOptions.online = false;
+    h.getEl("btn-ambiguous-start").click();
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(startSentPin).toBe(freshPin1);
+    expect(startStatus).toBe(200);
+    expect(h.api.getState().activeShare).not.toBeNull();
+  });
+
+  test("Astra R21-2b: unresolvable expired bind returns 409 stale_selection and picker refreshes sessions without adopting expired cache", async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-stale-409-"));
+    const workspaceDir = join(tmpRoot, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
+
+    const claudeDir = join(tmpRoot, "claude-projects");
+    const emptyClaudeDir = join(tmpRoot, "claude-projects-empty");
+    mkdirSync(emptyClaudeDir, { recursive: true });
+
+    const claudeRec = (uuid: string, text: string) => ({
+      type: "assistant",
+      uuid,
+      cwd: workspaceDir,
+      timestamp: new Date().toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+    const writeJsonl = (filePath: string, mtimeMs: number, ...records: unknown[]) => {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      const t = new Date(mtimeMs);
+      utimesSync(filePath, t, t);
+      return filePath;
+    };
+    const now = Date.now();
+    const s1 = writeJsonl(join(claudeDir, "proj", "stale-1.jsonl"), now, claudeRec("st1", "Session One"));
+    writeJsonl(join(claudeDir, "proj", "stale-2.jsonl"), now - 4_000, claudeRec("st2", "Session Two"));
+
+    const discoverOptions = {
+      claudeProjectsDir: claudeDir,
+      codexSessionsDir: join(tmpRoot, "empty-codex"),
+      antigravityBrainDir: join(tmpRoot, "empty-ag"),
+      includeDefaultAgentDirs: false,
+    };
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentConfigDir: join(tmpRoot, "consents"),
+      pinTtlMs: 120,
+      bindTtlMs: 30_000,
+      discoverOptions,
+    });
+    activeLauncher = launcher;
+    const addr = await launcher.start();
+
+    const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+      method: "POST",
+      headers: {
+        Origin: addr.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+    });
+    const boot = (await bootRes.json()) as { sessionBearer: string };
+    const getHeaders = {
+      Origin: addr.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+      Authorization: `Bearer ${boot.sessionBearer}`,
+    };
+    const postHeaders = { ...getHeaders, "Content-Type": "application/json" };
+
+    expect((await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders })).status).toBe(200);
+    const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(bindRes.status).toBe(200);
+    const bind = (await bindRes.json()) as { nonce: string; command: string };
+
+    appendFileSync(
+      s1,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-stale-call",
+        cwd: workspaceDir,
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "call-stale-1", name: "Bash", input: { command: bind.command } }],
+        },
+      }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: "u-stale-res",
+          cwd: workspaceDir,
+          timestamp: new Date().toISOString(),
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "call-stale-1", content: bind.nonce }],
+          },
+        }) +
+        "\n",
+    );
+
+    const poll1 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(poll1.status).toBe(200);
+
+    // Expire snapshot S1 and make rediscovery unable to resolve the matched candidate into a fresh snapshot
+    await new Promise((r) => setTimeout(r, 170));
+    discoverOptions.claudeProjectsDir = emptyClaudeDir;
+
+    const poll2 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(poll2.status).toBe(409);
+    expect(await poll2.json()).toMatchObject({ error: "stale_selection", code: "stale_selection" });
+
+    // Bind nonce is evicted after 409 stale_selection
+    const poll3 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(poll3.status).toBe(404);
+
+    // Picker part 1: 409 stale_selection stops polling, refreshes /api/launcher/sessions, and adopts fresh list
+    const html = renderLauncherPickerHtml({
+      workspaceName: "synthetic-ws",
+      tunnelAvailable: true,
+    });
+    let staleSessionsCalls = 0;
+    const hStale = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_stale_409",
+      useFakeTimeouts: true,
+      fetchImpl: async (url, init) => {
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: "bearer_stale", expiresAt: Date.now() + 600_000 }),
+          };
+        }
+        if (url === "/api/launcher/active") {
+          return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+        }
+        if (url === "/api/launcher/consents") {
+          return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+        }
+        if (url === "/api/launcher/sessions") {
+          staleSessionsCalls += 1;
+          const gen = staleSessionsCalls;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              snapshotId: `snap-${gen}`,
+              ambiguous: true,
+              ambiguousPins: [`pin_1_g${gen}`, `pin_2_g${gen}`],
+              sessions: [
+                { id: "s1", pin: `pin_1_g${gen}`, identityHash: "ident_1", agent: "claude", title: "S1", matchesWorkspace: true },
+                { id: "s2", pin: `pin_2_g${gen}`, identityHash: "ident_2", agent: "claude", title: "S2", matchesWorkspace: true },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/launcher/bind" && init?.method === "POST") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ nonce: "pf-bind-stale", command: "echo pf-bind-stale", expiresAt: Date.now() + 60_000 }),
+          };
+        }
+        if (url === "/api/launcher/bind/pf-bind-stale") {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ error: "stale_selection", code: "stale_selection" }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    hStale.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(staleSessionsCalls).toBe(1);
+    for (const [id, entry] of Array.from(hStale.timeoutCallbacks.entries())) {
+      if (entry.ms === 1500) hStale.timeoutCallbacks.delete(id);
+    }
+    await hStale.api.pollNonceBind();
+
+    expect(hStale.api.getState().activeNonce).toBeNull();
+    expect(staleSessionsCalls).toBe(2);
+    expect(hStale.api.getState().currentSessions.map((s: { pin?: string }) => s.pin)).toEqual([
+      "pin_1_g2",
+      "pin_2_g2",
+    ]);
+    expect(hStale.api.getState().nonceStatusText).toContain("更新しました");
+
+    // Picker part 2: if server returns a rotated pin while local cache holds an expired pin with the SAME
+    // identityHash, and refresh fails, picker MUST NOT fall back to selecting the expired cached pin.
+    let failRefreshCalls = 0;
+    const hFailRefresh = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_fail_refresh",
+      useFakeTimeouts: true,
+      fetchImpl: async (url, init) => {
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ sessionBearer: "bearer_fail_refresh", expiresAt: Date.now() + 600_000 }),
+          };
+        }
+        if (url === "/api/launcher/active") {
+          return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+        }
+        if (url === "/api/launcher/consents") {
+          return { ok: true, status: 200, json: async () => ({ consents: [], suggestions: [] }) };
+        }
+        if (url === "/api/launcher/sessions") {
+          failRefreshCalls += 1;
+          if (failRefreshCalls === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                snapshotId: "snap-old",
+                ambiguous: true,
+                ambiguousPins: ["pin_1_expired", "pin_2_expired"],
+                sessions: [
+                  { id: "s1", pin: "pin_1_expired", identityHash: "ident_1", agent: "claude", title: "S1", matchesWorkspace: true },
+                  { id: "s2", pin: "pin_2_expired", identityHash: "ident_2", agent: "claude", title: "S2", matchesWorkspace: true },
+                ],
+              }),
+            };
+          }
+          return { ok: false, status: 500, json: async () => ({ error: "refresh_failed" }) };
+        }
+        if (url === "/api/launcher/bind" && init?.method === "POST") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ nonce: "pf-bind-failref", command: "echo pf-bind-failref", expiresAt: Date.now() + 60_000 }),
+          };
+        }
+        if (url === "/api/launcher/bind/pf-bind-failref") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              status: "matched",
+              matched: true,
+              pin: "pin_1_fresh",
+              id: "s1",
+              identityHash: "ident_1",
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    hFailRefresh.getEl("btn-nonce-bind").click();
+    await new Promise((r) => setTimeout(r, 20));
+    for (const [id, entry] of Array.from(hFailRefresh.timeoutCallbacks.entries())) {
+      if (entry.ms === 1500) hFailRefresh.timeoutCallbacks.delete(id);
+    }
+    await hFailRefresh.api.pollNonceBind();
+
+    expect(failRefreshCalls).toBe(2);
+    expect(hFailRefresh.api.getState().pinnedSessionKey).toBe("");
+    expect(hFailRefresh.api.getState().explicitlySelectedKey).toBe("");
+    expect(hFailRefresh.getEl("btn-ambiguous-start").disabled).toBe(true);
   });
 });

@@ -34,7 +34,7 @@ import {
   type ProjectedIdentifierKind,
   type ProjectionResult,
 } from "../security/projection.ts";
-import { scrubPii } from "../security/scrubber.ts";
+import * as scrubber from "../security/scrubber.ts";
 
 export class AccessDeniedError extends Error {
   readonly code: "GUEST_NOT_APPROVED" | "STREAM_EXPIRED" | "STREAM_STOPPED";
@@ -149,7 +149,7 @@ function applyPiiRedactionToProjectedEvent(event: ProjectedStreamEvent): Project
   const addedCategories = new Set<RedactionCategory>();
 
   const clean = (value: string): string => {
-    const res = scrubPii(value);
+    const res = scrubber.scrubPii(value);
     if (res.count > 0) {
       addedCount += res.count;
       for (const cat of res.categories) {
@@ -249,10 +249,19 @@ function applyPiiRedactionToProjectedEvent(event: ProjectedStreamEvent): Project
   } as ProjectedStreamEvent;
 }
 
+export interface SanitizeProjectedEventOptions {
+  /**
+   * Set to true when the caller guarantees `event` has already been PII-scrubbed
+   * (e.g. retained events in SharedStreamSession projected/rescrubbed under `redactPii: true`).
+   */
+  alreadyPiiScrubbed?: boolean;
+}
+
 export function sanitizeProjectedEventForDisclosure(
   event: ProjectedStreamEvent,
   disclosure: DisclosureConfig | DisclosureLevel,
   expandedSubagentIds?: ReadonlySet<string>,
+  options?: SanitizeProjectedEventOptions,
 ): ProjectedStreamEvent {
   const level = typeof disclosure === "string" ? disclosure : disclosure.level;
   let result: ProjectedStreamEvent = event;
@@ -302,7 +311,7 @@ export function sanitizeProjectedEventForDisclosure(
       };
     }
   }
-  if (typeof disclosure !== "string" && disclosure.redactPii) {
+  if (typeof disclosure !== "string" && disclosure.redactPii && !options?.alreadyPiiScrubbed) {
     return applyPiiRedactionToProjectedEvent(result);
   }
   return result;
@@ -326,6 +335,9 @@ export class SharedStreamSession {
   private readonly admission: AdmissionController;
   private readonly subagents = new SubagentTracker();
   private readonly events: ProjectedStreamEvent[] = [];
+  private readonly piiScrubbedEvents = new WeakSet<ProjectedStreamEvent>();
+  private sanitizedEventCacheRevision = -1;
+  private sanitizedEventCache = new WeakMap<ProjectedStreamEvent, ProjectedStreamEvent>();
   private readonly fileSummaries = new Map<string, DiffFileSummary>();
   private readonly guestListeners = new Map<string, Set<GuestEventListener>>();
   private readonly disclosureListeners = new Set<(level: DisclosureLevel, disclosureRevision: number) => void>();
@@ -735,10 +747,11 @@ export class SharedStreamSession {
       return { status: "dropped", reason: scopeResult.reason! };
     }
 
+    const projectionDisclosure = this.stream.disclosure;
     const projection = this.pipeline.project(
       rawEvent,
       this.nextSeq,
-      this.stream.disclosure,
+      projectionDisclosure,
       {
         expandedSubagentIds: this.expandedSubagentIds,
         onAttachment: (attachment, bytes) => this.storeAttachment(attachment, bytes),
@@ -749,6 +762,9 @@ export class SharedStreamSession {
     }
 
     const event = projection.event;
+    if (projectionDisclosure.redactPii) {
+      this.piiScrubbedEvents.add(event);
+    }
     this.registerEventId(rawEvent.id, event.id);
     if (
       rawEvent.kind === "message" &&
@@ -806,11 +822,7 @@ export class SharedStreamSession {
           ) {
             deliverable = undefined;
           } else {
-            deliverable = sanitizeProjectedEventForDisclosure(
-              retained,
-              this.stream.disclosure,
-              this.expandedSubagentIds,
-            );
+            deliverable = this.sanitizeRetainedEvent(retained);
           }
         }
         if (!deliverable) {
@@ -1035,9 +1047,7 @@ export class SharedStreamSession {
       }
     }
 
-    return selected.map((event) =>
-      sanitizeProjectedEventForDisclosure(event, this.stream.disclosure, this.expandedSubagentIds),
-    );
+    return selected.map((event) => this.sanitizeRetainedEvent(event));
   }
 
   getHostPreviewDiffSummary(): DiffFileSummary[] {
@@ -1060,11 +1070,7 @@ export class SharedStreamSession {
       if (!isProjectedEventVisibleForDisclosure(event, level)) {
         continue;
       }
-      const sanitized = sanitizeProjectedEventForDisclosure(
-        event,
-        this.stream.disclosure,
-        this.expandedSubagentIds,
-      );
+      const sanitized = this.sanitizeRetainedEvent(event);
       if (JSON.stringify(sanitized.payload).toLowerCase().includes(needle)) {
         matches.push(sanitized);
       }
@@ -1073,6 +1079,25 @@ export class SharedStreamSession {
   }
 
   // --- Internal helpers ---
+
+  private sanitizeRetainedEvent(event: ProjectedStreamEvent): ProjectedStreamEvent {
+    if (this.sanitizedEventCacheRevision !== this.disclosureRevision) {
+      this.sanitizedEventCache = new WeakMap();
+      this.sanitizedEventCacheRevision = this.disclosureRevision;
+    }
+    const cached = this.sanitizedEventCache.get(event);
+    if (cached) {
+      return cached;
+    }
+    const sanitized = sanitizeProjectedEventForDisclosure(
+      event,
+      this.stream.disclosure,
+      this.expandedSubagentIds,
+      { alreadyPiiScrubbed: this.piiScrubbedEvents.has(event) },
+    );
+    this.sanitizedEventCache.set(event, sanitized);
+    return sanitized;
+  }
 
   private findRetainedEventBySeq(seq: number): ProjectedStreamEvent | undefined {
     for (let i = this.events.length - 1; i >= 0; i -= 1) {
@@ -1262,6 +1287,9 @@ export class SharedStreamSession {
       const scrubbed = this.pipeline.redactProjectedEvent(prev, disclosure, {
         resolveRawIdentifier,
       });
+      if (disclosure.redactPii) {
+        this.piiScrubbedEvents.add(scrubbed);
+      }
       this.events[i] = scrubbed;
       this.registerEventId(prev.id, scrubbed.id);
       if (

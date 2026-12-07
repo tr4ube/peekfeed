@@ -97,6 +97,8 @@ export interface LauncherServerOptions {
   verifyRetryDelayMs?: number;
   /** Optional override for bootstrap token TTL in ms (default 60_000). */
   bootstrapTtlMs?: number;
+  /** Optional override for selection snapshot / pin TTL in ms (default 600_000). */
+  pinTtlMs?: number;
   /** Optional override for nonce bind TTL in ms (default 60_000). */
   bindTtlMs?: number;
   /** Optional filesystem ops override for bind tail scans in deterministic synthetic tests. */
@@ -563,6 +565,7 @@ export class PeekfeedLauncherServer {
   private readonly consentStore: DirectoryConsentStore;
   private readonly pinSecret: Buffer;
   private readonly bootstrapTtlMs: number;
+  private readonly pinTtlMs: number;
   private readonly bindTtlMs: number;
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
@@ -620,6 +623,7 @@ export class PeekfeedLauncherServer {
     this.controlSecret = randomBytes(32).toString("hex");
     this.pinSecret = randomBytes(32);
     this.bootstrapTtlMs = options.bootstrapTtlMs ?? BOOTSTRAP_TTL_MS;
+    this.pinTtlMs = options.pinTtlMs ?? PIN_TTL_MS;
     this.bindTtlMs = options.bindTtlMs ?? BIND_TTL_MS;
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
@@ -791,11 +795,11 @@ export class PeekfeedLauncherServer {
 
   private pruneExpiredState(now = Date.now()): void {
     this.snapshotGenerations = this.snapshotGenerations
-      .filter((gen) => now - gen.createdAt <= PIN_TTL_MS)
+      .filter((gen) => now - gen.createdAt <= this.pinTtlMs)
       .slice(-MAX_PIN_GENERATIONS);
 
     for (const [pin, entry] of this.explicitPins) {
-      if (now - entry.createdAt > PIN_TTL_MS) {
+      if (now - entry.createdAt > this.pinTtlMs) {
         this.explicitPins.delete(pin);
       }
     }
@@ -858,7 +862,7 @@ export class PeekfeedLauncherServer {
     const reuseLatest =
       latest !== undefined &&
       latest.signature === signature &&
-      now - latest.createdAt <= PIN_TTL_MS;
+      now - latest.createdAt <= this.pinTtlMs;
 
     const snapshotId = reuseLatest ? latest.snapshotId : randomBytes(8).toString("hex");
     const entries = new Map<string, PinnedCandidate>();
@@ -900,6 +904,101 @@ export class PeekfeedLauncherServer {
       ambiguousPins,
       focus,
     };
+  }
+
+  private findActiveBindCandidate(
+    target: PinnedCandidate,
+    now = Date.now(),
+  ): { candidate: PinnedCandidate; pinRefreshed: boolean } | undefined {
+    this.pruneExpiredState(now);
+    for (let i = this.snapshotGenerations.length - 1; i >= 0; i -= 1) {
+      const exact = this.snapshotGenerations[i]!.entries.get(target.pin);
+      if (exact) {
+        return { candidate: exact, pinRefreshed: false };
+      }
+    }
+    for (let i = this.snapshotGenerations.length - 1; i >= 0; i -= 1) {
+      for (const entry of this.snapshotGenerations[i]!.entries.values()) {
+        if (
+          entry.identityHash === target.identityHash &&
+          entry.session.agent === target.session.agent &&
+          entry.session.sourceLocation === target.session.sourceLocation
+        ) {
+          if (
+            entry.session.resolvable === false ||
+            !entry.session.resolvedWorkspaceDir ||
+            !this.verifyBindCandidateIdentity(entry)
+          ) {
+            continue;
+          }
+          return { candidate: entry, pinRefreshed: true };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async resolveUsableBindCandidate(
+    nonce: string,
+    record: ActiveBindRecord,
+    target: PinnedCandidate,
+    now: number,
+  ): Promise<
+    | { status: "ok"; candidate: PinnedCandidate; pinRefreshed: boolean }
+    | { status: "consent_revoked" }
+    | { status: "ambiguous" }
+    | { status: "expired" }
+    | { status: "stale" }
+  > {
+    const existing = this.findActiveBindCandidate(target, now);
+    if (existing) {
+      return { status: "ok", ...existing };
+    }
+
+    try {
+      await this.refreshSessionsSnapshot();
+    } catch {
+      if (this.activeBinds.get(nonce) === record) {
+        this.activeBinds.delete(nonce);
+      }
+      return { status: "stale" };
+    }
+
+    for (const c of record.candidates) {
+      if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+        if (this.activeBinds.get(nonce) === record) {
+          this.activeBinds.delete(nonce);
+        }
+        return { status: "consent_revoked" };
+      }
+    }
+    if (record.expiresAt <= Date.now()) {
+      if (this.activeBinds.get(nonce) === record) {
+        this.activeBinds.delete(nonce);
+      }
+      return { status: "expired" };
+    }
+    if (this.activeBinds.get(nonce) !== record) {
+      return { status: "stale" };
+    }
+    if (record.matched && record.matched !== target) {
+      this.activeBinds.delete(nonce);
+      return { status: "ambiguous" };
+    }
+
+    const refreshed = this.findActiveBindCandidate(target);
+    if (!refreshed) {
+      this.activeBinds.delete(nonce);
+      return { status: "stale" };
+    }
+    if (
+      refreshed.candidate.session.agent === "antigravity" &&
+      !this.isAntigravitySourceAuthorized(refreshed.candidate.session.sourceLocation)
+    ) {
+      this.activeBinds.delete(nonce);
+      return { status: "consent_revoked" };
+    }
+    return { status: "ok", ...refreshed };
   }
 
   private lookupPin(pin: string): PinnedCandidate {
@@ -2114,12 +2213,31 @@ export class PeekfeedLauncherServer {
               sendJson(res, 409, { error: "incomplete_bind_scan" });
               return;
             }
+            const resolved = await this.resolveUsableBindCandidate(nonce, record, record.matched, now);
+            if (resolved.status === "consent_revoked") {
+              sendJson(res, 409, { error: "consent_revoked" });
+              return;
+            }
+            if (resolved.status === "ambiguous") {
+              sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+              return;
+            }
+            if (resolved.status === "expired") {
+              sendJson(res, 410, { error: "Bind nonce expired" });
+              return;
+            }
+            if (resolved.status === "stale") {
+              sendJson(res, 409, { error: "stale_selection", code: "stale_selection" });
+              return;
+            }
             sendJson(res, 200, {
               status: "matched",
               matched: true,
-              pin: record.matched.pin,
-              id: record.matched.session.id,
-              identityHash: record.matched.identityHash,
+              pin: resolved.candidate.pin,
+              id: resolved.candidate.session.id,
+              identityHash: resolved.candidate.identityHash,
+              snapshotId: resolved.candidate.snapshotId,
+              ...(resolved.pinRefreshed ? { pinRefreshed: true } : {}),
             });
             return;
           }
@@ -2137,15 +2255,34 @@ export class PeekfeedLauncherServer {
             sendJson(res, 409, { error: "incomplete_bind_scan" });
             return;
           }
+          const resolved = await this.resolveUsableBindCandidate(nonce, record, matched.candidate, now);
+          if (resolved.status === "consent_revoked") {
+            sendJson(res, 409, { error: "consent_revoked" });
+            return;
+          }
+          if (resolved.status === "ambiguous") {
+            sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+            return;
+          }
+          if (resolved.status === "expired") {
+            sendJson(res, 410, { error: "Bind nonce expired" });
+            return;
+          }
+          if (resolved.status === "stale") {
+            sendJson(res, 409, { error: "stale_selection", code: "stale_selection" });
+            return;
+          }
           // Retain the matched result until original nonce expiry (or revocation/consumption)
           // so a timed-out client poll retry retrieves the match instead of 404.
           record.matched = matched.candidate;
           sendJson(res, 200, {
             status: "matched",
             matched: true,
-            pin: matched.candidate.pin,
-            id: matched.candidate.session.id,
-            identityHash: matched.candidate.identityHash,
+            pin: resolved.candidate.pin,
+            id: resolved.candidate.session.id,
+            identityHash: resolved.candidate.identityHash,
+            snapshotId: resolved.candidate.snapshotId,
+            ...(resolved.pinRefreshed ? { pinRefreshed: true } : {}),
           });
           return;
         } catch (err) {

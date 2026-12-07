@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { ProjectedStreamEvent, RawAttachment } from "../src/core/model.ts";
-import { SharedStreamSession } from "../src/core/stream.ts";
+import { SharedStreamSession, sanitizeProjectedEventForDisclosure } from "../src/core/stream.ts";
+import * as scrubber from "../src/security/scrubber.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 
 function sessionWithAttachments(maxBufferedEvents = 10) {
@@ -1325,12 +1326,12 @@ test("Astra R8-2: paginated getEvents/getHostPreviewEvents slices before PII san
   expect(scannedSeqs.size).toBe(0);
 
   // 5. Filtered disclosure level (chat_only): skips activity rows cheaply without PII scanning them,
-  // and scans ONLY the 2 returned chat rows for both forward and tail reads.
+  // and reuses already-scrubbed retained chat rows with zero redundant PII scans on read.
   session.setDisclosure({ level: "chat_only", redactPii: true });
   scannedSeqs.clear();
   const chatForward = session.getRecentEventsForGuest(guestId, { afterSeq: 100, limit: 2 });
   expect(chatForward.map((e) => e.seq)).toEqual([101, 103]);
-  expect(Array.from(scannedSeqs).sort((a, b) => a - b)).toEqual([101, 103]);
+  expect(Array.from(scannedSeqs)).toEqual([]);
   for (const ev of chatForward) {
     expect(ev.kind).toBe("chat");
     if (ev.kind === "chat") {
@@ -1342,12 +1343,147 @@ test("Astra R8-2: paginated getEvents/getHostPreviewEvents slices before PII san
   scannedSeqs.clear();
   const chatLatest = session.getRecentEventsForGuest(guestId, { limit: 2 });
   expect(chatLatest.map((e) => e.seq)).toEqual([1997, 1999]);
-  expect(Array.from(scannedSeqs).sort((a, b) => a - b)).toEqual([1997, 1999]);
+  expect(Array.from(scannedSeqs)).toEqual([]);
   for (const ev of chatLatest) {
     expect(ev.kind).toBe("chat");
     if (ev.kind === "chat") {
       expect(ev.payload.text).toContain("[REDACTED:EMAIL]");
       expect(ev.payload.text).not.toContain("@example.test");
     }
+  }
+});
+
+test("Astra R21-1: repeated guest history and search reads reuse scrubbed retained views without re-invoking scrubPii", () => {
+  const baseTs = 1_750_100_000_000;
+  const longDottedId = `${"seg.".repeat(30_000)}tail`;
+  const session = new SharedStreamSession({
+    publisher: { kind: "codex" },
+    admissionMode: "auto",
+    scope: { kind: "session", cutoff: { mode: "all" } },
+    disclosure: {
+      level: "activity_plus_chat",
+      redactPii: true,
+    },
+    clock: () => baseTs,
+  });
+
+  // Ingest synthetic events covering chat, activity, file_change, goal_update, and subagent_summary.
+  session.ingest({
+    id: "goal-r21",
+    ts: baseTs + 1,
+    kind: "goal_update",
+    goal: "Track synthetic-owner@example.test progress",
+  });
+  session.ingest({
+    id: "msg-r21",
+    ts: baseTs + 2,
+    kind: "message",
+    role: "assistant",
+    text: `Identifier ${longDottedId} for synthetic-guest@example.test`,
+  });
+  session.ingest({
+    id: "tool-r21",
+    ts: baseTs + 3,
+    kind: "tool_call",
+    toolName: "shell",
+    summary: `Checked ${longDottedId} and synthetic-ops@example.test`,
+    rawStdout: "raw-stdout-hidden",
+  });
+  session.ingest({
+    id: "file-r21",
+    ts: baseTs + 4,
+    kind: "file_change",
+    filePath: "src/synthetic.ts",
+    changeType: "modify",
+    diffSummary: "Updated handler for synthetic-dev@example.test",
+    rawFileContent: "raw-file-hidden",
+  });
+  session.ingest({
+    id: "sub-r21",
+    ts: baseTs + 5,
+    kind: "subagent_event",
+    parentEventId: "msg-r21",
+    childId: "child-r21",
+    title: "Worker for synthetic-sub@example.test",
+    status: "done",
+    summary: `Done ${longDottedId}`,
+    rawTranscript: "hidden-transcript",
+    rawToolLog: "hidden-tool-log",
+  });
+
+  const guestA = session.knock({ displayName: "Guest A" }).guestId;
+  const guestB = session.knock({ displayName: "Guest B" }).guestId;
+  const guestC = session.knock({ displayName: "Guest C" }).guestId;
+
+  const scrubSpy = spyOn(scrubber, "scrubPii");
+  try {
+    // Sanity check: standalone sanitizeProjectedEventForDisclosure without alreadyPiiScrubbed DOES call scrubPii.
+    const unscrubbedStandalone: ProjectedStreamEvent = {
+      seq: 99,
+      id: "standalone-unscrubbed",
+      ts: baseTs,
+      kind: "chat",
+      payload: {
+        role: "assistant",
+        speaker: { name: "bot", kind: "agent" },
+        text: "Direct check synthetic-standalone@example.test",
+      },
+      redactions: { count: 0, categories: [] },
+    };
+    const standaloneSanitized = sanitizeProjectedEventForDisclosure(
+      unscrubbedStandalone,
+      session.getStream().disclosure,
+    );
+    expect(scrubSpy.mock.calls.length).toBeGreaterThan(0);
+    expect(standaloneSanitized.kind === "chat" && standaloneSanitized.payload.text).toContain("[REDACTED:EMAIL]");
+
+    scrubSpy.mockClear();
+
+    // Multiple guests repeatedly reading history and searching at the same disclosure revision
+    // MUST NOT invoke scrubPii again, and must complete quickly even with long dotted identifiers.
+    const t0 = performance.now();
+    for (const guestId of [guestA, guestB, guestC]) {
+      const page1 = session.getRecentEventsForGuest(guestId, { afterSeq: 0, limit: 10 });
+      const page2 = session.getRecentEventsForGuest(guestId, { limit: 10 });
+      const hits = session.searchEventsForGuest(guestId, "tail");
+      expect(page1).toHaveLength(5);
+      expect(page2).toHaveLength(5);
+      expect(hits).toHaveLength(3);
+      for (const ev of page1) {
+        const serialized = JSON.stringify(ev);
+        expect(serialized).not.toContain("@example.test");
+      }
+      expect(page1[1]!.kind === "chat" && page1[1]!.payload.text).toContain("[REDACTED:EMAIL]");
+      expect(page1[1]!.kind === "chat" && page1[1]!.payload.text).toContain(longDottedId);
+    }
+    const elapsedMs = performance.now() - t0;
+
+    expect(scrubSpy.mock.calls.length).toBe(0);
+    expect(elapsedMs).toBeLessThan(250);
+
+    // Also verify redactPii: false -> true path: rescrubRetainedState scrubs once on toggle,
+    // and subsequent guest history/search reads do NOT re-invoke scrubPii.
+    session.setDisclosure({ redactPii: false });
+    session.ingest({
+      id: "msg-r21-late",
+      ts: baseTs + 6,
+      kind: "message",
+      role: "assistant",
+      text: `Late ${longDottedId} synthetic-late@example.test`,
+    });
+    session.setDisclosure({ redactPii: true });
+    scrubSpy.mockClear();
+
+    for (const guestId of [guestA, guestB]) {
+      const all = session.getRecentEventsForGuest(guestId, { afterSeq: 0, limit: 20 });
+      const found = session.searchEventsForGuest(guestId, "late");
+      expect(all).toHaveLength(6);
+      expect(found).toHaveLength(1);
+      expect(JSON.stringify(all)).not.toContain("@example.test");
+      expect(found[0]!.kind === "chat" && found[0]!.payload.text).toContain("[REDACTED:EMAIL]");
+    }
+    expect(scrubSpy.mock.calls.length).toBe(0);
+  } finally {
+    scrubSpy.mockRestore();
   }
 });
