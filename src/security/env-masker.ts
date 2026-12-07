@@ -651,16 +651,64 @@ export class EnvLiteralMasker {
       }
     }
 
-    const trieSpanCount = top + 1;
-    let directSpans: Array<[number, number]> | undefined;
+    let mergedStarts = stackStarts;
+    let mergedEnds = stackEnds;
+    let mergedCount = top + 1;
+    mergedStarts.length = mergedCount;
+    mergedEnds.length = mergedCount;
 
     if (this.directLiterals.length > 0 && input.length >= this.minDirectLiteralLength) {
+      let scratchStarts: number[] | undefined;
+      let scratchEnds: number[] | undefined;
+
+      // Merge each direct literal's sorted match runs incrementally via a two-pointer linear merge
+      // into the disjoint sorted interval list so stored intervals stay strictly bounded by
+      // O(input.length / minLiteralLength) regardless of how many literals match.
       for (const literal of this.directLiterals) {
+        if (mergedCount === 1 && mergedStarts[0] === 0 && mergedEnds[0] === input.length) {
+          break;
+        }
         const len = literal.length;
         if (len > input.length) {
           break;
         }
         let idx = input.indexOf(literal, 0);
+        if (idx === -1) {
+          continue;
+        }
+
+        const existingCount = mergedCount;
+        let outStarts: number[];
+        let outEnds: number[];
+        let existingIdx = 0;
+
+        if (existingCount === 0) {
+          outStarts = mergedStarts;
+          outEnds = mergedEnds;
+        } else {
+          if (scratchStarts === undefined) {
+            scratchStarts = [];
+            scratchEnds = [];
+          } else {
+            scratchStarts.length = 0;
+            scratchEnds!.length = 0;
+          }
+          outStarts = scratchStarts;
+          outEnds = scratchEnds!;
+        }
+
+        const appendSpan = (start: number, end: number): void => {
+          const last = outEnds.length - 1;
+          if (last >= 0 && start < outEnds[last]!) {
+            if (end > outEnds[last]!) {
+              outEnds[last] = end;
+            }
+          } else {
+            outStarts.push(start);
+            outEnds.push(end);
+          }
+        };
+
         while (idx !== -1) {
           const runStart = idx;
           let lastPos = idx;
@@ -689,43 +737,34 @@ export class EnvLiteralMasker {
             const searchFrom = step <= (len >> 1) ? lastPos + len - step + 1 : lastPos + 1;
             nextIdx = input.indexOf(literal, searchFrom);
           }
-          directSpans ??= [];
-          directSpans.push([runStart, runEnd]);
+
+          while (existingIdx < existingCount && mergedStarts[existingIdx]! <= runStart) {
+            appendSpan(mergedStarts[existingIdx]!, mergedEnds[existingIdx]!);
+            existingIdx += 1;
+          }
+          appendSpan(runStart, runEnd);
           idx = nextIdx;
         }
-      }
-    }
 
-    if (directSpans === undefined) {
-      if (trieSpanCount === 0) {
-        return { text: input, count: 0 };
-      }
-      return renderRedactedSpans(input, stackStarts, stackEnds, trieSpanCount);
-    }
-
-    const combined: Array<[number, number]> = [];
-    for (let k = 0; k < trieSpanCount; k += 1) {
-      combined.push([stackStarts[k]!, stackEnds[k]!]);
-    }
-    for (const span of directSpans) {
-      combined.push(span);
-    }
-    combined.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-
-    const mergedStarts: number[] = [];
-    const mergedEnds: number[] = [];
-    for (const [start, end] of combined) {
-      const last = mergedEnds.length - 1;
-      if (last >= 0 && start < mergedEnds[last]!) {
-        if (end > mergedEnds[last]!) {
-          mergedEnds[last] = end;
+        while (existingIdx < existingCount) {
+          appendSpan(mergedStarts[existingIdx]!, mergedEnds[existingIdx]!);
+          existingIdx += 1;
         }
-      } else {
-        mergedStarts.push(start);
-        mergedEnds.push(end);
+
+        if (existingCount > 0) {
+          scratchStarts = mergedStarts;
+          scratchEnds = mergedEnds;
+          mergedStarts = outStarts;
+          mergedEnds = outEnds;
+        }
+        mergedCount = mergedStarts.length;
       }
     }
 
-    return renderRedactedSpans(input, mergedStarts, mergedEnds, mergedStarts.length);
+    if (mergedCount === 0) {
+      return { text: input, count: 0 };
+    }
+
+    return renderRedactedSpans(input, mergedStarts, mergedEnds, mergedCount);
   }
 }

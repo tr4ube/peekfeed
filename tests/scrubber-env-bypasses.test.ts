@@ -906,6 +906,17 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: String.raw`"Home dir is C:\Users\alice may"`, expected: '"Home dir is [REDACTED:HOME]"' },
       { input: String.raw`C:\Users\alice may` + "\nnext line", expected: "[REDACTED:HOME]\nnext line" },
       { input: String.raw`C:\Users\alice may: permission denied`, expected: "[REDACTED:HOME]: permission denied" },
+      // Horizontal padding before closing delimiters/punctuation still redacts the full account name
+      { input: "Home dir is C:/Users/alice may   )", expected: "Home dir is [REDACTED:HOME]   )" },
+      { input: "[C:\\Users\\alice may\t]", expected: "[[REDACTED:HOME]\t]" },
+      { input: String.raw`"C:\Users\alice may  "`, expected: '"[REDACTED:HOME]"' },
+      { input: String.raw`"Home dir is C:\Users\alice may  "`, expected: '"Home dir is [REDACTED:HOME]  "' },
+      { input: String.raw`{C:\Users\alice may  }`, expected: "{[REDACTED:HOME]  }" },
+      { input: String.raw`<C:\Users\alice may  >`, expected: "<[REDACTED:HOME]  >" },
+      { input: String.raw`| C:\Users\alice may   |`, expected: "| [REDACTED:HOME]   |" },
+      { input: String.raw`Home dir is C:\Users\alice may   ,`, expected: "Home dir is [REDACTED:HOME]   ," },
+      { input: String.raw`Home dir is C:\Users\alice may   .`, expected: "Home dir is [REDACTED:HOME]   ." },
+      { input: "Home dir is C:/Users/alice smith   )", expected: "Home dir is [REDACTED:HOME]   )" },
     ];
     for (const { input, expected } of bareMultiWordCases) {
       const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
@@ -982,10 +993,17 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
       { input: "C:/Users/Carol Smith the docs/readme", expected: "[REDACTED:HOME] the docs/readme", count: 1 },
       { input: "C:/Users/alice smith and docs/readme", expected: "[REDACTED:HOME] and docs/readme", count: 1 },
       { input: "C:/Users/Alice AND docs/readme", expected: "[REDACTED:HOME] AND docs/readme", count: 1 },
+      { input: String.raw`C:\Users\alice may fail`, expected: "[REDACTED:HOME] may fail", count: 1 },
       { input: String.raw`C:\Users\alice may fail to build`, expected: "[REDACTED:HOME] may fail to build", count: 1 },
       { input: String.raw`C:\Users\alice smith may fail to build`, expected: "[REDACTED:HOME] may fail to build", count: 1 },
       { input: String.raw`C:\Users\alice will run tests`, expected: "[REDACTED:HOME] will run tests", count: 1 },
       { input: String.raw`C:\Users\Carol Smith may need updates`, expected: "[REDACTED:HOME] may need updates", count: 1 },
+      { input: String.raw`C:\Users\alice is (local)`, expected: "[REDACTED:HOME] is (local)", count: 1 },
+      { input: String.raw`C:\Users\alice in [prod]`, expected: "[REDACTED:HOME] in [prod]", count: 1 },
+      { input: String.raw`C:\Users\alice wrote "hello"`, expected: '[REDACTED:HOME] wrote "hello"', count: 1 },
+      { input: "C:\\Users\\alice ran `ls`", expected: "[REDACTED:HOME] ran `ls`", count: 1 },
+      { input: String.raw`C:\Users\alice has 'foo'`, expected: "[REDACTED:HOME] has 'foo'", count: 1 },
+      { input: String.raw`C:\Users\alice and {a: 1}`, expected: "[REDACTED:HOME] and {a: 1}", count: 1 },
       { input: String.raw`C:\Users\alice -f`, expected: "[REDACTED:HOME] -f", count: 1 },
     ];
     for (const { input, expected, count } of proseCases) {
@@ -2588,6 +2606,110 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         count: 2,
         leaks: ["dummysecret", "dummy", "secret", "body"],
       },
+      // Shorthand YAML tags and anchors with embedded `=` credentials
+      {
+        input: "token: !example?password=dummyvalue sample text",
+        expected: "token: !example?password=[REDACTED:SECRET] [REDACTED:SECRET]",
+        count: 2,
+        leaks: ["dummyvalue", "sample", "text"],
+      },
+      {
+        input: "token: !!tag?token=dummy&ok=1 sample text",
+        expected: "token: !!tag?token=[REDACTED:SECRET]&ok=1 [REDACTED:SECRET]",
+        count: 2,
+        leaks: ["dummy", "sample", "text"],
+      },
+      {
+        input: "token: !tag;token=dummy sample text",
+        expected: "token: !tag;token=[REDACTED:SECRET] [REDACTED:SECRET]",
+        count: 2,
+        leaks: ["dummy", "sample", "text"],
+      },
+      {
+        input: "token: !example?password=dummy1&api_key=dummy2 sample text",
+        expected: "token: !example?password=[REDACTED:SECRET]&api_key=[REDACTED:SECRET] [REDACTED:SECRET]",
+        count: 3,
+        leaks: ["dummy1", "dummy2", "sample", "text"],
+      },
+      {
+        input: "token: !example?password=dummyvalue",
+        expected: "token: !example?password=[REDACTED:SECRET]",
+        count: 1,
+        leaks: ["dummyvalue"],
+      },
+      {
+        input:
+          "token: !example?password=dummyvalue |-\n  dummy secret body\nnext: ok",
+        expected:
+          "token: !example?password=[REDACTED:SECRET] |-\n  [REDACTED:SECRET]\nnext: ok",
+        count: 2,
+        leaks: ["dummyvalue", "dummy", "secret", "body"],
+      },
+      {
+        input: "token: &a?password=dummyvalue sample text",
+        expected: "token: &a?password=[REDACTED:SECRET] [REDACTED:SECRET]",
+        count: 2,
+        leaks: ["dummyvalue", "sample", "text"],
+      },
+      {
+        input: "token: &a?api_key=dummy1 !example?password=dummy2 sample text",
+        expected:
+          "token: &a?api_key=[REDACTED:SECRET] !example?password=[REDACTED:SECRET] [REDACTED:SECRET]",
+        count: 3,
+        leaks: ["dummy1", "dummy2", "sample", "text"],
+      },
+      {
+        input: "!example?api_key=dummysecret",
+        expected: "!example?api_key=[REDACTED:SECRET]",
+        count: 1,
+        leaks: ["dummysecret"],
+      },
+      {
+        input: "!!tag?token=dummy1&password=dummy2&ok=1",
+        expected: "!!tag?token=[REDACTED:SECRET]&password=[REDACTED:SECRET]&ok=1",
+        count: 2,
+        leaks: ["dummy1", "dummy2"],
+      },
+      {
+        input: "!tag;token=dummy#frag",
+        expected: "!tag;token=[REDACTED:SECRET]#frag",
+        count: 1,
+        leaks: ["dummy"],
+      },
+      {
+        input: "[!example?api_key=dummysecret]",
+        expected: "[!example?api_key=[REDACTED:SECRET]]",
+        count: 1,
+        leaks: ["dummysecret"],
+      },
+      {
+        input:
+          "{label: !example?password=dummysecret&ok=1 'a } b', token: dummy secret words}",
+        expected:
+          "{label: !example?password=[REDACTED:SECRET]&ok=1 'a } b', token: [REDACTED:SECRET]}",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input: "{!example?password=dummysecret token: dummy secret words}",
+        expected: "{!example?password=[REDACTED:SECRET] token: [REDACTED:SECRET]}",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input:
+          "!example?password=dummysecret&ok=1 &a token: dummy secret words\nnext: ok",
+        expected:
+          "!example?password=[REDACTED:SECRET]&ok=1 &a token: [REDACTED:SECRET]\nnext: ok",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !ns:password:v1 'a } b', token: dummy secret words}",
+        expected: "{label: !ns:password:v1 'a } b', token: [REDACTED:SECRET]}",
+        count: 1,
+        leaks: ["dummy", "secret", "words"],
+      },
     ];
 
     for (const { input, expected, count, leaks } of verbatimUriCases) {
@@ -3347,5 +3469,43 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
     const overflowMasked = overflowMasker.mask(`a=${first} b=${last}`);
     expect(overflowMasked.text).toBe("a=[REDACTED:ENV] b=[REDACTED:ENV]");
     expect(overflowMasked.count).toBe(2);
+
+    // Many overlapping long direct literals matching repeated text merge incrementally per literal
+    // without accumulating O(numLiterals * numRepetitions) span tuples.
+    const chunkBase = Array.from({ length: 700 }, (_, idx) =>
+      String.fromCharCode(97 + ((idx * 7 + 3) % 26)),
+    ).join("");
+    const overlappingDirectLiterals: string[] = [];
+    for (let offset = 0; offset < 120; offset += 1) {
+      overlappingDirectLiterals.push(chunkBase.slice(offset, offset + 560));
+    }
+    // Include short Aho-Corasick literals overlapping the start and end of each chunk
+    const triePrefix = chunkBase.slice(0, 12);
+    const trieSuffix = chunkBase.slice(chunkBase.length - 12);
+    const incrementalMasker = new EnvLiteralMasker([
+      triePrefix,
+      trieSuffix,
+      ...overlappingDirectLiterals,
+    ]);
+    const repeatedChunks = Array.from({ length: 100 }, () => chunkBase).join(" | ");
+    const incStart = performance.now();
+    const incRes = incrementalMasker.mask(repeatedChunks);
+    const incMs = performance.now() - incStart;
+    expect(incRes.count).toBe(100);
+    expect(incRes.text).toBe(Array.from({ length: 100 }, () => "[REDACTED:ENV]").join(" | "));
+    expect(incMs).toBeLessThan(1000);
+
+    // Verify incremental merge with Aho-Corasick spans: bridging, enclosing, and adjacent non-overlapping
+    const bridgeDirect = "CD" + "m".repeat(520) + "EF";
+    const bridgeMasker = new EnvLiteralMasker(["ABCD", "EFGH", "IJKL", bridgeDirect]);
+    const bridged = bridgeMasker.mask(`ABCD${"m".repeat(520)}EFGHIJKL`);
+    expect(bridged.text).toBe("[REDACTED:ENV][REDACTED:ENV]");
+    expect(bridged.count).toBe(2);
+
+    const enclosingDirect = "01" + "ABCD" + "x".repeat(520) + "EFGH" + "23";
+    const enclosingMasker = new EnvLiteralMasker(["ABCD", "EFGH", enclosingDirect]);
+    const enclosed = enclosingMasker.mask(`prefix ${enclosingDirect} suffix`);
+    expect(enclosed.text).toBe("prefix [REDACTED:ENV] suffix");
+    expect(enclosed.count).toBe(1);
   });
 });

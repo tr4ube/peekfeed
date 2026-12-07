@@ -540,7 +540,8 @@ const JSON_SECRET_FIELD_RE = new RegExp(
 const KV_SECRET_KEY_PATTERN = `(?:(?<![A-Za-z0-9_-])${SECRET_FIELD_KEY_PATTERN}|"${SECRET_FIELD_KEY_PATTERN}"|'${SECRET_FIELD_KEY_PATTERN}')`;
 
 const YAML_VERBATIM_TAG = String.raw`!<[^>\s]+>`;
-const YAML_NON_VERBATIM_PROPERTY = String.raw`(?:![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)`;
+const REDACTED_PLACEHOLDER_PATTERN = String.raw`\[REDACTED:[A-Z0-9_]+\]`;
+const YAML_NON_VERBATIM_PROPERTY = String.raw`(?:!(?:[^\s,\[\]{}<>]|${REDACTED_PLACEHOLDER_PATTERN})*|&(?:[^\s,\[\]{}]|${REDACTED_PLACEHOLDER_PATTERN})+)`;
 const YAML_NODE_PROPERTY = String.raw`(?:${YAML_VERBATIM_TAG}|${YAML_NON_VERBATIM_PROPERTY})`;
 const YAML_NODE_PROPERTIES_PREFIX = String.raw`(?:${YAML_VERBATIM_TAG}[ \t]*|${YAML_NON_VERBATIM_PROPERTY}[ \t]+){0,2}`;
 const YAML_NODE_PROPERTY_PAIR = String.raw`(?:${YAML_VERBATIM_TAG}(?:[ \t]*${YAML_NODE_PROPERTY})?|${YAML_NON_VERBATIM_PROPERTY}(?:[ \t]+${YAML_NODE_PROPERTY})?)`;
@@ -653,12 +654,12 @@ function isVerbatimTagWhitespaceCode(input: string, pos: number): boolean {
   return false;
 }
 
-function isVerbatimTagParamStopCode(code: number): boolean {
-  // Stop credential query/param values inside `!<...>` cleanly at `&`, `;`, `#`, `>`, or whitespace/control.
+function isYamlTagParamStopCode(code: number): boolean {
+  // Stop credential query/param values inside YAML tags/properties cleanly at `&`, `;`, `#`, `>`, or whitespace/control.
   return code === 38 || code === 59 || code === 35 || code === 62 || isControlOrWhitespace(code);
 }
 
-function scrubVerbatimTagUriBody(tagBody: string): { text: string; count: number } {
+function scrubYamlTagParamBody(tagBody: string): { text: string; count: number } {
   if (!tagBody.includes("=")) {
     return { text: tagBody, count: 0 };
   }
@@ -672,7 +673,7 @@ function scrubVerbatimTagUriBody(tagBody: string): { text: string; count: number
   while ((match = VERBATIM_TAG_EQ_SECRET_RE.exec(tagBody)) !== null) {
     const valueStart = match.index + match[0].length;
     let valueEnd = valueStart;
-    while (valueEnd < tagBody.length && !isVerbatimTagParamStopCode(tagBody.charCodeAt(valueEnd))) {
+    while (valueEnd < tagBody.length && !isYamlTagParamStopCode(tagBody.charCodeAt(valueEnd))) {
       valueEnd += 1;
     }
 
@@ -1384,6 +1385,10 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   let verbatimTagEnd = -1;
   let verbatimTagAtBlockPrefix = false;
   let verbatimTagBlockIndent = -1;
+  let nonVerbatimPropEnd = -1;
+  let nonVerbatimPropKind: "tag" | "anchor" = "tag";
+  let nonVerbatimPropAtBlockPrefix = false;
+  let nonVerbatimPropBlockIndent = -1;
 
   const resetTopLevelPropertyState = () => {
     topLevelPropertyState = 0;
@@ -1393,6 +1398,10 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     topLevelPropBlockIndent = -1;
     verbatimTagAtBlockPrefix = false;
     verbatimTagBlockIndent = -1;
+    nonVerbatimPropEnd = -1;
+    nonVerbatimPropKind = "tag";
+    nonVerbatimPropAtBlockPrefix = false;
+    nonVerbatimPropBlockIndent = -1;
     blockPropertyKeyIndent = -1;
     blockPrefixPropCount = 0;
   };
@@ -1418,6 +1427,41 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         blockPrefixPropCount = 0;
       }
     }
+  };
+
+  const finishNonVerbatimProp = () => {
+    const endPos = nonVerbatimPropEnd;
+    nonVerbatimPropEnd = -1;
+    prevNonWsCode = endPos > 0 ? input.charCodeAt(endPos - 1) : -1;
+    prevNonWsWasDashSpace = false;
+    if (yamlFlowStack.length > 0) {
+      flowTokenState = "in_property";
+    } else {
+      topLevelPropertyState = 1;
+      topLevelPropKind = nonVerbatimPropKind;
+      topLevelPropHasBody = true;
+      topLevelPropAtBlockPrefix = nonVerbatimPropAtBlockPrefix;
+      topLevelPropBlockIndent = nonVerbatimPropBlockIndent;
+      nonVerbatimPropAtBlockPrefix = false;
+      nonVerbatimPropBlockIndent = -1;
+    }
+  };
+
+  const findNonVerbatimPropertyEnd = (startPos: number, inFlow: boolean): number => {
+    YAML_NON_VERBATIM_PROPERTY_AT_RE.lastIndex = startPos;
+    const propMatch = YAML_NON_VERBATIM_PROPERTY_AT_RE.exec(input);
+    if (!propMatch) {
+      return -1;
+    }
+    const end = propMatch.index + propMatch[0].length;
+    if (end < input.length) {
+      const afterCode = input.charCodeAt(end);
+      const isFlowEnd = inFlow && (afterCode === 44 || afterCode === 125 || afterCode === 93);
+      if (!isHorizontalSpaceCode(afterCode) && !isEolCode(afterCode) && !isFlowEnd) {
+        return -1;
+      }
+    }
+    return end;
   };
 
   const findVerbatimTagEnd = (startPos: number): number => {
@@ -1473,6 +1517,14 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         scannedPos = stopAt;
         if (scannedPos === verbatimTagEnd) {
           finishVerbatimTag();
+        }
+        continue;
+      }
+      if (trackFlowBraces && nonVerbatimPropEnd !== -1) {
+        const stopAt = targetPos < nonVerbatimPropEnd ? targetPos : nonVerbatimPropEnd;
+        scannedPos = stopAt;
+        if (scannedPos === nonVerbatimPropEnd) {
+          finishNonVerbatimProp();
         }
         continue;
       }
@@ -1663,6 +1715,33 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               }
               continue;
             }
+            const pEnd = findNonVerbatimPropertyEnd(scannedPos, yamlFlowStack.length > 0);
+            if (pEnd !== -1) {
+              nonVerbatimPropEnd = pEnd;
+              nonVerbatimPropKind = "tag";
+              if (yamlFlowStack.length === 0) {
+                nonVerbatimPropAtBlockPrefix = wasValidBlockPrefix && blockPrefixPropCount < 2;
+                nonVerbatimPropBlockIndent =
+                  blockPropertyKeyIndent !== -1
+                    ? blockPropertyKeyIndent
+                    : scannedPos - currentLineStart;
+                if (!nonVerbatimPropAtBlockPrefix) {
+                  blockPropertyKeyIndent = -1;
+                  blockPrefixPropCount = 0;
+                }
+                topLevelPropertyState = 0;
+                topLevelPropKind = "none";
+                topLevelPropHasBody = false;
+                topLevelPropAtBlockPrefix = false;
+                topLevelPropBlockIndent = -1;
+              }
+              const stopAt = targetPos < pEnd ? targetPos : pEnd;
+              scannedPos = stopAt;
+              if (scannedPos === pEnd) {
+                finishNonVerbatimProp();
+              }
+              continue;
+            }
             if (yamlFlowStack.length > 0) {
               flowTokenState = "in_property";
             } else {
@@ -1754,6 +1833,17 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               }
             } else if (flowCanStartNode) {
               if (code === 33 || code === 38) {
+                const pEnd = findNonVerbatimPropertyEnd(scannedPos, true);
+                if (pEnd !== -1) {
+                  nonVerbatimPropEnd = pEnd;
+                  nonVerbatimPropKind = code === 33 ? "tag" : "anchor";
+                  const stopAt = targetPos < pEnd ? targetPos : pEnd;
+                  scannedPos = stopAt;
+                  if (scannedPos === pEnd) {
+                    finishNonVerbatimProp();
+                  }
+                  continue;
+                }
                 flowTokenState = "in_property";
               } else {
                 flowTokenState = "in_plain";
@@ -1765,6 +1855,31 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
             }
           } else {
             if (canStartTopLevelProperty && code === 38) {
+              const pEnd = findNonVerbatimPropertyEnd(scannedPos, false);
+              if (pEnd !== -1) {
+                nonVerbatimPropEnd = pEnd;
+                nonVerbatimPropKind = "anchor";
+                nonVerbatimPropAtBlockPrefix = wasValidBlockPrefix && blockPrefixPropCount < 2;
+                nonVerbatimPropBlockIndent =
+                  blockPropertyKeyIndent !== -1
+                    ? blockPropertyKeyIndent
+                    : scannedPos - currentLineStart;
+                if (!nonVerbatimPropAtBlockPrefix) {
+                  blockPropertyKeyIndent = -1;
+                  blockPrefixPropCount = 0;
+                }
+                topLevelPropertyState = 0;
+                topLevelPropKind = "none";
+                topLevelPropHasBody = false;
+                topLevelPropAtBlockPrefix = false;
+                topLevelPropBlockIndent = -1;
+                const stopAt = targetPos < pEnd ? targetPos : pEnd;
+                scannedPos = stopAt;
+                if (scannedPos === pEnd) {
+                  finishNonVerbatimProp();
+                }
+                continue;
+              }
               topLevelPropertyState = 1;
               topLevelPropKind = "anchor";
               topLevelPropHasBody = false;
@@ -1824,7 +1939,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       }
       const tagContentEnd = verbatimTagEnd - 1;
       let valueEnd = afterSep;
-      while (valueEnd < tagContentEnd && !isVerbatimTagParamStopCode(input.charCodeAt(valueEnd))) {
+      while (valueEnd < tagContentEnd && !isYamlTagParamStopCode(input.charCodeAt(valueEnd))) {
         valueEnd += 1;
       }
       const rawValue = input.slice(afterSep, valueEnd);
@@ -1837,6 +1952,31 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       KV_SECRET_KEY_SEP_RE.lastIndex = valueEnd;
       advanceScannerTo(valueEnd, true);
       continue;
+    }
+
+    // Inside a valid shorthand YAML tag (`!example?password=...`, `!!tag?token=...`) or anchor
+    // (`&a?password=...`), redact recognized credential `=` param values within property bounds
+    // while preserving YAML block/flow property tracking for subsequent keys and values.
+    if (nonVerbatimPropEnd > scannedPos) {
+      if (sep === "=") {
+        let valueEnd = afterSep;
+        while (valueEnd < nonVerbatimPropEnd && !isYamlTagParamStopCode(input.charCodeAt(valueEnd))) {
+          valueEnd += 1;
+        }
+        const rawValue = input.slice(afterSep, valueEnd);
+        if (rawValue && !ALREADY_REDACTED_EXACT_RE.test(rawValue)) {
+          out += input.slice(copyFrom, afterSep);
+          out += "[REDACTED:SECRET]";
+          copyFrom = valueEnd;
+          count += 1;
+        }
+        KV_SECRET_KEY_SEP_RE.lastIndex = valueEnd;
+        advanceScannerTo(valueEnd, true);
+        continue;
+      }
+      if (afterSep < nonVerbatimPropEnd) {
+        continue;
+      }
     }
 
     const hasValidBlockPrefix = lineIsBlockPrefix && !pendingBlockDash;
@@ -1949,35 +2089,27 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           isVerbatimTagProp = true;
           propEnd = verbatimEnd;
         } else {
-          YAML_NON_VERBATIM_PROPERTY_AT_RE.lastIndex = propPos;
-          const propMatch = YAML_NON_VERBATIM_PROPERTY_AT_RE.exec(input);
-          if (!propMatch) {
-            break;
-          }
-          propEnd = propMatch.index + propMatch[0].length;
-        }
-        if (propEnd < input.length) {
-          const afterPropCode = input.charCodeAt(propEnd);
-          const isFlowEnd =
-            isYamlFlowMappingEntry &&
-            (afterPropCode === 44 || afterPropCode === 125 || afterPropCode === 93);
-          if (
-            !isVerbatimTagProp &&
-            !isHorizontalSpaceCode(afterPropCode) &&
-            !isEolCode(afterPropCode) &&
-            !isFlowEnd
-          ) {
+          propEnd = findNonVerbatimPropertyEnd(propPos, isYamlFlowMappingEntry);
+          if (propEnd === -1) {
             break;
           }
         }
 
         if (isVerbatimTagProp) {
-          const tagScrub = scrubVerbatimTagUriBody(input.slice(propPos + 2, propEnd - 1));
+          const tagScrub = scrubYamlTagParamBody(input.slice(propPos + 2, propEnd - 1));
           if (tagScrub.count > 0) {
             out += input.slice(copyFrom, propPos + 2);
             out += tagScrub.text;
             copyFrom = propEnd - 1;
             count += tagScrub.count;
+          }
+        } else if (propEnd > propPos + 1) {
+          const propScrub = scrubYamlTagParamBody(input.slice(propPos + 1, propEnd));
+          if (propScrub.count > 0) {
+            out += input.slice(copyFrom, propPos + 1);
+            out += propScrub.text;
+            copyFrom = propEnd;
+            count += propScrub.count;
           }
         }
 
@@ -2360,9 +2492,10 @@ const WINDOWS_BARE_PROSE_STOPWORDS = String.raw`(?:and|or|to|in|on|at|by|for|of|
 const WINDOWS_BARE_LOWER_PART = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'\u2019-]))(?:\p{Ll}\.|[\p{Ll}\p{Lo}](?:${APOSTROPHE_IN_NAME}|[\p{L}\p{N}_-])*)`;
 const WINDOWS_BARE_ISOLATED_FIRST = String.raw`(?:\p{L}\.|${USER_SEGMENT}(?<![.!?]))`;
 const WINDOWS_BARE_ISOLATED_PART = String.raw`(?:${WINDOWS_BARE_NAME_PART}|${WINDOWS_BARE_LOWER_PART})`;
-const WINDOWS_BARE_HARD_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|["\x60<>()\[\]{},;|]|['\u2019](?![\p{L}\p{N}])|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|]))`;
+const WINDOWS_BARE_HARD_END_BODY = String.raw`$|\r\n?|\n|["\x60<>()\[\]{},;|]|['\u2019](?![\p{L}\p{N}])|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|])|[ \t]+(?:$|\r\n?|\n|[>)\]},;|]|["\x60'\u2019](?=$|[\s>)\]},;:.!?])|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|]))`;
+const WINDOWS_BARE_HARD_END = String.raw`(?=${WINDOWS_BARE_HARD_END_BODY})`;
 const WINDOWS_BARE_HARD_END_PART = String.raw`(?:\p{L}\.|[\p{L}\p{N}_](?:${APOSTROPHE_IN_NAME}|[\p{L}\p{N}_-])*(?<![-]))`;
-const WINDOWS_BARE_ISOLATED_END = String.raw`(?=[ \t]*(?:$|\r\n?|\n)|["\x60<>()\[\]{},;|]|['\u2019](?![\p{L}\p{N}])|:(?![/\\])|[.!?](?=$|[\s'"\u2019\x60<>()\[\]{},;:|])| +(?:[A-Za-z]:[/\\]|(?:${WINDOWS_BARE_PROSE_STOPWORDS}|${WINDOWS_BARE_UPPER_STOPWORDS})(?![\p{L}\p{N}_'\u2019-])))`;
+const WINDOWS_BARE_ISOLATED_END = String.raw`(?=${WINDOWS_BARE_HARD_END_BODY}| +(?:[A-Za-z]:[/\\]|(?:${WINDOWS_BARE_PROSE_STOPWORDS}|${WINDOWS_BARE_UPPER_STOPWORDS})(?![\p{L}\p{N}_'\u2019-])))`;
 const WINDOWS_SLASH_CONT_SEGMENT = String.raw`(?!${WINDOWS_BARE_PROSE_STOPWORDS}(?![\p{L}\p{N}_'\u2019/\\-])|${WINDOWS_BARE_UPPER_STOPWORDS}(?![\p{L}\p{N}_'\u2019/\\-]))${USER_SEGMENT}`;
 const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${WINDOWS_SLASH_CONT_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+(?: +${WINDOWS_BARE_HARD_END_PART}${WINDOWS_BARE_HARD_END}|${WINDOWS_BARE_NAME_BOUNDARY})|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){0,2} +${WINDOWS_BARE_HARD_END_PART}${WINDOWS_BARE_HARD_END}|${WINDOWS_BARE_ISOLATED_FIRST}(?: +${WINDOWS_BARE_ISOLATED_PART}){1,3}${WINDOWS_BARE_ISOLATED_END}|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
