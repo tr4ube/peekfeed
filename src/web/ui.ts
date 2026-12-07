@@ -911,8 +911,9 @@ const SHARED_VIEWER_JS = String.raw`
       if (typeof ev.seq === "number") return ev.seq;
       return null;
     }
-    function upsertEventRecord(list, byId, seenNoIdSeqs, ev) {
+    function upsertEventRecord(list, byId, seenNoIdSeqs, ev, opts) {
       if (!ev) return { changed: false, isNew: false, latestSeq: null };
+      const replaceSameSeq = Boolean(opts && (opts.replaceSameSeq || opts.authoritative));
       const incomingFirst = typeof ev.firstSeq === "number"
         ? ev.firstSeq
         : (typeof ev.seq === "number" ? ev.seq : null);
@@ -923,7 +924,9 @@ const SHARED_VIEWER_JS = String.raw`
         const eventId = String(ev.id);
         const existing = byId.get(eventId);
         if (existing) {
-          if (incomingLatest != null && existing.latestSeq != null && incomingLatest <= existing.latestSeq) {
+          const isOlder = incomingLatest != null && existing.latestSeq != null && incomingLatest < existing.latestSeq;
+          const isSameSeq = incomingLatest != null && existing.latestSeq != null && incomingLatest === existing.latestSeq;
+          if (isOlder || (isSameSeq && !replaceSameSeq)) {
             if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
               existing.firstSeq = incomingFirst;
               list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
@@ -948,14 +951,35 @@ const SHARED_VIEWER_JS = String.raw`
           latestSeq: incomingLatest,
         });
         byId.set(eventId, entry);
+        const needsSort = list.length > 0 && eventSortSeq(list[list.length - 1]) > eventSortSeq(entry);
         list.push(entry);
-        list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+        if (needsSort) {
+          list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+        }
         return { changed: true, isNew: true, latestSeq: incomingLatest };
       }
 
       if (incomingLatest != null) {
         const seqKey = "s:" + incomingLatest;
         if (seenNoIdSeqs.has(seqKey)) {
+          if (!replaceSameSeq) {
+            return { changed: false, isNew: false, latestSeq: incomingLatest };
+          }
+          for (let i = 0; i < list.length; i += 1) {
+            const existing = list[i];
+            if ((existing.id == null || existing.id === "") && eventLatestSeq(existing) === incomingLatest) {
+              if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
+                existing.firstSeq = incomingFirst;
+              }
+              existing.latestSeq = incomingLatest;
+              existing.seq = incomingLatest;
+              existing.kind = ev.kind;
+              existing.ts = ev.ts;
+              existing.payload = ev.payload;
+              existing.redactions = ev.redactions;
+              return { changed: true, isNew: false, latestSeq: incomingLatest };
+            }
+          }
           return { changed: false, isNew: false, latestSeq: incomingLatest };
         }
         seenNoIdSeqs.add(seqKey);
@@ -964,8 +988,11 @@ const SHARED_VIEWER_JS = String.raw`
         firstSeq: incomingFirst,
         latestSeq: incomingLatest,
       });
+      const needsSort = list.length > 0 && eventSortSeq(list[list.length - 1]) > eventSortSeq(entry);
       list.push(entry);
-      list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+      if (needsSort) {
+        list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
+      }
       return { changed: true, isNew: true, latestSeq: incomingLatest };
     }
     function collapseEventsById(events) {
@@ -2098,15 +2125,22 @@ ${SHARED_VIEWER_JS}
       },
     });
 
-    function computeFeedSignature(events, level) {
-      return level + "|" + events.map((ev) => {
+    function computeFeedSignature(events, level, disclosureRevision) {
+      const revPart = typeof disclosureRevision === "number" ? ":" + String(disclosureRevision) : "";
+      return level + revPart + "|" + events.map((ev) => {
         const p = ev.payload || {};
         const attSig = Array.isArray(p.attachments)
           ? p.attachments.map((a) => String(a.id) + ":" + (a.shared ? "1" : "0")).join(",")
           : "";
+        const discSig =
+          (p.logsHidden ? "1" : "0") +
+          ":" + (p.toolLog ? String(p.toolLog.length) : "0") +
+          ":" + (p.transcript ? String(p.transcript.length) : "0") +
+          ":" + (p.rawStdout ? String(p.rawStdout.length) : "0") +
+          ":" + (p.rawFileContent ? String(p.rawFileContent.length) : "0");
         const fSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
         const lSeq = ev.latestSeq != null ? ev.latestSeq : ev.seq;
-        return String(fSeq) + "/" + String(lSeq) + ":" + String(ev.id || "") + ":" + ev.kind + ":" + String(p.status || "") + ":" + attSig;
+        return String(fSeq) + "/" + String(lSeq) + ":" + String(ev.id || "") + ":" + ev.kind + ":" + String(p.status || "") + ":" + attSig + ":" + discSig;
       }).join(";");
     }
 
@@ -2180,7 +2214,7 @@ ${SHARED_VIEWER_JS}
       document.getElementById("live-wait").classList.toggle("hidden", !isActive);
 
       const visibleEvents = collapseEventsById((data.events || []).filter((e) => e.kind !== "goal_update"));
-      const nextSig = computeFeedSignature(visibleEvents, latestDisclosureLevel);
+      const nextSig = computeFeedSignature(visibleEvents, latestDisclosureLevel, st.disclosureRevision);
       if (nextSig !== lastFeedSig) {
         lastFeedSig = nextSig;
         latestVisibleEvents = visibleEvents;
@@ -2879,11 +2913,31 @@ ${SHARED_VIEWER_JS}
     let filesDrawerOpen = false;
     let unreadCount = 0;
     let lastDisclosureLevel = null;
+    let lastDisclosureSignature = null;
+    let observedDisclosureRevision = null;
+    let reconciledDisclosureRevision = null;
+    let reconciledStatusRevision = null;
+    let disclosureResyncRequired = false;
+    let disclosureResyncPending = false;
+    let disclosureResyncInFlight = false;
     let hasReceivedSseDisclosure = false;
     let syncEpoch = 0;
+    let activeResyncLiveBuffer = null;
+    let activeResyncEpoch = -1;
+    let activeResyncAbortController = null;
+    let disclosureResyncRetryTimer = null;
+    let sseReconnectTimer = null;
+    const MAX_DISCLOSURE_RESYNC_RETRIES = 5;
+    const DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS = 10000;
+    const MAX_RESYNC_LIVE_BUFFER_EVENTS = 1000;
+    const MAX_RESYNC_LIVE_BUFFER_BYTES = 2 * 1024 * 1024;
     let initialBacklogSettled = false;
     let liveStarted = false;
     let maxSeenSeq = 0;
+    let lastStatusTitle = null;
+    let lastStatusGoal = null;
+    let lastStatusGoalSeq = null;
+    let lastStatusLatestSeq = null;
     let sseOpenedAt = 0;
     let lastSseMessageAt = 0;
     let sseErrored = false;
@@ -2943,7 +2997,34 @@ ${SHARED_VIEWER_JS}
       scrollToLatest(true);
     });
 
+    function clearDisclosureResyncRetry() {
+      if (disclosureResyncRetryTimer !== null) {
+        clearTimeout(disclosureResyncRetryTimer);
+        disclosureResyncRetryTimer = null;
+      }
+    }
+
+    function clearSseReconnectTimer() {
+      if (sseReconnectTimer !== null) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
+      }
+    }
+
+    function abortActiveResync() {
+      if (activeResyncAbortController) {
+        const ctrl = activeResyncAbortController;
+        activeResyncAbortController = null;
+        try { ctrl.abort(); } catch {}
+      }
+      activeResyncLiveBuffer = null;
+      activeResyncEpoch = -1;
+    }
+
     function stopLiveBackgroundTasks() {
+      clearDisclosureResyncRetry();
+      clearSseReconnectTimer();
+      abortActiveResync();
       if (fallbackPollTimer !== null) {
         clearInterval(fallbackPollTimer);
         fallbackPollTimer = null;
@@ -2961,6 +3042,21 @@ ${SHARED_VIEWER_JS}
         activeEventSource = null;
       }
     }
+
+    window.addEventListener("pagehide", stopLiveBackgroundTasks);
+    window.addEventListener("beforeunload", stopLiveBackgroundTasks);
+    window.addEventListener("pageshow", (event) => {
+      const isPersisted = Boolean(event && event.persisted);
+      if (!liveStarted || streamState !== "active" || !guestToken) return;
+      if (!isPersisted && activeEventSource) return;
+      const nextEpoch = ++syncEpoch;
+      pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+      hasReceivedSseDisclosure = false;
+      startTtlTimer();
+      startFallbackPollTimer();
+      connectSse();
+      void resyncAfterDisclosureChange(nextEpoch, 0);
+    });
 
     function setHeaderState(state) {
       streamState = state || "stopped";
@@ -3162,6 +3258,12 @@ ${SHARED_VIEWER_JS}
         toggleBtn.textContent = (activeBase ? countLabel + " · " + activeBase : countLabel) + (filesDrawerOpen ? " ▾" : " ▸");
         toggleBtn.setAttribute("aria-expanded", filesDrawerOpen ? "true" : "false");
         toggleBtn.classList.toggle("has-filter", Boolean(selectedFileFilter));
+      } else {
+        selectedFileFilter = null;
+        filesDrawerOpen = false;
+        toggleBtn.textContent = "0 files ▸";
+        toggleBtn.setAttribute("aria-expanded", "false");
+        toggleBtn.classList.remove("has-filter");
       }
       box.innerHTML = activeFilesList.map((f) => {
         const base = splitFilePath(f).base || f;
@@ -3237,29 +3339,184 @@ ${SHARED_VIEWER_JS}
       return parts.filter(Boolean).join(" ").toLowerCase().indexOf(qLower) !== -1;
     }
 
-    function sanitizeEventForClientDisclosure(ev, level) {
-      if (
-        level === "activity_only" &&
-        ev &&
-        ev.kind === "subagent_summary" &&
-        ev.payload &&
-        ev.payload.transcript !== undefined
-      ) {
-        const nextPayload = Object.assign({}, ev.payload);
-        delete nextPayload.transcript;
-        return Object.assign({}, ev, { payload: nextPayload });
+    function sanitizeEventForClientDisclosure(ev, level, failClosedRevocable) {
+      if (!ev || !ev.payload) return ev;
+      if (ev.kind === "subagent_summary") {
+        if (failClosedRevocable) {
+          const nextPayload = Object.assign({}, ev.payload);
+          delete nextPayload.transcript;
+          delete nextPayload.toolLog;
+          nextPayload.logsHidden = true;
+          return Object.assign({}, ev, { payload: nextPayload });
+        }
+        if (level === "activity_only" && ev.payload.transcript !== undefined) {
+          const nextPayload = Object.assign({}, ev.payload);
+          delete nextPayload.transcript;
+          return Object.assign({}, ev, { payload: nextPayload });
+        }
+      } else if (failClosedRevocable && ev.kind === "activity") {
+        if (ev.payload.rawStdout !== undefined || ev.payload.rawFileContent !== undefined) {
+          const nextPayload = Object.assign({}, ev.payload);
+          const suppressed = Array.isArray(nextPayload.suppressedFields)
+            ? nextPayload.suppressedFields.slice()
+            : [];
+          if (nextPayload.rawStdout !== undefined) {
+            delete nextPayload.rawStdout;
+            if (!suppressed.includes("rawStdout")) suppressed.push("rawStdout");
+          }
+          if (nextPayload.rawFileContent !== undefined) {
+            delete nextPayload.rawFileContent;
+            if (!suppressed.includes("rawFileContent")) suppressed.push("rawFileContent");
+          }
+          nextPayload.suppressedFields = suppressed;
+          return Object.assign({}, ev, { payload: nextPayload });
+        }
+      } else if (failClosedRevocable && ev.kind === "file_change") {
+        if (ev.payload.rawFileContent !== undefined) {
+          const nextPayload = Object.assign({}, ev.payload);
+          delete nextPayload.rawFileContent;
+          const suppressed = Array.isArray(nextPayload.suppressedFields)
+            ? nextPayload.suppressedFields.slice()
+            : [];
+          if (!suppressed.includes("rawFileContent")) suppressed.push("rawFileContent");
+          nextPayload.suppressedFields = suppressed;
+          return Object.assign({}, ev, { payload: nextPayload });
+        }
+      } else if (failClosedRevocable && ev.kind === "chat" && Array.isArray(ev.payload.attachments)) {
+        let changedAtt = false;
+        const safeAtts = ev.payload.attachments.map((att) => {
+          if (!att || (!att.shared && att.url === undefined)) return att;
+          changedAtt = true;
+          const copy = Object.assign({}, att, { shared: false });
+          delete copy.url;
+          return copy;
+        });
+        if (changedAtt) {
+          return Object.assign({}, ev, {
+            payload: Object.assign({}, ev.payload, { attachments: safeAtts }),
+          });
+        }
       }
       return ev;
     }
 
-    function addEventDedup(ev, outcome) {
+    function estimateResyncLiveEventBytes(ev, rawText) {
+      if (typeof rawText === "string") {
+        return Math.max(64, rawText.length * 2);
+      }
+      try {
+        const serialized = JSON.stringify(ev);
+        return Math.max(64, serialized ? serialized.length * 2 : 64);
+      } catch {
+        return 4096;
+      }
+    }
+
+    function createResyncLiveBuffer(maxCount, maxBytes) {
+      return {
+        items: [],
+        bytes: 0,
+        overflowed: false,
+        maxCount:
+          typeof maxCount === "number" && maxCount > 0
+            ? Math.floor(maxCount)
+            : MAX_RESYNC_LIVE_BUFFER_EVENTS,
+        maxBytes:
+          typeof maxBytes === "number" && maxBytes > 0
+            ? Math.floor(maxBytes)
+            : MAX_RESYNC_LIVE_BUFFER_BYTES,
+      };
+    }
+
+    function pushResyncLiveBuffer(buf, ev, revision, rawText) {
+      if (!buf || buf.overflowed) return false;
+      const itemBytes = estimateResyncLiveEventBytes(ev, rawText);
+      if (buf.items.length >= buf.maxCount || buf.bytes + itemBytes > buf.maxBytes) {
+        buf.overflowed = true;
+        buf.items.length = 0;
+        buf.bytes = 0;
+        return false;
+      }
+      buf.items.push({ ev, revision });
+      buf.bytes += itemBytes;
+      return true;
+    }
+
+    function createFetchTimeout(timeoutMs, externalSignal) {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      let timerId = null;
+      let timedOut = false;
+      let rejectAbort = null;
+      const abortPromise = new Promise((_, reject) => {
+        rejectAbort = reject;
+      });
+      abortPromise.catch(() => {});
+
+      const triggerAbort = (reason) => {
+        if (controller && !controller.signal.aborted) {
+          try {
+            controller.abort(reason);
+          } catch {
+            try { controller.abort(); } catch {}
+          }
+        }
+        if (rejectAbort) {
+          const fn = rejectAbort;
+          rejectAbort = null;
+          fn(reason);
+        }
+      };
+
+      const onExternalAbort = () => {
+        triggerAbort(new Error("Request aborted"));
+      };
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          onExternalAbort();
+        } else if (typeof externalSignal.addEventListener === "function") {
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
+      if (typeof timeoutMs === "number" && timeoutMs > 0 && (!controller || !controller.signal.aborted)) {
+        timerId = setTimeout(() => {
+          timerId = null;
+          timedOut = true;
+          triggerAbort(new Error("Request timed out"));
+        }, timeoutMs);
+      }
+
+      return {
+        signal: controller ? controller.signal : undefined,
+        race(promise) {
+          return Promise.race([promise, abortPromise]);
+        },
+        isTimedOut() {
+          return timedOut;
+        },
+        cleanup() {
+          if (timerId !== null) {
+            clearTimeout(timerId);
+            timerId = null;
+          }
+          if (externalSignal && typeof externalSignal.removeEventListener === "function") {
+            externalSignal.removeEventListener("abort", onExternalAbort);
+          }
+        },
+      };
+    }
+
+    function addEventDedup(ev, outcome, opts) {
       if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) return false;
       const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
       const incomingLatest = eventLatestSeq(safeEv);
       if (incomingLatest != null && incomingLatest > maxSeenSeq) {
         maxSeenSeq = incomingLatest;
       }
-      const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv);
+      if (activeResyncLiveBuffer && activeResyncEpoch === syncEpoch && !(opts && opts.fromBacklog)) {
+        pushResyncLiveBuffer(activeResyncLiveBuffer, safeEv, observedDisclosureRevision);
+      }
+      const res = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv, opts);
       if (outcome) {
         outcome.isNew = res.isNew;
         outcome.updated = res.changed && !res.isNew;
@@ -3267,10 +3524,150 @@ ${SHARED_VIEWER_JS}
       return res.changed;
     }
 
-    function pruneClientStateForDisclosure(level) {
+    function needsDisclosureReconciliation() {
+      if (disclosureResyncRequired || disclosureResyncPending) return true;
+      if (
+        observedDisclosureRevision !== null &&
+        reconciledDisclosureRevision !== null &&
+        reconciledDisclosureRevision < observedDisclosureRevision
+      ) {
+        return true;
+      }
+      if (
+        observedDisclosureRevision !== null &&
+        reconciledStatusRevision !== null &&
+        reconciledStatusRevision < observedDisclosureRevision
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    function ensureDisclosureResyncIfNeeded() {
+      if (streamState !== "active" || !guestToken) return false;
+      if (!needsDisclosureReconciliation()) return false;
+      if (disclosureResyncInFlight || disclosureResyncRetryTimer !== null) return false;
+      const nextEpoch = ++syncEpoch;
+      void resyncAfterDisclosureChange(nextEpoch, 0);
+      return true;
+    }
+
+    function findNewestGoalEvent(list) {
+      let best = null;
+      let bestSeq = -Infinity;
+      for (let i = 0; i < list.length; i += 1) {
+        const ev = list[i];
+        if (
+          !ev ||
+          ev.kind !== "goal_update" ||
+          !ev.payload ||
+          typeof ev.payload.goal !== "string" ||
+          !ev.payload.goal
+        ) {
+          continue;
+        }
+        const seq = eventLatestSeq(ev);
+        const rank = seq != null ? seq : -Infinity;
+        if (best === null || rank >= bestSeq) {
+          best = ev;
+          bestSeq = rank;
+        }
+      }
+      return best;
+    }
+
+    function resolveDisplayedGoal(opts) {
+      const preferReceived = Boolean(opts && opts.preferReceived);
+      const newestGoalEv = findNewestGoalEvent(received);
+      const newestGoal = newestGoalEv ? newestGoalEv.payload.goal : null;
+      const newestGoalSeq = newestGoalEv ? eventLatestSeq(newestGoalEv) : null;
+
+      if (newestGoal) {
+        if (!lastStatusGoal) return newestGoal;
+        if (newestGoalSeq !== null && lastStatusGoalSeq !== null) {
+          if (preferReceived ? newestGoalSeq >= lastStatusGoalSeq : newestGoalSeq > lastStatusGoalSeq) {
+            return newestGoal;
+          }
+          return lastStatusGoal;
+        }
+        if (preferReceived) {
+          return newestGoal;
+        }
+      }
+      return lastStatusGoal;
+    }
+
+    function setMetaContent(propertyName, value) {
+      if (typeof document.querySelector !== "function") return;
+      const el = document.querySelector('meta[property="' + propertyName + '"]');
+      if (el && typeof el.setAttribute === "function") {
+        el.setAttribute("content", value);
+      }
+    }
+
+    function updateDocumentMetadata(titleText, descriptionText) {
+      const safeTitle = titleText ? ("peekfeed — " + titleText) : "peekfeed — Shared Session";
+      const safeDesc = descriptionText || "Read-only live agent session";
+      document.title = safeTitle;
+      setMetaContent("og:title", safeTitle);
+      setMetaContent("og:description", safeDesc);
+    }
+
+    function renderDisplayedGoal(opts) {
+      if (disclosureResyncPending) return;
+      const resolvedGoal = resolveDisplayedGoal(opts);
+      const showPlaceholder = Boolean(opts && opts.showPlaceholder);
+      if (!resolvedGoal && !showPlaceholder) return;
+      const goalEl = document.getElementById("g-goal");
+      goalEl.textContent = "";
+      goalEl.innerHTML = resolvedGoal ? hl(resolvedGoal) : "セッションを待機中...";
+      updateDocumentMetadata(lastStatusTitle, resolvedGoal);
+    }
+
+    function pruneClientStateForDisclosure(level, opts) {
+      const failClosedRevocable = Boolean(opts && opts.failClosedRevocable);
+      if (failClosedRevocable) {
+        disclosureResyncPending = true;
+        disclosureResyncRequired = true;
+        reconciledStatusRevision = null;
+        lastStatusTitle = null;
+        lastStatusGoal = null;
+        lastStatusGoalSeq = null;
+        lastStatusLatestSeq = null;
+        activeFilesList = [];
+        selectedFileFilter = null;
+        filesDrawerOpen = false;
+        renderActiveFilesChips();
+        const goalEl = document.getElementById("g-goal");
+        goalEl.innerHTML = "";
+        goalEl.textContent = "Refreshing view…";
+        const eyebrowEl = document.getElementById("g-session-eyebrow");
+        eyebrowEl.innerHTML = "";
+        eyebrowEl.textContent = "Refreshing view…";
+        eyebrowEl.title = "";
+        const freshnessPillEl = document.getElementById("g-freshness-pill");
+        const freshnessLabelEl = document.getElementById("g-freshness-label");
+        if (freshnessPillEl) {
+          freshnessPillEl.className = "freshness-pill hidden";
+          freshnessPillEl.title = "";
+        }
+        if (freshnessLabelEl) {
+          freshnessLabelEl.textContent = "";
+        }
+        updateDocumentMetadata(null, "Read-only live agent session");
+        received.length = 0;
+        byEventId.clear();
+        seenNoIdSeqs.clear();
+        unreadCount = 0;
+        updateJumpPill();
+        syncViewTabs();
+        renderFeed();
+        return;
+      }
       if (level === "chat_only") {
         activeFilesList = [];
         selectedFileFilter = null;
+        filesDrawerOpen = false;
         renderActiveFilesChips();
       }
       const prev = received.slice();
@@ -3281,7 +3678,7 @@ ${SHARED_VIEWER_JS}
       for (let i = 0; i < prev.length; i += 1) {
         const ev = prev[i];
         if (!isEventAllowedByDisclosure(ev, level)) continue;
-        const safeEv = sanitizeEventForClientDisclosure(ev, level);
+        const safeEv = sanitizeEventForClientDisclosure(ev, level, false);
         const evLatest = eventLatestSeq(safeEv);
         if (evLatest != null && evLatest > nextMax) nextMax = evLatest;
         upsertEventRecord(received, byEventId, seenNoIdSeqs, safeEv);
@@ -3293,89 +3690,437 @@ ${SHARED_VIEWER_JS}
       renderFeed();
     }
 
-    async function fetchAuthorizedBacklog(activeEpoch) {
+    async function fetchAuthorizedBacklog(activeEpoch, opts) {
+      const authoritative = Boolean(opts && opts.authoritative);
+      let effectiveLevel = (opts && opts.targetLevel) || disclosureLevel;
+      const expectedRevision =
+        opts && typeof opts.expectedRevision === "number" ? opts.expectedRevision : null;
+      const targetLatestSeq =
+        opts &&
+        typeof opts.targetLatestSeq === "number" &&
+        Number.isFinite(opts.targetLatestSeq) &&
+        opts.targetLatestSeq >= 0
+          ? Math.floor(opts.targetLatestSeq)
+          : null;
+      const maxPages =
+        opts && typeof opts.maxPages === "number" && opts.maxPages > 0
+          ? Math.floor(opts.maxPages)
+          : 10000;
+      const fetchTimeoutMs =
+        opts && typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
+          ? opts.timeoutMs
+          : DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS;
+      const externalSignal = opts && opts.signal ? opts.signal : undefined;
       let cursor = 0;
       const pageLimit = 500;
-      let latestGoal = null;
       let totalAdded = 0;
-      for (let page = 0; page < 10; page += 1) {
-        const eventsRes = await fetch(
-          "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
-          { headers: { "Authorization": "Bearer " + guestToken } },
-        );
-        if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
-        if (!eventsRes.ok) break;
-        const payload = await eventsRes.json();
-        if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
-        const freshEvents = Array.isArray(payload.events) ? payload.events : [];
-        for (let i = 0; i < freshEvents.length; i += 1) {
-          const ev = freshEvents[i];
-          if (addEventDedup(ev)) {
-            totalAdded += 1;
-            if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
-              latestGoal = ev.payload.goal;
+      let reachedEnd = false;
+      let baselineRev = expectedRevision;
+      let stagedMaxSeq = 0;
+      const stagedReceived = authoritative ? [] : null;
+      const stagedById = authoritative ? new Map() : null;
+      const stagedSeenNoIdSeqs = authoritative ? new Set() : null;
+      const ownsLiveBuffer = authoritative && !(opts && opts.liveBuffer);
+      const liveBuffer = authoritative ? ((opts && opts.liveBuffer) || createResyncLiveBuffer()) : null;
+
+      if (ownsLiveBuffer) {
+        activeResyncLiveBuffer = liveBuffer;
+        activeResyncEpoch = activeEpoch;
+      }
+
+      try {
+        for (let page = 0; page < maxPages; page += 1) {
+          if (liveBuffer && liveBuffer.overflowed) {
+            return { aborted: true, totalAdded, overflowed: true };
+          }
+          const pageTimeout = createFetchTimeout(fetchTimeoutMs, externalSignal);
+          let payload;
+          try {
+            const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
+            if (pageTimeout.signal) fetchOpts.signal = pageTimeout.signal;
+            const eventsRes = await pageTimeout.race(
+              fetch(
+                "/api/stream/events?afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+                fetchOpts,
+              ),
+            );
+            if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+            if (!eventsRes.ok) return { aborted: true, totalAdded, status: eventsRes.status };
+            payload = await pageTimeout.race(eventsRes.json());
+          } catch {
+            return { aborted: true, totalAdded, timedOut: pageTimeout.isTimedOut() };
+          } finally {
+            pageTimeout.cleanup();
+          }
+          if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+          if (liveBuffer && liveBuffer.overflowed) {
+            return { aborted: true, totalAdded, overflowed: true };
+          }
+          if (typeof payload.disclosureRevision === "number") {
+            const pageRev = payload.disclosureRevision;
+            if (observedDisclosureRevision !== null && pageRev < observedDisclosureRevision) {
+              return { aborted: true, totalAdded, staleRevision: true };
+            }
+            if (observedDisclosureRevision === null || pageRev > observedDisclosureRevision) {
+              observedDisclosureRevision = pageRev;
+            }
+            if (!authoritative && reconciledStatusRevision !== null && pageRev !== reconciledStatusRevision) {
+              return { aborted: true, totalAdded, revisionChanged: true };
+            }
+            if (baselineRev === null) {
+              baselineRev = pageRev;
+            } else if (pageRev !== baselineRev) {
+              return { aborted: true, totalAdded, revisionChanged: true };
             }
           }
+          if (!authoritative && payload.disclosureLevel && lastDisclosureLevel === null) {
+            applyAllowedViews(payload.allowedGuestViews, payload.disclosureLevel);
+            effectiveLevel = disclosureLevel;
+          }
+          const freshEvents = Array.isArray(payload.events) ? payload.events : [];
+          for (let i = 0; i < freshEvents.length; i += 1) {
+            const ev = freshEvents[i];
+            if (authoritative) {
+              if (!ev || !isEventAllowedByDisclosure(ev, effectiveLevel)) continue;
+              const safeEv = sanitizeEventForClientDisclosure(ev, effectiveLevel);
+              const incomingLatest = eventLatestSeq(safeEv);
+              if (incomingLatest != null && incomingLatest > stagedMaxSeq) {
+                stagedMaxSeq = incomingLatest;
+              }
+              const res = upsertEventRecord(
+                stagedReceived,
+                stagedById,
+                stagedSeenNoIdSeqs,
+                safeEv,
+                { replaceSameSeq: true },
+              );
+              if (res.changed) {
+                totalAdded += 1;
+              }
+            } else {
+              if (addEventDedup(ev, null, { replaceSameSeq: true, fromBacklog: true })) {
+                totalAdded += 1;
+              }
+            }
+          }
+          const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
+          const prevCursor = cursor;
+          if (nextCursor > cursor) {
+            cursor = nextCursor;
+          }
+          if (authoritative) {
+            if (cursor > stagedMaxSeq) stagedMaxSeq = cursor;
+          } else if (cursor > maxSeenSeq) {
+            maxSeenSeq = cursor;
+          }
+          const boundarySeq =
+            targetLatestSeq !== null
+              ? targetLatestSeq
+              : (!authoritative && lastStatusLatestSeq !== null ? lastStatusLatestSeq : null);
+          if (
+            freshEvents.length === 0 ||
+            nextCursor <= prevCursor ||
+            (boundarySeq !== null && cursor >= boundarySeq)
+          ) {
+            reachedEnd = true;
+            break;
+          }
         }
-        const nextCursor = typeof payload.nextCursor === "number" ? payload.nextCursor : cursor;
-        if (nextCursor > maxSeenSeq) maxSeenSeq = nextCursor;
-        if (freshEvents.length < pageLimit || nextCursor <= cursor) {
-          break;
+        if (!reachedEnd) {
+          return { aborted: true, totalAdded };
         }
-        cursor = nextCursor;
+        if (authoritative) {
+          if (activeEpoch !== syncEpoch) return { aborted: true, totalAdded };
+          if (liveBuffer && liveBuffer.overflowed) {
+            return { aborted: true, totalAdded, overflowed: true };
+          }
+          received.length = 0;
+          byEventId.clear();
+          seenNoIdSeqs.clear();
+          for (let i = 0; i < stagedReceived.length; i += 1) {
+            const ev = stagedReceived[i];
+            received.push(ev);
+            if (ev.id != null && ev.id !== "") {
+              byEventId.set(String(ev.id), ev);
+            } else {
+              const evLatest = eventLatestSeq(ev);
+              if (evLatest != null) seenNoIdSeqs.add("s:" + evLatest);
+            }
+          }
+          const bufferedItems = liveBuffer && Array.isArray(liveBuffer.items) ? liveBuffer.items : null;
+          if (bufferedItems && bufferedItems.length > 0) {
+            const unverifiedBoundarySeq = targetLatestSeq !== null ? targetLatestSeq : cursor;
+            for (let i = 0; i < bufferedItems.length; i += 1) {
+              const buffered = bufferedItems[i];
+              const liveEv = buffered && buffered.ev ? buffered.ev : buffered;
+              const liveRev = buffered && typeof buffered.revision === "number" ? buffered.revision : null;
+              if (baselineRev !== null && liveRev !== baselineRev) continue;
+              const liveLatest = eventLatestSeq(liveEv);
+              if (liveLatest == null) continue;
+              if (baselineRev === null && liveLatest <= unverifiedBoundarySeq) continue;
+              if (!isEventAllowedByDisclosure(liveEv, effectiveLevel)) continue;
+              const safeLiveEv = sanitizeEventForClientDisclosure(liveEv, effectiveLevel);
+              if (liveLatest > stagedMaxSeq) stagedMaxSeq = liveLatest;
+              const liveRes = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeLiveEv);
+              if (liveRes.changed) {
+                totalAdded += 1;
+              }
+            }
+          }
+          maxSeenSeq = stagedMaxSeq;
+        }
+      } finally {
+        if (ownsLiveBuffer && activeResyncLiveBuffer === liveBuffer) {
+          activeResyncLiveBuffer = null;
+          activeResyncEpoch = -1;
+        }
       }
-      if (latestGoal) {
-        document.getElementById("g-goal").innerHTML = hl(latestGoal);
+
+      const newestGoalEv = findNewestGoalEvent(received);
+      const latestGoal = newestGoalEv ? newestGoalEv.payload.goal : null;
+      if (!authoritative && latestGoal && !disclosureResyncPending) {
+        renderDisplayedGoal({ preferReceived: false });
       }
-      return { aborted: false, totalAdded };
+      return { aborted: false, totalAdded, baselineRev, latestGoal };
     }
 
     async function loadInitialBacklog(epoch) {
       const activeEpoch = typeof epoch === "number" ? epoch : syncEpoch;
       try {
         const result = await fetchAuthorizedBacklog(activeEpoch);
-        if (result.aborted || activeEpoch !== syncEpoch) return;
+        if (activeEpoch !== syncEpoch) return;
+        if (result.aborted) {
+          disclosureResyncRequired = true;
+          if (result.staleRevision || result.revisionChanged) {
+            const nextEpoch = ++syncEpoch;
+            pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+            void resyncAfterDisclosureChange(nextEpoch, 0);
+          }
+          return;
+        }
+        const backlogRev = typeof result.baselineRev === "number" ? result.baselineRev : null;
+        if (
+          backlogRev !== null &&
+          reconciledStatusRevision !== null &&
+          backlogRev !== reconciledStatusRevision
+        ) {
+          disclosureResyncRequired = true;
+          const nextEpoch = ++syncEpoch;
+          pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+          void resyncAfterDisclosureChange(nextEpoch, 0);
+          return;
+        }
+        if (backlogRev !== null) {
+          reconciledDisclosureRevision = backlogRev;
+        } else if (observedDisclosureRevision !== null && reconciledDisclosureRevision === null) {
+          reconciledDisclosureRevision = observedDisclosureRevision;
+        }
         syncViewTabs();
         renderFeed();
-      } catch {}
-      if (activeEpoch === syncEpoch) {
-        initialBacklogSettled = true;
+      } catch {} finally {
+        if (activeEpoch === syncEpoch) {
+          initialBacklogSettled = true;
+        }
       }
     }
 
-    async function resyncAfterDisclosureChange(epoch) {
+    function scheduleDisclosureResyncRetry(expectedEpoch, nextAttempt) {
+      clearDisclosureResyncRetry();
+      if (streamState !== "active" || !guestToken) return;
+      if (expectedEpoch !== syncEpoch) return;
+      if (nextAttempt > MAX_DISCLOSURE_RESYNC_RETRIES) return;
+      const delayMs = Math.min(5000, 300 * Math.pow(2, Math.max(0, nextAttempt - 1)));
+      disclosureResyncRetryTimer = setTimeout(() => {
+        disclosureResyncRetryTimer = null;
+        if (streamState !== "active" || !guestToken || expectedEpoch !== syncEpoch) return;
+        void resyncAfterDisclosureChange(expectedEpoch, nextAttempt);
+      }, delayMs);
+    }
+
+    async function resyncAfterDisclosureChange(epoch, retryAttempt) {
+      const attempt = typeof retryAttempt === "number" && retryAttempt >= 0 ? retryAttempt : 0;
       const activeEpoch = typeof epoch === "number" ? epoch : ++syncEpoch;
-      pruneClientStateForDisclosure(disclosureLevel);
+      clearDisclosureResyncRetry();
+      abortActiveResync();
+      disclosureResyncInFlight = true;
+      pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+      const resyncLiveBuffer = createResyncLiveBuffer();
+      const resyncController = typeof AbortController === "function" ? new AbortController() : null;
+      activeResyncLiveBuffer = resyncLiveBuffer;
+      activeResyncEpoch = activeEpoch;
+      activeResyncAbortController = resyncController;
 
+      let succeeded = false;
+      let terminalAuthError = false;
+      let statusData = null;
+      let backlogResult = null;
       try {
-        const statusRes = await fetch("/api/stream/status", {
-          headers: { "Authorization": "Bearer " + guestToken },
-        });
-        if (activeEpoch !== syncEpoch) return;
-        if (statusRes.ok) {
-          const st = await statusRes.json();
+        const statusTimeout = createFetchTimeout(
+          DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+          resyncController ? resyncController.signal : undefined,
+        );
+        let statusRes = null;
+        try {
+          const statusFetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
+          if (statusTimeout.signal) statusFetchOpts.signal = statusTimeout.signal;
+          statusRes = await statusTimeout.race(fetch("/api/stream/status", statusFetchOpts));
           if (activeEpoch !== syncEpoch) return;
-          applyStatusSnapshot(st, { fromResync: true });
+          if (statusRes.status === 403) {
+            terminalAuthError = true;
+            try {
+              const { code } = await statusTimeout.race(statusRes.json());
+              if (activeEpoch !== syncEpoch) return;
+              if (code === "STREAM_EXPIRED") applyLifetimeSnapshot({ state: "expired", remainingMs: 0 });
+              if (code === "STREAM_STOPPED") applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
+            } catch {}
+            return;
+          }
+          if (statusRes.ok) {
+            statusData = await statusTimeout.race(statusRes.json());
+          }
+        } finally {
+          statusTimeout.cleanup();
         }
+        if (activeEpoch !== syncEpoch) return;
+        if (statusRes && statusRes.ok && statusData) {
+          const statusRev = typeof statusData.disclosureRevision === "number" ? statusData.disclosureRevision : null;
+          if (
+            resyncLiveBuffer.overflowed ||
+            (statusRev !== null && observedDisclosureRevision !== null && statusRev < observedDisclosureRevision)
+          ) {
+            statusData = null;
+          } else {
+            if (statusRev !== null) {
+              observedDisclosureRevision =
+                observedDisclosureRevision === null ? statusRev : Math.max(observedDisclosureRevision, statusRev);
+            }
+            const targetLevel = (statusData.disclosure && statusData.disclosure.level) || disclosureLevel;
+            applyAllowedViews(statusData.allowedGuestViews, targetLevel);
+            if (targetLevel) lastDisclosureLevel = targetLevel;
 
-        // Reconcile the full retained authorized backlog via forward cursor pagination.
-        const result = await fetchAuthorizedBacklog(activeEpoch);
-        if (result.aborted || activeEpoch !== syncEpoch) return;
-      } catch {}
+            const statusLatestSeq =
+              typeof statusData.latestSeq === "number" &&
+              Number.isFinite(statusData.latestSeq) &&
+              statusData.latestSeq >= 0
+                ? Math.floor(statusData.latestSeq)
+                : null;
+            // Reconcile the full retained authorized backlog up to the status snapshot's latestSeq
+            // boundary via forward cursor pagination, keeping any revision-verified newer events.
+            backlogResult = await fetchAuthorizedBacklog(activeEpoch, {
+              authoritative: true,
+              targetLevel,
+              expectedRevision: statusRev,
+              targetLatestSeq: statusLatestSeq,
+              liveBuffer: resyncLiveBuffer,
+              timeoutMs: DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS,
+              signal: resyncController ? resyncController.signal : undefined,
+            });
+            if (activeEpoch !== syncEpoch) return;
+            if (!backlogResult.aborted && !resyncLiveBuffer.overflowed) {
+              succeeded = true;
+            } else if (backlogResult.status === 403) {
+              terminalAuthError = true;
+            }
+          }
+        }
+      } catch {} finally {
+        if (activeResyncAbortController === resyncController) {
+          activeResyncAbortController = null;
+        }
+        if (activeResyncLiveBuffer === resyncLiveBuffer) {
+          activeResyncLiveBuffer = null;
+          activeResyncEpoch = -1;
+        }
+        if (activeEpoch === syncEpoch) {
+          disclosureResyncInFlight = false;
+        }
+      }
       if (activeEpoch !== syncEpoch) return;
-      pruneClientStateForDisclosure(disclosureLevel);
+      if (succeeded && statusData) {
+        clearDisclosureResyncRetry();
+        disclosureResyncPending = false;
+        disclosureResyncRequired = false;
+        const statusRev = typeof statusData.disclosureRevision === "number" ? statusData.disclosureRevision : null;
+        const finalRev =
+          backlogResult && typeof backlogResult.baselineRev === "number"
+            ? backlogResult.baselineRev
+            : statusRev;
+        if (finalRev !== null) {
+          reconciledDisclosureRevision = finalRev;
+          observedDisclosureRevision =
+            observedDisclosureRevision === null ? finalRev : Math.max(observedDisclosureRevision, finalRev);
+        }
+        applyStatusSnapshot(statusData, { fromResync: true });
+        pruneClientStateForDisclosure(disclosureLevel);
+        return;
+      }
+      pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+      if (!terminalAuthError) {
+        scheduleDisclosureResyncRetry(activeEpoch, attempt + 1);
+      }
     }
 
     function applyStatusSnapshot(st, opts) {
       if (!st) return;
       const fromResync = Boolean(opts && opts.fromResync);
+      const nextLevel = st.disclosure && st.disclosure.level;
+      const nextDisclosureRev = typeof st.disclosureRevision === "number" ? st.disclosureRevision : null;
+
+      if (!fromResync && nextDisclosureRev !== null && observedDisclosureRevision !== null && nextDisclosureRev < observedDisclosureRevision) {
+        applyLifetimeSnapshot(st);
+        if (!ensureDisclosureResyncIfNeeded() && reconciledStatusRevision === null) {
+          scheduleRefreshStatus(200);
+        }
+        return;
+      }
+
       if (st.admissionMode) admissionMode = st.admissionMode;
       if (st.state === "active" && streamState === "active") setHeaderState(st.state);
       applyLifetimeSnapshot(st);
 
+      const nextDisclosureSig = st.disclosure
+        ? JSON.stringify(st.disclosure) + "|rev:" + (nextDisclosureRev !== null ? String(nextDisclosureRev) : "")
+        : (nextDisclosureRev !== null ? "rev:" + String(nextDisclosureRev) : null);
+      const revisionChangedLive = Boolean(
+        nextDisclosureRev !== null && (
+          (observedDisclosureRevision !== null && nextDisclosureRev !== observedDisclosureRevision) ||
+          (observedDisclosureRevision === null && reconciledDisclosureRevision !== null && nextDisclosureRev !== reconciledDisclosureRevision)
+        )
+      );
+      const disclosureChangedLive = Boolean(
+        (nextLevel && lastDisclosureLevel !== null && nextLevel !== lastDisclosureLevel) ||
+        (nextDisclosureSig !== null && lastDisclosureSignature !== null && nextDisclosureSig !== lastDisclosureSignature) ||
+        revisionChangedLive
+      );
+      const stricterOnBoot = Boolean(nextLevel && lastDisclosureLevel === null && nextLevel !== disclosureLevel);
+      if (nextLevel) lastDisclosureLevel = nextLevel;
+      if (nextDisclosureSig !== null) lastDisclosureSignature = nextDisclosureSig;
+      if (nextDisclosureRev !== null) {
+        observedDisclosureRevision =
+          observedDisclosureRevision === null ? nextDisclosureRev : Math.max(observedDisclosureRevision, nextDisclosureRev);
+      }
+      applyAllowedViews(st.allowedGuestViews, nextLevel);
+
+      if (!fromResync && disclosureChangedLive) {
+        const nextEpoch = ++syncEpoch;
+        pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+        void resyncAfterDisclosureChange(nextEpoch, 0);
+        return;
+      }
+
+      if (!fromResync && needsDisclosureReconciliation()) {
+        ensureDisclosureResyncIfNeeded();
+        return;
+      }
+
+      if (nextDisclosureRev !== null) {
+        reconciledStatusRevision = nextDisclosureRev;
+      }
       const pubKind = st.publisher && st.publisher.kind ? st.publisher.kind : "agent";
       const barTitle = st.title ? st.title : (pubKind + " session");
+      lastStatusTitle = typeof st.title === "string" && st.title ? st.title : null;
       const eyebrowEl = document.getElementById("g-session-eyebrow");
+      eyebrowEl.innerHTML = "";
       eyebrowEl.textContent = barTitle;
       eyebrowEl.title = pubKind + (st.title ? " · " + st.title : "");
       applyFreshnessBadge(
@@ -3383,13 +4128,28 @@ ${SHARED_VIEWER_JS}
         document.getElementById("g-freshness-label"),
         st,
       );
-      document.getElementById("g-goal").innerHTML = st.currentGoal ? hl(st.currentGoal) : "セッションを待機中...";
+      const nextStatusGoal = typeof st.currentGoal === "string" && st.currentGoal ? st.currentGoal : null;
+      const nextStatusSeq =
+        typeof st.latestSeq === "number" && Number.isFinite(st.latestSeq) && st.latestSeq >= 0
+          ? Math.floor(st.latestSeq)
+          : null;
+      if (nextStatusSeq !== null) {
+        lastStatusLatestSeq =
+          fromResync || lastStatusLatestSeq === null
+            ? nextStatusSeq
+            : Math.max(lastStatusLatestSeq, nextStatusSeq);
+      }
+      if (
+        fromResync ||
+        nextStatusSeq === null ||
+        lastStatusGoalSeq === null ||
+        nextStatusSeq >= lastStatusGoalSeq
+      ) {
+        lastStatusGoal = nextStatusGoal;
+        lastStatusGoalSeq = nextStatusSeq;
+      }
+      renderDisplayedGoal({ preferReceived: fromResync, showPlaceholder: true });
 
-      const nextLevel = st.disclosure && st.disclosure.level;
-      const levelChangedLive = Boolean(nextLevel && lastDisclosureLevel !== null && nextLevel !== lastDisclosureLevel);
-      const stricterOnBoot = Boolean(nextLevel && lastDisclosureLevel === null && nextLevel !== disclosureLevel);
-      if (nextLevel) lastDisclosureLevel = nextLevel;
-      applyAllowedViews(st.allowedGuestViews, nextLevel);
       activeFilesList =
         disclosureLevel === "chat_only"
           ? []
@@ -3397,11 +4157,7 @@ ${SHARED_VIEWER_JS}
       renderActiveFilesChips();
       updateAgentSheet();
 
-      if (!fromResync && levelChangedLive) {
-        const nextEpoch = ++syncEpoch;
-        pruneClientStateForDisclosure(disclosureLevel);
-        void resyncAfterDisclosureChange(nextEpoch);
-      } else if (!fromResync && stricterOnBoot && received.length > 0) {
+      if (!fromResync && stricterOnBoot && received.length > 0) {
         pruneClientStateForDisclosure(disclosureLevel);
       }
     }
@@ -3414,23 +4170,25 @@ ${SHARED_VIEWER_JS}
       }
       statusRefreshInFlight = true;
       const epoch = syncEpoch;
+      const statusTimeout = createFetchTimeout(DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS);
       try {
-        const res = await fetch("/api/stream/status", {
-          headers: { "Authorization": "Bearer " + guestToken },
-        });
+        const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
+        if (statusTimeout.signal) fetchOpts.signal = statusTimeout.signal;
+        const res = await statusTimeout.race(fetch("/api/stream/status", fetchOpts));
         if (res.status === 403) {
-          const { code } = await res.json();
+          const { code } = await statusTimeout.race(res.json());
           if (epoch !== syncEpoch || streamState !== "active") return;
           if (code === "STREAM_EXPIRED") applyLifetimeSnapshot({ state: "expired", remainingMs: 0 });
           if (code === "STREAM_STOPPED") applyLifetimeSnapshot({ state: "stopped", remainingMs: 0 });
           return;
         }
         if (epoch !== syncEpoch || !res.ok) return;
-        const st = await res.json();
+        const st = await statusTimeout.race(res.json());
         if (epoch !== syncEpoch || streamState !== "active") return;
         lastStatusRefreshAt = Date.now();
         applyStatusSnapshot(st);
       } catch {} finally {
+        statusTimeout.cleanup();
         statusRefreshInFlight = false;
         if (statusRefreshQueued && streamState === "active") {
           statusRefreshQueued = false;
@@ -3496,6 +4254,47 @@ ${SHARED_VIEWER_JS}
         if (!res.ok) return;
         const payload = await res.json();
         if (activeEpoch !== syncEpoch) return;
+        const nextPollRev = typeof payload.disclosureRevision === "number" ? payload.disclosureRevision : null;
+        const nextPollLevel = typeof payload.disclosureLevel === "string" ? payload.disclosureLevel : null;
+        if (nextPollRev !== null && observedDisclosureRevision !== null && nextPollRev < observedDisclosureRevision) {
+          ensureDisclosureResyncIfNeeded();
+          return;
+        }
+        const disclosureLevelChanged = Boolean(nextPollLevel && nextPollLevel !== disclosureLevel);
+        const isNewObservedRev = Boolean(
+          nextPollRev !== null &&
+          observedDisclosureRevision !== null &&
+          nextPollRev !== observedDisclosureRevision
+        );
+        const disclosureRevChanged = Boolean(
+          nextPollRev !== null && (
+            isNewObservedRev ||
+            (reconciledDisclosureRevision !== null && nextPollRev !== reconciledDisclosureRevision)
+          )
+        );
+        if (nextPollRev !== null) {
+          observedDisclosureRevision =
+            observedDisclosureRevision === null ? nextPollRev : Math.max(observedDisclosureRevision, nextPollRev);
+        }
+        // Check disclosure changes or unreconciled state BEFORE applying any rows or advancing maxSeenSeq!
+        if (disclosureLevelChanged || isNewObservedRev) {
+          const nextEpoch = ++syncEpoch;
+          applyAllowedViews(payload.allowedGuestViews, nextPollLevel);
+          if (nextPollLevel) lastDisclosureLevel = nextPollLevel;
+          pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+          void resyncAfterDisclosureChange(nextEpoch, 0);
+          return;
+        }
+        if (disclosureRevChanged || needsDisclosureReconciliation()) {
+          applyAllowedViews(payload.allowedGuestViews, nextPollLevel);
+          if (nextPollLevel) lastDisclosureLevel = nextPollLevel;
+          if (!disclosureResyncPending) {
+            pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+          }
+          ensureDisclosureResyncIfNeeded();
+          return;
+        }
+
         const freshEvents = Array.isArray(payload.events) ? payload.events : [];
         const wasNearBottom = isNearBottom();
         let addedAny = false;
@@ -3508,7 +4307,7 @@ ${SHARED_VIEWER_JS}
           if (!addEventDedup(ev, outcome)) continue;
           addedAny = true;
           if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
-            document.getElementById("g-goal").innerHTML = hl(ev.payload.goal);
+            renderDisplayedGoal({ preferReceived: true });
           }
           if (ev.kind === "goal_update" || ev.kind === "file_change" || ev.kind === "subagent_summary") {
             needsStatus = true;
@@ -3520,14 +4319,6 @@ ${SHARED_VIEWER_JS}
         }
         if (typeof payload.nextCursor === "number" && payload.nextCursor > maxSeenSeq) {
           maxSeenSeq = payload.nextCursor;
-        }
-        if (payload.disclosureLevel && payload.disclosureLevel !== disclosureLevel) {
-          const nextEpoch = ++syncEpoch;
-          applyAllowedViews(payload.allowedGuestViews, payload.disclosureLevel);
-          lastDisclosureLevel = payload.disclosureLevel;
-          pruneClientStateForDisclosure(payload.disclosureLevel);
-          void resyncAfterDisclosureChange(nextEpoch);
-          return;
         }
         if (addedAny) {
           syncViewTabs();
@@ -3556,6 +4347,12 @@ ${SHARED_VIEWER_JS}
 
     function renderFeed() {
       const box = document.getElementById("g-feed");
+      if (disclosureResyncPending) {
+        const searchMeta = document.getElementById("g-search-meta");
+        searchMeta.classList.add("hidden");
+        box.innerHTML = '<div class="feed-empty"><div>Refreshing view…</div></div>';
+        return;
+      }
       const qLower = searchQuery.toLowerCase();
       const nonGoal = received.filter((e) => e.kind !== "goal_update");
       const filtered = [];
@@ -3694,17 +4491,54 @@ ${SHARED_VIEWER_JS}
       setTimeout(pollApproval, 1000);
     }
 
-    function openLiveStream() {
-      const startEpoch = syncEpoch;
-      sseOpenedAt = Date.now();
-      void refreshStatus();
-      void loadInitialBacklog(startEpoch);
+    function scheduleSseReconnect(delayMs) {
+      clearSseReconnectTimer();
+      if (streamState !== "active" || !guestToken) return;
+      const wait = typeof delayMs === "number" && delayMs >= 0 ? delayMs : 250;
+      sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = null;
+        if (streamState !== "active" || !guestToken || activeEventSource) return;
+        connectSse();
+      }, wait);
+    }
 
+    function startFallbackPollTimer() {
+      if (fallbackPollTimer !== null) return;
+      fallbackPollTimer = setInterval(() => {
+        void pollIncrementalEvents({ waitMs: 20000 });
+      }, 1000);
+    }
+
+    function startTtlTimer() {
+      if (ttlTimer !== null) return;
+      ttlTimer = setInterval(() => {
+        updateTtlDisplay();
+        if (
+          streamState === "active" &&
+          (
+            (expiresAtMs !== null && Date.now() >= expiresAtMs) ||
+            (needsDisclosureReconciliation() && !disclosureResyncInFlight && disclosureResyncRetryTimer === null)
+          )
+        ) {
+          void refreshStatus();
+        }
+      }, 15000);
+    }
+
+    function connectSse() {
+      clearSseReconnectTimer();
+      if (activeEventSource) {
+        try { activeEventSource.close(); } catch {}
+        activeEventSource = null;
+      }
+      if (streamState !== "active" || !guestToken) return;
+      sseOpenedAt = Date.now();
       const es = new EventSource("/api/stream/sse?token=" + encodeURIComponent(guestToken));
       activeEventSource = es;
-      setTimeout(() => { initialBacklogSettled = true; }, 1200);
+      let sseConnectionRevision = null;
 
       es.addEventListener("error", () => {
+        if (activeEventSource !== es) return;
         sseErrored = true;
       });
 
@@ -3718,36 +4552,109 @@ ${SHARED_VIEWER_JS}
       });
 
       es.addEventListener("disclosure", (msg) => {
+        if (activeEventSource !== es) return;
         let data;
         try { data = JSON.parse(msg.data); } catch { return; }
+        const incomingRev = typeof data.disclosureRevision === "number" ? data.disclosureRevision : null;
+        if (incomingRev !== null && observedDisclosureRevision !== null && incomingRev < observedDisclosureRevision) {
+          try { es.close(); } catch {}
+          if (activeEventSource === es) {
+            activeEventSource = null;
+          }
+          sseErrored = true;
+          ensureDisclosureResyncIfNeeded();
+          scheduleSseReconnect(250);
+          return;
+        }
         lastSseMessageAt = Date.now();
         sseErrored = false;
-        const levelChanged = data.level !== disclosureLevel;
+        if (incomingRev !== null) {
+          sseConnectionRevision = incomingRev;
+        }
+        const levelChanged = Boolean(data.level && data.level !== disclosureLevel);
         const isReconnect = hasReceivedSseDisclosure;
+        const revMismatch = Boolean(
+          incomingRev !== null && (
+            (reconciledDisclosureRevision !== null && incomingRev !== reconciledDisclosureRevision) ||
+            (reconciledStatusRevision !== null && incomingRev !== reconciledStatusRevision) ||
+            (observedDisclosureRevision !== null && incomingRev !== observedDisclosureRevision)
+          )
+        );
+        const hasUnreconciledCachedData = Boolean(
+          incomingRev !== null &&
+          reconciledDisclosureRevision === null &&
+          received.length > 0
+        );
+        const sameRevisionResyncInFlight = Boolean(
+          disclosureResyncInFlight &&
+          !levelChanged &&
+          incomingRev !== null &&
+          observedDisclosureRevision !== null &&
+          incomingRev === observedDisclosureRevision
+        );
         hasReceivedSseDisclosure = true;
-        if (!levelChanged && !isReconnect) {
+
+        if (incomingRev !== null) {
+          observedDisclosureRevision =
+            observedDisclosureRevision === null ? incomingRev : Math.max(observedDisclosureRevision, incomingRev);
+        }
+
+        if (sameRevisionResyncInFlight) {
           applyAllowedViews(data.allowedGuestViews, data.level);
-          lastDisclosureLevel = data.level;
+          if (data.level) lastDisclosureLevel = data.level;
+          return;
+        }
+
+        if (!levelChanged && !isReconnect && !revMismatch && !hasUnreconciledCachedData && !needsDisclosureReconciliation()) {
+          applyAllowedViews(data.allowedGuestViews, data.level);
+          if (data.level) lastDisclosureLevel = data.level;
           return;
         }
         const epoch = ++syncEpoch;
         applyAllowedViews(data.allowedGuestViews, data.level);
-        lastDisclosureLevel = data.level;
-        pruneClientStateForDisclosure(data.level);
-        void resyncAfterDisclosureChange(epoch);
+        if (data.level) lastDisclosureLevel = data.level;
+        pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
+        void resyncAfterDisclosureChange(epoch, 0);
       });
 
       es.addEventListener("stream_event", (msg) => {
+        if (activeEventSource !== es) return;
+        if (
+          sseConnectionRevision === null ||
+          (observedDisclosureRevision !== null && sseConnectionRevision < observedDisclosureRevision)
+        ) {
+          return;
+        }
+        if (
+          disclosureResyncPending &&
+          activeResyncLiveBuffer &&
+          activeResyncEpoch === syncEpoch &&
+          activeResyncLiveBuffer.overflowed
+        ) {
+          lastSseMessageAt = Date.now();
+          sseErrored = false;
+          return;
+        }
         let ev;
         try { ev = JSON.parse(msg.data); } catch { return; }
         lastSseMessageAt = Date.now();
         sseErrored = false;
+        if (disclosureResyncPending) {
+          if (
+            activeResyncLiveBuffer &&
+            activeResyncEpoch === syncEpoch &&
+            sseConnectionRevision !== null
+          ) {
+            pushResyncLiveBuffer(activeResyncLiveBuffer, ev, sseConnectionRevision, msg.data);
+          }
+          return;
+        }
         const wasNearBottom = isNearBottom();
         const outcome = { isNew: false, updated: false };
         const added = addEventDedup(ev, outcome);
         if (!added) return;
         if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
-          document.getElementById("g-goal").innerHTML = hl(ev.payload.goal);
+          renderDisplayedGoal({ preferReceived: true });
         }
         syncViewTabs();
         renderFeed();
@@ -3765,22 +4672,27 @@ ${SHARED_VIEWER_JS}
       });
 
       es.addEventListener("revoked", () => {
+        if (activeEventSource !== es) return;
         setHeaderState("stopped");
         document.getElementById("g-wait").textContent = "切断されました";
       });
 
       es.addEventListener("closed", (msg) => {
+        if (activeEventSource !== es) return;
         let reason = "";
         try { reason = JSON.parse(msg.data).reason || ""; } catch {}
         setHeaderState(reason.indexOf("expired") !== -1 ? "expired" : "stopped");
         document.getElementById("g-wait").textContent = "共有が終了しました";
       });
+    }
 
-      if (fallbackPollTimer === null) {
-        fallbackPollTimer = setInterval(() => {
-          void pollIncrementalEvents({ waitMs: 20000 });
-        }, 1000);
-      }
+    function openLiveStream() {
+      const startEpoch = syncEpoch;
+      void refreshStatus();
+      void loadInitialBacklog(startEpoch);
+      connectSse();
+      setTimeout(() => { initialBacklogSettled = true; }, 1200);
+      startFallbackPollTimer();
     }
 
     document.addEventListener("visibilitychange", () => {
@@ -3798,12 +4710,7 @@ ${SHARED_VIEWER_JS}
       document.getElementById("btn-copy-agent").classList.remove("hidden");
       document.getElementById("btn-open-agent").classList.remove("hidden");
       updateAgentSheet();
-      ttlTimer = setInterval(() => {
-        updateTtlDisplay();
-        if (streamState === "active" && expiresAtMs !== null && Date.now() >= expiresAtMs) {
-          void refreshStatus();
-        }
-      }, 15000);
+      startTtlTimer();
       openLiveStream();
     }
 

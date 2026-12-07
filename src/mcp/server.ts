@@ -83,11 +83,11 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     limit?: number;
   }): Promise<ProjectedStreamEvent[]> {
     const params = new URLSearchParams();
-    if (options?.afterSeq !== undefined) {
-      params.set("afterSeq", String(options.afterSeq));
+    if (options?.afterSeq !== undefined && Number.isFinite(options.afterSeq)) {
+      params.set("afterSeq", String(Math.max(0, Math.floor(options.afterSeq))));
     }
-    if (options?.limit !== undefined) {
-      params.set("limit", String(options.limit));
+    if (options?.limit !== undefined && Number.isFinite(options.limit)) {
+      params.set("limit", String(Math.max(0, Math.floor(options.limit))));
     }
     const qs = params.toString();
     const res = await this.fetchJson<{ events: ProjectedStreamEvent[] }>(
@@ -146,7 +146,8 @@ export const READONLY_MCP_TOOLS = [
         afterSeq: {
           type: "integer",
           minimum: 0,
-          description: "Return only events with seq > afterSeq (default 0).",
+          description:
+            "Return only events with seq > afterSeq using forward pagination (e.g. 0 for earliest page). Omit to fetch the latest page.",
         },
         limit: {
           type: "integer",
@@ -267,14 +268,16 @@ export async function handleMcpJsonRpcRequest(
           const afterSeq =
             typeof args.afterSeq === "number" && Number.isFinite(args.afterSeq)
               ? Math.max(0, Math.floor(args.afterSeq))
-              : 0;
+              : undefined;
           const limit =
             typeof args.limit === "number" && Number.isFinite(args.limit)
               ? Math.min(200, Math.max(1, Math.floor(args.limit)))
               : 50;
-          const events = await client.getRecentEvents({ afterSeq, limit });
+          const events = await client.getRecentEvents(
+            afterSeq !== undefined ? { afterSeq, limit } : { limit },
+          );
           const nextCursor =
-            events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+            events.length > 0 ? events[events.length - 1]!.seq : (afterSeq ?? 0);
           data = { events, nextCursor };
           break;
         }

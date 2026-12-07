@@ -41,6 +41,8 @@ import {
 import { DEFAULT_HOST_FILE, publishHostMetadata } from "./host-meta.ts";
 import {
   handleHostControlRoute,
+  isValidRawEvent,
+  isValidRawEventBatch,
   parseFlexibleDurationMs,
   PeekfeedSidecarServer,
 } from "./http.ts";
@@ -64,13 +66,6 @@ const VERIFY_PUBLIC_ATTEMPTS = 3;
 const DEFAULT_VERIFY_RETRY_DELAY_MS = 2_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const VALID_EVENT_KINDS = new Set([
-  "goal_update",
-  "tool_call",
-  "file_change",
-  "message",
-  "subagent_event",
-]);
 
 export interface LauncherTunnelFactoryOptions {
   localPort: number;
@@ -475,21 +470,6 @@ function sha256HexEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a, "hex");
   const bb = Buffer.from(b, "hex");
   return ba.length === 32 && bb.length === 32 && timingSafeEqual(ba, bb);
-}
-
-function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
-    return false;
-  }
-  const ev = candidate as Record<string, unknown>;
-  return (
-    typeof ev.id === "string" &&
-    ev.id.length > 0 &&
-    typeof ev.ts === "number" &&
-    Number.isFinite(ev.ts) &&
-    typeof ev.kind === "string" &&
-    VALID_EVENT_KINDS.has(ev.kind)
-  );
 }
 
 function summarizeShare(share: RunningShare, launcherLocalUrl: string): ActiveShareSummary {
@@ -1746,7 +1726,7 @@ export class PeekfeedLauncherServer {
         }
         const body = await readJsonBody(req);
         if (Object.hasOwn(body, "events")) {
-          if (!Array.isArray(body.events) || !body.events.every(isValidRawEvent)) {
+          if (!isValidRawEventBatch(body.events)) {
             sendJson(res, 400, { error: "events must be an array of valid RawAgentEvent objects" });
             return;
           }
