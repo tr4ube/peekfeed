@@ -567,6 +567,7 @@ function createEmptyCallTrack(): CallTrack {
     overflowed: false,
     completed: false,
     compromised: false,
+    historical: false,
   };
 }
 
@@ -610,6 +611,13 @@ interface CallTrack {
    * suppressed so output can never leak.
    */
   compromised: boolean;
+  /**
+   * Set by `markCallHistorical` whenever any record touching this call_id was observed before the
+   * `from_now` cutoff (including priming, crossing-cutoff, and delayed zero-event mirrors). Retained
+   * for the full lifetime of `CallTrack` in `pendingCalls`/`startedCalls` so completed historical
+   * calls cannot lose cutoff status if an external bounded tracker evicts their ID.
+   */
+  historical: boolean;
 }
 
 interface PendingCall {
@@ -825,6 +833,8 @@ export class CodexSessionParser {
    */
   private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
   private seq = 0;
+  private lastTouchedCallId: string | undefined;
+  private lastTouchedCallHistorical = false;
 
   constructor(options: CodexSessionParserOptions = {}) {
     this.maxPendingCalls = normalizeCodexCap(
@@ -854,6 +864,39 @@ export class CodexSessionParser {
       hasEvictedCalls: this.hasEvictedCalls,
       hasEvictedCallIdOverflow: this.hasEvictedCallIdOverflow,
     };
+  }
+
+  /**
+   * Returns the effective call_id whose parser state was mutated by the most recent `parseLine` call,
+   * even when `parseLine` returned zero events (for example, a deduplicated mirrored start whose
+   * fallback `codex-<seq>` ID matched an existing pending call).
+   */
+  getLastTouchedCallId(): string | undefined {
+    return this.lastTouchedCallId;
+  }
+
+  /** Marks an active or retained completed call track as historical (pre-cutoff). */
+  markCallHistorical(callId: string): void {
+    const pending = this.pendingCalls.get(callId);
+    if (pending) {
+      pending.track.historical = true;
+    }
+    const started = this.startedCalls.get(callId);
+    if (started) {
+      started.historical = true;
+    }
+    if (this.lastTouchedCallId === callId) {
+      this.lastTouchedCallHistorical = true;
+    }
+  }
+
+  /** Reports whether `callId` is currently retained with historical (pre-cutoff) status. */
+  isCallHistorical(callId: string): boolean {
+    return Boolean(
+      this.pendingCalls.get(callId)?.track.historical ||
+      this.startedCalls.get(callId)?.historical ||
+      (this.lastTouchedCallId === callId && this.lastTouchedCallHistorical),
+    );
   }
 
   private recordEvictedCallId(callId: string): void {
@@ -1205,6 +1248,7 @@ export class CodexSessionParser {
       overflowed: false,
       completed: false,
       compromised: false,
+      historical: false,
     };
 
     // Fail closed if this start supplies conflicting command/path fields or disagrees with an
@@ -1219,6 +1263,9 @@ export class CodexSessionParser {
       this.compromiseCall(callId, track);
       return [];
     }
+
+    this.lastTouchedCallId = callId;
+    this.lastTouchedCallHistorical = track.historical;
 
     // Merge missing command and security-relevant metadata into the track and pending call BEFORE
     // deduplicating a mirrored start, so a mirror supplying a blocked command (or missing
@@ -1277,6 +1324,12 @@ export class CodexSessionParser {
     const effectiveCommand = track.completed
       ? command?.raw
       : (command?.raw ?? track.command?.raw ?? pending?.command);
+    const inheritedName = pending !== undefined && pending.name !== normalizedName;
+    const inheritedCommand =
+      !track.completed &&
+      command === undefined &&
+      (track.command !== undefined || pending?.command !== undefined);
+    const emitsInheritedFields = inheritedName || inheritedCommand;
     const summary = formatToolCallSummary(effectiveName, effectiveCommand, filePath);
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
@@ -1298,15 +1351,37 @@ export class CodexSessionParser {
       }
       this.markCallStarted(callId, track);
     }
-    // The emitted start carries its own directories and files (O(1)); the completion carries the
-    // call's full observed set, built once from the track.
+    // Ordinary starts carry their own directories and files (O(1)); starts that emit inherited
+    // metadata (tool name or command from an earlier start) also carry all accumulated
+    // security-relevant paths from `track` so downstream blocklist/drift checks see any blocked
+    // or out-of-workspace path from the earlier start.
     const eventContext = cloneContext(context);
-    const extraStartFiles = effectiveFiles.filter((observed) => observed !== absFile);
-    if (extraStartFiles.length > 0) {
+    const extraCandidates: string[] = [];
+    const addExtraCandidate = (candidate: string | undefined): void => {
+      if (candidate === undefined) return;
+      if (candidate === eventContext.repoPath || candidate === absFile) return;
+      if (!extraCandidates.includes(candidate)) {
+        extraCandidates.push(candidate);
+      }
+    };
+    for (const extraFile of effectiveFiles) {
+      addExtraCandidate(extraFile);
+    }
+    if (emitsInheritedFields) {
+      addExtraCandidate(track.primaryDir);
+      for (const observedDir of track.observedDirs) {
+        addExtraCandidate(observedDir);
+      }
+      addExtraCandidate(track.primaryFile);
+      for (const observedFile of track.observedFiles) {
+        addExtraCandidate(observedFile);
+      }
+    }
+    if (extraCandidates.length > 0) {
       const mergedExtras = eventContext.extraPaths ? [...eventContext.extraPaths] : [];
-      for (const extraFile of extraStartFiles) {
-        if (!mergedExtras.includes(extraFile)) {
-          mergedExtras.push(extraFile);
+      for (const candidate of extraCandidates) {
+        if (!mergedExtras.includes(candidate)) {
+          mergedExtras.push(candidate);
         }
       }
       eventContext.extraPaths = mergedExtras;
@@ -1417,6 +1492,8 @@ export class CodexSessionParser {
     }
 
     call.track.completed = true;
+    this.lastTouchedCallId = callId;
+    this.lastTouchedCallHistorical = call.track.historical;
     if (!this.startedCalls.has(callId)) {
       // If this call was previously evicted from `startedCalls` while still pending (e.g.
       // `maxTrackedCallIds < maxPendingCalls`), tombstone it upon completion so a late mirror
@@ -1465,6 +1542,8 @@ export class CodexSessionParser {
     fallbackTs = Date.now(),
     options: { preserveOmittedTimestamp?: boolean } = {},
   ): RawAgentEvent[] {
+    this.lastTouchedCallId = undefined;
+    this.lastTouchedCallHistorical = false;
     let record: CodexRolloutLine;
     try {
       record = JSON.parse(rawLine) as CodexRolloutLine;
@@ -1710,6 +1789,7 @@ export class CodexSessionParser {
           if (this.pendingSubagents.has(callId)) {
             this.markSubagentStarted(callId);
           }
+          this.lastTouchedCallId = callId;
           return finish([
             {
               id: `${id}:substart`,
@@ -1798,6 +1878,7 @@ export class CodexSessionParser {
           if (!this.startedSubagentIds.has(callId)) {
             this.recordEvictedCallId(callId);
           }
+          this.lastTouchedCallId = callId;
           return finish([
             {
               id: `${id}:subdone`,

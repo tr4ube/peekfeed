@@ -575,6 +575,7 @@ export interface PreCutoffTrackerOptions {
   workspaceRoot?: string;
   blocklist?: PathSourceBlocklist;
   checkBlocklist?: (event: RawAgentEvent) => { blocked: boolean; reason?: "blocked_path" | "blocked_source" };
+  isCodexCallHistorical?: (callId: string) => boolean;
 }
 
 export interface PreCutoffTrackerStats {
@@ -629,6 +630,7 @@ export class PreCutoffPendingTracker {
   private readonly preCutoffChildIdAliases = new Map<string, string>();
   private preCutoffClaudeRecordIdsOverflowed = false;
   private pendingToolIdsOverflowed = false;
+  private completedCodexToolIdsOverflowed = false;
   private pendingSubagentIdsOverflowed = false;
   private nextPreCutoffParentSeq = 0;
   private nextPreCutoffChildSeq = 0;
@@ -638,12 +640,14 @@ export class PreCutoffPendingTracker {
   private readonly checkBlocklistFn?: (
     event: RawAgentEvent,
   ) => { blocked: boolean; reason?: "blocked_path" | "blocked_source" };
+  private readonly isCodexCallHistoricalFn?: (callId: string) => boolean;
 
   constructor(agent: DiscoveredAgentKind, options: PreCutoffTrackerOptions = {}) {
     this.agent = agent;
     this.workspaceRoot = options.workspaceRoot;
     this.blocklist = options.blocklist ?? new PathSourceBlocklist();
     this.checkBlocklistFn = options.checkBlocklist;
+    this.isCodexCallHistoricalFn = options.isCodexCallHistorical;
     this.maxPreCutoffClaudeRecordIds = normalizeBoundedCap(
       options.maxPreCutoffClaudeRecordIds,
       MAX_PRE_CUTOFF_TRACKER_IDS,
@@ -723,6 +727,7 @@ export class PreCutoffPendingTracker {
       return;
     }
     if (this.maxPreCutoffPendingIds === 0) {
+      this.completedCodexToolIdsOverflowed = true;
       return;
     }
     if (this.completedCodexToolIds.size >= this.maxPreCutoffPendingIds) {
@@ -730,6 +735,7 @@ export class PreCutoffPendingTracker {
       if (oldest !== undefined) {
         this.completedCodexToolIds.delete(oldest);
       }
+      this.completedCodexToolIdsOverflowed = true;
     }
     this.completedCodexToolIds.add(id);
   }
@@ -775,7 +781,11 @@ export class PreCutoffPendingTracker {
     this.pendingSubagentIds.add(id);
   }
 
-  observePreCutoffRecord(rawLine: string, events: readonly RawAgentEvent[]): void {
+  observePreCutoffRecord(
+    rawLine: string,
+    events: readonly RawAgentEvent[],
+    options?: { effectiveCallId?: string },
+  ): void {
     if (this.agent !== "codex" && this.agent !== "claude") return;
 
     // Observe the actual RawAgentEvent objects emitted by the Codex parser so parser-generated
@@ -808,15 +818,20 @@ export class PreCutoffPendingTracker {
       const payload = asRecord(record.payload);
       if (!payload) return;
       const payloadType = typeof payload.type === "string" ? payload.type : "";
-      const fallbackCallId = events
-        .find((ev): ev is RawToolCallEvent => ev.kind === "tool_call" && ev.id.endsWith(":call"))
-        ?.id.slice(0, -":call".length);
+      const fallbackCallId =
+        options?.effectiveCallId ??
+        events
+          .find((ev): ev is RawToolCallEvent => ev.kind === "tool_call" && ev.id.endsWith(":call"))
+          ?.id.slice(0, -":call".length);
 
       if (record.type === "response_item") {
         if (payloadType === "function_call" || payloadType === "custom_tool_call") {
-          const name = typeof payload.name === "string" ? payload.name : "tool";
+          const name =
+            typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool";
           if (name !== "spawn_agent" && name !== "subagent" && name !== "apply_patch") {
-            const callId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
+            const callId =
+              options?.effectiveCallId ??
+              (typeof payload.call_id === "string" ? payload.call_id : fallbackCallId);
             if (callId !== undefined) {
               if (this.completedCodexToolIds.has(callId)) {
                 this.recordCompletedCodexToolId(callId);
@@ -826,7 +841,10 @@ export class PreCutoffPendingTracker {
             }
           }
         } else if (payloadType === "local_shell_call") {
-          const callId = pickNonEmptyString(payload.call_id, payload.id) ?? fallbackCallId;
+          const callId =
+            options?.effectiveCallId ??
+            pickNonEmptyString(payload.call_id, payload.id) ??
+            fallbackCallId;
           if (callId !== undefined) {
             if (this.completedCodexToolIds.has(callId)) {
               this.recordCompletedCodexToolId(callId);
@@ -835,7 +853,9 @@ export class PreCutoffPendingTracker {
             }
           }
         } else if (payloadType === "function_call_output" || payloadType === "custom_tool_call_output") {
-          const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+          const callId =
+            options?.effectiveCallId ??
+            (typeof payload.call_id === "string" ? payload.call_id : "");
           if (events.some((ev) => ev.kind === "tool_call")) {
             this.pendingToolIds.delete(callId);
             this.recordCompletedCodexToolId(callId);
@@ -843,7 +863,9 @@ export class PreCutoffPendingTracker {
         }
       } else if (record.type === "event_msg") {
         if (payloadType === "exec_command_begin") {
-          const callId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
+          const callId =
+            options?.effectiveCallId ??
+            (typeof payload.call_id === "string" ? payload.call_id : fallbackCallId);
           if (callId !== undefined) {
             if (this.completedCodexToolIds.has(callId)) {
               this.recordCompletedCodexToolId(callId);
@@ -852,9 +874,12 @@ export class PreCutoffPendingTracker {
             }
           }
         } else if (payloadType === "exec_command_end") {
-          if (typeof payload.call_id === "string" && events.some((ev) => ev.kind === "tool_call")) {
-            this.pendingToolIds.delete(payload.call_id);
-            this.recordCompletedCodexToolId(payload.call_id);
+          const callId =
+            options?.effectiveCallId ??
+            (typeof payload.call_id === "string" ? payload.call_id : undefined);
+          if (callId !== undefined && events.some((ev) => ev.kind === "tool_call")) {
+            this.pendingToolIds.delete(callId);
+            this.recordCompletedCodexToolId(callId);
           }
         }
       }
@@ -1120,19 +1145,29 @@ export class PreCutoffPendingTracker {
     return changed ? out : [...events];
   }
 
-  sanitizeLiveEvents(rawLine: string, events: readonly RawAgentEvent[]): RawAgentEvent[] {
+  sanitizeLiveEvents(
+    rawLine: string,
+    events: readonly RawAgentEvent[],
+    options?: { effectiveCallId?: string },
+  ): RawAgentEvent[] {
     if (events.length === 0) {
       return [];
     }
     const hasSubagentEvent = events.some((ev) => ev.kind === "subagent_event");
+    const checkCodexParserHistorical =
+      this.agent === "codex" &&
+      this.isCodexCallHistoricalFn !== undefined &&
+      events.some((ev) => ev.kind === "tool_call");
     if (
       !hasSubagentEvent &&
+      !checkCodexParserHistorical &&
       this.pendingToolIds.size === 0 &&
       this.completedCodexToolIds.size === 0 &&
       this.pendingSubagentIds.size === 0 &&
       this.preCutoffClaudeRecordIds.size === 0 &&
       !this.preCutoffClaudeRecordIdsOverflowed &&
       !this.pendingToolIdsOverflowed &&
+      !this.completedCodexToolIdsOverflowed &&
       !this.pendingSubagentIdsOverflowed &&
       !this.hasMalformedPreCutoffClaudeId
     ) {
@@ -1155,7 +1190,9 @@ export class PreCutoffPendingTracker {
         record.type === "response_item" &&
         (payloadType === "function_call_output" || payloadType === "custom_tool_call_output")
       ) {
-        const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+        const callId =
+          options?.effectiveCallId ??
+          (typeof payload.call_id === "string" ? payload.call_id : "");
         // Retire only the tracker entry matching the completion event kind the parser actually
         // emitted: a live subagent reusing a pre-cutoff tool's call_id completes as a
         // subagent_event while leaving the historical tool pending in the parser.
@@ -1180,7 +1217,9 @@ export class PreCutoffPendingTracker {
         }
         if (
           events.some((ev) => ev.kind === "tool_call") &&
-          (this.pendingToolIds.has(callId) || this.pendingToolIdsOverflowed)
+          (this.pendingToolIds.has(callId) ||
+            this.pendingToolIdsOverflowed ||
+            this.isCodexCallHistoricalFn?.(callId) === true)
         ) {
           this.pendingToolIds.delete(callId);
           this.recordCompletedCodexToolId(callId);
@@ -1201,11 +1240,15 @@ export class PreCutoffPendingTracker {
       }
 
       if (record.type === "event_msg" && payloadType === "exec_command_end") {
-        const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+        const callId =
+          options?.effectiveCallId ??
+          (typeof payload.call_id === "string" ? payload.call_id : undefined);
         if (
           callId !== undefined &&
           events.some((ev) => ev.kind === "tool_call") &&
-          (this.pendingToolIds.has(callId) || this.pendingToolIdsOverflowed)
+          (this.pendingToolIds.has(callId) ||
+            this.pendingToolIdsOverflowed ||
+            this.isCodexCallHistoricalFn?.(callId) === true)
         ) {
           this.pendingToolIds.delete(callId);
           this.recordCompletedCodexToolId(callId);
@@ -1248,31 +1291,47 @@ export class PreCutoffPendingTracker {
         }
       }
 
-      // Mirrored start for an already-pending pre-cutoff call_id must not republish pre-cutoff command text.
-      const fallbackCallId = events
-        .find((ev): ev is RawToolCallEvent => ev.kind === "tool_call" && ev.id.endsWith(":call"))
-        ?.id.slice(0, -":call".length);
+      // Mirrored start for an already-pending or completed pre-cutoff call_id must not republish
+      // pre-cutoff command text or custom tool names.
+      const fallbackCallId =
+        options?.effectiveCallId ??
+        events
+          .find((ev): ev is RawToolCallEvent => ev.kind === "tool_call" && ev.id.endsWith(":call"))
+          ?.id.slice(0, -":call".length);
       let mirroredCallId: string | undefined;
       if (
         record.type === "response_item" &&
         (payloadType === "function_call" || payloadType === "custom_tool_call")
       ) {
-        mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
+        mirroredCallId =
+          options?.effectiveCallId ??
+          (typeof payload.call_id === "string" ? payload.call_id : fallbackCallId);
       } else if (record.type === "response_item" && payloadType === "local_shell_call") {
-        mirroredCallId = pickNonEmptyString(payload.call_id, payload.id) ?? fallbackCallId;
+        mirroredCallId =
+          options?.effectiveCallId ??
+          pickNonEmptyString(payload.call_id, payload.id) ??
+          fallbackCallId;
       } else if (record.type === "event_msg" && payloadType === "exec_command_begin") {
-        mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
+        mirroredCallId =
+          options?.effectiveCallId ??
+          (typeof payload.call_id === "string" ? payload.call_id : fallbackCallId);
       }
-      const isCompletedHistorical =
+      const isParserHistorical =
+        mirroredCallId !== undefined && this.isCodexCallHistoricalFn?.(mirroredCallId) === true;
+      const isTrackedCompletedHistorical =
         mirroredCallId !== undefined && this.completedCodexToolIds.has(mirroredCallId);
-      if (isCompletedHistorical) {
+      if (isTrackedCompletedHistorical) {
         this.recordCompletedCodexToolId(mirroredCallId!);
       }
+      const failClosedCompletedOverflow =
+        this.completedCodexToolIdsOverflowed && this.isCodexCallHistoricalFn === undefined;
       if (
         mirroredCallId !== undefined &&
         (this.pendingToolIds.has(mirroredCallId) ||
-          isCompletedHistorical ||
-          this.pendingToolIdsOverflowed)
+          isTrackedCompletedHistorical ||
+          isParserHistorical ||
+          this.pendingToolIdsOverflowed ||
+          failClosedCompletedOverflow)
       ) {
         const out: RawAgentEvent[] = [];
         for (const ev of events) {
@@ -1510,6 +1569,9 @@ export class PreCutoffPendingTracker {
 interface RecordParserHandle {
   parseLine: (line: string) => RawAgentEvent[];
   getStats: () => RecordParserStats;
+  getLastTouchedCallId?: () => string | undefined;
+  markCallHistorical?: (callId: string) => void;
+  isCallHistorical?: (callId: string) => boolean;
 }
 
 function createRecordParser(
@@ -1543,6 +1605,9 @@ function createRecordParser(
           startedCallsSize: stats.startedCallsSize,
         };
       },
+      getLastTouchedCallId: () => parser.getLastTouchedCallId(),
+      markCallHistorical: (callId: string) => parser.markCallHistorical(callId),
+      isCallHistorical: (callId: string) => parser.isCallHistorical(callId),
     };
   }
   if (agent === "antigravity") {
@@ -2518,6 +2583,7 @@ export class PeekfeedLauncherServer {
               maxPreCutoffAliasEntries: this.maxPreCutoffTrackerIds,
               workspaceRoot: redactionWorkspace,
               checkBlocklist: (ev) => session.checkEventBlocklist(ev),
+              isCodexCallHistorical: recordParserHandle.isCallHistorical,
             });
             prepared.preCutoffTracker = preCutoffTracker;
             if (verifiedInfo.size > 0) {
@@ -2531,7 +2597,13 @@ export class PeekfeedLauncherServer {
                   openFd,
                   (trimmed) => {
                     const primedEvents = recordParser(trimmed);
-                    preCutoffTracker!.observePreCutoffRecord(trimmed, primedEvents);
+                    const effectiveCallId = recordParserHandle.getLastTouchedCallId?.();
+                    if (effectiveCallId !== undefined) {
+                      recordParserHandle.markCallHistorical?.(effectiveCallId);
+                    }
+                    preCutoffTracker!.observePreCutoffRecord(trimmed, primedEvents, {
+                      effectiveCallId,
+                    });
                   },
                   {
                     maxBytes: verifiedInfo.size,
@@ -2610,6 +2682,13 @@ export class PeekfeedLauncherServer {
             (line, meta) => {
               if (prepared.paused) return;
               const recordEvents = recordParser(line);
+              const effectiveCallId = recordParserHandle.getLastTouchedCallId?.();
+              const observePreCutoff = (evs: readonly RawAgentEvent[]): void => {
+                if (effectiveCallId !== undefined) {
+                  recordParserHandle.markCallHistorical?.(effectiveCallId);
+                }
+                preCutoffTracker?.observePreCutoffRecord(line, evs, { effectiveCallId });
+              };
               if (crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset) {
                 // A record that began before the `from_now` snapshot completed live after startup.
                 // Keep parser state, drift containment, and pre-cutoff call tracking accurate,
@@ -2623,7 +2702,7 @@ export class PeekfeedLauncherServer {
                     return;
                   }
                 }
-                preCutoffTracker?.observePreCutoffRecord(line, recordEvents);
+                observePreCutoff(recordEvents);
                 return;
               }
               if (recordEvents.length === 0) {
@@ -2633,7 +2712,7 @@ export class PeekfeedLauncherServer {
                   (discovered.agent === "claude" || discovered.agent === "codex") &&
                   isRawRecordTimestampExcluded(line, cutoffSinceTs)
                 ) {
-                  preCutoffTracker.observePreCutoffRecord(line, recordEvents);
+                  observePreCutoff(recordEvents);
                 }
                 return;
               }
@@ -2657,7 +2736,7 @@ export class PeekfeedLauncherServer {
                   }
                 }
                 if (excludedEvents.length > 0) {
-                  preCutoffTracker.observePreCutoffRecord(line, excludedEvents);
+                  observePreCutoff(excludedEvents);
                 }
                 if (includedEvents.length === 0) {
                   return;
@@ -2665,7 +2744,7 @@ export class PeekfeedLauncherServer {
                 liveEvents = includedEvents;
               }
               const eventsToIngest = preCutoffTracker
-                ? preCutoffTracker.sanitizeLiveEvents(line, liveEvents)
+                ? preCutoffTracker.sanitizeLiveEvents(line, liveEvents, { effectiveCallId })
                 : liveEvents;
               for (const ev of eventsToIngest) {
                 if (prepared.paused) break;

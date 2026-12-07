@@ -15436,9 +15436,12 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const now = Date.now();
     const secretMirrorCmdA = "SYNTHETIC_DELAYED_MIRROR_CMD_A_4812";
     const secretMirrorCmdB = "SYNTHETIC_DELAYED_MIRROR_CMD_B_4813";
+    const secretOmittedExecCmd = "SYNTHETIC_DELAYED_OMITTED_EXEC_CMD_4814";
+    const secretOmittedFnCmd = "SYNTHETIC_DELAYED_OMITTED_FN_CMD_4815";
     const rolloutPath = writeJsonl(
       join(codexDir, "2026", "12", "08", "rollout-delayed-mirror-f1.jsonl"),
       now,
+      // seq 1: session_meta
       {
         timestamp: now - 30_000,
         type: "session_meta",
@@ -15469,13 +15472,18 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const share = (await startRes.json()) as ActiveShareSummary;
     const guestToken = await knockGuest(share.localUrl);
 
-    // Order A: live function_call without command -> delayed pre-cutoff exec_command_begin adding command
+    // Order A (seq 2-4): live function_call without command -> delayed pre-cutoff exec_command_begin adding command
     //          (same dir -> 0 events emitted!) -> live exec_command_end.
-    // Order B: live exec_command_begin without command -> delayed pre-cutoff function_call adding command
+    // Order B (seq 5-7): live exec_command_begin without command -> delayed pre-cutoff function_call adding command
     //          (same dir -> 0 events emitted!) -> live function_call_output.
+    // Order C (seq 8-10): live function_call with explicit call_id "codex-9" -> delayed pre-cutoff exec_command_begin
+    //          OMITTING call_id at seq 9 (same dir -> 0 events emitted, fallback ID "codex-9") -> live exec_command_end.
+    // Order D (seq 11-13): live exec_command_begin with explicit call_id "codex-12" -> delayed pre-cutoff function_call
+    //          OMITTING call_id at seq 12 (same dir -> 0 events emitted, fallback ID "codex-12") -> live function_call_output.
     appendFileSync(
       rolloutPath,
       [
+        // seq 2
         {
           timestamp: Date.now() + 100,
           type: "response_item",
@@ -15486,6 +15494,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             arguments: JSON.stringify({ workdir: workspaceDir }),
           },
         },
+        // seq 3
         {
           timestamp: now - 10_000,
           type: "event_msg",
@@ -15496,6 +15505,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             cwd: workspaceDir,
           },
         },
+        // seq 4
         {
           timestamp: Date.now() + 200,
           type: "event_msg",
@@ -15505,6 +15515,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             stdout: "done-a",
           },
         },
+        // seq 5
         {
           timestamp: Date.now() + 300,
           type: "event_msg",
@@ -15514,6 +15525,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             cwd: workspaceDir,
           },
         },
+        // seq 6
         {
           timestamp: now - 9_000,
           type: "response_item",
@@ -15524,6 +15536,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             arguments: JSON.stringify({ command: `echo ${secretMirrorCmdB}`, workdir: workspaceDir }),
           },
         },
+        // seq 7
         {
           timestamp: Date.now() + 400,
           type: "response_item",
@@ -15533,6 +15546,68 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             output: "done-b",
           },
         },
+        // seq 8: explicit call_id matching seq 9's parser-generated fallback ID
+        {
+          timestamp: Date.now() + 410,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "codex-9",
+            name: "exec_command",
+            arguments: JSON.stringify({ workdir: workspaceDir }),
+          },
+        },
+        // seq 9: delayed pre-cutoff mirror OMITTING call_id -> mutates "codex-9" and emits 0 events
+        {
+          timestamp: now - 8_000,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            command: ["echo", secretOmittedExecCmd],
+            cwd: workspaceDir,
+          },
+        },
+        // seq 10: live completion for "codex-9"
+        {
+          timestamp: Date.now() + 420,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "codex-9",
+            stdout: "done-omitted-exec",
+          },
+        },
+        // seq 11: explicit call_id matching seq 12's parser-generated fallback ID
+        {
+          timestamp: Date.now() + 430,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "codex-12",
+            cwd: workspaceDir,
+          },
+        },
+        // seq 12: delayed pre-cutoff function_call mirror OMITTING call_id -> mutates "codex-12" and emits 0 events
+        {
+          timestamp: now - 7_000,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "custom_omitted_delayed_tool",
+            arguments: JSON.stringify({ command: `echo ${secretOmittedFnCmd}`, workdir: workspaceDir }),
+          },
+        },
+        // seq 13: live completion for "codex-12"
+        {
+          timestamp: Date.now() + 440,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "codex-12",
+            output: "done-omitted-fn",
+          },
+        },
+        // seq 14
         {
           timestamp: Date.now() + 500,
           type: "event_msg",
@@ -15553,7 +15628,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const completions = events.filter(
       (e) => e.kind === "activity" && e.payload.summary.includes("(completed)"),
     );
-    expect(completions).toHaveLength(2);
+    expect(completions).toHaveLength(4);
     for (const completion of completions) {
       expect(completion.kind === "activity" && completion.payload.command).toBeUndefined();
       expect(completion.kind === "activity" && completion.payload.summary).toBe("exec_command (completed)");
@@ -15561,7 +15636,10 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const serialized = JSON.stringify(events);
     expect(serialized).not.toContain(secretMirrorCmdA);
     expect(serialized).not.toContain(secretMirrorCmdB);
+    expect(serialized).not.toContain(secretOmittedExecCmd);
+    expect(serialized).not.toContain(secretOmittedFnCmd);
     expect(serialized).not.toContain("custom_delayed_tool");
+    expect(serialized).not.toContain("custom_omitted_delayed_tool");
   });
 
   test("Astra PR #23 Finding 2: completing a historical Codex call keeps cutoff protection across later changed-directory mirrors", async () => {
@@ -15737,19 +15815,192 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     for (const act of activities) {
       expect(act.kind === "activity" && act.payload.command).toBeUndefined();
     }
+
+    // Rollover case: tracker capacity of 1 while parser retains >1 completed historical calls.
+    // Two sequential historical calls evict the first completed ID from `completedCodexToolIds`
+    // without overflowing `pendingToolIds`; a live changed-directory mirror for the first call
+    // must STILL be recognized as historical while a fresh live call stays visible.
+    const rolloverCodexDir = join(root, "codex-completed-rollover");
+    const secretRolloverCmd1 = "SYNTHETIC_ROLLOVER_HIST_CMD_5503";
+    const secretRolloverCmd2 = "SYNTHETIC_ROLLOVER_HIST_CMD_5504";
+    const liveFreshCmd = "SYNTHETIC_LIVE_AFTER_ROLLOVER_5505";
+    const rolloverPath = writeJsonl(
+      join(rolloverCodexDir, "2026", "12", "08", "rollout-completed-rollover.jsonl"),
+      now,
+      {
+        timestamp: now - 30_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+      {
+        timestamp: now - 25_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-roll-hist-1",
+          name: "custom_rollover_tool_1",
+          arguments: JSON.stringify({ command: `echo ${secretRolloverCmd1}`, workdir: workspaceDir }),
+        },
+      },
+      {
+        timestamp: now - 24_000,
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "call-roll-hist-1", output: "ok-1" },
+      },
+      {
+        timestamp: now - 23_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-roll-hist-2",
+          name: "custom_rollover_tool_2",
+          arguments: JSON.stringify({ command: `echo ${secretRolloverCmd2}`, workdir: workspaceDir }),
+        },
+      },
+      {
+        timestamp: now - 22_000,
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "call-roll-hist-2", output: "ok-2" },
+      },
+    );
+
+    const rolloverLauncher = createLauncher({
+      maxPreCutoffTrackerIds: 1,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty-rollover"),
+        codexSessionsDir: rolloverCodexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    });
+    const rolloverStarted = await rolloverLauncher.start();
+    const rolloverAuth = await bootstrapLauncher(rolloverStarted);
+    const rolloverSessions = (await (
+      await fetch(`${rolloverStarted.localUrl}/api/launcher/sessions`, { headers: rolloverAuth.getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const rolloverSess = rolloverSessions.sessions.find((s) => s.agent === "codex");
+    expect(rolloverSess).toBeDefined();
+
+    const rolloverStartRes = await fetch(`${rolloverStarted.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: rolloverAuth.postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: rolloverSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(rolloverStartRes.status).toBe(200);
+    const rolloverShare = (await rolloverStartRes.json()) as ActiveShareSummary;
+    const rolloverGuestToken = await knockGuest(rolloverShare.localUrl);
+
+    appendFileSync(
+      rolloverPath,
+      [
+        // Late changed-directory mirror for `call-roll-hist-1` whose ID was evicted from tracker's completed set.
+        {
+          timestamp: Date.now() + 100,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-roll-hist-1",
+            name: "custom_rollover_tool_1",
+            arguments: JSON.stringify({ command: `echo ${secretRolloverCmd1}`, workdir: subDir }),
+          },
+        },
+        // Unrelated fresh live call must remain intact.
+        {
+          timestamp: Date.now() + 200,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-roll-live-3",
+            name: "shell",
+            arguments: JSON.stringify({ command: `echo ${liveFreshCmd}`, workdir: subDir }),
+          },
+        },
+        {
+          timestamp: Date.now() + 300,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "FINDING_2_ROLLOVER_SENTINEL" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let rolloverEvents: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      rolloverEvents = await fetchGuestEvents(rolloverShare.localUrl, rolloverGuestToken);
+      return rolloverEvents.some((e) => e.kind === "chat" && e.payload.text === "FINDING_2_ROLLOVER_SENTINEL");
+    });
+
+    const rolloverSerialized = JSON.stringify(rolloverEvents);
+    expect(rolloverSerialized).not.toContain(secretRolloverCmd1);
+    expect(rolloverSerialized).not.toContain(secretRolloverCmd2);
+    expect(rolloverSerialized).not.toContain("custom_rollover_tool_1");
+    expect(rolloverSerialized).not.toContain("custom_rollover_tool_2");
+    expect(rolloverSerialized).toContain(liveFreshCmd);
+
+    // Standalone PreCutoffPendingTracker without parser callback also fails closed on completed-ID overflow.
+    const standaloneTracker = new PreCutoffPendingTracker("codex", { maxPreCutoffPendingIds: 1 });
+    const standaloneParser = new CodexSessionParser();
+    standaloneParser.parseLine(JSON.stringify({ timestamp: 1, type: "session_meta", payload: { cwd: workspaceDir } }));
+    for (const cid of ["s-1", "s-2"]) {
+      const startLine = JSON.stringify({
+        timestamp: 2,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: cid,
+          name: `custom_${cid}`,
+          arguments: JSON.stringify({ command: `echo SECRET_${cid}`, workdir: workspaceDir }),
+        },
+      });
+      standaloneTracker.observePreCutoffRecord(startLine, standaloneParser.parseLine(startLine));
+      const endLine = JSON.stringify({
+        timestamp: 3,
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: cid, output: "ok" },
+      });
+      standaloneTracker.observePreCutoffRecord(endLine, standaloneParser.parseLine(endLine));
+    }
+    const lateLine = JSON.stringify({
+      timestamp: 100,
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        call_id: "s-1",
+        name: "custom_s-1",
+        arguments: JSON.stringify({ command: "echo SECRET_s-1", workdir: subDir }),
+      },
+    });
+    const sanitizedLate = standaloneTracker.sanitizeLiveEvents(lateLine, standaloneParser.parseLine(lateLine));
+    expect(sanitizedLate).toHaveLength(1);
+    expect(JSON.stringify(sanitizedLate)).not.toContain("SECRET_s-1");
+    expect(JSON.stringify(sanitizedLate)).not.toContain("custom_s-1");
   });
 
-  test("Astra PR #23 Finding 3: pre-cutoff sanitization enforces full session blocklist with working-directory context before stripping command (blocks relative `cat config` under `.kube` with raw stdout enabled)", async () => {
+  test("Astra PR #23 Finding 3: pre-cutoff sanitization enforces full session blocklist with working-directory context before stripping command (blocks relative `cat config` under `.kube` and symlink operands with raw stdout enabled)", async () => {
     const now = Date.now();
     const kubeDir = join(workspaceDir, ".kube");
+    const subDir = join(workspaceDir, "sub");
     mkdirSync(kubeDir, { recursive: true });
     writeFileSync(join(kubeDir, "config"), "apiVersion: v1\nkind: Config\n", "utf8");
+    const kubeSymlinkName = "kube-link";
+    const kubeSymlinkPath = join(subDir, kubeSymlinkName);
+    if (process.platform !== "win32") {
+      symlinkSync(join(kubeDir, "config"), kubeSymlinkPath);
+    }
     const syntheticKubeSecret = "SYNTHETIC_KUBE_CONFIG_STDOUT_7741";
+    const syntheticSymlinkSecret = "SYNTHETIC_KUBE_SYMLINK_STDOUT_7743";
+    const syntheticAssignSymlinkSecret = "SYNTHETIC_KUBE_ASSIGN_SYMLINK_STDOUT_7744";
     const syntheticSafeStdout = "SYNTHETIC_SAFE_SUBDIR_STDOUT_7742";
 
-    const rolloutPath = writeJsonl(
-      join(codexDir, "2026", "12", "08", "rollout-kube-relative-f3.jsonl"),
-      now,
+    const initialRecords: unknown[] = [
       {
         timestamp: now - 30_000,
         type: "session_meta",
@@ -15766,7 +16017,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
           arguments: JSON.stringify({ command: "cat config", workdir: kubeDir }),
         },
       },
-      // Positive control: pre-cutoff safe call running `cat config` in safe `sub` directory.
+      // Positive control: pre-cutoff safe call running `cat config` in safe `sub` directory (non-existent file).
       {
         timestamp: now - 19_000,
         type: "response_item",
@@ -15774,9 +16025,44 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
           type: "function_call",
           call_id: "call-pre-safe-rel",
           name: "shell",
-          arguments: JSON.stringify({ command: "cat config", workdir: join(workspaceDir, "sub") }),
+          arguments: JSON.stringify({ command: "cat config", workdir: subDir }),
         },
       },
+    ];
+    if (process.platform !== "win32") {
+      // Pre-cutoff call referencing an ordinary-looking filename in `sub` that symlinks to `.kube/config`.
+      initialRecords.push(
+        {
+          timestamp: now - 18_500,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-pre-kube-symlink",
+            name: "shell",
+            arguments: JSON.stringify({ command: `cat ${kubeSymlinkName}`, workdir: subDir }),
+          },
+        },
+        // Pre-cutoff call referencing the symlink via an env/flag assignment RHS.
+        {
+          timestamp: now - 18_000,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-pre-kube-assign-symlink",
+            name: "shell",
+            arguments: JSON.stringify({
+              command: `KUBECONFIG=${kubeSymlinkName} kubectl get pods`,
+              workdir: subDir,
+            }),
+          },
+        },
+      );
+    }
+
+    const rolloutPath = writeJsonl(
+      join(codexDir, "2026", "12", "08", "rollout-kube-relative-f3.jsonl"),
+      now,
+      ...initialRecords,
     );
 
     const started = await createLauncher().start();
@@ -15810,35 +16096,57 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
 
     const guestToken = await knockGuest(share.localUrl);
 
+    const liveCompletions: unknown[] = [
+      {
+        timestamp: Date.now() + 100,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-pre-kube-rel",
+          output: syntheticKubeSecret,
+        },
+      },
+      {
+        timestamp: Date.now() + 200,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-pre-safe-rel",
+          output: syntheticSafeStdout,
+        },
+      },
+    ];
+    if (process.platform !== "win32") {
+      liveCompletions.push(
+        {
+          timestamp: Date.now() + 220,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-pre-kube-symlink",
+            output: syntheticSymlinkSecret,
+          },
+        },
+        {
+          timestamp: Date.now() + 240,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-pre-kube-assign-symlink",
+            output: syntheticAssignSymlinkSecret,
+          },
+        },
+      );
+    }
+    liveCompletions.push({
+      timestamp: Date.now() + 300,
+      type: "event_msg",
+      payload: { type: "agent_message", message: "FINDING_3_SENTINEL" },
+    });
+
     appendFileSync(
       rolloutPath,
-      [
-        {
-          timestamp: Date.now() + 100,
-          type: "response_item",
-          payload: {
-            type: "function_call_output",
-            call_id: "call-pre-kube-rel",
-            output: syntheticKubeSecret,
-          },
-        },
-        {
-          timestamp: Date.now() + 200,
-          type: "response_item",
-          payload: {
-            type: "function_call_output",
-            call_id: "call-pre-safe-rel",
-            output: syntheticSafeStdout,
-          },
-        },
-        {
-          timestamp: Date.now() + 300,
-          type: "event_msg",
-          payload: { type: "agent_message", message: "FINDING_3_SENTINEL" },
-        },
-      ]
-        .map((r) => JSON.stringify(r) + "\n")
-        .join(""),
+      liveCompletions.map((r) => JSON.stringify(r) + "\n").join(""),
       "utf8",
     );
 
@@ -15849,8 +16157,10 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
 
     const serialized = JSON.stringify(events);
-    // Blocked `.kube/config` pre-cutoff call and its raw stdout MUST be dropped completely.
+    // Blocked `.kube/config` calls (direct relative and symlink operands) and their raw stdout MUST be dropped completely.
     expect(serialized).not.toContain(syntheticKubeSecret);
+    expect(serialized).not.toContain(syntheticSymlinkSecret);
+    expect(serialized).not.toContain(syntheticAssignSymlinkSecret);
     // Safe positive control completion MUST still be delivered (sanitized, with its synthetic stdout).
     expect(serialized).toContain(syntheticSafeStdout);
     const completions = events.filter(
@@ -15859,5 +16169,167 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(completions).toHaveLength(1);
     expect(completions[0]!.kind === "activity" && completions[0]!.payload.summary).toBe("shell (completed)");
     expect(completions[0]!.kind === "activity" && completions[0]!.payload.command).toBeUndefined();
+  });
+
+  test("Astra PR #23 Finding 4: live changed-directory mirror inheriting metadata from a blocked start carries accumulated paths so both starts stay absent while unrelated allowed calls remain visible", async () => {
+    const now = Date.now();
+    const subDir = join(workspaceDir, "sub");
+    const sshDir = join(workspaceDir, ".ssh");
+    const kubeDir = join(workspaceDir, ".kube");
+    mkdirSync(sshDir, { recursive: true });
+    mkdirSync(kubeDir, { recursive: true });
+    const blockedFileCmd = "SYNTHETIC_BLOCKED_FILE_START_CMD_9101";
+    const blockedDirCmd = "SYNTHETIC_BLOCKED_DIR_START_CMD_9102";
+    const allowedControlCmd = "SYNTHETIC_ALLOWED_LIVE_CALL_9103";
+
+    const rolloutPath = writeJsonl(
+      join(codexDir, "2026", "12", "08", "rollout-blocked-start-mirror-f4.jsonl"),
+      now,
+      {
+        timestamp: now - 30_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      rolloutPath,
+      [
+        // Case A: blocked file_path (`.env`) on start 1 -> changed-dir mirror in `sub` inheriting name + command.
+        {
+          timestamp: Date.now() + 100,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-blocked-file-1",
+            name: "custom_blocked_file_tool",
+            arguments: JSON.stringify({
+              file_path: ".env",
+              command: `echo ${blockedFileCmd}`,
+              workdir: workspaceDir,
+            }),
+          },
+        },
+        {
+          timestamp: Date.now() + 120,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-blocked-file-1",
+            cwd: subDir,
+          },
+        },
+        // Case B: blocked working directory (`.ssh`) on start 1 -> changed-dir mirror in `sub` inheriting name + command.
+        {
+          timestamp: Date.now() + 140,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-blocked-dir-2",
+            name: "custom_blocked_dir_tool",
+            arguments: JSON.stringify({
+              command: `echo ${blockedDirCmd}`,
+              workdir: sshDir,
+            }),
+          },
+        },
+        {
+          timestamp: Date.now() + 160,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-blocked-dir-2",
+            cwd: subDir,
+          },
+        },
+        // Case C: context-dependent blocked command (`cat config` under `.kube`) on start 1 -> changed-dir mirror in `sub`.
+        {
+          timestamp: Date.now() + 180,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-blocked-kube-3",
+            name: "custom_blocked_kube_tool",
+            arguments: JSON.stringify({
+              command: "cat config",
+              workdir: kubeDir,
+            }),
+          },
+        },
+        {
+          timestamp: Date.now() + 200,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-blocked-kube-3",
+            cwd: subDir,
+          },
+        },
+        // Positive control: unrelated allowed live call in `sub` must remain visible.
+        {
+          timestamp: Date.now() + 220,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-allowed-control-4",
+            name: "shell",
+            arguments: JSON.stringify({
+              command: `echo ${allowedControlCmd}`,
+              workdir: subDir,
+            }),
+          },
+        },
+        {
+          timestamp: Date.now() + 250,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "FINDING_4_SENTINEL" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "chat" && e.payload.text === "FINDING_4_SENTINEL");
+    });
+
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(blockedFileCmd);
+    expect(serialized).not.toContain(blockedDirCmd);
+    expect(serialized).not.toContain("custom_blocked_file_tool");
+    expect(serialized).not.toContain("custom_blocked_dir_tool");
+    expect(serialized).not.toContain("custom_blocked_kube_tool");
+    expect(serialized).not.toContain("cat config");
+
+    const activities = events.filter((e) => e.kind === "activity");
+    expect(activities).toHaveLength(1);
+    expect(activities[0]!.kind === "activity" && activities[0]!.payload.command).toBe(
+      `echo ${allowedControlCmd}`,
+    );
   });
 });

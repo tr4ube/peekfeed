@@ -9,6 +9,11 @@ export interface BlocklistResolveOptions {
   basePath?: string;
   baseDirs?: readonly string[];
   /**
+   * Additional root directories used only for workspace-relative canonical pattern checks
+   * (without resolving relative target paths against them).
+   */
+  canonicalBaseDirs?: readonly string[];
+  /**
    * When true (used for attachment paths), a dangling symlink or unreadable symlink/ancestor
    * fails closed as blocked.
    */
@@ -372,8 +377,12 @@ export class PathSourceBlocklist {
     const baseDirs = (options.baseDirs ?? []).filter(
       (dir): dir is string => isValidPathString(dir),
     );
+    const canonicalBaseInputs = [
+      ...baseDirs,
+      ...(options.canonicalBaseDirs ?? []).filter((dir): dir is string => isValidPathString(dir)),
+    ];
     const canonicalBases: string[] = [];
-    for (const base of baseDirs) {
+    for (const base of canonicalBaseInputs) {
       const absBase = isAbsolute(base) ? base : resolve(base);
       try {
         const canonical = realpathSync.native(absBase);
@@ -554,26 +563,97 @@ export class PathSourceBlocklist {
   }
 
   /**
-   * Scans freeform command/tool strings for tokens referencing blocked paths or artifacts.
+   * Scans freeform command/tool strings for tokens referencing blocked paths or artifacts,
+   * checking both lexical patterns and symlink/realpath targets against any provided working
+   * directories while safely tolerating non-existent operand tokens.
    */
-  containsBlockedPathReference(text: string, basePath?: string): boolean {
+  containsBlockedPathReference(
+    text: string,
+    basePathOrOptions?: string | BlocklistResolveOptions,
+  ): boolean {
     if (!text.trim()) {
       return false;
     }
+
+    const resolveOptions: BlocklistResolveOptions =
+      typeof basePathOrOptions === "string"
+        ? {
+            basePath: basePathOrOptions,
+            baseDirs:
+              isValidPathString(basePathOrOptions) && isAbsolute(basePathOrOptions)
+                ? [basePathOrOptions]
+                : [],
+          }
+        : (basePathOrOptions ?? {});
+
+    const lexicalBases: string[] = [];
+    const addLexicalBase = (candidate: string | undefined): void => {
+      if (isValidPathString(candidate) && !lexicalBases.includes(candidate)) {
+        lexicalBases.push(candidate);
+      }
+    };
+    addLexicalBase(resolveOptions.basePath);
+    for (const dir of resolveOptions.baseDirs ?? []) {
+      addLexicalBase(dir);
+    }
+
+    const resolveBaseDirs: string[] = [];
+    for (const dir of resolveOptions.baseDirs ?? []) {
+      if (isValidPathString(dir) && !resolveBaseDirs.includes(dir)) {
+        resolveBaseDirs.push(dir);
+      }
+    }
+    if (
+      resolveBaseDirs.length === 0 &&
+      isValidPathString(resolveOptions.basePath) &&
+      isAbsolute(resolveOptions.basePath)
+    ) {
+      resolveBaseDirs.push(resolveOptions.basePath);
+    }
+
+    const checkedCandidates = new Set<string>();
+    const isCandidateBlocked = (candidate: string): boolean => {
+      if (!candidate || checkedCandidates.has(candidate)) {
+        return false;
+      }
+      checkedCandidates.add(candidate);
+      for (const lexicalBase of lexicalBases) {
+        if (this.isBlockedPath(candidate, lexicalBase)) {
+          return true;
+        }
+      }
+      return this.isBlockedResolvedPath(candidate, {
+        basePath: resolveOptions.basePath,
+        baseDirs: resolveBaseDirs,
+        canonicalBaseDirs: resolveOptions.canonicalBaseDirs,
+        failClosedOnUnresolvableSymlink: resolveOptions.failClosedOnUnresolvableSymlink,
+      });
+    };
+
     const tokens = text.match(/[^\s"'`<>|;&()]+/g) ?? [];
     for (const rawToken of tokens) {
       const cleaned = rawToken.replace(/^[([{]+|[)\]},:;]+$/g, "");
-      if (cleaned && this.isBlockedPath(cleaned, basePath)) {
+      if (cleaned && isCandidateBlocked(cleaned)) {
         return true;
       }
       const eqIdx = cleaned.indexOf("=");
       if (eqIdx > 0 && eqIdx < cleaned.length - 1) {
         const rhs = cleaned.slice(eqIdx + 1);
-        if (rhs && this.isBlockedPath(rhs, basePath)) {
+        if (rhs && isCandidateBlocked(rhs)) {
           return true;
         }
       }
     }
+
+    const quotedRegex = /"([^"\r\n]+)"|'([^'\r\n]+)'/g;
+    let quotedMatch: RegExpExecArray | null;
+    while ((quotedMatch = quotedRegex.exec(text)) !== null) {
+      const quoted = (quotedMatch[1] ?? quotedMatch[2] ?? "").trim();
+      if (quoted && isCandidateBlocked(quoted)) {
+        return true;
+      }
+    }
+
     return false;
   }
 
@@ -664,45 +744,82 @@ export class PathSourceBlocklist {
         if (typeof rawCommand !== "string") {
           return { blocked: true, reason: "blocked_path" };
         }
-        const commandBasePaths: string[] = [];
-        const addCommandBase = (candidate: string | undefined): void => {
-          if (candidate && !commandBasePaths.includes(candidate)) {
-            commandBasePaths.push(candidate);
+        const commandLexicalBases: string[] = [];
+        const commandResolveBases: string[] = [];
+        const addLexicalBase = (candidate: string | undefined): void => {
+          if (isValidPathString(candidate) && !commandLexicalBases.includes(candidate)) {
+            commandLexicalBases.push(candidate);
           }
         };
-        const primaryCommandBase =
-          eventRepoPath ?? (isValidPathString(options.workspaceRoot) ? options.workspaceRoot : undefined);
-        addCommandBase(primaryCommandBase);
-        if (primaryCommandBase && isAbsolute(primaryCommandBase)) {
+        const addResolveBase = (candidate: string | undefined): void => {
+          if (!isValidPathString(candidate) || !isAbsolute(candidate)) {
+            return;
+          }
+          if (!commandResolveBases.includes(candidate)) {
+            commandResolveBases.push(candidate);
+          }
+          addLexicalBase(candidate);
           try {
-            addCommandBase(realpathSync.native(primaryCommandBase));
+            const real = realpathSync.native(candidate);
+            if (!commandResolveBases.includes(real)) {
+              commandResolveBases.push(real);
+            }
+            addLexicalBase(real);
           } catch {
             // Ignore unresolvable cwd; lexical base path is still checked.
           }
-        }
+        };
+
+        const validWorkspaceRoot = isValidPathString(options.workspaceRoot)
+          ? options.workspaceRoot
+          : undefined;
+        const primaryCommandBase =
+          eventRepoPath !== undefined
+            ? isAbsolute(eventRepoPath)
+              ? eventRepoPath
+              : validWorkspaceRoot && isAbsolute(validWorkspaceRoot)
+                ? `${validWorkspaceRoot}${validWorkspaceRoot.endsWith(sep) ? "" : sep}${eventRepoPath}`
+                : eventRepoPath
+            : validWorkspaceRoot;
+
+        addLexicalBase(eventRepoPath);
+        addLexicalBase(primaryCommandBase);
+        addResolveBase(primaryCommandBase);
+
         if (Array.isArray(rawExtraPaths)) {
           for (const extra of rawExtraPaths) {
-            if (isValidPathString(extra)) {
-              addCommandBase(extra);
-              if (isAbsolute(extra)) {
-                try {
-                  addCommandBase(realpathSync.native(extra));
-                } catch {
-                  // Ignore unresolvable extra path.
-                }
-              }
+            if (!isValidPathString(extra)) continue;
+            addLexicalBase(extra);
+            if (isAbsolute(extra)) {
+              addResolveBase(extra);
+            } else if (primaryCommandBase && isAbsolute(primaryCommandBase)) {
+              addResolveBase(
+                `${primaryCommandBase}${primaryCommandBase.endsWith(sep) ? "" : sep}${extra}`,
+              );
+            } else if (validWorkspaceRoot && isAbsolute(validWorkspaceRoot)) {
+              addResolveBase(
+                `${validWorkspaceRoot}${validWorkspaceRoot.endsWith(sep) ? "" : sep}${extra}`,
+              );
             }
           }
         }
-        if (commandBasePaths.length === 0) {
-          if (this.containsBlockedPathReference(rawCommand)) {
+
+        if (
+          this.containsBlockedPathReference(rawCommand, {
+            basePath: commandLexicalBases[0],
+            baseDirs: commandResolveBases,
+            canonicalBaseDirs: workspaceBaseDirs,
+          })
+        ) {
+          return { blocked: true, reason: "blocked_path" };
+        }
+        for (let i = 1; i < commandLexicalBases.length; i += 1) {
+          const lexicalBase = commandLexicalBases[i]!;
+          if (
+            !commandResolveBases.includes(lexicalBase) &&
+            this.containsBlockedPathReference(rawCommand, lexicalBase)
+          ) {
             return { blocked: true, reason: "blocked_path" };
-          }
-        } else {
-          for (const cmdBase of commandBasePaths) {
-            if (this.containsBlockedPathReference(rawCommand, cmdBase)) {
-              return { blocked: true, reason: "blocked_path" };
-            }
           }
         }
       }
