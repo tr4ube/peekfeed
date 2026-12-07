@@ -627,6 +627,7 @@ function setBoundedMapEntry<V>(
 export class ClaudeSessionParser {
   private readonly maxPendingTools: number;
   private readonly maxPendingSubagents: number;
+  private readonly maxAmbiguousToolUseIds: number;
   private readonly pendingSubagents = new Map<string, PendingSubagentCall>();
   private readonly pendingTools = new Map<
     string,
@@ -640,6 +641,8 @@ export class ClaudeSessionParser {
       hasInvalidPath?: boolean;
     }
   >();
+  private readonly pendingFileModifyIds = new Set<string>();
+  private readonly ambiguousToolUseIds = new Set<string>();
   private lineSeq = 0;
 
   constructor(options: ClaudeSessionParserOptions = {}) {
@@ -651,6 +654,44 @@ export class ClaudeSessionParser {
       options.maxPendingSubagents,
       DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
     );
+    this.maxAmbiguousToolUseIds = Math.max(
+      DEFAULT_MAX_PENDING_CLAUDE_ENTRIES,
+      this.maxPendingTools + this.maxPendingSubagents,
+    );
+  }
+
+  private markAmbiguousToolUseId(id: string): void {
+    this.pendingTools.delete(id);
+    this.pendingSubagents.delete(id);
+    this.pendingFileModifyIds.delete(id);
+    if (this.ambiguousToolUseIds.has(id)) {
+      this.ambiguousToolUseIds.delete(id);
+    }
+    while (this.ambiguousToolUseIds.size >= this.maxAmbiguousToolUseIds) {
+      const oldest = this.ambiguousToolUseIds.values().next().value;
+      if (oldest === undefined) break;
+      this.ambiguousToolUseIds.delete(oldest);
+    }
+    if (this.maxAmbiguousToolUseIds > 0) {
+      this.ambiguousToolUseIds.add(id);
+    }
+  }
+
+  private recordPendingFileModifyId(id: string): void {
+    if (this.pendingFileModifyIds.has(id)) {
+      this.pendingFileModifyIds.delete(id);
+    }
+    if (this.maxPendingTools <= 0) {
+      this.markAmbiguousToolUseId(id);
+      return;
+    }
+    while (this.pendingFileModifyIds.size >= this.maxPendingTools) {
+      const oldest = this.pendingFileModifyIds.values().next().value;
+      if (oldest === undefined) break;
+      this.pendingFileModifyIds.delete(oldest);
+      this.markAmbiguousToolUseId(oldest);
+    }
+    this.pendingFileModifyIds.add(id);
   }
 
   getStats(): ClaudeSessionParserStats {
@@ -813,8 +854,27 @@ export class ClaudeSessionParser {
             if (!toolUseId) {
               continue;
             }
-            const resultText = extractToolResultText(block.content);
+            if (this.ambiguousToolUseIds.has(toolUseId)) {
+              this.pendingSubagents.delete(toolUseId);
+              this.pendingTools.delete(toolUseId);
+              this.pendingFileModifyIds.delete(toolUseId);
+              continue;
+            }
             const sub = this.pendingSubagents.get(toolUseId);
+            const pendingTool = this.pendingTools.get(toolUseId);
+            const isPendingFileModify = this.pendingFileModifyIds.has(toolUseId);
+            // Defense in depth: if an ID is simultaneously pending across conflicting kinds,
+            // taint it and suppress its tool_result so raw tool output can never leak as a
+            // guest-visible subagent summary.
+            if ((sub && (pendingTool || isPendingFileModify)) || (pendingTool && isPendingFileModify)) {
+              this.markAmbiguousToolUseId(toolUseId);
+              continue;
+            }
+            if (isPendingFileModify) {
+              this.pendingFileModifyIds.delete(toolUseId);
+              continue;
+            }
+            const resultText = extractToolResultText(block.content);
             if (sub) {
               const status: SubagentStatus = block.is_error ? "failed" : "done";
               const shortSummary =
@@ -841,7 +901,6 @@ export class ClaudeSessionParser {
               continue;
             }
 
-            const pendingTool = this.pendingTools.get(toolUseId);
             if (pendingTool) {
               const isReadTool = pendingTool.toolName === "Read" || pendingTool.toolName === "read";
               const { context: toolResultContext, filePath: resolvedFilePath } = mergeCompletionContext(
@@ -931,24 +990,34 @@ export class ClaudeSessionParser {
               const shortTitle = title.length > 80 ? `${title.slice(0, 77)}...` : title;
               const subExtraPaths = inputExtraPaths;
               if (validToolUseId !== undefined) {
-                setBoundedMapEntry(
-                  this.pendingSubagents,
-                  validToolUseId,
-                  {
-                    parentEventId: baseId,
-                    childId: validToolUseId,
-                    title: shortTitle,
-                    cwd: rawCwd,
-                    ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
-                  },
-                  this.maxPendingSubagents,
-                  (evictedId) => {
-                    // Evicting (or zero-cap dropping) a subagent must also invalidate any colliding
-                    // pending tool with the same ID so the subagent's tool_result cannot fall
-                    // through to that tool and publish its output as rawFileContent / tool stdout.
-                    this.pendingTools.delete(evictedId);
-                  },
-                );
+                if (
+                  this.ambiguousToolUseIds.has(validToolUseId) ||
+                  this.pendingTools.has(validToolUseId) ||
+                  this.pendingFileModifyIds.has(validToolUseId)
+                ) {
+                  // Cross-kind collision with an outstanding tool call (or already-ambiguous ID):
+                  // fail closed so a subsequent tool_result can never leak raw tool output as a
+                  // guest-visible subagent summary.
+                  this.markAmbiguousToolUseId(validToolUseId);
+                } else {
+                  setBoundedMapEntry(
+                    this.pendingSubagents,
+                    validToolUseId,
+                    {
+                      parentEventId: baseId,
+                      childId: validToolUseId,
+                      title: shortTitle,
+                      cwd: rawCwd,
+                      ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
+                    },
+                    this.maxPendingSubagents,
+                    (evictedId) => {
+                      // Evicting (or zero-cap dropping) a subagent taints the ID across both maps
+                      // so a late tool_result or colliding opposite-kind call fails closed.
+                      this.markAmbiguousToolUseId(evictedId);
+                    },
+                  );
+                }
               }
               events.push({
                 id: `${baseId}:substart:${blockIdx}`,
@@ -970,6 +1039,17 @@ export class ClaudeSessionParser {
             const toolExtraPaths = inputExtraPaths;
 
             if (FILE_MODIFY_TOOLS.has(toolName) && filePath) {
+              if (validToolUseId !== undefined) {
+                if (
+                  this.ambiguousToolUseIds.has(validToolUseId) ||
+                  this.pendingSubagents.has(validToolUseId) ||
+                  this.pendingTools.has(validToolUseId)
+                ) {
+                  this.markAmbiguousToolUseId(validToolUseId);
+                } else {
+                  this.recordPendingFileModifyId(validToolUseId);
+                }
+              }
               const newContent = pickString(input, ["content", "new_string"]);
               const changeType =
                 toolName === "Write" || toolName === "write" ? "create" : "modify";
@@ -985,26 +1065,36 @@ export class ClaudeSessionParser {
               });
             } else {
               if (validToolUseId !== undefined) {
-                setBoundedMapEntry(
-                  this.pendingTools,
-                  validToolUseId,
-                  {
-                    toolName,
-                    filePath,
-                    command,
-                    summary,
-                    cwd: rawCwd,
-                    ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
-                    ...(hasInvalidPath ? { hasInvalidPath: true } : {}),
-                  },
-                  this.maxPendingTools,
-                  (evictedId) => {
-                    // Symmetric fail-closed guard: evicting (or zero-cap dropping) a pending tool
-                    // also invalidates any colliding pending subagent with the same ID so the
-                    // evicted tool's result cannot misroute into that subagent's transcript.
-                    this.pendingSubagents.delete(evictedId);
-                  },
-                );
+                if (
+                  this.ambiguousToolUseIds.has(validToolUseId) ||
+                  this.pendingSubagents.has(validToolUseId) ||
+                  this.pendingFileModifyIds.has(validToolUseId)
+                ) {
+                  // Cross-kind collision with an outstanding subagent (or file-modify tool /
+                  // already-ambiguous ID): fail closed so the tool_result can never misroute
+                  // into a subagent summary or leak raw file content.
+                  this.markAmbiguousToolUseId(validToolUseId);
+                } else {
+                  setBoundedMapEntry(
+                    this.pendingTools,
+                    validToolUseId,
+                    {
+                      toolName,
+                      filePath,
+                      command,
+                      summary,
+                      cwd: rawCwd,
+                      ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
+                      ...(hasInvalidPath ? { hasInvalidPath: true } : {}),
+                    },
+                    this.maxPendingTools,
+                    (evictedId) => {
+                      // Symmetric fail-closed guard: evicting (or zero-cap dropping) a pending tool
+                      // taints the ID across both maps so its result cannot misroute into a subagent.
+                      this.markAmbiguousToolUseId(evictedId);
+                    },
+                  );
+                }
               }
               events.push({
                 id: `${baseId}:tool:${blockIdx}`,

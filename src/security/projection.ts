@@ -248,12 +248,14 @@ export class RedactionPipeline {
   }
 
   isBlockedAttachmentPath(filePath: string, baseDirs?: readonly string[]): boolean {
-    if (typeof filePath !== "string" || filePath.trim().length === 0) {
+    if (typeof filePath !== "string" || filePath.length === 0 || filePath.includes("\0")) {
       return true;
     }
     const effectiveBaseDirs =
       baseDirs ??
-      (this.workspaceRoot && this.workspaceRoot.trim().length > 0 ? [this.workspaceRoot] : []);
+      (this.workspaceRoot && this.workspaceRoot.length > 0 && !this.workspaceRoot.includes("\0")
+        ? [this.workspaceRoot]
+        : []);
     return this.blocklist.isBlockedResolvedPath(filePath, {
       baseDirs: effectiveBaseDirs,
       failClosedOnUnresolvableSymlink: true,
@@ -320,7 +322,9 @@ export class RedactionPipeline {
     }
 
     const eventRepoPath =
-      typeof rawEvent.context?.repoPath === "string" && rawEvent.context.repoPath.trim().length > 0
+      typeof rawEvent.context?.repoPath === "string" &&
+      rawEvent.context.repoPath.length > 0 &&
+      !rawEvent.context.repoPath.includes("\0")
         ? rawEvent.context.repoPath
         : undefined;
     const baseDirs = collectBlocklistBaseDirs(rawEvent, this.workspaceRoot);
@@ -479,7 +483,8 @@ export class RedactionPipeline {
                   const rawAttPath: unknown = attRecord[field];
                   if (
                     typeof rawAttPath !== "string" ||
-                    rawAttPath.trim().length === 0 ||
+                    rawAttPath.length === 0 ||
+                    rawAttPath.includes("\0") ||
                     this.blocklist.isBlockedResolvedPath(rawAttPath, {
                       basePath: eventRepoPath,
                       baseDirs,
@@ -558,7 +563,8 @@ export class RedactionPipeline {
           for (const filePath of rawEvent.touchedFiles) {
             if (
               typeof filePath !== "string" ||
-              filePath.trim().length === 0 ||
+              filePath.length === 0 ||
+              filePath.includes("\0") ||
               this.blocklist.isBlockedResolvedPath(filePath, {
                 basePath: eventRepoPath,
                 baseDirs,

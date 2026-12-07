@@ -19,6 +19,10 @@ export interface CheckEventOptions {
   workspaceRoot?: string;
 }
 
+function isValidPathString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !value.includes("\0");
+}
+
 function isWithinDir(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -40,22 +44,19 @@ export function collectBlocklistBaseDirs(
       bases.push(dir);
     }
   };
-  const trimmedWorkspaceRoot =
-    typeof workspaceRoot === "string" && workspaceRoot.trim().length > 0
-      ? workspaceRoot
-      : undefined;
+  const validWorkspaceRoot = isValidPathString(workspaceRoot) ? workspaceRoot : undefined;
   const rawRepoPath: unknown = event.context?.repoPath;
-  if (typeof rawRepoPath === "string" && rawRepoPath.trim().length > 0) {
+  if (isValidPathString(rawRepoPath)) {
     if (isAbsolute(rawRepoPath)) {
       pushUnique(rawRepoPath);
-    } else if (trimmedWorkspaceRoot) {
+    } else if (validWorkspaceRoot) {
       pushUnique(
-        `${trimmedWorkspaceRoot}${trimmedWorkspaceRoot.endsWith(sep) ? "" : sep}${rawRepoPath}`,
+        `${validWorkspaceRoot}${validWorkspaceRoot.endsWith(sep) ? "" : sep}${rawRepoPath}`,
       );
     }
   }
-  if (trimmedWorkspaceRoot) {
-    pushUnique(trimmedWorkspaceRoot);
+  if (validWorkspaceRoot) {
+    pushUnique(validWorkspaceRoot);
   }
   return bases;
 }
@@ -167,7 +168,7 @@ function collapseSingleDotSegments(path: string): string {
 }
 
 function normalizeCandidatePath(rawPath: string): string {
-  let normalized = normalizePathForMatch(rawPath.trim());
+  let normalized = normalizePathForMatch(rawPath);
   if (normalized.startsWith("~/")) {
     normalized = `home/${normalized.slice(2)}`;
   }
@@ -209,25 +210,22 @@ function collapseDotDotSegments(normalized: string): string | null {
 }
 
 function isRelativePathForBlocklist(rawPath: string): boolean {
-  const trimmed = rawPath.trim();
-  if (!trimmed) {
+  if (!isValidPathString(rawPath)) {
     return false;
   }
   return !(
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("\\") ||
-    trimmed === "~" ||
-    trimmed.startsWith("~/") ||
-    trimmed.startsWith("~\\") ||
-    /^[A-Za-z]:/.test(trimmed)
+    rawPath.startsWith("/") ||
+    rawPath.startsWith("\\") ||
+    rawPath === "~" ||
+    rawPath.startsWith("~/") ||
+    rawPath.startsWith("~\\") ||
+    /^[A-Za-z]:/.test(rawPath)
   );
 }
 
 function joinBaseAndRelative(basePath: string, relativePath: string): string {
-  const trimmedBase = basePath.trim();
-  const trimmedRel = relativePath.trim();
-  const sep = trimmedBase.endsWith("/") || trimmedBase.endsWith("\\") ? "" : "/";
-  return `${trimmedBase}${sep}${trimmedRel}`;
+  const joinSep = basePath.endsWith("/") || basePath.endsWith("\\") ? "" : "/";
+  return `${basePath}${joinSep}${relativePath}`;
 }
 
 function getBasename(normalizedPath: string): string {
@@ -330,17 +328,23 @@ export class PathSourceBlocklist {
   }
 
   isBlockedPath(filePath: string, basePath?: string): boolean {
-    if (typeof filePath !== "string" || !filePath.trim()) {
+    if (typeof filePath !== "string" || filePath.length === 0) {
       return false;
+    }
+    if (filePath.includes("\0")) {
+      return true;
     }
     if (this.isNormalizedCandidateBlocked(normalizeCandidatePath(filePath))) {
       return true;
     }
     if (
       typeof basePath === "string" &&
-      basePath.trim().length > 0 &&
+      basePath.length > 0 &&
       isRelativePathForBlocklist(filePath)
     ) {
+      if (basePath.includes("\0")) {
+        return true;
+      }
       const joined = joinBaseAndRelative(basePath, filePath);
       if (this.isNormalizedCandidateBlocked(normalizeCandidatePath(joined))) {
         return true;
@@ -355,15 +359,18 @@ export class PathSourceBlocklist {
    * forms) against the blocklist.
    */
   isBlockedResolvedPath(filePath: string, options: BlocklistResolveOptions = {}): boolean {
-    if (typeof filePath !== "string" || !filePath.trim()) {
+    if (typeof filePath !== "string" || filePath.length === 0) {
       return false;
+    }
+    if (filePath.includes("\0")) {
+      return true;
     }
     if (this.isBlockedPath(filePath, options.basePath)) {
       return true;
     }
 
     const baseDirs = (options.baseDirs ?? []).filter(
-      (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
+      (dir): dir is string => isValidPathString(dir),
     );
     const canonicalBases: string[] = [];
     for (const base of baseDirs) {
@@ -393,12 +400,6 @@ export class PathSourceBlocklist {
       return false;
     };
 
-    const rawVariants = [filePath];
-    const trimmed = filePath.trim();
-    if (trimmed !== filePath) {
-      rawVariants.push(trimmed);
-    }
-
     const targets: string[] = [];
     const pushTarget = (t: string): void => {
       if (t && !targets.includes(t)) {
@@ -406,14 +407,12 @@ export class PathSourceBlocklist {
       }
     };
 
-    for (const variant of rawVariants) {
-      if (isAbsolute(variant)) {
-        pushTarget(variant);
-      } else {
-        for (const base of baseDirs) {
-          const absBase = isAbsolute(base) ? base : resolve(base);
-          pushTarget(`${absBase}${absBase.endsWith(sep) ? "" : sep}${variant}`);
-        }
+    if (isAbsolute(filePath)) {
+      pushTarget(filePath);
+    } else {
+      for (const base of baseDirs) {
+        const absBase = isAbsolute(base) ? base : resolve(base);
+        pushTarget(`${absBase}${absBase.endsWith(sep) ? "" : sep}${filePath}`);
       }
     }
 
@@ -592,16 +591,14 @@ export class PathSourceBlocklist {
     if (event.context?.observedPathsOverflowed) {
       return { blocked: true, reason: "blocked_path" };
     }
-    const workspaceBaseDirs =
-      typeof options.workspaceRoot === "string" && options.workspaceRoot.trim().length > 0
-        ? [options.workspaceRoot]
-        : [];
+    const workspaceBaseDirs = isValidPathString(options.workspaceRoot)
+      ? [options.workspaceRoot]
+      : [];
     const rawRepoPath: unknown = event.context?.repoPath;
     let eventRepoPath: string | undefined;
     if (rawRepoPath !== undefined) {
       if (
-        typeof rawRepoPath !== "string" ||
-        rawRepoPath.trim().length === 0 ||
+        !isValidPathString(rawRepoPath) ||
         this.isBlockedResolvedPath(rawRepoPath, { baseDirs: workspaceBaseDirs })
       ) {
         return { blocked: true, reason: "blocked_path" };
@@ -612,8 +609,7 @@ export class PathSourceBlocklist {
     const rawSourcePath: unknown = event.context?.sourcePath;
     if (rawSourcePath !== undefined) {
       if (
-        typeof rawSourcePath !== "string" ||
-        rawSourcePath.trim().length === 0 ||
+        !isValidPathString(rawSourcePath) ||
         this.isBlockedResolvedPath(rawSourcePath, { basePath: eventRepoPath, baseDirs })
       ) {
         return { blocked: true, reason: "blocked_path" };
@@ -627,8 +623,7 @@ export class PathSourceBlocklist {
       for (let i = 0; i < rawExtraPaths.length; i += 1) {
         const path: unknown = rawExtraPaths[i];
         if (
-          typeof path !== "string" ||
-          path.trim().length === 0 ||
+          !isValidPathString(path) ||
           this.isBlockedResolvedPath(path, { basePath: eventRepoPath, baseDirs })
         ) {
           return { blocked: true, reason: "blocked_path" };
@@ -646,8 +641,7 @@ export class PathSourceBlocklist {
     if (event.kind === "file_change") {
       const rawFilePath: unknown = event.filePath;
       if (
-        typeof rawFilePath !== "string" ||
-        rawFilePath.trim().length === 0 ||
+        !isValidPathString(rawFilePath) ||
         this.isBlockedResolvedPath(rawFilePath, { basePath: eventRepoPath, baseDirs })
       ) {
         return { blocked: true, reason: "blocked_path" };
@@ -659,8 +653,7 @@ export class PathSourceBlocklist {
       const rawFilePath: unknown = event.filePath;
       if (rawFilePath !== undefined) {
         if (
-          typeof rawFilePath !== "string" ||
-          rawFilePath.trim().length === 0 ||
+          !isValidPathString(rawFilePath) ||
           this.isBlockedResolvedPath(rawFilePath, { basePath: eventRepoPath, baseDirs })
         ) {
           return { blocked: true, reason: "blocked_path" };
@@ -683,7 +676,7 @@ export class PathSourceBlocklist {
         }
         for (let i = 0; i < rawTouchedFiles.length; i += 1) {
           const entry: unknown = rawTouchedFiles[i];
-          if (typeof entry !== "string" || entry.trim().length === 0) {
+          if (!isValidPathString(entry)) {
             return { blocked: true, reason: "blocked_path" };
           }
         }

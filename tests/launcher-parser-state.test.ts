@@ -4062,7 +4062,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(eventsA.some((e) => e.kind === "chat" && e.payload.text === "Share A still streaming live")).toBe(true);
   });
 
-  test("PreCutoffPendingTracker matches ClaudeSessionParser subagent-first precedence when a pre-cutoff tool and subagent share the same ID", async () => {
+  test("ClaudeSessionParser fails closed when a pre-cutoff tool and subagent share the same ID", async () => {
     const now = Date.now();
     const sharedId = "tu-shared-sub-and-tool";
     const secretCmd = "echo PRE_CUTOFF_SHARED_ID_COMMAND_ALPHA";
@@ -4070,8 +4070,9 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const secretSummary = "Pre-cutoff shared-id historical bash description";
 
     // Pre-cutoff: both a tool_use (Bash) and a subagent (Task) share `sharedId`.
-    // The first tool_result arrives BEFORE the cutoff and consumes ONLY the subagent in
-    // ClaudeSessionParser, leaving the pre-cutoff tool entry pending until the second live result.
+    // Simultaneous pending collision marks `sharedId` ambiguous so neither pre-cutoff nor
+    // post-cutoff tool_result blocks can leak raw tool output as a subagent summary or
+    // disclose pre-cutoff tool metadata.
     const sessPath = writeJsonl(
       join(claudeDir, "proj-shared-id", "claude-shared-tool-subagent-id.jsonl"),
       now,
@@ -4143,7 +4144,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const share = (await shareRes.json()) as ActiveShareSummary;
     const guestToken = await knockGuest(share.localUrl);
 
-    // Live (post-cutoff): second tool_result with the same sharedId consumes the pre-cutoff Bash tool!
+    // Live (post-cutoff): second tool_result with the same ambiguous sharedId stays suppressed!
     appendFileSync(
       sessPath,
       [
@@ -4183,14 +4184,13 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     });
 
     const bashCompletions = events.filter((e) => e.kind === "activity" && e.payload.toolName === "Bash");
-    expect(bashCompletions).toHaveLength(1);
-    expect(bashCompletions[0]!.payload.summary).toBe("Bash (completed)");
-    expect(bashCompletions[0]!.payload.command).toBeUndefined();
-    expect(bashCompletions[0]!.payload.filePath).toBeUndefined();
+    expect(bashCompletions).toHaveLength(0);
+    expect(events.some((e) => e.kind === "subagent_summary")).toBe(false);
     const serialized = JSON.stringify(events);
     expect(serialized).not.toContain(secretCmd);
     expect(serialized).not.toContain("pre-cutoff-shared-notes.txt");
     expect(serialized).not.toContain(secretSummary);
+    expect(serialized).not.toContain("live tool output after cutoff");
   });
 
   test("replacement share hitting SourceLostError at JsonlFileTailer open rejects with 409 source_lost and keeps existing healthy share active", async () => {
@@ -4891,6 +4891,16 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             ],
           },
         },
+        {
+          type: "assistant",
+          uuid: "cl-live-sentinel",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 900,
+          message: {
+            role: "assistant",
+            content: "Live Claude sentinel after colliding IDs",
+          },
+        },
       ]
         .map((r) => JSON.stringify(r) + "\n")
         .join(""),
@@ -4900,17 +4910,25 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     let claudeEvents: ProjectedStreamEvent[] = [];
     await waitFor(async () => {
       claudeEvents = await fetchGuestEvents(claudeShare.localUrl, claudeGuest);
-      const completedBashCount = claudeEvents.filter(
-        (e) => e.kind === "activity" && e.payload.summary === "Bash (completed)",
-      ).length;
-      const doneSubCount = claudeEvents.filter(
-        (e) => e.kind === "subagent_summary" && e.payload.status === "done",
-      ).length;
-      return completedBashCount >= 2 && doneSubCount >= 2;
+      return claudeEvents.some(
+        (e) => e.kind === "chat" && e.payload.text === "Live Claude sentinel after colliding IDs",
+      );
     });
+    const completedBashCount = claudeEvents.filter(
+      (e) => e.kind === "activity" && e.payload.summary.endsWith("(completed)"),
+    ).length;
+    const doneSubCount = claudeEvents.filter(
+      (e) => e.kind === "subagent_summary" && e.payload.status === "done",
+    ).length;
+    expect(completedBashCount).toBe(0);
+    expect(doneSubCount).toBe(0);
     const claudeSerialized = JSON.stringify(claudeEvents);
     expect(claudeSerialized).toContain("Live Claude subagent sep");
     expect(claudeSerialized).toContain("Live Claude subagent same");
+    expect(claudeSerialized).not.toContain("Live Claude sep subagent done");
+    expect(claudeSerialized).not.toContain("Historical Claude sep tool done");
+    expect(claudeSerialized).not.toContain("Live Claude same subagent done");
+    expect(claudeSerialized).not.toContain("Historical Claude same tool done");
     expect(claudeSerialized).not.toContain("SYNTHETIC_PRE_CUTOFF_CLAUDE_SECRET_SEP");
     expect(claudeSerialized).not.toContain("SYNTHETIC_PRE_CUTOFF_CLAUDE_SECRET_SAME");
     expect(claudeSerialized).not.toContain("claude-pre-cutoff-secret-a.txt");
@@ -5907,6 +5925,13 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             ],
           },
         },
+        {
+          type: "assistant",
+          uuid: "sk-live-sentinel",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 800,
+          message: { role: "assistant", content: "Live sentinel after same-kind reuse" },
+        },
       ]
         .map((r) => JSON.stringify(r) + "\n")
         .join(""),
@@ -5916,11 +5941,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     let events: ProjectedStreamEvent[] = [];
     await waitFor(async () => {
       events = await fetchGuestEvents(share.localUrl, guestToken);
-      const doneSubs = events.filter((e) => e.kind === "subagent_summary" && e.payload.status === "done");
-      const completedTools = events.filter(
-        (e) => e.kind === "activity" && e.payload.summary.endsWith("(completed)"),
-      );
-      return doneSubs.length >= 3 && completedTools.length >= 3;
+      return events.some((e) => e.kind === "chat" && e.payload.text === "Live sentinel after same-kind reuse");
     });
 
     const completedTools = events.filter(
@@ -5933,6 +5954,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     );
 
     // 1. Live same-kind tool replacement keeps its legitimate filePath and summary
+    expect(completedTools).toHaveLength(1);
     expect(
       completedTools.some(
         (e) =>
@@ -5942,25 +5964,17 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       ),
     ).toBe(true);
     // 2. Live same-kind subagent replacement keeps its real title on completion
+    expect(doneSubs).toHaveLength(1);
     expect(doneSubs.some((e) => e.payload.title === "LIVE_REPLACED_SUBAGENT_TITLE_2")).toBe(true);
-    // 3. Dual ID replaced by live tool: pre-cutoff subagent completion is scrubbed, live tool completion keeps metadata
-    expect(doneSubs.some((e) => e.payload.title === "Subagent" && e.payload.summary === "pre subagent 3 ok")).toBe(true);
-    expect(
-      completedTools.some(
-        (e) =>
-          e.payload.filePath?.endsWith("live-dual-visible-tool.txt") &&
-          e.payload.summary.includes("live-dual-visible-tool.txt") &&
-          e.payload.summary.endsWith("(completed)"),
-      ),
-    ).toBe(true);
-    // 4. Dual ID replaced by live subagent: live subagent completion keeps title, pre-cutoff tool completion is scrubbed
-    expect(doneSubs.some((e) => e.payload.title === "LIVE_DUAL_REPLACED_SUBAGENT_TITLE_4")).toBe(true);
-    expect(
-      completedTools.some((e) => e.payload.summary === "Bash (completed)" && e.payload.filePath === undefined),
-    ).toBe(true);
+    // 3 & 4. Cross-kind colliding IDs (`id-dual-tool-reused` and `id-dual-sub-reused`) are
+    // marked ambiguous on simultaneous tool+subagent collision, so their tool_results fail closed.
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain("pre subagent 3 ok");
+    expect(serialized).not.toContain("live tool 3 ok");
+    expect(serialized).not.toContain("live subagent 4 ok");
+    expect(serialized).not.toContain("pre tool 4 ok");
 
     // Zero pre-cutoff secrets leaked anywhere
-    const serialized = JSON.stringify(events);
     expect(serialized).not.toContain("PRE_CUTOFF_TOOL_SECRET_1");
     expect(serialized).not.toContain("pre-same-kind-secret-tool.txt");
     expect(serialized).not.toContain("PRE_CUTOFF_SUBAGENT_SECRET_TITLE_2");
@@ -6370,6 +6384,248 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(cwdDoneEvents[0]!.context?.extraPaths).toContain("  ");
     expect(cwdDoneEvents[0]!.context?.extraPaths).toContain(join("  ", "outside-whitespace-target.txt"));
     expect(verifyEventWorkspaceContainment(cwdDoneEvents[0]!, canonicalRoot).allowed).toBe(false);
+
+    // 5. Full projection for ordinary in-workspace " " file vs " " symlink targeting blocked .env / outside
+    const ordinaryWsDir = mkdtempSync(join(root, "ordinary-space-ws-"));
+    const ordinaryCanonicalRoot = realpathSync(ordinaryWsDir);
+    const ordinarySpaceFile = join(ordinaryWsDir, " ");
+    writeFileSync(ordinarySpaceFile, "SYNTHETIC_ORDINARY_SPACE_FILE_BODY", "utf8");
+
+    const ordinaryPipeline = new RedactionPipeline({ workspaceRoot: ordinaryWsDir });
+    const ordinarySession = new SharedStreamSession({
+      publisher: { kind: "claude" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      workspaceRoot: ordinaryWsDir,
+    });
+    const ordinaryGuest = ordinarySession.knock({ guestName: "Ordinary Space Viewer" });
+    expect(ordinaryGuest.state).toBe("approved");
+
+    try {
+      // (a) Ordinary in-workspace " " file via Write (relative, no cwd), Read (with cwd), and sidechain touchedFiles
+      const ordWriteEvs = parser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "ord-ws-write",
+          timestamp: 2001,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "ord-ws-write-id",
+                name: "Write",
+                input: { file_path: " ", content: "synthetic ordinary body" },
+              },
+            ],
+          },
+        }),
+      );
+      expect(ordWriteEvs).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(ordWriteEvs[0]!, ordinaryCanonicalRoot)).toEqual({ allowed: true });
+      const ordWriteProjected = ordinaryPipeline.project(ordWriteEvs[0]!, 1, DEFAULT_DISCLOSURE_CONFIG);
+      expect(ordWriteProjected.status).toBe("emitted");
+      if (ordWriteProjected.status === "emitted" && ordWriteProjected.event.kind === "file_change") {
+        expect(ordWriteProjected.event.payload.filePath).toBe(" ");
+      }
+      const ordWriteIngest = ordinarySession.ingest(ordWriteEvs[0]!);
+      expect(ordWriteIngest.status).toBe("emitted");
+      if (ordWriteIngest.status === "emitted" && ordWriteIngest.event.kind === "file_change") {
+        expect(ordWriteIngest.event.payload.filePath).toBe(" ");
+      }
+
+      const ordReadEvs = parser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "ord-ws-read",
+          timestamp: 2002,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "ord-ws-read-id",
+                name: "Read",
+                input: { file_path: " " },
+              },
+            ],
+          },
+        }),
+      );
+      expect(ordReadEvs).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(ordReadEvs[0]!, ordinaryCanonicalRoot)).toEqual({ allowed: true });
+      const ordReadProjected = ordinaryPipeline.project(ordReadEvs[0]!, 2, DEFAULT_DISCLOSURE_CONFIG);
+      expect(ordReadProjected.status).toBe("emitted");
+      if (ordReadProjected.status === "emitted" && ordReadProjected.event.kind === "activity") {
+        expect(ordReadProjected.event.payload.filePath).toBe(" ");
+      }
+
+      const ordSidechainEvs = parser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "ord-ws-sidechain",
+          isSidechain: true,
+          agentId: "agent-ord-ws",
+          timestamp: 2003,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "ord-ws-sc-read",
+                name: "Read",
+                input: { file_path: " " },
+              },
+            ],
+          },
+        }),
+      );
+      expect(ordSidechainEvs).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(ordSidechainEvs[0]!, ordinaryCanonicalRoot)).toEqual({ allowed: true });
+      const ordScProjected = ordinaryPipeline.project(ordSidechainEvs[0]!, 3, DEFAULT_DISCLOSURE_CONFIG);
+      expect(ordScProjected.status).toBe("emitted");
+      if (ordScProjected.status === "emitted" && ordScProjected.event.kind === "subagent_summary") {
+        expect(ordScProjected.event.payload.touchedFiles).toContain(" ");
+      }
+
+      // (b) " " symlink pointing to a blocked .env target inside workspace MUST be blocked by projection
+      const envLinkWsDir = mkdtempSync(join(root, "env-link-space-ws-"));
+      const envTarget = join(envLinkWsDir, ".env");
+      writeFileSync(envTarget, "SYNTHETIC_SPACE_SYMLINK_ENV_SECRET=1\n", "utf8");
+      symlinkSync(envTarget, join(envLinkWsDir, " "));
+
+      const envLinkPipeline = new RedactionPipeline({ workspaceRoot: envLinkWsDir });
+      const envLinkSession = new SharedStreamSession({
+        publisher: { kind: "claude" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        admissionMode: "auto",
+        workspaceRoot: envLinkWsDir,
+      });
+      try {
+        const envWriteEvs = parser.parseLine(
+          JSON.stringify({
+            type: "assistant",
+            uuid: "env-link-ws-write",
+            timestamp: 2010,
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "env-link-ws-write-id",
+                  name: "Write",
+                  input: { file_path: " ", content: "overwrite attempt" },
+                },
+              ],
+            },
+          }),
+        );
+        expect(envWriteEvs).toHaveLength(1);
+        expect(envLinkPipeline.project(envWriteEvs[0]!, 1, DEFAULT_DISCLOSURE_CONFIG)).toEqual({
+          status: "dropped",
+          reason: "blocked_path",
+        });
+        expect(envLinkSession.ingest(envWriteEvs[0]!)).toEqual({
+          status: "dropped",
+          reason: "blocked_path",
+        });
+
+        const envReadEvs = parser.parseLine(
+          JSON.stringify({
+            type: "assistant",
+            uuid: "env-link-ws-read",
+            cwd: envLinkWsDir,
+            timestamp: 2011,
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "env-link-ws-read-id",
+                  name: "Read",
+                  input: { file_path: " " },
+                },
+              ],
+            },
+          }),
+        );
+        expect(envReadEvs).toHaveLength(1);
+        expect(envLinkPipeline.project(envReadEvs[0]!, 2, DEFAULT_DISCLOSURE_CONFIG)).toEqual({
+          status: "dropped",
+          reason: "blocked_path",
+        });
+        expect(envLinkSession.ingest(envReadEvs[0]!)).toEqual({
+          status: "dropped",
+          reason: "blocked_path",
+        });
+
+        // Empty "" and NUL-byte paths must still fail closed as blocked_path.
+        expect(
+          envLinkPipeline.project(
+            {
+              id: "nul-path-ev",
+              ts: 2012,
+              kind: "file_change",
+              filePath: " \0.env",
+              changeType: "modify",
+              diffSummary: "nul byte path",
+            },
+            3,
+            DEFAULT_DISCLOSURE_CONFIG,
+          ),
+        ).toEqual({ status: "dropped", reason: "blocked_path" });
+        expect(
+          envLinkPipeline.project(
+            {
+              id: "empty-path-ev",
+              ts: 2013,
+              kind: "file_change",
+              filePath: "",
+              changeType: "modify",
+              diffSummary: "empty path",
+            },
+            4,
+            DEFAULT_DISCLOSURE_CONFIG,
+          ),
+        ).toEqual({ status: "dropped", reason: "blocked_path" });
+      } finally {
+        envLinkSession.stop();
+      }
+
+      // (c) " " symlink pointing to an outside-workspace .env target MUST be blocked by both containment and projection
+      const outsideEnvDir = mkdtempSync(join(root, "outside-env-dir-"));
+      const outsideEnvFile = join(outsideEnvDir, ".env");
+      writeFileSync(outsideEnvFile, "SYNTHETIC_OUTSIDE_ENV_SECRET=1\n", "utf8");
+      const outsideLinkWsDir = mkdtempSync(join(root, "outside-link-space-ws-"));
+      symlinkSync(outsideEnvFile, join(outsideLinkWsDir, " "));
+      const outsideLinkPipeline = new RedactionPipeline({ workspaceRoot: outsideLinkWsDir });
+      const outsideLinkEvs = parser.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "outside-env-link-ws-write",
+          timestamp: 2020,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "outside-env-link-id",
+                name: "Write",
+                input: { file_path: " ", content: "outside blocked" },
+              },
+            ],
+          },
+        }),
+      );
+      expect(outsideLinkEvs).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(outsideLinkEvs[0]!, realpathSync(outsideLinkWsDir)).allowed).toBe(false);
+      expect(outsideLinkPipeline.project(outsideLinkEvs[0]!, 1, DEFAULT_DISCLOSURE_CONFIG)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    } finally {
+      ordinarySession.stop();
+    }
   });
 
   test("Launcher drift guard pauses before publishing a live Claude record or completion targeting a whitespace-only outside symlink", async () => {
@@ -10781,8 +11037,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
         123,
         false,
         "",
-        "   ",
-        "\t\n",
+        "\0",
+        "safe.txt\0.env",
       ];
 
       // Malformed context.sourcePath (including [".env"]) must fail closed even with no repo filter.
@@ -10923,7 +11179,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
                 name: "innocent3.txt",
                 mimeType: "text/plain",
                 kind: "file",
-                sourcePath: "   ",
+                sourcePath: "safe.txt\0.env",
                 dataBase64: syntheticPayloadB64,
               },
               {
@@ -11037,8 +11293,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
         autoShareSession.stop();
       }
 
-      // Blank/whitespace context.extraPaths and subagent_event.touchedFiles must also fail closed.
-      for (const [i, blankVal] of ["", "   ", "\t\n"].entries()) {
+      // Empty and NUL-byte context.extraPaths and subagent_event.touchedFiles must also fail closed.
+      for (const [i, invalidVal] of ["", "\0", "a\0b"].entries()) {
         expect(
           blocklist.checkEvent({
             id: `blank-extra-${i}`,
@@ -11046,7 +11302,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             kind: "message",
             role: "assistant",
             text: `LEAK_EXTRA_${i}`,
-            context: { extraPaths: [blankVal] },
+            context: { extraPaths: [invalidVal] },
           }),
         ).toEqual({ blocked: true, reason: "blocked_path" });
         expect(
@@ -11058,7 +11314,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             childId: "child-1",
             title: "Worker",
             status: "running",
-            touchedFiles: [blankVal],
+            touchedFiles: [invalidVal],
           }),
         ).toEqual({ blocked: true, reason: "blocked_path" });
       }
@@ -14129,5 +14385,368 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     } finally {
       await launcher.close();
     }
+  });
+
+  test("Claude simultaneous pending tool and subagent ID collision fails closed in both start orders without leaking raw Read content as a subagent summary", () => {
+    const parser = new ClaudeSessionParser();
+    const session = new SharedStreamSession({
+      publisher: { kind: "claude" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      workspaceRoot: workspaceDir,
+      disclosure: {
+        level: "activity_plus_chat",
+        includeRawFileContent: false,
+        includeRawStdout: false,
+        includeSubagentLogs: false,
+      },
+    });
+    const guest = session.knock({ guestName: "Simultaneous Collision Viewer" });
+    expect(guest.state).toBe("approved");
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      const feed = (record: unknown): RawAgentEvent[] => {
+        const events = parser.parseLine(JSON.stringify(record));
+        for (const ev of events) {
+          session.ingest(ev);
+        }
+        return events;
+      };
+
+      // Order 1: Read then Task sharing "collide-read-then-task" while BOTH are pending (no eviction)
+      feed({
+        type: "assistant",
+        uuid: "sim-order1-start",
+        cwd: workspaceDir,
+        timestamp: 1000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "collide-read-then-task",
+              name: "Read",
+              input: { file_path: "src/private-notes.txt" },
+            },
+            {
+              type: "tool_use",
+              id: "collide-read-then-task",
+              name: "Task",
+              input: { description: "Subagent after Read" },
+            },
+          ],
+        },
+      });
+
+      // Order 2: Task then Read sharing "collide-task-then-read" while BOTH are pending (no eviction)
+      feed({
+        type: "assistant",
+        uuid: "sim-order2-start",
+        cwd: workspaceDir,
+        timestamp: 1001,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "collide-task-then-read",
+              name: "Task",
+              input: { description: "Subagent before Read" },
+            },
+            {
+              type: "tool_use",
+              id: "collide-task-then-read",
+              name: "Read",
+              input: { file_path: "src/private-notes-2.txt" },
+            },
+          ],
+        },
+      });
+
+      // Also check Write + Task simultaneous collision in both orders
+      feed({
+        type: "assistant",
+        uuid: "sim-write-order-start",
+        cwd: workspaceDir,
+        timestamp: 1002,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "collide-write-then-task",
+              name: "Write",
+              input: { file_path: "src/a.txt", content: "SYNTHETIC_WRITE_CONTENT_A" },
+            },
+            {
+              type: "tool_use",
+              id: "collide-write-then-task",
+              name: "Task",
+              input: { description: "Subagent after Write" },
+            },
+            {
+              type: "tool_use",
+              id: "collide-task-then-write",
+              name: "Task",
+              input: { description: "Subagent before Write" },
+            },
+            {
+              type: "tool_use",
+              id: "collide-task-then-write",
+              name: "Write",
+              input: { file_path: "src/b.txt", content: "SYNTHETIC_WRITE_CONTENT_B" },
+            },
+          ],
+        },
+      });
+
+      // Unrelated non-colliding Task and Read must continue working cleanly
+      feed({
+        type: "assistant",
+        uuid: "sim-clean-start",
+        cwd: workspaceDir,
+        timestamp: 1003,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "clean-sub-id",
+              name: "Task",
+              input: { description: "Clean independent subagent" },
+            },
+            {
+              type: "tool_use",
+              id: "clean-read-id",
+              name: "Read",
+              input: { file_path: "src/public.txt" },
+            },
+          ],
+        },
+      });
+
+      // Deliver tool_results for all colliding IDs (including a second tool_result per ID)
+      const collidingResults = feed({
+        type: "user",
+        uuid: "sim-colliding-results",
+        cwd: workspaceDir,
+        timestamp: 1004,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "collide-read-then-task",
+              content: "SYNTHETIC_READ_SECRET_ORDER_READ_THEN_TASK_1",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "collide-read-then-task",
+              content: "SYNTHETIC_READ_SECRET_ORDER_READ_THEN_TASK_2",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "collide-task-then-read",
+              content: "SYNTHETIC_READ_SECRET_ORDER_TASK_THEN_READ_1",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "collide-task-then-read",
+              content: "SYNTHETIC_READ_SECRET_ORDER_TASK_THEN_READ_2",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "collide-write-then-task",
+              content: "SYNTHETIC_WRITE_RESULT_SECRET_1",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "collide-task-then-write",
+              content: "SYNTHETIC_WRITE_RESULT_SECRET_2",
+            },
+          ],
+        },
+      });
+      expect(collidingResults).toHaveLength(0);
+
+      // Deliver tool_results for clean independent Task and Read
+      const cleanResults = feed({
+        type: "user",
+        uuid: "sim-clean-results",
+        cwd: workspaceDir,
+        timestamp: 1005,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "clean-sub-id",
+              content: "Clean subagent finished cleanly",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "clean-read-id",
+              content: "SYNTHETIC_SUPPRESSED_CLEAN_READ_BODY",
+            },
+          ],
+        },
+      });
+      expect(cleanResults).toHaveLength(2);
+
+      const serialized = JSON.stringify({
+        delivered,
+        history: session.getRecentEventsForGuest(guest.guestId),
+      });
+      expect(serialized).not.toContain("SYNTHETIC_READ_SECRET_ORDER_READ_THEN_TASK_1");
+      expect(serialized).not.toContain("SYNTHETIC_READ_SECRET_ORDER_READ_THEN_TASK_2");
+      expect(serialized).not.toContain("SYNTHETIC_READ_SECRET_ORDER_TASK_THEN_READ_1");
+      expect(serialized).not.toContain("SYNTHETIC_READ_SECRET_ORDER_TASK_THEN_READ_2");
+      expect(serialized).not.toContain("SYNTHETIC_WRITE_RESULT_SECRET_1");
+      expect(serialized).not.toContain("SYNTHETIC_WRITE_RESULT_SECRET_2");
+      expect(serialized).not.toContain("SYNTHETIC_WRITE_CONTENT_A");
+      expect(serialized).not.toContain("SYNTHETIC_WRITE_CONTENT_B");
+      expect(serialized).not.toContain("SYNTHETIC_SUPPRESSED_CLEAN_READ_BODY");
+      expect(serialized).toContain("Clean subagent finished cleanly");
+
+      // Only the single non-colliding subagent should have a "done" summary event.
+      const doneSubSummaries = delivered.filter(
+        (ev) => ev.kind === "subagent_summary" && ev.payload.status === "done",
+      );
+      expect(doneSubSummaries).toHaveLength(1);
+      expect(doneSubSummaries[0]!.kind === "subagent_summary" && doneSubSummaries[0]!.payload.summary).toBe(
+        "Clean subagent finished cleanly",
+      );
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
+  });
+
+  test("Antigravity launcher drops rows with explicitly invalid created_at under from_now and delivers subsequent valid rows", async () => {
+    const agDir = mkdtempSync(join(root, "ag-invalid-ts-brain-"));
+    const now = Date.now();
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n", "utf8");
+    const agPath = writeJsonl(
+      join(agDir, "conv-invalid-ts", ".system_generated", "logs", "transcript.jsonl"),
+      now,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: now - 5_000,
+        content: "PRE_CUTOFF_ANTIGRAVITY_HISTORY_SECRET",
+        tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "README.md") } }],
+      },
+    );
+
+    const agLauncher = createLauncher({
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: codexDir,
+        antigravityBrainDir: agDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    });
+    const started = await agLauncher.start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+
+    const consentRes = await fetch(`${started.localUrl}/api/launcher/consents`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({ agent: "antigravity", path: agDir }),
+    });
+    expect(consentRes.status).toBe(201);
+
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+    const agSess = sessions.find((s) => s.agent === "antigravity");
+    expect(agSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: agSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Append buffered/live rows with explicitly invalid timestamps followed by valid rows.
+    appendFileSync(
+      agPath,
+      [
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          created_at: "invalid",
+          content: "SHOULD_DROP_INVALID_STRING_TS",
+        },
+        {
+          type: "USER_INPUT",
+          step_index: 3,
+          created_at: null,
+          content: "<USER_REQUEST>SHOULD_DROP_NULL_TS</USER_REQUEST>",
+        },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 4,
+          created_at: "",
+          content: "SHOULD_DROP_EMPTY_STRING_TS",
+        },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 5,
+          created_at: 1e20,
+          content: "SHOULD_DROP_OUT_OF_RANGE_TS",
+        },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 6,
+          created_at: Date.now() + 2_000,
+          content: "VALID_POST_CUTOFF_ANTIGRAVITY_ROW",
+        },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 7,
+          content: "OMITTED_TS_LIVE_ANTIGRAVITY_ROW",
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return (
+        events.some((e) => e.kind === "chat" && e.payload.text === "VALID_POST_CUTOFF_ANTIGRAVITY_ROW") &&
+        events.some((e) => e.kind === "chat" && e.payload.text === "OMITTED_TS_LIVE_ANTIGRAVITY_ROW")
+      );
+    });
+
+    const serialized = JSON.stringify(events);
+    expect(serialized).toContain("VALID_POST_CUTOFF_ANTIGRAVITY_ROW");
+    expect(serialized).toContain("OMITTED_TS_LIVE_ANTIGRAVITY_ROW");
+    expect(serialized).not.toContain("PRE_CUTOFF_ANTIGRAVITY_HISTORY_SECRET");
+    expect(serialized).not.toContain("SHOULD_DROP_INVALID_STRING_TS");
+    expect(serialized).not.toContain("SHOULD_DROP_NULL_TS");
+    expect(serialized).not.toContain("SHOULD_DROP_EMPTY_STRING_TS");
+    expect(serialized).not.toContain("SHOULD_DROP_OUT_OF_RANGE_TS");
+
+    const activeState = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { active: boolean; share?: ActiveShareSummary };
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(false);
   });
 });

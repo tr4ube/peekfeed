@@ -281,7 +281,21 @@ describe("AntigravitySessionParser", () => {
     }
     const [first] = parser.parseLine(jsonl({ type: "USER_INPUT", created_at: "invalid", content: "First" }), 25);
     const [second] = parser.parseLine(jsonl({ type: "USER_INPUT", content: "Second" }), 25);
-    expect(first?.ts).toBe(25);
+    const [third] = parser.parseLine(
+      jsonl({ type: "PLANNER_RESPONSE", created_at: "invalid", content: "Third" }),
+      25,
+    );
+    const [omittedHistory] = parser.parseLine(
+      jsonl({ type: "PLANNER_RESPONSE", content: "Undated history" }),
+      25,
+      { preserveOmittedTimestamp: true },
+    );
+    expect(Number.isNaN(first?.ts)).toBe(true);
+    expect(Number.isNaN(third?.ts)).toBe(true);
+    expect(second?.ts).toBe(25);
+    expect(second?.timestampOmitted).toBeUndefined();
+    expect(omittedHistory?.ts).toBe(0);
+    expect(omittedHistory?.timestampOmitted).toBe(true);
     expect(first?.id).not.toBe(second?.id);
   });
 });

@@ -98,9 +98,30 @@ function nonEmptyString(value: unknown): string | undefined {
   return unwrapArgString(value);
 }
 
-function parseTimestamp(value: unknown, fallback: number): number {
-  const ts = typeof value === "string" ? Date.parse(value) : value;
-  return typeof ts === "number" && Number.isFinite(ts) ? ts : fallback;
+/** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
+function parseTimestamp(
+  value: unknown,
+  hasTimestamp: boolean,
+  fallback: number,
+  preserveOmittedTimestamp = false,
+): { ts: number; timestampOmitted?: true } {
+  if (!hasTimestamp || value === undefined) {
+    return preserveOmittedTimestamp ? { ts: 0, timestampOmitted: true } : { ts: fallback };
+  }
+  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_VALID_DATE_MS) {
+    return { ts: value };
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_VALID_DATE_MS) {
+      return { ts: parsed };
+    }
+  }
+  // Explicitly supplied malformed/unparseable/out-of-range timestamp: fail closed as NaN
+  // instead of substituting parse/arrival time (which would bypass from_now cutoffs).
+  return { ts: Number.NaN };
 }
 
 function childIdForTask(taskId: string): string {
@@ -180,7 +201,11 @@ export class AntigravitySessionParser {
   private readonly unindexedPrefix = `agy-unindexed-${randomUUID()}`;
   private unindexedSequence = 0;
 
-  parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+  parseLine(
+    rawLine: string,
+    fallbackTs = Date.now(),
+    options: { preserveOmittedTimestamp?: boolean } = {},
+  ): RawAgentEvent[] {
     let record: Record<string, unknown> | undefined;
     try {
       record = asRecord(JSON.parse(rawLine));
@@ -192,7 +217,21 @@ export class AntigravitySessionParser {
     const baseId = Number.isSafeInteger(record.step_index)
       ? `agy-${record.step_index}`
       : `${this.unindexedPrefix}-${++this.unindexedSequence}`;
-    const ts = parseTimestamp(record.created_at, fallbackTs);
+    const hasTimestamp = Object.prototype.hasOwnProperty.call(record, "created_at");
+    const { ts, timestampOmitted } = parseTimestamp(
+      record.created_at,
+      hasTimestamp,
+      fallbackTs,
+      options.preserveOmittedTimestamp ?? false,
+    );
+    const finish = (list: RawAgentEvent[]): RawAgentEvent[] => {
+      if (timestampOmitted) {
+        for (const ev of list) {
+          ev.timestampOmitted = true;
+        }
+      }
+      return list;
+    };
     if (record.type === "USER_INPUT") {
       const cleaned = typeof record.content === "string" ? sanitizeAntigravityUserContent(record.content) : "";
       if (!cleaned) return [];
@@ -209,9 +248,9 @@ export class AntigravitySessionParser {
           status: status === "completed" ? "done" : status === "failed" ? "failed" : "running",
           summary: scrubText(cleaned.slice(delegation[0].length)).slice(0, 280),
         };
-        return [event];
+        return finish([event]);
       }
-      return [{ id: `${baseId}-user`, ts, kind: "message", role: "user", text: cleaned }];
+      return finish([{ id: `${baseId}-user`, ts, kind: "message", role: "user", text: cleaned }]);
     }
 
     const events: RawAgentEvent[] = [];
@@ -225,7 +264,7 @@ export class AntigravitySessionParser {
         if (event) events.push(event);
       });
     }
-    return events;
+    return finish(events);
   }
 }
 
@@ -334,7 +373,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       closeSync(fd);
     }
     const parser = new AntigravitySessionParser();
-    return raw.split(/\r?\n/).flatMap((line) => line.trim() ? parser.parseLine(line) : []);
+    return raw
+      .split(/\r?\n/)
+      .flatMap((line) => (line.trim() ? parser.parseLine(line, Date.now(), { preserveOmittedTimestamp: true }) : []));
   }
 
   async watch(
