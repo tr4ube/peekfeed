@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { spawn as realSpawn, type ChildProcess, type spawn } from "node:child_process";
 import { createServer } from "node:http";
 import {
@@ -41,6 +41,7 @@ import {
   resolveCloudflaredBinary,
   terminateChild,
   trimTrailingUrlPunctuation,
+  type TransportTeardownError,
 } from "../src/transport/index.ts";
 import { formatDiscordShareMessage } from "../src/web/discord.ts";
 import { renderGuestUiHtml } from "../src/web/ui.ts";
@@ -217,7 +218,7 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
     }) as unknown as typeof spawn;
 
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: spawnStub,
     });
@@ -249,7 +250,7 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
     }) as unknown as typeof spawn;
 
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: spawnStub,
     });
@@ -278,7 +279,7 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
     const spawnStub = (() => fake.proc) as unknown as typeof spawn;
 
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 25,
       spawnImpl: spawnStub,
     });
@@ -346,7 +347,7 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
         onKill: () => false,
       });
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/synthetic/missing-cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 60_000,
         spawnImpl: (() => {
           queueMicrotask(() => {
@@ -392,7 +393,7 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
     }) as unknown as typeof spawn;
 
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: spawnStub,
     });
@@ -415,7 +416,7 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
   test("CloudflareTunnelAdapter rejects invalid localPort values before spawning", async () => {
     let spawnCount = 0;
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       spawnImpl: (() => {
         spawnCount += 1;
         throw new Error("spawn must not be called");
@@ -1601,7 +1602,7 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     // 1. Cross-stream fragments must NEVER be concatenated to fabricate a URL.
     const fakeSplitStream = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapterSplitStream = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
         setTimeout(() => fakeSplitStream.stdout.write("https://cross-stream"), 5);
@@ -1621,7 +1622,7 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     const fakeAdversarial = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     let resolvedEarly = false;
     const adapterAdversarial = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
         setTimeout(() => fakeAdversarial.stderr.write("https://prefix-1.trycloudflare.com"), 5);
@@ -1648,7 +1649,7 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     const fakeDelayedDelim = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     let resolvedBeforeDelim = false;
     const adapterDelayedDelim = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
         setTimeout(() => fakeDelayedDelim.stderr.write("https://delayed-3.trycloudflare.com"), 5);
@@ -1670,7 +1671,7 @@ describe("Regression tests for review findings (URL merging, Cloudflare framing,
     // 4. EOF cleanly terminates an otherwise undelimited hostname at end of stream.
     const fakeEof = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapterEof = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
         setTimeout(() => {
@@ -2505,7 +2506,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     // Streaming diagnostic-before-announcement test (embedded after '=' and '/').
     const fakeDiag = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapterDiag = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
         setTimeout(() => {
@@ -2529,7 +2530,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     const fakeUrl = "https://fake-trunc.trycloudflare.com";
     const padDots = ".".repeat(4000 - fakeUrl.length);
     const adapterTrunc = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
         setTimeout(() => {
@@ -3091,7 +3092,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     // plus a >4000-char diagnostic URL split across chunk truncation boundaries.
     const fakeStream = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
         setTimeout(() => {
@@ -3177,7 +3178,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     // Case A: single Buffer containing URL followed by U+00A0 (0xc2 0xa0) on an open stream.
     const fakeSingle = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapterSingle = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 500,
       spawnImpl: (() => {
         setTimeout(() => fakeSingle.stderr.write(fullPayload), 5);
@@ -3197,7 +3198,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
 
     const fakeSplit = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapterSplit = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 500,
       spawnImpl: (() => {
         setTimeout(() => {
@@ -3224,7 +3225,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
 
     const fakeWrapped = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapterWrapped = new CloudflareTunnelAdapter({
-      binaryPath: "/synthetic/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 500,
       spawnImpl: (() => {
         setTimeout(() => fakeWrapped.stderr.write(wrappedPayload.subarray(0, firstNbsp + 1)), 5);
@@ -3258,7 +3259,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     ] as const) {
       const fakeMalformed = createControlledFakeChild({ exitOnTermDelayMs: 5 });
       const adapterMalformed = new CloudflareTunnelAdapter({
-        binaryPath: "/synthetic/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 120,
         spawnImpl: (() => {
           let delay = 5;
@@ -3772,7 +3773,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
           preCmdAdapter.start({ localPort: 4173, streamId: "s-pre", signal: preAborted.signal }),
         ).rejects.toThrow(/pre-aborted/);
         const preCfAdapter = new CloudflareTunnelAdapter({
-          binaryPath: "/synthetic/cloudflared",
+          binaryPath: process.execPath,
           spawnImpl: (() => {
             spawnCalls += 1;
             throw new Error("should not spawn");
@@ -4261,7 +4262,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         },
       });
       const cfAdapter = new CloudflareTunnelAdapter({
-        binaryPath: "/synthetic/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 30,
         spawnImpl: (() => fakeCf.proc) as unknown as typeof spawn,
         terminateOptions: { termGraceMs: 30, killGraceMs: 30 },
@@ -4944,4 +4945,559 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       }
     },
   );
+
+  posixTest(
+    "publishHostMetadata never reclaims an aged (>10s) lock or reclaim lock owned by a live PID, and reclaims cleanly once the owner dies",
+    async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-hostmeta-live-aged-"));
+      const peekfeedDir = join(tempRoot, ".peekfeed");
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+      const lockPath = join(peekfeedDir, "host.json.lock");
+      const reclaimLockPath = join(peekfeedDir, "host.json.lock.reclaim");
+
+      // Spawn a real synthetic live child process whose PID is alive (kill(pid, 0) succeeds).
+      const liveHolder = realSpawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      const livePid = liveHolder.pid!;
+      expect(livePid).toBeGreaterThan(0);
+      expect(pidAlive(livePid)).toBe(true);
+
+      const waitChildExit = (proc: ReturnType<typeof realSpawn>) =>
+        new Promise<void>((resolveExit) => {
+          if (proc.exitCode !== null || proc.signalCode !== null) {
+            resolveExit();
+            return;
+          }
+          proc.once("exit", () => resolveExit());
+        });
+
+      try {
+        const agedMs = Date.now() - 60_000;
+        const agedDate = new Date(agedMs);
+
+        // 1. Aged (>10s) main lock owned by a LIVE PID must NOT be reclaimed based on age alone.
+        const liveLockPayload = `${JSON.stringify({
+          pid: livePid,
+          owner: `${livePid}:live-owner-token`,
+          token: "live-owner-token",
+          createdAt: agedMs,
+        })}\n`;
+        writeFileSync(lockPath, liveLockPayload, { mode: 0o600 });
+        utimesSync(lockPath, agedDate, agedDate);
+        const originalLockIno = statSync(lockPath).ino;
+
+        expect(() =>
+          publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:43101",
+              hostToken: "synthetic-contender-1",
+              ingestUrl: "http://127.0.0.1:43101/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43101/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43102",
+              startedAt: Date.now(),
+            },
+            tempRoot,
+            { lockTimeoutMs: 180, staleLockMs: 50 },
+          ),
+        ).toThrow(/Timed out waiting for host metadata lock/);
+
+        // Original live-owned lock file must remain untouched!
+        expect(existsSync(lockPath)).toBe(true);
+        expect(statSync(lockPath).ino).toBe(originalLockIno);
+        expect(readFileSync(lockPath, "utf8")).toBe(liveLockPayload);
+
+        // 2. Aged (>10s) reclaim lock owned by a LIVE PID must ALSO not be stolen based on age alone,
+        // even when the main lock is owned by a dead PID.
+        writeFileSync(
+          lockPath,
+          `${JSON.stringify({
+            pid: 99999999,
+            owner: "99999999:dead-main-token",
+            token: "dead-main-token",
+            createdAt: agedMs,
+          })}\n`,
+          { mode: 0o600 },
+        );
+        const liveReclaimPayload = `${JSON.stringify({
+          pid: livePid,
+          owner: `${livePid}:live-reclaim-token`,
+          token: "live-reclaim-token",
+          createdAt: agedMs,
+        })}\n`;
+        writeFileSync(reclaimLockPath, liveReclaimPayload, { mode: 0o600 });
+        utimesSync(reclaimLockPath, agedDate, agedDate);
+        const originalReclaimIno = statSync(reclaimLockPath).ino;
+
+        expect(() =>
+          publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:43103",
+              hostToken: "synthetic-contender-2",
+              ingestUrl: "http://127.0.0.1:43103/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43103/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43104",
+              startedAt: Date.now(),
+            },
+            tempRoot,
+            { lockTimeoutMs: 180, staleLockMs: 50 },
+          ),
+        ).toThrow(/Timed out waiting for host metadata lock/);
+
+        // Live reclaim lock must remain untouched!
+        expect(existsSync(reclaimLockPath)).toBe(true);
+        expect(statSync(reclaimLockPath).ino).toBe(originalReclaimIno);
+        expect(readFileSync(reclaimLockPath, "utf8")).toBe(liveReclaimPayload);
+
+        // 3. Once the owner process actually dies (ESRCH), both locks are cleanly reclaimed.
+        liveHolder.kill("SIGKILL");
+        await waitChildExit(liveHolder);
+        expect(pidAlive(livePid)).toBe(false);
+
+        const cleanup = publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:43105",
+            hostToken: "synthetic-reclaimed-ok",
+            ingestUrl: "http://127.0.0.1:43105/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:43105/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:43106",
+            startedAt: Date.now(),
+          },
+          tempRoot,
+          { lockTimeoutMs: 2000, staleLockMs: 10_000 },
+        );
+        expect(
+          (JSON.parse(readFileSync(cleanup.hostMetaPath, "utf8")) as { hostToken: string }).hostToken,
+        ).toBe("synthetic-reclaimed-ok");
+        cleanup();
+
+        expect(existsSync(cleanup.hostMetaPath)).toBe(false);
+        expect(existsSync(lockPath)).toBe(false);
+        expect(existsSync(reclaimLockPath)).toBe(false);
+        // No leaked temporary hardlink files left in .peekfeed.
+        expect(readdirSync(peekfeedDir).filter((f) => f.startsWith(".host-lock-tmp-"))).toEqual([]);
+      } finally {
+        if (pidAlive(livePid)) {
+          try {
+            process.kill(livePid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+          await waitChildExit(liveHolder);
+        }
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  posixTest(
+    "POSIX CommandTunnelAdapter teardown retry probes signal-0 after leader ownership loss and succeeds once the group disappears without sending SIGTERM/SIGKILL",
+    async () => {
+      // Part A: Deterministic synthetic test of leader ownership loss -> descendant alive -> EPERM -> ESRCH.
+      const makeTestErrno = (code: string, message: string): NodeJS.ErrnoException => {
+        const err = new Error(message) as NodeJS.ErrnoException;
+        err.code = code;
+        return err;
+      };
+      let descendantState: "alive" | "eperm" | "gone" = "alive";
+      const signals: Array<{ pgid: number; sig: NodeJS.Signals | 0 }> = [];
+      const fake = createControlledFakeChild({ pid: 9201 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2000,
+        spawnImpl: (() => {
+          queueMicrotask(() => fake.stdout.write("https://retry-esrch.example.test\n"));
+          return fake.proc;
+        }) as unknown as typeof spawn,
+        terminateOptions: {
+          isWindows: false,
+          termGraceMs: 60,
+          killWaitMs: 50,
+          processKill: (pgid, sig) => {
+            signals.push({ pgid, sig });
+            if (sig === "SIGTERM") {
+              // Leader dies mid-grace while descendant is still alive.
+              setTimeout(() => fake.emitExit(null, "SIGTERM"), 10);
+              return;
+            }
+            if (sig === 0) {
+              if (descendantState === "gone") {
+                throw makeTestErrno("ESRCH", "No such process");
+              }
+              if (descendantState === "eperm") {
+                throw makeTestErrno("EPERM", "Operation not permitted");
+              }
+              // "alive": signal-0 succeeds.
+            }
+          },
+        },
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-retry-esrch" });
+
+      // 1. First close(): leader exits while descendant is alive -> throws without SIGKILL.
+      await expect(handle.close()).rejects.toThrow(
+        /group leader exited during teardown on POSIX.*SIGKILL.*reassigned PGID/i,
+      );
+      expect(signals.some((s) => s.sig === "SIGTERM")).toBe(true);
+      expect(signals.some((s) => s.sig === "SIGKILL")).toBe(false);
+      const countAfterFirstClose = signals.length;
+
+      // 2. Retry while descendant is still alive -> throws without SIGTERM/SIGKILL (only sig: 0).
+      await expect(handle.close()).rejects.toThrow(
+        /group leader already exited on POSIX.*reassigned PGID/i,
+      );
+      expect(signals.slice(countAfterFirstClose)).toEqual([{ pgid: -9201, sig: 0 }]);
+
+      // 3. Retry when signal-0 gets EPERM -> throws without SIGTERM/SIGKILL (only sig: 0).
+      descendantState = "eperm";
+      const countBeforeEperm = signals.length;
+      await expect(handle.close()).rejects.toThrow(
+        /group leader already exited on POSIX.*reassigned PGID/i,
+      );
+      expect(signals.slice(countBeforeEperm)).toEqual([{ pgid: -9201, sig: 0 }]);
+
+      // 4. Descendant exits (kernel reports ESRCH on signal-0) -> retry close() succeeds cleanly!
+      descendantState = "gone";
+      const countBeforeGone = signals.length;
+      await handle.close();
+      expect(signals.slice(countBeforeGone)).toEqual([{ pgid: -9201, sig: 0 }]);
+      // Subsequent idempotent close() resolves without any extra syscalls.
+      const countAfterConfirmed = signals.length;
+      await handle.close();
+      expect(signals.length).toBe(countAfterConfirmed);
+
+      // Part B: Real POSIX process group test (supervisor killed while real descendant lives,
+      // then descendant exits so retry close() observes real kernel ESRCH on kill(-pgid, 0)).
+      const dir = mkdtempSync(join(tmpdir(), "peekfeed-retry-esrch-real-"));
+      const leaderPidFile = join(dir, "leader.pid");
+      const childPidFile = join(dir, "child.pid");
+      let childPid = 0;
+      let supervisorPid = 0;
+
+      try {
+        const realAdapter = new CommandTunnelAdapter({
+          commandTemplate: [
+            `echo "$PPID" > '${leaderPidFile}'`,
+            `echo "$$" > '${childPidFile}'`,
+            `echo 'https://real-retry-esrch.example.test'`,
+            `exec sleep 30 >/dev/null 2>&1`,
+          ].join("; "),
+          startupTimeoutMs: 5000,
+          terminateOptions: { termGraceMs: 100, killWaitMs: 100 },
+        });
+        const realHandle = await realAdapter.start({ localPort: 4173, streamId: "s-real-esrch" });
+
+        const deadline = Date.now() + 2000;
+        while ((!existsSync(leaderPidFile) || !existsSync(childPidFile)) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        supervisorPid = Number.parseInt(readFileSync(leaderPidFile, "utf8").trim(), 10);
+        childPid = Number.parseInt(readFileSync(childPidFile, "utf8").trim(), 10);
+        expect(pidAlive(supervisorPid)).toBe(true);
+        expect(pidAlive(childPid)).toBe(true);
+
+        // Simulate abrupt supervisor death (ownership loss) while descendant still runs.
+        process.kill(supervisorPid, "SIGKILL");
+        const supDeadline = Date.now() + 2000;
+        while (pidAlive(supervisorPid) && Date.now() < supDeadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        // Let Node deliver the child exit event before close().
+        await new Promise((r) => setTimeout(r, 50));
+
+        // First close() MUST fail closed and MUST NOT kill the descendant via -pgid.
+        await expect(realHandle.close()).rejects.toThrow(
+          /group leader already exited on POSIX.*reassigned PGID/i,
+        );
+        expect(pidAlive(childPid)).toBe(true);
+
+        // Now terminate the descendant directly so the process group genuinely disappears.
+        process.kill(childPid, "SIGKILL");
+        const childDeadline = Date.now() + 2000;
+        while (pidAlive(childPid) && Date.now() < childDeadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        // Retry close() observes real ESRCH on kill(-pgid, 0) and resolves cleanly!
+        await realHandle.close();
+      } finally {
+        if (childPid && pidAlive(childPid)) {
+          try {
+            process.kill(childPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        if (supervisorPid && pidAlive(supervisorPid)) {
+          try {
+            process.kill(supervisorPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  posixTest(
+    "resolveCloudflaredBinary pins bare relative binaryPath to cwd absolute path over PATH and CloudflareTunnelAdapter.start rejects invalid explicit binaryPath",
+    async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-cf-pin-"));
+      const cwdDir = join(tempRoot, "cwd");
+      const pathDir = join(tempRoot, "path-bin");
+      const emptyWs = join(tempRoot, "empty-ws");
+      mkdirSync(cwdDir, { recursive: true });
+      mkdirSync(pathDir, { recursive: true });
+      mkdirSync(emptyWs, { recursive: true });
+
+      const cwdBin = join(cwdDir, "cloudflared");
+      const pathBin = join(pathDir, "cloudflared");
+      const nonExecFile = join(tempRoot, "not-executable");
+      const dirAsBin = join(tempRoot, "dir-as-bin");
+      const brokenLink = join(tempRoot, "broken-link");
+      mkdirSync(dirAsBin, { recursive: true });
+
+      writeFileSync(
+        cwdBin,
+        `#!/bin/sh\necho "https://cwd-pinned-binary.trycloudflare.com"\nexec sleep 30\n`,
+        "utf8",
+      );
+      chmodSync(cwdBin, 0o755);
+
+      writeFileSync(
+        pathBin,
+        `#!/bin/sh\necho "https://wrong-path-binary.trycloudflare.com"\nexec sleep 30\n`,
+        "utf8",
+      );
+      chmodSync(pathBin, 0o755);
+
+      writeFileSync(nonExecFile, "#!/bin/sh\necho nope\n", "utf8");
+      chmodSync(nonExecFile, 0o644);
+      symlinkSync(join(tempRoot, "missing-target"), brokenLink);
+
+      const prevCwd = process.cwd();
+      const prevPath = process.env.PATH;
+
+      try {
+        process.chdir(cwdDir);
+        // Put the DIFFERENT cloudflared binary first on PATH.
+        process.env.PATH = `${pathDir}:${prevPath ?? ""}`;
+
+        // (a1) Bare relative filename resolves to the validated ABSOLUTE cwd path, NOT bare "cloudflared" or PATH.
+        const resolvedBare = resolveCloudflaredBinary({ binaryPath: "cloudflared" });
+        expect(resolvedBare).toBe(resolve(cwdDir, "cloudflared"));
+        expect(isAbsolute(resolvedBare!)).toBe(true);
+
+        // (a2) Relative PATH entry (".") also resolves to an absolute path.
+        process.env.PATH = `.:${pathDir}`;
+        const resolvedFromRelPath = resolveCloudflaredBinary({ workspaceDir: emptyWs });
+        expect(resolvedFromRelPath).toBe(resolve(cwdDir, "cloudflared"));
+        expect(isAbsolute(resolvedFromRelPath!)).toBe(true);
+
+        // (a3) Restore PATH with pathDir ahead of everything: real CloudflareTunnelAdapter.start({ binaryPath: "cloudflared" })
+        // MUST launch the absolute cwd binary (cwd-pinned-binary), NOT pathDir/cloudflared (wrong-path-binary)!
+        process.env.PATH = `${pathDir}:${prevPath ?? ""}`;
+        const realAdapter = new CloudflareTunnelAdapter({
+          binaryPath: "cloudflared",
+          startupTimeoutMs: 5000,
+          terminateOptions: { termGraceMs: 200, killGraceMs: 200 },
+        });
+        const handle = await realAdapter.start({ localPort: 4173, streamId: "s-cf-pin" });
+        try {
+          expect(handle.publicUrl).toBe("https://cwd-pinned-binary.trycloudflare.com");
+        } finally {
+          await handle.close();
+        }
+
+        // (b) Direct CloudflareTunnelAdapter.start() with invalid explicit binaryPath MUST reject via resolver before spawning.
+        let spawnCalls = 0;
+        const countingSpawn = (() => {
+          spawnCalls += 1;
+          throw new Error("spawn must not be called for invalid binaryPath");
+        }) as unknown as typeof spawn;
+
+        for (const badPath of [nonExecFile, dirAsBin, brokenLink, join(tempRoot, "does-not-exist"), "   "]) {
+          const badAdapter = new CloudflareTunnelAdapter({
+            binaryPath: badPath,
+            spawnImpl: countingSpawn,
+          });
+          await expect(
+            badAdapter.start({ localPort: 4173, streamId: "s-cf-bad" }),
+          ).rejects.toThrow(/not an executable file/i);
+        }
+        expect(spawnCalls).toBe(0);
+      } finally {
+        process.chdir(prevCwd);
+        if (prevPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = prevPath;
+        }
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("PeekfeedLauncherServer captures custom tunnelFactory TransportTeardownError retryCleanup and retains it across shutdown until it succeeds", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-launcher-custom-retry-"));
+    try {
+      let retryCalls = 0;
+      const retryCleanup = async () => {
+        retryCalls += 1;
+        if (retryCalls === 1) {
+          throw new Error("synthetic custom factory retryCleanup failed once");
+        }
+      };
+
+      // Case 1: Custom tunnelFactory fails before shutdown with TransportTeardownError + retryCleanup.
+      const launcher1 = new PeekfeedLauncherServer({
+        workspaceDir: tempDir,
+        port: 0,
+        disableControlFile: true,
+        consentConfigDir: join(tempDir, "consent-1"),
+        renderHtml: () => "<html></html>",
+        tunnelFactory: async () => {
+          const err = new Error("synthetic custom tunnel startup failed") as TransportTeardownError;
+          err.teardownFailed = true;
+          err.retryCleanup = retryCleanup;
+          throw err;
+        },
+      });
+
+      const started1 = await launcher1.start();
+      const origin1 = started1.localUrl;
+      const bootRes1 = await fetch(`${origin1}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin1,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started1.bootstrapToken }),
+      });
+      const { sessionBearer: bearer1 } = (await bootRes1.json()) as { sessionBearer: string };
+
+      const startRes1 = await fetch(`${origin1}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Origin: origin1,
+          Authorization: `Bearer ${bearer1}`,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "eeeeeeee-1111-4111-8111-111111111111",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      });
+      await startRes1.text();
+      expect(startRes1.status).toBe(500);
+      // Startup failure skips immediate duplicate teardown; retryCleanup is queued for shutdown.
+      expect(retryCalls).toBe(0);
+
+      // First shutdown invokes retryCleanup, fails, and RETAINS it in pendingDisposals.
+      await expect(launcher1.close()).rejects.toThrow(/synthetic custom factory retryCleanup failed once/);
+      expect(retryCalls).toBe(1);
+
+      // Second shutdown retries retryCleanup, succeeds, and clears pendingDisposals.
+      await launcher1.close();
+      expect(retryCalls).toBe(2);
+
+      // Third shutdown is a clean no-op (retryCleanup not invoked again).
+      await launcher1.close();
+      expect(retryCalls).toBe(2);
+
+      // Case 2: In-flight custom tunnelFactory aborted during launcher.close() rejects with
+      // TransportTeardownError + retryCleanup -> retained across retries until it succeeds.
+      let abortRetryCalls = 0;
+      const abortRetryCleanup = async () => {
+        abortRetryCalls += 1;
+        if (abortRetryCalls === 1) {
+          throw new Error("synthetic in-flight custom retryCleanup failed once");
+        }
+      };
+      let markFactoryEntered!: () => void;
+      const factoryEntered = new Promise<void>((r) => {
+        markFactoryEntered = r;
+      });
+
+      const launcher2 = new PeekfeedLauncherServer({
+        workspaceDir: tempDir,
+        port: 0,
+        disableControlFile: true,
+        consentConfigDir: join(tempDir, "consent-2"),
+        renderHtml: () => "<html></html>",
+        tunnelFactory: ({ signal }) =>
+          new Promise((_resolve, reject) => {
+            markFactoryEntered();
+            const onAbort = () => {
+              const err = new Error("synthetic in-flight custom tunnel teardown failed") as TransportTeardownError;
+              err.teardownFailed = true;
+              err.retryCleanup = abortRetryCleanup;
+              reject(err);
+            };
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            signal?.addEventListener("abort", onAbort, { once: true });
+          }),
+      });
+
+      const started2 = await launcher2.start();
+      const origin2 = started2.localUrl;
+      const bootRes2 = await fetch(`${origin2}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin2,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started2.bootstrapToken }),
+      });
+      const { sessionBearer: bearer2 } = (await bootRes2.json()) as { sessionBearer: string };
+
+      const req2 = fetch(`${origin2}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Origin: origin2,
+          Authorization: `Bearer ${bearer2}`,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "eeeeeeee-2222-4222-8222-222222222222",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      }).catch(() => null);
+
+      await factoryEntered;
+
+      // 1st close() aborts factory, surfaces startup teardown failure, retains abortRetryCleanup.
+      let firstCloseErr: unknown;
+      try {
+        await launcher2.close();
+      } catch (err) {
+        firstCloseErr = err;
+      }
+      expect(firstCloseErr).toBeInstanceOf(Error);
+      expect((firstCloseErr as Error).message).toMatch(/synthetic in-flight custom tunnel teardown failed/);
+      await req2;
+      expect(abortRetryCalls).toBe(0);
+
+      // 2nd close() invokes abortRetryCleanup, fails once, and retains it.
+      await expect(launcher2.close()).rejects.toThrow(/synthetic in-flight custom retryCleanup failed once/);
+      expect(abortRetryCalls).toBe(1);
+
+      // 3rd close() invokes abortRetryCleanup again and succeeds cleanly!
+      await launcher2.close();
+      expect(abortRetryCalls).toBe(2);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -74,6 +74,7 @@ export interface LauncherTunnelFactoryOptions {
   streamId: string;
   expectedLocalPort: number;
   signal?: AbortSignal;
+  onSpawnedCleanup?: (cleanup: () => Promise<void>) => void;
 }
 
 export interface LauncherServerOptions {
@@ -1156,6 +1157,7 @@ export class PeekfeedLauncherServer {
   private async drainExclusiveShares(
     shareErrors: Error[],
     failedDuringThisShutdown: Set<RunningShare>,
+    skipPendingShare?: RunningShare,
   ): Promise<void> {
     await this.runExclusive(async () => {
       // Wait for every disposal already in flight (e.g. background replacement teardown).
@@ -1175,7 +1177,7 @@ export class PeekfeedLauncherServer {
 
       // Dispose active share and retry any previously failed pendingDisposals.
       try {
-        await this.stopAllSharesForShutdown(failedDuringThisShutdown);
+        await this.stopAllSharesForShutdown(failedDuringThisShutdown, skipPendingShare);
       } catch (err) {
         if (err instanceof AggregateError) {
           for (const e of err.errors) {
@@ -1224,7 +1226,7 @@ export class PeekfeedLauncherServer {
 
     await Promise.all([
       waitForInFlight,
-      this.drainExclusiveShares(shareErrors, failedDuringThisShutdown),
+      this.drainExclusiveShares(shareErrors, failedDuringThisShutdown, inFlight?.preparedShare),
     ]);
 
     // Final pass when an in-flight start was racing with shutdown, to drain anything that
@@ -1244,6 +1246,7 @@ export class PeekfeedLauncherServer {
 
   private async stopAllSharesForShutdown(
     failedDuringThisShutdown: Set<RunningShare> = new Set(),
+    skipPendingShare?: RunningShare,
   ): Promise<void> {
     const toDispose: Array<{ share: RunningShare; wasActive: boolean }> = [];
     if (this.active) {
@@ -1253,6 +1256,7 @@ export class PeekfeedLauncherServer {
     }
     for (const pending of this.pendingDisposals) {
       if (failedDuringThisShutdown.has(pending)) continue;
+      if (skipPendingShare && pending === skipPendingShare) continue;
       if (!toDispose.some((entry) => entry.share === pending)) {
         toDispose.push({ share: pending, wasActive: false });
       }
@@ -1528,6 +1532,7 @@ export class PeekfeedLauncherServer {
       paused: false,
       pauseReason: null,
     };
+    inFlightMeta.preparedShare = prepared;
 
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
@@ -1640,20 +1645,23 @@ export class PeekfeedLauncherServer {
         if (this.closeRequested || this.closing) {
           throw new HttpError(503, "Launcher is closing");
         }
-        if (useCustomTunnelFactory) {
-          prepared.transport = await this.options.tunnelFactory!({
-            localPort: port,
-            streamId: session.id,
-            expectedLocalPort: port,
-            signal: this.shutdownAbortController.signal,
-          });
-        } else {
-          const tunnel = new CloudflareTunnelAdapter({
-            binaryPath,
-            workspaceDir: TRUSTED_PEEKFEED_ROOT,
-            expectedLocalPort: port,
-          });
-          try {
+        try {
+          if (useCustomTunnelFactory) {
+            prepared.transport = await this.options.tunnelFactory!({
+              localPort: port,
+              streamId: session.id,
+              expectedLocalPort: port,
+              signal: this.shutdownAbortController.signal,
+              onSpawnedCleanup: (cleanup) => {
+                prepared.cleanupTransport = cleanup;
+              },
+            });
+          } else {
+            const tunnel = new CloudflareTunnelAdapter({
+              binaryPath,
+              workspaceDir: TRUSTED_PEEKFEED_ROOT,
+              expectedLocalPort: port,
+            });
             prepared.transport = await tunnel.start({
               localPort: port,
               streamId: session.id,
@@ -1663,22 +1671,22 @@ export class PeekfeedLauncherServer {
                 prepared.cleanupTransport = cleanup;
               },
             });
-            prepared.cleanupTransport = undefined;
-          } catch (tunnelErr) {
-            const isTeardownFail =
-              typeof tunnelErr === "object" &&
-              tunnelErr !== null &&
-              (tunnelErr as { teardownFailed?: unknown }).teardownFailed === true;
-            if (!isTeardownFail) {
-              prepared.cleanupTransport = undefined;
-            } else {
-              const retryFn = (tunnelErr as { retryCleanup?: unknown }).retryCleanup;
-              if (typeof retryFn === "function") {
-                prepared.cleanupTransport = retryFn as () => Promise<void>;
-              }
-            }
-            throw tunnelErr;
           }
+          prepared.cleanupTransport = undefined;
+        } catch (tunnelErr) {
+          const isTeardownFail =
+            typeof tunnelErr === "object" &&
+            tunnelErr !== null &&
+            (tunnelErr as { teardownFailed?: unknown }).teardownFailed === true;
+          if (!isTeardownFail) {
+            prepared.cleanupTransport = undefined;
+          } else {
+            const retryFn = (tunnelErr as { retryCleanup?: unknown }).retryCleanup;
+            if (typeof retryFn === "function") {
+              prepared.cleanupTransport = retryFn as () => Promise<void>;
+            }
+          }
+          throw tunnelErr;
         }
 
         if (this.closeRequested || this.closing) {
@@ -1757,6 +1765,12 @@ export class PeekfeedLauncherServer {
         typeof error === "object" &&
         error !== null &&
         (error as { teardownFailed?: unknown }).teardownFailed === true;
+      if (tunnelTeardownFailed) {
+        const retryFn = (error as { retryCleanup?: unknown }).retryCleanup;
+        if (typeof retryFn === "function") {
+          prepared.cleanupTransport = retryFn as () => Promise<void>;
+        }
+      }
       try {
         await this.disposeAndTrack(prepared, {
           removeHostMeta: false,

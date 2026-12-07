@@ -48,7 +48,7 @@ describe("Pluggable online tunnel transports & remote host-admin lockdown", () =
     }) as unknown as typeof spawn;
 
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: spawnStub,
     });

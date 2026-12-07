@@ -103,8 +103,12 @@ export function resolveCloudflaredBinary(options: {
   binaryPath?: string;
   workspaceDir?: string;
 } = {}): string | undefined {
-  if (options.binaryPath) {
-    return isExecutableFile(options.binaryPath) ? options.binaryPath : undefined;
+  if (options.binaryPath !== undefined) {
+    if (options.binaryPath.trim().length === 0) {
+      return undefined;
+    }
+    const resolved = resolve(options.binaryPath);
+    return isExecutableFile(resolved) ? resolved : undefined;
   }
 
   const localBin = getLocalCloudflaredPath(options.workspaceDir);
@@ -117,7 +121,7 @@ export function resolveCloudflaredBinary(options: {
   const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
   for (const dir of pathEnv.split(sep)) {
     if (!dir) continue;
-    const candidate = join(dir, binName);
+    const candidate = resolve(dir, binName);
     if (isExecutableFile(candidate)) {
       return candidate;
     }
@@ -513,11 +517,17 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     if (params.signal?.aborted) {
       throw createAbortError(params.signal.reason);
     }
-    const bin =
-      this.options.binaryPath ??
-      resolveCloudflaredBinary({ workspaceDir: this.options.workspaceDir });
+    const bin = resolveCloudflaredBinary({
+      binaryPath: this.options.binaryPath,
+      workspaceDir: this.options.workspaceDir,
+    });
 
     if (!bin) {
+      if (this.options.binaryPath !== undefined) {
+        throw new Error(
+          `Explicit cloudflared binaryPath is not an executable file: ${this.options.binaryPath}`,
+        );
+      }
       throw new Error(
         `cloudflared not found on PATH or at ${getLocalCloudflaredPath(this.options.workspaceDir)}. Run with --install-tunnel or install cloudflared.`,
       );

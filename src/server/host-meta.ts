@@ -3,7 +3,10 @@ import {
   chmodSync,
   closeSync,
   constants,
+  fchmodSync,
   fstatSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -52,10 +55,96 @@ function isPidDefinitelyDead(pid: unknown): boolean {
   }
 }
 
+interface LockPayload {
+  pid: number;
+  owner: string;
+  token: string;
+  createdAt: number;
+}
+
+interface AcquiredLock {
+  dev: number;
+  ino: number;
+}
+
+/**
+ * Atomically publishes a complete lock ownership file at `lockPath` without replacing an
+ * existing file: writes the full JSON payload to a unique `0o600` temp file in `directory`,
+ * fsyncs and closes it, links it into `lockPath` with `linkSync` (fails with `EEXIST` if
+ * already present), and unlinks the temp path. Readers therefore never observe a partial
+ * or empty lockfile.
+ */
+function tryAcquireLockFile(
+  directory: string,
+  lockPath: string,
+  payloadObj: LockPayload,
+): AcquiredLock | undefined {
+  const tmpPath = resolve(
+    directory,
+    `.host-lock-tmp-${process.pid}-${randomBytes(12).toString("hex")}`,
+  );
+  const openFlags =
+    constants.O_CREAT |
+    constants.O_EXCL |
+    constants.O_WRONLY |
+    (constants.O_NOFOLLOW ?? 0);
+  const payload = Buffer.from(`${JSON.stringify(payloadObj)}\n`, "utf8");
+
+  let fd: number | undefined;
+  let tmpCreated = false;
+  try {
+    fd = openSync(tmpPath, openFlags, 0o600);
+    tmpCreated = true;
+    let offset = 0;
+    while (offset < payload.byteLength) {
+      const written = writeSync(fd, payload, offset, payload.byteLength - offset);
+      if (written <= 0) {
+        throw new Error(`Short write while creating host metadata lock: ${lockPath}`);
+      }
+      offset += written;
+    }
+    if (process.platform !== "win32") {
+      fchmodSync(fd, 0o600);
+    }
+    fsyncSync(fd);
+    const stat = fstatSync(fd);
+    closeSync(fd);
+    fd = undefined;
+
+    try {
+      linkSync(tmpPath, lockPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        return undefined;
+      }
+      throw err;
+    }
+
+    return { dev: stat.dev, ino: stat.ino };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors during teardown
+      }
+    }
+    if (tmpCreated) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore ENOENT or cleanup races
+      }
+    }
+  }
+}
+
 interface LockInspection {
   exists: boolean;
   dev?: number;
   ino?: number;
+  pid?: number;
+  owner?: string;
   token?: string;
   stale: boolean;
 }
@@ -96,7 +185,7 @@ function inspectLockFile(lockPath: string, staleLockMs: number): LockInspection 
   }
   const lockRecord =
     parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as { pid?: unknown; token?: unknown; createdAt?: unknown })
+      ? (parsed as { pid?: unknown; owner?: unknown; token?: unknown; createdAt?: unknown })
       : null;
 
   const now = Date.now();
@@ -110,14 +199,17 @@ function inspectLockFile(lockPath: string, staleLockMs: number): LockInspection 
     now - lockRecord.createdAt >= staleLockMs;
 
   // Age-based recovery applies ONLY to ownerless or malformed locks (missing/invalid PID or
-  // unparseable/empty lockfile). When a valid owner PID is recorded, require confirmation that
-  // the PID has exited (ESRCH) before reclaiming so a paused live holder cannot lose its lock.
+  // unparseable/empty lockfile). When a valid owner PID is recorded, require affirmative
+  // confirmation that the PID has exited (ESRCH) before reclaiming so a paused live holder
+  // cannot lose its lock based on age alone.
   const stale = hasValidOwnerPid ? staleByPid : staleByMtime || staleByCreatedAt;
 
   return {
     exists: true,
     dev: stat.dev,
     ino: stat.ino,
+    pid: hasValidOwnerPid ? (lockRecord!.pid as number) : undefined,
+    owner: typeof lockRecord?.owner === "string" ? lockRecord.owner : undefined,
     token: typeof lockRecord?.token === "string" ? lockRecord.token : undefined,
     stale,
   };
@@ -152,51 +244,33 @@ function safeUnlinkOwnedLock(
 }
 
 function tryReclaimStaleLock(
+  directory: string,
   lockPath: string,
   reclaimLockPath: string,
   target: LockInspection,
   staleLockMs: number,
 ): boolean {
-  const flags =
-    constants.O_CREAT |
-    constants.O_EXCL |
-    constants.O_WRONLY |
-    (constants.O_NOFOLLOW ?? 0);
+  const reclaimToken = randomBytes(16).toString("hex");
+  const acquiredReclaim = tryAcquireLockFile(directory, reclaimLockPath, {
+    pid: process.pid,
+    owner: `${process.pid}:${reclaimToken}`,
+    token: reclaimToken,
+    createdAt: Date.now(),
+  });
 
-  let rfd: number | undefined;
-  let reclaimDev: number | undefined;
-  let reclaimIno: number | undefined;
-  try {
-    rfd = openSync(reclaimLockPath, flags, 0o600);
-    const payload = `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`;
-    writeSync(rfd, payload, undefined, "utf8");
-    const rstat = fstatSync(rfd);
-    reclaimDev = rstat.dev;
-    reclaimIno = rstat.ino;
-    closeSync(rfd);
-    rfd = undefined;
-  } catch (err) {
-    if (rfd !== undefined) {
-      try {
-        closeSync(rfd);
-      } catch {
-        // ignore
-      }
+  if (!acquiredReclaim) {
+    // Apply the exact same proven-dead-owner rule to the reclaim lock: never steal a
+    // live reclaimer's lock based on age alone.
+    const reclaimInfo = inspectLockFile(reclaimLockPath, Math.min(staleLockMs, RECLAIM_STALE_MS));
+    if (
+      reclaimInfo.exists &&
+      reclaimInfo.stale &&
+      reclaimInfo.dev !== undefined &&
+      reclaimInfo.ino !== undefined
+    ) {
+      safeUnlinkOwnedLock(reclaimLockPath, reclaimInfo.dev, reclaimInfo.ino);
     }
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "EEXIST") {
-      // If a previous reclaimer crashed holding the reclaim lock, clean it once stale.
-      try {
-        const reclaimInfo = inspectLockFile(reclaimLockPath, Math.min(staleLockMs, RECLAIM_STALE_MS));
-        if (reclaimInfo.exists && reclaimInfo.stale && reclaimInfo.dev !== undefined && reclaimInfo.ino !== undefined) {
-          safeUnlinkOwnedLock(reclaimLockPath, reclaimInfo.dev, reclaimInfo.ino);
-        }
-      } catch {
-        // ignore inspection failure
-      }
-      return false;
-    }
-    throw err;
+    return false;
   }
 
   try {
@@ -208,6 +282,8 @@ function tryReclaimStaleLock(
       current.stale &&
       current.dev === target.dev &&
       current.ino === target.ino &&
+      current.pid === target.pid &&
+      current.owner === target.owner &&
       current.token === target.token
     ) {
       try {
@@ -222,9 +298,7 @@ function tryReclaimStaleLock(
     }
     return false;
   } finally {
-    if (reclaimDev !== undefined && reclaimIno !== undefined) {
-      safeUnlinkOwnedLock(reclaimLockPath, reclaimDev, reclaimIno);
-    }
+    safeUnlinkOwnedLock(reclaimLockPath, acquiredReclaim.dev, acquiredReclaim.ino);
   }
 }
 
@@ -237,57 +311,40 @@ function withHostMetadataLock<T>(
   const reclaimLockPath = resolve(directory, HOST_META_RECLAIM_LOCK_NAME);
   const lockTimeoutMs = options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   const staleLockMs = options?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
-  const flags =
-    constants.O_CREAT |
-    constants.O_EXCL |
-    constants.O_WRONLY |
-    (constants.O_NOFOLLOW ?? 0);
   const lockToken = randomBytes(16).toString("hex");
+  const lockOwner = `${process.pid}:${lockToken}`;
   const deadline = Date.now() + lockTimeoutMs;
 
   while (true) {
-    let fd: number | undefined;
-    try {
-      fd = openSync(lockPath, flags, 0o600);
-      const payload = `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`;
-      writeSync(fd, payload, undefined, "utf8");
-      const stat = fstatSync(fd);
-      closeSync(fd);
-      fd = undefined;
-
+    const acquired = tryAcquireLockFile(directory, lockPath, {
+      pid: process.pid,
+      owner: lockOwner,
+      token: lockToken,
+      createdAt: Date.now(),
+    });
+    if (acquired) {
       try {
         return fn();
       } finally {
-        safeUnlinkOwnedLock(lockPath, stat.dev, stat.ino);
+        safeUnlinkOwnedLock(lockPath, acquired.dev, acquired.ino);
       }
-    } catch (err) {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // ignore
-        }
-      }
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-        throw err;
-      }
+    }
 
-      const info = inspectLockFile(lockPath, staleLockMs);
-      if (!info.exists) {
+    const info = inspectLockFile(lockPath, staleLockMs);
+    if (!info.exists) {
+      continue;
+    }
+    if (info.stale) {
+      if (tryReclaimStaleLock(directory, lockPath, reclaimLockPath, info, staleLockMs)) {
         continue;
       }
-      if (info.stale) {
-        if (tryReclaimStaleLock(lockPath, reclaimLockPath, info, staleLockMs)) {
-          continue;
-        }
-      } else {
-        options?.onLockContended?.();
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
-      }
-      sleepSync(LOCK_RETRY_MS);
+    } else {
+      options?.onLockContended?.();
     }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
+    }
+    sleepSync(LOCK_RETRY_MS);
   }
 }
 
@@ -311,7 +368,7 @@ export interface HostMetadata {
 export interface PublishHostMetadataOptions {
   /** Max time in ms to wait for `.peekfeed/host.json.lock`. Defaults to 5000ms. */
   lockTimeoutMs?: number;
-  /** Age in ms after which an unowned lockfile is considered stale. Defaults to 10000ms. */
+  /** Age in ms after which a corrupt lockfile without a valid PID is considered stale. Valid locks are only reclaimed once their owner PID is proven dead (ESRCH). Defaults to 10000ms. */
   staleLockMs?: number;
   /** Optional test hook invoked after cleanup verifies token ownership and right before unlink. */
   onBeforeCleanupUnlink?: () => void;
