@@ -22,7 +22,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
-import { CodexCliAdapter } from "../src/adapters/codex.ts";
+import {
+  CodexCliAdapter,
+  CodexSessionParser,
+  MAX_PENDING_CALLS,
+  MAX_PENDING_SUBAGENTS,
+  MAX_TRACKED_CALL_IDS,
+} from "../src/adapters/codex.ts";
 import {
   DirectoryConsentStore,
   parseDarwinLsAclSafe,
@@ -1696,7 +1702,7 @@ describe("Astra PR #32 follow-up hardening regressions (round 4): watch retry ha
     }
   });
 
-  test("Finding 2b: prefix verification enforces explicit per-pass and cumulative budgets, failing closed with SourceLostError before unbounded I/O", async () => {
+  test("Finding 2b: prefix verification enforces per-pass size cap and per-interval sliding-window throttling while preserving healthy delivery and fail-closed rewrite detection", async () => {
     const root = createTempDir("peekfeed-tailer-budget-");
 
     // 1. Default per-pass prefix cap (> 8 MiB file) fails closed on open with ZERO bytes read.
@@ -1737,7 +1743,7 @@ describe("Astra PR #32 follow-up hardening regressions (round 4): watch retry ha
       pinnedIno: growthStat.ino,
       verifyPrefixContinuity: true,
       maxPrefixVerifyBytes: 40 * 1024,
-      maxTotalPrefixVerifyBytes: 512 * 1024,
+      maxPrefixVerifyBytesPerWindow: 512 * 1024,
     });
     const growthLines: string[] = [];
     const growthErrors: Error[] = [];
@@ -1759,43 +1765,76 @@ describe("Astra PR #32 follow-up hardening regressions (round 4): watch retry ha
       stopGrowth();
     }
 
-    // 3. Cumulative verification budget exceeded across repeated small live appends fails closed without delivering unverified records.
-    const cumPath = join(root, "cumulative-budget.jsonl");
-    const cumSeed = JSON.stringify({ seed: "z".repeat(32 * 1024) }) + "\n";
-    const cumSeedBytes = Buffer.byteLength(cumSeed, "utf8");
-    writeFileSync(cumPath, cumSeed, "utf8");
-    const cumStat = statSync(cumPath, { bigint: true });
-    // Startup hashes ~32 KiB; allow 2 live passes (~96 KiB total) and fail closed on the 3rd live append.
-    const totalBudget = cumSeedBytes * 3 + 256;
-    const cumTailer = new JsonlFileTailer(cumPath, {
+    // 3. Per-interval sliding-window verification budget throttles burst verification I/O without
+    //    bricking healthy append-only shares, refills across intervals, and still fails closed on rewrite.
+    const winPath = join(root, "window-budget.jsonl");
+    const winSeed = JSON.stringify({ seed: "z".repeat(32 * 1024) }) + "\n";
+    const winSeedBytes = Buffer.byteLength(winSeed, "utf8");
+    writeFileSync(winPath, winSeed, "utf8");
+    const winStat = statSync(winPath, { bigint: true });
+    // Startup hashes ~32 KiB; allow 1 live pass (~64 KiB total) inside the 140ms window, deferring
+    // the 2nd live append until the sliding window refills, then continuing cleanly across windows.
+    const windowBudget = winSeedBytes * 2 + 256;
+    const windowMs = 140;
+    const winTailer = new JsonlFileTailer(winPath, {
       startFrom: "end",
       pollIntervalMs: 15,
-      pinnedDev: cumStat.dev,
-      pinnedIno: cumStat.ino,
+      pinnedDev: winStat.dev,
+      pinnedIno: winStat.ino,
       verifyPrefixContinuity: true,
       maxPrefixVerifyBytes: 64 * 1024,
-      maxTotalPrefixVerifyBytes: totalBudget,
+      maxPrefixVerifyBytesPerWindow: windowBudget,
+      prefixVerifyWindowMs: windowMs,
     });
-    const cumLines: string[] = [];
-    const cumErrors: Error[] = [];
-    const stopCum = cumTailer.start(
-      (line) => cumLines.push(line),
-      (err) => cumErrors.push(err),
+    const winLines: string[] = [];
+    const winErrors: Error[] = [];
+    const stopWin = winTailer.start(
+      (line) => winLines.push(line),
+      (err) => winErrors.push(err),
     );
     try {
-      appendFileSync(cumPath, JSON.stringify({ n: 1 }) + "\n", "utf8");
-      await waitFor(() => cumLines.length === 1);
-      appendFileSync(cumPath, JSON.stringify({ n: 2 }) + "\n", "utf8");
-      await waitFor(() => cumLines.length === 2);
-      // 3rd append would require > totalBudget cumulative prefix verification bytes -> fail closed!
-      appendFileSync(cumPath, JSON.stringify({ n: 3, secret: "MUST-NOT-EMIT-OVER-BUDGET" }) + "\n", "utf8");
-      await waitFor(() => cumErrors.length > 0);
-      expect(cumErrors[0]).toBeInstanceOf(SourceLostError);
-      expect(cumErrors[0]!.message).toContain("verification budget exceeded");
-      expect(cumTailer.prefixVerifiedByteCount).toBeLessThanOrEqual(totalBudget);
-      expect(cumLines.join("\n")).not.toContain("MUST-NOT-EMIT-OVER-BUDGET");
+      appendFileSync(winPath, JSON.stringify({ n: 1 }) + "\n", "utf8");
+      await waitFor(() => winLines.length === 1);
+      expect(winErrors).toEqual([]);
+      expect(winTailer.prefixVerifiedByteCount).toBeLessThanOrEqual(windowBudget);
+
+      // 2nd append within the same window exceeds windowBudget -> must be deferred (NOT bricked!)
+      // and must not verify or emit unverified bytes while throttled.
+      appendFileSync(winPath, JSON.stringify({ n: 2 }) + "\n", "utf8");
+      await Bun.sleep(40);
+      expect(winErrors).toEqual([]);
+      expect(winLines).toHaveLength(1);
+      expect(winTailer.prefixVerifiedByteCount).toBeLessThanOrEqual(windowBudget);
+
+      // Once the sliding window refills, append #2 is verified and delivered cleanly.
+      await waitFor(() => winLines.length === 2, 1500);
+      expect(winErrors).toEqual([]);
+      expect(JSON.parse(winLines[1]!).n).toBe(2);
+
+      // Deliver several more consecutive appends across multiple intervals exceeding windowBudget many times over.
+      for (let i = 3; i <= 8; i += 1) {
+        appendFileSync(winPath, JSON.stringify({ n: i }) + "\n", "utf8");
+        await waitFor(() => winLines.length === i, 1500);
+      }
+      expect(winErrors).toEqual([]);
+      expect(winTailer.prefixVerifiedByteCount).toBeGreaterThan(windowBudget * 3);
+
+      // Actual in-place prefix rewrite STILL fails closed with SourceLostError BEFORE emitting post-rewrite lines.
+      const tamperedSeed = winSeed.replace("zzzz", "ZZZZ");
+      expect(Buffer.byteLength(tamperedSeed, "utf8")).toBe(winSeedBytes);
+      const rwFd = openSync(winPath, "r+");
+      try {
+        writeSync(rwFd, tamperedSeed, 0, "utf8");
+      } finally {
+        closeSync(rwFd);
+      }
+      appendFileSync(winPath, JSON.stringify({ n: 9, secret: "MUST-NOT-EMIT-AFTER-REWRITE" }) + "\n", "utf8");
+      await waitFor(() => winErrors.length > 0, 1500);
+      expect(winErrors[0]).toBeInstanceOf(SourceLostError);
+      expect(winErrors[0]!.message).toContain("checkpoint digest mismatch");
+      expect(winLines.join("\n")).not.toContain("MUST-NOT-EMIT-AFTER-REWRITE");
     } finally {
-      stopCum();
+      stopWin();
     }
   });
 
@@ -2499,6 +2538,313 @@ describe("Astra PR #32 follow-up hardening regressions (round 5): readHistory fa
       }
     } finally {
       await launcher.close();
+    }
+  });
+});
+
+describe("Astra PR #32 follow-up hardening regressions (round 6): healthy multi-MiB verification refill & Codex watch bounds", () => {
+  test("Finding 1: healthy 4.5+ MiB append-only shares deliver 18+ consecutive appends across multiple verification intervals under default budgets and still reject in-place prefix rewrites", async () => {
+    const root = createTempDir("peekfeed-r6-healthy-multimb-");
+    const ws = join(root, "repo");
+    mkdirSync(join(ws, ".git"), { recursive: true });
+
+    // Create a ~4.5 MiB Codex transcript: 18 separately drained appends + startup pass totals ~85.5 MiB
+    // of prefix verification I/O (well past the old 64 MiB non-replenishing lifetime cap) using
+    // unmodified default JsonlFileTailer verification budgets.
+    const rolloutPath = join(root, "rollout-4p5mb.jsonl");
+    const metaLine =
+      JSON.stringify({
+        timestamp: "2026-12-07T00:00:00.000Z",
+        type: "session_meta",
+        payload: { id: "codex-4p5mb", cwd: ws },
+      }) + "\n";
+    const pad16k = "a".repeat(16 * 1024);
+    const padLine =
+      JSON.stringify({
+        timestamp: "2026-12-07T00:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: `PREFIX_MARKER_ALPHA_${pad16k}` },
+      }) + "\n";
+    const targetSeedBytes = Math.floor(4.5 * 1024 * 1024);
+    const padCopies = Math.ceil(targetSeedBytes / Buffer.byteLength(padLine, "utf8"));
+    writeFileSync(rolloutPath, metaLine + padLine.repeat(padCopies), "utf8");
+    const seedStat = statSync(rolloutPath, { bigint: true });
+    expect(Number(seedStat.size)).toBeGreaterThan(4.5 * 1024 * 1024);
+    expect(Number(seedStat.size)).toBeLessThan(DEFAULT_MAX_PREFIX_VERIFY_BYTES);
+
+    const adapter = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const descriptor = {
+      ...CodexCliAdapter.descriptorForFile(rolloutPath),
+      pinnedDev: seedStat.dev,
+      pinnedIno: seedStat.ino,
+      workspaceRoot: ws,
+    };
+
+    const events: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      descriptor,
+      (ev) => events.push(ev),
+      (err) => errors.push(err),
+    );
+
+    try {
+      const totalAppends = 18;
+      for (let i = 1; i <= totalAppends; i += 1) {
+        appendFileSync(
+          rolloutPath,
+          JSON.stringify({
+            timestamp: new Date(Date.now() + i * 1000).toISOString(),
+            type: "event_msg",
+            payload: { type: "agent_message", message: `healthy-append-${i}` },
+          }) + "\n",
+          "utf8",
+        );
+        await waitFor(() => events.length === i, 4000);
+        expect(errors).toEqual([]);
+      }
+      expect(events).toHaveLength(totalAppends);
+      expect((events[totalAppends - 1] as Extract<RawAgentEvent, { kind: "message" }>).text).toBe(
+        `healthy-append-${totalAppends}`,
+      );
+
+      // Now perform a genuine same-length in-place rewrite of the consumed prefix and append a new message.
+      const tamperedPad = padLine.replace("PREFIX_MARKER_ALPHA_", "TAMPER_MARKER_ALPHA_");
+      expect(Buffer.byteLength(tamperedPad, "utf8")).toBe(Buffer.byteLength(padLine, "utf8"));
+      const rwFd = openSync(rolloutPath, "r+");
+      try {
+        writeSync(rwFd, tamperedPad, Buffer.byteLength(metaLine, "utf8"), "utf8");
+      } finally {
+        closeSync(rwFd);
+      }
+      appendFileSync(
+        rolloutPath,
+        JSON.stringify({
+          timestamp: new Date(Date.now() + 60_000).toISOString(),
+          type: "event_msg",
+          payload: { type: "agent_message", message: "MUST-NOT-DELIVER-POST-REWRITE" },
+        }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => errors.length > 0, 4000);
+      expect(errors[0]).toBeInstanceOf(SourceLostError);
+      expect(errors[0]!.message).toContain("checkpoint digest mismatch");
+      expect(events.map((e) => JSON.stringify(e)).join("\n")).not.toContain(
+        "MUST-NOT-DELIVER-POST-REWRITE",
+      );
+    } finally {
+      await stop();
+    }
+  }, 15_000);
+
+  test("Finding 2: CodexCliAdapter.watch rejects >8 MiB transcripts pre-scan with zero bytes read and bounds retained parser state under unmatched call floods", async () => {
+    const root = createTempDir("peekfeed-r6-codex-watch-bounds-");
+    const ws = join(root, "repo");
+    mkdirSync(join(ws, ".git"), { recursive: true });
+
+    // Part A: >8 MiB transcript fails closed via CodexCliAdapter.watch() BEFORE scanning/reading any bytes.
+    const oversizedPath = join(root, "rollout-oversized.jsonl");
+    const metaLine =
+      JSON.stringify({
+        timestamp: "2026-12-07T00:00:00.000Z",
+        type: "session_meta",
+        payload: { id: "codex-oversized", cwd: ws },
+      }) + "\n";
+    const padLine =
+      JSON.stringify({
+        timestamp: "2026-12-07T00:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "p".repeat(16 * 1024) },
+      }) + "\n";
+    const copies = Math.ceil(
+      (DEFAULT_MAX_PREFIX_VERIFY_BYTES + 128 * 1024) / Buffer.byteLength(padLine, "utf8"),
+    );
+    writeFileSync(oversizedPath, metaLine + padLine.repeat(copies), "utf8");
+    const oversizedStat = statSync(oversizedPath, { bigint: true });
+    expect(Number(oversizedStat.size)).toBeGreaterThan(DEFAULT_MAX_PREFIX_VERIFY_BYTES);
+
+    let syncReadBytes = 0;
+    let asyncReads = 0;
+    const realReadSync = fs.readSync;
+    const realRead = fs.read;
+    const readSyncSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      const n = realReadSync(fd, buffer, offset, length, position);
+      try {
+        const fSt = fs.fstatSync(fd, { bigint: true });
+        if (fSt.dev === oversizedStat.dev && fSt.ino === oversizedStat.ino) {
+          syncReadBytes += n;
+        }
+      } catch {
+        // ignore
+      }
+      return n;
+    });
+    const readAsyncSpy = spyOn(fs, "read").mockImplementation(((...args: unknown[]) => {
+      try {
+        const fd = args[0] as number;
+        const fSt = fs.fstatSync(fd, { bigint: true });
+        if (fSt.dev === oversizedStat.dev && fSt.ino === oversizedStat.ino) {
+          asyncReads += 1;
+        }
+      } catch {
+        // ignore
+      }
+      return (realRead as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fs.read);
+
+    try {
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 15 });
+      const descriptor = {
+        ...CodexCliAdapter.descriptorForFile(oversizedPath),
+        pinnedDev: oversizedStat.dev,
+        pinnedIno: oversizedStat.ino,
+        workspaceRoot: ws,
+      };
+      const events: RawAgentEvent[] = [];
+      await expect(adapter.watch(descriptor, (ev) => events.push(ev))).rejects.toThrow(HistoryLimitError);
+      expect(syncReadBytes).toBe(0);
+      expect(asyncReads).toBe(0);
+      expect(events).toEqual([]);
+    } finally {
+      readSyncSpy.mockRestore();
+      readAsyncSpy.mockRestore();
+    }
+
+    // Part B: Within-8-MiB transcript flooded with unmatched tool calls + subagents bounds retained
+    // parser maps cleanly through CodexCliAdapter.watch() (evicting oldest abandoned entries while
+    // keeping recent calls scrubbed and correlated).
+    const floodPath = join(root, "rollout-unmatched-flood.jsonl");
+    const unmatchedToolCount = MAX_PENDING_CALLS + 2_000;
+    const unmatchedSubagentCount = MAX_PENDING_SUBAGENTS + 500;
+    const floodLines: string[] = [metaLine.trimEnd()];
+    for (let i = 0; i < unmatchedToolCount; i += 1) {
+      floodLines.push(
+        JSON.stringify({
+          timestamp: "2026-12-07T00:00:01.000Z",
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: `flood-call-${i}`,
+            command: i === unmatchedToolCount - 1 ? "echo SECRET_RECENT_CMD" : "echo c",
+            workdir: ws,
+          },
+        }),
+      );
+    }
+    for (let i = 0; i < unmatchedSubagentCount; i += 1) {
+      floodLines.push(
+        JSON.stringify({
+          timestamp: "2026-12-07T00:00:02.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: `flood-sub-${i}`,
+            name: "spawn_agent",
+            arguments: JSON.stringify({
+              title: i === unmatchedSubagentCount - 1 ? "SECRET_RECENT_SUBAGENT" : "s",
+            }),
+          },
+        }),
+      );
+    }
+    writeFileSync(floodPath, floodLines.join("\n") + "\n", "utf8");
+    const floodStat = statSync(floodPath, { bigint: true });
+    expect(Number(floodStat.size)).toBeLessThan(DEFAULT_MAX_PREFIX_VERIFY_BYTES);
+
+    // Direct parser state-bound check on the exact same flood + 5,000 completed calls.
+    const directParser = new CodexSessionParser();
+    for (const line of floodLines) {
+      directParser.parseLine(line);
+    }
+    for (let i = 0; i < MAX_TRACKED_CALL_IDS + 1_000; i += 1) {
+      directParser.parseLine(
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: `done-${i}`, command: "echo ok", workdir: ws },
+        }),
+      );
+      directParser.parseLine(
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "exec_command_end", call_id: `done-${i}`, stdout: "ok" },
+        }),
+      );
+    }
+    expect(directParser.retainedStateCounts.pendingCalls).toBeLessThanOrEqual(MAX_PENDING_CALLS);
+    expect(directParser.retainedStateCounts.pendingSubagents).toBeLessThanOrEqual(MAX_PENDING_SUBAGENTS);
+    expect(directParser.retainedStateCounts.startedCalls).toBeLessThanOrEqual(MAX_TRACKED_CALL_IDS);
+
+    // End-to-end verification through CodexCliAdapter.watch():
+    const watchAdapter = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const floodDescriptor = {
+      ...CodexCliAdapter.descriptorForFile(floodPath),
+      pinnedDev: floodStat.dev,
+      pinnedIno: floodStat.ino,
+      workspaceRoot: ws,
+    };
+    const floodEvents: RawAgentEvent[] = [];
+    const floodErrors: Error[] = [];
+    const stopFlood = await watchAdapter.watch(
+      floodDescriptor,
+      (ev) => floodEvents.push(ev),
+      (err) => floodErrors.push(err),
+    );
+    try {
+      appendFileSync(
+        floodPath,
+        [
+          // Evicted oldest tool call & subagent -> must be dropped (not emitted!).
+          JSON.stringify({
+            timestamp: "2026-12-07T00:01:00.000Z",
+            type: "event_msg",
+            payload: { type: "exec_command_end", call_id: "flood-call-0", stdout: "EVICTED_CALL_OUTPUT" },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T00:01:01.000Z",
+            type: "response_item",
+            payload: { type: "function_call_output", call_id: "flood-sub-0", output: "EVICTED_SUB_OUTPUT" },
+          }),
+          // Most recent retained pre-share tool call & subagent -> emitted with scrubbed pre-share metadata.
+          JSON.stringify({
+            timestamp: "2026-12-07T00:01:02.000Z",
+            type: "event_msg",
+            payload: {
+              type: "exec_command_end",
+              call_id: `flood-call-${unmatchedToolCount - 1}`,
+              stdout: "RETAINED_CALL_OUTPUT",
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T00:01:03.000Z",
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: `flood-sub-${unmatchedSubagentCount - 1}`,
+              output: "RETAINED_SUB_OUTPUT",
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T00:01:04.000Z",
+            type: "event_msg",
+            payload: { type: "agent_message", message: "FLOOD_FLUSH_MARKER" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      await waitFor(() =>
+        floodEvents.some((ev) => ev.kind === "message" && ev.text === "FLOOD_FLUSH_MARKER"),
+      );
+      expect(floodErrors).toEqual([]);
+      const serialized = JSON.stringify(floodEvents);
+      expect(serialized).not.toContain("EVICTED_CALL_OUTPUT");
+      expect(serialized).not.toContain("EVICTED_SUB_OUTPUT");
+      expect(serialized).not.toContain("SECRET_RECENT_CMD");
+      expect(serialized).not.toContain("SECRET_RECENT_SUBAGENT");
+      expect(serialized).toContain("RETAINED_CALL_OUTPUT");
+      expect(serialized).toContain("RETAINED_SUB_OUTPUT");
+    } finally {
+      await stopFlood();
     }
   });
 });

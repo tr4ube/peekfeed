@@ -212,7 +212,9 @@ interface PendingCall {
 }
 
 type MessageSource = "event_msg" | "response_item";
-const MAX_TRACKED_CALL_IDS = 4096;
+export const MAX_TRACKED_CALL_IDS = 4096;
+export const MAX_PENDING_CALLS = 4096;
+export const MAX_PENDING_SUBAGENTS = 1024;
 /** Cap on distinct observed directories + files retained per call; beyond it the call fails closed. */
 const MAX_OBSERVED_PATHS_PER_CALL = 64;
 
@@ -343,7 +345,7 @@ export class CodexSessionParser {
     string,
     { title: string; parentEventId: string; context: EventContext; preShare?: boolean }
   >();
-  /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
+  /** call_ids that already completed, retained (bounded FIFO) to dedupe late mirrored starts. */
   private readonly startedCalls = new Map<string, CallTrack>();
   /**
    * The current run of identical emitted messages still awaiting their mirror from the other
@@ -354,6 +356,18 @@ export class CodexSessionParser {
 
   get currentContext(): EventContext {
     return cloneContext(this.context);
+  }
+
+  get retainedStateCounts(): {
+    pendingCalls: number;
+    pendingSubagents: number;
+    startedCalls: number;
+  } {
+    return {
+      pendingCalls: this.pendingCalls.size,
+      pendingSubagents: this.pendingSubagents.size,
+      startedCalls: this.startedCalls.size,
+    };
   }
 
   /**
@@ -382,21 +396,40 @@ export class CodexSessionParser {
       : { context: base, explicitDir: false };
   }
 
-  private markCallStarted(callId: string, track: CallTrack): void {
+  private recordCompletedCall(callId: string, track: CallTrack): void {
     this.startedCalls.delete(callId);
     if (this.startedCalls.size >= MAX_TRACKED_CALL_IDS) {
-      // Prefer evicting a completed call; a pending call keeps its own track regardless.
-      let victim: string | undefined;
-      for (const key of this.startedCalls.keys()) {
-        victim ??= key;
-        if (!this.pendingCalls.has(key)) {
-          victim = key;
-          break;
-        }
+      const oldest = this.startedCalls.keys().next().value;
+      if (oldest !== undefined) {
+        this.startedCalls.delete(oldest);
       }
-      if (victim !== undefined) this.startedCalls.delete(victim);
     }
     this.startedCalls.set(callId, track);
+  }
+
+  private setPendingCall(callId: string, call: PendingCall): void {
+    this.pendingCalls.delete(callId);
+    if (this.pendingCalls.size >= MAX_PENDING_CALLS) {
+      const oldest = this.pendingCalls.keys().next().value;
+      if (oldest !== undefined) {
+        this.pendingCalls.delete(oldest);
+      }
+    }
+    this.pendingCalls.set(callId, call);
+  }
+
+  private setPendingSubagent(
+    callId: string,
+    subagent: { title: string; parentEventId: string; context: EventContext; preShare?: boolean },
+  ): void {
+    this.pendingSubagents.delete(callId);
+    if (this.pendingSubagents.size >= MAX_PENDING_SUBAGENTS) {
+      const oldest = this.pendingSubagents.keys().next().value;
+      if (oldest !== undefined) {
+        this.pendingSubagents.delete(oldest);
+      }
+    }
+    this.pendingSubagents.set(callId, subagent);
   }
 
   /**
@@ -482,7 +515,14 @@ export class CodexSessionParser {
         : `${name} call`;
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
-      this.pendingCalls.set(callId, { name, command, filePath: absFile, summary, context: { ...context }, track });
+      this.setPendingCall(callId, {
+        name,
+        command,
+        filePath: absFile,
+        summary,
+        context: { ...context },
+        track,
+      });
     } else if (pending) {
       if (command && !pending.command && !pending.preShare) {
         pending.command = command;
@@ -494,8 +534,9 @@ export class CodexSessionParser {
           pending.filePath = absFile;
         }
       }
+    } else {
+      this.recordCompletedCall(callId, track);
     }
-    this.markCallStarted(callId, track);
     // The emitted start carries only its own directory and file (O(1)); the completion carries the
     // call's full observed set, built once from the track.
     const eventContext = cloneContext(context);
@@ -518,6 +559,7 @@ export class CodexSessionParser {
     const call = this.pendingCalls.get(callId);
     if (!call) return [];
     this.pendingCalls.delete(callId);
+    this.recordCompletedCall(callId, call.track);
     const context = cloneContext(call.context);
     const { track } = call;
     // The completion is attributed to the first explicit directory any start named (else the first
@@ -685,7 +727,7 @@ export class CodexSessionParser {
             (typeof args?.role === "string" && args.role) ||
             (typeof args?.title === "string" && args.title) ||
             "Codex subagent";
-          this.pendingSubagents.set(callId, { title, parentEventId: id, context });
+          this.setPendingSubagent(callId, { title, parentEventId: id, context });
           return [
             {
               id: `${id}:substart`,

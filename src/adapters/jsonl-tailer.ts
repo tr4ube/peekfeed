@@ -35,7 +35,8 @@ export const DEFAULT_MAX_HISTORY_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_HISTORY_LINES = 200_000;
 export const DEFAULT_MAX_HISTORY_EVENTS = 50_000;
 export const DEFAULT_MAX_PREFIX_VERIFY_BYTES = 8 * 1024 * 1024;
-export const DEFAULT_MAX_TOTAL_PREFIX_VERIFY_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_PREFIX_VERIFY_BYTES_PER_WINDOW = 32 * 1024 * 1024;
+export const DEFAULT_PREFIX_VERIFY_WINDOW_MS = 1_000;
 export const DEFAULT_ANCHOR_VERIFY_BYTES = 64 * 1024;
 
 export interface ReadPinnedJsonlOptions {
@@ -1030,10 +1031,18 @@ export interface JsonlTailerOptions {
    */
   maxPrefixVerifyBytes?: number;
   /**
-   * Maximum cumulative bytes read across all prefix continuity verification passes before
-   * failing closed with SourceLostError (default: DEFAULT_MAX_TOTAL_PREFIX_VERIFY_BYTES = 64 MiB).
+   * Maximum prefix continuity verification bytes allowed within each sliding time window
+   * (`prefixVerifyWindowMs`) before deferring delivery of newly appended bytes until the window
+   * refills (default: DEFAULT_MAX_PREFIX_VERIFY_BYTES_PER_WINDOW = 32 MiB).
+   * Throttling never drops or skips verification and never emits unverified bytes; actual digest
+   * mismatches, shrink, or replacement still fail closed with SourceLostError.
    */
-  maxTotalPrefixVerifyBytes?: number;
+  maxPrefixVerifyBytesPerWindow?: number;
+  /**
+   * Sliding time window duration in milliseconds for `maxPrefixVerifyBytesPerWindow`
+   * (default: DEFAULT_PREFIX_VERIFY_WINDOW_MS = 1000 ms). Set to 0 to disable window throttling.
+   */
+  prefixVerifyWindowMs?: number;
   /** Stop with SourceLostError if file shrinks below current offset (default: true). */
   failOnShrink?: boolean;
 }
@@ -1066,7 +1075,8 @@ export class JsonlFileTailer {
   private readonly continuityMode: "full" | "anchor";
   private readonly anchorVerifyBytes: number;
   private readonly maxPrefixVerifyBytes: number;
-  private readonly maxTotalPrefixVerifyBytes: number;
+  private readonly maxPrefixVerifyBytesPerWindow: number;
+  private readonly prefixVerifyWindowMs: number;
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private offset = 0;
@@ -1074,6 +1084,8 @@ export class JsonlFileTailer {
   private currentLineStartOffset = 0;
   private consumedPrefixHash?: Hash;
   private totalPrefixVerifiedBytes = 0;
+  private readonly verifyWindowEntries: Array<{ atMs: number; bytes: number }> = [];
+  private verifyWindowBytes = 0;
   private lastStatMtimeNs?: bigint;
   private lastStatCtimeNs?: bigint;
   private pendingChunks: Buffer[] = [];
@@ -1112,11 +1124,17 @@ export class JsonlFileTailer {
       throw new SourceLostError("Source file prefix verification byte limit is invalid");
     }
     if (
-      options.maxTotalPrefixVerifyBytes !== undefined &&
-      (!Number.isSafeInteger(options.maxTotalPrefixVerifyBytes) ||
-        options.maxTotalPrefixVerifyBytes < 0)
+      options.maxPrefixVerifyBytesPerWindow !== undefined &&
+      (!Number.isSafeInteger(options.maxPrefixVerifyBytesPerWindow) ||
+        options.maxPrefixVerifyBytesPerWindow < 0)
     ) {
-      throw new SourceLostError("Source file total prefix verification budget is invalid");
+      throw new SourceLostError("Source file prefix verification window budget is invalid");
+    }
+    if (
+      options.prefixVerifyWindowMs !== undefined &&
+      (!Number.isSafeInteger(options.prefixVerifyWindowMs) || options.prefixVerifyWindowMs < 0)
+    ) {
+      throw new SourceLostError("Source file prefix verification window interval is invalid");
     }
     if (
       options.anchorVerifyBytes !== undefined &&
@@ -1125,9 +1143,10 @@ export class JsonlFileTailer {
       throw new SourceLostError("Source file anchor verification byte window is invalid");
     }
     this.maxPrefixVerifyBytes = options.maxPrefixVerifyBytes ?? DEFAULT_MAX_PREFIX_VERIFY_BYTES;
-    this.maxTotalPrefixVerifyBytes =
-      options.maxTotalPrefixVerifyBytes ??
-      Math.max(DEFAULT_MAX_TOTAL_PREFIX_VERIFY_BYTES, this.maxPrefixVerifyBytes);
+    this.maxPrefixVerifyBytesPerWindow =
+      options.maxPrefixVerifyBytesPerWindow ??
+      Math.max(DEFAULT_MAX_PREFIX_VERIFY_BYTES_PER_WINDOW, this.maxPrefixVerifyBytes);
+    this.prefixVerifyWindowMs = options.prefixVerifyWindowMs ?? DEFAULT_PREFIX_VERIFY_WINDOW_MS;
     this.anchorVerifyBytes =
       options.anchorVerifyBytes ?? Math.min(DEFAULT_ANCHOR_VERIFY_BYTES, this.maxPrefixVerifyBytes);
 
@@ -1182,6 +1201,11 @@ export class JsonlFileTailer {
     return this.totalPrefixVerifiedBytes;
   }
 
+  get prefixVerifyWindowByteCount(): number {
+    this.pruneVerifyWindow(performance.now());
+    return this.verifyWindowBytes;
+  }
+
   private releaseManagedFd(handle: ManagedFd): void {
     handle.closeRequested = true;
     if (handle.opsInFlight === 0 && !handle.closed) {
@@ -1194,19 +1218,70 @@ export class JsonlFileTailer {
     }
   }
 
-  private checkPrefixVerifyBudget(byteLength: number): void {
-    if (byteLength <= 0) {
+  private pruneVerifyWindow(nowMs: number): void {
+    if (this.prefixVerifyWindowMs <= 0) {
+      this.verifyWindowEntries.length = 0;
+      this.verifyWindowBytes = 0;
       return;
     }
+    const cutoff = nowMs - this.prefixVerifyWindowMs;
+    while (this.verifyWindowEntries.length > 0 && this.verifyWindowEntries[0]!.atMs <= cutoff) {
+      this.verifyWindowBytes -= this.verifyWindowEntries.shift()!.bytes;
+    }
+    if (this.verifyWindowEntries.length === 0) {
+      this.verifyWindowBytes = 0;
+    }
+  }
+
+  private checkSinglePassPrefixVerifyLimit(byteLength: number): void {
     if (byteLength > this.maxPrefixVerifyBytes) {
       throw new SourceLostError(
         `Source file prefix size (${byteLength} bytes) exceeds prefix continuity verification limit (${this.maxPrefixVerifyBytes} bytes)`,
       );
     }
-    if (this.totalPrefixVerifiedBytes + byteLength > this.maxTotalPrefixVerifyBytes) {
-      throw new SourceLostError(
-        `Prefix continuity verification budget exceeded (${this.totalPrefixVerifiedBytes + byteLength} > ${this.maxTotalPrefixVerifyBytes} bytes)`,
-      );
+  }
+
+  /**
+   * Validates the per-pass prefix size cap (failing closed with SourceLostError if exceeded) and
+   * returns the number of milliseconds to defer before starting another verification pass if the
+   * current sliding-window I/O budget is full (0 means verification may proceed immediately).
+   */
+  private getPrefixVerifyThrottleDelayMs(byteLength: number, nowMs = performance.now()): number {
+    if (byteLength <= 0) {
+      return 0;
+    }
+    this.checkSinglePassPrefixVerifyLimit(byteLength);
+    if (this.prefixVerifyWindowMs <= 0) {
+      return 0;
+    }
+    this.pruneVerifyWindow(nowMs);
+    if (this.verifyWindowBytes === 0) {
+      return 0;
+    }
+    if (this.verifyWindowBytes + byteLength <= this.maxPrefixVerifyBytesPerWindow) {
+      return 0;
+    }
+    let remaining = this.verifyWindowBytes;
+    let waitUntilMs = nowMs + this.prefixVerifyWindowMs;
+    for (const entry of this.verifyWindowEntries) {
+      remaining -= entry.bytes;
+      if (remaining <= 0 || remaining + byteLength <= this.maxPrefixVerifyBytesPerWindow) {
+        waitUntilMs = entry.atMs + this.prefixVerifyWindowMs;
+        break;
+      }
+    }
+    return Math.max(1, Math.ceil(waitUntilMs - nowMs));
+  }
+
+  private recordPrefixVerifiedBytes(bytes: number, nowMs = performance.now()): void {
+    if (bytes <= 0) {
+      return;
+    }
+    this.totalPrefixVerifiedBytes += bytes;
+    if (this.prefixVerifyWindowMs > 0) {
+      this.pruneVerifyWindow(nowMs);
+      this.verifyWindowEntries.push({ atMs: nowMs, bytes });
+      this.verifyWindowBytes += bytes;
     }
   }
 
@@ -1215,10 +1290,14 @@ export class JsonlFileTailer {
     startOffset: number,
     byteLength: number,
     expectedDigest: Buffer,
-  ): void {
-    this.checkPrefixVerifyBudget(byteLength);
+  ): number {
+    const throttleDelayMs = this.getPrefixVerifyThrottleDelayMs(byteLength);
+    if (throttleDelayMs > 0) {
+      return throttleDelayMs;
+    }
     verifyOpenFdRangeSha256(fd, startOffset, byteLength, expectedDigest);
-    this.totalPrefixVerifiedBytes += byteLength;
+    this.recordPrefixVerifiedBytes(byteLength);
+    return 0;
   }
 
   private readChunkAsync(
@@ -1282,49 +1361,59 @@ export class JsonlFileTailer {
     startOffset: number,
     byteLength: number,
     expectedDigest: Buffer,
-  ): Promise<boolean> {
+  ): Promise<{ status: "verified" } | { status: "cancelled" } | { status: "throttled"; retryAfterMs: number }> {
     if (this.stopped || this.runGeneration !== runGen || this.fdHandle !== handle) {
-      return false;
+      return { status: "cancelled" };
     }
-    this.checkPrefixVerifyBudget(byteLength);
+    const throttleDelayMs = this.getPrefixVerifyThrottleDelayMs(byteLength);
+    if (throttleDelayMs > 0) {
+      return { status: "throttled", retryAfterMs: throttleDelayMs };
+    }
     const hash = createHash("sha256");
-    if (byteLength > 0) {
-      const chunkSize = Math.min(DEFAULT_STREAM_CHUNK_BYTES, byteLength);
-      const buf = Buffer.allocUnsafe(chunkSize);
-      let pos = 0;
-      while (pos < byteLength) {
-        if (this.stopped || this.runGeneration !== runGen || this.fdHandle !== handle) {
-          return false;
-        }
-        const toRead = Math.min(chunkSize, byteLength - pos);
-        let n: number;
-        try {
-          n = await this.readChunkAsync(handle, runGen, buf, 0, toRead, startOffset + pos);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
-            continue;
+    let verifiedBytes = 0;
+    try {
+      if (byteLength > 0) {
+        const chunkSize = Math.min(DEFAULT_STREAM_CHUNK_BYTES, byteLength);
+        const buf = Buffer.allocUnsafe(chunkSize);
+        let pos = 0;
+        while (pos < byteLength) {
+          if (this.stopped || this.runGeneration !== runGen || this.fdHandle !== handle) {
+            return { status: "cancelled" };
           }
-          throw err;
+          const toRead = Math.min(chunkSize, byteLength - pos);
+          let n: number;
+          try {
+            n = await this.readChunkAsync(handle, runGen, buf, 0, toRead, startOffset + pos);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "EINTR") {
+              continue;
+            }
+            throw err;
+          }
+          if (n < 0 || this.stopped || this.runGeneration !== runGen || this.fdHandle !== handle) {
+            return { status: "cancelled" };
+          }
+          if (n === 0) {
+            throw new SourceLostError("Source file shrunk during checkpoint verification");
+          }
+          hash.update(buf.subarray(0, n));
+          pos += n;
+          verifiedBytes += n;
         }
-        if (n < 0 || this.stopped || this.runGeneration !== runGen || this.fdHandle !== handle) {
-          return false;
-        }
-        if (n === 0) {
-          throw new SourceLostError("Source file shrunk during checkpoint verification");
-        }
-        hash.update(buf.subarray(0, n));
-        pos += n;
-        this.totalPrefixVerifiedBytes += n;
+      }
+    } finally {
+      if (verifiedBytes > 0) {
+        this.recordPrefixVerifiedBytes(verifiedBytes);
       }
     }
     if (this.stopped || this.runGeneration !== runGen || this.fdHandle !== handle) {
-      return false;
+      return { status: "cancelled" };
     }
     const actual = hash.digest();
     if (actual.length !== expectedDigest.length || !timingSafeEqual(actual, expectedDigest)) {
       throw new SourceLostError("Source file checkpoint digest mismatch; file was rewritten in place");
     }
-    return true;
+    return { status: "verified" };
   }
 
   private statPinnedPathOrFail(failLost: (reason: string) => void): BigIntStats | undefined {
@@ -1491,13 +1580,13 @@ export class JsonlFileTailer {
       let prefixHash: Hash | undefined;
       let verifiedStat = fdStat;
       if (this.expectedPrefixDigest !== undefined || this.verifyPrefixContinuity) {
-        this.checkPrefixVerifyBudget(verifyLength);
+        this.checkSinglePassPrefixVerifyLimit(verifyLength);
         if (this.expectedPrefixDigest !== undefined) {
           prefixHash = verifyOpenFdRangeSha256(fd, 0, startOffset, this.expectedPrefixDigest);
         } else {
           prefixHash = hashOpenFdRangeSha256(fd, verifyStartOffset, verifyLength);
         }
-        this.totalPrefixVerifiedBytes += verifyLength;
+        this.recordPrefixVerifiedBytes(verifyLength);
         if (this.expectedPrefixDigest !== undefined || startOffset > 0) {
           const postFdStat = fstatSync(fd, { bigint: true });
           const postSize = parseExactStatSize(postFdStat.size);
@@ -1564,10 +1653,13 @@ export class JsonlFileTailer {
     this.stopped = false;
     this.running = true;
     let initialDrain = true;
+    let initialDeferredDelayMs: number | undefined;
     let startupError: Error | undefined;
     let drainInFlight = false;
     let drainPending = false;
     let drainImmediate: ReturnType<typeof setImmediate> | undefined;
+    let deferredDrainTimer: ReturnType<typeof setTimeout> | undefined;
+    let deferredDrainDeadlineMs: number | undefined;
 
     this.cancelActiveRun = () => {
       drainPending = false;
@@ -1575,9 +1667,42 @@ export class JsonlFileTailer {
         clearImmediate(drainImmediate);
         drainImmediate = undefined;
       }
+      if (deferredDrainTimer) {
+        clearTimeout(deferredDrainTimer);
+        deferredDrainTimer = undefined;
+      }
+      deferredDrainDeadlineMs = undefined;
     };
 
     const isCurrentRun = () => !this.stopped && this.runGeneration === runGen;
+
+    const scheduleDeferredDrain = (delayMs: number) => {
+      if (!isCurrentRun()) {
+        return;
+      }
+      const clampedDelay = Math.max(1, Math.ceil(delayMs));
+      const nextDeadline = performance.now() + clampedDelay;
+      if (
+        deferredDrainTimer !== undefined &&
+        deferredDrainDeadlineMs !== undefined &&
+        deferredDrainDeadlineMs <= nextDeadline
+      ) {
+        return;
+      }
+      if (deferredDrainTimer !== undefined) {
+        clearTimeout(deferredDrainTimer);
+      }
+      deferredDrainDeadlineMs = nextDeadline;
+      deferredDrainTimer = setTimeout(() => {
+        deferredDrainTimer = undefined;
+        deferredDrainDeadlineMs = undefined;
+        if (!isCurrentRun()) {
+          return;
+        }
+        scheduleLiveDrain();
+      }, clampedDelay);
+      deferredDrainTimer.unref?.();
+    };
 
     const reportError = (err: Error) => {
       if (initialDrain) {
@@ -1666,12 +1791,16 @@ export class JsonlFileTailer {
             this.consumedPrefixHash !== undefined &&
             (fdStat.mtimeNs !== this.lastStatMtimeNs || fdStat.ctimeNs !== this.lastStatCtimeNs)
           ) {
-            this.verifyPrefixSync(
+            const throttleDelayMs = this.verifyPrefixSync(
               fd,
               this.verifyStartOffset,
               verifyLen,
               this.consumedPrefixHash.copy().digest(),
             );
+            if (throttleDelayMs > 0) {
+              initialDeferredDelayMs = throttleDelayMs;
+              return;
+            }
             this.lastStatMtimeNs = fdStat.mtimeNs;
             this.lastStatCtimeNs = fdStat.ctimeNs;
           }
@@ -1684,12 +1813,16 @@ export class JsonlFileTailer {
           initialVerifyLen > 0 &&
           this.consumedPrefixHash !== undefined
         ) {
-          this.verifyPrefixSync(
+          const throttleDelayMs = this.verifyPrefixSync(
             fd,
             this.verifyStartOffset,
             initialVerifyLen,
             this.consumedPrefixHash.copy().digest(),
           );
+          if (throttleDelayMs > 0) {
+            initialDeferredDelayMs = throttleDelayMs;
+            return;
+          }
         }
 
         let observedMtimeNs = fdStat.mtimeNs;
@@ -1739,12 +1872,16 @@ export class JsonlFileTailer {
             this.consumedPrefixHash !== undefined &&
             (postFdStat.mtimeNs !== observedMtimeNs || postFdStat.ctimeNs !== observedCtimeNs)
           ) {
-            this.verifyPrefixSync(
+            const throttleDelayMs = this.verifyPrefixSync(
               fd,
               this.verifyStartOffset,
               chunkVerifyLen,
               this.consumedPrefixHash.copy().digest(),
             );
+            if (throttleDelayMs > 0) {
+              initialDeferredDelayMs = throttleDelayMs;
+              return;
+            }
           }
           observedMtimeNs = postFdStat.mtimeNs;
           observedCtimeNs = postFdStat.ctimeNs;
@@ -1842,14 +1979,19 @@ export class JsonlFileTailer {
             (fdStat.mtimeNs !== this.lastStatMtimeNs || fdStat.ctimeNs !== this.lastStatCtimeNs)
           ) {
             const verifyOffset = this.offset;
-            const ok = await this.verifyPrefixAsync(
+            const verifyResult = await this.verifyPrefixAsync(
               handle,
               runGen,
               this.verifyStartOffset,
               verifyLen,
               this.consumedPrefixHash.copy().digest(),
             );
-            if (!ok || !isCurrentRun() || this.fdHandle !== handle) {
+            if (verifyResult.status === "throttled") {
+              drainPending = false;
+              scheduleDeferredDrain(verifyResult.retryAfterMs);
+              return;
+            }
+            if (verifyResult.status !== "verified" || !isCurrentRun() || this.fdHandle !== handle) {
               return;
             }
             const postVerifyFdStat = fstatSync(fd, { bigint: true });
@@ -1888,14 +2030,19 @@ export class JsonlFileTailer {
           initialVerifyLen > 0 &&
           this.consumedPrefixHash !== undefined
         ) {
-          const ok = await this.verifyPrefixAsync(
+          const verifyResult = await this.verifyPrefixAsync(
             handle,
             runGen,
             this.verifyStartOffset,
             initialVerifyLen,
             this.consumedPrefixHash.copy().digest(),
           );
-          if (!ok || !isCurrentRun() || this.fdHandle !== handle) {
+          if (verifyResult.status === "throttled") {
+            drainPending = false;
+            scheduleDeferredDrain(verifyResult.retryAfterMs);
+            return;
+          }
+          if (verifyResult.status !== "verified" || !isCurrentRun() || this.fdHandle !== handle) {
             return;
           }
           const postVerifyFdStat = fstatSync(fd, { bigint: true });
@@ -1972,14 +2119,19 @@ export class JsonlFileTailer {
             let verifyMtimeNs = postFdStat.mtimeNs;
             let verifyCtimeNs = postFdStat.ctimeNs;
             while (true) {
-              const ok = await this.verifyPrefixAsync(
+              const verifyResult = await this.verifyPrefixAsync(
                 handle,
                 runGen,
                 this.verifyStartOffset,
                 chunkVerifyLen,
                 this.consumedPrefixHash.copy().digest(),
               );
-              if (!ok || !isCurrentRun() || this.fdHandle !== handle) {
+              if (verifyResult.status === "throttled") {
+                drainPending = false;
+                scheduleDeferredDrain(verifyResult.retryAfterMs);
+                return;
+              }
+              if (verifyResult.status !== "verified" || !isCurrentRun() || this.fdHandle !== handle) {
                 return;
               }
               const recheckFdStat = fstatSync(fd, { bigint: true });
@@ -2107,6 +2259,10 @@ export class JsonlFileTailer {
         scheduleLiveDrain();
       }, this.pollIntervalMs);
       this.timer.unref?.();
+
+      if (initialDeferredDelayMs !== undefined) {
+        scheduleDeferredDrain(initialDeferredDelayMs);
+      }
     }
 
     return () => {
