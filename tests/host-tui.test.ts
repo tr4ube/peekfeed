@@ -255,7 +255,7 @@ describe("CLI bind announcement sanitization", () => {
     const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
     const workspaceDir = mkdtempSync(join(tmpdir(), "pf-bind-ansi-"));
     const peekfeedDir = join(workspaceDir, ".peekfeed");
-    mkdirSync(peekfeedDir, { recursive: true });
+    mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
 
     const proc = Bun.spawn(
       [

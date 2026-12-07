@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -25,21 +24,17 @@ import { parsePortFlag } from "../src/cli.ts";
 import type { ProjectedStreamEvent, SubagentTrack } from "../src/core/model.ts";
 import { MAX_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
 import {
-  classifyPosixNsswitch,
   getCurrentLockProcessIdentity,
   HOST_META_LOCK_FILE,
-  isSingleMemberUserPrivateGroupFromDb,
-  isStrictlyLocalPosixNsswitch,
   parseAndHashDarwinPlatformUuid,
   parseAndHashLinuxMachineId,
-  parseGetfaclExtendedAclStatus,
+  parseDarwinLsExtendedAclStatus,
   parseNonZeroUuid,
   parseProcStatStartTicks,
   publishHostMetadata,
   publishHostMetadataAsync,
   type HostMetadata,
   type LockProcessIdentity,
-  type PosixUserGroupDb,
 } from "../src/server/host-meta.ts";
 import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/launcher.ts";
 
@@ -819,11 +814,35 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     const metaSecond = sampleMeta("dummy-token-newer-share", 43003);
 
     const script = `
+      import { readFileSync } from "node:fs";
       import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
-      const cleanup = publishHostMetadata(${JSON.stringify(metaFirst)}, ${JSON.stringify(dir)}, { lockTimeoutMs: 3000 });
+      let cleanupPhase = false;
+      let cleanupAttempts = 0;
+      const cleanup = publishHostMetadata(${JSON.stringify(metaFirst)}, ${JSON.stringify(dir)}, {
+        lockTimeoutMs: 3000,
+        onBeforeLockPublish: ({ lockPath }) => {
+          if (!cleanupPhase) {
+            return;
+          }
+          try {
+            const current = JSON.parse(readFileSync(lockPath, "utf8"));
+            if (current?.token === "live-holder-token") {
+              cleanupAttempts += 1;
+              if (cleanupAttempts === 2) {
+                // Attempt 2 proves attempt 1 hit EEXIST against parent's live lock, respected it
+                // without unlinking host.lock or host.json, backed off, and retried.
+                process.stdout.write("CLEANUP_RETRYING\\n");
+              }
+            }
+          } catch {
+            // Lock released between attempts.
+          }
+        },
+      });
       process.stdout.write("PUBLISHED\\n");
       const reader = Bun.stdin.stream().getReader();
       await reader.read();
+      cleanupPhase = true;
       cleanup();
       process.stdout.write("CLEANED\\n");
       process.exit(0);
@@ -836,23 +855,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       stdout: "pipe",
       stderr: "pipe",
     });
-
-    const decoder = new TextDecoder();
-    const stdoutReader = child.stdout.getReader();
-    let stdoutBuf = "";
-    const waitForLine = async (expected: string) => {
-      while (!stdoutBuf.includes(`${expected}\n`)) {
-        const { value, done } = await stdoutReader.read();
-        if (done) {
-          const stderrText = await new Response(child.stderr).text();
-          throw new Error(`Child exited before ${expected}. stdout=${stdoutBuf} stderr=${stderrText}`);
-        }
-        stdoutBuf += decoder.decode(value, { stream: true });
-      }
-    };
+    const childMonitor = createStdoutLineMonitor(child.stdout, child.stderr);
 
     try {
-      await waitForLine("PUBLISHED");
+      await childMonitor.waitForLine("PUBLISHED");
       expect(existsSync(hostMetaPath)).toBe(true);
       expect(existsSync(lockPath)).toBe(false);
 
@@ -867,8 +873,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       child.stdin.write("GO\n");
       await child.stdin.end();
 
-      // Wait briefly and confirm the exiting share is blocked by the lock and cannot unlink host.json yet.
-      await Bun.sleep(80);
+      // Wait for explicit proof that the exiting share attempted acquisition against the held lock,
+      // respected it without unlinking host.json, backed off, and retried.
+      await childMonitor.waitForLine("CLEANUP_RETRYING");
+      expect(childMonitor.getBuffer()).not.toContain("CLEANED\n");
       expect(existsSync(hostMetaPath)).toBe(true);
       expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaFirst.hostToken);
 
@@ -879,7 +887,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       renameSync(stagedPath, hostMetaPath);
       unlinkSync(lockPath);
 
-      await waitForLine("CLEANED");
+      await childMonitor.waitForLine("CLEANED");
       expect(await child.exited).toBe(0);
 
       // The exiting share must have observed the newer share's inode/token under the lock and left it intact.
@@ -889,36 +897,62 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
       // Verify publishHostMetadata itself also waits on host.lock and publishes once the holder releases it.
       const metaThird = sampleMeta("dummy-token-third-share", 43005);
-      writeFileSync(
-        lockPath,
-        makeSyntheticLockPayload({ pid: process.pid, token: "publish-wait-holder" }),
-        { mode: 0o600 },
-      );
+      const publishWaitLockPayload = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "publish-wait-holder",
+      });
+      writeFileSync(lockPath, publishWaitLockPayload, { mode: 0o600 });
       const publishScript = `
+        import { readFileSync } from "node:fs";
         import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
-        publishHostMetadata(${JSON.stringify(metaThird)}, ${JSON.stringify(dir)}, { lockTimeoutMs: 3000 });
+        let publishContendedAttempts = 0;
+        publishHostMetadata(${JSON.stringify(metaThird)}, ${JSON.stringify(dir)}, {
+          lockTimeoutMs: 3000,
+          onBeforeLockPublish: ({ lockPath }) => {
+            try {
+              const current = JSON.parse(readFileSync(lockPath, "utf8"));
+              if (current?.token === "publish-wait-holder") {
+                publishContendedAttempts += 1;
+                if (publishContendedAttempts === 2) {
+                  // Attempt 2 proves attempt 1 attempted acquisition against the held lock,
+                  // respected it, backed off, and retried without publishing metaThird.
+                  process.stdout.write("PUBLISH_RETRYING\\n");
+                }
+              }
+            } catch {
+              // Lock released between attempts.
+            }
+          },
+        });
+        process.stdout.write("PUBLISH_DONE\\n");
         process.exit(0);
       `;
       const publishChild = Bun.spawn([process.execPath, "-e", publishScript], {
         cwd: dir,
         env: {},
-        stdout: "ignore",
+        stdout: "pipe",
         stderr: "pipe",
       });
+      const publishMonitor = createStdoutLineMonitor(publishChild.stdout, publishChild.stderr);
       try {
-        await Bun.sleep(60);
+        await publishMonitor.waitForLine("PUBLISH_RETRYING");
         // While lock is held, host.json must still hold metaSecond (publication is serialized behind host.lock).
+        expect(publishMonitor.getBuffer()).not.toContain("PUBLISH_DONE\n");
         expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaSecond.hostToken);
+        expect(readFileSync(lockPath, "utf8")).toBe(publishWaitLockPayload);
         unlinkSync(lockPath);
+        await publishMonitor.waitForLine("PUBLISH_DONE");
         expect(await publishChild.exited).toBe(0);
+        expect(await new Response(publishChild.stderr).text()).toBe("");
         expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaThird.hostToken);
         expect(existsSync(lockPath)).toBe(false);
       } finally {
+        await publishMonitor.close();
         publishChild.kill();
         await publishChild.exited;
       }
     } finally {
-      stdoutReader.releaseLock();
+      await childMonitor.close();
       child.kill();
       await child.exited;
       rmSync(dir, { recursive: true, force: true });
@@ -1097,23 +1131,59 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
       const metaB = sampleMeta("dummy-token-contender-b", 44003);
       const contenderScript = `
+        import { readFileSync } from "node:fs";
         import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
-        publishHostMetadata(${JSON.stringify(metaB)}, ${JSON.stringify(dir)}, { lockTimeoutMs: 3000 });
+        let reclaimContentionAttempts = 0;
+        let freshLockContentionAttempts = 0;
+        publishHostMetadata(${JSON.stringify(metaB)}, ${JSON.stringify(dir)}, {
+          lockTimeoutMs: 3000,
+          onBeforeStaleReclaim: ({ dev, ino }) => {
+            if (dev === ${contendedStaleStat.dev} && ino === ${contendedStaleStat.ino}) {
+              reclaimContentionAttempts += 1;
+              if (reclaimContentionAttempts === 2) {
+                // Attempt 2 proves Reclaimer B attempted to acquire the per-inode reclaim lock,
+                // respected Reclaimer A's live reclaim lock without unlinking stale host.lock,
+                // backed off, and retried.
+                process.stdout.write("CONTENDED_ON_RECLAIM_LOCK\\n");
+              }
+            }
+          },
+          onBeforeLockPublish: ({ lockPath }) => {
+            try {
+              const current = JSON.parse(readFileSync(lockPath, "utf8"));
+              if (current?.token === "reclaimer-a-fresh-lock") {
+                freshLockContentionAttempts += 1;
+                if (freshLockContentionAttempts === 2) {
+                  // Attempt 2 proves Reclaimer B attempted acquisition against Reclaimer A's fresh
+                  // live lock, respected it without unlinking, backed off, and retried.
+                  process.stdout.write("CONTENDED_ON_FRESH_LOCK\\n");
+                }
+              }
+            } catch {
+              // Lock transitioned between attempts.
+            }
+          },
+        });
+        process.stdout.write("CONTENDER_DONE\\n");
         process.exit(0);
       `;
       const contenderProc = Bun.spawn([process.execPath, "-e", contenderScript], {
         cwd: dir,
         env: {},
-        stdout: "ignore",
+        stdout: "pipe",
         stderr: "pipe",
       });
+      const contenderMonitor = createStdoutLineMonitor(contenderProc.stdout, contenderProc.stderr);
       try {
-        // While Reclaimer A holds host.lock.reclaim.<dev>.<ino>, Reclaimer B must NOT unlink stale host.lock.
-        await Bun.sleep(80);
+        // Wait for deterministic proof that Reclaimer B contended against Reclaimer A's live
+        // per-inode reclaim lock and retried without unlinking stale host.lock.
+        await contenderMonitor.waitForLine("CONTENDED_ON_RECLAIM_LOCK");
+        expect(contenderMonitor.getBuffer()).not.toContain("CONTENDER_DONE\n");
         expect(existsSync(lockPath)).toBe(true);
         const stillStaleStat = lstatSync(lockPath);
         expect(stillStaleStat.dev).toBe(contendedStaleStat.dev);
         expect(stillStaleStat.ino).toBe(contendedStaleStat.ino);
+        expect(existsSync(reclaimLockPath)).toBe(true);
         expect(existsSync(hostMetaPath)).toBe(false);
 
         // Reclaimer A unlinks the stale inode, acquires a fresh live lock, and releases the reclaim lock.
@@ -1126,8 +1196,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         const freshWinnerStat = lstatSync(lockPath);
         unlinkSync(reclaimLockPath);
 
-        // Reclaimer B must NOT unlink Reclaimer A's fresh live host.lock while A is in its critical section.
-        await Bun.sleep(80);
+        // Wait for deterministic proof that Reclaimer B contended against Reclaimer A's fresh live
+        // host.lock and retried without unlinking it while A holds its critical section.
+        await contenderMonitor.waitForLine("CONTENDED_ON_FRESH_LOCK");
+        expect(contenderMonitor.getBuffer()).not.toContain("CONTENDER_DONE\n");
         expect(existsSync(lockPath)).toBe(true);
         const preservedWinnerStat = lstatSync(lockPath);
         expect(preservedWinnerStat.dev).toBe(freshWinnerStat.dev);
@@ -1137,12 +1209,14 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
         // Reclaimer A finishes and releases its live lock; Reclaimer B now acquires and publishes cleanly.
         unlinkSync(lockPath);
+        await contenderMonitor.waitForLine("CONTENDER_DONE");
         const contenderStderr = await new Response(contenderProc.stderr).text();
         expect(await contenderProc.exited).toBe(0);
         expect(contenderStderr).toBe("");
         expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaB.hostToken);
         expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
       } finally {
+        await contenderMonitor.close();
         contenderProc.kill();
         await contenderProc.exited;
       }
@@ -2188,6 +2262,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         publishHostMetadata(sampleMeta("dummy-token-mac-hostname-only", 45214), dir, {
           lockTimeoutMs: 70,
           platformOverride: "darwin",
+          checkDirectoryExtendedAcl: () => "none",
           getLockProcessIdentity: () => macHostnameOnlyCurrent,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
@@ -2250,6 +2325,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         publishHostMetadata(sampleMeta("dummy-token-mac-b-blocked", 45216), dir, {
           lockTimeoutMs: 70,
           platformOverride: "darwin",
+          checkDirectoryExtendedAcl: () => "none",
           getLockProcessIdentity: () => macACurrent,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
@@ -2275,6 +2351,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         {
           lockTimeoutMs: 200,
           platformOverride: "darwin",
+          checkDirectoryExtendedAcl: () => "none",
           getLockProcessIdentity: () => macACurrent,
         },
       );
@@ -2304,6 +2381,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         {
           lockTimeoutMs: 200,
           platformOverride: "darwin",
+          checkDirectoryExtendedAcl: () => "none",
           getLockProcessIdentity: () => macACurrent,
         },
       );
@@ -2338,6 +2416,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         publishHostMetadata(sampleMeta("dummy-token-mac-boot-only-diff", 45219), dir, {
           lockTimeoutMs: 70,
           platformOverride: "darwin",
+          checkDirectoryExtendedAcl: () => "none",
           getLockProcessIdentity: () => macBootOnlyCurrent,
         }),
       ).toThrow(/Timed out waiting for host metadata lock/);
@@ -2361,6 +2440,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         {
           lockTimeoutMs: 200,
           platformOverride: "darwin",
+          checkDirectoryExtendedAcl: () => "none",
           getLockProcessIdentity: () => macBootOnlyCurrent,
         },
       );
@@ -2369,238 +2449,164 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       );
       cleanupMacBootOnly();
       expect(existsSync(hostMetaPath)).toBe(false);
+
+      // 10. Malformed stored bootId MUST NEVER be treated as evidence of a reboot (even with
+      // matching hostname and machineId) and must leave a live-PID lockfile completely intact.
+      for (const badBootId of [
+        "invalid",
+        "00000000-0000-0000-0000-000000000000",
+        "not-a-uuid",
+        ` ${syntheticBoot1} `,
+      ]) {
+        const malformedBootLiveLock = makeSyntheticLockPayload({
+          pid: process.pid,
+          token: `live-malformed-boot-${badBootId.trim()}`,
+          hostname: "synthetic-shared-host",
+          machineId: syntheticMachineA,
+          bootId: badBootId,
+          pidNamespace: "pid:[4026531836]",
+          processStartTicks: undefined,
+          createdAt: Date.now() - 10_000,
+        });
+        writeFileSync(lockPath, malformedBootLiveLock, { mode: 0o600 });
+        expect(() =>
+          publishHostMetadata(sampleMeta("dummy-token-malformed-boot-live", 45221), dir, {
+            lockTimeoutMs: 70,
+            platformOverride: "linux",
+            getLockProcessIdentity: () => currentMachineA,
+          }),
+        ).toThrow(/Timed out waiting for host metadata lock/);
+        expect(readFileSync(lockPath, "utf8")).toBe(malformedBootLiveLock);
+        expect(existsSync(hostMetaPath)).toBe(false);
+        unlinkSync(lockPath);
+
+        // Even with a dead PID, a malformed bootId is treated as an unverified lock payload (fail closed).
+        const malformedBootDeadLock = makeSyntheticLockPayload({
+          pid: deadPid,
+          token: `dead-malformed-boot-${badBootId.trim()}`,
+          hostname: "synthetic-shared-host",
+          machineId: syntheticMachineA,
+          bootId: badBootId,
+          pidNamespace: "pid:[4026531836]",
+          processStartTicks: undefined,
+          createdAt: Date.now() - 10_000,
+        });
+        writeFileSync(lockPath, malformedBootDeadLock, { mode: 0o600 });
+        expect(() =>
+          publishHostMetadata(sampleMeta("dummy-token-malformed-boot-dead", 45222), dir, {
+            lockTimeoutMs: 70,
+            platformOverride: "linux",
+            getLockProcessIdentity: () => currentMachineA,
+          }),
+        ).toThrow(/Timed out waiting for host metadata lock/);
+        expect(readFileSync(lockPath, "utf8")).toBe(malformedBootDeadLock);
+        expect(existsSync(hostMetaPath)).toBe(false);
+        unlinkSync(lockPath);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("enforces POSIX ancestor ownership, permission, UPG verification, and non-symlink checks unconditionally", () => {
-    const localOnlyNsswitch = "passwd: files\ngroup: files\nshadow: files\n";
-
-    // Unit tests for /etc/nsswitch.conf classification (files-only, files+systemd, unsupported).
-    expect(isStrictlyLocalPosixNsswitch(localOnlyNsswitch)).toBe(true);
-    expect(classifyPosixNsswitch(localOnlyNsswitch)).toBe("files_only");
+  test("enforces strict POSIX directory modes (0700 .peekfeed, no group-writable dirs) and Darwin extended ACL validation unconditionally", () => {
+    // Unit tests for macOS `/bin/ls -ldeq --` extended ACL parser.
     expect(
-      isStrictlyLocalPosixNsswitch(
-        "# Local only\npasswd: files # inline comment\ngroup: files\ninitgroups: files\n",
+      parseDarwinLsExtendedAclStatus(
+        "drwxr-xr-x  5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n",
       ),
-    ).toBe(true);
-    expect(classifyPosixNsswitch("passwd: files systemd\ngroup: files systemd\n")).toBe(
-      "files_and_systemd",
-    );
+    ).toBe("none");
     expect(
-      classifyPosixNsswitch("passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n"),
-    ).toBe("files_and_systemd");
-    expect(isStrictlyLocalPosixNsswitch("passwd: files systemd\ngroup: files systemd\n")).toBe(
-      false,
-    );
-    expect(classifyPosixNsswitch("passwd: files sss\ngroup: files\n")).toBe("unsupported");
-    expect(classifyPosixNsswitch("passwd: sss files systemd\ngroup: sss files systemd\n")).toBe(
-      "unsupported",
-    );
-    expect(classifyPosixNsswitch("passwd: files\ngroup: files ldap\n")).toBe("unsupported");
-    expect(classifyPosixNsswitch("passwd: compat\ngroup: compat\n")).toBe("unsupported");
-    expect(
-      classifyPosixNsswitch("passwd: files\ngroup: files\ninitgroups: files sss\n"),
-    ).toBe("unsupported");
-    expect(
-      classifyPosixNsswitch("passwd: files\ngroup: files\npasswd_compat: nis\n"),
-    ).toBe("unsupported");
-    expect(
-      classifyPosixNsswitch("passwd: files [SUCCESS=return]\ngroup: files\n"),
-    ).toBe("unsupported");
-    expect(classifyPosixNsswitch("passwd: files\n")).toBe("unsupported");
-    expect(classifyPosixNsswitch("passwd: files\npasswd: files\ngroup: files\n")).toBe(
-      "unsupported",
-    );
-    expect(classifyPosixNsswitch("passwd: files \\\n  sss\ngroup: files\n")).toBe("unsupported");
-
-    // Unit tests for getfacl extended POSIX ACL parser.
-    expect(parseGetfaclExtendedAclStatus("user::rwx\ngroup::rwx\nother::r-x\n")).toBe("none");
-    expect(
-      parseGetfaclExtendedAclStatus("user::rwx\nuser:1001:rwx\ngroup::rwx\nmask::rwx\nother::r-x\n"),
-    ).toBe("present");
-    expect(
-      parseGetfaclExtendedAclStatus(
-        "user::rwx\nuser:1001:rwx\t\t#effective:r-x\ngroup::rwx\t\t#effective:r-x\nmask::r-x\nother::r-x\n",
+      parseDarwinLsExtendedAclStatus(
+        "drwxr-xr-x@ 5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n",
       ),
-    ).toBe("present");
-    expect(
-      parseGetfaclExtendedAclStatus("user::rwx\ngroup::rwx\ngroup:2000:rwx\nmask::rwx\nother::r-x\n"),
-    ).toBe("present");
-    expect(
-      parseGetfaclExtendedAclStatus("user::rwx\ngroup::rwx\nmask::rwx\nother::r-x\n"),
-    ).toBe("present");
-    expect(
-      parseGetfaclExtendedAclStatus(
-        "user::rwx\ngroup::rwx\nother::r-x\ndefault:user::rwx\ndefault:group::rwx\ndefault:other::r-x\n",
-      ),
-    ).toBe("present");
-    expect(parseGetfaclExtendedAclStatus("")).toBe("unknown");
-    expect(parseGetfaclExtendedAclStatus("# file: /tmp/foo\nuser::rwx\ngroup::rwx\nother::r-x\n")).toBe(
-      "unknown",
+    ).toBe("none");
+    // Standard macOS home-directory `deny delete` ACE is benign on both ancestors and .peekfeed.
+    const denyDeleteAcl =
+      "drwxr-xr-x+ 5 alice  staff  160 Dec  7 16:00 /Users/alice\n" +
+      " 0: group:everyone deny delete\n";
+    expect(parseDarwinLsExtendedAclStatus(denyDeleteAcl, { isTargetDir: false })).toBe("none");
+    expect(parseDarwinLsExtendedAclStatus(denyDeleteAcl, { isTargetDir: true })).toBe("none");
+
+    // Benign read-only extended ACL passes on a 0755 ancestor, but is rejected on 0700 .peekfeed.
+    const readOnlyAcl =
+      "drwxr-xr-x+ 5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n" +
+      " 0: user:bob allow list,search,readattr,readextattr,readsecurity\n";
+    expect(parseDarwinLsExtendedAclStatus(readOnlyAcl, { isTargetDir: false })).toBe("none");
+    expect(parseDarwinLsExtendedAclStatus(readOnlyAcl, { isTargetDir: true })).toBe("present");
+
+    // Every Darwin write/delete/modify/security/ownership/unknown permission must be rejected!
+    for (const unsafePerm of [
+      "add_file",
+      "delete_child",
+      "add_subdirectory",
+      "delete",
+      "write",
+      "append",
+      "writeattr",
+      "writeextattr",
+      "writesecurity",
+      "chown",
+      "list,add_file,search",
+      "list,delete_child,file_inherit",
+      "future_unknown_perm",
+    ]) {
+      const writableAcl =
+        "drwxr-xr-x+ 5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n" +
+        ` 0: user:bob allow ${unsafePerm}\n`;
+      expect(parseDarwinLsExtendedAclStatus(writableAcl, { isTargetDir: false })).toBe("present");
+
+      const inheritedWritableAcl =
+        "drwxr-xr-x+ 5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n" +
+        ` 0: group:staff inherited allow ${unsafePerm}\n`;
+      expect(parseDarwinLsExtendedAclStatus(inheritedWritableAcl, { isTargetDir: false })).toBe(
+        "present",
+      );
+    }
+
+    // In BSD/macOS ls -le, `@` (extended attributes) masks `+` on line 0, while ACE lines still print.
+    const xattrMaskedWritableAcl =
+      "drwxr-xr-x@ 5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n" +
+      " 0: user:bob allow add_file,delete_child\n";
+    expect(parseDarwinLsExtendedAclStatus(xattrMaskedWritableAcl, { isTargetDir: false })).toBe(
+      "present",
     );
-    expect(parseGetfaclExtendedAclStatus("unexpected garbage output\n")).toBe("unknown");
 
-    // Unit tests for POSIX single-member User Private Group verification.
+    // Fail closed ("unknown") on empty, truncated (+ with no ACE lines), unexpected extra lines,
+    // non-directory mode, or malformed ACE lines.
+    expect(parseDarwinLsExtendedAclStatus("")).toBe("unknown");
     expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "root:x:0:\nalice:x:1000:\n",
-        nsswitchConf: localOnlyNsswitch,
-      }),
-    ).toBe(true);
+      parseDarwinLsExtendedAclStatus(
+        "drwxr-xr-x+ 5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n",
+      ),
+    ).toBe("unknown");
     expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "alice:x:1000:alice\n",
-        nsswitchConf: localOnlyNsswitch,
-      }),
-    ).toBe(true);
-    // Reject missing/non-local nsswitch.conf (SSSD / LDAP / omitted) fail-closed.
+      parseDarwinLsExtendedAclStatus(
+        "drwxr-xr-x  5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n" +
+          " 0: user:bob allow list\n",
+      ),
+    ).toBe("unknown");
     expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "alice:x:1000:\n",
-      }),
-    ).toBe(false);
+      parseDarwinLsExtendedAclStatus(
+        "lrwxr-xr-x  1 root   wheel  11 Dec  7 16:00 /tmp -> private/tmp\n",
+      ),
+    ).toBe("unknown");
     expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "alice:x:1000:\n",
-        nsswitchConf: "passwd: files sss\ngroup: files sss\n",
-      }),
-    ).toBe(false);
+      parseDarwinLsExtendedAclStatus(
+        "drwxr-xr-x+ 5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n" +
+          " 0: malformed ace line\n",
+      ),
+    ).toBe("unknown");
     expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "alice:x:1000:\n",
-        nsswitchConf: "passwd: files ldap\ngroup: files ldap\n",
-      }),
-    ).toBe(false);
-    // `files systemd` fails closed unless systemdUserdbDynamicOnly is explicitly proven true
-    // AND targetGid is outside reserved (0, 65534) and systemd DynamicUser (61184..65519) ranges.
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "alice:x:1000:\n",
-        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
-      }),
-    ).toBe(false);
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "alice:x:1000:\n",
-        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
-        systemdUserdbDynamicOnly: false,
-      }),
-    ).toBe(false);
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(61200, 61200, {
-        passwd: "dynuser:x:61200:61200::/nonexistent:/usr/sbin/nologin\n",
-        group: "dynuser:x:61200:\n",
-        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
-        systemdUserdbDynamicOnly: true,
-      }),
-    ).toBe(false);
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(65534, 65534, {
-        passwd: "nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n",
-        group: "nogroup:x:65534:\n",
-        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
-        systemdUserdbDynamicOnly: true,
-      }),
-    ).toBe(false);
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "alice:x:1000:\n",
-        nsswitchConf: "passwd: files systemd\ngroup: files systemd\n",
-        systemdUserdbDynamicOnly: true,
-      }),
-    ).toBe(true);
-    // Reject supplementary member in /etc/group.
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
-        group: "alice:x:1000:alice,bob\nbob:x:1001:\n",
-        nsswitchConf: localOnlyNsswitch,
-      }),
-    ).toBe(false);
-    // Reject split /etc/group line adding another member to the same gid.
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
-        group: "alice:x:1000:\nalice-extra:x:1000:bob\n",
-        nsswitchConf: localOnlyNsswitch,
-      }),
-    ).toBe(false);
-    // Reject another UID sharing targetGid as primary group in /etc/passwd.
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1000::/home/bob:/bin/bash\n",
-        group: "alice:x:1000:\n",
-        nsswitchConf: localOnlyNsswitch,
-      }),
-    ).toBe(false);
-    // Reject NIS/compat + lines, missing group entry, missing user entry, and unreadable DB fail-closed.
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n+::::::\n",
-        group: "alice:x:1000:\n",
-        nsswitchConf: localOnlyNsswitch,
-      }),
-    ).toBe(false);
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "alice:x:1000:\n+:::\n",
-        nsswitchConf: localOnlyNsswitch,
-      }),
-    ).toBe(false);
-    expect(
-      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
-        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
-        group: "other:x:1001:\n",
-        nsswitchConf: localOnlyNsswitch,
-      }),
-    ).toBe(false);
-    expect(isSingleMemberUserPrivateGroupFromDb(1000, 1000, null)).toBe(false);
+      parseDarwinLsExtendedAclStatus(
+        "drwxr-xr-x+ 5 alice  staff  160 Dec  7 16:00 /Users/alice/ws\n" +
+          " 0: user:bob allow list,\n",
+      ),
+    ).toBe("unknown");
 
-    if (
-      process.platform === "win32" ||
-      typeof process.getuid !== "function" ||
-      typeof process.getgid !== "function"
-    ) {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
       return;
     }
     const uid = process.getuid();
-    const gid = process.getgid();
-    const singleMemberUpgDb: PosixUserGroupDb = {
-      passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\n`,
-      group: `root:x:0:\nsynthuser:x:${gid}:\n`,
-      nsswitchConf: localOnlyNsswitch,
-    };
-    const sssdUpgDb: PosixUserGroupDb = {
-      passwd: singleMemberUpgDb.passwd,
-      group: singleMemberUpgDb.group,
-      nsswitchConf: "passwd: files sss\ngroup: files sss\n",
-    };
-    const ldapUpgDb: PosixUserGroupDb = {
-      passwd: singleMemberUpgDb.passwd,
-      group: singleMemberUpgDb.group,
-      nsswitchConf: "passwd: files ldap\ngroup: files\n",
-    };
-    const multiMemberGroupDb: PosixUserGroupDb = {
-      passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\npeer:x:${uid + 1}:${gid + 1}::/tmp/peer:/bin/sh\n`,
-      group: `root:x:0:\nsynthuser:x:${gid}:synthuser,peer\n`,
-      nsswitchConf: localOnlyNsswitch,
-    };
-    const sharedPrimaryGidDb: PosixUserGroupDb = {
-      passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\npeer:x:${uid + 1}:${gid}::/tmp/peer:/bin/sh\n`,
-      group: `root:x:0:\nsynthuser:x:${gid}:\n`,
-      nsswitchConf: localOnlyNsswitch,
-    };
 
     // Explicitly construct both a workspace directly under tmpdir() and a private 0700 parent
     // without assuming os.tmpdir() is /tmp or has any particular permission bits.
@@ -2610,261 +2616,219 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     try {
       chmodSync(privateParent, 0o700);
       expect(statSync(privateParent).mode & 0o777).toBe(0o700);
+      const directPeekfeed = resolve(directWs, ".peekfeed");
 
-      // 1. Directly under tmpdir(): world-writable workspace is rejected even with a single-member UPG.
+      // 1. World-writable workspace is strictly rejected.
       chmodSync(directWs, 0o777);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-world-ws", 46001), directWs, {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-        }),
+        publishHostMetadata(sampleMeta("dummy-token-world-ws", 46001), directWs),
       ).toThrow(/world-writable/);
-      expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
+      expect(existsSync(directPeekfeed)).toBe(false);
 
       // 2. Non-root sticky world-writable directory (0o1777 owned by current user) is rejected
       // (sticky bit only exempts root-owned ancestors like /tmp).
       if (uid !== 0) {
         chmodSync(directWs, 0o1777);
         expect(() =>
-          publishHostMetadata(sampleMeta("dummy-token-user-sticky", 46003), directWs, {
-            readPosixUserGroupDb: () => singleMemberUpgDb,
-          }),
+          publishHostMetadata(sampleMeta("dummy-token-user-sticky", 46003), directWs),
         ).toThrow(/world-writable/);
-        expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
+        expect(existsSync(directPeekfeed)).toBe(false);
       }
 
-      // 3. Verified single-member User Private Group (strictly local NSS + no extended ACL)
-      // 0775 workspace & 0775 .peekfeed succeed cleanly.
-      chmodSync(directWs, 0o775);
-      const cleanupUpgWs = publishHostMetadata(sampleMeta("dummy-token-upg-775-ws", 46004), directWs, {
-        readPosixUserGroupDb: () => singleMemberUpgDb,
-        checkDirectoryExtendedAcl: () => "none",
-      });
-      const directPeekfeed = resolve(directWs, ".peekfeed");
-      expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
-        "dummy-token-upg-775-ws",
+      // 3. Group-writable workspaces (0770 and 0775) are strictly rejected on POSIX — even when
+      // owned by the current user and primary group (no UPG database bypass).
+      for (const groupWritableMode of [0o770, 0o775]) {
+        chmodSync(directWs, groupWritableMode);
+        expect(() =>
+          publishHostMetadata(
+            sampleMeta(`dummy-token-group-ws-${groupWritableMode.toString(8)}`, 46004),
+            directWs,
+          ),
+        ).toThrow(/group-writable/);
+        expect(existsSync(directPeekfeed)).toBe(false);
+      }
+
+      // 4. Group-writable (0770 / 0775) AND non-0700 (0755 / 0750 / 0711) .peekfeed directories
+      // under a clean 0755 workspace are strictly rejected (OpenSSH StrictModes 0700 on .peekfeed).
+      chmodSync(directWs, 0o755);
+      mkdirSync(directPeekfeed, { mode: 0o700 });
+      for (const groupWritableMode of [0o770, 0o775]) {
+        chmodSync(directPeekfeed, groupWritableMode);
+        expect(() =>
+          publishHostMetadata(
+            sampleMeta(`dummy-token-group-peekfeed-${groupWritableMode.toString(8)}`, 46005),
+            directWs,
+          ),
+        ).toThrow(/group-writable/);
+        expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+      }
+      for (const nonStrictMode of [0o755, 0o750, 0o711]) {
+        chmodSync(directPeekfeed, nonStrictMode);
+        expect(() =>
+          publishHostMetadata(
+            sampleMeta(`dummy-token-nonstrict-peekfeed-${nonStrictMode.toString(8)}`, 46006),
+            directWs,
+          ),
+        ).toThrow(/strict 0700 permissions/);
+        expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+      }
+
+      // 5. Synthetic macOS (darwin) regression tests: extended ACL checks run INDEPENDENTLY of
+      // the POSIX group-write bit on both 0755 ancestors and 0700 .peekfeed.
+      chmodSync(directWs, 0o755);
+      chmodSync(directPeekfeed, 0o700);
+      const checkedDarwinPaths: Array<{ path: string; isTargetDir: boolean }> = [];
+
+      // 5a. 0755 workspace with a writable macOS extended ACL (`add_file` / `delete_child`) MUST reject!
+      const writableWsLsOutput =
+        `drwxr-xr-x+ 3 alice staff 96 Dec  7 16:00 ${directWs}\n` +
+        " 0: user:bob allow list,add_file,delete_child\n";
+      const cleanPeekfeedLsOutput = `drwx------  2 alice staff 64 Dec  7 16:00 ${directPeekfeed}\n`;
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-darwin-755-writable-acl", 46022), directWs, {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAcl: (p, ctx) => {
+            checkedDarwinPaths.push({ path: p, isTargetDir: Boolean(ctx?.isTargetDir) });
+            if (p === directWs) {
+              return parseDarwinLsExtendedAclStatus(writableWsLsOutput, ctx);
+            }
+            return parseDarwinLsExtendedAclStatus(cleanPeekfeedLsOutput, ctx);
+          },
+        }),
+      ).toThrow(/unsafe extended ACL/);
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+      expect(checkedDarwinPaths.some((entry) => entry.path === directWs && !entry.isTargetDir)).toBe(
+        true,
       );
-      cleanupUpgWs();
+
+      // 5b. 0700 .peekfeed with an extended `allow` ACL MUST reject even when 0755 workspace is clean!
+      const writablePeekfeedLsOutput =
+        `drwx------+ 2 alice staff 64 Dec  7 16:00 ${directPeekfeed}\n` +
+        " 0: user:bob allow add_file,delete_child\n";
+      const cleanWsLsOutput = `drwxr-xr-x  3 alice staff 96 Dec  7 16:00 ${directWs}\n`;
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-darwin-700-peekfeed-acl", 46023), directWs, {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAcl: (p, ctx) => {
+            if (p === directPeekfeed) {
+              return parseDarwinLsExtendedAclStatus(writablePeekfeedLsOutput, ctx);
+            }
+            return parseDarwinLsExtendedAclStatus(cleanWsLsOutput, ctx);
+          },
+        }),
+      ).toThrow(/unsafe extended ACL/);
       expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
 
-      chmodSync(directPeekfeed, 0o775);
-      const cleanupUpgPeekfeed = publishHostMetadata(
-        sampleMeta("dummy-token-upg-775-peekfeed", 46005),
+      // 5c. Failed / unknown Darwin ACL inspection MUST fail closed on 0755/0700!
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-darwin-acl-unknown", 46024), directWs, {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAcl: () => "unknown",
+        }),
+      ).toThrow(/verified absence of unsafe extended ACL/);
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+
+      if (process.platform !== "darwin") {
+        // Without an injected hook on non-Darwin, `/bin/ls -ldeq` fails -> fails closed!
+        expect(() =>
+          publishHostMetadata(sampleMeta("dummy-token-darwin-ls-fail-closed", 46025), directWs, {
+            platformOverride: "darwin",
+          }),
+        ).toThrow(/verified absence of unsafe extended ACL/);
+        expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+      }
+
+      // 5d. Benign read-only ACL or absent ACL (and `group:everyone deny delete`) on 0755 workspace
+      // with clean 0700 .peekfeed PASSES cleanly on darwin!
+      const darwinVerifiedPaths = new Set<string>();
+      const benignReadOnlyWsLsOutput =
+        `drwxr-xr-x+ 3 alice staff 96 Dec  7 16:00 ${directWs}\n` +
+        " 0: group:everyone deny delete\n" +
+        " 1: user:bob allow list,search,readattr,readextattr,readsecurity\n";
+      const cleanupDarwinBenign = publishHostMetadata(
+        sampleMeta("dummy-token-darwin-755-benign-acl", 46026),
         directWs,
         {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-          checkDirectoryExtendedAcl: () => "none",
+          platformOverride: "darwin",
+          checkDirectoryExtendedAcl: (p, ctx) => {
+            darwinVerifiedPaths.add(p);
+            if (p === directWs) {
+              return parseDarwinLsExtendedAclStatus(benignReadOnlyWsLsOutput, ctx);
+            }
+            return parseDarwinLsExtendedAclStatus(cleanPeekfeedLsOutput, ctx);
+          },
+        },
+      );
+      expect(darwinVerifiedPaths.has(directWs)).toBe(true);
+      expect(darwinVerifiedPaths.has(directPeekfeed)).toBe(true);
+      expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
+        "dummy-token-darwin-755-benign-acl",
+      );
+      cleanupDarwinBenign();
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+
+      // Absent ACL on 0755 workspace + absent ACL on 0700 .peekfeed also passes cleanly on darwin.
+      const cleanupDarwinAbsent = publishHostMetadata(
+        sampleMeta("dummy-token-darwin-755-absent-acl", 46027),
+        directWs,
+        {
+          platformOverride: "darwin",
+          checkDirectoryExtendedAcl: (_p, ctx) =>
+            parseDarwinLsExtendedAclStatus(cleanWsLsOutput, ctx),
         },
       );
       expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
-        "dummy-token-upg-775-peekfeed",
+        "dummy-token-darwin-755-absent-acl",
       );
-      cleanupUpgPeekfeed();
+      cleanupDarwinAbsent();
       expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
 
-      // 3b. Extended POSIX ACL on 0775 workspace OR 0775 .peekfeed (or unknown ACL status) MUST
-      // fail closed even when the owning group is a verified single-member UPG!
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-ext-acl-present-ws", 46022), directWs, {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-          checkDirectoryExtendedAcl: () => "present",
-        }),
-      ).toThrow(/extended POSIX ACL/);
-      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
-
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-ext-acl-unknown-ws", 46023), directWs, {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-          checkDirectoryExtendedAcl: () => "unknown",
-        }),
-      ).toThrow(/extended POSIX ACL/);
-      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
-
-      // Extended ACL present ONLY on .peekfeed (not workspace) also rejects fail-closed.
-      chmodSync(directWs, 0o755);
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-ext-acl-present-peekfeed", 46024), directWs, {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-          checkDirectoryExtendedAcl: (p) => (p === directPeekfeed ? "present" : "none"),
-        }),
-      ).toThrow(/extended POSIX ACL/);
-      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
-
-      // Non-Linux platform (e.g. macOS) without injected ACL check fails closed on 0775 even
-      // with a synthetic UPG DB, because absence of extended ACLs cannot be established.
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-darwin-acl-unknown", 46025), directWs, {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-          platformOverride: "darwin",
-        }),
-      ).toThrow(/extended POSIX ACL/);
-      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
-
-      // Real Linux setfacl/getfacl end-to-end check when both tools are installed on this host.
-      if (
-        process.platform === "linux" &&
-        existsSync("/usr/bin/getfacl") &&
-        existsSync("/usr/bin/setfacl")
-      ) {
-        const realAclWs = resolve(privateParent, "real-acl-ws");
-        mkdirSync(realAclWs, { mode: 0o700 });
-        chmodSync(realAclWs, 0o775);
-        // Clean 0775 directory with no extended ACL passes real getfacl check.
-        const cleanupCleanRealAcl = publishHostMetadata(
-          sampleMeta("dummy-token-real-acl-clean", 46026),
-          realAclWs,
-          { readPosixUserGroupDb: () => singleMemberUpgDb },
-        );
-        cleanupCleanRealAcl();
-
-        // Granting a named user write via POSIX ACL sets mask bits on 0775 -> MUST reject!
-        const setAclRes = spawnSync("/usr/bin/setfacl", ["-m", "u:65534:rwx", realAclWs], {
-          encoding: "utf8",
-        });
-        if (setAclRes.status === 0) {
-          expect(() =>
-            publishHostMetadata(sampleMeta("dummy-token-real-acl-named-user", 46027), realAclWs, {
-              readPosixUserGroupDb: () => singleMemberUpgDb,
-            }),
-          ).toThrow(/extended POSIX ACL/);
-
-          // Removing extended ACL restores clean acceptance; adding a default ACL rejects again.
-          expect(spawnSync("/usr/bin/setfacl", ["-b", realAclWs]).status).toBe(0);
-          const setDefaultAclRes = spawnSync(
-            "/usr/bin/setfacl",
-            ["-d", "-m", "u::rwx,g::rwx,o::r-x", realAclWs],
-            { encoding: "utf8" },
-          );
-          if (setDefaultAclRes.status === 0) {
-            expect(() =>
-              publishHostMetadata(sampleMeta("dummy-token-real-acl-default", 46028), realAclWs, {
-                readPosixUserGroupDb: () => singleMemberUpgDb,
-              }),
-            ).toThrow(/extended POSIX ACL/);
-            expect(spawnSync("/usr/bin/setfacl", ["-b", realAclWs]).status).toBe(0);
-          }
-        }
-      }
-
-      rmSync(directPeekfeed, { recursive: true, force: true });
-
-      // 4. SSSD/LDAP non-local NSS, multi-member group-writable (supplementary OR shared primary gid),
-      // foreign-group-writable, and unreadable group DB all reject 0775 fail-closed.
-      chmodSync(directWs, 0o775);
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-sssd-nss", 46029), directWs, {
-          readPosixUserGroupDb: () => sssdUpgDb,
-          checkDirectoryExtendedAcl: () => "none",
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(directPeekfeed)).toBe(false);
-
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-ldap-nss", 46030), directWs, {
-          readPosixUserGroupDb: () => ldapUpgDb,
-          checkDirectoryExtendedAcl: () => "none",
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(directPeekfeed)).toBe(false);
-
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-darwin-no-local-db", 46031), directWs, {
-          platformOverride: "darwin",
-          checkDirectoryExtendedAcl: () => "none",
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(directPeekfeed)).toBe(false);
-
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-multimember-ws", 46006), directWs, {
-          readPosixUserGroupDb: () => multiMemberGroupDb,
-          checkDirectoryExtendedAcl: () => "none",
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(directPeekfeed)).toBe(false);
-
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-shared-primary-gid", 46007), directWs, {
-          readPosixUserGroupDb: () => sharedPrimaryGidDb,
-          checkDirectoryExtendedAcl: () => "none",
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(directPeekfeed)).toBe(false);
-
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-foreign-gid", 46008), directWs, {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-          posixIdentityOverride: { gid: gid + 1 },
-          checkDirectoryExtendedAcl: () => "none",
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(directPeekfeed)).toBe(false);
-
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-unreadable-groupdb", 46009), directWs, {
-          readPosixUserGroupDb: () => null,
-          checkDirectoryExtendedAcl: () => "none",
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(directPeekfeed)).toBe(false);
-
-      // 5. Directly under tmpdir(): multi-member group-writable .peekfeed under a 0755 workspace is rejected.
-      chmodSync(directWs, 0o755);
-      mkdirSync(directPeekfeed, { mode: 0o700 });
-      chmodSync(directPeekfeed, 0o775);
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-group-peekfeed", 46010), directWs, {
-          readPosixUserGroupDb: () => multiMemberGroupDb,
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
-
-      // 6. Beneath an explicitly 0700 parent: world-writable workspace and world-writable .peekfeed are rejected.
+      // 6. Beneath an explicitly 0700 parent: world-writable and group-writable (0770/0775)
+      // workspaces and .peekfeed directories are ALL rejected unconditionally.
       const nestedWorldWs = resolve(privateParent, "world-ws");
       mkdirSync(nestedWorldWs, { mode: 0o700 });
       chmodSync(nestedWorldWs, 0o777);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-nested-world", 46011), nestedWorldWs, {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-        }),
+        publishHostMetadata(sampleMeta("dummy-token-nested-world", 46011), nestedWorldWs),
       ).toThrow(/world-writable/);
 
       const nestedSafeWs = resolve(privateParent, "safe-ws");
       mkdirSync(resolve(nestedSafeWs, ".peekfeed"), { recursive: true, mode: 0o700 });
       chmodSync(resolve(nestedSafeWs, ".peekfeed"), 0o777);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-peekfeed-world", 46012), nestedSafeWs, {
-          readPosixUserGroupDb: () => singleMemberUpgDb,
-        }),
+        publishHostMetadata(sampleMeta("dummy-token-peekfeed-world", 46012), nestedSafeWs),
       ).toThrow(/world-writable/);
 
-      // 7. Beneath an explicitly 0700 parent: multi-member group-writable workspace AND .peekfeed
-      // are BOTH rejected unconditionally (no 0700 private-ancestor exemption).
       const nestedGroupWs = resolve(privateParent, "group-ws");
       mkdirSync(nestedGroupWs, { mode: 0o755 });
-      chmodSync(nestedGroupWs, 0o775);
-      expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-nested-group-ws", 46017), nestedGroupWs, {
-          readPosixUserGroupDb: () => multiMemberGroupDb,
-        }),
-      ).toThrow(/group-writable/);
-      expect(existsSync(resolve(nestedGroupWs, ".peekfeed"))).toBe(false);
+      for (const groupWritableMode of [0o770, 0o775]) {
+        chmodSync(nestedGroupWs, groupWritableMode);
+        expect(() =>
+          publishHostMetadata(
+            sampleMeta(`dummy-token-nested-group-ws-${groupWritableMode.toString(8)}`, 46017),
+            nestedGroupWs,
+          ),
+        ).toThrow(/group-writable/);
+        expect(existsSync(resolve(nestedGroupWs, ".peekfeed"))).toBe(false);
+      }
 
       const nestedGroupPeekfeedWs = resolve(privateParent, "group-peekfeed-ws");
       mkdirSync(nestedGroupPeekfeedWs, { mode: 0o755 });
       chmodSync(nestedGroupPeekfeedWs, 0o755);
       const nestedGroupPeekfeed = resolve(nestedGroupPeekfeedWs, ".peekfeed");
       mkdirSync(nestedGroupPeekfeed, { mode: 0o700 });
-      chmodSync(nestedGroupPeekfeed, 0o775);
-      expect(() =>
-        publishHostMetadata(
-          sampleMeta("dummy-token-nested-group-peekfeed", 46019),
-          nestedGroupPeekfeedWs,
-          { readPosixUserGroupDb: () => multiMemberGroupDb },
-        ),
-      ).toThrow(/group-writable/);
-      expect(existsSync(resolve(nestedGroupPeekfeed, "host.json"))).toBe(false);
+      for (const groupWritableMode of [0o770, 0o775]) {
+        chmodSync(nestedGroupPeekfeed, groupWritableMode);
+        expect(() =>
+          publishHostMetadata(
+            sampleMeta(`dummy-token-nested-group-peekfeed-${groupWritableMode.toString(8)}`, 46019),
+            nestedGroupPeekfeedWs,
+          ),
+        ).toThrow(/group-writable/);
+        expect(existsSync(resolve(nestedGroupPeekfeed, "host.json"))).toBe(false);
+      }
 
-      // 8. Symlinked workspace ancestor is rejected fail-closed without touching the target.
+      // 7. Symlinked workspace ancestor is rejected fail-closed without touching the target.
       const symWs = resolve(privateParent, "ws-link");
       symlinkSync(linkTarget, symWs);
       expect(() =>
@@ -2872,13 +2836,12 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       ).toThrow(/non-directory or symlink/);
       expect(existsSync(resolve(linkTarget, ".peekfeed"))).toBe(false);
 
-      // 9. Legitimate 0755 workspace with 0700 .peekfeed succeeds both directly under tmpdir()
-      // and beneath the 0700 parent (even when group DB is unreadable).
+      // 8. Legitimate 0755 workspace with 0700 .peekfeed succeeds both directly under tmpdir()
+      // and beneath the 0700 parent.
       chmodSync(directPeekfeed, 0o700);
       const cleanupDirect = publishHostMetadata(
         sampleMeta("dummy-token-valid-direct-755", 46015),
         directWs,
-        { readPosixUserGroupDb: () => null },
       );
       expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
         "dummy-token-valid-direct-755",
@@ -2890,7 +2853,6 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       const cleanupNestedValid = publishHostMetadata(
         sampleMeta("dummy-token-valid-nested-755", 46021),
         nestedGroupPeekfeedWs,
-        { readPosixUserGroupDb: () => null },
       );
       expect(
         JSON.parse(readFileSync(resolve(nestedGroupPeekfeed, "host.json"), "utf8")).hostToken,

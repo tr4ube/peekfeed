@@ -112,6 +112,8 @@ beforeEach(() => {
   workspaceDir = join(root, "repo-alpha");
   otherWorkspaceDir = join(root, "repo-beta");
   claudeDir = join(root, "claude-projects");
+  mkdirSync(workspaceDir, { mode: 0o755 });
+  mkdirSync(otherWorkspaceDir, { mode: 0o755 });
   mkdirSync(join(workspaceDir, ".git"), { recursive: true });
   mkdirSync(join(otherWorkspaceDir, ".git"), { recursive: true });
 });
@@ -776,6 +778,7 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
   });
 
   test("pasted-path-parity & consent revocation: resolves verified pasted JSONL, rejects unresolvable with 422, and stops share on consent revoke", async () => {
+    mkdirSync(join(workspaceDir, ".peekfeed"), { recursive: true, mode: 0o700 });
     const pastedGood = writeJsonl(
       join(workspaceDir, ".peekfeed", "manual-custom.jsonl"),
       Date.now(),
