@@ -13,6 +13,7 @@ import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import {
   MAX_OBSERVED_DIFF_PATHS,
+  MAX_REPLAY_WINDOW_REVISIONS,
   MAX_TEXT_CONTINUATION_PAGES,
   MAX_TRACKED_ITEMS_PER_THREAD,
   parseT3ThreadItems,
@@ -490,7 +491,10 @@ describe("T3 thread adapter hardening", () => {
     try {
       await until(() => capPolls >= 3 && capLive.length >= 1);
       expect(capAfterPositions.slice(0, 3)).toEqual([-1, 4, 5]);
-      expect(capLive[0]).toMatchObject({ id: "msg-huge", text: "start-complete" });
+      expect(capLive[0]).toMatchObject({
+        id: "msg-huge",
+        text: "start" + "x".repeat(MAX_TEXT_CONTINUATION_PAGES) + "-complete",
+      });
     } finally {
       stopCap();
     }
@@ -785,9 +789,10 @@ describe("T3 thread adapter hardening", () => {
       multi1.nextCursor,
       { threadId: "synthetic-cap-multi" },
     );
-    // 5002 was omitted, so unresolvedFloor stays pinned at 5001 (afterPosition = 5000).
-    expect(multi2.nextCursor.unresolvedFloor).toBe(totalRunning);
-    expect(multi2.nextCursor.afterPosition).toBe(totalRunning - 1);
+    // 5001 completed while 5002 was omitted, so the remaining overflow narrows to [5002, 5002]
+    // (afterPosition = 5001, still pinned before 5002).
+    expect(multi2.nextCursor.unresolvedFloor).toBe(totalRunning + 1);
+    expect(multi2.nextCursor.afterPosition).toBe(totalRunning);
     const multi3 = reduceT3ThreadPage(
       {
         items: [
@@ -1622,6 +1627,685 @@ describe("T3 thread adapter hardening", () => {
     );
     const defaultPipeline = new RedactionPipeline();
     expect(defaultPipeline.project(overflowParsed[0]!, 5)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+  });
+
+  test("Bug 1d: 33-page stable truncated message resumes hydration across polls and completes without restarting", async () => {
+    const totalPages = MAX_TEXT_CONTINUATION_PAGES + 1; // 33 continuation pages
+    const baseText = "BASE|";
+    const chunks = Array.from({ length: totalPages }, (_, idx) => `[p${idx + 1}]`);
+    const offsets: number[] = [baseText.length];
+    for (const chunk of chunks) {
+      offsets.push(offsets.at(-1)! + chunk.length);
+    }
+
+    const requestedOffsets: number[] = [];
+    const seenAfterPositions: number[] = [];
+    let pagePolls = 0;
+
+    const fetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-33-pages") {
+        const offset = req.textOffset ?? -1;
+        requestedOffsets.push(offset);
+        const pageIdx = offsets.indexOf(offset);
+        if (pageIdx < 0 || pageIdx >= totalPages) {
+          throw new Error(`Unexpected textOffset ${offset}`);
+        }
+        const isLast = pageIdx === totalPages - 1;
+        return {
+          threadId: "synthetic-33-page-hydration",
+          items: [
+            threadItem(1, {
+              itemId: "msg-33-pages",
+              type: "assistant_message",
+              status: "completed",
+              text: chunks[pageIdx]!,
+              textTruncated: !isLast,
+              nextTextOffset: isLast ? null : offsets[pageIdx + 1]!,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+
+      pagePolls += 1;
+      const after = req.afterPosition ?? -1;
+      seenAfterPositions.push(after);
+      const item = threadItem(1, {
+        itemId: "msg-33-pages",
+        type: "assistant_message",
+        status: "completed",
+        text: baseText,
+        textTruncated: true,
+        nextTextOffset: offsets[0]!,
+      });
+      const items = item.position > after ? [item] : [];
+      return {
+        threadId: "synthetic-33-page-hydration",
+        items,
+        hasMore: false,
+        nextPosition: items.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-33-page-hydration",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+
+    // Poll 1: fetches pages 1..32, emits partial progress, and keeps cursor pinned at 0.
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({
+      id: "msg-33-pages",
+      kind: "message",
+      text: baseText + chunks.slice(0, MAX_TEXT_CONTINUATION_PAGES).join(""),
+    });
+    expect(requestedOffsets).toEqual(offsets.slice(0, MAX_TEXT_CONTINUATION_PAGES));
+
+    // Poll 2 (watch): resumes directly at page 33's offset, completes full text, emits it, and advances cursor to 1.
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pagePolls >= 3 && live.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(seenAfterPositions.slice(0, 3)).toEqual([-1, 0, 1]);
+      // Total continuation calls: exactly 32 on poll 1 + 1 on poll 2 = 33 (no restart from page 1!).
+      expect(requestedOffsets).toEqual(offsets.slice(0, totalPages));
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({
+        id: "msg-33-pages",
+        kind: "message",
+        text: baseText + chunks.join(""),
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  test("Bug 1e: truncated non-message items do not pin the pull cursor indefinitely", async () => {
+    let pagePolls = 0;
+    let continuationCalls = 0;
+    const seenAfterPositions: number[] = [];
+
+    const items: T3ThreadItem[] = [
+      threadItem(1, {
+        itemId: "cmd-trunc",
+        type: "command_execution",
+        status: "completed",
+        title: "Run large command",
+        text: "$ echo large\npartial stdout...",
+        textTruncated: true,
+        nextTextOffset: 30,
+      }),
+      threadItem(2, {
+        itemId: "tool-trunc",
+        type: "dynamic_tool",
+        status: "completed",
+        toolName: "read_file",
+        summary: "Read large file",
+        textTruncated: true,
+        nextTextOffset: 40,
+      }),
+      threadItem(3, {
+        itemId: "msg-no-offset",
+        type: "assistant_message",
+        status: "completed",
+        text: "Truncated without offset",
+        textTruncated: true,
+        nextTextOffset: null,
+      }),
+      threadItem(4, {
+        itemId: "msg-done",
+        type: "user_message",
+        status: "completed",
+        text: "Next message",
+      }),
+    ];
+
+    // 1. reduceT3ThreadPage and T3IngestState do not treat completed command_execution with textTruncated as mutable.
+    const reduced = reduceT3ThreadPage(
+      { items: [items[0]!, items[1]!, items[3]!], hasMore: false, nextPosition: 4 },
+      undefined,
+      { threadId: "synthetic-non-msg-trunc" },
+    );
+    expect(reduced.nextCursor.afterPosition).toBe(4);
+    expect(reduced.nextCursor.mutablePositions).toBeUndefined();
+
+    const ingest = new T3IngestState();
+    const ingested = ingest.ingestPage({
+      thread: { threadId: "synthetic-non-msg-trunc" },
+      items: [items[0]!, items[1]!, items[3]!],
+      hasMore: false,
+      nextPosition: 4,
+    });
+    expect(ingested.nextAfterPosition).toBe(4);
+
+    // 2. T3ThreadAdapter.readDelta advances past all non-hydratable truncated items without making continuation calls.
+    const fetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId) {
+        continuationCalls += 1;
+        return { threadId: "synthetic-non-msg-trunc", items: [], hasMore: false, nextPosition: null };
+      }
+      pagePolls += 1;
+      const after = req.afterPosition ?? -1;
+      seenAfterPositions.push(after);
+      const delta = items.filter((item) => item.position > after);
+      return {
+        threadId: "synthetic-non-msg-trunc",
+        items: delta,
+        hasMore: false,
+        nextPosition: delta.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-non-msg-trunc",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history.map((e) => e.id)).toEqual(["cmd-trunc", "tool-trunc", "msg-no-offset", "msg-done"]);
+    expect(continuationCalls).toBe(0);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pagePolls >= 2);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errors).toEqual([]);
+      expect(continuationCalls).toBe(0);
+      expect(seenAfterPositions.slice(0, 2)).toEqual([-1, 4]);
+      expect(live).toEqual([]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("Bug 1f: hydrateTruncatedText rejects continuation chunks with conflicting sourceThreadId within the same enclosing thread", async () => {
+    // 1. Original item has sourceThreadId "sub-A"; continuation returns same itemId from "sub-B".
+    const conflictingSubFetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "shared-item-id") {
+        return {
+          threadId: "parent-thread",
+          items: [
+            threadItem(2, {
+              itemId: "shared-item-id",
+              type: "assistant_message",
+              status: "completed",
+              sourceThreadId: "sub-B",
+              text: " FOREIGN SUB-B SECRET",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      return {
+        threadId: "parent-thread",
+        items: [
+          threadItem(1, {
+            itemId: "shared-item-id",
+            type: "assistant_message",
+            status: "completed",
+            sourceThreadId: "sub-A",
+            text: "Safe prefix A",
+            textTruncated: true,
+            nextTextOffset: 13,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      };
+    };
+
+    const conflictAdapter = new T3ThreadAdapter({
+      threadId: "parent-thread",
+      pollIntervalMs: POLL_MS,
+      fetcher: conflictingSubFetcher,
+    });
+    const [conflictSession] = await conflictAdapter.discoverSessions();
+    await expect(conflictAdapter.readHistory(conflictSession!)).rejects.toThrow(
+      /sourceThreadId does not match/i,
+    );
+    const conflictLive: RawAgentEvent[] = [];
+    await expect(
+      conflictAdapter.watch(conflictSession!, (ev) => conflictLive.push(ev)),
+    ).rejects.toThrow(/sourceThreadId does not match/i);
+    expect(conflictLive).toEqual([]);
+
+    // 2. Original item has no sourceThreadId; continuation claims a foreign sourceThreadId "sub-B".
+    const foreignClaimAdapter = new T3ThreadAdapter({
+      threadId: "parent-thread",
+      fetcher: async (req) => {
+        if (req.itemId === "shared-item-id") {
+          return {
+            threadId: "parent-thread",
+            items: [
+              threadItem(1, {
+                itemId: "shared-item-id",
+                type: "assistant_message",
+                status: "completed",
+                sourceThreadId: "sub-B",
+                text: " FOREIGN CLAIM",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "parent-thread",
+          items: [
+            threadItem(1, {
+              itemId: "shared-item-id",
+              type: "assistant_message",
+              status: "completed",
+              text: "Parent prefix",
+              textTruncated: true,
+              nextTextOffset: 13,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 1,
+        };
+      },
+    });
+    const [foreignSession] = await foreignClaimAdapter.discoverSessions();
+    await expect(foreignClaimAdapter.readHistory(foreignSession!)).rejects.toThrow(
+      /sourceThreadId does not match/i,
+    );
+
+    // 3. When continuation returns both sub-B and sub-A for the same itemId, selects matching sub-A only.
+    const matchingSelectAdapter = new T3ThreadAdapter({
+      threadId: "parent-thread",
+      fetcher: async (req) => {
+        if (req.itemId === "shared-item-id") {
+          return {
+            threadId: "parent-thread",
+            items: [
+              threadItem(2, {
+                itemId: "shared-item-id",
+                type: "assistant_message",
+                status: "completed",
+                sourceThreadId: "sub-B",
+                text: " WRONG SUB-B",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+              threadItem(1, {
+                itemId: "shared-item-id",
+                type: "assistant_message",
+                status: "completed",
+                sourceThreadId: "sub-A",
+                text: " + matching A suffix",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "parent-thread",
+          items: [
+            threadItem(1, {
+              itemId: "shared-item-id",
+              type: "assistant_message",
+              status: "completed",
+              sourceThreadId: "sub-A",
+              text: "Prefix A",
+              textTruncated: true,
+              nextTextOffset: 8,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 1,
+        };
+      },
+    });
+    const [matchSession] = await matchingSelectAdapter.discoverSessions();
+    const matchedHistory = await matchingSelectAdapter.readHistory(matchSession!);
+    expect(matchedHistory).toHaveLength(1);
+    expect(matchedHistory[0]).toMatchObject({
+      id: "shared-item-id",
+      kind: "message",
+      text: "Prefix A + matching A suffix",
+      context: { threadId: "sub-A" },
+    });
+  });
+
+  test("Bug 2d: interior omission in overflow range [5001..5003] keeps cursor pinned before 5002 across reducer, ingest, and adapter", async () => {
+    const totalRunning = MAX_TRACKED_ITEMS_PER_THREAD + 3; // 5,003 running -> overflow [5001, 5003]
+    const runningItems: T3ThreadItem[] = Array.from({ length: totalRunning }, (_, idx) => {
+      const pos = idx + 1;
+      return threadItem(pos, {
+        itemId: `overflow3-${pos}`,
+        type: "assistant_message",
+        status: "running",
+        text: `Running ${pos}`,
+      });
+    });
+
+    const completedFirst5000 = runningItems
+      .slice(0, MAX_TRACKED_ITEMS_PER_THREAD)
+      .map((item) => ({ ...item, status: "completed", text: `Done ${item.position}` }));
+    const completed5001 = {
+      ...runningItems[MAX_TRACKED_ITEMS_PER_THREAD]!,
+      status: "completed",
+      text: "Done 5001",
+    };
+    const completed5002 = {
+      ...runningItems[MAX_TRACKED_ITEMS_PER_THREAD + 1]!,
+      status: "completed",
+      text: "Done 5002",
+    };
+    const completed5003 = {
+      ...runningItems[MAX_TRACKED_ITEMS_PER_THREAD + 2]!,
+      status: "completed",
+      text: "Done 5003",
+    };
+
+    // 1. reduceT3ThreadPage: completing 1..5000, 5001, and 5003 while omitting 5002 must narrow
+    //    overflow to [5002, 5002] (afterPosition = 5001), advancing to 5003 only once 5002 completes.
+    const r1 = reduceT3ThreadPage(
+      { items: runningItems, hasMore: false, nextPosition: totalRunning },
+      undefined,
+      { threadId: "synthetic-interior-reduce" },
+    );
+    expect(r1.nextCursor.unresolvedFloor).toBe(MAX_TRACKED_ITEMS_PER_THREAD + 1);
+    expect(r1.nextCursor.unresolvedCeiling).toBe(totalRunning);
+    expect(r1.nextCursor.afterPosition).toBe(0);
+
+    const r2 = reduceT3ThreadPage(
+      {
+        items: [...completedFirst5000, completed5001, completed5003],
+        hasMore: false,
+        nextPosition: totalRunning,
+      },
+      r1.nextCursor,
+      { threadId: "synthetic-interior-reduce" },
+    );
+    expect(r2.nextCursor.unresolvedFloor).toBe(MAX_TRACKED_ITEMS_PER_THREAD + 2);
+    expect(r2.nextCursor.unresolvedCeiling).toBeUndefined();
+    expect(r2.nextCursor.afterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD + 1);
+
+    const r3 = reduceT3ThreadPage(
+      { items: [completed5002], hasMore: false, nextPosition: totalRunning },
+      r2.nextCursor,
+      { threadId: "synthetic-interior-reduce" },
+    );
+    expect(r3.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(r3.nextCursor.afterPosition).toBe(totalRunning);
+
+    // 2. T3IngestState.ingestPage
+    const ingest = new T3IngestState();
+    const i1 = ingest.ingestPage({
+      thread: { threadId: "synthetic-interior-ingest" },
+      items: runningItems,
+      hasMore: false,
+      nextPosition: totalRunning,
+    });
+    expect(i1.nextAfterPosition).toBe(0);
+
+    const i2 = ingest.ingestPage({
+      thread: { threadId: "synthetic-interior-ingest" },
+      items: [...completedFirst5000, completed5001, completed5003],
+      hasMore: false,
+      nextPosition: totalRunning,
+    });
+    expect(i2.nextAfterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD + 1);
+
+    const i3 = ingest.ingestPage({
+      thread: { threadId: "synthetic-interior-ingest" },
+      items: [completed5002],
+      hasMore: false,
+      nextPosition: totalRunning,
+    });
+    expect(i3.nextAfterPosition).toBe(totalRunning);
+
+    // 3. T3ThreadAdapter.readDelta
+    let pollCount = 0;
+    const seenAfterPositions: number[] = [];
+    const fetcher: T3ThreadFetcher = async (req) => {
+      pollCount += 1;
+      const after = req.afterPosition ?? -1;
+      seenAfterPositions.push(after);
+      if (pollCount === 1) {
+        return { items: runningItems, hasMore: false, nextPosition: totalRunning };
+      }
+      if (pollCount === 2) {
+        // Complete 1..5000, 5001, and 5003 while omitting interior item 5002.
+        const pageItems = [...completedFirst5000, completed5001, completed5003].filter(
+          (item) => item.position > after,
+        );
+        return { items: pageItems, hasMore: false, nextPosition: totalRunning };
+      }
+      if (pollCount === 3) {
+        // Poll 3 must start at afterPosition=5001 so 5002 is fetched and completed.
+        const pageItems = [completed5002, completed5003].filter((item) => item.position > after);
+        return { items: pageItems, hasMore: false, nextPosition: totalRunning };
+      }
+      return { items: [], hasMore: false, nextPosition: null };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-interior-adapter",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(totalRunning);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pollCount >= 4 && live.some((ev) => ev.id === completed5002.itemId), 2000);
+      expect(errors).toEqual([]);
+      expect(seenAfterPositions.slice(0, 4)).toEqual([
+        -1,
+        0,
+        MAX_TRACKED_ITEMS_PER_THREAD + 1,
+        totalRunning,
+      ]);
+      expect(live.find((ev) => ev.id === completed5002.itemId)).toMatchObject({
+        id: completed5002.itemId,
+        text: "Done 5002",
+      });
+      // 5003 completed on poll 2 and reappeared unchanged on poll 3 -> must NOT duplicate.
+      expect(live.filter((ev) => ev.id === completed5003.itemId)).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  });
+
+  test("Bug 2e: 5,003 unchanged running messages emit zero duplicate watch events and hard replay-window cap fails closed", async () => {
+    const totalRunning = MAX_TRACKED_ITEMS_PER_THREAD + 3; // 5,003 running items
+    const runningItems: T3ThreadItem[] = Array.from({ length: totalRunning }, (_, idx) => {
+      const pos = idx + 1;
+      return threadItem(pos, {
+        itemId: `steady-${pos}`,
+        type: "assistant_message",
+        status: "running",
+        text: `Steady running ${pos}`,
+      });
+    });
+
+    let pollCount = 0;
+    const steadyAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-steady-5003",
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        pollCount += 1;
+        return {
+          threadId: "synthetic-steady-5003",
+          items: runningItems,
+          hasMore: false,
+          nextPosition: totalRunning,
+        };
+      },
+    });
+    const [steadySession] = await steadyAdapter.discoverSessions();
+    const history = await steadyAdapter.readHistory(steadySession!);
+    expect(history).toHaveLength(totalRunning);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await steadyAdapter.watch(
+      steadySession!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pollCount >= 3, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errors).toEqual([]);
+      expect(live).toEqual([]);
+    } finally {
+      stop();
+    }
+
+    // Exceeding MAX_REPLAY_WINDOW_REVISIONS in the active replay window must fail closed
+    // rather than evicting revisions and re-emitting stale history.
+    const overCapCount = MAX_REPLAY_WINDOW_REVISIONS + 1;
+    const overCapItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, idx) => {
+      const pos = idx + 1;
+      return threadItem(pos, {
+        itemId: `overcap-${pos}`,
+        type: "assistant_message",
+        status: pos === 1 ? "running" : "completed",
+        text: `Item ${pos}`,
+      });
+    });
+
+    const overCapAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-over-replay-cap",
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => ({
+        threadId: "synthetic-over-replay-cap",
+        items: overCapItems,
+        hasMore: false,
+        nextPosition: overCapCount,
+      }),
+    });
+    const [overCapSession] = await overCapAdapter.discoverSessions();
+    await expect(overCapAdapter.readHistory(overCapSession!)).rejects.toThrow(
+      /replay window exceeded maximum tracked revisions/i,
+    );
+
+    const overCapLive: RawAgentEvent[] = [];
+    await expect(
+      overCapAdapter.watch(overCapSession!, (ev) => overCapLive.push(ev)),
+    ).rejects.toThrow(/replay window exceeded maximum tracked revisions/i);
+    expect(overCapLive).toEqual([]);
+
+    // Settled (all-completed) threads with > MAX_REPLAY_WINDOW_REVISIONS items still succeed cleanly
+    // because completed items behind nextAfterPosition are pruned and leave an empty replay window.
+    const settledItems: T3ThreadItem[] = Array.from({ length: overCapCount }, (_, idx) => {
+      const pos = idx + 1;
+      return threadItem(pos, {
+        itemId: `settled-${pos}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Settled ${pos}`,
+      });
+    });
+    const settledAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-settled-large",
+      fetcher: async () => ({
+        threadId: "synthetic-settled-large",
+        items: settledItems,
+        hasMore: false,
+        nextPosition: overCapCount,
+      }),
+    });
+    const [settledSession] = await settledAdapter.discoverSessions();
+    const settledHistory = await settledAdapter.readHistory(settledSession!);
+    expect(settledHistory).toHaveLength(overCapCount);
+  });
+
+  test("Bug 4e: quoted Unicode diff paths with astral emoji and escapes decode intact and match custom deny rules", () => {
+    const emojiPipeline = new RedactionPipeline({
+      blocklist: { extraDenyPatterns: ["😀/**"] },
+    });
+
+    // 1. Literal astral emoji (surrogate pair) combined with C-style escape \t inside quoted path.
+    const literalEmojiEscapedPatch = [
+      "src/public.ts",
+      "diff --git a/src/public.ts b/src/public.ts",
+      "--- a/src/public.ts",
+      "+++ b/src/public.ts",
+      "@@ -1 +1 @@",
+      "-const ok = 1;",
+      "+const ok = 2;",
+      'diff --git "a/😀/sub\\tdir/secret.txt" "b/😀/sub\\tdir/secret.txt"',
+      '--- "a/😀/sub\\tdir/secret.txt"',
+      '+++ "b/😀/sub\\tdir/secret.txt"',
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    const parsedLiteral = parseT3ThreadItems([
+      threadItem(450, {
+        type: "file_change",
+        title: "Updated emoji subdir file",
+        text: literalEmojiEscapedPatch,
+      }),
+    ]);
+    expect(parsedLiteral).toHaveLength(1);
+    expect(parsedLiteral[0]!.context?.extraPaths).toContain("😀/sub\tdir/secret.txt");
+    expect(emojiPipeline.project(parsedLiteral[0]!, 1)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    // 2. Octal-escaped UTF-8 bytes for 😀 (\360\237\230\200) combined with \t escape also decode cleanly.
+    const octalEmojiPatch = [
+      "src/public.ts",
+      'diff --git "a/\\360\\237\\230\\200/sub\\tdir/secret.txt" "b/\\360\\237\\230\\200/sub\\tdir/secret.txt"',
+      "@@ -1 +1 @@",
+      "+secret",
+    ].join("\n");
+
+    const parsedOctal = parseT3ThreadItems([
+      threadItem(451, {
+        type: "file_change",
+        title: "Octal emoji subdir file",
+        text: octalEmojiPatch,
+      }),
+    ]);
+    expect(parsedOctal).toHaveLength(1);
+    expect(parsedOctal[0]!.context?.extraPaths).toContain("😀/sub\tdir/secret.txt");
+    expect(emojiPipeline.project(parsedOctal[0]!, 2)).toEqual({
       status: "dropped",
       reason: "blocked_path",
     });

@@ -58,6 +58,8 @@ export type T3ThreadFetcher = (
 const SHARED_BLOCKLIST = new PathSourceBlocklist();
 const NON_TERMINAL_STATUSES = new Set(["running", "pending", "waiting", "starting", "queued"]);
 export const MAX_TEXT_CONTINUATION_PAGES = 32;
+export const MAX_HYDRATION_TOTAL_BYTES = 2 * 1024 * 1024;
+export const MAX_ACTIVE_HYDRATIONS = 64;
 const MAX_DIFF_HEADER_LENGTH = 4096;
 const MAX_DIFF_GIT_SPLIT_CANDIDATES = 16;
 const MAX_DIFF_GIT_TOKENS = 32;
@@ -98,35 +100,48 @@ function unquoteDiffPath(raw: string): string {
     return trimmed;
   }
   const inner = trimmed.slice(1, -1);
-  const bytes: number[] = [];
+  const chunks: Buffer[] = [];
+  let literalStart = 0;
+
+  const flushLiteral = (end: number) => {
+    if (end > literalStart) {
+      chunks.push(Buffer.from(inner.slice(literalStart, end), "utf8"));
+    }
+  };
+
   for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i]!;
-    if (ch === "\\" && i + 1 < inner.length) {
+    if (inner[i] === "\\" && i + 1 < inner.length) {
       const next = inner[i + 1]!;
       if (next >= "0" && next <= "7") {
+        flushLiteral(i);
         const oct = inner.slice(i + 1, i + 4).match(/^[0-7]{1,3}/)?.[0] ?? next;
-        bytes.push(parseInt(oct, 8) & 0xff);
+        chunks.push(Buffer.from([parseInt(oct, 8) & 0xff]));
         i += oct.length;
+        literalStart = i + 1;
         continue;
       }
       const mapped =
+        next === "a" ? 0x07 :
+        next === "b" ? 0x08 :
+        next === "f" ? 0x0c :
         next === "t" ? 0x09 :
         next === "n" ? 0x0a :
         next === "r" ? 0x0d :
+        next === "v" ? 0x0b :
         next === '"' ? 0x22 :
         next === "\\" ? 0x5c :
         undefined;
       if (mapped !== undefined) {
-        bytes.push(mapped);
+        flushLiteral(i);
+        chunks.push(Buffer.from([mapped]));
         i += 1;
+        literalStart = i + 1;
         continue;
       }
     }
-    for (const byte of Buffer.from(ch, "utf8")) {
-      bytes.push(byte);
-    }
   }
-  return Buffer.from(bytes).toString("utf8");
+  flushLiteral(inner.length);
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function normalizeDiffHeaderPaths(raw: string): string[] {
@@ -568,14 +583,21 @@ export function unwrapT3ThreadRead(raw: unknown): T3ThreadReadResult {
   return payload as unknown as T3ThreadReadResult;
 }
 
+export interface T3HydrationProgress {
+  baseFingerprint: string;
+  text: string;
+  nextTextOffset: number;
+  byteLength: number;
+}
+
 export interface T3DeltaCursor {
   afterPosition: number;
   baseline: Map<string, string>;
   positions?: Map<string, number>;
   mutablePositions?: Map<string, number>;
+  hydrations?: Map<string, T3HydrationProgress>;
   unresolvedFloor?: number;
   unresolvedCeiling?: number;
-  unresolvedFloorSeen?: boolean;
 }
 
 interface T3DeltaOptions {
@@ -588,6 +610,8 @@ type T3Update = { event: RawAgentEvent; revision: string };
 const CHILD_THREAD_ERROR =
   "Refusing to read a delegated child thread because t3_thread_read marks child results as delivered. Share the parent thread instead.";
 const THREAD_MISMATCH_ERROR = "T3 page does not match the shared thread";
+const CONTINUATION_SOURCE_MISMATCH_ERROR =
+  "T3 continuation chunk sourceThreadId does not match item";
 
 function assertShareableThread(page: T3ThreadReadResult, options?: T3DeltaOptions): void {
   if (
@@ -627,8 +651,92 @@ function isRunningItem(item: T3ThreadItem): boolean {
   return NON_TERMINAL_STATUSES.has(item.status ?? "");
 }
 
-function isMutableItem(item: T3ThreadItem): boolean {
-  return isRunningItem(item) || item.textTruncated === true;
+function isHydratableItemType(type: string): boolean {
+  return type === "user_message" || type === "assistant_message";
+}
+
+function isHydratableTruncatedItem(item: T3ThreadItem): boolean {
+  return (
+    isHydratableItemType(item.type) &&
+    item.textTruncated === true &&
+    typeof item.nextTextOffset === "number" &&
+    Number.isSafeInteger(item.nextTextOffset) &&
+    item.nextTextOffset >= 0
+  );
+}
+
+function isMutableItem(
+  item: T3ThreadItem,
+  options?: { requireNextTextOffset?: boolean },
+): boolean {
+  if (isRunningItem(item)) return true;
+  if (!isHydratableItemType(item.type) || item.textTruncated !== true) return false;
+  if (options?.requireNextTextOffset) {
+    return isHydratableTruncatedItem(item);
+  }
+  return true;
+}
+
+function getItemSourceThreadId(item: T3ThreadItem): { valid: boolean; value?: string } {
+  const rawSource = item.sourceThreadId;
+  const rawThread = item.threadId;
+  if (rawSource != null && typeof rawSource !== "string") return { valid: false };
+  if (rawThread != null && typeof rawThread !== "string") return { valid: false };
+  const sourceId = nonEmptyString(rawSource);
+  const threadId = nonEmptyString(rawThread);
+  if (rawSource != null && !sourceId) return { valid: false };
+  if (rawThread != null && !threadId) return { valid: false };
+  if (sourceId && threadId && sourceId !== threadId) return { valid: false };
+  return { valid: true, value: sourceId ?? threadId };
+}
+
+function selectMatchingContinuationChunk(
+  original: T3ThreadItem,
+  candidates: readonly T3ThreadItem[],
+  enclosingThreadId: string,
+): T3ThreadItem | undefined {
+  const sameId = candidates.filter((it) => it.itemId === original.itemId);
+  if (sameId.length === 0) return undefined;
+
+  const origSource = getItemSourceThreadId(original);
+  if (!origSource.valid) {
+    throw new Error(CONTINUATION_SOURCE_MISMATCH_ERROR);
+  }
+  const expectedEnclosing = nonEmptyString(enclosingThreadId);
+
+  let unspecifiedFallback: T3ThreadItem | undefined;
+  let sawConflict = false;
+
+  for (const candidate of sameId) {
+    const chunkSource = getItemSourceThreadId(candidate);
+    if (!chunkSource.valid) {
+      sawConflict = true;
+      continue;
+    }
+    if (origSource.value !== undefined) {
+      if (chunkSource.value === origSource.value) {
+        return candidate;
+      }
+      if (chunkSource.value === undefined) {
+        unspecifiedFallback ??= candidate;
+      } else {
+        sawConflict = true;
+      }
+    } else {
+      if (chunkSource.value === undefined) {
+        unspecifiedFallback ??= candidate;
+      } else if (expectedEnclosing && chunkSource.value === expectedEnclosing) {
+        return candidate;
+      } else {
+        sawConflict = true;
+      }
+    }
+  }
+
+  if (sawConflict) {
+    throw new Error(CONTINUATION_SOURCE_MISMATCH_ERROR);
+  }
+  return unspecifiedFallback;
 }
 
 function qualifyThreadId(threadId: string, id: string): string {
@@ -683,6 +791,10 @@ function collectPageDelta(
 }
 
 export const MAX_TRACKED_ITEMS_PER_THREAD = 5000;
+export const MAX_REPLAY_WINDOW_REVISIONS = 10_000;
+const MAX_OVERFLOW_OBSERVED_POSITIONS = 10_000;
+const REPLAY_WINDOW_CAPACITY_ERROR =
+  `T3 thread replay window exceeded maximum tracked revisions (${MAX_REPLAY_WINDOW_REVISIONS}); refusing to evict unverified history`;
 
 function trimMapToMax<K, V>(map: Map<K, V>, max: number): void {
   while (map.size > max) {
@@ -695,14 +807,12 @@ function trimMapToMax<K, V>(map: Map<K, V>, max: number): void {
 interface UnresolvedOverflowState {
   unresolvedFloor?: number;
   unresolvedCeiling?: number;
-  unresolvedFloorSeen?: boolean;
 }
 
 interface OverflowPollTracker {
-  prevFloor: number;
-  prevCeiling: number;
-  sawPrevFloor: boolean;
-  sawPrevCeiling: boolean;
+  remainingFloor: number;
+  remainingCeiling: number;
+  pendingPositions: Set<number>;
   newOverflowFloor: number;
   newOverflowCeiling: number;
 }
@@ -722,13 +832,36 @@ function createOverflowPollTracker(
     prevCeiling = Math.max(prevCeiling, pos);
   }
   return {
-    prevFloor,
-    prevCeiling,
-    sawPrevFloor: prev?.unresolvedFloorSeen ?? false,
-    sawPrevCeiling: false,
+    remainingFloor: prevFloor,
+    remainingCeiling: prevCeiling,
+    pendingPositions: new Set<number>(),
     newOverflowFloor: Infinity,
     newOverflowCeiling: -Infinity,
   };
+}
+
+function observeOverflowPosition(tracker: OverflowPollTracker, pos: number): void {
+  if (tracker.remainingFloor > tracker.remainingCeiling) return;
+  if (pos < tracker.remainingFloor || pos > tracker.remainingCeiling) return;
+  if (pos === tracker.remainingFloor) {
+    tracker.remainingFloor += 1;
+    while (
+      tracker.remainingFloor <= tracker.remainingCeiling &&
+      tracker.pendingPositions.delete(tracker.remainingFloor)
+    ) {
+      tracker.remainingFloor += 1;
+    }
+  } else if (pos === tracker.remainingCeiling) {
+    tracker.remainingCeiling -= 1;
+    while (
+      tracker.remainingFloor <= tracker.remainingCeiling &&
+      tracker.pendingPositions.delete(tracker.remainingCeiling)
+    ) {
+      tracker.remainingCeiling -= 1;
+    }
+  } else if (tracker.pendingPositions.size < MAX_OVERFLOW_OBSERVED_POSITIONS) {
+    tracker.pendingPositions.add(pos);
+  }
 }
 
 function applyPageMutableItems(
@@ -737,17 +870,17 @@ function applyPageMutableItems(
   tracker: OverflowPollTracker,
   completedIds?: Set<string>,
   rawItemsForObservation?: readonly T3ThreadItem[],
+  options?: { requireNextTextOffset?: boolean },
 ): void {
   for (const item of rawItemsForObservation ?? items) {
-    if (item.position === tracker.prevFloor) tracker.sawPrevFloor = true;
-    if (item.position === tracker.prevCeiling) tracker.sawPrevCeiling = true;
+    observeOverflowPosition(tracker, item.position);
   }
 
   // Last occurrence per itemId wins; process terminal deletions first so freed slots
   // can absorb previously overflowed mutable items in the same page.
   const latestByItem = new Map<string, { position: number; mutable: boolean }>();
   for (const item of items) {
-    latestByItem.set(item.itemId, { position: item.position, mutable: isMutableItem(item) });
+    latestByItem.set(item.itemId, { position: item.position, mutable: isMutableItem(item, options) });
   }
 
   for (const [itemId, entry] of latestByItem) {
@@ -775,7 +908,6 @@ function applyPageMutableItems(
 function finalizeOverflowPoll(
   mutablePositions: Map<string, number>,
   tracker: OverflowPollTracker,
-  hasMore: boolean,
 ): UnresolvedOverflowState {
   while (mutablePositions.size > MAX_TRACKED_ITEMS_PER_THREAD) {
     const oldest = mutablePositions.entries().next().value;
@@ -788,24 +920,14 @@ function finalizeOverflowPoll(
 
   let nextFloor: number;
   let nextCeiling: number;
-  let nextFloorSeen = false;
 
-  if (Number.isFinite(tracker.prevFloor)) {
-    if (tracker.sawPrevFloor && tracker.sawPrevCeiling) {
-      // The previously overflowed range [prevFloor, prevCeiling] was swept: every
-      // item in it has either completed, been admitted into mutablePositions, or
-      // been re-recorded in [newOverflowFloor, newOverflowCeiling].
-      nextFloor = tracker.newOverflowFloor;
-      nextCeiling = tracker.newOverflowCeiling;
-    } else {
-      nextFloor = Math.min(tracker.prevFloor, tracker.newOverflowFloor);
-      nextCeiling = Math.max(tracker.prevCeiling, tracker.newOverflowCeiling);
-      nextFloorSeen =
-        hasMore &&
-        tracker.sawPrevFloor &&
-        !Number.isFinite(tracker.newOverflowFloor);
-    }
+  if (tracker.remainingFloor <= tracker.remainingCeiling) {
+    // At least one integer position in [remainingFloor, remainingCeiling] was not observed.
+    nextFloor = Math.min(tracker.remainingFloor, tracker.newOverflowFloor);
+    nextCeiling = Math.max(tracker.remainingCeiling, tracker.newOverflowCeiling);
   } else {
+    // The previously overflowed range was contiguously covered: every position in it has
+    // either completed, been admitted into mutablePositions, or re-overflowed.
     nextFloor = tracker.newOverflowFloor;
     nextCeiling = tracker.newOverflowCeiling;
   }
@@ -815,8 +937,61 @@ function finalizeOverflowPoll(
     ...(Number.isFinite(nextCeiling) && nextCeiling !== nextFloor
       ? { unresolvedCeiling: nextCeiling }
       : {}),
-    ...(nextFloorSeen ? { unresolvedFloorSeen: true } : {}),
   };
+}
+
+function computeTrackerFirstMutable(
+  mutablePositions: ReadonlyMap<string, number>,
+  tracker: OverflowPollTracker,
+): number {
+  let first =
+    tracker.remainingFloor <= tracker.remainingCeiling
+      ? Math.min(tracker.remainingFloor, tracker.newOverflowFloor)
+      : tracker.newOverflowFloor;
+  for (const pos of mutablePositions.values()) {
+    first = Math.min(first, pos);
+  }
+  return first;
+}
+
+function pruneSettledReplayEntries(
+  baseline: Map<string, string>,
+  positions: Map<string, number>,
+  mutablePositions: ReadonlyMap<string, number>,
+  settledThrough: number,
+  hydrations?: Map<string, T3HydrationProgress>,
+): void {
+  for (const id of baseline.keys()) {
+    if ((positions.get(id) ?? -1) <= settledThrough && !mutablePositions.has(id)) {
+      baseline.delete(id);
+      positions.delete(id);
+      hydrations?.delete(id);
+    }
+  }
+  for (const id of positions.keys()) {
+    if ((positions.get(id) ?? -1) <= settledThrough && !mutablePositions.has(id)) {
+      positions.delete(id);
+      hydrations?.delete(id);
+    }
+  }
+  if (hydrations) {
+    for (const id of hydrations.keys()) {
+      if ((positions.get(id) ?? -1) <= settledThrough && !mutablePositions.has(id)) {
+        hydrations.delete(id);
+      }
+    }
+  }
+}
+
+function getTotalHydrationBytes(
+  hydrations: ReadonlyMap<string, T3HydrationProgress>,
+  excludeId?: string,
+): number {
+  let total = 0;
+  for (const [id, entry] of hydrations) {
+    if (id !== excludeId) total += entry.byteLength;
+  }
+  return total;
 }
 
 function trimSetToMax<V>(set: Set<V>, max: number): void {
@@ -839,24 +1014,57 @@ export function reduceT3ThreadPage(
     page, cursor?.baseline, cursor?.afterPosition ?? -1, threadId, 0,
   );
   const baseline = new Map(cursor?.baseline);
+  const positions = new Map(cursor?.positions);
   const mutablePositions = new Map(cursor?.mutablePositions);
+  const pagePositions = new Map<string, number>();
+  for (const item of page.items) {
+    pagePositions.set(item.itemId, item.position);
+    if (baseline.has(item.itemId)) {
+      positions.delete(item.itemId);
+      positions.set(item.itemId, item.position);
+    }
+  }
   const overflowTracker = createOverflowPollTracker(mutablePositions, cursor);
   applyPageMutableItems(mutablePositions, page.items, overflowTracker);
-  const overflow = finalizeOverflowPoll(mutablePositions, overflowTracker, page.hasMore);
+  const overflow = finalizeOverflowPoll(mutablePositions, overflowTracker);
   for (const { event, revision } of delta.updates) {
     baseline.delete(event.id);
     baseline.set(event.id, revision);
+    const pos = pagePositions.get(event.id);
+    if (pos !== undefined) {
+      positions.delete(event.id);
+      positions.set(event.id, pos);
+    }
   }
-  trimMapToMax(baseline, MAX_TRACKED_ITEMS_PER_THREAD);
   let firstMutablePosition = overflow.unresolvedFloor ?? Infinity;
   for (const pos of mutablePositions.values()) {
     firstMutablePosition = Math.min(firstMutablePosition, pos);
   }
+  const nextAfterPosition = Math.min(highWaterMark, firstMutablePosition - 1);
+  if (baseline.size > MAX_REPLAY_WINDOW_REVISIONS) {
+    for (const id of baseline.keys()) {
+      const pos = positions.get(id);
+      if (pos !== undefined && pos <= nextAfterPosition && !mutablePositions.has(id)) {
+        baseline.delete(id);
+        positions.delete(id);
+      }
+    }
+    for (const id of positions.keys()) {
+      const pos = positions.get(id);
+      if (pos !== undefined && pos <= nextAfterPosition && !mutablePositions.has(id)) {
+        positions.delete(id);
+      }
+    }
+    if (baseline.size > MAX_REPLAY_WINDOW_REVISIONS) {
+      throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
+    }
+  }
   return {
     ...delta,
     nextCursor: {
-      afterPosition: Math.min(highWaterMark, firstMutablePosition - 1),
+      afterPosition: nextAfterPosition,
       baseline,
+      ...(positions.size > 0 ? { positions } : {}),
       ...(mutablePositions.size > 0 ? { mutablePositions } : {}),
       ...overflow,
     },
@@ -867,6 +1075,7 @@ export type T3DeltaReducer = typeof reduceT3ThreadPage;
 
 interface T3IngestThread extends UnresolvedOverflowState {
   baseline: Map<string, string>;
+  baselinePositions: Map<string, number>;
   runningPositions: Map<string, number>;
   completedIds: Set<string>;
   highWaterMark: number;
@@ -889,6 +1098,7 @@ export class T3IngestState {
 
     const state = this.threads.get(threadId) ?? {
       baseline: new Map<string, string>(),
+      baselinePositions: new Map<string, number>(),
       runningPositions: new Map<string, number>(),
       completedIds: new Set<string>(),
       highWaterMark: -1,
@@ -910,12 +1120,20 @@ export class T3IngestState {
     const delta = collectPageDelta(filteredPage, state.baseline, state.highWaterMark, threadId, Date.now());
     state.highWaterMark = Math.max(state.highWaterMark, delta.highWaterMark);
 
+    const pagePositions = new Map<string, number>();
+    for (const item of filteredItems) {
+      pagePositions.set(item.itemId, item.position);
+      if (state.baseline.has(item.itemId)) {
+        state.baselinePositions.delete(item.itemId);
+        state.baselinePositions.set(item.itemId, item.position);
+      }
+    }
+
     const overflowTracker = createOverflowPollTracker(state.runningPositions, state);
     applyPageMutableItems(state.runningPositions, filteredItems, overflowTracker, state.completedIds, page.items);
-    const overflow = finalizeOverflowPoll(state.runningPositions, overflowTracker, page.hasMore);
+    const overflow = finalizeOverflowPoll(state.runningPositions, overflowTracker);
     state.unresolvedFloor = overflow.unresolvedFloor;
     state.unresolvedCeiling = overflow.unresolvedCeiling;
-    state.unresolvedFloorSeen = overflow.unresolvedFloorSeen;
     trimSetToMax(state.completedIds, MAX_TRACKED_ITEMS_PER_THREAD);
 
     let nextAfterPosition = Math.min(state.highWaterMark, (overflow.unresolvedFloor ?? Infinity) - 1);
@@ -928,6 +1146,11 @@ export class T3IngestState {
     for (const { event, revision } of delta.updates) {
       state.baseline.delete(event.id);
       state.baseline.set(event.id, revision);
+      const pos = pagePositions.get(event.id);
+      if (pos !== undefined) {
+        state.baselinePositions.delete(event.id);
+        state.baselinePositions.set(event.id, pos);
+      }
       // Namespace event and subagent IDs in unpinned multi-thread push mode with an injective
       // length-prefixed encoding so distinct (threadId, id) pairs can never collide.
       if (!namespaceIds) {
@@ -946,7 +1169,18 @@ export class T3IngestState {
         updates.push({ ...event, id: qualifyThreadId(threadId, event.id) });
       }
     }
-    trimMapToMax(state.baseline, MAX_TRACKED_ITEMS_PER_THREAD);
+    if (state.baseline.size > MAX_REPLAY_WINDOW_REVISIONS) {
+      for (const id of state.baseline.keys()) {
+        const pos = state.baselinePositions.get(id);
+        if (pos !== undefined && pos <= nextAfterPosition && !state.runningPositions.has(id)) {
+          state.baseline.delete(id);
+          state.baselinePositions.delete(id);
+        }
+      }
+      if (state.baseline.size > MAX_REPLAY_WINDOW_REVISIONS) {
+        throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
+      }
+    }
 
     this.threads.delete(threadId);
     this.threads.set(threadId, state);
@@ -1006,20 +1240,81 @@ export class T3ThreadAdapter implements PublisherAdapter {
     ];
   }
 
+  private saveHydrationProgress(
+    hydrations: Map<string, T3HydrationProgress>,
+    itemId: string,
+    baseFingerprint: string,
+    baseOffset: number,
+    text: string,
+    nextTextOffset: number,
+    byteLength: number,
+  ): void {
+    if (nextTextOffset <= baseOffset) {
+      hydrations.delete(itemId);
+      return;
+    }
+    const otherBytes = getTotalHydrationBytes(hydrations, itemId);
+    const hasExisting = hydrations.has(itemId);
+    if (
+      (!hasExisting && hydrations.size >= MAX_ACTIVE_HYDRATIONS) ||
+      otherBytes + byteLength > MAX_HYDRATION_TOTAL_BYTES
+    ) {
+      hydrations.delete(itemId);
+      return;
+    }
+    hydrations.delete(itemId);
+    hydrations.set(itemId, { baseFingerprint, text, nextTextOffset, byteLength });
+  }
+
   private async hydrateTruncatedText(
     item: T3ThreadItem,
+    hydrations: Map<string, T3HydrationProgress>,
     signal?: AbortSignal,
   ): Promise<T3ThreadItem> {
-    if (
-      (item.type !== "user_message" && item.type !== "assistant_message") ||
-      !item.textTruncated ||
-      typeof item.nextTextOffset !== "number"
-    ) {
+    if (!isHydratableTruncatedItem(item)) {
+      hydrations.delete(item.itemId);
       return item;
     }
 
-    let fullText = item.text ?? "";
-    let offset: number = item.nextTextOffset;
+    const baseText = item.text ?? "";
+    const baseOffset = item.nextTextOffset!;
+    const baseFingerprint = createHash("sha256")
+      .update(
+        JSON.stringify([
+          item.type,
+          item.position,
+          item.sourceThreadId ?? null,
+          baseText,
+          baseOffset,
+        ]),
+      )
+      .digest("hex");
+
+    const existing = hydrations.get(item.itemId);
+    let fullText: string;
+    let offset: number;
+    let byteLength: number;
+
+    if (
+      existing &&
+      existing.baseFingerprint === baseFingerprint &&
+      existing.nextTextOffset > baseOffset
+    ) {
+      fullText = existing.text;
+      offset = existing.nextTextOffset;
+      byteLength = existing.byteLength;
+    } else {
+      hydrations.delete(item.itemId);
+      fullText = baseText;
+      offset = baseOffset;
+      byteLength = Buffer.byteLength(baseText, "utf8");
+    }
+
+    if (byteLength >= MAX_HYDRATION_TOTAL_BYTES) {
+      hydrations.delete(item.itemId);
+      return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
+    }
+
     let pages = 0;
 
     while (pages < MAX_TEXT_CONTINUATION_PAGES) {
@@ -1035,20 +1330,37 @@ export class T3ThreadAdapter implements PublisherAdapter {
         signal,
       ));
       assertShareableThread(cont, this.options);
-      const chunkItem = cont.items.find((it) => it.itemId === item.itemId);
+      const chunkItem = selectMatchingContinuationChunk(item, cont.items, this.options.threadId);
       if (!chunkItem || typeof chunkItem.text !== "string") {
+        this.saveHydrationProgress(hydrations, item.itemId, baseFingerprint, baseOffset, fullText, offset, byteLength);
         return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
       }
-      fullText += chunkItem.text;
-      if (!chunkItem.textTruncated) {
+
+      const chunkBytes = Buffer.byteLength(chunkItem.text, "utf8");
+      if (byteLength + chunkBytes > MAX_HYDRATION_TOTAL_BYTES) {
+        hydrations.delete(item.itemId);
         return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
       }
-      if (typeof chunkItem.nextTextOffset !== "number" || chunkItem.nextTextOffset <= offset) {
+
+      fullText += chunkItem.text;
+      byteLength += chunkBytes;
+
+      if (!chunkItem.textTruncated) {
+        hydrations.delete(item.itemId);
+        return { ...item, text: fullText, textTruncated: false, nextTextOffset: null };
+      }
+      if (
+        typeof chunkItem.nextTextOffset !== "number" ||
+        !Number.isSafeInteger(chunkItem.nextTextOffset) ||
+        chunkItem.nextTextOffset <= offset
+      ) {
+        this.saveHydrationProgress(hydrations, item.itemId, baseFingerprint, baseOffset, fullText, offset, byteLength);
         return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
       }
       offset = chunkItem.nextTextOffset;
     }
 
+    this.saveHydrationProgress(hydrations, item.itemId, baseFingerprint, baseOffset, fullText, offset, byteLength);
     return { ...item, text: fullText, textTruncated: true, nextTextOffset: offset };
   }
 
@@ -1061,6 +1373,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const baseline = new Map(cursor?.baseline);
     const positions = new Map(cursor?.positions);
     const mutablePositions = new Map(cursor?.mutablePositions);
+    const hydrations = new Map(cursor?.hydrations);
     const overflowTracker = createOverflowPollTracker(mutablePositions, cursor);
     let afterPosition = cursor?.afterPosition ?? -1;
     let highWaterMark = afterPosition;
@@ -1071,47 +1384,66 @@ export class T3ThreadAdapter implements PublisherAdapter {
       assertShareableThread(page, this.options);
 
       const items: T3ThreadItem[] = [];
+      const pagePositions = new Map<string, number>();
       for (const item of page.items) {
-        positions.delete(item.itemId);
-        positions.set(item.itemId, item.position);
-        items.push(isRunningItem(item) ? item : await this.hydrateTruncatedText(item, signal));
+        pagePositions.set(item.itemId, item.position);
+        if (baseline.has(item.itemId) || mutablePositions.has(item.itemId) || hydrations.has(item.itemId)) {
+          positions.delete(item.itemId);
+          positions.set(item.itemId, item.position);
+        }
+        if (isRunningItem(item)) {
+          hydrations.delete(item.itemId);
+          items.push(item);
+        } else {
+          items.push(await this.hydrateTruncatedText(item, hydrations, signal));
+        }
       }
-      applyPageMutableItems(mutablePositions, items, overflowTracker, undefined, page.items);
+      applyPageMutableItems(
+        mutablePositions,
+        items,
+        overflowTracker,
+        undefined,
+        page.items,
+        { requireNextTextOffset: true },
+      );
+      for (const [id, pos] of mutablePositions) {
+        positions.delete(id);
+        positions.set(id, pos);
+      }
       const delta = collectPageDelta({ ...page, items }, baseline, afterPosition, threadId, Date.now());
       highWaterMark = Math.max(highWaterMark, delta.highWaterMark);
       for (const update of delta.updates) {
         updates.set(update.event.id, update);
         baseline.delete(update.event.id);
         baseline.set(update.event.id, update.revision);
+        const pos = pagePositions.get(update.event.id);
+        if (pos !== undefined) {
+          positions.delete(update.event.id);
+          positions.set(update.event.id, pos);
+        }
       }
 
       if (!page.hasMore) {
-        const overflow = finalizeOverflowPoll(mutablePositions, overflowTracker, false);
+        const overflow = finalizeOverflowPoll(mutablePositions, overflowTracker);
         let firstMutablePosition = overflow.unresolvedFloor ?? Infinity;
         for (const pos of mutablePositions.values()) {
           firstMutablePosition = Math.min(firstMutablePosition, pos);
         }
         const nextAfterPosition = Math.min(highWaterMark, firstMutablePosition - 1);
-        // Keep revisions and positions for items that the next poll can see again.
-        for (const id of baseline.keys()) {
-          if ((positions.get(id) ?? -1) <= nextAfterPosition && !mutablePositions.has(id)) {
-            baseline.delete(id);
-            positions.delete(id);
-          }
+        // Prune revisions, positions, and hydration progress only for entries strictly behind the cursor.
+        pruneSettledReplayEntries(baseline, positions, mutablePositions, nextAfterPosition, hydrations);
+        // Never evict entries still inside the active replay window; fail closed instead of
+        // risking silent re-emission of unchanged history on subsequent polls.
+        if (baseline.size > MAX_REPLAY_WINDOW_REVISIONS || positions.size > MAX_REPLAY_WINDOW_REVISIONS) {
+          throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
         }
-        for (const id of positions.keys()) {
-          if ((positions.get(id) ?? -1) <= nextAfterPosition && !mutablePositions.has(id)) {
-            positions.delete(id);
-          }
-        }
-        trimMapToMax(baseline, MAX_TRACKED_ITEMS_PER_THREAD);
-        trimMapToMax(positions, MAX_TRACKED_ITEMS_PER_THREAD);
         return {
           cursor: {
             afterPosition: nextAfterPosition,
             baseline,
             positions,
             mutablePositions,
+            ...(hydrations.size > 0 ? { hydrations } : {}),
             ...overflow,
           },
           updates,
@@ -1121,6 +1453,15 @@ export class T3ThreadAdapter implements PublisherAdapter {
         throw new Error("T3 thread pagination cursor did not advance");
       }
       afterPosition = page.nextPosition;
+
+      if (baseline.size > MAX_REPLAY_WINDOW_REVISIONS || positions.size > MAX_REPLAY_WINDOW_REVISIONS) {
+        const currentFirstMutable = computeTrackerFirstMutable(mutablePositions, overflowTracker);
+        const settledThrough = Math.min(afterPosition, currentFirstMutable - 1);
+        pruneSettledReplayEntries(baseline, positions, mutablePositions, settledThrough, hydrations);
+        if (baseline.size > MAX_REPLAY_WINDOW_REVISIONS || positions.size > MAX_REPLAY_WINDOW_REVISIONS) {
+          throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
+        }
+      }
     }
   }
 
@@ -1151,6 +1492,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const bridge = new PollingSyncBridge<T3DeltaCursor | undefined>({
       initialCursor,
       pollIntervalMs: this.options.pollIntervalMs,
+      maxTrackedIds: MAX_REPLAY_WINDOW_REVISIONS,
       fetchDelta: async (cursor, signal) => {
         try {
           const delta = await this.readDelta(cursor, signal);
