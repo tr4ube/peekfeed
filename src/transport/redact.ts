@@ -407,7 +407,13 @@ function redactUrlTokens(text: string): string {
   return parts.join("");
 }
 
-export function redactRelativeUrlQueries(text: string): string {
+interface RedactionEdit {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+export function redactRelativeUrlQueries(text: string, edits?: RedactionEdit[]): string {
   const firstQ = text.indexOf("?");
   if (firstQ === -1) {
     return text;
@@ -476,8 +482,8 @@ export function redactRelativeUrlQueries(text: string): string {
       ? "[REDACTED:QUERY]#[REDACTED:FRAGMENT]"
       : "[REDACTED:QUERY]";
 
-    parts.push(text.slice(cursor, queryStart));
-    parts.push(replacement);
+    parts.push(text.slice(cursor, queryStart), replacement);
+    edits?.push({ start: queryStart, end, replacement });
     cursor = end;
     qIdx = text.indexOf("?", cursor);
   }
@@ -1032,6 +1038,7 @@ function redactCliUserCredentialsWithState(
   text: string,
   initialOuterSquare = 0,
   initialOuterBrace = 0,
+  edits?: RedactionEdit[],
 ): {
   text: string;
   openState: CliOpenState | null;
@@ -1041,6 +1048,13 @@ function redactCliUserCredentialsWithState(
   let cursor = 0;
   let i = 0;
   let openState: CliOpenState | null = null;
+
+  const replaceCredential = (start: number, end: number, closingQuote = "") => {
+    const replacement = `[REDACTED:CREDENTIALS]${closingQuote}`;
+    parts.push(text.slice(cursor, start), replacement);
+    edits?.push({ start, end, replacement });
+    cursor = end;
+  };
 
   // Linear-time structured container tracker so `,`, `]`, and `}` act as delimiters
   // only in JSON/array/object contexts and NOT in plain shell arguments.
@@ -1174,9 +1188,7 @@ function redactCliUserCredentialsWithState(
           };
         }
 
-        parts.push(text.slice(cursor, eqEnd));
-        parts.push(`[REDACTED:CREDENTIALS]${res.closed ? quoteToken : ""}`);
-        cursor = j;
+        replaceCredential(eqEnd, j, res.closed ? quoteToken : "");
         i = j;
         skipRedactedMetaTo(j);
         if (j === len && tailOpenState) {
@@ -1202,9 +1214,7 @@ function redactCliUserCredentialsWithState(
         if (afterOptCont < len && text.charCodeAt(afterOptCont) === 0x3d /* = */) {
           const valueStart = afterOptCont + 1;
           if (valueStart === len) {
-            parts.push(text.slice(cursor, valueStart));
-            parts.push("[REDACTED:CREDENTIALS]");
-            cursor = len;
+            replaceCredential(valueStart, len);
             i = len;
             skipRedactedMetaTo(len);
             openState = {
@@ -1221,9 +1231,7 @@ function redactCliUserCredentialsWithState(
           }
           const argScan = scanShellArgTokenWithState(text, valueStart, inJson);
           if (argScan.end > valueStart) {
-            parts.push(text.slice(cursor, valueStart));
-            parts.push("[REDACTED:CREDENTIALS]");
-            cursor = argScan.end;
+            replaceCredential(valueStart, argScan.end);
             i = argScan.end;
             skipRedactedMetaTo(argScan.end);
             if (argScan.end === len && argScan.openState) {
@@ -1251,9 +1259,7 @@ function redactCliUserCredentialsWithState(
             inObject,
           );
           if (argScan.end > afterOptCont) {
-            parts.push(text.slice(cursor, afterOptCont));
-            parts.push("[REDACTED:CREDENTIALS]");
-            cursor = argScan.end;
+            replaceCredential(afterOptCont, argScan.end);
             i = argScan.end;
             skipRedactedMetaTo(argScan.end);
             if (argScan.end === len && argScan.openState) {
@@ -1293,9 +1299,7 @@ function redactCliUserCredentialsWithState(
             const valCode = text.charCodeAt(valueStart);
             if (valCode === 0x22 /* " */) {
               const res = scanQuotedSegmentEnd(text, valueStart + 1, "double");
-              parts.push(text.slice(cursor, valueStart + 1));
-              parts.push(`[REDACTED:CREDENTIALS]${res.closed ? '"' : ""}`);
-              cursor = res.end;
+              replaceCredential(valueStart + 1, res.end, res.closed ? '"' : "");
               i = res.end;
               skipRedactedMetaTo(res.end);
               if (!res.closed) {
@@ -1311,9 +1315,7 @@ function redactCliUserCredentialsWithState(
             }
             if (valCode === 0x27 /* ' */) {
               const res = scanQuotedSegmentEnd(text, valueStart + 1, "single");
-              parts.push(text.slice(cursor, valueStart + 1));
-              parts.push(`[REDACTED:CREDENTIALS]${res.closed ? "'" : ""}`);
-              cursor = res.end;
+              replaceCredential(valueStart + 1, res.end, res.closed ? "'" : "");
               i = res.end;
               skipRedactedMetaTo(res.end);
               if (!res.closed) {
@@ -1333,9 +1335,7 @@ function redactCliUserCredentialsWithState(
               text.charCodeAt(valueStart + 1) === 0x22 /* " */
             ) {
               const res = scanQuotedSegmentEnd(text, valueStart + 2, "json-double");
-              parts.push(text.slice(cursor, valueStart + 2));
-              parts.push(`[REDACTED:CREDENTIALS]${res.closed ? '\\"' : ""}`);
-              cursor = res.end;
+              replaceCredential(valueStart + 2, res.end, res.closed ? '\\"' : "");
               i = res.end;
               skipRedactedMetaTo(res.end);
               if (!res.closed && !res.stoppedAtJsonBoundary) {
@@ -1351,9 +1351,7 @@ function redactCliUserCredentialsWithState(
             }
             const argEnd = scanArrayUnquotedToken(text, valueStart);
             if (argEnd > valueStart) {
-              parts.push(text.slice(cursor, valueStart));
-              parts.push("[REDACTED:CREDENTIALS]");
-              cursor = argEnd;
+              replaceCredential(valueStart, argEnd);
               i = argEnd;
               skipRedactedMetaTo(argEnd);
               if (argEnd === len) {
@@ -1384,9 +1382,7 @@ function redactCliUserCredentialsWithState(
           if (sep.sawWhitespace) {
             const argScan = scanShellArgTokenWithState(text, sep.end, inJson);
             if (argScan.end > sep.end) {
-              parts.push(text.slice(cursor, sep.end));
-              parts.push("[REDACTED:CREDENTIALS]");
-              cursor = argScan.end;
+              replaceCredential(sep.end, argScan.end);
               i = argScan.end;
               skipRedactedMetaTo(argScan.end);
               if (argScan.end === len && argScan.openState) {
@@ -1444,9 +1440,7 @@ function redactCliUserCredentialsWithState(
           };
         }
 
-        parts.push(text.slice(cursor, valueStart));
-        parts.push(`[REDACTED:CREDENTIALS]${res.closed ? quoteToken : ""}`);
-        cursor = j;
+        replaceCredential(valueStart, j, res.closed ? quoteToken : "");
         i = j;
         skipRedactedMetaTo(j);
         if (j === len && tailOpenState) {
@@ -1514,9 +1508,7 @@ function redactCliUserCredentialsWithState(
     if (afterFlag === 0x3d /* = */) {
       const valueStart = afterCont + 1;
       if (valueStart === len) {
-        parts.push(text.slice(cursor, valueStart));
-        parts.push("[REDACTED:CREDENTIALS]");
-        cursor = len;
+        replaceCredential(valueStart, len);
         i = len;
         skipRedactedMetaTo(len);
         openState = {
@@ -1533,9 +1525,7 @@ function redactCliUserCredentialsWithState(
       }
       const argScan = scanShellArgTokenWithState(text, valueStart);
       if (argScan.end > valueStart) {
-        parts.push(text.slice(cursor, valueStart));
-        parts.push("[REDACTED:CREDENTIALS]");
-        cursor = argScan.end;
+        replaceCredential(valueStart, argScan.end);
         i = argScan.end;
         skipRedactedMetaTo(argScan.end);
         if (argScan.end === len && argScan.openState) {
@@ -1564,9 +1554,7 @@ function redactCliUserCredentialsWithState(
       }
       const argScan = scanShellArgTokenWithState(text, sep.end);
       if (argScan.end > sep.end) {
-        parts.push(text.slice(cursor, sep.end));
-        parts.push("[REDACTED:CREDENTIALS]");
-        cursor = argScan.end;
+        replaceCredential(sep.end, argScan.end);
         i = argScan.end;
         skipRedactedMetaTo(argScan.end);
         if (argScan.end === len && argScan.openState) {
@@ -1582,9 +1570,7 @@ function redactCliUserCredentialsWithState(
     if (isShort) {
       const argScan = scanShellArgTokenWithState(text, afterCont);
       if (argScan.end > afterCont) {
-        parts.push(text.slice(cursor, afterCont));
-        parts.push("[REDACTED:CREDENTIALS]");
-        cursor = argScan.end;
+        replaceCredential(afterCont, argScan.end);
         i = argScan.end;
         skipRedactedMetaTo(argScan.end);
         if (argScan.end === len && argScan.openState) {
@@ -1606,37 +1592,34 @@ function redactCliUserCredentialsWithState(
   return { text: parts.join(""), openState };
 }
 
-/** Preserve curl argument redaction across complete diagnostic lines from one stream. */
-export function createCurlCredentialLineRedactor() {
-  let state: CliOpenState | null = null;
-  const apply = (line: string, initial: CliOpenState | null) => {
-    const input = line + "\n";
-    let offset = 0;
-    let prefix = "";
-    if (initial) {
-      const continuation = consumeCliOpenState(input, initial);
-      if (continuation.nextState) return { text: "", state: continuation.nextState };
-      offset = continuation.consumed;
-      prefix = continuation.emit;
+/** Scan one original diagnostic line, including any credential continued from its predecessor. */
+export function redactCurlCredentialLine(line: string, initial: CliOpenState | null) {
+  const input = line + "\n";
+  const edits: RedactionEdit[] = [];
+  let offset = 0;
+  let prefix = "";
+  if (initial) {
+    const continuation = consumeCliOpenState(input, initial);
+    offset = continuation.consumed;
+    prefix = continuation.nextState ? "" : continuation.emit;
+    if (offset > 0) {
+      edits.push({ start: 0, end: Math.min(offset, line.length), replacement: prefix });
     }
-    const next = redactCliUserCredentialsWithState(input.slice(offset));
-    return { text: (prefix + next.text).replace(/\n$/, ""), state: next.openState };
-  };
-  return {
-    commit(line: string): string {
-      const next = apply(line, state);
-      state = next.state;
-      return next.text;
-    },
-    preview(lines: string[]): string[] {
-      let current = state;
-      return lines.map((line) => {
-        const next = apply(line, current);
-        current = next.state;
-        return next.text;
-      });
-    },
-  };
+    if (continuation.nextState) {
+      return { text: "", edits, state: continuation.nextState };
+    }
+  }
+
+  const credentialEdits: RedactionEdit[] = [];
+  const next = redactCliUserCredentialsWithState(input.slice(offset), 0, 0, credentialEdits);
+  for (const edit of credentialEdits) {
+    edits.push({
+      start: edit.start + offset,
+      end: Math.min(edit.end + offset, line.length),
+      replacement: edit.replacement,
+    });
+  }
+  return { text: (prefix + next.text).replace(/\n$/, ""), edits, state: next.openState };
 }
 
 type DiscardLineYamlPhase =

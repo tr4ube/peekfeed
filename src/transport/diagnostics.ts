@@ -20,7 +20,7 @@ import {
   type PendingFoldedKeyState,
 } from "./diagnostic-yaml-state.ts";
 
-import { createCurlCredentialLineRedactor, redactRelativeUrlQueries } from "./redact.ts";
+import { redactCurlCredentialLine, redactRelativeUrlQueries } from "./redact.ts";
 
 const DEFAULT_MAX_DIAGNOSTIC_CHARS = 2000;
 const DEFAULT_MAX_LINE_CHARS = 512;
@@ -2863,6 +2863,10 @@ function applyLineStructuralPreRedaction(
   text = secretHeaderRedacted.text;
   project(secretHeaderRedacted.edits);
 
+  const relativeQueryEdits: TextEdit[] = [];
+  text = redactRelativeUrlQueries(text, relativeQueryEdits);
+  project(relativeQueryEdits);
+
   return {
     text,
     spans: literalSpans,
@@ -2878,11 +2882,13 @@ function preScrubGroupLines(
   initialSpans: readonly TextSpan[],
   initialState: StructuralState,
   preserveLeadingZeroSpan: boolean,
-): { textWithNl: string; spans: TextSpan[] } {
+  firstCurlLine?: ReturnType<typeof redactCurlCredentialLine>,
+): { textWithNl: string; spans: TextSpan[]; hasCurlEdits: boolean } {
   const state: StructuralState = { ...initialState };
   let spans: TextSpan[] = initialSpans.map((s) => ({ start: s.start, end: s.end }));
   const transformedLines = new Array<string>(groupLines.length);
   let lineOffset = 0;
+  let hasCurlEdits = false;
 
   const projectLineEdits = (edits: readonly TextEdit[]) => {
     if (spans.length === 0 || edits.length === 0) {
@@ -2900,7 +2906,12 @@ function preScrubGroupLines(
   };
 
   for (let i = 0; i < groupLines.length; i += 1) {
-    const cleanLine = groupLines[i]!;
+    const curlLine = (i === 0 ? firstCurlLine : undefined) ??
+      redactCurlCredentialLine(groupLines[i]!, state.curl);
+    state.curl = curlLine.state;
+    hasCurlEdits ||= curlLine.edits.length > 0;
+    projectLineEdits(curlLine.edits);
+    const cleanLine = curlLine.text;
     const isBlank = cleanLine.trim().length === 0;
     const lineIndent = isBlank ? 0 : measureLeadingIndent(cleanLine);
 
@@ -3139,17 +3150,13 @@ function preScrubGroupLines(
   return {
     textWithNl: `${transformedLines.join("\n")}\n`,
     spans: mergeSpans(spans),
+    hasCurlEdits,
   };
 }
 
 const OPAQUE_REDACTION_PLACEHOLDER_RE = /^\[REDACTED(?::[A-Z0-9_]+)?\]$/;
 
-function isRedactionCoveredBySingleOpaqueMask(
-  cleanLine: string,
-  preMasked: string,
-  origPreText: string,
-  origScrubbed: string,
-): boolean {
+function findSingleOpaqueMask(cleanLine: string, preMasked: string): TextSpan | null {
   let prefixLen = 0;
   const minLen = Math.min(cleanLine.length, preMasked.length);
   while (prefixLen < minLen && cleanLine.charCodeAt(prefixLen) === preMasked.charCodeAt(prefixLen)) {
@@ -3165,13 +3172,24 @@ function isRedactionCoveredBySingleOpaqueMask(
     suffixLen += 1;
   }
   const replacement = preMasked.slice(prefixLen, preMasked.length - suffixLen);
-  if (!OPAQUE_REDACTION_PLACEHOLDER_RE.test(replacement)) {
-    return false;
-  }
-  const untouchedPrefix = cleanLine.slice(0, prefixLen);
-  const untouchedSuffix = suffixLen > 0 ? cleanLine.slice(cleanLine.length - suffixLen) : "";
+  return OPAQUE_REDACTION_PLACEHOLDER_RE.test(replacement)
+    ? { start: prefixLen, end: cleanLine.length - suffixLen }
+    : null;
+}
+
+function isRedactionCoveredBySingleOpaqueMask(
+  cleanLine: string,
+  preMasked: string,
+  origPreText: string,
+  origScrubbed: string,
+): boolean {
+  const span = findSingleOpaqueMask(cleanLine, preMasked);
+  if (!span) return false;
+
+  const untouchedPrefix = cleanLine.slice(0, span.start);
+  const untouchedSuffix = cleanLine.slice(span.end);
   const covered = (redacted: string) =>
-    redacted.length >= prefixLen + suffixLen &&
+    redacted.length >= untouchedPrefix.length + untouchedSuffix.length &&
     redacted.startsWith(untouchedPrefix) &&
     redacted.endsWith(untouchedSuffix);
   return covered(origPreText) && covered(origScrubbed);
@@ -3268,6 +3286,7 @@ function boundRedactedLine(line: string, maxLineChars: number): string {
 }
 
 interface StructuralState {
+  curl: ReturnType<typeof redactCurlCredentialLine>["state"];
   inPrivateKeyBlock: boolean;
   pendingUnclosedQuote: QuoteDelimiter | null;
   pendingSecretContinuation: SecretContinuationIndent | null;
@@ -3282,6 +3301,7 @@ interface StructuralState {
 }
 
 interface ActiveCrossingMatch {
+  hasCurlEdits: boolean;
   /** Single-line masked prefix strictly before the active crossing `[REDACTED:ENV]` span. */
   leadingText: string;
   /** Number of leading chars of the remaining `heldLines` joined text already covered by the active span. */
@@ -3461,20 +3481,10 @@ export class TunnelDiagnosticLog {
     const maxHeldChars = this.multilineMatcher
       ? Math.max(this.maxPendingLineChars, this.multilineMatcher.maxLiteralChars * 2)
       : 0;
-    const curlCredentials = createCurlCredentialLineRedactor();
+    let curlState: StructuralState["curl"] = null;
     const defaultSink = (line: string) => {
-      const redacted = redactRelativeUrlQueries(curlCredentials.commit(line));
-      this.appendRedactedLine(redacted.length > this.maxTotalChars ? "[REDACTED:TRUNCATED_OUTPUT]" : redacted);
+      this.appendRedactedLine(line.length > this.maxTotalChars ? "[REDACTED:TRUNCATED_OUTPUT]" : line);
     };
-
-    const scrubLine = (line: string) =>
-      scrubDiagnosticLine(
-        line,
-        this.workspaceRoot,
-        this.literalSecretMasker,
-        this.literalSpanMatcher,
-        this.hasOpaqueLiteralMasker,
-      );
 
     const clearPendingYamlKeyStates = () => {
       pendingExplicitKeyIndent = null;
@@ -3485,6 +3495,7 @@ export class TunnelDiagnosticLog {
     };
 
     const snapshotState = (): StructuralState => ({
+      curl: curlState,
       inPrivateKeyBlock,
       pendingUnclosedQuote,
       pendingSecretContinuation,
@@ -3499,6 +3510,7 @@ export class TunnelDiagnosticLog {
     });
 
     const restoreState = (state: StructuralState): void => {
+      curlState = state.curl;
       inPrivateKeyBlock = state.inPrivateKeyBlock;
       pendingUnclosedQuote = state.pendingUnclosedQuote;
       pendingSecretContinuation = state.pendingSecretContinuation;
@@ -3609,6 +3621,7 @@ export class TunnelDiagnosticLog {
       afterColon: string,
       colonIndent: number,
       isFlow: boolean,
+      scrubLine: (line: string) => ReturnType<typeof scrubDiagnosticLine>,
     ): string => {
       if (!isFlow && YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterColon)) {
         pendingSecretContinuation = {
@@ -3645,7 +3658,20 @@ export class TunnelDiagnosticLog {
       return `${leadingPrefix} [REDACTED:SECRET]`;
     };
 
-    const commitCompleteLine = (cleanLine: string, emitSink: ((line: string) => void) | null) => {
+    const commitStructuralLine = (
+      cleanLine: string,
+      emitSink: ((line: string) => void) | null,
+      useOriginalMasker = true,
+    ) => {
+      const scrubLine = (line: string) =>
+        scrubDiagnosticLine(
+          line,
+          this.workspaceRoot,
+          useOriginalMasker ? this.literalSecretMasker : this.literalSpanMatcher ?? undefined,
+          this.literalSpanMatcher,
+          useOriginalMasker && this.hasOpaqueLiteralMasker,
+        );
+
       const isBlank = cleanLine.trim().length === 0;
       const lineIndent = isBlank ? 0 : measureLeadingIndent(cleanLine);
 
@@ -3717,13 +3743,7 @@ export class TunnelDiagnosticLog {
           afterQuote,
         );
         if (siblingMatch) {
-          const scrubbedSibling = scrubDiagnosticLine(
-            siblingMatch[2]!,
-            this.workspaceRoot,
-            this.literalSecretMasker,
-            this.literalSpanMatcher,
-            this.hasOpaqueLiteralMasker,
-          );
+          const scrubbedSibling = scrubLine(siblingMatch[2]!);
           if (scrubbedSibling.unclosedQuote !== null) {
             pendingUnclosedQuote = scrubbedSibling.unclosedQuote;
           } else if (scrubbedSibling.secretContinuation !== null) {
@@ -3739,13 +3759,7 @@ export class TunnelDiagnosticLog {
           return;
         }
         if (afterQuote.trim().length > 0 && !/^[ \t]*[,}\];]*[ \t]*$/.test(afterQuote)) {
-          const scrubbedTail = scrubDiagnosticLine(
-            afterQuote,
-            this.workspaceRoot,
-            this.literalSecretMasker,
-            this.literalSpanMatcher,
-            this.hasOpaqueLiteralMasker,
-          );
+          const scrubbedTail = scrubLine(afterQuote);
           if (scrubbedTail.unclosedQuote !== null) {
             pendingUnclosedQuote = scrubbedTail.unclosedQuote;
           }
@@ -3774,13 +3788,7 @@ export class TunnelDiagnosticLog {
           } else {
             const beforeBegin = afterSingleLineScrub.slice(0, remainingBegin.index);
             const scrubbedPrefixResult = beforeBegin
-              ? scrubDiagnosticLine(
-                  beforeBegin,
-                  this.workspaceRoot,
-                  this.literalSecretMasker,
-                  this.literalSpanMatcher,
-                  this.hasOpaqueLiteralMasker,
-                )
+              ? scrubLine(beforeBegin)
               : null;
             if (scrubbedPrefixResult?.unclosedQuote) {
               pendingUnclosedQuote = scrubbedPrefixResult.unclosedQuote;
@@ -3860,6 +3868,7 @@ export class TunnelDiagnosticLog {
                   inlineColon[2]!,
                   savedFolded.indent,
                   savedFolded.isFlow,
+                  scrubLine,
                 ).trimEnd();
                 if (emitSink && out.length > 0) emitSink(out);
                 return;
@@ -3885,6 +3894,7 @@ export class TunnelDiagnosticLog {
                   afterSep,
                   savedFolded.indent,
                   savedFolded.isFlow,
+                  scrubLine,
                 ).trimEnd();
                 if (emitSink && out.length > 0) emitSink(out);
                 return;
@@ -3985,6 +3995,7 @@ export class TunnelDiagnosticLog {
             afterColon,
             lineIndent,
             isFlowExplicit,
+            scrubLine,
           ).trimEnd();
           yamlFlowDepth = advanceDiagnosticYamlFlowDepth(workingLine, prevFlowDepth);
           if (isFlowExplicit && yamlFlowDepth > 0 && pendingUnclosedQuote === null) {
@@ -4119,6 +4130,45 @@ export class TunnelDiagnosticLog {
       emitSink(scrubbed);
     };
 
+    const commitCompleteLine = (line: string, emitSink: ((line: string) => void) | null) => {
+      const curlLine = redactCurlCredentialLine(line, curlState);
+      curlState = curlLine.state;
+      if (emitSink && curlLine.edits.length > 0) {
+        const saved = snapshotState();
+        const literalSpans = this.literalSpanMatcher?.findSpans(line, { mergeAdjacent: true }) ?? [];
+        let suppressLine = false;
+        if (this.hasOpaqueLiteralMasker) {
+          const masked = applyLiteralSecretMasker(line, this.literalSecretMasker);
+          if (masked !== line) {
+            // Use only the masked span. Callback output may still contain raw credentials.
+            const span = findSingleOpaqueMask(line, masked);
+            if (span && span.start < span.end) {
+              literalSpans.push(span);
+            } else {
+              suppressLine = true;
+            }
+          }
+        }
+
+        if (suppressLine) {
+          emitSink("[REDACTED:ENV]");
+        } else {
+          const prepared = preScrubGroupLines([line], literalSpans, saved, false, curlLine);
+          const safe = applySpansReplacement(
+            prepared.textWithNl,
+            prepared.spans,
+            "[REDACTED:ENV]",
+          ).slice(0, -1);
+          commitStructuralLine(safe, emitSink, false);
+          restoreState(saved);
+        }
+        // Replay the original syntax for the other structural continuations.
+        commitStructuralLine(line, null, false);
+        return;
+      }
+      commitStructuralLine(line, emitSink);
+    };
+
     const commitLinesSlice = (
       lines: readonly string[],
       lineStarts: readonly number[],
@@ -4208,6 +4258,7 @@ export class TunnelDiagnosticLog {
           isLeadingGroup,
         );
 
+        const useOriginalMasker = !preScrubbed.hasCurlEdits && !leadingMatch?.hasCurlEdits;
         let replaced: string;
         if (isLeadingGroup) {
           let out = `${leadingMatch.leadingText}[REDACTED:ENV]`;
@@ -4239,7 +4290,7 @@ export class TunnelDiagnosticLog {
           // Emit the merged line with the structural state from before the crossing match began,
           // then advance from the compacted replay state across the remaining original lines.
           restoreState(leadingMatch.preState);
-          commitCompleteLine(replaced, emitSink);
+          commitStructuralLine(replaced, emitSink, useOriginalMasker);
           restoreState(leadingMatch.replayedState);
           for (const idx of idxs) {
             commitCompleteLine(lines[idx]!, null);
@@ -4250,7 +4301,7 @@ export class TunnelDiagnosticLog {
         // Snapshot structural state before emitting the multiline-masked line, then replay the
         // original lines without emission so cross-line structural continuations (quotes, YAML
         // blocks, PEM blocks, CLI arrays) stay faithful to the original output.
-        commitCompleteLine(replaced, emitSink);
+        commitStructuralLine(replaced, emitSink, useOriginalMasker);
         restoreState(saved);
         for (const idx of idxs) {
           commitCompleteLine(lines[idx]!, null);
@@ -4346,7 +4397,7 @@ export class TunnelDiagnosticLog {
         } finally {
           restoreState(saved);
         }
-        return curlCredentials.preview(preview).map(redactRelativeUrlQueries);
+        return preview;
       });
     }
 
@@ -4506,6 +4557,7 @@ export class TunnelDiagnosticLog {
         const newPreState = inheritingActive ? activeMatch!.preState : snapshotState();
 
         let newLeadingText: string;
+        let hasCurlEdits = inheritingActive && activeMatch!.hasCurlEdits;
         if (inheritingActive && crossingIdx === 0) {
           newLeadingText = activeMatch!.leadingText;
         } else {
@@ -4534,6 +4586,7 @@ export class TunnelDiagnosticLog {
             preScrubStartState,
             inheritingActive,
           );
+          hasCurlEdits ||= preScrubbed.hasCurlEdits;
           const projected = preScrubbed.spans;
           if (inheritingActive && projected.length === 1 && projected[0]!.start === 0) {
             newLeadingText = activeMatch!.leadingText;
@@ -4566,6 +4619,7 @@ export class TunnelDiagnosticLog {
 
         activeMatch = {
           leadingText: newLeadingText,
+          hasCurlEdits,
           coveredChars: crossingSpan.end - splitPos,
           preState: newPreState,
           replayedState: newReplayedState,

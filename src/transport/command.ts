@@ -589,13 +589,13 @@ function stripSurroundingDelimiters(
     if (structuredFieldEnd) {
       return candidate.slice(0, structuredFieldEnd.index);
     }
-    const closingQuoteMatch = /^([\s\S]*)'[,;.)\]}]*$/.exec(candidate);
+    const closingQuoteMatch = /^([\s\S]*)'[,;.!?:|)\]}]*$/.exec(candidate);
     if (closingQuoteMatch) {
       return closingQuoteMatch[1]!;
     }
   }
   const unwrapped = stripMatchedWrappers(prefix, candidate);
-  if (quotedByHardDelimiter) {
+  if (quotedByHardDelimiter || unwrapped !== candidate) {
     return unwrapped;
   }
   return trimTrailingUrlPunctuation(unwrapped);
@@ -3631,8 +3631,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
               } else if (emitPendingToken(ch)) {
                 return;
               }
-              if (ch === '"' || ch === "`") {
-                openingHardQuote = ch;
+              if (ch === '"' || ch === "`" || ch === "<") {
+                openingHardQuote = ch === "<" ? ">" : ch;
               } else {
                 openingHardQuote = undefined;
               }

@@ -7833,7 +7833,58 @@ describe("Astra review regression tests (Windows taskkill retryability, relative
     }
   });
 
-  test("CommandTunnelAdapter preserves trailing URL punctuation inside quote-delimited URLs while still trimming unquoted framing", async () => {
+  test("TunnelDiagnosticLog redacts curl credentials before literal masks obscure the flag", () => {
+    for (const literalSecretMasker of [
+      EnvLiteralMasker.fromExactLiterals(["curl -u"]),
+      (line: string) => line.replace("curl -u", "[REDACTED:ENV]"),
+    ]) {
+      const log = new TunnelDiagnosticLog({ literalSecretMasker });
+      const stream = log.createStreamCollector();
+      stream.push("curl -u alice:buttercup https://example.test/inline\n");
+      stream.push("curl -u " + "\\\n");
+      stream.push("  alice:buttercup https://example.test/continued\n");
+      const output = log.format();
+
+      expect(output).not.toContain("alice");
+      expect(output).not.toContain("buttercup");
+      expect(output).not.toContain("curl -u");
+      expect(output).toContain("[REDACTED:ENV] [REDACTED:CREDENTIALS] https://example.test/inline");
+      expect(output).toContain("[REDACTED:CREDENTIALS] https://example.test/continued");
+    }
+  });
+
+  test("TunnelDiagnosticLog rejects opaque mask output that changes curl credentials", () => {
+    const log = new TunnelDiagnosticLog({
+      literalSecretMasker: (line) => line.replace("curl -u", "alice:buttercup"),
+    });
+    log.createStreamCollector().push("curl -u alice:buttercup https://example.test/inline\n");
+
+    expect(log.format()).toBe("[REDACTED:ENV]");
+  });
+
+  test("TunnelDiagnosticLog projects a multiline literal mask over the original curl continuation", () => {
+    const log = new TunnelDiagnosticLog({
+      literalSecretMasker: EnvLiteralMasker.fromExactLiterals(["notice\ncurl -u"]),
+    });
+    const stream = log.createStreamCollector();
+    stream.push("notice\ncurl -u " + "\\\n");
+    stream.push("  alice:buttercup https://example.test/continued\n");
+
+    expect(log.format()).not.toContain("alice:buttercup");
+    expect(log.format()).toContain("[REDACTED:CREDENTIALS] https://example.test/continued");
+  });
+
+  test("TunnelDiagnosticLog preserves relative query redaction when a literal masks the path", () => {
+    const log = new TunnelDiagnosticLog({
+      literalSecretMasker: EnvLiteralMasker.fromExactLiterals(["/share"]),
+    });
+    log.createStreamCollector().push("Visit /share?route=buttercup.\n");
+
+    expect(log.format()).toContain("[REDACTED:ENV]?[REDACTED:QUERY]");
+    expect(log.format()).not.toContain("buttercup");
+  });
+
+  test("CommandTunnelAdapter preserves trailing URL punctuation inside wrapped URLs while still trimming unquoted framing", async () => {
     const cases: Array<{
       id: string;
       chunks: string[];
@@ -7885,6 +7936,26 @@ describe("Astra review regression tests (Windows taskkill retryability, relative
         chunks: ['"https://demo.example.test/?route=blue!"\n'],
         expected: "https://demo.example.test/?route=blue!",
         urlPattern: /https:\/\/\S+/,
+      },
+      {
+        id: "s-paren-bang",
+        chunks: ["(https://demo.example.test/?route=blue!)\n"],
+        expected: "https://demo.example.test/?route=blue!",
+      },
+      {
+        id: "s-bracket-comma-outside-period",
+        chunks: ["[https://demo.example.test/?route=blue,].\n"],
+        expected: "https://demo.example.test/?route=blue,",
+      },
+      {
+        id: "s-single-quote-bang-outside-bang",
+        chunks: ["'https://demo.example.test/?route=blue!'!\n"],
+        expected: "https://demo.example.test/?route=blue!",
+      },
+      {
+        id: "s-angle-bang-outside-period",
+        chunks: ["<https://demo.example.test/?route=blue!>.\n"],
+        expected: "https://demo.example.test/?route=blue!",
       },
       {
         id: "s-unquoted-sentence-bang-still-trimmed",
