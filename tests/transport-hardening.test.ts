@@ -2801,7 +2801,7 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     expect(autoRun.fetchCalls).toContain("https://proxy.example.test/prefix/api/knock?route=blue");
     expect(autoRun.fetchCalls).toContain("https://proxy.example.test/prefix/api/stream/status?route=blue");
     expect(autoRun.fetchCalls).toContain(
-      "https://proxy.example.test/prefix/api/stream/events?route=blue&afterSeq=0&limit=500",
+      "https://proxy.example.test/prefix/api/stream/events?route=blue&afterSeq=0&limit=500&waitMs=0",
     );
     expect(autoRun.eventSourceUrls).toEqual([
       "https://proxy.example.test/prefix/api/stream/sse?route=blue&token=tok-routed-1",
@@ -2824,10 +2824,10 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       "https://proxy.example.test/prefix/api/knock/g-route-1/status?route=blue&token=stale&afterSeq=99",
     );
     expect(manualRun.fetchCalls).toContain(
-      "https://proxy.example.test/prefix/api/stream/events?route=blue&token=stale&afterSeq=0&limit=500",
+      "https://proxy.example.test/prefix/api/stream/events?route=blue&token=stale&afterSeq=0&limit=500&waitMs=0",
     );
     expect(manualRun.eventSourceUrls).toEqual([
-      "https://proxy.example.test/prefix/api/stream/sse?route=blue&afterSeq=99&token=tok%27special%261",
+      "https://proxy.example.test/prefix/api/stream/sse?route=blue&token=tok%27special%261",
     ]);
 
     // Case 3: Generated shell commands in Guest UI POSIX single-quote multi-param URLs and tokens.
@@ -12366,6 +12366,545 @@ describe("Astra PR #26 review regression tests (throwing onSpawnedCleanup teardo
       expect(receivedRequestUrls[4]).toBe(
         "/api/stream/search?route=blue&afterSeq=10&limit=1&waitMs=25000&q=needle-target",
       );
+    } finally {
+      await new Promise<void>((resolveClose) => gatewayServer.close(() => resolveClose()));
+      await sidecar.close();
+    }
+  });
+});
+
+describe("Astra PR #26 re-review regression tests (startup timeout with pending onSpawnedCleanup & browser backlog waitMs)", () => {
+  test("Finding 1a: CloudflareTunnelAdapter enforces startupTimeoutMs while onSpawnedCleanup is pending, awaits child exit, and ignores late settlement", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-cf-reg-timeout-"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const fakeBin = join(tempDir, "fake-cloudflared");
+      writeFileSync(
+        fakeBin,
+        "#!/bin/sh\necho 'https://demo-pending-reg.trycloudflare.com' >&2\nsleep 30\n",
+      );
+      chmodSync(fakeBin, 0o755);
+
+      // Case 1: Real spawned process prints URL immediately, onSpawnedCleanup never settles, 50ms timeout.
+      let realChild: ChildProcess | undefined;
+      const realAdapter = new CloudflareTunnelAdapter({
+        binaryPath: fakeBin,
+        startupTimeoutMs: 50,
+        terminateOptions: { termGraceMs: 300, killGraceMs: 500 },
+        spawnImpl: ((cmd: string, args: readonly string[], opts: Parameters<typeof realSpawn>[2]) => {
+          realChild = realSpawn(cmd, args, opts);
+          return realChild;
+        }) as unknown as typeof spawn,
+      });
+
+      const startedAt = Date.now();
+      let caughtReal: unknown;
+      try {
+        await realAdapter.start({
+          localPort: 4173,
+          streamId: "stream-cf-pending-timeout-real",
+          onSpawnedCleanup: (() => new Promise<void>(() => {})) as unknown as (
+            cleanup: () => Promise<void>,
+          ) => void,
+        });
+      } catch (err) {
+        caughtReal = err;
+      }
+      const elapsedReal = Date.now() - startedAt;
+      expect(caughtReal).toBeInstanceOf(Error);
+      expect((caughtReal as Error).message).toMatch(/Timed out after 50ms/i);
+      expect(elapsedReal).toBeLessThan(1_500);
+      expect(realChild).toBeDefined();
+      expect(realChild!.exitCode !== null || realChild!.signalCode !== null).toBe(true);
+      if (realChild!.pid !== undefined) {
+        expect(pidAlive(realChild!.pid)).toBe(false);
+      }
+
+      // Case 2: Controlled fake child with delayed exit (30ms) + never-settling, late-resolving, and late-rejecting callbacks.
+      for (const mode of ["never", "late-resolve", "late-reject"] as const) {
+        const fake = createControlledFakeChild({ pid: 62000 + mode.length, exitOnTermDelayMs: 30 });
+        const adapter = new CloudflareTunnelAdapter({
+          binaryPath: fakeBin,
+          startupTimeoutMs: 50,
+          terminateOptions: { termGraceMs: 500, killGraceMs: 500 },
+          spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+        });
+
+        let lateResolve: (() => void) | undefined;
+        let lateReject: ((err: Error) => void) | undefined;
+
+        const t0 = Date.now();
+        let caught: unknown;
+        try {
+          await adapter.start({
+            localPort: 4173,
+            streamId: `stream-cf-timeout-${mode}`,
+            onSpawnedCleanup: (() => {
+              setTimeout(() => {
+                fake.stderr.write("https://demo-timeout-cb.trycloudflare.com\n");
+              }, 5);
+              return new Promise<void>((resolve, reject) => {
+                lateResolve = resolve;
+                lateReject = reject;
+              });
+            }) as unknown as (cleanup: () => Promise<void>) => void,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(Date.now() - t0).toBeLessThan(1_000);
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toMatch(/Timed out after 50ms/i);
+        expect(fake.signals).toEqual(["SIGTERM"]);
+        expect(fake.hasExited()).toBe(true);
+
+        if (mode === "late-resolve") {
+          lateResolve?.();
+        } else if (mode === "late-reject") {
+          lateReject?.(new Error("synthetic late cloudflared registration rejection"));
+        }
+      }
+
+      // Case 3: Slow onSpawnedCleanup that settles BEFORE the startup timeout still succeeds cleanly.
+      const fakeOk = createControlledFakeChild({ pid: 62099, exitOnTermDelayMs: 10 });
+      const okAdapter = new CloudflareTunnelAdapter({
+        binaryPath: fakeBin,
+        startupTimeoutMs: 500,
+        terminateOptions: { termGraceMs: 500, killGraceMs: 500 },
+        spawnImpl: (() => fakeOk.proc) as unknown as typeof spawn,
+      });
+      let regResolved = false;
+      const handle = await okAdapter.start({
+        localPort: 4173,
+        streamId: "stream-cf-slow-ok",
+        onSpawnedCleanup: (() => {
+          setTimeout(() => {
+            fakeOk.stderr.write("https://demo-slow-ok.trycloudflare.com\n");
+          }, 5);
+          return new Promise<void>((resolve) => {
+            setTimeout(() => {
+              regResolved = true;
+              resolve();
+            }, 30);
+          });
+        }) as unknown as (cleanup: () => Promise<void>) => void,
+      });
+      expect(regResolved).toBe(true);
+      expect(handle.publicUrl).toBe("https://demo-slow-ok.trycloudflare.com");
+      await handle.close();
+      expect(fakeOk.hasExited()).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 1b: CommandTunnelAdapter enforces startupTimeoutMs while onSpawnedCleanup is pending, awaits child exit, and ignores late settlement", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // Case 1: Real spawned process prints URL immediately, onSpawnedCleanup never settles, 50ms timeout.
+      let realChild: ChildProcess | undefined;
+      const realAdapter = new CommandTunnelAdapter({
+        commandTemplate: "echo https://demo-cmd-pending.example.test && sleep 30",
+        startupTimeoutMs: 50,
+        terminateOptions: { termGraceMs: 300, killWaitMs: 500 },
+        spawnImpl: ((cmd: string, opts: Parameters<typeof realSpawn>[1]) => {
+          realChild = realSpawn(cmd, opts);
+          return realChild;
+        }) as unknown as typeof spawn,
+      });
+
+      const startedAt = Date.now();
+      let caughtReal: unknown;
+      try {
+        await realAdapter.start({
+          localPort: 4173,
+          streamId: "stream-cmd-pending-timeout-real",
+          onSpawnedCleanup: (() => new Promise<void>(() => {})) as unknown as (
+            cleanup: () => Promise<void>,
+          ) => void,
+        });
+      } catch (err) {
+        caughtReal = err;
+      }
+      const elapsedReal = Date.now() - startedAt;
+      expect(caughtReal).toBeInstanceOf(Error);
+      expect((caughtReal as Error).message).toMatch(/Timed out after 50ms/i);
+      expect(elapsedReal).toBeLessThan(1_500);
+      expect(realChild).toBeDefined();
+      expect(realChild!.exitCode !== null || realChild!.signalCode !== null).toBe(true);
+      if (realChild!.pid !== undefined) {
+        expect(pidAlive(realChild!.pid)).toBe(false);
+      }
+
+      // Case 2: Controlled fake child with delayed exit (30ms) + never-settling, late-resolving, and late-rejecting callbacks.
+      for (const mode of ["never", "late-resolve", "late-reject"] as const) {
+        const fake = createControlledFakeChild({ exitOnTermDelayMs: 30 });
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: "synthetic-tunnel --port {port}",
+          startupTimeoutMs: 50,
+          terminateOptions: { termGraceMs: 500, killWaitMs: 500 },
+          spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+        });
+
+        let lateResolve: (() => void) | undefined;
+        let lateReject: ((err: Error) => void) | undefined;
+
+        const t0 = Date.now();
+        let caught: unknown;
+        try {
+          await adapter.start({
+            localPort: 4173,
+            streamId: `stream-cmd-timeout-${mode}`,
+            onSpawnedCleanup: (() => {
+              setTimeout(() => {
+                fake.stdout.write("https://demo-cmd-timeout-cb.example.test\n");
+              }, 5);
+              return new Promise<void>((resolve, reject) => {
+                lateResolve = resolve;
+                lateReject = reject;
+              });
+            }) as unknown as (cleanup: () => Promise<void>) => void,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(Date.now() - t0).toBeLessThan(1_000);
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toMatch(/Timed out after 50ms/i);
+        expect(fake.signals).toEqual(["SIGTERM"]);
+        expect(fake.hasExited()).toBe(true);
+
+        if (mode === "late-resolve") {
+          lateResolve?.();
+        } else if (mode === "late-reject") {
+          lateReject?.(new Error("synthetic late command registration rejection"));
+        }
+      }
+
+      // Case 3: Slow onSpawnedCleanup that settles BEFORE the startup timeout still succeeds cleanly.
+      const fakeOk = createControlledFakeChild({ exitOnTermDelayMs: 10 });
+      const okAdapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 500,
+        terminateOptions: { termGraceMs: 500, killWaitMs: 500 },
+        spawnImpl: (() => fakeOk.proc) as unknown as typeof spawn,
+      });
+      let regResolved = false;
+      const handle = await okAdapter.start({
+        localPort: 4173,
+        streamId: "stream-cmd-slow-ok",
+        onSpawnedCleanup: (() => {
+          setTimeout(() => {
+            fakeOk.stdout.write("https://demo-cmd-slow-ok.example.test\n");
+          }, 5);
+          return new Promise<void>((resolve) => {
+            setTimeout(() => {
+              regResolved = true;
+              resolve();
+            }, 30);
+          });
+        }) as unknown as (cleanup: () => Promise<void>) => void,
+      });
+      expect(regResolved).toBe(true);
+      expect(handle.publicUrl).toBe("https://demo-cmd-slow-ok.example.test");
+      await handle.close();
+      expect(fakeOk.hasExited()).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("Finding 2: Browser backlog requests send waitMs=0 and strip inherited waitMs/afterSeq/limit while preserving routing params", async () => {
+    // 1. Unit check on guest UI buildGuestApiUrl with raw/encoded waitMs & empty routing segments.
+    const evalGuestApiUrl = (locationHref: string, endpointPath: string, extraQuery?: string) => {
+      const html = renderGuestUiHtml({ shareUrl: locationHref, pagePath: "/" });
+      const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+      const normMatch = scriptBody.match(/function normalizeBaseUrl\(urlStr\) \{[\s\S]*?\n    \}/);
+      const appendMatch = scriptBody.match(
+        /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
+      );
+      const resolveMatch = scriptBody.match(/function resolveGuestApiBaseUrl\(\) \{[\s\S]*?\n    \}/);
+      const buildMatch = scriptBody.match(
+        /function buildGuestApiUrl\(endpointPath, extraQuery\) \{[\s\S]*?\n    \}/,
+      );
+      expect(normMatch).not.toBeNull();
+      expect(appendMatch).not.toBeNull();
+      expect(resolveMatch).not.toBeNull();
+      expect(buildMatch).not.toBeNull();
+
+      const locUrl = new URL(locationHref);
+      const fakeLoc = {
+        href: locUrl.href,
+        origin: locUrl.origin,
+        pathname: locUrl.pathname,
+        search: locUrl.search,
+      };
+      const fn = new Function(
+        "baseUrl",
+        "window",
+        "location",
+        "document",
+        `${normMatch![0]}\n${appendMatch![0]}\n${resolveMatch![0]}\n${buildMatch![0]}\nreturn buildGuestApiUrl;`,
+      )(
+        locationHref,
+        { location: fakeLoc },
+        fakeLoc,
+        { body: { dataset: { shareUrl: locationHref, pagePath: "/" } } },
+      ) as (ep: string, extra?: string) => string;
+      return fn(endpointPath, extraQuery);
+    };
+
+    expect(
+      evalGuestApiUrl(
+        "https://demo.example.test/?route=blue&waitMs=25000",
+        "/api/stream/events",
+        "afterSeq=0&limit=500&waitMs=0",
+      ),
+    ).toBe("https://demo.example.test/api/stream/events?route=blue&afterSeq=0&limit=500&waitMs=0");
+
+    expect(
+      evalGuestApiUrl(
+        "https://demo.example.test/prefix?route=a%20b&&wait%4ds=25000&afterSeq=99&limit=1&sig=x%2Fy",
+        "/api/stream/events?afterSeq=12&limit=200",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=12&limit=200");
+
+    expect(
+      evalGuestApiUrl(
+        "https://demo.example.test/prefix?route=blue&afterSeq=99&waitMs=25000",
+        "/api/stream/sse",
+        "token=synthetic-guest-tok",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/sse?route=blue&waitMs=25000&token=synthetic-guest-tok");
+
+    // 2. End-to-end: quiet stream (0 events) behind synthetic routing gateway with `?route=blue&waitMs=25000`.
+    //    Execute the real guest viewer script's fetchAuthorizedBacklog() and pollIncrementalEvents().
+    const session = new SharedStreamSession({
+      title: "Quiet Backlog Hardening",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat" },
+      ttlMs: 60_000,
+    });
+    const sidecar = new PeekfeedSidecarServer({ session });
+    const { localUrl } = await sidecar.start();
+
+    const receivedRequestUrls: string[] = [];
+    const gatewayServer = createServer(async (req, res) => {
+      const rawUrl = req.url ?? "/";
+      receivedRequestUrls.push(rawUrl);
+      const forwardUrl = new URL(rawUrl, localUrl);
+      try {
+        const headers: Record<string, string> = {};
+        if (typeof req.headers.authorization === "string") {
+          headers.authorization = req.headers.authorization;
+        }
+        if (typeof req.headers.accept === "string") {
+          headers.accept = req.headers.accept;
+        }
+        if (typeof req.headers["content-type"] === "string") {
+          headers["content-type"] = req.headers["content-type"];
+        }
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const upstream = await fetch(forwardUrl.toString(), {
+          method: req.method,
+          headers,
+          body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
+        });
+        const bodyBuf = Buffer.from(await upstream.arrayBuffer());
+        res.writeHead(upstream.status, {
+          "Content-Type": upstream.headers.get("content-type") ?? "application/json",
+        });
+        res.end(bodyBuf);
+      } catch (err) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(err) }));
+      }
+    });
+    await new Promise<void>((resolveListen) => gatewayServer.listen(0, "127.0.0.1", () => resolveListen()));
+    const addr = gatewayServer.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected numeric gateway port");
+
+    try {
+      const shareUrlWithWait = `http://127.0.0.1:${addr.port}/?route=blue&waitMs=25000`;
+      const { guestToken } = await knockAndWaitForApproval(
+        shareUrlWithWait,
+        "Guest",
+        "viewer-backlog-test",
+        () => {},
+      );
+      receivedRequestUrls.length = 0;
+
+      const html = renderGuestUiHtml({ shareUrl: shareUrlWithWait, pagePath: "/" });
+      const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+      expect(scriptBody.length).toBeGreaterThan(0);
+
+      const makeEl = () => ({
+        textContent: "",
+        innerHTML: "",
+        className: "",
+        title: "",
+        disabled: false,
+        value: "",
+        style: {} as Record<string, string>,
+        dataset: {} as Record<string, string>,
+        classList: { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false },
+        addEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        appendChild: () => {},
+        scrollTo: () => {},
+        getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }),
+      });
+      const elements = new Map<string, ReturnType<typeof makeEl>>();
+      const getEl = (id: string) => {
+        let el = elements.get(id);
+        if (!el) {
+          el = makeEl();
+          elements.set(id, el);
+        }
+        return el;
+      };
+      const fakeDoc = {
+        visibilityState: "visible",
+        title: "",
+        body: {
+          dataset: { shareUrl: shareUrlWithWait, pagePath: "/" },
+          classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+        },
+        documentElement: { scrollHeight: 800, clientHeight: 800 },
+        getElementById: (id: string) => getEl(id),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        createElement: () => makeEl(),
+      };
+      const locUrl = new URL(shareUrlWithWait);
+      const fakeLoc = {
+        href: locUrl.href,
+        origin: locUrl.origin,
+        pathname: locUrl.pathname,
+        search: locUrl.search,
+      };
+      const fakeWin = {
+        location: fakeLoc,
+        scrollY: 0,
+        innerHeight: 800,
+        addEventListener: () => {},
+        scrollTo: () => {},
+      };
+      const createdSseUrls: string[] = [];
+      class StubEventSource {
+        url: string;
+        constructor(url: string) {
+          this.url = url;
+          createdSseUrls.push(url);
+        }
+        addEventListener() {}
+        close() {}
+      }
+
+      const instrumented = `${scriptBody}
+      return {
+        setGuestAuth: (tok) => {
+          guestToken = tok;
+          streamState = "active";
+          sseErrored = true;
+        },
+        getSyncEpoch: () => syncEpoch,
+        fetchAuthorizedBacklog,
+        pollIncrementalEvents,
+        connectSse,
+        stopLiveBackgroundTasks,
+      };`;
+
+      const viewerApi = new Function(
+        "window",
+        "document",
+        "location",
+        "navigator",
+        "fetch",
+        "EventSource",
+        "Element",
+        "HTMLDetailsElement",
+        instrumented,
+      )(
+        fakeWin,
+        fakeDoc,
+        fakeLoc,
+        { clipboard: { writeText: async () => {} } },
+        fetch,
+        StubEventSource,
+        class {},
+        class {},
+      ) as {
+        setGuestAuth: (tok: string) => void;
+        getSyncEpoch: () => number;
+        fetchAuthorizedBacklog: (
+          activeEpoch: number,
+          opts?: { authoritative?: boolean; timeoutMs?: number },
+        ) => Promise<{ aborted: boolean; totalAdded: number; timedOut?: boolean }>;
+        pollIncrementalEvents: (opts?: { waitMs?: number }) => Promise<void>;
+        connectSse: () => void;
+        stopLiveBackgroundTasks: () => void;
+      };
+
+      try {
+        // Let boot()'s initial /api/info settle, then clear recorded URLs and test backlog + poll + SSE.
+        await new Promise((r) => setTimeout(r, 50));
+        receivedRequestUrls.length = 0;
+        viewerApi.setGuestAuth(guestToken);
+
+        const backlogStart = Date.now();
+        const backlogRes = await viewerApi.fetchAuthorizedBacklog(viewerApi.getSyncEpoch(), {
+          authoritative: true,
+          timeoutMs: 2_000,
+        });
+        const backlogElapsed = Date.now() - backlogStart;
+
+        expect(backlogRes.aborted).toBe(false);
+        expect(backlogRes.timedOut).toBeUndefined();
+        expect(backlogElapsed).toBeLessThan(2_000);
+        expect(receivedRequestUrls).toEqual([
+          "/api/stream/events?route=blue&afterSeq=0&limit=500&waitMs=0",
+        ]);
+
+        // Verify incremental poll with omitted waitMs also does NOT inherit waitMs=25000.
+        receivedRequestUrls.length = 0;
+        const pollStart = Date.now();
+        await viewerApi.pollIncrementalEvents();
+        expect(Date.now() - pollStart).toBeLessThan(2_000);
+        expect(receivedRequestUrls).toEqual([
+          "/api/stream/events?route=blue&afterSeq=0&limit=200",
+        ]);
+
+        // Verify SSE connection preserves route=blue and uses our token.
+        createdSseUrls.length = 0;
+        viewerApi.connectSse();
+        expect(createdSseUrls.length).toBe(1);
+        expect(createdSseUrls[0]).toContain("route=blue");
+        expect(createdSseUrls[0]).toContain(`token=${encodeURIComponent(guestToken)}`);
+      } finally {
+        viewerApi.stopLiveBackgroundTasks();
+      }
     } finally {
       await new Promise<void>((resolveClose) => gatewayServer.close(() => resolveClose()));
       await sidecar.close();

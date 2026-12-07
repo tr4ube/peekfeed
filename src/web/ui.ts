@@ -3363,7 +3363,45 @@ ${SHARED_VIEWER_JS}
     }
 
     function buildGuestApiUrl(endpointPath, extraQuery) {
-      const base = resolveGuestApiBaseUrl();
+      let base = resolveGuestApiBaseUrl();
+      const rawEndpointPath = String(endpointPath || "").split("#")[0].split("?")[0];
+      const normalizedEndpointPath = rawEndpointPath.startsWith("/") ? rawEndpointPath : "/" + rawEndpointPath;
+      const stripKeys =
+        normalizedEndpointPath === "/api/stream/events"
+          ? ["afterSeq", "limit", "waitMs"]
+          : normalizedEndpointPath === "/api/stream/sse"
+            ? ["afterSeq"]
+            : normalizedEndpointPath === "/api/stream/search"
+              ? ["q"]
+              : null;
+      if (stripKeys) {
+        try {
+          const baseUrlObj = new URL(base);
+          const rawBase = baseUrlObj.search.startsWith("?") ? baseUrlObj.search.slice(1) : "";
+          if (rawBase) {
+            const removed = new Set(stripKeys);
+            const decodeKey = (seg) => {
+              const eqIdx = seg.indexOf("=");
+              const rawKey = eqIdx === -1 ? seg : seg.slice(0, eqIdx);
+              const plusAsSpace = rawKey.replace(/\\+/g, " ");
+              try {
+                return decodeURIComponent(plusAsSpace);
+              } catch {
+                for (const [k] of new URLSearchParams(rawKey + "=")) {
+                  return k;
+                }
+                return rawKey;
+              }
+            };
+            const kept = rawBase
+              .split("&")
+              .filter((seg) => seg.length === 0 || !removed.has(decodeKey(seg)))
+              .join("&");
+            baseUrlObj.search = kept ? "?" + kept : "";
+            base = baseUrlObj.toString();
+          }
+        } catch {}
+      }
       const full = appendSharePath(base, endpointPath, extraQuery);
       try {
         const baseParsed = new URL(base);
@@ -4048,7 +4086,7 @@ ${SHARED_VIEWER_JS}
               fetch(
                 buildGuestApiUrl(
                   "/api/stream/events",
-                  "afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit,
+                  "afterSeq=" + encodeURIComponent(String(cursor)) + "&limit=" + pageLimit + "&waitMs=0",
                 ),
                 fetchOpts,
               ),

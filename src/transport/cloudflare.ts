@@ -562,34 +562,6 @@ async function failWithChildTeardown(
   throw err;
 }
 
-async function awaitRegistrationOrAbort(
-  registrationPromise: Promise<unknown>,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!signal) {
-    await registrationPromise;
-    return;
-  }
-  await new Promise<void>((resolveReg, rejectReg) => {
-    if (signal.aborted) {
-      rejectReg(createAbortError(signal.reason));
-      return;
-    }
-    const onAbort = () => rejectReg(createAbortError(signal.reason));
-    signal.addEventListener("abort", onAbort, { once: true });
-    registrationPromise.then(
-      () => {
-        signal.removeEventListener("abort", onAbort);
-        resolveReg();
-      },
-      (regErr) => {
-        signal.removeEventListener("abort", onAbort);
-        rejectReg(regErr);
-      },
-    );
-  });
-}
-
 /**
  * Ephemeral Cloudflare Quick Tunnel adapter (`cloudflared tunnel --url ...`).
  * No account required, HTTPS/WSS out of the box, zero central persistence.
@@ -664,48 +636,66 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
+      let discoveredUrl: string | undefined;
+      let registrationComplete = !registrationPromise;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let diagnostics: TunnelDiagnosticLog | undefined;
       const streamCleanups: Array<() => void> = [];
 
-      const detachListeners = () => {
-        for (const cleanup of streamCleanups) {
+      const detachProcessListeners = () => {
+        for (const cleanup of streamCleanups.splice(0)) {
           cleanup();
-        }
-        try {
-          params.signal?.removeEventListener("abort", onAbort);
-        } catch {
-          // ignore
         }
         child.off("error", onError);
         child.off("exit", onExit);
       };
 
-      const finishError = (err: unknown) => {
-        if (settled) return;
-        settled = true;
+      const detachSignalListener = () => {
+        try {
+          params.signal?.removeEventListener("abort", onAbort);
+        } catch {
+          // ignore
+        }
+      };
+
+      const clearStartupTimer = () => {
         if (timer !== undefined) {
           clearTimeout(timer);
           timer = undefined;
         }
-        detachListeners();
+      };
+
+      const finishError = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearStartupTimer();
+        detachProcessListeners();
+        detachSignalListener();
         void cleanupChild().then(
           () => rejectUrl(err),
           (teardownErr) => rejectUrl(buildCombinedTeardownError(err, teardownErr, cleanupChild)),
         );
       };
 
-      const finishSuccess = (url: string) => {
-        if (settled) return;
-        settled = true;
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
+      const completeStartupIfReady = () => {
+        if (settled || discoveredUrl === undefined || !registrationComplete) return;
+        if (params.signal?.aborted) {
+          finishError(createAbortError(params.signal.reason));
+          return;
         }
-        detachListeners();
+        settled = true;
+        clearStartupTimer();
+        detachSignalListener();
+        resolveUrl(discoveredUrl);
+      };
+
+      const finishSuccess = (url: string) => {
+        if (settled || discoveredUrl !== undefined) return;
+        discoveredUrl = url;
+        detachProcessListeners();
         child.stdout?.resume();
         child.stderr?.resume();
-        resolveUrl(url);
+        completeStartupIfReady();
       };
 
       const onAbort = () => {
@@ -730,9 +720,16 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       };
 
       if (registrationPromise) {
-        registrationPromise.then(undefined, (regErr) => {
-          finishError(regErr);
-        });
+        registrationPromise.then(
+          () => {
+            if (settled) return;
+            registrationComplete = true;
+            completeStartupIfReady();
+          },
+          (regErr) => {
+            finishError(regErr);
+          },
+        );
       }
 
       try {
@@ -749,7 +746,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           let pendingUrl: string | undefined;
 
           const processText = (text: string) => {
-            if (settled || text.length === 0) return;
+            if (settled || discoveredUrl !== undefined || text.length === 0) return;
             streamDiagnostics.push(text);
             // Search each stream independently (never concatenate stdout with stderr) and require
             // a standalone, delimited hostname before resolving.
@@ -782,7 +779,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           };
 
           const onChunk = (chunk: Buffer | Uint8Array | string) => {
-            if (settled) return;
+            if (settled || discoveredUrl !== undefined) return;
             const text =
               typeof chunk === "string"
                 ? decoder.end() + chunk
@@ -793,11 +790,11 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           const onStreamEnd = () => {
             if (streamClosed) return;
             streamClosed = true;
-            if (settled) return;
+            if (settled || discoveredUrl !== undefined) return;
             const flushed = decoder.end();
             if (flushed.length > 0) {
               processText(flushed);
-              if (settled) return;
+              if (settled || discoveredUrl !== undefined) return;
             }
             if (pendingUrl) {
               finishSuccess(pendingUrl);
@@ -818,7 +815,9 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         timer = setTimeout(() => {
           finishError(
             new Error(
-              `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL.${formatDiagnosticSuffix()}`,
+              discoveredUrl !== undefined
+                ? `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel startup cleanup registration.`
+                : `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL.${formatDiagnosticSuffix()}`,
             ),
           );
         }, timeoutMs);
@@ -839,14 +838,6 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         finishError(setupErr);
       }
     });
-
-    if (registrationPromise) {
-      try {
-        await awaitRegistrationOrAbort(registrationPromise, params.signal);
-      } catch (regErr) {
-        return await failWithChildTeardown(regErr, cleanupChild);
-      }
-    }
 
     if (params.signal?.aborted) {
       return await failWithChildTeardown(createAbortError(params.signal.reason), cleanupChild);
