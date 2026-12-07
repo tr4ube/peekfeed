@@ -1,5 +1,15 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  type BigIntStats,
+  type Stats,
+} from "node:fs";
 import { resolve } from "node:path";
 import type { ConsentCheckStatus, DirectoryConsentSnapshot, DirectoryConsentStore } from "./consents.ts";
 import {
@@ -35,6 +45,7 @@ const EMPTY_SHA256_HEX = createHash("sha256").update(Buffer.alloc(0)).digest("he
 const DEFAULT_MAX_CANDIDATES = 40;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 400;
+const DEFAULT_MAX_BIND_SCAN_RETRIES = 2;
 
 type CommandValueKind = "string" | "argv" | "string-or-argv";
 
@@ -1899,7 +1910,22 @@ export function transcriptLinesHaveBindExecution(
   return false;
 }
 
-type TailBindScanResult = "match" | "no_match" | "incomplete" | "unreadable";
+interface CandidateVersionStamp {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint | undefined;
+  readonly ctimeNs: bigint | undefined;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+}
+
+type TailBindScanOutcome =
+  | { status: "match"; stamp: CandidateVersionStamp }
+  | { status: "no_match"; stamp: CandidateVersionStamp }
+  | { status: "incomplete"; stamp: CandidateVersionStamp }
+  | { status: "changed" }
+  | { status: "unreadable" };
 
 function parseSha256Hex(value: string | undefined): Buffer | undefined {
   if (typeof value !== "string" || !/^[0-9a-fA-F]{64}$/.test(value)) return undefined;
@@ -1937,6 +1963,63 @@ function readExactFdRange(
     }
     if (bytesRead <= 0 || bytesRead > remaining) return false;
     totalRead += bytesRead;
+  }
+  return true;
+}
+
+function toBigIntStatField(value: number | bigint): bigint | undefined {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return BigInt(Math.trunc(value));
+  return undefined;
+}
+
+function nsToMs(ns: bigint): number {
+  return Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1_000_000;
+}
+
+function extractVersionStamp(stat: Stats | BigIntStats): CandidateVersionStamp | undefined {
+  if (!stat.isFile()) return undefined;
+  const nlink = toBigIntStatField(stat.nlink);
+  if (nlink === undefined || nlink <= 0n) return undefined;
+  const dev = parseExactStatId(stat.dev);
+  const ino = parseExactStatId(stat.ino);
+  const size = parseExactStatSize(stat.size);
+  if (dev === undefined || ino === undefined || size === undefined) return undefined;
+
+  const big = stat as Partial<BigIntStats>;
+  const mtimeNs = typeof big.mtimeNs === "bigint" ? big.mtimeNs : undefined;
+  const ctimeNs = typeof big.ctimeNs === "bigint" ? big.ctimeNs : undefined;
+  const mtimeMs = mtimeNs !== undefined ? nsToMs(mtimeNs) : Number(stat.mtimeMs);
+  const ctimeMs = ctimeNs !== undefined ? nsToMs(ctimeNs) : Number(stat.ctimeMs);
+  if (!Number.isFinite(mtimeMs) || !Number.isFinite(ctimeMs)) return undefined;
+
+  return { dev, ino, size: BigInt(size), mtimeNs, ctimeNs, mtimeMs, ctimeMs };
+}
+
+function versionStampsEqual(a: CandidateVersionStamp, b: CandidateVersionStamp): boolean {
+  if (a.dev !== b.dev || a.ino !== b.ino || a.size !== b.size) return false;
+  if (a.mtimeNs !== undefined && b.mtimeNs !== undefined) {
+    if (a.mtimeNs !== b.mtimeNs) return false;
+  } else if (a.mtimeMs !== b.mtimeMs) {
+    return false;
+  }
+  if (a.ctimeNs !== undefined && b.ctimeNs !== undefined) {
+    if (a.ctimeNs !== b.ctimeNs) return false;
+  } else if (a.ctimeMs !== b.ctimeMs) {
+    return false;
+  }
+  return true;
+}
+
+function matchesExpectedIdentity(
+  stamp: CandidateVersionStamp,
+  expectedIdentity?: { dev?: FileStatId; ino?: FileStatId },
+): boolean {
+  if (expectedIdentity?.dev !== undefined && !sameStatId(expectedIdentity.dev, stamp.dev)) {
+    return false;
+  }
+  if (expectedIdentity?.ino !== undefined && !sameStatId(expectedIdentity.ino, stamp.ino)) {
+    return false;
   }
   return true;
 }
@@ -2028,7 +2111,7 @@ export function captureCandidateBaseline(
   try {
     if (fsRealpathSync(candidate.sourceLocation) !== candidate.sourceLocation) return undefined;
     fd = fsOpenSync(candidate.sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    const stat = fsFstatSync(fd, { bigint: true });
+    const stat = fsFstatSync(fd, { bigint: true } as Parameters<typeof fstatSync>[1]);
     const statDev = parseExactStatId(stat.dev);
     const statIno = parseExactStatId(stat.ino);
     const statSize = parseExactStatSize(stat.size);
@@ -2075,7 +2158,7 @@ export function captureCandidateBaseline(
       }
     }
 
-    const pathStat = fsLstatSync(candidate.sourceLocation, { bigint: true });
+    const pathStat = fsLstatSync(candidate.sourceLocation, { bigint: true } as Parameters<typeof lstatSync>[1]);
     const pathDev = parseExactStatId(pathStat.dev);
     const pathIno = parseExactStatId(pathStat.ino);
     if (
@@ -2092,7 +2175,7 @@ export function captureCandidateBaseline(
       return undefined;
     }
 
-    const postFdStat = fsFstatSync(fd, { bigint: true });
+    const postFdStat = fsFstatSync(fd, { bigint: true } as Parameters<typeof fstatSync>[1]);
     const postDev = parseExactStatId(postFdStat.dev);
     const postIno = parseExactStatId(postFdStat.ino);
     const postSize = parseExactStatSize(postFdStat.size);
@@ -2198,7 +2281,7 @@ export async function captureBindBaseline(options: BindSearchOptions = {}): Prom
     }
     try {
       const canonicalRoot = fsRealpathSync(resolve(discoverOptions.antigravityBrainDir));
-      const rootStat = fsLstatSync(canonicalRoot, { bigint: true });
+      const rootStat = fsLstatSync(canonicalRoot, { bigint: true } as Parameters<typeof lstatSync>[1]);
       if (!rootStat.isDirectory()) return false;
       return isWithin(canonicalRoot, sourceLocation) && fsRealpathSync(sourceLocation) === sourceLocation;
     } catch {
@@ -2251,13 +2334,16 @@ export async function captureBindBaseline(options: BindSearchOptions = {}): Prom
 /**
  * Inspect the post-baseline interval (bounded by `maxScanBytes`) of a regular, non-symlinked
  * candidate file for a bind execution record.
- * - Returns `"unreadable"` whenever pre-read or post-read path/inode identity verification fails or
- *   an I/O / premature-EOF error prevents inspecting the planned window.
- * - Returns `"incomplete"` when the candidate did not match within the last `maxScanBytes` AND
- *   either the pre-baseline prefix `[0, baselineOffset)` could not be cryptographically verified
- *   unchanged (missing/incomplete baseline, same-inode rewrite, or non-LF boundary) OR bytes after
- *   `baselineOffset` fell outside the scanned window, so callers cannot mistake an uninspected or
- *   rewritten execution for a proven `"no_match"`.
+ * Captures a BigInt content-version stamp (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`) from the
+ * open fd at read time and verifies path/inode identity and stamp stability before returning.
+ * - Returns `{ status: "unreadable" }` whenever pre-read or post-read path/inode identity
+ *   verification fails or an I/O / premature-EOF error prevents inspecting the planned window.
+ * - Returns `{ status: "changed" }` when a candidate's content-version stamp mutated mid-read
+ *   while its `(dev, ino)` identity stayed intact.
+ * - Returns `{ status: "incomplete", stamp }` when the candidate did not match within the last
+ *   `maxScanBytes` AND either the pre-baseline prefix `[0, baselineOffset)` could not be
+ *   cryptographically verified unchanged (missing/incomplete baseline, same-inode rewrite, or
+ *   non-LF boundary) OR bytes after `baselineOffset` fell outside the scanned window.
  */
 function scanFileTailForBindExecution(
   sourceLocation: string,
@@ -2273,7 +2359,7 @@ function scanFileTailForBindExecution(
   },
   fsOps?: BindScanFsOps,
   maxBaselinePrefixBytes: number = DEFAULT_MAX_BASELINE_PREFIX_BYTES,
-): TailBindScanResult {
+): TailBindScanOutcome {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
   const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
   const fsOpenSync = fsOps?.openSync ?? openSync;
@@ -2283,86 +2369,37 @@ function scanFileTailForBindExecution(
   let fd: number | undefined;
   try {
     // discoverSessions already canonicalises sourceLocation; refuse anything that no longer is.
-    if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+    if (fsRealpathSync(sourceLocation) !== sourceLocation) return { status: "unreadable" };
     fd = fsOpenSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    const stat = fsFstatSync(fd, { bigint: true });
-    const statDev = parseExactStatId(stat.dev);
-    const statIno = parseExactStatId(stat.ino);
-    const statSize = parseExactStatSize(stat.size);
-    const statCtime = readStatTimestamp(stat, "ctime");
-    const statMtime = readStatTimestamp(stat, "mtime");
-    if (
-      !stat.isFile() ||
-      stat.nlink === 0n ||
-      stat.nlink === (0 as unknown as bigint) ||
-      statDev === undefined ||
-      statIno === undefined ||
-      statSize === undefined ||
-      statCtime === undefined ||
-      statMtime === undefined
-    ) {
-      return "unreadable";
+    const stat = fsFstatSync(fd, { bigint: true } as Parameters<typeof fstatSync>[1]);
+    const preStamp = extractVersionStamp(stat);
+    if (!preStamp || !matchesExpectedIdentity(preStamp, expectedIdentity)) {
+      return { status: "unreadable" };
     }
-    if (expectedIdentity?.dev !== undefined && !sameStatId(expectedIdentity.dev, statDev)) return "unreadable";
-    if (expectedIdentity?.ino !== undefined && !sameStatId(expectedIdentity.ino, statIno)) return "unreadable";
 
-    const verifyPostReadPathIdentity = (): boolean => {
-      const pathStat = fsLstatSync(sourceLocation, { bigint: true });
-      const pathDev = parseExactStatId(pathStat.dev);
-      const pathIno = parseExactStatId(pathStat.ino);
-      if (
-        pathStat.isSymbolicLink() ||
-        !pathStat.isFile() ||
-        pathStat.nlink === 0n ||
-        pathStat.nlink === (0 as unknown as bigint) ||
-        pathDev === undefined ||
-        pathIno === undefined
-      ) {
-        return false;
-      }
-      if (pathDev !== statDev || pathIno !== statIno) return false;
-      if (expectedIdentity?.dev !== undefined && !sameStatId(expectedIdentity.dev, pathDev)) return false;
-      if (expectedIdentity?.ino !== undefined && !sameStatId(expectedIdentity.ino, pathIno)) return false;
-      if (fsRealpathSync(sourceLocation) !== sourceLocation) return false;
-      return true;
-    };
-
-    const verifyPostReadState = (): "ok" | "mutated" | "unreadable" => {
-      if (!verifyPostReadPathIdentity()) return "unreadable";
-      const postFdStat = fsFstatSync(fd!, { bigint: true });
-      const postDev = parseExactStatId(postFdStat.dev);
-      const postIno = parseExactStatId(postFdStat.ino);
-      const postSize = parseExactStatSize(postFdStat.size);
-      const postCtime = readStatTimestamp(postFdStat, "ctime");
-      const postMtime = readStatTimestamp(postFdStat, "mtime");
-      if (
-        !postFdStat.isFile() ||
-        postFdStat.nlink === 0n ||
-        postFdStat.nlink === (0 as unknown as bigint) ||
-        postDev === undefined ||
-        postIno === undefined ||
-        postSize === undefined ||
-        postDev !== statDev ||
-        postIno !== statIno
-      ) {
+    const verifyPostReadPathAndStamp = (): "ok" | "changed" | "unreadable" => {
+      const pathStat = fsLstatSync(sourceLocation, { bigint: true } as Parameters<typeof lstatSync>[1]);
+      if (pathStat.isSymbolicLink()) return "unreadable";
+      const postPathStamp = extractVersionStamp(pathStat);
+      if (!postPathStamp) return "unreadable";
+      if (postPathStamp.dev !== preStamp.dev || postPathStamp.ino !== preStamp.ino) return "unreadable";
+      if (!matchesExpectedIdentity(postPathStamp, expectedIdentity)) return "unreadable";
+      if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+      if (!versionStampsEqual(preStamp, postPathStamp)) return "changed";
+      const postFdStat = fsFstatSync(fd!, { bigint: true } as Parameters<typeof fstatSync>[1]);
+      const postFdStamp = extractVersionStamp(postFdStat);
+      if (!postFdStamp || postFdStamp.dev !== preStamp.dev || postFdStamp.ino !== preStamp.ino) {
         return "unreadable";
       }
-      if (
-        postSize !== statSize ||
-        postCtime === undefined ||
-        postMtime === undefined ||
-        postCtime !== statCtime ||
-        postMtime !== statMtime
-      ) {
-        return "mutated";
-      }
+      if (!versionStampsEqual(preStamp, postFdStamp)) return "changed";
       return "ok";
     };
 
+    const statSize = Number(preStamp.size);
     if (statSize === 0) {
-      const postState = verifyPostReadState();
-      if (postState === "unreadable") return "unreadable";
-      return postState === "mutated" ? "incomplete" : "no_match";
+      const postStatus = verifyPostReadPathAndStamp();
+      if (postStatus === "ok") return { status: "no_match", stamp: preStamp };
+      return { status: postStatus };
     }
 
     const rawBaseline = expectedIdentity?.baselineOffset;
@@ -2391,7 +2428,7 @@ function scanFileTailForBindExecution(
 
       if (candidateBaselineUsable) {
         const hashed = hashOpenFdPrefix(fd, rawBaseline, fsReadSync);
-        if (!hashed) return "unreadable";
+        if (!hashed) return { status: "unreadable" };
         const prefixMatches =
           hashed.digest.length === expectedPrefixDigest.length &&
           timingSafeEqual(hashed.digest, expectedPrefixDigest) &&
@@ -2412,10 +2449,11 @@ function scanFileTailForBindExecution(
     }
 
     if (statSize === intervalStart) {
-      const postState = verifyPostReadState();
-      if (postState === "unreadable") return "unreadable";
-      if (postState === "mutated") return "incomplete";
-      return intervalTruncated ? "incomplete" : "no_match";
+      const postStatus = verifyPostReadPathAndStamp();
+      if (postStatus !== "ok") return { status: postStatus };
+      return intervalTruncated
+        ? { status: "incomplete", stamp: preStamp }
+        : { status: "no_match", stamp: preStamp };
     }
 
     const intervalBytes = statSize - intervalStart;
@@ -2430,14 +2468,13 @@ function scanFileTailForBindExecution(
     const buffer = Buffer.alloc(readLength);
 
     if (!readExactFdRange(fd, buffer, readLength, readStart, fsReadSync)) {
-      return "unreadable";
+      return { status: "unreadable" };
     }
-    // Recheck candidate pathname identity and descriptor metadata (size, ctimeNs, mtimeNs) while
-    // fd is still open so an unlinked/replaced transcript is `"unreadable"` and any concurrent
-    // same-inode rewrite during hashing or tail reading fails closed as `"incomplete"`.
-    const postState = verifyPostReadState();
-    if (postState === "unreadable") return "unreadable";
-    if (postState === "mutated") return "incomplete";
+    // Recheck candidate pathname identity and content-version stamp while fd is still open so an
+    // unlinked, symlink-swapped, replaced, or concurrently rewritten/appended transcript is never
+    // accepted stale.
+    const postStatus = verifyPostReadPathAndStamp();
+    if (postStatus !== "ok") return { status: postStatus };
 
     const startsAtLineBoundary = !hasPrecedingByte || buffer[0] === 0x0a;
     let haystack = hasPrecedingByte ? buffer.subarray(1, readLength) : buffer.subarray(0, readLength);
@@ -2448,19 +2485,25 @@ function scanFileTailForBindExecution(
       }
       // Window starts mid-line; discard only the incomplete leading line fragment.
       const firstNewline = haystack.indexOf(0x0a);
-      if (firstNewline === -1) return intervalTruncated ? "incomplete" : "no_match";
+      if (firstNewline === -1) {
+        return intervalTruncated
+          ? { status: "incomplete", stamp: preStamp }
+          : { status: "no_match", stamp: preStamp };
+      }
       haystack = haystack.subarray(firstNewline + 1);
     }
 
     if (haystack.indexOf(nonce) !== -1) {
       const lines = haystack.toString("utf8").split("\n");
       if (transcriptLinesHaveBindExecution(lines, agent, nonce)) {
-        return "match";
+        return { status: "match", stamp: preStamp };
       }
     }
-    return intervalTruncated ? "incomplete" : "no_match";
+    return intervalTruncated
+      ? { status: "incomplete", stamp: preStamp }
+      : { status: "no_match", stamp: preStamp };
   } catch {
-    return "unreadable";
+    return { status: "unreadable" };
   } finally {
     if (fd !== undefined) {
       try {
@@ -2472,47 +2515,52 @@ function scanFileTailForBindExecution(
   }
 }
 
-/**
- * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
- * Returns the single matching candidate, `undefined` when none match, throws
- * {@link AmbiguousBindNonceError} when more than one candidate matched, throws
- * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate
- * or when Antigravity consent verification encounters an I/O error, and throws
- * {@link BindConsentRevokedError} when `consentOptions.onRevokedConsent === "throw"` and an
- * Antigravity candidate's consent is revoked before reading, after matching, or before returning.
- */
-export function scanCandidatesForBindNonce<
-  T extends {
-    sourceLocation: string;
-    agent: DiscoveredAgentKind;
-    dev?: FileStatId;
-    ino?: FileStatId;
-    baselineOffset?: number;
-    baselinePrefixSha256?: string;
-    baselineIncomplete?: boolean;
-    baseline?: BindCandidateBaseline;
-  },
->(
-  nonce: string,
-  candidates: readonly T[],
-  maxScanBytes?: number,
+function verifyPostPassCandidateStamp(
+  sourceLocation: string,
+  recordedStamp: CandidateVersionStamp,
+  expectedIdentity?: { dev?: FileStatId; ino?: FileStatId },
   fsOps?: BindScanFsOps,
-  consentOptions?: BindScanConsentOptions,
-): T | undefined {
-  assertBindNonce(nonce);
-  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
-  return scanCandidateListForBindNonce({
-    nonce,
-    candidates,
-    scanBytes,
-    maxBaselinePrefixBytes: DEFAULT_MAX_BASELINE_PREFIX_BYTES,
-    fsOps,
-    consentStore: consentOptions?.consentStore,
-    antigravityBrainDir: consentOptions?.antigravityBrainDir,
-    onRevokedConsent: consentOptions?.onRevokedConsent ?? "skip",
-    omittedCandidates: 0,
-    discoveryTruncated: false,
-  });
+): "ok" | "changed" | "unreadable" {
+  const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
+  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
+  try {
+    if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+    const pathStat = fsLstatSync(sourceLocation, { bigint: true } as Parameters<typeof lstatSync>[1]);
+    if (pathStat.isSymbolicLink()) return "unreadable";
+    const currentStamp = extractVersionStamp(pathStat);
+    if (!currentStamp) return "unreadable";
+    if (currentStamp.dev !== recordedStamp.dev || currentStamp.ino !== recordedStamp.ino) {
+      return "unreadable";
+    }
+    if (!matchesExpectedIdentity(currentStamp, expectedIdentity)) return "unreadable";
+    if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
+    if (!versionStampsEqual(recordedStamp, currentStamp)) return "changed";
+    return "ok";
+  } catch {
+    return "unreadable";
+  }
+}
+
+export interface BindCandidateScanReport<T> {
+  match: T | undefined;
+  scannedCandidates: number;
+  unreadableCandidates: number;
+  unverifiedCandidates?: number;
+  unstableCandidates?: number;
+}
+
+export interface ScanCandidatesForBindNonceOptions extends BindScanConsentOptions {
+  /**
+   * When true, throw {@link IncompleteBindScanError} if ANY candidate was unreadable or unverified,
+   * even when no candidate matched in the scanned tail (e.g. revalidating a cached bind match).
+   */
+  failOnUnreadable?: boolean;
+  /**
+   * Optional canonical `sourceLocation` of an already-matched candidate whose own post-match
+   * tail growth (`"incomplete"` status) should not count as an unverified competitor during
+   * cached-match revalidation (identity, readability, consent, and stability are still verified).
+   */
+  ignoreUnverifiedSourceLocation?: string;
 }
 
 function checkSnapshotConsent(
@@ -2578,7 +2626,7 @@ function checkAntigravityCandidateConsent(
   return { snapshot, status: sawIoError ? "io_error" : "invalid" };
 }
 
-function scanCandidateListForBindNonce<
+function scanCandidateListReport<
   T extends {
     sourceLocation: string;
     agent: DiscoveredAgentKind;
@@ -2598,11 +2646,17 @@ function scanCandidateListForBindNonce<
   consentStore?: DirectoryConsentStore;
   antigravityBrainDir?: string;
   onRevokedConsent: "skip" | "throw";
-  omittedCandidates: number;
-  discoveryTruncated: boolean;
   baseline?: BindBaselineMap;
   eligibleLocations?: ReadonlySet<string>;
-}): T | undefined {
+  ignoreUnverifiedSourceLocation?: string;
+}): {
+  match: T | undefined;
+  scannedCandidates: number;
+  unreadableCandidates: number;
+  unverifiedCandidates: number;
+  unstableCandidates: number;
+  consentSnapshotErrored: boolean;
+} {
   const {
     nonce,
     candidates,
@@ -2612,132 +2666,292 @@ function scanCandidateListForBindNonce<
     consentStore,
     antigravityBrainDir,
     onRevokedConsent,
-    omittedCandidates,
     baseline,
     eligibleLocations,
+    ignoreUnverifiedSourceLocation,
   } = options;
-  // Scan every candidate (no early return) so a second match or unreadable/unverified candidate is detected and binding fails closed.
-  const matches = new Map<string, T>();
-  let unreadableCandidates = 0;
-  let unverifiedCandidates = 0;
-  let consentSnapshot: DirectoryConsentSnapshot | undefined;
-  let consentSnapshotErrored = false;
 
-  const verifyAntigravityConsent = (sourceLocation: string): boolean => {
-    if (!consentStore) return true;
-    const checked = checkAntigravityCandidateConsent(
-      consentStore,
-      consentSnapshot,
-      sourceLocation,
-      antigravityBrainDir,
-      fsOps?.realpathSync ?? realpathSync,
-    );
-    consentSnapshot = checked.snapshot;
-    if (checked.status === "io_error") {
-      consentSnapshotErrored = true;
-      return false;
-    }
-    if (checked.status !== "valid") {
-      if (onRevokedConsent === "throw") {
-        throw new BindConsentRevokedError();
+  for (let attempt = 0; attempt <= DEFAULT_MAX_BIND_SCAN_RETRIES; attempt += 1) {
+    // Scan every candidate (no early return) so a second match or unreadable/unverified candidate is detected and binding fails closed.
+    const matches = new Map<string, T>();
+    const scannedStamps: Array<{
+      candidate: T;
+      stamp: CandidateVersionStamp;
+      expectedDev?: FileStatId;
+      expectedIno?: FileStatId;
+    }> = [];
+    let unreadableCandidates = 0;
+    let unverifiedCandidates = 0;
+    let changedDuringPass = 0;
+    let consentSnapshot: DirectoryConsentSnapshot | undefined;
+    let consentSnapshotErrored = false;
+
+    const verifyAntigravityConsent = (sourceLocation: string): boolean => {
+      if (!consentStore) return true;
+      const checked = checkAntigravityCandidateConsent(
+        consentStore,
+        consentSnapshot,
+        sourceLocation,
+        antigravityBrainDir,
+        fsOps?.realpathSync ?? realpathSync,
+      );
+      consentSnapshot = checked.snapshot;
+      if (checked.status === "io_error") {
+        consentSnapshotErrored = true;
+        return false;
       }
-      return false;
-    }
-    return true;
-  };
+      if (checked.status !== "valid") {
+        if (onRevokedConsent === "throw") {
+          throw new BindConsentRevokedError();
+        }
+        return false;
+      }
+      return true;
+    };
 
-  for (const candidate of candidates) {
-    if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
-      continue;
-    }
-    if (candidate.baseline && candidate.baseline.sourceLocation !== candidate.sourceLocation) {
-      unreadableCandidates += 1;
-      continue;
-    }
-    const base = baseline?.get(candidate.sourceLocation) ?? candidate.baseline;
-    if (
-      base &&
-      ((candidate.dev !== undefined && !sameStatId(candidate.dev, base.dev)) ||
-        (candidate.ino !== undefined && !sameStatId(candidate.ino, base.ino)))
-    ) {
-      // Candidate inode changed between baseline capture and discovery; fail closed.
-      unreadableCandidates += 1;
-      continue;
-    }
-    const outcome = scanFileTailForBindExecution(
-      candidate.sourceLocation,
-      candidate.agent,
-      nonce,
-      scanBytes,
-      base
-        ? {
-            dev: base.dev,
-            ino: base.ino,
-            baselineOffset: base.offset,
-            baselinePrefixSha256: base.prefixSha256,
-            baselineIncomplete: base.incomplete,
-          }
-        : {
-            dev: candidate.dev,
-            ino: candidate.ino,
-            baselineOffset: candidate.baselineOffset,
-            baselinePrefixSha256: candidate.baselinePrefixSha256,
-            baselineIncomplete: candidate.baselineIncomplete,
-          },
-      fsOps,
-      maxBaselinePrefixBytes,
-    );
-    if (outcome === "match") {
+    for (const candidate of candidates) {
       if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
         continue;
       }
-      matches.set(candidate.sourceLocation, candidate);
-    } else if (outcome === "unreadable") {
-      unreadableCandidates += 1;
-    } else if (outcome === "incomplete") {
-      unverifiedCandidates += 1;
-    }
-  }
-
-  // If a baseline was captured at nonce issuance, any baseline candidate that disappeared from the
-  // eligible set (other than a revoked Antigravity session under onRevokedConsent === "skip") cannot
-  // be proven non-matching.
-  if (baseline && eligibleLocations) {
-    for (const [sourceLocation, base] of baseline) {
-      if (eligibleLocations.has(sourceLocation)) continue;
-      if (base.agent === "antigravity" && !verifyAntigravityConsent(sourceLocation)) {
+      if (candidate.baseline && candidate.baseline.sourceLocation !== candidate.sourceLocation) {
+        unreadableCandidates += 1;
         continue;
       }
-      unreadableCandidates += 1;
+      const base = baseline?.get(candidate.sourceLocation) ?? candidate.baseline;
+      if (
+        base &&
+        ((candidate.dev !== undefined && !sameStatId(candidate.dev, base.dev)) ||
+          (candidate.ino !== undefined && !sameStatId(candidate.ino, base.ino)))
+      ) {
+        // Candidate inode changed between baseline capture and discovery; fail closed.
+        unreadableCandidates += 1;
+        continue;
+      }
+      const expectedDev = base ? base.dev : candidate.dev;
+      const expectedIno = base ? base.ino : candidate.ino;
+      const outcome = scanFileTailForBindExecution(
+        candidate.sourceLocation,
+        candidate.agent,
+        nonce,
+        scanBytes,
+        base
+          ? {
+              dev: base.dev,
+              ino: base.ino,
+              baselineOffset: base.offset,
+              baselinePrefixSha256: base.prefixSha256,
+              baselineIncomplete: base.incomplete,
+            }
+          : {
+              dev: candidate.dev,
+              ino: candidate.ino,
+              baselineOffset: candidate.baselineOffset,
+              baselinePrefixSha256: candidate.baselinePrefixSha256,
+              baselineIncomplete: candidate.baselineIncomplete,
+            },
+        fsOps,
+        maxBaselinePrefixBytes,
+      );
+      if (outcome.status === "match") {
+        if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
+          continue;
+        }
+        matches.set(candidate.sourceLocation, candidate);
+        scannedStamps.push({ candidate, stamp: outcome.stamp, expectedDev, expectedIno });
+      } else if (outcome.status === "no_match") {
+        scannedStamps.push({ candidate, stamp: outcome.stamp, expectedDev, expectedIno });
+      } else if (outcome.status === "incomplete") {
+        if (candidate.sourceLocation !== ignoreUnverifiedSourceLocation) {
+          unverifiedCandidates += 1;
+        }
+        scannedStamps.push({ candidate, stamp: outcome.stamp, expectedDev, expectedIno });
+      } else if (outcome.status === "changed") {
+        changedDuringPass += 1;
+      } else {
+        unreadableCandidates += 1;
+      }
+    }
+
+    // If a baseline was captured at nonce issuance, any baseline candidate that disappeared from the
+    // eligible set (other than a revoked Antigravity session under onRevokedConsent === "skip") cannot
+    // be proven non-matching.
+    if (baseline && eligibleLocations) {
+      for (const [sourceLocation, base] of baseline) {
+        if (eligibleLocations.has(sourceLocation)) continue;
+        if (base.agent === "antigravity" && !verifyAntigravityConsent(sourceLocation)) {
+          continue;
+        }
+        unreadableCandidates += 1;
+      }
+    }
+
+    // Revalidate every retained Antigravity match after all candidates finish scanning so a
+    // revocation occurring during a later candidate's scan is handled per onRevokedConsent
+    // before counting matches or reporting ambiguity.
+    for (const [sourceLocation, candidate] of [...matches.entries()]) {
+      if (candidate.agent === "antigravity" && !verifyAntigravityConsent(sourceLocation)) {
+        matches.delete(sourceLocation);
+      }
+    }
+    if (matches.size > 1) throw new AmbiguousBindNonceError();
+
+    let postPassUnstable = 0;
+    for (const { candidate, stamp, expectedDev, expectedIno } of scannedStamps) {
+      if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
+        matches.delete(candidate.sourceLocation);
+        continue;
+      }
+      const postStatus = verifyPostPassCandidateStamp(
+        candidate.sourceLocation,
+        stamp,
+        { dev: expectedDev, ino: expectedIno },
+        fsOps,
+      );
+      if (postStatus !== "ok") {
+        postPassUnstable += 1;
+      }
+    }
+
+    const totalUnstable = changedDuringPass + postPassUnstable;
+    if (totalUnstable === 0) {
+      const [match] = matches.values();
+      return {
+        match,
+        scannedCandidates: candidates.length,
+        unreadableCandidates,
+        unverifiedCandidates,
+        unstableCandidates: 0,
+        consentSnapshotErrored,
+      };
+    }
+
+    if (attempt === DEFAULT_MAX_BIND_SCAN_RETRIES) {
+      const [match] = matches.values();
+      return {
+        match,
+        scannedCandidates: candidates.length,
+        unreadableCandidates: unreadableCandidates + totalUnstable,
+        unverifiedCandidates,
+        unstableCandidates: totalUnstable,
+        consentSnapshotErrored,
+      };
     }
   }
 
-  // Revalidate every retained Antigravity match after all candidates finish scanning so a
-  // revocation occurring during a later candidate's scan is handled per onRevokedConsent
-  // before counting matches or reporting ambiguity.
-  for (const [sourceLocation, candidate] of [...matches.entries()]) {
-    if (candidate.agent === "antigravity" && !verifyAntigravityConsent(sourceLocation)) {
-      matches.delete(sourceLocation);
-    }
+  return {
+    match: undefined,
+    scannedCandidates: candidates.length,
+    unreadableCandidates: candidates.length,
+    unverifiedCandidates: 0,
+    unstableCandidates: candidates.length,
+    consentSnapshotErrored: false,
+  };
+}
+
+/**
+ * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`, returning both the
+ * unique match (if any) and the unreadable/unstable candidate count. Captures a content-version
+ * stamp (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`) for every candidate when its tail is read and
+ * re-stats every scanned candidate after the pass finishes, retrying up to
+ * {@link DEFAULT_MAX_BIND_SCAN_RETRIES} times if any candidate changed concurrently so a concurrent
+ * append to an earlier candidate during sequential scanning can never yield a stale unique match.
+ * Throws {@link AmbiguousBindNonceError} when more than one candidate matched, throws
+ * {@link BindConsentRevokedError} when `options.onRevokedConsent === "throw"` and an Antigravity
+ * candidate's consent is revoked, and throws {@link IncompleteBindScanError} when Antigravity
+ * consent verification encounters an I/O error.
+ */
+export function scanCandidatesForBindNonceReport<
+  T extends {
+    sourceLocation: string;
+    agent: DiscoveredAgentKind;
+    dev?: FileStatId;
+    ino?: FileStatId;
+    baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+    baseline?: BindCandidateBaseline;
+  },
+>(
+  nonce: string,
+  candidates: readonly T[],
+  maxScanBytes?: number,
+  fsOps?: BindScanFsOps,
+  options?: ScanCandidatesForBindNonceOptions,
+): BindCandidateScanReport<T> {
+  assertBindNonce(nonce);
+  const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
+  const report = scanCandidateListReport({
+    nonce,
+    candidates,
+    scanBytes,
+    maxBaselinePrefixBytes: DEFAULT_MAX_BASELINE_PREFIX_BYTES,
+    fsOps,
+    consentStore: options?.consentStore,
+    antigravityBrainDir: options?.antigravityBrainDir,
+    onRevokedConsent: options?.onRevokedConsent ?? "skip",
+    ignoreUnverifiedSourceLocation: options?.ignoreUnverifiedSourceLocation,
+  });
+  if (report.consentSnapshotErrored) {
+    throw new IncompleteBindScanError({
+      scannedCandidates: report.scannedCandidates,
+      omittedCandidates: 0,
+      discoveryTruncated: true,
+      unreadableCandidates: report.unreadableCandidates,
+      unverifiedCandidates: report.unverifiedCandidates,
+    });
   }
-  if (matches.size > 1) throw new AmbiguousBindNonceError();
+  return {
+    match: report.match,
+    scannedCandidates: report.scannedCandidates,
+    unreadableCandidates: report.unreadableCandidates,
+    ...(report.unverifiedCandidates > 0 ? { unverifiedCandidates: report.unverifiedCandidates } : {}),
+    ...(report.unstableCandidates > 0 ? { unstableCandidates: report.unstableCandidates } : {}),
+  };
+}
 
-  const [match] = matches.values();
-
-  const discoveryTruncated = options.discoveryTruncated || consentSnapshotErrored;
+/**
+ * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
+ * Returns the single matching candidate, `undefined` when none match, throws
+ * {@link AmbiguousBindNonceError} when more than one candidate matched, throws
+ * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate
+ * (or whenever `options.failOnUnreadable` is true and any candidate is unreadable/unverified) or
+ * when Antigravity consent verification encounters an I/O error, and throws
+ * {@link BindConsentRevokedError} when `options.onRevokedConsent === "throw"` and an Antigravity
+ * candidate's consent is revoked before reading, after matching, or before returning.
+ */
+export function scanCandidatesForBindNonce<
+  T extends {
+    sourceLocation: string;
+    agent: DiscoveredAgentKind;
+    dev?: FileStatId;
+    ino?: FileStatId;
+    baselineOffset?: number;
+    baselinePrefixSha256?: string;
+    baselineIncomplete?: boolean;
+    baseline?: BindCandidateBaseline;
+  },
+>(
+  nonce: string,
+  candidates: readonly T[],
+  maxScanBytes?: number,
+  fsOps?: BindScanFsOps,
+  options?: ScanCandidatesForBindNonceOptions,
+): T | undefined {
+  const report = scanCandidatesForBindNonceReport(nonce, candidates, maxScanBytes, fsOps, options);
+  const unverifiedCandidates = report.unverifiedCandidates ?? 0;
   if (
-    discoveryTruncated ||
-    (matches.size === 1 && (omittedCandidates > 0 || unreadableCandidates > 0 || unverifiedCandidates > 0))
+    (report.unreadableCandidates > 0 || unverifiedCandidates > 0) &&
+    (report.match !== undefined || options?.failOnUnreadable)
   ) {
     throw new IncompleteBindScanError({
-      scannedCandidates: candidates.length,
-      omittedCandidates,
-      discoveryTruncated,
-      unreadableCandidates,
+      scannedCandidates: report.scannedCandidates,
+      omittedCandidates: 0,
+      discoveryTruncated: false,
+      unreadableCandidates: report.unreadableCandidates,
       unverifiedCandidates,
     });
   }
-  return match;
+  return report.match;
 }
 
 /**
@@ -2807,7 +3021,10 @@ export async function findSessionByBindNonce(
 
   await onCandidatesDiscovered?.(candidates);
 
-  return scanCandidateListForBindNonce({
+  // Scan every candidate (no early return) with content-version stamp validation, baseline
+  // prefix verification, and Antigravity consent checks so any concurrent append, second match,
+  // unreadable/unverified candidate, or discovery truncation fails closed.
+  const report = scanCandidateListReport({
     nonce,
     candidates,
     scanBytes,
@@ -2816,11 +3033,24 @@ export async function findSessionByBindNonce(
     consentStore: discoverOptions.consentStore,
     antigravityBrainDir: discoverOptions.antigravityBrainDir,
     onRevokedConsent: "skip",
-    omittedCandidates,
-    discoveryTruncated: truncated || limitTruncated,
     baseline,
     eligibleLocations,
   });
+  const discoveryTruncated = truncated || limitTruncated || report.consentSnapshotErrored;
+  if (
+    discoveryTruncated ||
+    (report.match !== undefined &&
+      (omittedCandidates > 0 || report.unreadableCandidates > 0 || report.unverifiedCandidates > 0))
+  ) {
+    throw new IncompleteBindScanError({
+      scannedCandidates: candidates.length,
+      omittedCandidates,
+      discoveryTruncated,
+      unreadableCandidates: report.unreadableCandidates,
+      unverifiedCandidates: report.unverifiedCandidates,
+    });
+  }
+  return report.match;
 }
 
 function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {

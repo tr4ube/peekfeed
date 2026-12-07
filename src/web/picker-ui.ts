@@ -1222,8 +1222,33 @@ const PICKER_SCRIPT = `
     const workspacePathHint = bodyDataset.workspacePathHint || "";
 
     // Closure-only bearer token (held strictly in JS memory)
+    const BEARER_REFRESH_TIMEOUT_MS = 5000;
+    const NONCE_POLL_TIMEOUT_MS = 5000;
+    const LAUNCHER_READ_TIMEOUT_MS = 8000;
+    const LIVE_ADJUST_TIMEOUT_MS = 8000;
+    const TTL_RECONCILE_TOLERANCE_MS = 10000;
+    const LIVE_TTL_PRESET_MATCH_TOLERANCE_MS = 3 * 60 * 1000;
+    const LIVE_TTL_PRESETS = [
+      { label: "30m", ms: 30 * 60 * 1000 },
+      { label: "1h", ms: 60 * 60 * 1000 },
+      { label: "4h", ms: 4 * 60 * 60 * 1000 },
+    ];
+    const activeReadTimeouts = new Set();
+    const activeMutationTimeouts = new Set();
+    const activeShareReadTimeouts = new Set();
+    let activeShareRequestSeq = 0;
+    const sessionsReadTimeouts = new Set();
+    let sessionsRequestSeq = 0;
+    let activeSessionsFetch = null;
+    let lastCompletedSessionsSeq = 0;
+    let lastCompletedSessionsOk = false;
+    const consentsReadTimeouts = new Set();
+    let consentsRequestSeq = 0;
     let sessionBearer = "";
     let bearerExpiresAt = 0;
+    let bearerGeneration = 0;
+    let bearerRefreshPromise = null;
+    let bearerRefreshAbort = null;
     let authState = bootstrapMode ? "bootstrapping" : "ready";
 
     // Safe defaults matching Host UX v3 API boundary
@@ -1265,10 +1290,14 @@ const PICKER_SCRIPT = `
 
     let approvedPreviewId = "";
     let previewData = null;
+    let previewGeneration = 0;
 
-    let activeNonce = "";
+    let activeNonce = null;
     let activeNonceCommand = "";
     let noncePollTimer = null;
+    let noncePollInFlightGen = null;
+    let noncePollAbort = null;
+    let bindGeneration = 0;
     let nonceStatusText = "";
     let copyButtonTimer = null;
 
@@ -1396,9 +1425,59 @@ const PICKER_SCRIPT = `
       return Math.floor(diff / 86400000) + "日前";
     }
 
+    function parseExpiresAtMs(expiresAt) {
+      if (typeof expiresAt === "number") {
+        return Number.isFinite(expiresAt) ? expiresAt : NaN;
+      }
+      if (expiresAt == null || expiresAt === "") return NaN;
+      return Date.parse(String(expiresAt));
+    }
+
+    function parseTtlDurationMs(durationOrBody) {
+      let raw = durationOrBody;
+      if (raw && typeof raw === "object") {
+        if (typeof raw.ttlMs === "number" && Number.isFinite(raw.ttlMs) && raw.ttlMs > 0) {
+          return raw.ttlMs;
+        }
+        raw = raw.duration;
+      }
+      if (typeof raw !== "string") return null;
+      const trimmed = raw.trim().toLowerCase();
+      const match = trimmed.match(/^(\\d+(?:\\.\\d+)?)\\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs)?$/);
+      if (!match) return null;
+      const value = Number(match[1]);
+      if (!Number.isFinite(value) || value <= 0) return null;
+      const unit = match[2] || "m";
+      let ms;
+      if (unit === "ms") ms = Math.round(value);
+      else if (unit.startsWith("s")) ms = Math.round(value * 1000);
+      else if (unit.startsWith("h")) ms = Math.round(value * 60 * 60 * 1000);
+      else ms = Math.round(value * 60 * 1000);
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+
+    function resolveActiveShareTtlPreset(share, nowMs) {
+      if (!share) return "";
+      const expMs = parseExpiresAtMs(share.expiresAt);
+      if (!Number.isFinite(expMs)) return "";
+      const refNow = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+      const remMs = expMs - refNow;
+      if (remMs <= 0) return "";
+      let bestLabel = "";
+      let bestDiff = Infinity;
+      for (let i = 0; i < LIVE_TTL_PRESETS.length; i += 1) {
+        const diff = Math.abs(remMs - LIVE_TTL_PRESETS[i].ms);
+        if (diff <= LIVE_TTL_PRESET_MATCH_TOLERANCE_MS && diff < bestDiff) {
+          bestDiff = diff;
+          bestLabel = LIVE_TTL_PRESETS[i].label;
+        }
+      }
+      return bestLabel;
+    }
+
     function formatRemainingTime(expiresAt) {
       if (expiresAt == null) return "";
-      const expMs = typeof expiresAt === "number" ? expiresAt : Date.parse(String(expiresAt));
+      const expMs = parseExpiresAtMs(expiresAt);
       if (!Number.isFinite(expMs)) return "";
       const rem = expMs - Date.now();
       if (rem <= 0) return "期限終了";
@@ -1475,10 +1554,128 @@ const PICKER_SCRIPT = `
       }
     }
 
+    function createRequestTimeout(timeoutMs, label) {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const prefix = label || "Request";
+      let timerId = null;
+      let timedOut = false;
+      let aborted = false;
+      let rejectAbort = null;
+      const abortPromise = new Promise((_, reject) => {
+        rejectAbort = reject;
+      });
+      abortPromise.catch(() => {});
+
+      const triggerAbort = (reason) => {
+        aborted = true;
+        if (controller && !controller.signal.aborted) {
+          try {
+            controller.abort(reason);
+          } catch {
+            try { controller.abort(); } catch {}
+          }
+        }
+        if (rejectAbort) {
+          const fn = rejectAbort;
+          rejectAbort = null;
+          fn(reason);
+        }
+      };
+
+      if (typeof timeoutMs === "number" && timeoutMs > 0) {
+        timerId = setTimeout(() => {
+          timerId = null;
+          timedOut = true;
+          triggerAbort(new Error(prefix + " timed out"));
+        }, timeoutMs);
+      }
+
+      return {
+        signal: controller ? controller.signal : undefined,
+        race(promise) {
+          const p = Promise.resolve(promise);
+          p.catch(() => {});
+          return Promise.race([p, abortPromise]);
+        },
+        abort(reason) {
+          triggerAbort(reason || new Error(prefix + " aborted"));
+        },
+        isTimedOut() {
+          return timedOut;
+        },
+        isAborted() {
+          return aborted;
+        },
+        cleanup() {
+          if (timerId !== null) {
+            if (typeof clearTimeout === "function") clearTimeout(timerId);
+            timerId = null;
+          }
+        },
+      };
+    }
+
+    function createBearerRefreshTimeout(timeoutMs) {
+      return createRequestTimeout(timeoutMs, "Bearer refresh");
+    }
+
+    function invalidateActiveShareReads(reason) {
+      activeShareRequestSeq += 1;
+      for (const reqTimeout of Array.from(activeShareReadTimeouts)) {
+        activeShareReadTimeouts.delete(reqTimeout);
+        activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error(reason || "Active share read superseded")); } catch {}
+        reqTimeout.cleanup();
+      }
+      return activeShareRequestSeq;
+    }
+
+    function invalidateSessionReads(reason) {
+      sessionsRequestSeq += 1;
+      activeSessionsFetch = null;
+      for (const reqTimeout of Array.from(sessionsReadTimeouts)) {
+        sessionsReadTimeouts.delete(reqTimeout);
+        activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error(reason || "Sessions read superseded")); } catch {}
+        reqTimeout.cleanup();
+      }
+      return sessionsRequestSeq;
+    }
+
+    function invalidateConsentReads(reason) {
+      consentsRequestSeq += 1;
+      for (const reqTimeout of Array.from(consentsReadTimeouts)) {
+        consentsReadTimeouts.delete(reqTimeout);
+        activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error(reason || "Consents read superseded")); } catch {}
+        reqTimeout.cleanup();
+      }
+      return consentsRequestSeq;
+    }
+
     function enterReauthState() {
       stopNoncePolling();
+      invalidateActiveShareReads("Reauth required");
+      invalidateSessionReads("Reauth required");
+      invalidateConsentReads("Reauth required");
+      for (const reqTimeout of Array.from(activeReadTimeouts)) {
+        activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error("Reauth required")); } catch {}
+        reqTimeout.cleanup();
+      }
+      for (const reqTimeout of Array.from(activeMutationTimeouts)) {
+        activeMutationTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error("Reauth required")); } catch {}
+        reqTimeout.cleanup();
+      }
+      if (bearerRefreshAbort) {
+        try { bearerRefreshAbort.abort(new Error("Reauth required")); } catch {}
+        bearerRefreshAbort = null;
+      }
+      previewGeneration += 1;
       sessionBearer = "";
       bearerExpiresAt = 0;
+      bearerGeneration += 1;
       authState = "reauth_needed";
       renderAll();
     }
@@ -1491,7 +1688,49 @@ const PICKER_SCRIPT = `
       return true;
     }
 
+    async function authenticatedFetch(url, init, withJson, isStillValid) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        while (bearerRefreshPromise) {
+          try { await bearerRefreshPromise; } catch {}
+        }
+        if (init && init.signal && init.signal.aborted) {
+          throw (init.signal.reason || new Error("Request aborted"));
+        }
+        if (typeof isStillValid === "function" && !isStillValid()) return null;
+        if (authState !== "ready") return null;
+        const sentBearer = sessionBearer;
+        const sentGen = bearerGeneration;
+        const reqInit = Object.assign({}, init || {}, {
+          headers: Object.assign({}, (init && init.headers) || {}, authHeaders(Boolean(withJson))),
+        });
+        const res = await fetch(url, reqInit);
+        if (init && init.signal && init.signal.aborted) {
+          throw (init.signal.reason || new Error("Request aborted"));
+        }
+        if (typeof isStillValid === "function" && !isStillValid()) return null;
+        if (bootstrapMode && res && res.status === 401) {
+          while (bearerRefreshPromise) {
+            try { await bearerRefreshPromise; } catch {}
+          }
+          if (init && init.signal && init.signal.aborted) {
+            throw (init.signal.reason || new Error("Request aborted"));
+          }
+          if (typeof isStillValid === "function" && !isStillValid()) return null;
+          if (authState !== "ready") return null;
+          if (sessionBearer && (bearerGeneration !== sentGen || sessionBearer !== sentBearer)) {
+            if (attempt === 0) continue;
+            return res;
+          }
+          enterReauthState();
+          return null;
+        }
+        return res;
+      }
+      return null;
+    }
+
     function invalidateHistoryPreview() {
+      previewGeneration += 1;
       approvedPreviewId = "";
       previewData = null;
       selectedOptions.shareAll = false;
@@ -1499,14 +1738,44 @@ const PICKER_SCRIPT = `
 
     function stopNoncePolling() {
       if (noncePollTimer !== null) {
+        if (typeof clearTimeout === "function") clearTimeout(noncePollTimer);
         if (typeof clearInterval === "function") clearInterval(noncePollTimer);
         noncePollTimer = null;
       }
+      if (noncePollAbort) {
+        const activeAbort = noncePollAbort;
+        noncePollAbort = null;
+        try { activeAbort.abort(new Error("Bind polling stopped")); } catch {}
+        activeAbort.cleanup();
+      }
+      noncePollInFlightGen = null;
+      activeNonce = null;
+      bindGeneration += 1;
+    }
+
+    function scheduleNextNoncePoll(expectedGen, expectedNonce) {
+      if (noncePollTimer !== null) {
+        if (typeof clearTimeout === "function") clearTimeout(noncePollTimer);
+        noncePollTimer = null;
+      }
+      if (!activeNonce || activeNonce !== expectedNonce || bindGeneration !== expectedGen || authState !== "ready") {
+        return;
+      }
+      noncePollTimer = setTimeout(() => {
+        noncePollTimer = null;
+        if (bindGeneration !== expectedGen || activeNonce !== expectedNonce || authState !== "ready") {
+          return;
+        }
+        void pollNonceBind();
+      }, 1500);
     }
 
     function syncOptionButtons() {
       const effectiveLevel = activeShare && activeShare.disclosureLevel ? activeShare.disclosureLevel : selectedOptions.level;
       const effectiveAdm = activeShare && activeShare.admissionMode ? activeShare.admissionMode : selectedOptions.admissionMode;
+      const effectiveTtl = activeShare
+        ? resolveActiveShareTtlPreset(activeShare)
+        : (selectedOptions.ttl || "4h");
       const effectiveOnline = selectedOptions.online && tunnelAvailable;
 
       document.querySelectorAll("[data-online]").forEach((btn) => {
@@ -1530,7 +1799,7 @@ const PICKER_SCRIPT = `
         btn.disabled = isBusy;
       });
       document.querySelectorAll("[data-ttl]").forEach((btn) => {
-        const active = btn.getAttribute("data-ttl") === selectedOptions.ttl;
+        const active = Boolean(effectiveTtl) && btn.getAttribute("data-ttl") === effectiveTtl;
         btn.classList.toggle("active", active);
         btn.setAttribute("aria-pressed", active ? "true" : "false");
         btn.disabled = isBusy;
@@ -1971,7 +2240,8 @@ const PICKER_SCRIPT = `
         nonceCmdEl.textContent = activeNonceCommand || "echo pf-bind-...";
       }
       if (nonceWaitEl) {
-        nonceWaitEl.classList.toggle("hidden", !canNonceBind || !activeNonce || noncePollTimer === null);
+        const waitingForNonce = Boolean(canNonceBind && activeNonce && (noncePollTimer !== null || noncePollInFlightGen === bindGeneration));
+        nonceWaitEl.classList.toggle("hidden", !waitingForNonce);
       }
       if (nonceStatusEl) {
         nonceStatusEl.textContent = nonceStatusText || "対象エージェントで 1回実行すると自動で特定されます";
@@ -2177,7 +2447,10 @@ const PICKER_SCRIPT = `
       sessionsTruncated = Boolean(data && data.truncated);
       ambiguousPins = Array.isArray(data && data.ambiguousPins) ? data.ambiguousPins : [];
       sessionsLoaded = true;
-      if (!sessionsAmbiguous || sessionsTruncated || ambiguousPins.length < 2) {
+      if (
+        (!sessionsAmbiguous || sessionsTruncated || ambiguousPins.length < 2) &&
+        (activeNonce || noncePollTimer !== null || noncePollAbort)
+      ) {
         stopNoncePolling();
       }
 
@@ -2221,8 +2494,20 @@ const PICKER_SCRIPT = `
             }
           }
           if (sameInode) {
-            // Keep the originally pinned pin intact; only refresh display metadata.
-            pinnedSessionObj = Object.assign({}, sameInode, { pin: pinnedPin || pinnedSessionKey });
+            // Adopt the refreshed server pin for the verified same inode (dev+ino+workspace).
+            const prevKey = pinnedSessionKey;
+            const nextKey = sessionKey(sameInode);
+            const nextPin = typeof sameInode.pin === "string" ? sameInode.pin : "";
+            pinnedSessionObj = sameInode;
+            if (nextKey) {
+              pinnedSessionKey = nextKey;
+              if (explicitlySelectedKey && explicitlySelectedKey === prevKey) {
+                explicitlySelectedKey = nextKey;
+              }
+            }
+            if (nextPin !== pinnedPin) {
+              invalidateHistoryPreview();
+            }
             pinnedSessionStale = false;
             return;
           }
@@ -2278,88 +2563,238 @@ const PICKER_SCRIPT = `
       renderAll();
     }
 
+    function findSessionByExactPin(pin, identityHash) {
+      if (!pin) return null;
+      for (let i = 0; i < currentSessions.length; i += 1) {
+        const s = currentSessions[i];
+        if (s && typeof s.pin === "string" && s.pin === pin) {
+          if (
+            identityHash &&
+            typeof s.identityHash === "string" &&
+            s.identityHash &&
+            s.identityHash !== identityHash
+          ) {
+            continue;
+          }
+          return s;
+        }
+      }
+      return null;
+    }
+
+    function findSessionByPinOrIdentity(pin, identityHash) {
+      const exact = findSessionByExactPin(pin, identityHash);
+      if (exact) return exact;
+      if (identityHash) {
+        for (let i = 0; i < currentSessions.length; i += 1) {
+          const s = currentSessions[i];
+          if (s && typeof s.identityHash === "string" && s.identityHash === identityHash) {
+            return s;
+          }
+        }
+      }
+      return null;
+    }
+
     async function maybeRefreshBearer() {
-      if (!bootstrapMode || !sessionBearer || authState !== "ready") return;
+      if (!bootstrapMode || !sessionBearer || authState !== "ready" || isBusy) return;
       if (bearerExpiresAt > 0 && Date.now() < bearerExpiresAt - 120000) return;
+      if (bearerRefreshPromise) {
+        await bearerRefreshPromise;
+        return;
+      }
+      const sentBearer = sessionBearer;
+      const sentGen = bearerGeneration;
+      const refreshTimeout = createBearerRefreshTimeout(BEARER_REFRESH_TIMEOUT_MS);
+      let run = null;
+      run = (async () => {
+        try {
+          const fetchOpts = {
+            method: "POST",
+            headers: authHeaders(true),
+            body: JSON.stringify({}),
+          };
+          if (refreshTimeout.signal) {
+            fetchOpts.signal = refreshTimeout.signal;
+          }
+          const res = await refreshTimeout.race(fetch("/api/launcher/refresh", fetchOpts));
+          if (res && res.status === 401) {
+            if (authState === "ready" && bearerGeneration === sentGen && sessionBearer === sentBearer) {
+              enterReauthState();
+            }
+            return;
+          }
+          if (!res || !res.ok) return;
+          const data = await refreshTimeout.race(res.json());
+          if (authState !== "ready" || bearerGeneration !== sentGen || sessionBearer !== sentBearer) return;
+          if (data && typeof data.sessionBearer === "string" && data.sessionBearer.trim()) {
+            sessionBearer = data.sessionBearer.trim();
+            bearerGeneration += 1;
+          }
+          if (data && typeof data.expiresAt === "number") {
+            bearerExpiresAt = data.expiresAt;
+          }
+        } catch {
+          // Keep current bearer until next poll or subsequent 401 triggers reauth
+        } finally {
+          refreshTimeout.cleanup();
+          if (bearerRefreshAbort === refreshTimeout) {
+            bearerRefreshAbort = null;
+          }
+          if (bearerRefreshPromise === run) {
+            bearerRefreshPromise = null;
+          }
+        }
+      })();
+      bearerRefreshAbort = refreshTimeout;
+      bearerRefreshPromise = run;
       try {
-        const res = await fetch("/api/launcher/refresh", {
-          method: "POST",
-          headers: authHeaders(true),
-          body: JSON.stringify({}),
-        });
-        if (!handleAuthStatus(res)) return;
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data && typeof data.sessionBearer === "string" && data.sessionBearer.trim()) {
-          sessionBearer = data.sessionBearer.trim();
+        await run;
+      } finally {
+        refreshTimeout.cleanup();
+        if (bearerRefreshAbort === refreshTimeout) {
+          bearerRefreshAbort = null;
         }
-        if (data && typeof data.expiresAt === "number") {
-          bearerExpiresAt = data.expiresAt;
+        if (bearerRefreshPromise === run) {
+          bearerRefreshPromise = null;
         }
-      } catch {
-        // Keep current bearer until next poll
       }
     }
 
     async function fetchActiveShare() {
       if (authState !== "ready") return false;
+      const reqSeq = invalidateActiveShareReads("Superseded by newer active share read");
+      const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Active share fetch");
+      activeReadTimeouts.add(reqTimeout);
+      activeShareReadTimeouts.add(reqTimeout);
       try {
-        const res = await fetch("/api/launcher/active", {
-          headers: authHeaders(false),
-        });
-        if (!handleAuthStatus(res)) return false;
+        const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
+        const isCurrentRead = () =>
+          authState === "ready" && !reqTimeout.isAborted() && reqSeq === activeShareRequestSeq;
+        const res = await reqTimeout.race(
+          authenticatedFetch("/api/launcher/active", fetchOpts, false, isCurrentRead),
+        );
+        if (!res || authState !== "ready" || reqTimeout.isAborted() || reqSeq !== activeShareRequestSeq) return false;
         if (!res.ok) return false;
-        const data = await res.json();
+        const data = await reqTimeout.race(res.json());
+        if (authState !== "ready" || reqTimeout.isAborted() || reqSeq !== activeShareRequestSeq) return false;
         activeShare = data && data.active && data.share ? data.share : null;
         pendingKnocks = Array.isArray(data && data.pendingKnocks)
           ? data.pendingKnocks
           : (activeShare && Array.isArray(activeShare.pendingKnocks) ? activeShare.pendingKnocks : []);
         if (!activeShare) {
           clipboardRecoveryNeeded = false;
+          if (!selectedOptions.ttl) {
+            selectedOptions.ttl = "4h";
+          }
         }
         renderAll();
         return true;
       } catch {
         return false;
+      } finally {
+        activeShareReadTimeouts.delete(reqTimeout);
+        activeReadTimeouts.delete(reqTimeout);
+        reqTimeout.cleanup();
       }
     }
 
     async function fetchSessions() {
       if (authState !== "ready") return false;
-      try {
-        const res = await fetch("/api/launcher/sessions", {
-          headers: authHeaders(false),
-        });
-        if (!handleAuthStatus(res)) return false;
-        if (!res.ok) {
-          showBanner("セッション一覧の取得に失敗しました (" + res.status + ")", "error");
+      const reqSeq = invalidateSessionReads("Superseded by newer sessions read");
+      const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Sessions fetch");
+      activeReadTimeouts.add(reqTimeout);
+      sessionsReadTimeouts.add(reqTimeout);
+      const entry = { seq: reqSeq, promise: null };
+      activeSessionsFetch = entry;
+      const run = (async () => {
+        let ok = false;
+        try {
+          const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
+          const isCurrentRead = () =>
+            authState === "ready" && !reqTimeout.isAborted() && reqSeq === sessionsRequestSeq;
+          const res = await reqTimeout.race(
+            authenticatedFetch("/api/launcher/sessions", fetchOpts, false, isCurrentRead),
+          );
+          if (!res || authState !== "ready" || reqTimeout.isAborted() || reqSeq !== sessionsRequestSeq) return false;
+          if (!res.ok) {
+            showBanner("セッション一覧の取得に失敗しました (" + res.status + ")", "error");
+            return false;
+          }
+          const data = await reqTimeout.race(res.json());
+          if (authState !== "ready" || reqTimeout.isAborted() || reqSeq !== sessionsRequestSeq) return false;
+          reconcilePinnedSelection(data);
+          renderAll();
+          ok = true;
+          return true;
+        } catch {
+          if (authState === "ready" && reqSeq === sessionsRequestSeq && (!reqTimeout.isAborted() || reqTimeout.isTimedOut())) {
+            showBanner("ローカルサーバーに接続できませんでした", "error");
+          }
           return false;
+        } finally {
+          sessionsReadTimeouts.delete(reqTimeout);
+          activeReadTimeouts.delete(reqTimeout);
+          reqTimeout.cleanup();
+          if (reqSeq >= lastCompletedSessionsSeq && (ok || reqSeq === sessionsRequestSeq)) {
+            lastCompletedSessionsSeq = reqSeq;
+            lastCompletedSessionsOk = ok;
+          }
+          if (activeSessionsFetch === entry) {
+            activeSessionsFetch = null;
+          }
         }
-        const data = await res.json();
-        reconcilePinnedSelection(data);
-        renderAll();
-        return true;
-      } catch {
-        showBanner("ローカルサーバーに接続できませんでした", "error");
+      })();
+      entry.promise = run;
+      return run;
+    }
+
+    async function refreshSessionsForBind(expectedBindGen) {
+      if (authState !== "ready" || bindGeneration !== expectedBindGen) return false;
+      const minSeq = sessionsRequestSeq + 1;
+      let ok = await fetchSessions();
+      while (authState === "ready" && bindGeneration === expectedBindGen) {
+        if (ok) return true;
+        const current = activeSessionsFetch;
+        if (current && current.seq >= minSeq && current.promise) {
+          ok = await current.promise;
+          continue;
+        }
+        if (lastCompletedSessionsSeq >= minSeq && lastCompletedSessionsSeq === sessionsRequestSeq) {
+          return lastCompletedSessionsOk;
+        }
         return false;
       }
+      return false;
     }
 
     async function fetchConsents() {
       if (authState !== "ready") return false;
+      const reqSeq = invalidateConsentReads("Superseded by newer consents read");
+      const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Consents fetch");
+      activeReadTimeouts.add(reqTimeout);
+      consentsReadTimeouts.add(reqTimeout);
       try {
-        const res = await fetch("/api/launcher/consents", {
-          headers: authHeaders(false),
-        });
-        if (!handleAuthStatus(res)) return false;
+        const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
+        const isCurrentRead = () =>
+          authState === "ready" && !reqTimeout.isAborted() && reqSeq === consentsRequestSeq;
+        const res = await reqTimeout.race(
+          authenticatedFetch("/api/launcher/consents", fetchOpts, false, isCurrentRead),
+        );
+        if (!res || authState !== "ready" || reqTimeout.isAborted() || reqSeq !== consentsRequestSeq) return false;
         if (!res.ok) return false;
-        const data = await res.json();
+        const data = await reqTimeout.race(res.json());
+        if (authState !== "ready" || reqTimeout.isAborted() || reqSeq !== consentsRequestSeq) return false;
         consentsList = Array.isArray(data && data.consents) ? data.consents : [];
         consentSuggestions = Array.isArray(data && data.suggestions) ? data.suggestions : [];
         renderConsentsSection();
         return true;
       } catch {
         return false;
+      } finally {
+        consentsReadTimeouts.delete(reqTimeout);
+        activeReadTimeouts.delete(reqTimeout);
+        reqTimeout.cleanup();
       }
     }
 
@@ -2388,17 +2823,17 @@ const PICKER_SCRIPT = `
       showBanner("");
       const willUseTunnel = Boolean(payload.online && tunnelAvailable);
       isBusy = true;
+      invalidateActiveShareReads("Start share started");
       busyActionLabel = willUseTunnel ? "トンネル接続中..." : "起動中...";
       busyTargetKey = targetKey;
       renderAll();
 
       try {
-        const res = await fetch("/api/launcher/start", {
+        const res = await authenticatedFetch("/api/launcher/start", {
           method: "POST",
-          headers: authHeaders(true),
           body: JSON.stringify(payload),
-        });
-        if (!handleAuthStatus(res)) return;
+        }, true);
+        if (!res) return;
         let data = null;
         try { data = await res.json(); } catch {}
         const startedShare = data && data.share
@@ -2419,6 +2854,7 @@ const PICKER_SCRIPT = `
         }
 
         stopNoncePolling();
+        invalidateActiveShareReads("Start share succeeded");
         lastFailedStart = null;
         activeShare = startedShare;
         pendingKnocks = Array.isArray(data && data.pendingKnocks)
@@ -2462,7 +2898,7 @@ const PICKER_SCRIPT = `
         online: willUseTunnel,
         level: selectedOptions.level,
         admissionMode: selectedOptions.admissionMode,
-        ttl: selectedOptions.ttl,
+        ttl: selectedOptions.ttl || "4h",
         shareAll: Boolean(selectedOptions.shareAll),
       };
       if (payload.shareAll && approvedPreviewId) {
@@ -2508,6 +2944,7 @@ const PICKER_SCRIPT = `
       if (isBusy || authState !== "ready") return;
       showBanner("");
       isBusy = true;
+      invalidateActiveShareReads("Stop share started");
       busyActionLabel = "停止中...";
       busyTargetKey = "stop";
       renderAll();
@@ -2518,12 +2955,11 @@ const PICKER_SCRIPT = `
           return;
         }
         const stopUrl = "/api/host/shares/" + encodeURIComponent(String(activeShare.shareId)) + "/stop";
-        const res = await fetch(stopUrl, {
+        const res = await authenticatedFetch(stopUrl, {
           method: "POST",
-          headers: authHeaders(true),
           body: JSON.stringify({}),
-        });
-        if (!handleAuthStatus(res)) return;
+        }, true);
+        if (!res) return;
         if (res.status === 409) {
           showBanner("共有状態が更新されていました。最新の状態を読み込みます。", "info");
           await fetchActiveShare();
@@ -2533,10 +2969,14 @@ const PICKER_SCRIPT = `
           showBanner("共有の停止に失敗しました (" + res.status + ")", "error");
           return;
         }
+        invalidateActiveShareReads("Stop share succeeded");
         activeShare = null;
         pendingKnocks = [];
         clipboardRecoveryNeeded = false;
         liveAdjustOpen = false;
+        if (!selectedOptions.ttl) {
+          selectedOptions.ttl = "4h";
+        }
         renderAll();
       } catch {
         showBanner("共有の停止中に通信エラーが発生しました", "error");
@@ -2556,18 +2996,18 @@ const PICKER_SCRIPT = `
         return;
       }
       isBusy = true;
+      invalidateActiveShareReads("Knock response started");
       busyActionLabel = "処理中...";
       busyTargetKey = "knock:" + guestId;
       renderAll();
       try {
         const path = "/api/host/shares/" + encodeURIComponent(sid) +
           "/knock/" + encodeURIComponent(guestId) + "/" + decision;
-        const res = await fetch(path, {
+        const res = await authenticatedFetch(path, {
           method: "POST",
-          headers: authHeaders(true),
           body: JSON.stringify({}),
-        });
-        if (!handleAuthStatus(res)) return;
+        }, true);
+        if (!res) return;
         if (res.status === 409) {
           showBanner("共有状態が更新されていました。最新状態を再取得します。", "info");
           await fetchActiveShare();
@@ -2577,6 +3017,7 @@ const PICKER_SCRIPT = `
           showBanner("ノックの" + (decision === "approve" ? "許可" : "拒否") + "に失敗しました (" + res.status + ")", "error");
           return;
         }
+        invalidateActiveShareReads("Knock response succeeded");
         pendingKnocks = pendingKnocks.filter((k) => String(k.id || k.guestId || "") !== guestId);
         renderAll();
         await fetchActiveShare();
@@ -2590,33 +3031,158 @@ const PICKER_SCRIPT = `
       }
     }
 
+    function applyConfirmedLiveOption(kind, body) {
+      if (kind === "disclosure" && body && typeof body.level === "string") {
+        selectedOptions.level = body.level;
+      } else if (kind === "admission" && body && typeof body.mode === "string") {
+        selectedOptions.admissionMode = body.mode;
+      } else if (kind === "ttl" && body && typeof body.duration === "string") {
+        selectedOptions.ttl = body.duration;
+      }
+    }
+
+    function isLiveShareOptionApplied(
+      kind,
+      body,
+      currentShare,
+      expectedShareId,
+      prevExpiresAt,
+      requestStartedAt,
+      reconciledAt,
+    ) {
+      if (!currentShare || String(currentShare.shareId || "") !== expectedShareId) {
+        return false;
+      }
+      if (kind === "disclosure" && body && typeof body.level === "string") {
+        return currentShare.disclosureLevel === body.level;
+      }
+      if (kind === "admission" && body && typeof body.mode === "string") {
+        return currentShare.admissionMode === body.mode;
+      }
+      if (kind === "ttl") {
+        const requestedMs = parseTtlDurationMs(body);
+        if (!requestedMs) return false;
+        const curExp = parseExpiresAtMs(currentShare.expiresAt);
+        if (!Number.isFinite(curExp)) return false;
+        const prevExp = parseExpiresAtMs(prevExpiresAt);
+        if (Number.isFinite(prevExp) && curExp === prevExp) {
+          return false;
+        }
+        const endMs =
+          typeof reconciledAt === "number" && Number.isFinite(reconciledAt)
+            ? reconciledAt
+            : Date.now();
+        const startMs =
+          typeof requestStartedAt === "number" && Number.isFinite(requestStartedAt)
+            ? Math.min(requestStartedAt, endMs)
+            : endMs;
+        const toleranceMs = Math.min(
+          TTL_RECONCILE_TOLERANCE_MS,
+          Math.max(2000, Math.floor(requestedMs * 0.1)),
+        );
+        const minExpectedExp = startMs + requestedMs - toleranceMs;
+        const maxExpectedExp = endMs + requestedMs + toleranceMs;
+        return curExp >= minExpectedExp && curExp <= maxExpectedExp;
+      }
+      return false;
+    }
+
     async function updateLiveShareOption(kind, body) {
       if (!activeShare || !activeShare.shareId || isBusy || authState !== "ready") return;
+      const targetShareId = String(activeShare.shareId);
+      const prevExpiresAt = activeShare.expiresAt;
+      const requestStartedAt = Date.now();
+      showBanner("");
       isBusy = true;
+      invalidateActiveShareReads("Live share option update started");
       busyActionLabel = "更新中...";
       busyTargetKey = "live-opt";
       renderAll();
+      const mutationTimeout = createRequestTimeout(LIVE_ADJUST_TIMEOUT_MS, "Live share option update");
+      activeMutationTimeouts.add(mutationTimeout);
       try {
-        const url = "/api/host/shares/" + encodeURIComponent(String(activeShare.shareId)) + "/" + kind;
-        const res = await fetch(url, {
+        const url = "/api/host/shares/" + encodeURIComponent(targetShareId) + "/" + kind;
+        const fetchOpts = {
           method: "POST",
-          headers: authHeaders(true),
           body: JSON.stringify(body),
-        });
-        if (!handleAuthStatus(res)) return;
+        };
+        if (mutationTimeout.signal) {
+          fetchOpts.signal = mutationTimeout.signal;
+        }
+        const isCurrentMutation = () => authState === "ready" && !mutationTimeout.isAborted();
+        const res = await mutationTimeout.race(
+          authenticatedFetch(url, fetchOpts, true, isCurrentMutation),
+        );
+        mutationTimeout.cleanup();
+        if (!res) return;
         if (res.status === 409) {
           showBanner("共有状態が切り替わりました。最新状態を読み込みます。", "info");
           await fetchActiveShare();
+          if (kind === "ttl" && activeShare) {
+            selectedOptions.ttl = resolveActiveShareTtlPreset(activeShare);
+          }
           return;
         }
         if (!res.ok) {
           showBanner("設定の変更に失敗しました (" + res.status + ")", "error");
+          await fetchActiveShare();
+          if (kind === "ttl" && activeShare) {
+            selectedOptions.ttl = resolveActiveShareTtlPreset(activeShare);
+          }
           return;
         }
+        applyConfirmedLiveOption(kind, body);
         await fetchActiveShare();
       } catch {
-        showBanner("設定の変更中に通信エラーが発生しました", "error");
+        mutationTimeout.cleanup();
+        if (authState !== "ready") return;
+        const timedOut = mutationTimeout.isTimedOut();
+        const reconciled = await fetchActiveShare();
+        const reconciledAt = Date.now();
+        if (authState !== "ready") return;
+        if (reconciled) {
+          if (!activeShare || String(activeShare.shareId || "") !== targetShareId) {
+            showBanner("共有状態が切り替わりました。最新の状態を表示しています。", "info");
+          } else if (
+            isLiveShareOptionApplied(
+              kind,
+              body,
+              activeShare,
+              targetShareId,
+              prevExpiresAt,
+              requestStartedAt,
+              reconciledAt,
+            )
+          ) {
+            applyConfirmedLiveOption(kind, body);
+            showBanner(
+              timedOut
+                ? "応答はタイムアウトしましたが、サーバー側で設定変更が反映されていました。"
+                : "通信が中断しましたが、サーバー側で設定変更が反映されていました。",
+              "info",
+            );
+          } else {
+            if (kind === "ttl" && activeShare) {
+              selectedOptions.ttl = resolveActiveShareTtlPreset(activeShare, reconciledAt);
+            }
+            showBanner(
+              timedOut
+                ? "設定変更の応答がタイムアウトしました。現在の共有状態を再取得しました。"
+                : "設定の変更中に通信エラーが発生しました。現在の共有状態を再取得しました。",
+              "error",
+            );
+          }
+        } else {
+          showBanner(
+            timedOut
+              ? "設定変更の応答がタイムアウトしました。最新の共有状態を確認できませんでした。"
+              : "設定の変更中に通信エラーが発生しました",
+            "error",
+          );
+        }
       } finally {
+        activeMutationTimeouts.delete(mutationTimeout);
+        mutationTimeout.cleanup();
         isBusy = false;
         busyActionLabel = "";
         busyTargetKey = "";
@@ -2626,6 +3192,7 @@ const PICKER_SCRIPT = `
 
     async function requestHistoryPreview() {
       if (isBusy || authState !== "ready") return;
+      const reqGen = previewGeneration;
       const target = pinnedSessionObj;
       const body = {
         disclosure: selectedOptions.level,
@@ -2639,14 +3206,14 @@ const PICKER_SCRIPT = `
       busyTargetKey = "preview";
       renderAll();
       try {
-        const res = await fetch("/api/launcher/preview", {
+        const res = await authenticatedFetch("/api/launcher/preview", {
           method: "POST",
-          headers: authHeaders(true),
           body: JSON.stringify(body),
-        });
-        if (!handleAuthStatus(res)) return;
+        }, true, () => authState === "ready" && previewGeneration === reqGen);
+        if (!res || previewGeneration !== reqGen || authState !== "ready") return;
         let data = null;
         try { data = await res.json(); } catch {}
+        if (previewGeneration !== reqGen || authState !== "ready") return;
         if (!res.ok || !data || !data.previewId) {
           showBanner((data && data.error) ? String(data.error) : "過去分の事前確認に失敗しました", "error");
           return;
@@ -2655,6 +3222,7 @@ const PICKER_SCRIPT = `
         approvedPreviewId = String(data.previewId);
         renderAll();
       } catch {
+        if (previewGeneration !== reqGen || authState !== "ready") return;
         showBanner("過去分の事前確認中に通信エラーが発生しました", "error");
       } finally {
         isBusy = false;
@@ -2667,17 +3235,35 @@ const PICKER_SCRIPT = `
     async function startNonceBind() {
       if (isBusy || authState !== "ready" || !sessionsAmbiguous || sessionsTruncated || ambiguousPins.length < 2) return;
       stopNoncePolling();
+      const startGen = bindGeneration;
       nonceStatusText = "特定コマンドを発行中...";
       renderAll();
       try {
-        const res = await fetch("/api/launcher/bind", {
+        const res = await authenticatedFetch("/api/launcher/bind", {
           method: "POST",
-          headers: authHeaders(true),
           body: JSON.stringify({ snapshotId: currentSnapshotId || undefined, pins: ambiguousPins }),
-        });
-        if (!handleAuthStatus(res)) return;
+        }, true, () => authState === "ready" && bindGeneration === startGen);
+        if (
+          !res ||
+          bindGeneration !== startGen ||
+          authState !== "ready" ||
+          !sessionsAmbiguous ||
+          sessionsTruncated ||
+          ambiguousPins.length < 2
+        ) {
+          return;
+        }
         let data = null;
         try { data = await res.json(); } catch {}
+        if (
+          bindGeneration !== startGen ||
+          authState !== "ready" ||
+          !sessionsAmbiguous ||
+          sessionsTruncated ||
+          ambiguousPins.length < 2
+        ) {
+          return;
+        }
         const nonce = data && typeof data.nonce === "string" ? data.nonce : "";
         if (!res.ok || !nonce) {
           nonceStatusText = (data && data.error) ? String(data.error) : "特定コマンドの発行に失敗しました";
@@ -2689,15 +3275,15 @@ const PICKER_SCRIPT = `
           ? data.command
           : ("echo " + nonce);
         const copied = await copyTextStrict(activeNonceCommand);
+        if (bindGeneration !== startGen || activeNonce !== nonce || authState !== "ready") return;
         nonceStatusText = copied
           ? "コマンドをコピーしました。対象セッションで実行してください。"
           : "上のコマンドを手動コピーして対象セッションで実行してください。";
 
-        noncePollTimer = setInterval(() => {
-          void pollNonceBind();
-        }, 1500);
+        scheduleNextNoncePoll(startGen, nonce);
         renderAll();
       } catch {
+        if (bindGeneration !== startGen || authState !== "ready") return;
         nonceStatusText = "特定コマンドの発行中に通信エラーが発生しました";
         renderAll();
       }
@@ -2708,19 +3294,78 @@ const PICKER_SCRIPT = `
         stopNoncePolling();
         return;
       }
+      if (noncePollInFlightGen === bindGeneration) {
+        return;
+      }
+      if (noncePollTimer !== null) {
+        if (typeof clearTimeout === "function") clearTimeout(noncePollTimer);
+        noncePollTimer = null;
+      }
+      const nonce = activeNonce;
+      const pollGen = bindGeneration;
+      const pollTimeout = createRequestTimeout(NONCE_POLL_TIMEOUT_MS, "Bind poll");
+      noncePollInFlightGen = pollGen;
+      noncePollAbort = pollTimeout;
+      let shouldReschedule = false;
       try {
-        const res = await fetch("/api/launcher/bind/" + encodeURIComponent(activeNonce), {
-          headers: authHeaders(false),
-        });
-        if (!handleAuthStatus(res)) {
-          stopNoncePolling();
+        const fetchOpts = pollTimeout.signal ? { signal: pollTimeout.signal } : {};
+        const isCurrentPoll = () =>
+          authState === "ready" && bindGeneration === pollGen && activeNonce === nonce && !pollTimeout.isAborted();
+        const res = await pollTimeout.race(
+          authenticatedFetch("/api/launcher/bind/" + encodeURIComponent(nonce), fetchOpts, false, isCurrentPoll),
+        );
+        if (bindGeneration !== pollGen || activeNonce !== nonce || pollTimeout.isAborted()) return;
+        if (!res) {
+          if (authState !== "ready") {
+            stopNoncePolling();
+          } else if (bindGeneration === pollGen && activeNonce === nonce) {
+            shouldReschedule = true;
+          }
           return;
         }
-        let data = null;
-        try { data = await res.json(); } catch {}
         if (res.status === 409) {
+          let errData = null;
+          try {
+            errData = await pollTimeout.race(res.json());
+          } catch {
+            // Unreadable, malformed, or timed-out 409 body: still stop polling with a neutral message.
+          }
+          if (
+            bindGeneration !== pollGen ||
+            activeNonce !== nonce ||
+            authState !== "ready" ||
+            (pollTimeout.isAborted() && !pollTimeout.isTimedOut())
+          ) {
+            return;
+          }
+          const errError = errData && typeof errData.error === "string" ? errData.error.trim().toLowerCase() : "";
+          const errCodeField = errData && typeof errData.code === "string" ? errData.code.trim().toLowerCase() : "";
+          const errCode = errError || errCodeField;
           stopNoncePolling();
-          nonceStatusText = "複数セッションで一致しました。一覧から手動で選択してください。";
+          if (errError === "stale_selection" || errCodeField === "stale_selection") {
+            const staleGen = bindGeneration;
+            nonceStatusText = "セッション一覧の有効期限が切れました。最新の一覧を取得しています...";
+            renderAll();
+            const refreshed = await refreshSessionsForBind(staleGen);
+            if (authState !== "ready" || bindGeneration !== staleGen) return;
+            nonceStatusText = refreshed
+              ? "セッション一覧を更新しました。一覧から選択するか、再度コマンドを発行してください。"
+              : "セッション一覧の有効期限が切れました。一覧を更新して再度お試しください。";
+            renderAll();
+            return;
+          } else if (errCode === "incomplete_bind_scan") {
+            nonceStatusText = "一部の候補セッションを読み取れなかったため特定を中断しました。一覧から手動で選択するか、再度コマンドを発行してください。";
+          } else if (errCode === "consent_revoked") {
+            nonceStatusText = "対象フォルダの許可が解除されたため特定を中断しました。許可を確認して再度お試しください。";
+          } else if (
+            errCode === "ambiguous_bind_nonce" ||
+            errCode === "ambiguous_bind" ||
+            errCode.indexOf("ambiguous") !== -1
+          ) {
+            nonceStatusText = "複数セッションで一致しました。一覧から手動で選択してください。";
+          } else {
+            nonceStatusText = "セッションの自動特定を完了できませんでした。一覧から手動で選択するか、再度コマンドを発行してください。";
+          }
           renderAll();
           return;
         }
@@ -2730,19 +3375,74 @@ const PICKER_SCRIPT = `
           renderAll();
           return;
         }
-        if (!res.ok) return;
-        if (data && (data.matched || data.status === "matched")) {
-          stopNoncePolling();
-          const matchedKey = String(data.pin || data.sessionId || data.id || "");
-          nonceStatusText = "対象セッションを特定しました。";
-          if (matchedKey) {
-            selectCandidateExplicitly(matchedKey);
-          } else {
-            await fetchSessions();
+        if (!res.ok) {
+          shouldReschedule = true;
+          return;
+        }
+        let data = null;
+        try {
+          data = await pollTimeout.race(res.json());
+        } catch (err) {
+          if (pollTimeout.isTimedOut() || pollTimeout.isAborted()) {
+            throw err;
           }
         }
+        if (bindGeneration !== pollGen || activeNonce !== nonce || pollTimeout.isAborted()) return;
+        if (data && (data.matched || data.status === "matched")) {
+          const matchedPin = typeof data.pin === "string" ? data.pin : "";
+          // Require a non-empty identityHash returned directly by the bind endpoint when adopting a rotated pin.
+          const matchedIdentityHash =
+            typeof data.identityHash === "string" && data.identityHash.trim()
+              ? data.identityHash.trim()
+              : "";
+          const matchedSnapshotId =
+            typeof data.snapshotId === "string" && data.snapshotId.trim()
+              ? data.snapshotId.trim()
+              : "";
+          const pinRefreshed = Boolean(data.pinRefreshed);
+          stopNoncePolling();
+          const matchGen = bindGeneration;
+          // Only adopt directly from the local cache on an exact current-snapshot pin match;
+          // if the server rotated/refreshed the pin or snapshot, always refresh from /api/launcher/sessions
+          // instead of adopting an expired local entry by identityHash alone.
+          let matchedSession =
+            !pinRefreshed && (!matchedSnapshotId || !currentSnapshotId || matchedSnapshotId === currentSnapshotId)
+              ? findSessionByExactPin(matchedPin, matchedIdentityHash)
+              : null;
+          if (!matchedSession) {
+            const refreshed = await refreshSessionsForBind(matchGen);
+            if (authState !== "ready" || bindGeneration !== matchGen) return;
+            if (refreshed) {
+              matchedSession = findSessionByPinOrIdentity(matchedPin, matchedIdentityHash);
+            }
+          }
+          if (authState !== "ready" || bindGeneration !== matchGen) return;
+          if (matchedSession) {
+            nonceStatusText = "対象セッションを特定しました。";
+            selectCandidateExplicitly(sessionKey(matchedSession));
+          } else {
+            nonceStatusText = "特定されたセッションが変更または消失しました。一覧から再選択してください。";
+            renderAll();
+          }
+          return;
+        }
+        shouldReschedule = true;
       } catch {
-        // Keep waiting until next poll
+        // Keep waiting until next poll if this nonce/generation is still active
+        if (bindGeneration === pollGen && activeNonce === nonce && authState === "ready") {
+          shouldReschedule = true;
+        }
+      } finally {
+        pollTimeout.cleanup();
+        if (noncePollAbort === pollTimeout) {
+          noncePollAbort = null;
+        }
+        if (noncePollInFlightGen === pollGen) {
+          noncePollInFlightGen = null;
+        }
+        if (shouldReschedule && bindGeneration === pollGen && activeNonce === nonce && authState === "ready") {
+          scheduleNextNoncePoll(pollGen, nonce);
+        }
       }
     }
 
@@ -2767,12 +3467,11 @@ const PICKER_SCRIPT = `
       }
       renderAll();
       try {
-        const res = await fetch("/api/launcher/resolve-path", {
+        const res = await authenticatedFetch("/api/launcher/resolve-path", {
           method: "POST",
-          headers: authHeaders(true),
           body: JSON.stringify({ path: rawPath }),
-        });
-        if (!handleAuthStatus(res)) return;
+        }, true);
+        if (!res) return;
         let data = null;
         try { data = await res.json(); } catch {}
         const resolved = data && (data.session || data.candidate || (data.pin || data.id ? data : null));
@@ -2785,6 +3484,7 @@ const PICKER_SCRIPT = `
         }
         const key = sessionKey(resolved);
         if (key) {
+          stopNoncePolling();
           resolved._manualResolved = true;
           invalidateHistoryPreview();
           pinnedSessionKey = key;
@@ -2815,16 +3515,17 @@ const PICKER_SCRIPT = `
       const trimmed = String(dirPath || "").trim();
       if (!trimmed || isBusy || authState !== "ready") return;
       isBusy = true;
+      invalidateConsentReads("Consent grant started");
+      invalidateSessionReads("Consent grant started");
       busyActionLabel = "許可中...";
       busyTargetKey = "consent";
       renderAll();
       try {
-        const res = await fetch("/api/launcher/consents", {
+        const res = await authenticatedFetch("/api/launcher/consents", {
           method: "POST",
-          headers: authHeaders(true),
           body: JSON.stringify({ path: trimmed }),
-        });
-        if (!handleAuthStatus(res)) return;
+        }, true);
+        if (!res) return;
         let data = null;
         try { data = await res.json(); } catch {}
         if (!res.ok) {
@@ -2834,10 +3535,51 @@ const PICKER_SCRIPT = `
           }
           return;
         }
+        invalidateConsentReads("Consent grant succeeded");
+        invalidateSessionReads("Consent grant succeeded");
+        const granted =
+          data && data.consent && typeof data.consent === "object"
+            ? data.consent
+            : (data && data.grant && typeof data.grant === "object"
+                ? data.grant
+                : (data && typeof data.id === "string" && (typeof data.path === "string" || typeof data.directoryPath === "string")
+                    ? data
+                    : { id: "", agent: "antigravity", path: trimmed }));
+        const grantedPath = String(granted.path || granted.directoryPath || trimmed);
+        const grantedId = typeof granted.id === "string" ? granted.id : "";
+        const localGrant = Object.assign({}, granted, {
+          id: grantedId,
+          path: grantedPath,
+        });
+        let updatedExisting = false;
+        const nextConsents = [];
+        for (let i = 0; i < consentsList.length; i += 1) {
+          const c = consentsList[i];
+          if (!c || typeof c !== "object") continue;
+          const cId = typeof c.id === "string" ? c.id : "";
+          const cPath = String(c.path || c.directoryPath || "");
+          if ((grantedId && cId === grantedId) || cPath === grantedPath || cPath === trimmed) {
+            if (!updatedExisting) {
+              nextConsents.push(localGrant);
+              updatedExisting = true;
+            }
+          } else {
+            nextConsents.push(c);
+          }
+        }
+        if (!updatedExisting) {
+          nextConsents.push(localGrant);
+        }
+        consentsList = nextConsents;
+        consentSuggestions = consentSuggestions.filter((s) => {
+          const sPath = typeof s === "string" ? s : (s && typeof s.path === "string" ? s.path : "");
+          return sPath !== grantedPath && sPath !== trimmed;
+        });
+        renderConsentsSection();
         const input = document.getElementById("consent-path-input");
         if (input) input.value = "";
         if (fb) {
-          fb.textContent = "フォルダを許可しました: " + trimmed;
+          fb.textContent = "フォルダを許可しました: " + grantedPath;
           fb.className = "inline-feedback ok";
         }
         await Promise.all([fetchConsents(), fetchSessions()]);
@@ -2851,6 +3593,7 @@ const PICKER_SCRIPT = `
         busyActionLabel = "";
         busyTargetKey = "";
         renderAll();
+        renderConsentsSection();
       }
     }
 
@@ -2858,16 +3601,19 @@ const PICKER_SCRIPT = `
       const fb = document.getElementById("consent-feedback");
       if (!consentId || isBusy || authState !== "ready") return;
       isBusy = true;
+      invalidateConsentReads("Consent revoke started");
+      invalidateSessionReads("Consent revoke started");
       busyActionLabel = "解除中...";
       busyTargetKey = "consent";
       renderAll();
       try {
-        const res = await fetch("/api/launcher/consents/" + encodeURIComponent(consentId), {
+        const res = await authenticatedFetch("/api/launcher/consents/" + encodeURIComponent(consentId), {
           method: "DELETE",
-          headers: authHeaders(true),
           body: JSON.stringify({}),
-        });
-        if (!handleAuthStatus(res)) return;
+        }, true);
+        if (!res) return;
+        let data = null;
+        try { data = await res.json(); } catch {}
         if (!res.ok) {
           if (fb) {
             fb.textContent = "許可の解除に失敗しました (" + res.status + ")";
@@ -2875,6 +3621,16 @@ const PICKER_SCRIPT = `
           }
           return;
         }
+        invalidateConsentReads("Consent revoke succeeded");
+        invalidateSessionReads("Consent revoke succeeded");
+        const revokedId =
+          data && typeof data.id === "string" && data.id ? data.id : String(consentId);
+        consentsList = consentsList.filter((c) => {
+          if (!c || typeof c !== "object") return false;
+          const cId = String(c.id || "");
+          return cId !== revokedId && cId !== String(consentId);
+        });
+        renderConsentsSection();
         if (fb) {
           fb.textContent = "フォルダ許可を解除しました";
           fb.className = "inline-feedback ok";
@@ -2890,6 +3646,7 @@ const PICKER_SCRIPT = `
         busyActionLabel = "";
         busyTargetKey = "";
         renderAll();
+        renderConsentsSection();
       }
     }
 
@@ -2915,6 +3672,7 @@ const PICKER_SCRIPT = `
     async function initBootstrap() {
       if (!bootstrapMode) {
         sessionBearer = bodyDataset.launcherToken || "";
+        bearerGeneration += 1;
         authState = sessionBearer ? "ready" : "reauth_needed";
         renderAll();
         if (authState === "ready") {
@@ -2947,6 +3705,7 @@ const PICKER_SCRIPT = `
           }
           sessionBearer = bearer;
           bearerExpiresAt = data && typeof data.expiresAt === "number" ? data.expiresAt : 0;
+          bearerGeneration += 1;
           authState = "ready";
           renderAll();
           await refreshAll();
@@ -3149,11 +3908,11 @@ const PICKER_SCRIPT = `
       const levelBtn = target.closest("[data-level]");
       if (levelBtn && !levelBtn.disabled) {
         const nextLevel = levelBtn.getAttribute("data-level") || "activity_plus_chat";
-        selectedOptions.level = nextLevel;
         invalidateHistoryPreview();
         if (activeShare && activeShare.shareId) {
           void updateLiveShareOption("disclosure", { level: nextLevel });
         } else {
+          selectedOptions.level = nextLevel;
           renderAll();
         }
         return;
@@ -3162,10 +3921,10 @@ const PICKER_SCRIPT = `
       const admBtn = target.closest("[data-admission]");
       if (admBtn && !admBtn.disabled) {
         const nextAdm = admBtn.getAttribute("data-admission") || "manual";
-        selectedOptions.admissionMode = nextAdm;
         if (activeShare && activeShare.shareId) {
-          void updateLiveShareOption("admission", { admissionMode: nextAdm });
+          void updateLiveShareOption("admission", { mode: nextAdm });
         } else {
+          selectedOptions.admissionMode = nextAdm;
           renderAll();
         }
         return;
@@ -3174,10 +3933,10 @@ const PICKER_SCRIPT = `
       const ttlBtn = target.closest("[data-ttl]");
       if (ttlBtn && !ttlBtn.disabled) {
         const nextTtl = ttlBtn.getAttribute("data-ttl") || "4h";
-        selectedOptions.ttl = nextTtl;
         if (activeShare && activeShare.shareId) {
-          void updateLiveShareOption("ttl", { ttl: nextTtl });
+          void updateLiveShareOption("ttl", { duration: nextTtl });
         } else {
+          selectedOptions.ttl = nextTtl;
           renderAll();
         }
         return;
@@ -3185,6 +3944,7 @@ const PICKER_SCRIPT = `
 
       const applyPrevBtn = target.closest("[data-apply-preview]");
       if (applyPrevBtn) {
+        if (!approvedPreviewId) return;
         selectedOptions.shareAll = true;
         previewData = null;
         renderAll();
@@ -3253,6 +4013,7 @@ const PICKER_SCRIPT = `
       void startShare(buildDiscoveredTarget(pinnedSessionObj), "shutter");
     });
 
+    let refreshAllInFlight = false;
     setInterval(() => {
       if (authState !== "ready") return;
       if (activeShare) {
@@ -3262,10 +4023,19 @@ const PICKER_SCRIPT = `
           if (rem) remEl.textContent = rem;
         }
       }
-      void maybeRefreshBearer();
-      if (!isBusy && document.visibilityState !== "hidden") {
-        void refreshAll();
-      }
+      if (isBusy) return;
+      void (async () => {
+        if (authState !== "ready" || isBusy) return;
+        await maybeRefreshBearer();
+        if (authState !== "ready" || isBusy) return;
+        if (document.visibilityState === "hidden" || refreshAllInFlight) return;
+        refreshAllInFlight = true;
+        try {
+          await refreshAll();
+        } finally {
+          refreshAllInFlight = false;
+        }
+      })();
     }, 10000);
 
     void initBootstrap();

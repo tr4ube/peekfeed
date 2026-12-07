@@ -24,8 +24,9 @@ import {
   formatBindCommand,
   generateBindNonce,
   IncompleteBindScanError,
-  scanCandidatesForBindNonce,
+  scanCandidatesForBindNonceReport,
   type BindCandidateBaseline,
+  type BindScanFsOps,
 } from "../adapters/bind.ts";
 import {
   ClaudeSessionParser,
@@ -62,7 +63,7 @@ import {
   SourceLostError,
   streamJsonlFdPrefixWithDigestAsync,
 } from "../adapters/jsonl-tailer.ts";
-import { parseExactStatSize, sameStatId } from "../adapters/stat-id.ts";
+import { parseExactStatSize, sameStatId, type FileStatId } from "../adapters/stat-id.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
 import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
@@ -134,6 +135,16 @@ export interface LauncherServerOptions {
   verifyRetryDelayMs?: number;
   /** Optional override for bootstrap token TTL in ms (default 60_000). */
   bootstrapTtlMs?: number;
+  /** Optional override for selection snapshot / pin TTL in ms (default 600_000). */
+  pinTtlMs?: number;
+  /** Optional override for nonce bind TTL in ms (default 60_000). */
+  bindTtlMs?: number;
+  /** Optional filesystem ops override for bind tail scans in deterministic synthetic tests. */
+  bindScanFsOps?: BindScanFsOps;
+  /** Optional session discovery override for deterministic synthetic tests. */
+  discoverSessionsFn?: (opts: DiscoverSessionsOptions) => Promise<DiscoveredSession[]>;
+  /** Optional clock override for deterministic synthetic tests (default Date.now). */
+  now?: () => number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
   /** Optional override for workspace_live sensor debounce interval in ms. */
@@ -229,6 +240,7 @@ interface ActiveBindRecord {
   candidates: PinnedCandidate[];
   baselines: Map<string, BindCandidateBaseline>;
   expiresAt: number;
+  matched?: PinnedCandidate;
 }
 
 interface RunningShare {
@@ -752,8 +764,11 @@ export class PeekfeedLauncherServer {
   private readonly consentStore: DirectoryConsentStore;
   private readonly pinSecret: Buffer;
   private readonly bootstrapTtlMs: number;
+  private readonly pinTtlMs: number;
+  private readonly bindTtlMs: number;
   private readonly verifyRetryDelayMs: number;
   private readonly maxPreviewBytes: number;
+  private readonly now: () => number;
 
   private server?: Server;
   private boundPort = 0;
@@ -830,8 +845,11 @@ export class PeekfeedLauncherServer {
     this.controlSecret = randomBytes(32).toString("hex");
     this.pinSecret = randomBytes(32);
     this.bootstrapTtlMs = options.bootstrapTtlMs ?? BOOTSTRAP_TTL_MS;
+    this.pinTtlMs = options.pinTtlMs ?? PIN_TTL_MS;
+    this.bindTtlMs = options.bindTtlMs ?? BIND_TTL_MS;
     this.verifyRetryDelayMs = options.verifyRetryDelayMs ?? DEFAULT_VERIFY_RETRY_DELAY_MS;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PREVIEW_BYTES;
+    this.now = options.now ?? Date.now;
     this.initialBootstrapToken = this.mintBootstrapToken().token;
   }
 
@@ -845,7 +863,7 @@ export class PeekfeedLauncherServer {
 
   private mintBootstrapToken(): { token: string; expiresAt: number } {
     const token = randomBytes(32).toString("hex");
-    const expiresAt = Date.now() + this.bootstrapTtlMs;
+    const expiresAt = this.now() + this.bootstrapTtlMs;
     this.activeBootstrapHash = sha256Buf(token);
     this.activeBootstrapExpiresAt = expiresAt;
     this.activeBootstrapUsed = false;
@@ -855,7 +873,7 @@ export class PeekfeedLauncherServer {
 
   private mintSessionBearer(): { sessionBearer: string; expiresAt: number } {
     const sessionBearer = randomBytes(32).toString("hex");
-    const expiresAt = Date.now() + SESSION_BEARER_TTL_MS;
+    const expiresAt = this.now() + SESSION_BEARER_TTL_MS;
     this.activeSessionBearerHash = sha256Buf(sessionBearer);
     this.activeSessionBearerExpiresAt = expiresAt;
     return { sessionBearer, expiresAt };
@@ -863,7 +881,7 @@ export class PeekfeedLauncherServer {
 
   private isValidSessionBearer(token: string | undefined): boolean {
     if (!token || !this.activeSessionBearerHash) return false;
-    if (Date.now() > this.activeSessionBearerExpiresAt) {
+    if (this.now() > this.activeSessionBearerExpiresAt) {
       this.activeSessionBearerHash = undefined;
       this.activeSessionBearerExpiresAt = 0;
       return false;
@@ -890,7 +908,7 @@ export class PeekfeedLauncherServer {
           return;
         }
         this.boundPort = address.port;
-        this.activeBootstrapExpiresAt = Date.now() + this.bootstrapTtlMs;
+        this.activeBootstrapExpiresAt = this.now() + this.bootstrapTtlMs;
 
         if (!this.options.disableControlFile) {
           try {
@@ -901,7 +919,7 @@ export class PeekfeedLauncherServer {
               localUrl: this.localUrl,
               controlSecret: this.controlSecret,
               workspaceDir: this.canonicalWorkspaceDir,
-              startedAt: Date.now(),
+              startedAt: this.now(),
             });
             this.controlFilePath = path;
           } catch (err) {
@@ -1004,13 +1022,13 @@ export class PeekfeedLauncherServer {
     return createHmac("sha256", this.pinSecret).update(payload).digest("hex").slice(0, 32);
   }
 
-  private pruneExpiredState(now = Date.now()): void {
+  private pruneExpiredState(now = this.now()): void {
     this.snapshotGenerations = this.snapshotGenerations
-      .filter((gen) => now - gen.createdAt <= PIN_TTL_MS)
+      .filter((gen) => now - gen.createdAt <= this.pinTtlMs)
       .slice(-MAX_PIN_GENERATIONS);
 
     for (const [pin, entry] of this.explicitPins) {
-      if (now - entry.createdAt > PIN_TTL_MS) {
+      if (now - entry.createdAt > this.pinTtlMs) {
         this.explicitPins.delete(pin);
       }
     }
@@ -1057,15 +1075,24 @@ export class PeekfeedLauncherServer {
 
   private async refreshSessionsSnapshot() {
     this.pruneExpiredState();
-    const discovery = await discoverSessionsWithMeta({
-      ...this.options.discoverOptions,
-      workspaceDir: this.workspaceDir,
-      consentStore: this.consentStore,
-    });
+    const discovery = this.options.discoverSessionsFn
+      ? {
+          sessions: await this.options.discoverSessionsFn({
+            ...this.options.discoverOptions,
+            workspaceDir: this.workspaceDir,
+            consentStore: this.consentStore,
+          }),
+          truncated: false,
+        }
+      : await discoverSessionsWithMeta({
+          ...this.options.discoverOptions,
+          workspaceDir: this.workspaceDir,
+          consentStore: this.consentStore,
+        });
     const analyzed = analyzeDiscoveredSessions(discovery.sessions, undefined, {
       truncated: discovery.truncated,
     });
-    const now = Date.now();
+    const now = this.now();
 
     const identities = analyzed.sessions.map((s) => this.computeIdentityHash(s));
     const signature = JSON.stringify({
@@ -1080,7 +1107,7 @@ export class PeekfeedLauncherServer {
     const reuseLatest =
       latest !== undefined &&
       latest.signature === signature &&
-      now - latest.createdAt <= PIN_TTL_MS;
+      now - latest.createdAt <= this.pinTtlMs;
 
     const snapshotId = reuseLatest ? latest.snapshotId : randomBytes(8).toString("hex");
     const entries = new Map<string, PinnedCandidate>();
@@ -1129,6 +1156,224 @@ export class PeekfeedLauncherServer {
       focus,
       truncated: analyzed.truncated,
     };
+  }
+
+  private isSnapshotPinActive(pin: string, now = this.now()): boolean {
+    this.pruneExpiredState(now);
+    for (let i = this.snapshotGenerations.length - 1; i >= 0; i -= 1) {
+      if (this.snapshotGenerations[i]!.entries.has(pin)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private findActiveBindCandidate(
+    target: PinnedCandidate,
+    now = this.now(),
+  ): { candidate: PinnedCandidate; pinRefreshed: boolean } | undefined {
+    this.pruneExpiredState(now);
+    for (let i = this.snapshotGenerations.length - 1; i >= 0; i -= 1) {
+      const exact = this.snapshotGenerations[i]!.entries.get(target.pin);
+      if (exact) {
+        return { candidate: exact, pinRefreshed: false };
+      }
+    }
+    for (let i = this.snapshotGenerations.length - 1; i >= 0; i -= 1) {
+      for (const entry of this.snapshotGenerations[i]!.entries.values()) {
+        if (
+          entry.identityHash === target.identityHash &&
+          entry.session.agent === target.session.agent &&
+          entry.session.sourceLocation === target.session.sourceLocation
+        ) {
+          if (
+            entry.session.resolvable === false ||
+            !entry.session.resolvedWorkspaceDir ||
+            !this.verifyBindCandidateIdentity(entry)
+          ) {
+            continue;
+          }
+          return { candidate: entry, pinRefreshed: true };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async resolveUsableBindCandidate(
+    nonce: string,
+    record: ActiveBindRecord,
+    target: PinnedCandidate,
+  ): Promise<
+    | { status: "ok"; candidate: PinnedCandidate; pinRefreshed: boolean }
+    | { status: "consent_revoked" }
+    | { status: "ambiguous" }
+    | { status: "incomplete_scan" }
+    | { status: "expired" }
+    | { status: "stale" }
+  > {
+    const evictRecord = () => {
+      if (this.activeBinds.get(nonce) === record) {
+        this.activeBinds.delete(nonce);
+      }
+    };
+    const checkNonceValid = (now: number): "ok" | "expired" | "stale" => {
+      if (record.expiresAt <= now) {
+        evictRecord();
+        this.pruneExpiredState(now);
+        return "expired";
+      }
+      if (this.activeBinds.get(nonce) !== record) {
+        return "stale";
+      }
+      return "ok";
+    };
+
+    // Recheck both nonce and pin expiration with a fresh timestamp AFTER the candidate scan
+    // so the fast path can never return an already-expired pin or nonce.
+    const postScanNow = this.now();
+    const preFastStatus = checkNonceValid(postScanNow);
+    if (preFastStatus !== "ok") {
+      return { status: preFastStatus };
+    }
+
+    const existing = this.findActiveBindCandidate(target, postScanNow);
+    if (existing) {
+      const afterExistingNow = this.now();
+      const postFastStatus = checkNonceValid(afterExistingNow);
+      if (postFastStatus !== "ok") {
+        return { status: postFastStatus };
+      }
+      if (this.isSnapshotPinActive(existing.candidate.pin, afterExistingNow)) {
+        return { status: "ok", ...existing };
+      }
+    }
+
+    try {
+      await this.refreshSessionsSnapshot();
+    } catch {
+      const errNow = this.now();
+      if (checkNonceValid(errNow) === "expired") {
+        return { status: "expired" };
+      }
+      evictRecord();
+      return { status: "stale" };
+    }
+
+    for (const c of record.candidates) {
+      if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
+        evictRecord();
+        return { status: "consent_revoked" };
+      }
+    }
+    const postRefreshNow = this.now();
+    const postRefreshNonceStatus = checkNonceValid(postRefreshNow);
+    if (postRefreshNonceStatus !== "ok") {
+      return { status: postRefreshNonceStatus };
+    }
+    if (record.matched && record.matched !== target) {
+      evictRecord();
+      return { status: "ambiguous" };
+    }
+
+    // Re-scan the original candidate set after the discovery await so transcript changes
+    // during discovery (e.g. a second candidate acquiring the nonce or any candidate
+    // becoming unreadable/changed) cannot produce a stale unique-match decision.
+    let postRefreshScan: ReturnType<
+      typeof scanCandidatesForBindNonceReport<{
+        sourceLocation: string;
+        agent: DiscoveredAgentKind;
+        dev?: FileStatId;
+        ino?: FileStatId;
+        baseline?: BindCandidateBaseline;
+        candidate: PinnedCandidate;
+      }>
+    >;
+    try {
+      postRefreshScan = scanCandidatesForBindNonceReport(
+        nonce,
+        record.candidates.map((c) => {
+          const baseline = record.baselines.get(c.session.sourceLocation);
+          return {
+            sourceLocation: c.session.sourceLocation,
+            agent: c.session.agent,
+            dev: baseline?.dev ?? c.session.dev,
+            ino: baseline?.ino ?? c.session.ino,
+            baseline,
+            candidate: c,
+          };
+        }),
+        undefined,
+        this.options.bindScanFsOps,
+        {
+          consentStore: this.consentStore,
+          onRevokedConsent: "throw",
+          ...(record.matched === target
+            ? { ignoreUnverifiedSourceLocation: target.session.sourceLocation }
+            : {}),
+        },
+      );
+    } catch (err) {
+      if (err instanceof BindConsentRevokedError) {
+        evictRecord();
+        return { status: "consent_revoked" };
+      }
+      if (err instanceof AmbiguousBindNonceError) {
+        evictRecord();
+        return { status: "ambiguous" };
+      }
+      if (err instanceof IncompleteBindScanError) {
+        evictRecord();
+        return { status: "incomplete_scan" };
+      }
+      throw err;
+    }
+
+    const postRescanNow = this.now();
+    const postRescanNonceStatus = checkNonceValid(postRescanNow);
+    if (postRescanNonceStatus !== "ok") {
+      return { status: postRescanNonceStatus };
+    }
+    if (postRefreshScan.match && postRefreshScan.match.candidate !== target) {
+      evictRecord();
+      return { status: "ambiguous" };
+    }
+    if (postRefreshScan.unreadableCandidates > 0 || (postRefreshScan.unverifiedCandidates ?? 0) > 0) {
+      evictRecord();
+      return { status: "incomplete_scan" };
+    }
+    if (!postRefreshScan.match && record.matched !== target) {
+      evictRecord();
+      return { status: "incomplete_scan" };
+    }
+    if (!record.candidates.every((c) => this.verifyBindCandidateIdentity(c))) {
+      evictRecord();
+      return { status: "incomplete_scan" };
+    }
+
+    const refreshed = this.findActiveBindCandidate(target, postRescanNow);
+    if (!refreshed) {
+      evictRecord();
+      return { status: "stale" };
+    }
+    if (
+      refreshed.candidate.session.agent === "antigravity" &&
+      !this.isAntigravitySourceAuthorized(refreshed.candidate.session.sourceLocation)
+    ) {
+      evictRecord();
+      return { status: "consent_revoked" };
+    }
+
+    const finalNow = this.now();
+    const finalNonceStatus = checkNonceValid(finalNow);
+    if (finalNonceStatus !== "ok") {
+      return { status: finalNonceStatus };
+    }
+    if (!this.isSnapshotPinActive(refreshed.candidate.pin, finalNow)) {
+      evictRecord();
+      return { status: "stale" };
+    }
+    return { status: "ok", ...refreshed };
   }
 
   private lookupPin(pin: string): PinnedCandidate {
@@ -1318,6 +1563,71 @@ export class PeekfeedLauncherServer {
     return workspaceMatchesPin(share.canonicalWorkspaceRoot, share.wsDev, share.wsIno);
   }
 
+  /**
+   * Revalidates a bind candidate's file and workspace identity on disk without leaking an open fd.
+   * Used to fail closed when retrieving a cached bind match on poll retry.
+   */
+  private verifyBindCandidateIdentity(candidate: PinnedCandidate): boolean {
+    const { session } = candidate;
+    if (session.resolvable === false) {
+      return false;
+    }
+    let fd: number | undefined;
+    try {
+      if (realpathSync.native(session.sourceLocation) !== session.sourceLocation) {
+        return false;
+      }
+      fd = openSync(
+        session.sourceLocation,
+        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      );
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isFile() || st.nlink === 0n) {
+        return false;
+      }
+      if (session.dev !== undefined && !sameStatId(session.dev, st.dev)) {
+        return false;
+      }
+      if (session.ino !== undefined && !sameStatId(session.ino, st.ino)) {
+        return false;
+      }
+      const pathStat = lstatSync(session.sourceLocation, { bigint: true });
+      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0n) {
+        return false;
+      }
+      if (pathStat.dev !== st.dev || pathStat.ino !== st.ino) {
+        return false;
+      }
+      if (realpathSync.native(session.sourceLocation) !== session.sourceLocation) {
+        return false;
+      }
+      if (session.resolvedWorkspaceDir) {
+        const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
+        const wsStat = statSync(wsReal, { bigint: true });
+        if (!wsStat.isDirectory()) {
+          return false;
+        }
+        if (session.wsDev !== undefined && !sameStatId(session.wsDev, wsStat.dev)) {
+          return false;
+        }
+        if (session.wsIno !== undefined && !sameStatId(session.wsIno, wsStat.ino)) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   private async stopActiveShare(terminateReason = "stream_stopped"): Promise<void> {
     const share = this.active;
     if (!share) return;
@@ -1417,7 +1727,7 @@ export class PeekfeedLauncherServer {
         const preview = previewId ? this.previews.get(previewId) : undefined;
         if (
           !preview ||
-          preview.expiresAt <= Date.now() ||
+          preview.expiresAt <= this.now() ||
           preview.pin !== pinnedCandidate.pin ||
           preview.disclosure !== level
         ) {
@@ -1458,7 +1768,7 @@ export class PeekfeedLauncherServer {
       throw new HttpError(400, "Cloudflare tunnel is unavailable");
     }
 
-    const now = Date.now();
+    const now = this.now();
     const discovered = pinnedCandidate?.session;
     const agent =
       discovered?.agent ??
@@ -1863,6 +2173,7 @@ export class PeekfeedLauncherServer {
           previous.sidecar.stopAndTerminate("share_replaced");
         }
         this.active = prepared;
+        this.activeBinds.clear();
         const summary = summarizeShare(prepared, this.localUrl);
 
         if (previous) {
@@ -2025,7 +2336,7 @@ export class PeekfeedLauncherServer {
     const redactedSample = sampleLines.join("\n").slice(0, 1200);
 
     const previewId = `prev_${randomBytes(12).toString("hex")}`;
-    const expiresAt = Date.now() + PREVIEW_TTL_MS;
+    const expiresAt = this.now() + PREVIEW_TTL_MS;
     this.previews.set(previewId, {
       previewId,
       pin,
@@ -2207,7 +2518,7 @@ export class PeekfeedLauncherServer {
         }
         const body = await readJsonBody(req);
         const rawBootstrap = typeof body.bootstrap === "string" ? body.bootstrap.trim() : "";
-        const now = Date.now();
+        const now = this.now();
         const valid =
           !this.activeBootstrapUsed &&
           this.activeBootstrapHash !== undefined &&
@@ -2351,7 +2662,7 @@ export class PeekfeedLauncherServer {
         return;
       }
 
-      this.activeSessionBearerExpiresAt = Date.now() + SESSION_BEARER_TTL_MS;
+      this.activeSessionBearerExpiresAt = this.now() + SESSION_BEARER_TTL_MS;
 
       // --- Share-scoped host controls (/api/host/shares/:shareId/*) ---
       if (pathname.startsWith("/api/host/shares/")) {
@@ -2446,7 +2757,7 @@ export class PeekfeedLauncherServer {
           pin,
           identityHash,
           snapshotId,
-          createdAt: Date.now(),
+          createdAt: this.now(),
           session: resolved,
         });
         sendJson(res, 200, { session: this.sanitizeSessionForClient(resolved, pin, identityHash) });
@@ -2571,7 +2882,7 @@ export class PeekfeedLauncherServer {
         }
         const nonce = generateBindNonce();
         const command = formatBindCommand(nonce);
-        const expiresAt = Date.now() + BIND_TTL_MS;
+        const expiresAt = this.now() + this.bindTtlMs;
         this.activeBinds.set(nonce, { nonce, command, candidates, baselines, expiresAt });
         sendJson(res, 200, { nonce, command, expiresAt, candidateCount: candidates.length });
         return;
@@ -2580,17 +2891,20 @@ export class PeekfeedLauncherServer {
       const bindGetMatch = pathname.match(/^\/api\/launcher\/bind\/([^/]+)$/);
       if (method === "GET" && bindGetMatch) {
         const nonce = decodeURIComponent(bindGetMatch[1]!);
+        const now = this.now();
         const record = this.activeBinds.get(nonce);
         if (!record) {
+          this.pruneExpiredState();
           sendJson(res, 404, { error: "Bind nonce not found" });
           return;
         }
-        if (record.expiresAt <= Date.now()) {
+        if (record.expiresAt <= now) {
           this.activeBinds.delete(nonce);
+          this.pruneExpiredState();
           sendJson(res, 410, { error: "Bind nonce expired" });
           return;
         }
-        // M8: Revalidate Antigravity consent & pinned dev/ino before every scan.
+        // M8: Revalidate Antigravity consent & pinned dev/ino before every scan or cached match retrieval.
         for (const c of record.candidates) {
           if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
             this.activeBinds.delete(nonce);
@@ -2598,8 +2912,15 @@ export class PeekfeedLauncherServer {
             return;
           }
         }
+        if (record.matched) {
+          if (!record.candidates.every((c) => this.verifyBindCandidateIdentity(c))) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "incomplete_bind_scan" });
+            return;
+          }
+        }
         try {
-          const matched = scanCandidatesForBindNonce(
+          const scanReport = scanCandidatesForBindNonceReport(
             nonce,
             record.candidates.map((c) => {
               const baseline = record.baselines.get(c.session.sourceLocation);
@@ -2613,22 +2934,121 @@ export class PeekfeedLauncherServer {
               };
             }),
             undefined,
-            undefined,
+            this.options.bindScanFsOps,
             {
               consentStore: this.consentStore,
               onRevokedConsent: "throw",
+              ...(record.matched
+                ? { ignoreUnverifiedSourceLocation: record.matched.session.sourceLocation }
+                : {}),
             },
           );
+          const matched = scanReport.match;
+          const postScanNow = this.now();
+          if (record.expiresAt <= postScanNow) {
+            if (this.activeBinds.get(nonce) === record) {
+              this.activeBinds.delete(nonce);
+            }
+            this.pruneExpiredState(postScanNow);
+            sendJson(res, 410, { error: "Bind nonce expired" });
+            return;
+          }
+          if (record.matched) {
+            if (matched && matched.candidate !== record.matched) {
+              this.activeBinds.delete(nonce);
+              sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+              return;
+            }
+            if (scanReport.unreadableCandidates > 0 || (scanReport.unverifiedCandidates ?? 0) > 0) {
+              this.activeBinds.delete(nonce);
+              sendJson(res, 409, { error: "incomplete_bind_scan" });
+              return;
+            }
+            const resolved = await this.resolveUsableBindCandidate(nonce, record, record.matched);
+            if (resolved.status === "consent_revoked") {
+              sendJson(res, 409, { error: "consent_revoked" });
+              return;
+            }
+            if (resolved.status === "ambiguous") {
+              sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+              return;
+            }
+            if (resolved.status === "incomplete_scan") {
+              sendJson(res, 409, { error: "incomplete_bind_scan" });
+              return;
+            }
+            if (resolved.status === "expired") {
+              sendJson(res, 410, { error: "Bind nonce expired" });
+              return;
+            }
+            if (resolved.status === "stale") {
+              sendJson(res, 409, { error: "stale_selection", code: "stale_selection" });
+              return;
+            }
+            sendJson(res, 200, {
+              status: "matched",
+              matched: true,
+              pin: resolved.candidate.pin,
+              id: resolved.candidate.session.id,
+              identityHash: resolved.candidate.identityHash,
+              snapshotId: resolved.candidate.snapshotId,
+              ...(resolved.pinRefreshed ? { pinRefreshed: true } : {}),
+            });
+            return;
+          }
+          if (matched && (scanReport.unreadableCandidates > 0 || (scanReport.unverifiedCandidates ?? 0) > 0)) {
+            if (
+              (scanReport.unstableCandidates ?? 0) > 0 ||
+              !record.candidates.every((c) => this.verifyBindCandidateIdentity(c))
+            ) {
+              this.activeBinds.delete(nonce);
+              sendJson(res, 409, { error: "incomplete_bind_scan" });
+              return;
+            }
+            sendJson(res, 200, { status: "pending", matched: false, incompleteScan: true });
+            return;
+          }
           if (!matched) {
             sendJson(res, 200, { status: "pending", matched: false });
             return;
           }
-          this.activeBinds.delete(nonce);
+          if (!record.candidates.every((c) => this.verifyBindCandidateIdentity(c))) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "incomplete_bind_scan" });
+            return;
+          }
+          const resolved = await this.resolveUsableBindCandidate(nonce, record, matched.candidate);
+          if (resolved.status === "consent_revoked") {
+            sendJson(res, 409, { error: "consent_revoked" });
+            return;
+          }
+          if (resolved.status === "ambiguous") {
+            sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+            return;
+          }
+          if (resolved.status === "incomplete_scan") {
+            sendJson(res, 409, { error: "incomplete_bind_scan" });
+            return;
+          }
+          if (resolved.status === "expired") {
+            sendJson(res, 410, { error: "Bind nonce expired" });
+            return;
+          }
+          if (resolved.status === "stale") {
+            sendJson(res, 409, { error: "stale_selection", code: "stale_selection" });
+            return;
+          }
+          // Retain the matched result until original nonce expiry (or revocation/consumption)
+          // so a timed-out client poll retry retrieves the match instead of 404.
+          record.matched = matched.candidate;
           sendJson(res, 200, {
             status: "matched",
             matched: true,
-            pin: matched.candidate.pin,
-            id: matched.candidate.session.id,
+            pin: resolved.candidate.pin,
+            id: resolved.candidate.session.id,
+            identityHash: resolved.candidate.identityHash,
+            snapshotId: resolved.candidate.snapshotId,
+            ...(resolved.pinRefreshed ? { pinRefreshed: true } : {}),
           });
           return;
         } catch (err) {
@@ -2704,7 +3124,7 @@ export class PeekfeedLauncherServer {
           this.completedStarts.set(request.clientRequestId, {
             fingerprint: request.fingerprint,
             summary,
-            at: Date.now(),
+            at: this.now(),
           });
           if (this.completedStarts.size > MAX_COMPLETED_STARTS) {
             const oldestKey = this.completedStarts.keys().next().value;

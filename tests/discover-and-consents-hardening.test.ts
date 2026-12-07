@@ -5897,7 +5897,7 @@ describe("consents.ts hardening", () => {
       expect(snapshot.sessions.every((s) => s.agent === "antigravity")).toBe(true);
       const cachedPin = snapshot.sessions.find((s) => s.title.includes("conv-a"))!.pin;
 
-      // Positive control before revocation: preview, bind creation, AND starting a live share succeed.
+      // Positive control before revocation: preview and starting a live share succeed.
       const prePreviewRes = await fetch(`${started.localUrl}/api/launcher/preview`, {
         method: "POST",
         headers: postHeaders,
@@ -5905,14 +5905,6 @@ describe("consents.ts hardening", () => {
       });
       expect(prePreviewRes.status).toBe(200);
       const { previewId } = (await prePreviewRes.json()) as { previewId: string };
-
-      const preBindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
-        method: "POST",
-        headers: postHeaders,
-        body: JSON.stringify({ snapshotId: snapshot.snapshotId }),
-      });
-      expect(preBindRes.status).toBe(200);
-      const { nonce } = (await preBindRes.json()) as { nonce: string };
 
       const liveStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
         method: "POST",
@@ -5974,6 +5966,16 @@ describe("consents.ts hardening", () => {
         }) + "\n",
       );
       expect(await readSseUntil((text) => text.includes("Live event before external revoke"))).toBe(true);
+
+      // Issue a bind nonce before revocation (after share start, which clears prior pending binds)
+      // so the already-active bind must still fail closed with 409 consent_revoked after external revoke.
+      const preBindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ snapshotId: snapshot.snapshotId }),
+      });
+      expect(preBindRes.status).toBe(200);
+      const { nonce } = (await preBindRes.json()) as { nonce: string };
 
       // Revoke via a second DirectoryConsentStore instance so launcher's local pin/bind caches stay populated
       // and the running Antigravity share's live tailer must detect revocation on the next live batch.

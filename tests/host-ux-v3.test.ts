@@ -890,7 +890,7 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
       ambiguous: boolean;
       ambiguousPins: string[];
       focus: string | null;
-      sessions: Array<{ pin: string }>;
+      sessions: Array<{ pin: string; identityHash: string }>;
     };
     expect(list.ambiguous).toBe(true);
     expect(list.focus).toBeNull();
@@ -974,9 +974,17 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
       headers: client.getHeaders,
     });
     expect(matchRes.status).toBe(200);
-    const matched = (await matchRes.json()) as { status: string; matched: boolean; pin: string };
+    const matched = (await matchRes.json()) as {
+      status: string;
+      matched: boolean;
+      pin: string;
+      identityHash: string;
+    };
     expect(matched.matched).toBe(true);
     expect(list.ambiguousPins).toContain(matched.pin);
+    const matchedCandidate = list.sessions.find((s) => s.pin === matched.pin);
+    expect(matchedCandidate).toBeDefined();
+    expect(matched.identityHash).toBe(matchedCandidate!.identityHash);
 
     // M8: Subset pins attempting to hide a second match MUST be rejected (409).
     const subsetBind = await fetch(`${started.localUrl}/api/launcher/bind`, {
