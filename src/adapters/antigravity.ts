@@ -6,6 +6,7 @@ import { stripSystemReminders } from "./claude.ts";
 import {
   canonicalizeWorkspaceRoot,
   checkRecordBatchContainment,
+  OVERFLOW_OFFENDING_PATH,
   verifyPathsWorkspaceContainment,
   WorkspaceDriftError,
 } from "./drift-guard.ts";
@@ -193,9 +194,22 @@ function extractToolCallPaths(args: Record<string, unknown> | undefined): string
   return extractAntigravityToolCallPathEvidence(args).allPaths;
 }
 
-function extractAntigravityRecordPaths(record: Record<string, unknown>): string[] {
+/** Maximum distinct path strings retained from a single Antigravity record before failing closed. */
+export const MAX_ANTIGRAVITY_DISTINCT_PATHS_PER_RECORD = 64;
+/** Maximum total path references retained across all emitted events of a single Antigravity record. */
+export const MAX_ANTIGRAVITY_PATH_REFS_PER_RECORD = 512;
+
+export interface AntigravityRawLinePathEvidence {
+  paths: string[];
+  overflowed: boolean;
+}
+
+function extractAntigravityRecordPathEvidence(
+  record: Record<string, unknown>,
+  maxDistinctPaths = MAX_ANTIGRAVITY_DISTINCT_PATHS_PER_RECORD,
+): AntigravityRawLinePathEvidence {
   if (record.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) {
-    return [];
+    return { paths: [], overflowed: false };
   }
   const paths: string[] = [];
   const seen = new Set<string>();
@@ -203,22 +217,34 @@ function extractAntigravityRecordPaths(record: Record<string, unknown>): string[
     const args = asRecord(asRecord(call)?.args);
     for (const path of extractToolCallPaths(args)) {
       if (!seen.has(path)) {
+        if (paths.length >= maxDistinctPaths) {
+          return { paths, overflowed: true };
+        }
         seen.add(path);
         paths.push(path);
       }
     }
   }
-  return paths;
+  return { paths, overflowed: false };
 }
 
-export function extractAntigravityRawLinePaths(rawLine: string): string[] {
+export function extractAntigravityRawLinePathEvidence(
+  rawLine: string,
+  maxDistinctPaths = MAX_ANTIGRAVITY_DISTINCT_PATHS_PER_RECORD,
+): AntigravityRawLinePathEvidence {
   let record: Record<string, unknown> | undefined;
   try {
     record = asRecord(JSON.parse(rawLine));
   } catch {
-    return [];
+    return { paths: [], overflowed: false };
   }
-  return record ? extractAntigravityRecordPaths(record) : [];
+  return record
+    ? extractAntigravityRecordPathEvidence(record, maxDistinctPaths)
+    : { paths: [], overflowed: false };
+}
+
+export function extractAntigravityRawLinePaths(rawLine: string): string[] {
+  return extractAntigravityRawLinePathEvidence(rawLine).paths;
 }
 
 function mergeExtraPaths(
@@ -227,8 +253,11 @@ function mergeExtraPaths(
 ): EventContext | undefined {
   if (extra.length === 0) return context;
   const merged: string[] = context?.extraPaths ? [...context.extraPaths] : [];
+  const seen = new Set<string>(merged);
+  if (context?.repoPath !== undefined) seen.add(context.repoPath);
   for (const path of extra) {
-    if (path !== context?.repoPath && !merged.includes(path)) {
+    if (!seen.has(path)) {
+      seen.add(path);
       merged.push(path);
     }
   }
@@ -237,6 +266,17 @@ function mergeExtraPaths(
     ...(context ?? {}),
     extraPaths: merged,
   };
+}
+
+function collectEventPathRefs(event: RawAgentEvent): string[] {
+  const refs: string[] = [];
+  if (event.context?.repoPath !== undefined) refs.push(event.context.repoPath);
+  if (event.context?.sourcePath !== undefined) refs.push(event.context.sourcePath);
+  if (event.context?.extraPaths) refs.push(...event.context.extraPaths);
+  if ((event.kind === "tool_call" || event.kind === "file_change") && event.filePath !== undefined) {
+    refs.push(event.filePath);
+  }
+  return refs;
 }
 
 function parseToolCall(
@@ -331,8 +371,27 @@ function parseToolCall(
 export class AntigravitySessionParser {
   private readonly unindexedPrefix = `agy-unindexed-${randomUUID()}`;
   private unindexedSequence = 0;
+  private _lastRecordOverflowed = false;
+  private _overflowCount = 0;
+
+  /** True when the most recent `parseLine()` call failed closed due to path evidence overflow. */
+  get lastRecordOverflowed(): boolean {
+    return this._lastRecordOverflowed;
+  }
+
+  /** Total number of records that failed closed due to path evidence overflow on this parser. */
+  get overflowCount(): number {
+    return this._overflowCount;
+  }
+
+  private recordOverflow(): RawAgentEvent[] {
+    this._lastRecordOverflowed = true;
+    this._overflowCount += 1;
+    return [];
+  }
 
   parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
+    this._lastRecordOverflowed = false;
     let record: Record<string, unknown> | undefined;
     try {
       record = asRecord(JSON.parse(rawLine));
@@ -370,26 +429,62 @@ export class AntigravitySessionParser {
     const text = scrubText(record.content);
     const messageId = `${baseId}-assistant`;
     if (text) events.push({ id: messageId, ts, kind: "message", role: "assistant", text });
+
+    const distinctPaths = new Set<string>();
     const droppedPaths: string[] = [];
     const seenDropped = new Set<string>();
+    let ownPathRefs = 0;
+
+    const trackDistinctPath = (path: string): boolean => {
+      if (distinctPaths.has(path)) return true;
+      if (distinctPaths.size >= MAX_ANTIGRAVITY_DISTINCT_PATHS_PER_RECORD) {
+        return false;
+      }
+      distinctPaths.add(path);
+      return true;
+    };
+
     if (Array.isArray(record.tool_calls)) {
-      record.tool_calls.forEach((call, i) => {
+      for (let i = 0; i < record.tool_calls.length; i += 1) {
+        const call = record.tool_calls[i];
         const id = `${baseId}-${i}`;
         const event = parseToolCall(call, id, ts, text ? messageId : id);
         if (event) {
+          const eventRefs = collectEventPathRefs(event);
+          for (const path of eventRefs) {
+            if (!trackDistinctPath(path)) {
+              return this.recordOverflow();
+            }
+          }
+          ownPathRefs += eventRefs.length;
           events.push(event);
         } else {
           const args = asRecord(asRecord(call)?.args);
           for (const path of extractToolCallPaths(args)) {
+            if (!trackDistinctPath(path)) {
+              return this.recordOverflow();
+            }
             if (!seenDropped.has(path)) {
               seenDropped.add(path);
               droppedPaths.push(path);
             }
           }
         }
-      });
+        if (
+          ownPathRefs + events.length * droppedPaths.length >
+          MAX_ANTIGRAVITY_PATH_REFS_PER_RECORD
+        ) {
+          return this.recordOverflow();
+        }
+      }
     }
     if (droppedPaths.length > 0 && events.length > 0) {
+      if (
+        ownPathRefs + events.length * droppedPaths.length >
+        MAX_ANTIGRAVITY_PATH_REFS_PER_RECORD
+      ) {
+        return this.recordOverflow();
+      }
       for (const event of events) {
         const merged = mergeExtraPaths(event.context, droppedPaths);
         if (merged) event.context = merged;
@@ -542,15 +637,24 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       },
       (trimmed) => {
         if (canonicalWorkspaceRoot !== undefined) {
-          const rawPaths = extractAntigravityRawLinePaths(trimmed);
-          if (rawPaths.length > 0) {
-            const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          const rawEvidence = extractAntigravityRawLinePathEvidence(trimmed);
+          if (rawEvidence.overflowed) {
+            throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);
+          }
+          if (rawEvidence.paths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawEvidence.paths, canonicalWorkspaceRoot);
             if (!rawCheck.allowed) {
               throw new WorkspaceDriftError(rawCheck.offendingPath);
             }
           }
         }
         const recordEvents = parser.parseLine(trimmed);
+        if (parser.lastRecordOverflowed) {
+          if (canonicalWorkspaceRoot !== undefined) {
+            throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);
+          }
+          return;
+        }
         if (recordEvents.length === 0) return;
         if (canonicalWorkspaceRoot !== undefined) {
           const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
@@ -673,9 +777,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           return;
         }
         if (canonicalWorkspaceRoot !== undefined) {
-          const rawPaths = extractAntigravityRawLinePaths(line);
-          if (rawPaths.length > 0) {
-            const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+          const rawEvidence = extractAntigravityRawLinePathEvidence(line);
+          if (rawEvidence.overflowed) {
+            fail(new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH));
+            return;
+          }
+          if (rawEvidence.paths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawEvidence.paths, canonicalWorkspaceRoot);
             if (!rawCheck.allowed) {
               fail(new WorkspaceDriftError(rawCheck.offendingPath));
               return;
@@ -684,6 +792,12 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         }
         parserMutated = true;
         const recordEvents = parser.parseLine(line);
+        if (parser.lastRecordOverflowed) {
+          if (canonicalWorkspaceRoot !== undefined) {
+            fail(new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH));
+          }
+          return;
+        }
         if (recordEvents.length === 0) return;
         if (canonicalWorkspaceRoot !== undefined) {
           const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);

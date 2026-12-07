@@ -15,7 +15,7 @@ import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AntigravitySessionParser,
-  extractAntigravityRawLinePaths,
+  extractAntigravityRawLinePathEvidence,
 } from "../adapters/antigravity.ts";
 import {
   AmbiguousBindNonceError,
@@ -31,7 +31,10 @@ import {
   ClaudeSessionParser,
   extractClaudeRawLineWorkspacePaths,
 } from "../adapters/claude.ts";
-import { CodexSessionParser } from "../adapters/codex.ts";
+import {
+  CodexSessionParser,
+  extractCodexRawLinePathEvidence,
+} from "../adapters/codex.ts";
 import { DirectoryConsentStore } from "../adapters/consents.ts";
 import {
   analyzeDiscoveredSessions,
@@ -45,6 +48,7 @@ import {
   canonicalizeWorkspaceRoot,
   checkRecordBatchContainment,
   isWithin,
+  OVERFLOW_OFFENDING_PATH,
   verifyContextWorkspaceContainment,
   verifyEventWorkspaceContainment,
   verifyPathsWorkspaceContainment,
@@ -481,12 +485,30 @@ function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
     const parser = new CodexSessionParser();
     return {
       parseLine: (line: string) => parser.parseLine(line),
-      checkRecordContainment: (_rawLine, recordEvents, canonicalWorkspaceRoot) => {
+      checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
         const ctxCheck = verifyContextWorkspaceContainment(
           parser.currentContext,
           canonicalWorkspaceRoot,
         );
         if (!ctxCheck.allowed) return ctxCheck;
+        const rawEvidence = extractCodexRawLinePathEvidence(
+          rawLine,
+          parser.currentContext.repoPath,
+        );
+        if (rawEvidence.overflowed) {
+          return {
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: OVERFLOW_OFFENDING_PATH,
+          };
+        }
+        if (rawEvidence.paths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(
+            rawEvidence.paths,
+            canonicalWorkspaceRoot,
+          );
+          if (!rawCheck.allowed) return rawCheck;
+        }
         return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
       },
       checkActiveContext: (canonicalWorkspaceRoot) =>
@@ -499,9 +521,23 @@ function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
     return {
       parseLine: (line: string) => parser.parseLine(line),
       checkRecordContainment: (rawLine, recordEvents, canonicalWorkspaceRoot) => {
-        const rawPaths = extractAntigravityRawLinePaths(rawLine);
-        if (rawPaths.length > 0) {
-          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+        if (parser.lastRecordOverflowed) {
+          return {
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: OVERFLOW_OFFENDING_PATH,
+          };
+        }
+        const rawEvidence = extractAntigravityRawLinePathEvidence(rawLine);
+        if (rawEvidence.overflowed) {
+          return {
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: OVERFLOW_OFFENDING_PATH,
+          };
+        }
+        if (rawEvidence.paths.length > 0) {
+          const rawCheck = verifyPathsWorkspaceContainment(rawEvidence.paths, canonicalWorkspaceRoot);
           if (!rawCheck.allowed) return rawCheck;
         }
         return checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
