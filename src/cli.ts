@@ -910,6 +910,80 @@ async function runT3Ingest(flags: Record<string, string | boolean>): Promise<voi
   if (!response.ok) process.exitCode = 1;
 }
 
+async function fetchWatchEvents(
+  baseUrl: string,
+  guestToken: string,
+  options: { afterSeq: number; limit: number },
+): Promise<unknown[]> {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error("peekfeed remote baseUrl is not a valid URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("peekfeed remote baseUrl must use http or https");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("peekfeed remote baseUrl must not contain credentials");
+  }
+  const cleanBase = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  const scrub = (text: string) => (guestToken ? text.split(guestToken).join("[REDACTED]") : text);
+  const params = new URLSearchParams({
+    afterSeq: String(options.afterSeq),
+    limit: String(options.limit),
+  });
+
+  let res: Response;
+  try {
+    res = await fetch(`${cleanBase}/api/stream/events?${params.toString()}`, {
+      headers: {
+        Authorization: `Bearer ${guestToken}`,
+        Accept: "application/json",
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    if (err instanceof Error) {
+      if (guestToken && err.message.includes(guestToken)) {
+        throw new Error(scrub(err.message));
+      }
+      throw err;
+    }
+    throw new Error(scrub(String(err)));
+  }
+
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const body = (await res.json()) as { error?: unknown };
+      if (typeof body?.error === "string" && body.error) {
+        detail = body.error;
+      }
+    } catch {
+      // ignore body parse failure
+    }
+    throw new Error(`peekfeed remote error (${res.status}): ${scrub(detail)}`);
+  }
+
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error(`Invalid JSON response from peekfeed host (${res.status})`);
+  }
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    !Array.isArray((body as { events?: unknown }).events)
+  ) {
+    throw new Error("Invalid JSON response from peekfeed host");
+  }
+  return (body as { events: unknown[] }).events;
+}
+
 async function runWatch(
   shareUrl: string | undefined,
   flags: Record<string, string | boolean>,
@@ -925,14 +999,19 @@ async function runWatch(
     console.error(m),
   );
 
-  const client = new RemoteHttpStreamClient(shareUrl, guestToken);
   let cursor = 0;
 
   while (true) {
-    const events = await client.getRecentEvents({ afterSeq: cursor, limit: 50 });
-    for (const ev of Array.isArray(events) ? events : []) {
-      if (ev && typeof ev === "object" && isValidWatchSeq(ev.seq) && ev.seq > cursor) {
-        cursor = ev.seq;
+    const events = await fetchWatchEvents(shareUrl, guestToken, { afterSeq: cursor, limit: 50 });
+    for (const ev of events) {
+      if (
+        ev &&
+        typeof ev === "object" &&
+        !Array.isArray(ev) &&
+        isValidWatchSeq((ev as { seq?: unknown }).seq) &&
+        (ev as { seq: number }).seq > cursor
+      ) {
+        cursor = (ev as { seq: number }).seq;
       }
       if (asJson) {
         console.log(stringifySafeJsonLine(ev));

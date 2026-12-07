@@ -23,12 +23,14 @@ const MAX_OG_DESCRIPTION_CHARS = 160;
 
 const DISCORD_URL_UNSAFE_RE = /[\x00-\x1f\x7f-\x9f`]+/g;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
-// Strip non-whitespace C0/C1 control chars and invisible format/zero-width/joiner/bidi chars
-// (including U+00AD, U+200B-U+200F, U+202A-U+202E, U+2060-U+206F, U+FEFF via \p{Cf}, plus
-// U+034F and U+180E) before scrubbing so they cannot split secrets or PII past the redactor
-// and remain visually readable or reassemble when stripped. (\t, \n, \r stay intact for
-// multiline secret matching, then collapse to spaces.)
-const INLINE_STRIPPED_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u034f\u180e\p{Cf}]/gu;
+// Strip non-whitespace C0/C1 control chars, format chars (\p{Cf}), and all Unicode
+// Default_Ignorable_Code_Point chars (including variation selectors U+FE00-U+FE0F /
+// U+E0100-U+E01EF, U+00AD, U+034F, U+180E, U+200B-U+200F, U+202A-U+202E, U+2060-U+206F,
+// U+FEFF) before scrubbing so they cannot split secrets or PII past the redactor and remain
+// visually readable or reassemble when stripped. (\t, \n, \r stay intact for multiline
+// secret matching, then collapse to spaces.)
+const INLINE_STRIPPED_CHARS_RE =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 
 function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");

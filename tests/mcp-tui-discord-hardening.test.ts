@@ -449,6 +449,268 @@ describe("RemoteHttpStreamClient hardening", () => {
       await close();
     }
   });
+
+  test("strictly validates missing-metadata events (rejecting nested objects in goal and invalid seq/ts) on peek_recent_events and peek_search", async () => {
+    const token = "DUMMY_MINIMAL_EVENT_LEAK_777888";
+    let currentEvents: unknown[] = [];
+
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.startsWith("/api/stream/events") || req.url?.startsWith("/api/stream/search")) {
+        res.end(JSON.stringify({ events: currentEvents }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, token);
+
+      const invalidCases: Array<{ label: string; events: unknown[] }> = [
+        {
+          label: "object in goal with omitted id/redactions",
+          events: [
+            {
+              seq: 1,
+              ts: 1_700_000_000_100,
+              kind: "goal_update",
+              payload: { goal: { leakedToken: token } },
+            },
+          ],
+        },
+        {
+          label: "non-numeric string seq with omitted id/redactions",
+          events: [
+            {
+              seq: `1-${token}`,
+              ts: 1_700_000_000_100,
+              kind: "goal_update",
+              payload: { goal: "Ship fix" },
+            },
+          ],
+        },
+        {
+          label: "object seq with omitted id/redactions",
+          events: [
+            {
+              seq: { leakedToken: token },
+              ts: 1_700_000_000_100,
+              kind: "goal_update",
+              payload: { goal: "Ship fix" },
+            },
+          ],
+        },
+        {
+          label: "non-numeric string ts with omitted id/redactions",
+          events: [
+            {
+              seq: 1,
+              ts: `2026-01-01T00:00:00Z-${token}`,
+              kind: "goal_update",
+              payload: { goal: "Ship fix" },
+            },
+          ],
+        },
+        {
+          label: "object ts with omitted id/redactions",
+          events: [
+            {
+              seq: 1,
+              ts: { leakedToken: token },
+              kind: "goal_update",
+              payload: { goal: "Ship fix" },
+            },
+          ],
+        },
+        {
+          label: "nested object inside touchedFiles with omitted id/redactions",
+          events: [
+            {
+              seq: 2,
+              ts: 1_700_000_000_200,
+              kind: "subagent_summary",
+              payload: {
+                parentEventId: "ev-1",
+                childId: "c-1",
+                title: "Worker",
+                status: "running",
+                touchedFiles: [{ leakedToken: token }],
+                logsHidden: true,
+              },
+            },
+          ],
+        },
+      ];
+
+      for (const testCase of invalidCases) {
+        currentEvents = testCase.events;
+        for (const [toolName, args] of [
+          ["peek_recent_events", {}],
+          ["peek_search", { query: "fix" }],
+        ] as const) {
+          const resp = await handleMcpJsonRpcRequest(
+            {
+              jsonrpc: "2.0",
+              id: `${toolName}-${testCase.label}`,
+              method: "tools/call",
+              params: { name: toolName, arguments: args },
+            },
+            client,
+          );
+          const result = resp?.result as {
+            isError?: boolean;
+            content?: Array<{ type: string; text: string }>;
+          };
+          expect(result?.isError).toBe(true);
+          const text = result?.content?.[0]?.text ?? "";
+          expect(text).toBe("Invalid JSON response from peekfeed host");
+          expect(text).not.toContain(token);
+          expect(text).not.toContain("leakedToken");
+        }
+      }
+
+      // Valid minimal event omitting id/redactions succeeds and strips unknown keys.
+      currentEvents = [
+        {
+          seq: 7,
+          ts: 1_700_000_000_700,
+          kind: "goal_update",
+          payload: { goal: "Minimal compatible goal", leakedPayload: token },
+          leakedEnvelope: token,
+        },
+      ];
+      for (const [toolName, args] of [
+        ["peek_recent_events", {}],
+        ["peek_search", { query: "Minimal" }],
+      ] as const) {
+        const resp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `valid-minimal-${toolName}`,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          },
+          client,
+        );
+        const result = resp?.result as {
+          isError?: boolean;
+          content?: Array<{ type: string; text: string }>;
+          structuredContent?: { events?: unknown[] };
+        };
+        expect(result?.isError).toBe(false);
+        const text = result?.content?.[0]?.text ?? "";
+        expect(text).not.toContain(token);
+        expect(text).not.toContain("leakedPayload");
+        expect(text).not.toContain("leakedEnvelope");
+        expect(result?.structuredContent?.events).toEqual([
+          {
+            seq: 7,
+            ts: 1_700_000_000_700,
+            kind: "goal_update",
+            payload: { goal: "Minimal compatible goal" },
+          },
+        ]);
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test("preserves valid 40-deep host-generated subagent trees in peek_status while stripping unknown keys at every level", async () => {
+    const token = "DUMMY_DEEP_TREE_LEAK_999111";
+    const depth = 40;
+
+    // Build a valid 40-level host-generated subagent tree via SharedStreamSession,
+    // then attach unknown leaked keys to every level on the serialized JSON snapshot.
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    const guest = session.knock({ name: "Deep Tree Guest" });
+    for (let level = 0; level < depth; level += 1) {
+      session.ingest({
+        id: `sub-ev-${level}`,
+        ts: 1_700_000_000_000 + level * 100,
+        kind: "subagent_event",
+        parentEventId: "root-ev",
+        ...(level > 0 ? { parentChildId: `child-${level - 1}` } : {}),
+        childId: `child-${level}`,
+        title: `Level ${level}`,
+        status: level === depth - 1 ? "running" : "done",
+        touchedFiles: [`src/level-${level}.ts`],
+        summary: `Summary at level ${level}`,
+      });
+    }
+    const hostSnapshot = session.getStatusForGuest(guest.guestId) as unknown as Record<
+      string,
+      unknown
+    >;
+
+    // Inject unknown keys at every single node in the serialized 40-deep tree.
+    let cursorNode = (hostSnapshot.subagents as Array<Record<string, unknown>>)[0];
+    let injectedLevels = 0;
+    while (cursorNode) {
+      cursorNode.leakedToken = `${token}-level-${injectedLevels}`;
+      injectedLevels += 1;
+      const children = cursorNode.children as Array<Record<string, unknown>>;
+      cursorNode = children[0];
+    }
+    expect(injectedLevels).toBe(depth);
+
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.startsWith("/api/stream/status")) {
+        res.end(JSON.stringify(hostSnapshot));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, token);
+      const resp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "deep-subagent-tree",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        },
+        client,
+      );
+      const result = resp?.result as {
+        isError?: boolean;
+        content?: Array<{ type: string; text: string }>;
+        structuredContent?: { subagents?: Array<Record<string, unknown>> };
+      };
+      expect(result?.isError).toBe(false);
+      const text = result?.content?.[0]?.text ?? "";
+      expect(text).not.toContain(token);
+      expect(text).not.toContain("leakedToken");
+
+      let current = result?.structuredContent?.subagents?.[0];
+      let observedLevels = 0;
+      while (current) {
+        expect(current.childId).toBe(`child-${observedLevels}`);
+        expect(current.title).toBe(`Level ${observedLevels}`);
+        expect(current.touchedFiles).toEqual([`src/level-${observedLevels}.ts`]);
+        expect("leakedToken" in current).toBe(false);
+        if (observedLevels > 0) {
+          expect(current.parentChildId).toBe(`child-${observedLevels - 1}`);
+        }
+        observedLevels += 1;
+        const children = current.children as Array<Record<string, unknown>>;
+        current = children[0];
+      }
+      expect(observedLevels).toBe(depth);
+    } finally {
+      await close();
+    }
+  });
 });
 
 describe("MCP JSON-RPC 2.0 id and params validation", () => {
@@ -939,6 +1201,39 @@ describe("formatDiscordShareMessage hardening", () => {
     expect(zwnjZwjOg).not.toContain("@example.test");
     expect(zwnjZwjOg).not.toContain("DUMMYKEY01234567");
     expect(zwnjZwjOg).not.toContain("DUMMYTOKEN0123456789");
+
+    // Regression: Unicode variation selectors (Default_Ignorable_Code_Point outside \p{Cf},
+    // e.g. U+FE0F VS-16 and U+FE0E VS-15) immediately before '@' must be stripped before
+    // scrubbing in both Discord share output and OpenGraph meta tag output.
+    const vsGoal = "Ping frank\uFE0F@example.test and grace\uFE0E@example.test";
+    const vsDiscord = formatDiscordShareMessage({
+      shareUrl: "https://share.example.test/s/demo",
+      goal: vsGoal,
+      admissionMode: "auto",
+      state: "active",
+    });
+    const vsQuoteLine = vsDiscord.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    expect(vsQuoteLine).toBe("> Ping [REDACTED:EMAIL] and [REDACTED:EMAIL]");
+    expect(vsDiscord).not.toContain("frank");
+    expect(vsDiscord).not.toContain("grace");
+    expect(vsDiscord).not.toContain("@example.test");
+
+    const vsOg = renderOpenGraphMetaTags({
+      shareUrl: "https://live.example.test/",
+      title: "Contact frank\uFE0F@example.test grace\uFE0E@example.test",
+      goal: vsGoal,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(vsOg).toContain(
+      '<meta property="og:title" content="peekfeed — Contact [REDACTED:EMAIL] [REDACTED:EMAIL]" />',
+    );
+    expect(vsOg).toContain(
+      '<meta property="og:description" content="Ping [REDACTED:EMAIL] and [REDACTED:EMAIL]" />',
+    );
+    expect(vsOg).not.toContain("frank");
+    expect(vsOg).not.toContain("grace");
+    expect(vsOg).not.toContain("@example.test");
 
     const splitSecretMsg = formatDiscordShareMessage({
       shareUrl: "https://share.example.test/s/demo",
