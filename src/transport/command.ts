@@ -105,9 +105,6 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
   });
 }
 
-/** taskkill exit code when the target PID does not exist (already gone). */
-const TASKKILL_NOT_FOUND = 128;
-
 export interface TaskkillResult {
   code: number | null;
   error?: Error;
@@ -200,9 +197,34 @@ export async function terminate(
 
   try {
     if (isWindows && canSignalPid) {
-      // Always attempt the tree kill: the leader may have exited while descendants survive.
+      if (isGroupRetired() || windowsConfirmedTrees.has(child)) {
+        return;
+      }
+      const priorUnconfirmed = windowsUnconfirmedErrors.get(child);
+      if (priorUnconfirmed) {
+        throw priorUnconfirmed;
+      }
+      if (hasChildExited()) {
+        // Never invoke taskkill on a retired PID: Windows may have reassigned it to an unrelated
+        // process tree, and without a Job Object descendant termination cannot be verified.
+        const priorFailure = windowsPriorFailures.get(child);
+        windowsPriorFailures.delete(child);
+        const err = new TunnelTerminationError(
+          priorFailure
+            ? `${priorFailure.message}; leader has since exited and PID ${pid} can no longer be targeted safely`
+            : `Cannot safely terminate tunnel process tree (pid=${pid}): leader already exited before teardown and descendant termination cannot be confirmed`,
+          priorFailure ? { cause: priorFailure.cause ?? priorFailure } : undefined,
+        );
+        windowsUnconfirmedErrors.set(child, err);
+        throw err;
+      }
+
       const res = await taskkill(pid);
-      if (res.code !== 0) {
+      if (res.code === 0) {
+        windowsPriorFailures.delete(child);
+        windowsConfirmedTrees.add(child);
+        markGroupGone();
+      } else {
         // Re-read leader state: it may have exited while taskkill was running.
         const leaderGone = hasChildExited();
         const taskkillReason = res.error
@@ -222,22 +244,30 @@ export async function terminate(
           await waitForExit(child, termGraceMs);
           if (!hasChildExited()) {
             const cause = res.error ?? fallbackKillError;
-            throw new TunnelTerminationError(
+            const err = new TunnelTerminationError(
               `Failed to terminate tunnel process tree (taskkill ${taskkillReason}): leader did not exit after fallback kill`,
               cause ? { cause } : undefined,
             );
+            windowsPriorFailures.set(child, err);
+            throw err;
           }
-          throw new TunnelTerminationError(
+          windowsPriorFailures.delete(child);
+          const err = new TunnelTerminationError(
             `Failed to confirm tunnel process tree termination (taskkill ${taskkillReason}): leader exited after fallback kill, but descendant subprocesses may still be running`,
             res.error ? { cause: res.error } : undefined,
           );
-        } else if (res.code !== TASKKILL_NOT_FOUND) {
-          // Leader already exited; "not found" (128) means the tree is gone, anything else is real.
-          throw new TunnelTerminationError(
-            `Failed to terminate tunnel process tree (taskkill ${taskkillReason})`,
-            res.error ? { cause: res.error } : undefined,
-          );
+          windowsUnconfirmedErrors.set(child, err);
+          throw err;
         }
+        // Leader exited during a non-zero taskkill (including exit code 128 "not found"):
+        // taskkill never confirmed descendant termination, and the retired PID must not be retried.
+        windowsPriorFailures.delete(child);
+        const err = new TunnelTerminationError(
+          `Failed to confirm tunnel process tree termination (taskkill ${taskkillReason}): leader exited without confirmed tree termination and descendant subprocesses may still be running`,
+          res.error ? { cause: res.error } : undefined,
+        );
+        windowsUnconfirmedErrors.set(child, err);
+        throw err;
       }
     } else if (!isWindows && canSignalPid) {
       // Spawned detached: pid is the owned pgid only while the shell leader is still alive.
@@ -359,6 +389,9 @@ export async function terminate(
 }
 
 const stopping = new WeakMap<ChildProcess, Promise<void>>();
+const windowsConfirmedTrees = new WeakSet<ChildProcess>();
+const windowsUnconfirmedErrors = new WeakMap<ChildProcess, TunnelTerminationError>();
+const windowsPriorFailures = new WeakMap<ChildProcess, TunnelTerminationError>();
 
 /** Idempotent teardown; concurrent callers share the exact same promise, while rejections clear so retries can run. */
 function stopProcess(
