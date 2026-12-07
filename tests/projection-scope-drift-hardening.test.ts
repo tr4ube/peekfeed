@@ -5,6 +5,7 @@ import {
   ATTACHMENTS_OVERFLOW_OFFENDING_PATH,
   verifyEventWorkspaceContainment,
 } from "../src/adapters/drift-guard.ts";
+import { parseGenericEventLine } from "../src/adapters/generic.ts";
 import {
   DEFAULT_DISCLOSURE_CONFIG,
   type RawAgentEvent,
@@ -874,5 +875,190 @@ describe("verifyEventWorkspaceContainment hardening", () => {
     });
     expect(elementAccesses).toBe(0);
     expect(repoPathAccesses).toBe(0);
+  });
+
+  test("anchors relative filePath, touchedFiles, extraPaths, and sourcePath against nested event.context.repoPath", () => {
+    const root = createFixtureDir();
+    const workspace = join(root, "workspace");
+    const subRepo = join(workspace, "packages", "app");
+    const outside = join(root, "outside");
+    mkdirSync(join(workspace, "escape"), { recursive: true });
+    mkdirSync(join(subRepo, "assets"), { recursive: true });
+    mkdirSync(join(outside, "nested"), { recursive: true });
+
+    // Harmless workspace-root file so anchoring at workspace instead of subRepo would miss the symlink.
+    writeFileSync(join(workspace, "escape", "secret.png"), "safe");
+    writeFileSync(join(subRepo, "assets", "ok.png"), "ok");
+    writeFileSync(join(outside, "secret.png"), "outside");
+    writeFileSync(join(outside, "nested", "secret.png"), "outside-nested");
+    symlinkSync(join(outside, "nested"), join(subRepo, "escape"), "dir");
+
+    const escapingEvents: { event: RawAgentEvent; offendingPath: string }[] = [
+      {
+        event: {
+          id: "fc-sub",
+          ts: 1,
+          kind: "file_change",
+          filePath: "escape/secret.png",
+          changeType: "modify",
+          context: { repoPath: subRepo },
+        },
+        offendingPath: "escape/secret.png",
+      },
+      {
+        event: {
+          id: "fc-sub-dotdot",
+          ts: 1,
+          kind: "file_change",
+          filePath: "escape/../secret.png",
+          changeType: "modify",
+          context: { repoPath: subRepo },
+        },
+        offendingPath: "escape/../secret.png",
+      },
+      {
+        event: {
+          id: "tc-sub",
+          ts: 1,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read",
+          filePath: "escape/secret.png",
+          context: { repoPath: subRepo },
+        },
+        offendingPath: "escape/secret.png",
+      },
+      {
+        event: {
+          id: "sub-sub",
+          ts: 1,
+          kind: "subagent_event",
+          parentEventId: "p1",
+          childId: "c1",
+          title: "Child",
+          status: "done",
+          touchedFiles: ["assets/ok.png", "escape/secret.png"],
+          context: { repoPath: subRepo },
+        },
+        offendingPath: "escape/secret.png",
+      },
+      {
+        event: {
+          id: "extra-sub",
+          ts: 1,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read",
+          context: { repoPath: subRepo, extraPaths: ["assets/ok.png", "escape/secret.png"] },
+        },
+        offendingPath: "escape/secret.png",
+      },
+      {
+        event: {
+          id: "src-sub",
+          ts: 1,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read",
+          context: { repoPath: subRepo, sourcePath: "escape/secret.png" },
+        },
+        offendingPath: "escape/secret.png",
+      },
+      {
+        event: {
+          id: "msg-sub-dotdot",
+          ts: 1,
+          kind: "message",
+          role: "assistant",
+          text: "dotdot through symlink",
+          context: { repoPath: subRepo },
+          attachments: [
+            { id: "a1", name: "x.png", mimeType: "image/png", kind: "image", sourcePath: "escape/../secret.png" },
+          ],
+        },
+        offendingPath: "escape/../secret.png",
+      },
+    ];
+
+    for (const { event, offendingPath } of escapingEvents) {
+      expect(verifyEventWorkspaceContainment(event, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath,
+      });
+    }
+
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "fc-ok",
+          ts: 1,
+          kind: "file_change",
+          filePath: "assets/ok.png",
+          changeType: "modify",
+          context: { repoPath: subRepo },
+        },
+        workspace,
+      ),
+    ).toEqual({ allowed: true });
+  });
+
+  test("fails closed as workspace_drift on non-string and malformed paths from parseGenericEventLine", () => {
+    const root = createFixtureDir();
+    const workspace = join(root, "repo");
+    mkdirSync(workspace, { recursive: true });
+
+    const malformedLines = [
+      JSON.stringify({ kind: "file_change", filePath: 12345, changeType: "modify" }),
+      JSON.stringify({ kind: "file_change", changeType: "modify" }),
+      JSON.stringify({ kind: "tool_call", toolName: "Read", summary: "Read", filePath: null }),
+      JSON.stringify({ kind: "tool_call", toolName: "Read", summary: "Read", filePath: { nested: true } }),
+      JSON.stringify({ kind: "tool_call", toolName: "Read", summary: "Read", context: { repoPath: 42 } }),
+      JSON.stringify({ kind: "tool_call", toolName: "Read", summary: "Read", context: { sourcePath: true } }),
+      JSON.stringify({ kind: "tool_call", toolName: "Read", summary: "Read", context: { extraPaths: ["ok.ts", 99] } }),
+      JSON.stringify({ kind: "tool_call", toolName: "Read", summary: "Read", context: { extraPaths: "not-an-array" } }),
+      JSON.stringify({ kind: "tool_call", toolName: "Read", summary: "Read", context: "not-an-object" }),
+      JSON.stringify({
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Check",
+        status: "done",
+        touchedFiles: ["ok.ts", 7],
+      }),
+      JSON.stringify({
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Check",
+        status: "done",
+        touchedFiles: 7,
+      }),
+      JSON.stringify({
+        kind: "message",
+        role: "assistant",
+        text: "hi",
+        attachments: [{ id: "a1", name: "img.png", mimeType: "image/png", kind: "image", sourcePath: 123 }],
+      }),
+      JSON.stringify({ kind: "message", role: "assistant", text: "hi", attachments: [null] }),
+      JSON.stringify({ kind: "message", role: "assistant", text: "hi", attachments: "not-an-array" }),
+    ];
+
+    for (const [idx, line] of malformedLines.entries()) {
+      const parsed = parseGenericEventLine(line, idx + 1);
+      expect(parsed).not.toBeNull();
+      const result = verifyEventWorkspaceContainment(parsed!, workspace);
+      expect(result.allowed).toBe(false);
+      if (result.allowed) throw new Error(`Expected workspace_drift for line: ${line}`);
+      expect(result.reason).toBe("workspace_drift");
+      expect(typeof result.offendingPath).toBe("string");
+    }
+
+    const validParsed = parseGenericEventLine(
+      JSON.stringify({ kind: "file_change", filePath: "index.ts", changeType: "modify" }),
+      99,
+    );
+    expect(validParsed).not.toBeNull();
+    expect(verifyEventWorkspaceContainment(validParsed!, workspace)).toEqual({ allowed: true });
   });
 });
