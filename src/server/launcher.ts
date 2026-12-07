@@ -23,6 +23,15 @@ import {
   type DiscoverSessionsOptions,
 } from "../adapters/discover.ts";
 import { isWithin, verifyEventWorkspaceContainment } from "../adapters/drift-guard.ts";
+import {
+  parseOptionalFsIdentity,
+  statDevBigInt,
+  statInoBigInt,
+  statNlinkBigInt,
+  statSizeNumber,
+  toFsIdentityValue,
+  type FsIdentityValue,
+} from "../adapters/fs-identity.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
 import { JsonlFileTailer, SourceLostError } from "../adapters/jsonl-tailer.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
@@ -927,8 +936,8 @@ export class PeekfeedLauncherServer {
   private openVerifiedPinnedCandidate(candidate: PinnedCandidate): {
     fd: number;
     size: number;
-    dev: number;
-    ino: number;
+    dev: FsIdentityValue;
+    ino: FsIdentityValue;
     canonicalWorkspaceRoot: string;
   } {
     const { session } = candidate;
@@ -941,6 +950,19 @@ export class PeekfeedLauncherServer {
     }
     if (session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(session.sourceLocation)) {
       throw new HttpError(409, "stale_selection", "consent_revoked");
+    }
+
+    let expectedDev: bigint | undefined;
+    let expectedIno: bigint | undefined;
+    let expectedWsDev: bigint | undefined;
+    let expectedWsIno: bigint | undefined;
+    try {
+      expectedDev = parseOptionalFsIdentity(session.dev, "Source device pin");
+      expectedIno = parseOptionalFsIdentity(session.ino, "Source inode pin");
+      expectedWsDev = parseOptionalFsIdentity(session.wsDev, "Workspace device pin");
+      expectedWsIno = parseOptionalFsIdentity(session.wsIno, "Workspace inode pin");
+    } catch {
+      throw new HttpError(409, "stale_selection", "source_changed");
     }
 
     let realPath: string;
@@ -964,34 +986,36 @@ export class PeekfeedLauncherServer {
     }
 
     try {
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.nlink === 0) {
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isFile() || statNlinkBigInt(st) === 0n) {
         throw new HttpError(409, "stale_selection", "source_invalid");
       }
-      if (session.dev !== undefined && st.dev !== session.dev) {
+      const stDev = statDevBigInt(st);
+      const stIno = statInoBigInt(st);
+      if (expectedDev !== undefined && stDev !== expectedDev) {
         throw new HttpError(409, "stale_selection", "source_changed");
       }
-      if (session.ino !== undefined && st.ino !== session.ino) {
+      if (expectedIno !== undefined && stIno !== expectedIno) {
         throw new HttpError(409, "stale_selection", "source_changed");
       }
 
       const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
-      const wsStat = statSync(wsReal);
+      const wsStat = statSync(wsReal, { bigint: true });
       if (!wsStat.isDirectory()) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsDev !== undefined && wsStat.dev !== session.wsDev) {
+      if (expectedWsDev !== undefined && statDevBigInt(wsStat) !== expectedWsDev) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
+      if (expectedWsIno !== undefined && statInoBigInt(wsStat) !== expectedWsIno) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
 
       return {
         fd,
-        size: st.size,
-        dev: st.dev,
-        ino: st.ino,
+        size: statSizeNumber(st),
+        dev: toFsIdentityValue(stDev),
+        ino: toFsIdentityValue(stIno),
         canonicalWorkspaceRoot: wsReal,
       };
     } catch (err) {
@@ -1061,7 +1085,7 @@ export class PeekfeedLauncherServer {
 
     let pinnedCandidate: PinnedCandidate | undefined;
     let verifiedInfo:
-      | { size: number; dev: number; ino: number; canonicalWorkspaceRoot: string }
+      | { size: number; dev: FsIdentityValue; ino: FsIdentityValue; canonicalWorkspaceRoot: string }
       | undefined;
     let openFd: number | undefined;
     const closeOpenFd = () => {

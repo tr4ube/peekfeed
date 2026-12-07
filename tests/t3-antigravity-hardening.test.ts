@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  chmodSync,
   closeSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -13,17 +17,21 @@ import {
   truncateSync,
   writeFileSync,
   writeSync,
+  type BigIntStats,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { findSessionByBindNonce } from "../src/adapters/bind.ts";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
 import { CodexCliAdapter } from "../src/adapters/codex.ts";
+import { DirectoryConsentStore } from "../src/adapters/consents.ts";
+import { discoverSessions } from "../src/adapters/discover.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import {
   computeByteFingerprint,
   computeHistoryObservedFingerprint,
   JsonlFileTailer,
+  readPinnedFile,
   SourceLostError,
 } from "../src/adapters/jsonl-tailer.ts";
 import { runShare } from "../src/cli.ts";
@@ -13713,5 +13721,833 @@ describe("Antigravity transcript adapter hardening", () => {
     expect(ingU3.updates).toMatchObject([
       { id: "msg-new-ingest-dated", text: "New dated ingest message" },
     ]);
+  });
+
+  test("Astra: T3IngestState, reduceT3ThreadPage, and T3ThreadAdapter preserve completed messages against >256-char truncated replays while accepting edits past char 256", async () => {
+    const t1 = "2026-12-07T14:00:00.000Z";
+    const completed800 = `${"a".repeat(256)}${"b".repeat(544)}`; // 800 chars
+    const unchangedPrefix400 = completed800.slice(0, 400); // > 256 chars, exact prefix
+    const unchangedPrefix200 = completed800.slice(0, 200); // <= 256 chars, exact prefix
+    const editedAt300Truncated = `${completed800.slice(0, 299)}Z${completed800.slice(300, 400)}`; // 400 chars, differs at char 300
+    const editedAt300Full = `${completed800.slice(0, 299)}Z${completed800.slice(300)}`; // 800 chars
+
+    // 1. T3IngestState: exact Astra scenario (800-char completed at pos 1 -> 400-char unchanged prefix)
+    const ingest = new T3IngestState();
+    const thread = { threadId: "synthetic-800-char-truncated-replay" };
+    const p1 = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: completed800,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p1.updates).toMatchObject([{ id: "msg-800", kind: "message", text: completed800 }]);
+    expect(p1.nextAfterPosition).toBe(1);
+
+    // Unchanged 400-char prefix (>256 chars) with SAME timestamp MUST NOT overwrite or rewind cursor.
+    const p2SameTs = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: unchangedPrefix400,
+            textTruncated: true,
+            nextTextOffset: 400,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p2SameTs.updates).toEqual([]);
+    expect(p2SameTs.truncatedItemIds).toEqual([]);
+    expect(p2SameTs.skipped).toBe(1);
+    expect(p2SameTs.nextAfterPosition).toBe(1);
+
+    // Unchanged 200-char prefix (<=256 chars) with same timestamp is also suppressed.
+    const p2Short = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: unchangedPrefix200,
+            textTruncated: true,
+            nextTextOffset: 200,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p2Short.updates).toEqual([]);
+    expect(p2Short.skipped).toBe(1);
+    expect(p2Short.nextAfterPosition).toBe(1);
+
+    // Genuine edit at char 300 (same timestamp, 400-char truncated) MUST still update cleanly and pin cursor to 0.
+    const p3Edit = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: editedAt300Truncated,
+            textTruncated: true,
+            nextTextOffset: 400,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p3Edit.updates).toMatchObject([
+      { id: "msg-800", kind: "message", text: editedAt300Truncated },
+    ]);
+    expect(p3Edit.truncatedItemIds).toEqual(["msg-800"]);
+    expect(p3Edit.skipped).toBe(0);
+    expect(p3Edit.nextAfterPosition).toBe(0);
+
+    // Full edited revision completes and advances cursor back to 1.
+    const p4Complete = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: editedAt300Full,
+            textTruncated: false,
+            nextTextOffset: null,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(p4Complete.updates).toMatchObject([
+      { id: "msg-800", kind: "message", text: editedAt300Full },
+    ]);
+    expect(p4Complete.truncatedItemIds).toEqual([]);
+    expect(p4Complete.nextAfterPosition).toBe(1);
+
+    // 2. reduceT3ThreadPage: same both-sides-of-256 verification.
+    const r1 = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: completed800,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      undefined,
+      { threadId: "synthetic-reduce-800" },
+    );
+    expect(r1.nextCursor.afterPosition).toBe(1);
+
+    const r2Replay = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: unchangedPrefix400,
+            textTruncated: true,
+            nextTextOffset: 400,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      r1.nextCursor,
+      { threadId: "synthetic-reduce-800" },
+    );
+    expect(r2Replay.updates).toEqual([]);
+    expect(r2Replay.skipped).toBe(1);
+    expect(r2Replay.nextCursor.afterPosition).toBe(1);
+
+    const r3Edit = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(1, {
+            itemId: "msg-800",
+            type: "assistant_message",
+            status: "completed",
+            text: editedAt300Truncated,
+            textTruncated: true,
+            nextTextOffset: 400,
+            updatedAt: t1,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      r2Replay.nextCursor,
+      { threadId: "synthetic-reduce-800" },
+    );
+    expect(r3Edit.updates).toMatchObject([
+      { event: { id: "msg-800", kind: "message", text: editedAt300Truncated } },
+    ]);
+    expect(r3Edit.nextCursor.afterPosition).toBe(0);
+
+    // 3. T3ThreadAdapter (poll mode): 400-char truncated replay of 800-char completed answer neither
+    //    triggers continuation hydration nor emits an update nor rewinds cursor; genuine edit at
+    //    char 300 hydrates and emits cleanly.
+    const pollThread = { threadId: "synthetic-poll-800-replay" };
+    let pollStep = 0;
+    let continuationFetches = 0;
+    const seenAfterPositions: number[] = [];
+    const adapter = new T3ThreadAdapter({
+      threadId: pollThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId !== undefined) {
+          continuationFetches += 1;
+          return {
+            thread: pollThread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-800",
+                type: "assistant_message",
+                status: "completed",
+                text: editedAt300Full.slice(400),
+                textTruncated: false,
+                nextTextOffset: null,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          };
+        }
+        seenAfterPositions.push(req.afterPosition ?? -1);
+        pollStep += 1;
+        if (pollStep === 1) {
+          return {
+            thread: pollThread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-800",
+                type: "assistant_message",
+                status: "completed",
+                text: completed800,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          };
+        }
+        if (pollStep === 2) {
+          // Unchanged 400-char truncated replay
+          return {
+            thread: pollThread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-800",
+                type: "assistant_message",
+                status: "completed",
+                text: unchangedPrefix400,
+                textTruncated: true,
+                nextTextOffset: 400,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          };
+        }
+        if (pollStep === 3) {
+          // Genuine edit at char 300
+          return {
+            thread: pollThread,
+            items: [
+              threadItem(1, {
+                itemId: "msg-800",
+                type: "assistant_message",
+                status: "completed",
+                text: editedAt300Truncated,
+                textTruncated: true,
+                nextTextOffset: 400,
+                updatedAt: t1,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          };
+        }
+        return { thread: pollThread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toMatchObject([{ id: "msg-800", kind: "message", text: completed800 }]);
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(session!, (ev) => live.push(ev));
+    try {
+      await until(() => pollStep >= 4 && live.length >= 1, 2000);
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({ id: "msg-800", kind: "message", text: editedAt300Full });
+      // Continuation was fetched ONLY for pollStep 3 (genuine edit), NEVER for pollStep 2 (unchanged 400-char replay).
+      expect(continuationFetches).toBe(1);
+      // Cursor never rewound to 0 after pollStep 2.
+      expect(seenAfterPositions.slice(0, 4)).toEqual([-1, 1, 1, 1]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra: 64-bit file and brain-directory identity pins preserve bigint precision above Number.MAX_SAFE_INTEGER and reject unsafe numeric pins", async () => {
+    const ID_A = 9007199254740992n; // 2^53 (unsafe as JS number)
+    const ID_B = 9007199254740993n; // 2^53 + 1 (Number(ID_A) === Number(ID_B) === 9007199254740992)
+    expect(Number(ID_A)).toBe(Number(ID_B));
+    expect(Number.isSafeInteger(Number(ID_A))).toBe(false);
+
+    const wrapBigIntStat = (
+      realStat: BigIntStats,
+      overrides: { dev?: bigint; ino?: bigint },
+    ): BigIntStats =>
+      new Proxy(realStat, {
+        get(target, prop, receiver) {
+          if (prop === "dev" && overrides.dev !== undefined) return overrides.dev;
+          if (prop === "ino" && overrides.ino !== undefined) return overrides.ino;
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+    const fixture = createFixture();
+    const filePath = join(fixture, "synthetic.jsonl");
+    const line1 = JSON.stringify({ id: "g1", ts: 1000, kind: "message", role: "assistant", text: "hello 64-bit" });
+    writeFileSync(filePath, `${line1}\n`, "utf8");
+
+    // 1. Unsafe numeric pins MUST be rejected immediately with SourceLostError.
+    expect(() =>
+      readPinnedFile(filePath, { pinnedIno: Number(ID_B) }),
+    ).toThrow(SourceLostError);
+    expect(() =>
+      readPinnedFile(filePath, { pinnedDev: Number(ID_B) }),
+    ).toThrow(SourceLostError);
+    expect(() =>
+      new JsonlFileTailer(filePath, { pinnedIno: Number(ID_B) }),
+    ).toThrow(SourceLostError);
+    expect(() =>
+      new AntigravityTranscriptAdapter({
+        brainDir: fixture,
+        pinnedBrainDir: realpathSync.native(fixture),
+        pinnedBrainDirIno: Number(ID_B),
+      }),
+    ).toThrow(SourceLostError);
+
+    // 2. Adjacent 64-bit file identities (ID_A vs ID_B) are distinguished losslessly by readPinnedFile & JsonlFileTailer.
+    let currentFileDev = ID_A;
+    let currentFileIno = ID_A;
+    const fileFsOps = {
+      lstatSync: (p: string, _opts: { bigint: true }) =>
+        wrapBigIntStat(lstatSync(p, { bigint: true }), {
+          dev: currentFileDev,
+          ino: currentFileIno,
+        }),
+      fstatSync: (fd: number, _opts: { bigint: true }) =>
+        wrapBigIntStat(fstatSync(fd, { bigint: true }), {
+          dev: currentFileDev,
+          ino: currentFileIno,
+        }),
+    };
+
+    // Matching bigint & decimal-string pins succeed.
+    const okBigInt = readPinnedFile(filePath, {
+      pinnedDev: ID_A,
+      pinnedIno: ID_A,
+      fsOps: fileFsOps,
+    });
+    expect(okBigInt.stat.dev).toBe(ID_A);
+    expect(okBigInt.stat.ino).toBe(ID_A);
+    const okDecimalStr = readPinnedFile(filePath, {
+      pinnedDev: ID_A.toString(),
+      pinnedIno: ID_A.toString(),
+      fsOps: fileFsOps,
+    });
+    expect(okDecimalStr.raw.toString("utf8")).toContain("hello 64-bit");
+
+    // Adjacent 64-bit ino mismatch (ID_A vs ID_B) fails closed!
+    expect(() =>
+      readPinnedFile(filePath, {
+        pinnedDev: ID_A,
+        pinnedIno: ID_B,
+        fsOps: fileFsOps,
+      }),
+    ).toThrow(SourceLostError);
+
+    // Adjacent 64-bit dev mismatch (ID_A vs ID_B) fails closed!
+    expect(() =>
+      readPinnedFile(filePath, {
+        pinnedDev: ID_B,
+        pinnedIno: ID_A,
+        fsOps: fileFsOps,
+      }),
+    ).toThrow(SourceLostError);
+
+    // JsonlFileTailer preserves exact bigint openedDev/openedIno and detects adjacent 64-bit live swap.
+    const tailer = new JsonlFileTailer(filePath, {
+      startFrom: "end",
+      pollIntervalMs: POLL_MS,
+      pinnedDev: ID_A,
+      pinnedIno: ID_A,
+      fsOps: fileFsOps,
+    });
+    expect(tailer.openedDev).toBe(ID_A);
+    expect(tailer.openedIno).toBe(ID_A);
+    const tailErrors: Error[] = [];
+    const stopTailer = tailer.start(
+      () => {},
+      (err) => tailErrors.push(err),
+    );
+    try {
+      // Simulate pathname swapped to adjacent 64-bit inode ID_B while fd still holds ID_A.
+      const swappedFsOps = {
+        ...fileFsOps,
+        lstatSync: (p: string, _opts: { bigint: true }) =>
+          wrapBigIntStat(lstatSync(p, { bigint: true }), {
+            dev: ID_A,
+            ino: ID_B,
+          }),
+      };
+      // Also verify fresh open against ID_B rejects immediately when pinned to ID_A.
+      expect(() =>
+        new JsonlFileTailer(filePath, {
+          startFrom: "end",
+          pinnedDev: ID_A,
+          pinnedIno: ID_A,
+          fsOps: swappedFsOps,
+        }),
+      ).toThrow(SourceLostError);
+
+      currentFileIno = ID_B;
+      await until(() => tailErrors.length > 0, 1000);
+      expect(tailErrors[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopTailer();
+    }
+
+    // 3. Adjacent 64-bit brain-directory identities (ID_A vs ID_B) in discoverSessions & AntigravityTranscriptAdapter.
+    const workspaceDir = join(fixture, "repo");
+    const brainDir = join(fixture, "brain");
+    const txPath = join(brainDir, "conv-64", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(dirname(txPath), { recursive: true });
+    writeFileSync(
+      txPath,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        content: "Synthetic 64-bit brain check",
+        tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "index.ts") } }],
+      }) + "\n",
+      "utf8",
+    );
+    const canonicalBrain = realpathSync.native(brainDir);
+    let currentBrainDev = ID_A;
+    let currentBrainIno = ID_A;
+    const brainFsOps = {
+      lstatSync: (p: string, _opts: { bigint: true }) => {
+        const real = lstatSync(p, { bigint: true });
+        if (p === brainDir || p === canonicalBrain) {
+          return wrapBigIntStat(real, { dev: currentBrainDev, ino: currentBrainIno });
+        }
+        return wrapBigIntStat(real, { dev: ID_A, ino: ID_B });
+      },
+      fstatSync: (fd: number, _opts: { bigint: true }) =>
+        wrapBigIntStat(fstatSync(fd, { bigint: true }), { dev: ID_A, ino: ID_B }),
+    };
+
+    // Unsafe numeric brainDir pin fails closed in discoverSessions.
+    await expect(
+      discoverSessions({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        antigravityBrainDirPin: { path: canonicalBrain, dev: Number(ID_A), ino: Number(ID_A) },
+        includeDefaultAgentDirs: false,
+        fsOps: brainFsOps,
+      }),
+    ).rejects.toThrow(SourceLostError);
+
+    // Matching 64-bit bigint brainDir pin succeeds and exposes lossless bigint identities.
+    const discovered = await discoverSessions({
+      workspaceDir,
+      antigravityBrainDir: brainDir,
+      antigravityBrainDirPin: { path: canonicalBrain, dev: ID_A, ino: ID_A },
+      includeDefaultAgentDirs: false,
+      fsOps: brainFsOps,
+    });
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0]?.authorizedRootDev).toBe(ID_A);
+    expect(discovered[0]?.authorizedRootIno).toBe(ID_A);
+    expect(discovered[0]?.dev).toBe(ID_A);
+    expect(discovered[0]?.ino).toBe(ID_B);
+
+    // Adjacent 64-bit brainDir inode change (ID_A -> ID_B) fails closed in discoverSessions!
+    currentBrainIno = ID_B;
+    await expect(
+      discoverSessions({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        antigravityBrainDirPin: { path: canonicalBrain, dev: ID_A, ino: ID_A },
+        includeDefaultAgentDirs: false,
+        fsOps: brainFsOps,
+      }),
+    ).rejects.toThrow(SourceLostError);
+
+    // Adjacent 64-bit brainDir inode mismatch also fails closed in AntigravityTranscriptAdapter.readHistory().
+    const agyAdapter = new AntigravityTranscriptAdapter({
+      brainDir,
+      pinnedBrainDir: canonicalBrain,
+      pinnedBrainDirDev: ID_A,
+      pinnedBrainDirIno: ID_A,
+      fsOps: brainFsOps,
+    });
+    await expect(
+      agyAdapter.readHistory({
+        kind: "custom",
+        sessionId: "conv-64",
+        sourceLocation: txPath,
+        pinnedDev: ID_A,
+        pinnedIno: ID_B,
+      }),
+    ).rejects.toThrow(SourceLostError);
+
+    // 4. DirectoryConsentStore rejects unsafe numeric dev/ino in consents.json while accepting lossless decimal strings.
+    const configDir = join(fixture, "consent-cfg");
+    mkdirSync(configDir, { mode: 0o700 });
+    const consentFile = join(configDir, "consents.json");
+    writeFileSync(
+      consentFile,
+      JSON.stringify([
+        {
+          id: "unsafe-grant",
+          agent: "antigravity",
+          realpath: canonicalBrain,
+          dev: Number(ID_B),
+          ino: Number(ID_B),
+          grantedAt: Date.now(),
+        },
+      ]),
+      { mode: 0o600 },
+    );
+    chmodSync(configDir, 0o700);
+    chmodSync(consentFile, 0o600);
+    const consentStore = new DirectoryConsentStore({ configDir });
+    expect(() => consentStore.list()).toThrow("Invalid consent store");
+
+    writeFileSync(
+      consentFile,
+      JSON.stringify([
+        {
+          id: "bigint-str-grant",
+          agent: "antigravity",
+          realpath: canonicalBrain,
+          dev: ID_A.toString(),
+          ino: ID_B.toString(),
+          grantedAt: Date.now(),
+        },
+      ]),
+      { mode: 0o600 },
+    );
+    chmodSync(consentFile, 0o600);
+    expect(consentStore.list()).toHaveLength(1);
+    expect(consentStore.list()[0]?.ino).toBe(ID_B.toString());
+  });
+
+  test("Astra: discoverSessions enforces Antigravity adapter file pins against replacement during outer discovery and after discovery returns", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    const brainDir = join(fixture, "brain");
+    const txPath = join(brainDir, "conv-race", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(dirname(txPath), { recursive: true });
+    const originalRecord = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      content: "Original verified transcript",
+      tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "app.ts") } }],
+    });
+    const replacementRecord = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      content: "Swapped impostor transcript",
+      tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "app.ts") } }],
+    });
+    writeFileSync(txPath, `${originalRecord}\n`, "utf8");
+
+    // 1. Replacement DURING outer discovery (after adapter.discoverSessions() pins the file,
+    //    before discoverAntigravity() calls withVerifiedSource() to read metadata):
+    //    MUST reject the swapped transcript so it does NOT become the selected session.
+    let hookInvoked = false;
+    const swappedDuringDiscovery = await discoverSessions({
+      workspaceDir,
+      antigravityBrainDir: brainDir,
+      includeDefaultAgentDirs: false,
+      beforeAntigravityMetadataRead: (descriptors) => {
+        hookInvoked = true;
+        expect(descriptors).toHaveLength(1);
+        const staging = join(dirname(txPath), "replacement.tmp");
+        writeFileSync(staging, `${replacementRecord}\n`, "utf8");
+        renameSync(staging, txPath);
+      },
+    });
+    expect(hookInvoked).toBe(true);
+    expect(swappedDuringDiscovery).toEqual([]);
+
+    // 2. Adjacent 64-bit fstat mismatch right at open/fstat inside withVerifiedSource():
+    //    MUST fail BEFORE reading any metadata bytes.
+    const ID_ORIG = 9007199254740992n;
+    const ID_SWAP = 9007199254740993n;
+    let metadataReadCalls = 0;
+    const canonicalTxPath = realpathSync.native(txPath);
+    const wrapStat = (s: BigIntStats, ino: bigint): BigIntStats =>
+      new Proxy(s, {
+        get(target, prop, receiver) {
+          if (prop === "ino") return ino;
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+    const fstatRaceResult = await discoverSessions({
+      workspaceDir,
+      antigravityBrainDir: brainDir,
+      includeDefaultAgentDirs: false,
+      fsOps: {
+        lstatSync: (p, _opts) => {
+          const st = lstatSync(p, { bigint: true });
+          return p === txPath || p === canonicalTxPath ? wrapStat(st, ID_ORIG) : st;
+        },
+        fstatSync: (fd, _opts) => wrapStat(fstatSync(fd, { bigint: true }), ID_SWAP),
+        readSync: (...args) => {
+          metadataReadCalls += 1;
+          return readSync(...args);
+        },
+      },
+    });
+    expect(fstatRaceResult).toEqual([]);
+    expect(metadataReadCalls).toBe(0);
+
+    // 3. Replacement AFTER discovery returns: pinned dev/ino returned by discoverSessions()
+    //    still rejects replacement in subsequent readHistory() and watch().
+    const discovered = await discoverSessions({
+      workspaceDir,
+      antigravityBrainDir: brainDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(discovered).toHaveLength(1);
+    const selected = discovered[0]!;
+    expect(selected.dev).toBeDefined();
+    expect(selected.ino).toBeDefined();
+
+    const postStaging = join(dirname(txPath), "post-replacement.tmp");
+    writeFileSync(postStaging, `${replacementRecord}\n`, "utf8");
+    renameSync(postStaging, txPath);
+
+    const adapter = new AntigravityTranscriptAdapter({
+      brainDir,
+      pinnedBrainDir: selected.authorizedRoot,
+      pinnedBrainDirDev: selected.authorizedRootDev,
+      pinnedBrainDirIno: selected.authorizedRootIno,
+    });
+    const pinnedDescriptor = {
+      ...AntigravityTranscriptAdapter.descriptorForFile(selected.sourceLocation),
+      pinnedDev: selected.dev,
+      pinnedIno: selected.ino,
+    };
+    await expect(adapter.readHistory(pinnedDescriptor)).rejects.toThrow(SourceLostError);
+    await expect(adapter.watch(pinnedDescriptor, () => {})).rejects.toThrow(SourceLostError);
+  });
+
+  test("Astra: fresh from-now watch does not synchronously read existing transcript prefix across Generic, Claude, Codex, and Antigravity adapters", async () => {
+    const fixture = createFixture();
+    const pad = "x".repeat(1024);
+
+    const cases: Array<{
+      name: string;
+      makeHistoryLine: (idx: number) => string;
+      liveLine: string;
+      expectedLiveText: string;
+      createAdapter: (filePath: string, fsOps: { readSync: typeof readSync }) => {
+        readHistory: (session: ReturnType<typeof GenericJsonlAdapter.descriptorForFile>) => Promise<RawAgentEvent[]>;
+        watch: (
+          session: ReturnType<typeof GenericJsonlAdapter.descriptorForFile>,
+          onEvent: (event: RawAgentEvent) => void,
+          onError?: (error: Error) => void,
+        ) => Promise<() => Promise<void> | void>;
+      };
+      createDescriptor: (filePath: string) => ReturnType<typeof GenericJsonlAdapter.descriptorForFile>;
+    }> = [
+      {
+        name: "generic",
+        makeHistoryLine: (idx) =>
+          JSON.stringify({ id: `g-${idx}`, ts: 1000 + idx, kind: "message", role: "assistant", text: `old-${idx}-${pad}` }),
+        liveLine: JSON.stringify({ id: "g-live", ts: 9000, kind: "message", role: "assistant", text: "fresh-live-generic" }),
+        expectedLiveText: "fresh-live-generic",
+        createAdapter: (filePath, fsOps) =>
+          new GenericJsonlAdapter({ filePath, pollIntervalMs: POLL_MS, fsOps }),
+        createDescriptor: (filePath) => GenericJsonlAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "claude",
+        makeHistoryLine: (idx) =>
+          JSON.stringify({
+            type: "assistant",
+            uuid: `c-${idx}`,
+            timestamp: "2026-12-07T14:00:00.000Z",
+            message: { role: "assistant", content: [{ type: "text", text: `old-${idx}-${pad}` }] },
+          }),
+        liveLine: JSON.stringify({
+          type: "assistant",
+          uuid: "c-live",
+          timestamp: "2026-12-07T14:01:00.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: "fresh-live-claude" }] },
+        }),
+        expectedLiveText: "fresh-live-claude",
+        createAdapter: (_filePath, fsOps) =>
+          new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDescriptor: (filePath) => ClaudeCodeAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "codex",
+        makeHistoryLine: (idx) =>
+          JSON.stringify({
+            timestamp: "2026-12-07T14:00:00.000Z",
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: `old-${idx}-${pad}` }],
+            },
+          }),
+        liveLine: JSON.stringify({
+          timestamp: "2026-12-07T14:01:00.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "fresh-live-codex" }],
+          },
+        }),
+        expectedLiveText: "fresh-live-codex",
+        createAdapter: (_filePath, fsOps) =>
+          new CodexCliAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDescriptor: (filePath) => CodexCliAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "antigravity",
+        makeHistoryLine: (idx) =>
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            step_index: idx + 1,
+            created_at: "2026-12-07T14:00:00.000Z",
+            content: `old-${idx}-${pad}`,
+          }),
+        liveLine: JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 9999,
+          created_at: "2026-12-07T14:01:00.000Z",
+          content: "fresh-live-antigravity",
+        }),
+        expectedLiveText: "fresh-live-antigravity",
+        createAdapter: (_filePath, fsOps) =>
+          new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDescriptor: (filePath) => AntigravityTranscriptAdapter.descriptorForFile(filePath),
+      },
+    ];
+
+    for (const c of cases) {
+      const filePath = join(fixture, `${c.name}-large.jsonl`);
+      // ~256 KiB of existing transcript history
+      const existingLines = Array.from({ length: 240 }, (_, i) => c.makeHistoryLine(i));
+      const existingText = `${existingLines.join("\n")}\n`;
+      expect(Buffer.byteLength(existingText, "utf8")).toBeGreaterThan(240 * 1024);
+      writeFileSync(filePath, existingText, "utf8");
+
+      let readCalls = 0;
+      let totalBytesRead = 0;
+      const countingFsOps = {
+        readSync: ((fd, buffer, offset, length, position) => {
+          readCalls += 1;
+          const n = readSync(fd, buffer, offset, length, position);
+          if (n > 0) totalBytesRead += n;
+          return n;
+        }) as typeof readSync,
+      };
+
+      const adapter = c.createAdapter(filePath, countingFsOps);
+      const desc = c.createDescriptor(filePath);
+      const delivered: RawAgentEvent[] = [];
+      const errors: Error[] = [];
+      const stop = await adapter.watch(
+        desc,
+        (ev) => delivered.push(ev),
+        (err) => errors.push(err),
+      );
+      try {
+        // Fresh from-now watch MUST NOT synchronously read the 256 KiB existing prefix!
+        expect(readCalls).toBe(0);
+        expect(totalBytesRead).toBe(0);
+
+        // Appending a live line reads ONLY the newly appended bytes, never the existing prefix.
+        appendFileSync(filePath, `${c.liveLine}\n`, "utf8");
+        await until(() => delivered.length >= 1, 1500);
+        expect(errors).toEqual([]);
+        expect(delivered[0]).toMatchObject({ kind: "message", text: c.expectedLiveText });
+        expect(totalBytesRead).toBeLessThan(4096);
+      } finally {
+        await stop();
+      }
+
+      // Positive control: history handoff still verifies full-prefix integrity on watch().
+      const handoffAdapter = c.createAdapter(filePath, { readSync });
+      const handoffDesc = c.createDescriptor(filePath);
+      const hist = await handoffAdapter.readHistory(handoffDesc);
+      expect(hist.length).toBe(241);
+      // Tamper byte 0 in-place (same inode, same size) before watch() -> MUST fail closed!
+      const fd = openSync(filePath, "r+");
+      try {
+        writeSync(fd, Buffer.from(" "), 0, 1, 0);
+      } finally {
+        closeSync(fd);
+      }
+      await expect(handoffAdapter.watch(handoffDesc, () => {})).rejects.toThrow(SourceLostError);
+    }
   });
 });

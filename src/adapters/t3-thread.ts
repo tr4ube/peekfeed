@@ -1739,6 +1739,9 @@ function isTrackerOverflowKey(tracker: OverflowPollTracker, key: string): boolea
 }
 
 const COMPLETED_TEXT_PREFIX_SAMPLE_CHARS = 256;
+const COMPLETED_TEXT_CHUNK_CHARS = 4096;
+const MAX_COMPLETED_ITEM_TEXT_CHARS = MAX_HYDRATION_TOTAL_BYTES;
+const MAX_COMPLETED_TEXT_BUDGET_CHARS = MAX_HYDRATION_TOTAL_BYTES;
 
 export interface ParsedItemTimestamp {
   ms: number;
@@ -1752,6 +1755,7 @@ export interface T3CompletedItemState {
   textHash: string;
   textPrefixSample: string;
   preShare?: boolean;
+  textChunkHashes?: readonly string[];
 }
 
 function parseTimestampString(raw: unknown): ParsedItemTimestamp | undefined {
@@ -1785,19 +1789,71 @@ function maxItemTimestamp(
   return compareItemTimestamps(a, b) >= 0 ? a : b;
 }
 
+function buildCompletedTextChunkHashes(text: string): readonly string[] {
+  const count = Math.floor(text.length / COMPLETED_TEXT_CHUNK_CHARS);
+  const hashes: string[] = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    hashes[i] = hashText(
+      text.slice(i * COMPLETED_TEXT_CHUNK_CHARS, (i + 1) * COMPLETED_TEXT_CHUNK_CHARS),
+    );
+  }
+  return hashes;
+}
+
+function compactCompletedItemState(meta: T3CompletedItemState): T3CompletedItemState {
+  if (meta.textPrefixSample.length <= COMPLETED_TEXT_PREFIX_SAMPLE_CHARS) {
+    return meta;
+  }
+  return {
+    ...meta,
+    textPrefixSample: meta.textPrefixSample.slice(0, COMPLETED_TEXT_PREFIX_SAMPLE_CHARS),
+    textChunkHashes: meta.textChunkHashes ?? buildCompletedTextChunkHashes(meta.textPrefixSample),
+  };
+}
+
+function enforceCompletedTextBudget(
+  completedItems: Map<string, T3CompletedItemState>,
+  maxTotalChars = MAX_COMPLETED_TEXT_BUDGET_CHARS,
+): void {
+  let totalChars = 0;
+  for (const meta of completedItems.values()) {
+    totalChars += meta.textPrefixSample.length;
+  }
+  if (totalChars <= maxTotalChars) {
+    return;
+  }
+  const compactable: Array<{ id: string; pos: number; meta: T3CompletedItemState }> = [];
+  for (const [id, meta] of completedItems) {
+    if (meta.textPrefixSample.length > COMPLETED_TEXT_PREFIX_SAMPLE_CHARS) {
+      compactable.push({ id, pos: meta.position, meta });
+    }
+  }
+  compactable.sort((a, b) => a.pos - b.pos);
+  for (const { id, meta } of compactable) {
+    if (totalChars <= maxTotalChars) {
+      break;
+    }
+    const compacted = compactCompletedItemState(meta);
+    totalChars -= meta.textPrefixSample.length - compacted.textPrefixSample.length;
+    completedItems.set(id, compacted);
+  }
+}
+
 function createCompletedItemState(
   item: T3ThreadItem,
   priorTimestamp?: ParsedItemTimestamp,
   preShare?: boolean,
 ): T3CompletedItemState {
   const text = typeof item.text === "string" ? item.text : "";
+  const retainFull = text.length <= MAX_COMPLETED_ITEM_TEXT_CHARS;
   return {
     position: item.position,
     timestamp: maxItemTimestamp(priorTimestamp, parseItemTimestamp(item)),
     textLength: text.length,
     textHash: hashText(text),
-    textPrefixSample: text.slice(0, COMPLETED_TEXT_PREFIX_SAMPLE_CHARS),
+    textPrefixSample: retainFull ? text : text.slice(0, COMPLETED_TEXT_PREFIX_SAMPLE_CHARS),
     ...(preShare ? { preShare: true } : {}),
+    ...(retainFull ? {} : { textChunkHashes: buildCompletedTextChunkHashes(text) }),
   };
 }
 
@@ -1935,9 +1991,29 @@ function isTruncatedSnapshotOfCompleted(
   if (incomingText.length <= completed.textPrefixSample.length) {
     return completed.textPrefixSample.startsWith(incomingText);
   }
-  // Incoming text exceeds the bounded prefix sample, so its tail cannot be verified as an exact
-  // prefix of the completed text; fail open so changed revisions are never falsely discarded.
-  return false;
+  if (!incomingText.startsWith(completed.textPrefixSample)) {
+    return false;
+  }
+  if (completed.textChunkHashes) {
+    const fullChunks = Math.floor(incomingText.length / COMPLETED_TEXT_CHUNK_CHARS);
+    for (let i = 0; i < fullChunks; i += 1) {
+      const expected = completed.textChunkHashes[i];
+      if (expected === undefined) {
+        return false;
+      }
+      const chunk = incomingText.slice(
+        i * COMPLETED_TEXT_CHUNK_CHARS,
+        (i + 1) * COMPLETED_TEXT_CHUNK_CHARS,
+      );
+      if (hashText(chunk) !== expected) {
+        return false;
+      }
+    }
+  }
+  // Incoming truncated text matches the retained prefix (and all verifiable block hashes) and is
+  // strictly shorter than the completed text without a newer timestamp. Preserve the completed
+  // revision rather than overwriting it or rewinding the cursor with an ambiguous truncated replay.
+  return true;
 }
 
 function applyPageMutableItems(
@@ -2147,6 +2223,7 @@ function pruneSettledReplayEntries(
     (cappedHydrationFingerprints?.size ?? 0) +
     (suppressedPreShare?.size ?? 0);
   if (upperBound <= MAX_REPLAY_WINDOW_REVISIONS) {
+    if (completedItems) enforceCompletedTextBudget(completedItems);
     return EMPTY_PRUNE_RESULT;
   }
 
@@ -2167,6 +2244,7 @@ function pruneSettledReplayEntries(
   }
 
   if (allKeys.size <= MAX_REPLAY_WINDOW_REVISIONS) {
+    if (completedItems) enforceCompletedTextBudget(completedItems);
     return EMPTY_PRUNE_RESULT;
   }
 
@@ -2214,6 +2292,7 @@ function pruneSettledReplayEntries(
       minPrunedPos = pos;
     }
   }
+  if (completedItems) enforceCompletedTextBudget(completedItems);
   return { maxPrunedPos, minPrunedPos, maxPrunedTs, prunedUndated, prunedPreShare };
 }
 
@@ -2635,6 +2714,7 @@ export class T3IngestState {
       state.completedItems.delete(id);
       state.prunedThroughPosition = Math.max(state.prunedThroughPosition, pos);
     }
+    enforceCompletedTextBudget(state.completedItems);
 
     this.threads.delete(threadId);
     this.threads.set(threadId, state);

@@ -1,4 +1,5 @@
 import type { PublisherKind, RawAgentEvent } from "../core/model.ts";
+import type { FsIdentityValue } from "./fs-identity.ts";
 
 export interface SessionDescriptor {
   kind: PublisherKind;
@@ -9,8 +10,8 @@ export interface SessionDescriptor {
   updatedAt?: number;
   sourceLocation: string;
   /** Optional pinned device/inode identity verified via fstat on the open fd. */
-  pinnedDev?: number;
-  pinnedIno?: number;
+  pinnedDev?: FsIdentityValue;
+  pinnedIno?: FsIdentityValue;
   /** Optional starting byte offset when resuming right after a bounded history read. */
   startOffset?: number;
 }

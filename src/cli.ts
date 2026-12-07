@@ -22,6 +22,14 @@ import {
   type DiscoverSessionsOptions,
 } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
+import {
+  sameFsIdentity,
+  statDevBigInt,
+  statInoBigInt,
+  statNlinkBigInt,
+  toFsIdentityValue,
+  type FsIdentityValue,
+} from "./adapters/fs-identity.ts";
 import { SourceLostError } from "./adapters/jsonl-tailer.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
@@ -329,27 +337,35 @@ export interface ShareTranscriptSourceOptions {
   agent: string;
   sessionPath: string;
   title?: string;
-  pinnedDev?: number;
-  pinnedIno?: number;
+  pinnedDev?: FsIdentityValue;
+  pinnedIno?: FsIdentityValue;
   antigravityBrainDir?: string;
   antigravityPinnedBrainDir?: string;
-  antigravityPinnedBrainDirDev?: number;
-  antigravityPinnedBrainDirIno?: number;
+  antigravityPinnedBrainDirDev?: FsIdentityValue;
+  antigravityPinnedBrainDirIno?: FsIdentityValue;
 }
 
 function captureCanonicalDirPin(
   dir: string | undefined,
-): { path: string; dev: number; ino: number } | undefined {
+): { path: string; dev: number | bigint; ino: number | bigint } | undefined {
   if (dir === undefined) return undefined;
   try {
-    const stat = lstatSync(dir);
+    const stat = lstatSync(dir, { bigint: true });
     if (!stat.isDirectory()) return undefined;
     const canonical = realpathSync.native(dir);
-    const canonicalStat = lstatSync(canonical);
-    if (!canonicalStat.isDirectory() || canonicalStat.dev !== stat.dev || canonicalStat.ino !== stat.ino) {
+    const canonicalStat = lstatSync(canonical, { bigint: true });
+    const statDev = statDevBigInt(stat);
+    const statIno = statInoBigInt(stat);
+    const canonicalDev = statDevBigInt(canonicalStat);
+    const canonicalIno = statInoBigInt(canonicalStat);
+    if (!canonicalStat.isDirectory() || canonicalDev !== statDev || canonicalIno !== statIno) {
       return undefined;
     }
-    return { path: canonical, dev: canonicalStat.dev, ino: canonicalStat.ino };
+    return {
+      path: canonical,
+      dev: toFsIdentityValue(canonicalDev),
+      ino: toFsIdentityValue(canonicalIno),
+    };
   } catch {
     return undefined;
   }
@@ -357,10 +373,10 @@ function captureCanonicalDirPin(
 
 function capturePinnedRegularFile(
   filePath: string,
-): { path: string; dev: number; ino: number } {
+): { path: string; dev: number | bigint; ino: number | bigint } {
   let pathStat;
   try {
-    pathStat = lstatSync(filePath);
+    pathStat = lstatSync(filePath, { bigint: true });
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
       throw new SourceLostError("Session transcript file does not exist");
@@ -370,6 +386,8 @@ function capturePinnedRegularFile(
   if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
     throw new SourceLostError("Session transcript file is a symlink or non-file");
   }
+  const pathDev = statDevBigInt(pathStat);
+  const pathIno = statInoBigInt(pathStat);
   let fd: number;
   try {
     fd = openSync(
@@ -387,18 +405,20 @@ function capturePinnedRegularFile(
     throw err;
   }
   try {
-    const fdStat = fstatSync(fd);
-    if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+    const fdStat = fstatSync(fd, { bigint: true });
+    const fdDev = statDevBigInt(fdStat);
+    const fdIno = statInoBigInt(fdStat);
+    if (!fdStat.isFile() || fdDev !== pathDev || fdIno !== pathIno) {
       throw new SourceLostError("Session transcript file identity changed during selection");
     }
-    if (fdStat.nlink === 0) {
+    if (statNlinkBigInt(fdStat) === 0n) {
       throw new SourceLostError("Session transcript file has been unlinked");
     }
     let canonicalPath: string;
     let canonicalStat;
     try {
       canonicalPath = realpathSync.native(filePath);
-      canonicalStat = lstatSync(canonicalPath);
+      canonicalStat = lstatSync(canonicalPath, { bigint: true });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         throw new SourceLostError("Session transcript file disappeared during selection");
@@ -408,12 +428,16 @@ function capturePinnedRegularFile(
     if (
       canonicalStat.isSymbolicLink() ||
       !canonicalStat.isFile() ||
-      canonicalStat.dev !== fdStat.dev ||
-      canonicalStat.ino !== fdStat.ino
+      statDevBigInt(canonicalStat) !== fdDev ||
+      statInoBigInt(canonicalStat) !== fdIno
     ) {
       throw new SourceLostError("Session transcript file identity changed during selection");
     }
-    return { path: canonicalPath, dev: fdStat.dev, ino: fdStat.ino };
+    return {
+      path: canonicalPath,
+      dev: toFsIdentityValue(fdDev),
+      ino: toFsIdentityValue(fdIno),
+    };
   } finally {
     closeSync(fd);
   }
@@ -422,12 +446,12 @@ function capturePinnedRegularFile(
 function resolveVerifiedAntigravityRootPin(
   selected: DiscoveredSession,
   configuredBrainDir: string | undefined,
-  initialPin: { path: string; dev: number; ino: number } | undefined,
+  initialPin: { path: string; dev: FsIdentityValue; ino: FsIdentityValue } | undefined,
 ): {
   authorizedRoot: string | undefined;
   pinnedBrainDir: string | undefined;
-  dev: number | undefined;
-  ino: number | undefined;
+  dev: FsIdentityValue | undefined;
+  ino: FsIdentityValue | undefined;
 } {
   if (configuredBrainDir !== undefined) {
     if (!initialPin) {
@@ -437,8 +461,8 @@ function resolveVerifiedAntigravityRootPin(
     }
     if (
       selected.authorizedRoot !== initialPin.path ||
-      selected.authorizedRootDev !== initialPin.dev ||
-      selected.authorizedRootIno !== initialPin.ino
+      !sameFsIdentity(selected.authorizedRootDev, initialPin.dev) ||
+      !sameFsIdentity(selected.authorizedRootIno, initialPin.ino)
     ) {
       throw new SourceLostError(
         "Antigravity brainDir changed during session selection",
@@ -448,8 +472,8 @@ function resolveVerifiedAntigravityRootPin(
     if (
       !currentPin ||
       currentPin.path !== initialPin.path ||
-      currentPin.dev !== initialPin.dev ||
-      currentPin.ino !== initialPin.ino
+      !sameFsIdentity(currentPin.dev, initialPin.dev) ||
+      !sameFsIdentity(currentPin.ino, initialPin.ino)
     ) {
       throw new SourceLostError(
         "Antigravity brainDir changed during session selection",
@@ -488,7 +512,7 @@ export interface RunShareHooks {
   /** Test seam: invoked right after --bind generates its nonce and before polling starts. */
   onBindNonceGenerated?: (nonce: string) => void | Promise<void>;
   /** Test seam: invoked right after explicit --session pins a regular file, before server/tunnel startup. */
-  onExplicitSessionPinned?: (pinned: { path: string; dev: number; ino: number }) => void | Promise<void>;
+  onExplicitSessionPinned?: (pinned: { path: string; dev: FsIdentityValue; ino: FsIdentityValue }) => void | Promise<void>;
   /** Test seam: invoked right after automatic or bind selection pins a session, before startup reads or watches it. */
   onSessionSelected?: (selected: DiscoveredSession) => void | Promise<void>;
   /** Test seam: invoked right before adapter.watch() starts (after any readHistory() under --all). */
@@ -588,12 +612,12 @@ export async function runShare(
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
   let boundWorkspaceDir: string | undefined;
-  let pinnedSourceDev: number | undefined;
-  let pinnedSourceIno: number | undefined;
+  let pinnedSourceDev: FsIdentityValue | undefined;
+  let pinnedSourceIno: FsIdentityValue | undefined;
   let antigravityAuthorizedRoot: string | undefined = initialAntigravityRootPin?.path ?? antigravityBrainDir;
   let antigravityPinnedBrainDir: string | undefined = initialAntigravityRootPin?.path;
-  let antigravityAuthorizedRootDev: number | undefined = initialAntigravityRootPin?.dev;
-  let antigravityAuthorizedRootIno: number | undefined = initialAntigravityRootPin?.ino;
+  let antigravityAuthorizedRootDev: FsIdentityValue | undefined = initialAntigravityRootPin?.dev;
+  let antigravityAuthorizedRootIno: FsIdentityValue | undefined = initialAntigravityRootPin?.ino;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");

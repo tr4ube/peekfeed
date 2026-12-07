@@ -6,6 +6,14 @@ import {
   type DiscoveredSession,
   type DiscoverSessionsOptions,
 } from "./discover.ts";
+import {
+  parseOptionalFsIdentity,
+  statDevBigInt,
+  statInoBigInt,
+  statNlinkBigInt,
+  statSizeNumber,
+  type FsIdentityValue,
+} from "./fs-identity.ts";
 
 /**
  * Zero-Patch Nonce Bind.
@@ -1832,7 +1840,7 @@ function scanFileTailForBindExecution(
   agent: DiscoveredAgentKind,
   nonce: string,
   maxScanBytes: number,
-  expectedIdentity?: { dev?: number; ino?: number },
+  expectedIdentity?: { dev?: FsIdentityValue; ino?: FsIdentityValue },
   fsOps?: BindScanFsOps,
 ): TailBindScanResult {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
@@ -1843,30 +1851,37 @@ function scanFileTailForBindExecution(
   const fsCloseSync = fsOps?.closeSync ?? closeSync;
   let fd: number | undefined;
   try {
+    const expectedDev = parseOptionalFsIdentity(expectedIdentity?.dev, "Bind candidate device pin");
+    const expectedIno = parseOptionalFsIdentity(expectedIdentity?.ino, "Bind candidate inode pin");
     // discoverSessions already canonicalises sourceLocation; refuse anything that no longer is.
     if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
     fd = fsOpenSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    const stat = fsFstatSync(fd);
-    if (!stat.isFile() || stat.nlink === 0 || !Number.isFinite(stat.size) || stat.size < 0) return "unreadable";
-    if (expectedIdentity?.dev !== undefined && stat.dev !== expectedIdentity.dev) return "unreadable";
-    if (expectedIdentity?.ino !== undefined && stat.ino !== expectedIdentity.ino) return "unreadable";
+    const stat = fsFstatSync(fd, { bigint: true });
+    if (!stat.isFile() || statNlinkBigInt(stat) === 0n) return "unreadable";
+    const statSize = statSizeNumber(stat);
+    const statDev = statDevBigInt(stat);
+    const statIno = statInoBigInt(stat);
+    if (expectedDev !== undefined && statDev !== expectedDev) return "unreadable";
+    if (expectedIno !== undefined && statIno !== expectedIno) return "unreadable";
 
     const verifyPostReadPathIdentity = (): boolean => {
-      const pathStat = fsLstatSync(sourceLocation);
-      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0) return false;
-      if (pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) return false;
-      if (expectedIdentity?.dev !== undefined && pathStat.dev !== expectedIdentity.dev) return false;
-      if (expectedIdentity?.ino !== undefined && pathStat.ino !== expectedIdentity.ino) return false;
+      const pathStat = fsLstatSync(sourceLocation, { bigint: true });
+      if (pathStat.isSymbolicLink() || !pathStat.isFile() || statNlinkBigInt(pathStat) === 0n) return false;
+      const pathDev = statDevBigInt(pathStat);
+      const pathIno = statInoBigInt(pathStat);
+      if (pathDev !== statDev || pathIno !== statIno) return false;
+      if (expectedDev !== undefined && pathDev !== expectedDev) return false;
+      if (expectedIno !== undefined && pathIno !== expectedIno) return false;
       if (fsRealpathSync(sourceLocation) !== sourceLocation) return false;
       return true;
     };
 
-    if (stat.size === 0) {
+    if (statSize === 0) {
       return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
     }
 
-    const length = Math.min(stat.size, maxScanBytes);
-    const start = stat.size - length;
+    const length = Math.min(statSize, maxScanBytes);
+    const start = statSize - length;
     const hasPrecedingByte = start > 0;
     const readStart = hasPrecedingByte ? start - 1 : 0;
     const readLength = length + (hasPrecedingByte ? 1 : 0);
@@ -1916,7 +1931,7 @@ function scanFileTailForBindExecution(
  * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate.
  */
 export function scanCandidatesForBindNonce<
-  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: FsIdentityValue; ino?: FsIdentityValue },
 >(
   nonce: string,
   candidates: readonly T[],

@@ -8,9 +8,18 @@ import {
   readFileSync,
   readSync,
   watch,
+  type BigIntStats,
   type FSWatcher,
-  type Stats,
 } from "node:fs";
+import {
+  parseOptionalFsIdentity,
+  statDevBigInt,
+  statInoBigInt,
+  statNlinkBigInt,
+  statSizeNumber,
+  toFsIdentityValue,
+  type FsIdentityValue,
+} from "./fs-identity.ts";
 
 export class SourceLostError extends Error {
   readonly code = "source_lost" as const;
@@ -21,16 +30,38 @@ export class SourceLostError extends Error {
   }
 }
 
+export interface PinnedFsOps {
+  lstatSync?: (path: string, options: { bigint: true }) => BigIntStats;
+  fstatSync?: (fd: number, options: { bigint: true }) => BigIntStats;
+  openSync?: typeof openSync;
+  readSync?: typeof readSync;
+  readFileSync?: (fd: number) => Buffer;
+  closeSync?: typeof closeSync;
+}
+
+export function normalizeFsPin(
+  value: FsIdentityValue | undefined,
+  label = "Source file identity pin",
+): bigint | undefined {
+  try {
+    return parseOptionalFsIdentity(value, label);
+  } catch (err) {
+    throw new SourceLostError(err instanceof Error ? err.message : `${label} is invalid`);
+  }
+}
+
 export interface PinnedFileReadOptions {
   /** Expected device ID verified via fstat on the open fd. */
-  pinnedDev?: number;
+  pinnedDev?: FsIdentityValue;
   /** Expected inode verified via fstat on the open fd. */
-  pinnedIno?: number;
+  pinnedIno?: FsIdentityValue;
+  /** Optional test seam overriding synchronous filesystem calls. */
+  fsOps?: PinnedFsOps;
 }
 
 export interface PinnedFileReadResult {
   raw: Buffer;
-  stat: Stats;
+  stat: BigIntStats;
 }
 
 /**
@@ -43,10 +74,18 @@ export function readPinnedFile(
   filePath: string,
   options: PinnedFileReadOptions = {},
 ): PinnedFileReadResult {
-  const strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
-  let pathStat: Stats;
+  const pinnedDev = normalizeFsPin(options.pinnedDev, "Source file device pin");
+  const pinnedIno = normalizeFsPin(options.pinnedIno, "Source file inode pin");
+  const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
+  const fsLstat = options.fsOps?.lstatSync ?? lstatSync;
+  const fsFstat = options.fsOps?.fstatSync ?? fstatSync;
+  const fsOpen = options.fsOps?.openSync ?? openSync;
+  const fsReadFile = options.fsOps?.readFileSync ?? readFileSync;
+  const fsClose = options.fsOps?.closeSync ?? closeSync;
+
+  let pathStat: BigIntStats;
   try {
-    pathStat = lstatSync(filePath);
+    pathStat = fsLstat(filePath, { bigint: true });
   } catch (err) {
     if (strictPin && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
       throw new SourceLostError("Source file disappeared before history read");
@@ -56,16 +95,18 @@ export function readPinnedFile(
   if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
     throw new SourceLostError("Source file is a symlink or non-file");
   }
-  if (options.pinnedDev !== undefined && pathStat.dev !== options.pinnedDev) {
+  const pathDev = statDevBigInt(pathStat);
+  const pathIno = statInoBigInt(pathStat);
+  if (pinnedDev !== undefined && pathDev !== pinnedDev) {
     throw new SourceLostError("Source file device does not match pin");
   }
-  if (options.pinnedIno !== undefined && pathStat.ino !== options.pinnedIno) {
+  if (pinnedIno !== undefined && pathIno !== pinnedIno) {
     throw new SourceLostError("Source file inode does not match pin");
   }
 
   let fd: number;
   try {
-    fd = openSync(
+    fd = fsOpen(
       filePath,
       constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
     );
@@ -81,25 +122,27 @@ export function readPinnedFile(
   }
 
   try {
-    const fdStat = fstatSync(fd);
-    if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+    const fdStat = fsFstat(fd, { bigint: true });
+    const fdDev = statDevBigInt(fdStat);
+    const fdIno = statInoBigInt(fdStat);
+    if (!fdStat.isFile() || fdDev !== pathDev || fdIno !== pathIno) {
       throw new SourceLostError("Source file identity changed during history read");
     }
-    if (options.pinnedDev !== undefined && fdStat.dev !== options.pinnedDev) {
+    if (pinnedDev !== undefined && fdDev !== pinnedDev) {
       throw new SourceLostError("Source file device does not match pin");
     }
-    if (options.pinnedIno !== undefined && fdStat.ino !== options.pinnedIno) {
+    if (pinnedIno !== undefined && fdIno !== pinnedIno) {
       throw new SourceLostError("Source file inode does not match pin");
     }
-    if (fdStat.nlink === 0) {
+    if (statNlinkBigInt(fdStat) === 0n) {
       throw new SourceLostError("Source file has been unlinked");
     }
 
-    const raw = readFileSync(fd);
+    const raw = fsReadFile(fd);
 
-    let afterStat: Stats;
+    let afterStat: BigIntStats;
     try {
-      afterStat = lstatSync(filePath);
+      afterStat = fsLstat(filePath, { bigint: true });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         throw new SourceLostError("Source file disappeared during history read");
@@ -109,15 +152,15 @@ export function readPinnedFile(
     if (
       afterStat.isSymbolicLink() ||
       !afterStat.isFile() ||
-      afterStat.dev !== fdStat.dev ||
-      afterStat.ino !== fdStat.ino
+      statDevBigInt(afterStat) !== fdDev ||
+      statInoBigInt(afterStat) !== fdIno
     ) {
       throw new SourceLostError("Source file identity changed during history read");
     }
 
     return { raw, stat: fdStat };
   } finally {
-    closeSync(fd);
+    fsClose(fd);
   }
 }
 
@@ -175,7 +218,13 @@ export function computeHistoryObservedFingerprint(
   return computeByteFingerprint(raw, 0, raw.length);
 }
 
-function feedFdRangeToHash(fd: number, hash: Hash, offset: number, length: number): boolean {
+function feedFdRangeToHash(
+  fd: number,
+  hash: Hash,
+  offset: number,
+  length: number,
+  fsReadSync: typeof readSync = readSync,
+): boolean {
   if (offset < 0 || length < 0) {
     return false;
   }
@@ -188,7 +237,7 @@ function feedFdRangeToHash(fd: number, hash: Hash, offset: number, length: numbe
   let pos = offset;
   while (remaining > 0) {
     const toRead = Math.min(remaining, chunkSize);
-    const n = readSync(fd, buf, 0, toRead, pos);
+    const n = fsReadSync(fd, buf, 0, toRead, pos);
     if (n <= 0) {
       return false;
     }
@@ -199,12 +248,17 @@ function feedFdRangeToHash(fd: number, hash: Hash, offset: number, length: numbe
   return true;
 }
 
-function hashFdRange(fd: number, offset: number, length: number): string | null {
+function hashFdRange(
+  fd: number,
+  offset: number,
+  length: number,
+  fsReadSync: typeof readSync = readSync,
+): string | null {
   if (offset < 0 || length <= 0) {
     return null;
   }
   const hash = createHash("sha256");
-  if (!feedFdRangeToHash(fd, hash, offset, length)) {
+  if (!feedFdRangeToHash(fd, hash, offset, length, fsReadSync)) {
     return null;
   }
   return hash.digest("hex");
@@ -216,9 +270,9 @@ export interface JsonlTailerOptions {
   /** Fallback poll interval in ms in case fs.watch misses rapid appends. Defaults to 300ms. */
   pollIntervalMs?: number;
   /** Expected device ID for strict open-fd pinning. */
-  pinnedDev?: number;
+  pinnedDev?: FsIdentityValue;
   /** Expected inode for strict open-fd pinning. */
-  pinnedIno?: number;
+  pinnedIno?: FsIdentityValue;
   /** Explicit starting byte offset (overrides startFrom when provided). */
   startOffset?: number;
   /** Minimum byte length already observed on this inode (e.g., from readHistory()). */
@@ -227,6 +281,8 @@ export interface JsonlTailerOptions {
   observedFingerprint?: ObservedByteFingerprint;
   /** Stop with SourceLostError if file shrinks below current offset or observedByteLength (default: true). */
   failOnShrink?: boolean;
+  /** Optional test seam overriding synchronous filesystem calls. */
+  fsOps?: PinnedFsOps;
 }
 
 /**
@@ -242,6 +298,7 @@ export class JsonlFileTailer {
   private readonly observedFingerprint?: ObservedByteFingerprint;
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
+  private readonly fsOps?: PinnedFsOps;
   private offset = 0;
   private observedSize: number;
   private pendingFingerprintCheck: boolean;
@@ -250,8 +307,8 @@ export class JsonlFileTailer {
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
   private fd?: number;
-  private pinnedDev?: number;
-  private pinnedIno?: number;
+  private pinnedDev?: bigint;
+  private pinnedIno?: bigint;
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
@@ -273,9 +330,10 @@ export class JsonlFileTailer {
       fingerprintEnd,
     );
     this.failOnShrink = options.failOnShrink ?? true;
-    this.pinnedDev = options.pinnedDev;
-    this.pinnedIno = options.pinnedIno;
-    this.strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+    this.fsOps = options.fsOps;
+    this.pinnedDev = normalizeFsPin(options.pinnedDev, "Source file device pin");
+    this.pinnedIno = normalizeFsPin(options.pinnedIno, "Source file inode pin");
+    this.strictPin = this.pinnedDev !== undefined || this.pinnedIno !== undefined;
 
     try {
       this.openPinnedFd();
@@ -312,11 +370,19 @@ export class JsonlFileTailer {
     return this.observedSize;
   }
 
-  get openedDev(): number | undefined {
+  get openedDev(): number | bigint | undefined {
+    return this.pinnedDev !== undefined ? toFsIdentityValue(this.pinnedDev) : undefined;
+  }
+
+  get openedIno(): number | bigint | undefined {
+    return this.pinnedIno !== undefined ? toFsIdentityValue(this.pinnedIno) : undefined;
+  }
+
+  get openedDevBigInt(): bigint | undefined {
     return this.pinnedDev;
   }
 
-  get openedIno(): number | undefined {
+  get openedInoBigInt(): bigint | undefined {
     return this.pinnedIno;
   }
 
@@ -335,9 +401,10 @@ export class JsonlFileTailer {
     }
     if (this.fd !== undefined && this.offset > 0) {
       const committedLen = Math.max(0, this.offset - this.pendingBytes);
+      const fsRead = this.fsOps?.readSync ?? readSync;
       try {
         const hash = createHash("sha256");
-        if (committedLen === 0 || feedFdRangeToHash(this.fd, hash, 0, committedLen)) {
+        if (committedLen === 0 || feedFdRangeToHash(this.fd, hash, 0, committedLen, fsRead)) {
           for (const chunk of this.pendingChunks) {
             hash.update(chunk);
           }
@@ -367,16 +434,17 @@ export class JsonlFileTailer {
     if (fdSize < fp.offset + fp.length) {
       throw new SourceLostError("Source file shrunk before live tailing started");
     }
+    const fsRead = this.fsOps?.readSync ?? readSync;
     if (fp.offset === 0) {
       const hash = createHash("sha256");
-      if (!feedFdRangeToHash(fd, hash, 0, fp.length)) {
+      if (!feedFdRangeToHash(fd, hash, 0, fp.length, fsRead)) {
         throw new SourceLostError("Source file content changed before live tailing started");
       }
       if (hash.copy().digest("hex") !== fp.sha256) {
         throw new SourceLostError("Source file content changed before live tailing started");
       }
       if (upToOffset !== undefined && upToOffset > fp.length) {
-        if (!feedFdRangeToHash(fd, hash, fp.length, upToOffset - fp.length)) {
+        if (!feedFdRangeToHash(fd, hash, fp.length, upToOffset - fp.length, fsRead)) {
           throw new SourceLostError("Source file shrunk before live tailing started");
         }
         this.prefixHash = hash;
@@ -387,60 +455,70 @@ export class JsonlFileTailer {
       }
       return;
     }
-    const actualHash = hashFdRange(fd, fp.offset, fp.length);
+    const actualHash = hashFdRange(fd, fp.offset, fp.length, fsRead);
     if (actualHash !== fp.sha256) {
       throw new SourceLostError("Source file content changed before live tailing started");
     }
   }
 
   private openPinnedFd(): void {
-    const pathStat = lstatSync(this.filePath);
+    const fsLstat = this.fsOps?.lstatSync ?? lstatSync;
+    const fsFstat = this.fsOps?.fstatSync ?? fstatSync;
+    const fsOpen = this.fsOps?.openSync ?? openSync;
+    const fsClose = this.fsOps?.closeSync ?? closeSync;
+
+    const pathStat = fsLstat(this.filePath, { bigint: true });
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError("Source file is a symlink or non-file");
     }
-    const fd = openSync(
+    const pathDev = statDevBigInt(pathStat);
+    const pathIno = statInoBigInt(pathStat);
+    const fd = fsOpen(
       this.filePath,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
     );
     try {
-      const fdStat = fstatSync(fd);
-      if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+      const fdStat = fsFstat(fd, { bigint: true });
+      const fdDev = statDevBigInt(fdStat);
+      const fdIno = statInoBigInt(fdStat);
+      if (!fdStat.isFile() || fdDev !== pathDev || fdIno !== pathIno) {
         throw new SourceLostError("Source file identity changed during open");
       }
-      if (this.pinnedDev !== undefined && fdStat.dev !== this.pinnedDev) {
+      if (this.pinnedDev !== undefined && fdDev !== this.pinnedDev) {
         throw new SourceLostError("Source file device does not match pin");
       }
-      if (this.pinnedIno !== undefined && fdStat.ino !== this.pinnedIno) {
+      if (this.pinnedIno !== undefined && fdIno !== this.pinnedIno) {
         throw new SourceLostError("Source file inode does not match pin");
       }
-      if (fdStat.nlink === 0) {
+      if (statNlinkBigInt(fdStat) === 0n) {
         throw new SourceLostError("Source file has been unlinked");
       }
+      const fdSize = statSizeNumber(fdStat);
       let nextOffset: number;
       if (this.explicitStartOffset !== undefined) {
-        if (this.explicitStartOffset > fdStat.size) {
+        if (this.explicitStartOffset > fdSize) {
           throw new SourceLostError("Source file shrunk before live tailing started");
         }
         nextOffset = Math.max(0, this.explicitStartOffset);
       } else {
-        nextOffset = this.startFrom === "start" ? 0 : fdStat.size;
+        nextOffset = this.startFrom === "start" ? 0 : fdSize;
       }
-      if (this.failOnShrink && fdStat.size < this.observedSize) {
+      if (this.failOnShrink && fdSize < this.observedSize) {
         throw new SourceLostError("Source file shrunk before live tailing started");
       }
-      this.verifyObservedFingerprintOnFd(fd, fdStat.size, nextOffset);
+      this.verifyObservedFingerprintOnFd(fd, fdSize, nextOffset);
       if (this.observedFingerprint === undefined && nextOffset === 0) {
         this.prefixHash = createHash("sha256");
         this.prefixHashedBytes = 0;
       }
-      this.pinnedDev = fdStat.dev;
-      this.pinnedIno = fdStat.ino;
+      this.pinnedDev = fdDev;
+      this.pinnedIno = fdIno;
       this.fd = fd;
       this.offset = nextOffset;
-      this.observedSize = Math.max(this.observedSize, fdStat.size, nextOffset);
+      this.observedSize = Math.max(this.observedSize, fdSize, nextOffset);
     } catch (err) {
       try {
-        closeSync(fd);
+        fsClose(fd);
       } catch {
         // ignore close failure
       }
@@ -479,19 +557,23 @@ export class JsonlFileTailer {
           }
         }
 
-        const fdStat = fstatSync(this.fd!);
-        if (!fdStat.isFile() || fdStat.nlink === 0) {
+        const fsLstat = this.fsOps?.lstatSync ?? lstatSync;
+        const fsFstat = this.fsOps?.fstatSync ?? fstatSync;
+        const fsRead = this.fsOps?.readSync ?? readSync;
+
+        const fdStat = fsFstat(this.fd!, { bigint: true });
+        if (!fdStat.isFile() || statNlinkBigInt(fdStat) === 0n) {
           failLost("Source file was unlinked during live tailing");
           return;
         }
-        if (fdStat.ino !== this.pinnedIno || fdStat.dev !== this.pinnedDev) {
+        if (statInoBigInt(fdStat) !== this.pinnedIno || statDevBigInt(fdStat) !== this.pinnedDev) {
           failLost("Source file descriptor identity mismatch during live tailing");
           return;
         }
 
-        let pathStat;
+        let pathStat: BigIntStats;
         try {
-          pathStat = lstatSync(this.filePath);
+          pathStat = fsLstat(this.filePath, { bigint: true });
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
             failLost("Source file disappeared during live tailing");
@@ -503,33 +585,34 @@ export class JsonlFileTailer {
           failLost("Source file became a symlink or non-file; stopped tailing");
           return;
         }
-        if (pathStat.ino !== this.pinnedIno || pathStat.dev !== this.pinnedDev) {
+        if (statInoBigInt(pathStat) !== this.pinnedIno || statDevBigInt(pathStat) !== this.pinnedDev) {
           failLost("Source file identity changed during live tailing; stopped for safety");
           return;
         }
 
+        const fdSize = statSizeNumber(fdStat);
         const expectedMinSize = Math.max(this.offset, this.observedSize);
-        if (fdStat.size < expectedMinSize) {
+        if (fdSize < expectedMinSize) {
           if (this.failOnShrink) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
           }
           this.offset = 0;
-          this.observedSize = fdStat.size;
+          this.observedSize = fdSize;
           this.pendingChunks = [];
           this.pendingBytes = 0;
           this.prefixHash = createHash("sha256");
           this.prefixHashedBytes = 0;
-        } else if (fdStat.size > this.observedSize) {
-          this.observedSize = fdStat.size;
+        } else if (fdSize > this.observedSize) {
+          this.observedSize = fdSize;
         }
         if (
           this.pendingFingerprintCheck &&
           this.observedFingerprint !== undefined &&
-          fdStat.size === this.offset
+          fdSize === this.offset
         ) {
           try {
-            this.verifyObservedFingerprintOnFd(this.fd!, fdStat.size, this.offset);
+            this.verifyObservedFingerprintOnFd(this.fd!, fdSize, this.offset);
           } catch (err) {
             if (err instanceof SourceLostError) {
               failLost(err.message);
@@ -539,16 +622,16 @@ export class JsonlFileTailer {
           }
           this.pendingFingerprintCheck = false;
         }
-        if (fdStat.size === this.offset) {
+        if (fdSize === this.offset) {
           return;
         }
 
-        const bytesToRead = fdStat.size - this.offset;
+        const bytesToRead = fdSize - this.offset;
         const buffer = Buffer.alloc(bytesToRead);
-        const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, this.offset);
+        const bytesRead = fsRead(this.fd!, buffer, 0, bytesToRead, this.offset);
         if (bytesRead < bytesToRead && this.failOnShrink) {
-          const afterReadStat = fstatSync(this.fd!);
-          if (afterReadStat.size < Math.max(this.offset, this.observedSize)) {
+          const afterReadStat = fsFstat(this.fd!, { bigint: true });
+          if (statSizeNumber(afterReadStat) < Math.max(this.offset, this.observedSize)) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
           }
@@ -568,7 +651,7 @@ export class JsonlFileTailer {
             try {
               this.verifyObservedFingerprintOnFd(
                 this.fd!,
-                Math.max(fdStat.size, this.offset + bytesRead),
+                Math.max(fdSize, this.offset + bytesRead),
                 this.offset,
               );
             } catch (err) {
@@ -603,7 +686,7 @@ export class JsonlFileTailer {
               return;
             }
             const hash = createHash("sha256");
-            if (!feedFdRangeToHash(this.fd!, hash, fpStart, this.offset - fpStart)) {
+            if (!feedFdRangeToHash(this.fd!, hash, fpStart, this.offset - fpStart, fsRead)) {
               failLost("Source file shrunk or changed before live tailing started");
               return;
             }
@@ -729,7 +812,7 @@ export class JsonlFileTailer {
       const fd = this.fd;
       this.fd = undefined;
       try {
-        closeSync(fd);
+        (this.fsOps?.closeSync ?? closeSync)(fd);
       } catch {
         // ignore close error
       }

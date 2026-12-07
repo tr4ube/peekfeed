@@ -1,16 +1,33 @@
 import { createHash } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, type Stats,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  type BigIntStats,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { AntigravityTranscriptAdapter } from "./antigravity.ts";
+import { AntigravityTranscriptAdapter, type AntigravityFsOps } from "./antigravity.ts";
 import { ClaudeCodeAdapter } from "./claude.ts";
 import { CodexCliAdapter } from "./codex.ts";
 import type { DirectoryConsentStore } from "./consents.ts";
 import { canonicalizePath, isWithin } from "./drift-guard.ts";
+import {
+  statDevBigInt,
+  statInoBigInt,
+  statMtimeMsNumber,
+  statNlinkBigInt,
+  statSizeNumber,
+  toFsIdentityValue,
+  type FsIdentityValue,
+} from "./fs-identity.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
-import { SourceLostError } from "./jsonl-tailer.ts";
+import { normalizeFsPin, SourceLostError } from "./jsonl-tailer.ts";
 import type { SessionDescriptor } from "./types.ts";
 
 export type DiscoveredAgentKind = "claude" | "codex" | "antigravity" | "generic";
@@ -29,14 +46,14 @@ export interface DiscoveredSession {
   /** Canonical authorized root directory for opt-in sources such as Antigravity brainDir (never sent to guests). */
   authorizedRoot?: string;
   /** Device ID of `authorizedRoot` captured at discovery/selection time (never sent to guests). */
-  authorizedRootDev?: number;
+  authorizedRootDev?: FsIdentityValue;
   /** Inode ID of `authorizedRoot` captured at discovery/selection time (never sent to guests). */
-  authorizedRootIno?: number;
+  authorizedRootIno?: FsIdentityValue;
   resolvable?: boolean;
-  dev?: number;
-  ino?: number;
-  wsDev?: number;
-  wsIno?: number;
+  dev?: FsIdentityValue;
+  ino?: FsIdentityValue;
+  wsDev?: FsIdentityValue;
+  wsIno?: FsIdentityValue;
   sourceLocation: string;
 }
 
@@ -51,11 +68,18 @@ export interface DiscoverSessionsOptions {
    * When set, discovery fails closed with SourceLostError if `antigravityBrainDir` no longer
    * resolves to this exact real directory (path, dev, ino).
    */
-  antigravityBrainDirPin?: { path: string; dev: number; ino: number };
+  antigravityBrainDirPin?: { path: string; dev: FsIdentityValue; ino: FsIdentityValue };
   consentStore?: DirectoryConsentStore;
   genericDirs?: string[];
   includeDefaultAgentDirs?: boolean;
   limit?: number;
+  /**
+   * Test seam: invoked after Antigravity adapter enumeration returns pinned descriptors and before
+   * `discoverSessions()` reopens each descriptor for metadata inspection.
+   */
+  beforeAntigravityMetadataRead?: (descriptors: readonly SessionDescriptor[]) => void | Promise<void>;
+  /** Test seam: override synchronous filesystem calls during discovery. */
+  fsOps?: AntigravityFsOps;
 }
 
 export interface DiscoveryAnalysis {
@@ -71,28 +95,66 @@ const ANTIGRAVITY_METADATA_BYTES = 1024 * 1024;
 
 interface VerifiedPath {
   path: string;
-  stat: Stats;
+  stat: BigIntStats;
+}
+
+function resolveDiscoverRealpath(path: string, fsOps?: AntigravityFsOps): string {
+  if (fsOps?.realpathSync?.native) {
+    return fsOps.realpathSync.native(path);
+  }
+  if (fsOps?.realpathSync) {
+    return fsOps.realpathSync(path);
+  }
+  return realpathSync.native(path);
 }
 
 function withVerifiedSource<T>(
   path: string,
   useSource: (source: VerifiedPath, fd: number) => T,
   suppliedPath = path,
+  expectedPin?: { dev?: FsIdentityValue; ino?: FsIdentityValue },
+  fsOps?: AntigravityFsOps,
 ): T {
-  const stat = lstatSync(suppliedPath);
+  const expectedDev = normalizeFsPin(expectedPin?.dev, "Source file device pin");
+  const expectedIno = normalizeFsPin(expectedPin?.ino, "Source file inode pin");
+  const fsLstat = fsOps?.lstatSync ?? lstatSync;
+  const fsFstat = fsOps?.fstatSync ?? fstatSync;
+  const fsOpen = fsOps?.openSync ?? openSync;
+  const fsClose = fsOps?.closeSync ?? closeSync;
+
+  const stat = fsLstat(suppliedPath, { bigint: true });
   if (stat.isSymbolicLink()) throw new Error("Source path must not be a symlink");
   if (!stat.isFile()) throw new Error("Source path must be a regular file");
-  if (realpathSync.native(suppliedPath) !== path) throw new Error("Source path must not pass through a symlink");
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  const statDev = statDevBigInt(stat);
+  const statIno = statInoBigInt(stat);
+  if (expectedDev !== undefined && statDev !== expectedDev) {
+    throw new SourceLostError("Source file device does not match discovery pin");
+  }
+  if (expectedIno !== undefined && statIno !== expectedIno) {
+    throw new SourceLostError("Source file inode does not match discovery pin");
+  }
+  if (resolveDiscoverRealpath(suppliedPath, fsOps) !== path) {
+    throw new Error("Source path must not pass through a symlink");
+  }
+  const fd = fsOpen(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino ||
-        realpathSync.native(path) !== path) {
-      throw new Error("Source file changed during verification");
+    const opened = fsFstat(fd, { bigint: true });
+    const openedDev = statDevBigInt(opened);
+    const openedIno = statInoBigInt(opened);
+    if (
+      !opened.isFile() ||
+      statNlinkBigInt(opened) === 0n ||
+      openedDev !== statDev ||
+      openedIno !== statIno ||
+      (expectedDev !== undefined && openedDev !== expectedDev) ||
+      (expectedIno !== undefined && openedIno !== expectedIno) ||
+      resolveDiscoverRealpath(path, fsOps) !== path
+    ) {
+      throw new SourceLostError("Source file changed during verification");
     }
     return useSource({ path, stat: opened }, fd);
   } finally {
-    closeSync(fd);
+    fsClose(fd);
   }
 }
 
@@ -100,9 +162,10 @@ function metadataForFile(
   fd: number,
   size: number,
   agent: "claude" | "codex",
+  fsRead: typeof readSync = readSync,
 ): { cwd?: string; branch?: string } {
   const buffer = Buffer.alloc(METADATA_BYTES);
-  const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+  const bytesRead = fsRead(fd, buffer, 0, buffer.length, 0);
   const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
   if (bytesRead < size) lines.pop();
 
@@ -125,10 +188,10 @@ function metadataForFile(
   return { cwd, branch };
 }
 
-function canonicalDirectory(path: string): VerifiedPath | undefined {
+function canonicalDirectory(path: string, fsOps?: AntigravityFsOps): VerifiedPath | undefined {
   try {
-    const canonical = realpathSync.native(path);
-    const stat = lstatSync(canonical);
+    const canonical = resolveDiscoverRealpath(path, fsOps);
+    const stat = (fsOps?.lstatSync ?? lstatSync)(canonical, { bigint: true });
     if (stat.isDirectory()) return { path: canonical, stat };
   } catch {
     // Directories can disappear during discovery.
@@ -160,11 +223,12 @@ function metadataForAntigravity(
   fd: number,
   size: number,
   workspace: VerifiedPath | undefined,
+  fsRead: typeof readSync = readSync,
 ): { root?: VerifiedPath; allPathsInWorkspace: boolean } {
   const length = Math.min(size, ANTIGRAVITY_METADATA_BYTES);
   const start = size - length;
   const buffer = Buffer.alloc(length);
-  const bytesRead = readSync(fd, buffer, 0, length, start);
+  const bytesRead = fsRead(fd, buffer, 0, length, start);
   const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
   // At a nonzero offset, the first line might be a fragment.
   if (start > 0) lines.shift();
@@ -230,15 +294,23 @@ function describeSession(
   workspace?: VerifiedPath,
   branch?: string,
   workspaceHint = workspace ? basename(workspace.path) : undefined,
-  authorizedRoot?: { path: string; dev: number; ino: number },
+  authorizedRoot?: { path: string; dev: FsIdentityValue; ino: FsIdentityValue },
 ): DiscoveredSession {
   const id = createHash("sha256").update(`${agent}:${source.path}`).digest("hex").slice(0, 32);
+  const normalizedAuthDev =
+    authorizedRoot !== undefined
+      ? toFsIdentityValue(normalizeFsPin(authorizedRoot.dev, "Authorized root device pin")!)
+      : undefined;
+  const normalizedAuthIno =
+    authorizedRoot !== undefined
+      ? toFsIdentityValue(normalizeFsPin(authorizedRoot.ino, "Authorized root inode pin")!)
+      : undefined;
   return {
     id,
     agent,
     sessionId: descriptor.sessionId,
     title: descriptor.title ?? descriptor.sessionId,
-    updatedAt: source.stat.mtimeMs,
+    updatedAt: statMtimeMsNumber(source.stat),
     matchesWorkspace,
     branch,
     workspaceHint,
@@ -246,20 +318,23 @@ function describeSession(
     ...(authorizedRoot !== undefined
       ? {
           authorizedRoot: authorizedRoot.path,
-          authorizedRootDev: authorizedRoot.dev,
-          authorizedRootIno: authorizedRoot.ino,
+          authorizedRootDev: normalizedAuthDev,
+          authorizedRootIno: normalizedAuthIno,
         }
       : {}),
     sourceLocation: source.path,
     resolvable: workspace !== undefined,
-    dev: source.stat.dev,
-    ino: source.stat.ino,
-    wsDev: workspace?.stat.dev,
-    wsIno: workspace?.stat.ino,
+    dev: toFsIdentityValue(statDevBigInt(source.stat)),
+    ino: toFsIdentityValue(statInoBigInt(source.stat)),
+    wsDev: workspace ? toFsIdentityValue(statDevBigInt(workspace.stat)) : undefined,
+    wsIno: workspace ? toFsIdentityValue(statInoBigInt(workspace.stat)) : undefined,
   };
 }
 
 export async function discoverSessions(options: DiscoverSessionsOptions = {}): Promise<DiscoveredSession[]> {
+  const fsOps = options.fsOps;
+  const fsLstat = fsOps?.lstatSync ?? lstatSync;
+  const fsRead = fsOps?.readSync ?? readSync;
   const workspaceDir = resolve(options.workspaceDir ?? process.cwd());
   const workspaceStreamDir = join(workspaceDir, ".peekfeed");
   const realWorkspace = canonicalDirectory(workspaceDir);
@@ -276,22 +351,28 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
   };
 
   const discoverAgent = async (agent: "claude" | "codex", dir: string | undefined) => {
-    const root = dir === undefined ? undefined : canonicalDirectory(dir);
+    const root = dir === undefined ? undefined : canonicalDirectory(dir, fsOps);
     if (!root) return;
     const adapter = agent === "claude"
-      ? new ClaudeCodeAdapter({ projectsDir: root.path })
-      : new CodexCliAdapter({ sessionsDir: root.path });
+      ? new ClaudeCodeAdapter({ projectsDir: root.path, fsOps })
+      : new CodexCliAdapter({ sessionsDir: root.path, fsOps });
 
     for (const descriptor of await adapter.discoverSessions()) {
       if (!isWithin(root.path, descriptor.sourceLocation)) continue;
       try {
-        add(withVerifiedSource(descriptor.sourceLocation, (source, fd) => {
-          const { cwd, branch } = metadataForFile(fd, source.stat.size, agent);
-          const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
-          const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
-          const workspaceHint = realCwd ? basename(realCwd.path) : cwd ? basename(cwd) : undefined;
-          return describeSession(descriptor, agent, source, matchesWorkspace, realCwd, branch, workspaceHint);
-        }));
+        add(withVerifiedSource(
+          descriptor.sourceLocation,
+          (source, fd) => {
+            const { cwd, branch } = metadataForFile(fd, statSizeNumber(source.stat), agent, fsRead);
+            const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
+            const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
+            const workspaceHint = realCwd ? basename(realCwd.path) : cwd ? basename(cwd) : undefined;
+            return describeSession(descriptor, agent, source, matchesWorkspace, realCwd, branch, workspaceHint);
+          },
+          descriptor.sourceLocation,
+          { dev: descriptor.pinnedDev, ino: descriptor.pinnedIno },
+          fsOps,
+        ));
       } catch {
         // Ignore unsafe or unreadable sources.
       }
@@ -305,9 +386,11 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
         : undefined;
     let root: VerifiedPath | undefined;
     if (pin !== undefined) {
-      let dirStat: Stats;
+      const expectedPinDev = normalizeFsPin(pin.dev, "Antigravity brainDir device pin")!;
+      const expectedPinIno = normalizeFsPin(pin.ino, "Antigravity brainDir inode pin")!;
+      let dirStat: BigIntStats;
       try {
-        dirStat = lstatSync(dir);
+        dirStat = fsLstat(dir, { bigint: true });
       } catch {
         throw new SourceLostError("Antigravity brainDir disappeared during discovery");
       }
@@ -317,52 +400,75 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
         );
       }
       let canonical: string;
-      let canonicalStat: Stats;
+      let canonicalStat: BigIntStats;
       try {
-        canonical = realpathSync.native(dir);
-        canonicalStat = lstatSync(canonical);
+        canonical = resolveDiscoverRealpath(dir, fsOps);
+        canonicalStat = fsLstat(canonical, { bigint: true });
       } catch {
         throw new SourceLostError("Antigravity brainDir disappeared during discovery");
       }
+      const dirDev = statDevBigInt(dirStat);
+      const dirIno = statInoBigInt(dirStat);
+      const canonicalDev = statDevBigInt(canonicalStat);
+      const canonicalIno = statInoBigInt(canonicalStat);
       if (
         !canonicalStat.isDirectory() ||
-        canonicalStat.dev !== dirStat.dev ||
-        canonicalStat.ino !== dirStat.ino ||
+        canonicalDev !== dirDev ||
+        canonicalIno !== dirIno ||
         canonical !== pin.path ||
-        canonicalStat.dev !== pin.dev ||
-        canonicalStat.ino !== pin.ino
+        canonicalDev !== expectedPinDev ||
+        canonicalIno !== expectedPinIno
       ) {
         throw new SourceLostError("Antigravity brainDir changed during discovery");
       }
       root = { path: canonical, stat: canonicalStat };
     } else {
-      root = canonicalDirectory(dir);
+      root = canonicalDirectory(dir, fsOps);
     }
     if (!root || (options.consentStore && !options.consentStore.hasValidConsent("antigravity", dir))) return;
+    const rootDev = statDevBigInt(root.stat);
+    const rootIno = statInoBigInt(root.stat);
     const adapter = new AntigravityTranscriptAdapter({
       brainDir: root.path,
       pinnedBrainDir: root.path,
-      pinnedBrainDirDev: root.stat.dev,
-      pinnedBrainDirIno: root.stat.ino,
+      pinnedBrainDirDev: rootDev,
+      pinnedBrainDirIno: rootIno,
+      fsOps,
     });
-    for (const descriptor of await adapter.discoverSessions()) {
+    const descriptors = await adapter.discoverSessions();
+    if (options.beforeAntigravityMetadataRead) {
+      await options.beforeAntigravityMetadataRead(descriptors);
+    }
+    for (const descriptor of descriptors) {
       if (!isWithin(root.path, descriptor.sourceLocation)) continue;
+      if (descriptor.pinnedDev === undefined || descriptor.pinnedIno === undefined) continue;
       if (options.consentStore && !options.consentStore.hasValidConsent("antigravity", root.path)) return;
       try {
-        add(withVerifiedSource(descriptor.sourceLocation, (source, fd) => {
-          const { root: project, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, realWorkspace);
-          const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
-          return describeSession(
-            descriptor,
-            "antigravity",
-            source,
-            matchesWorkspace,
-            project,
-            undefined,
-            undefined,
-            { path: root.path, dev: root.stat.dev, ino: root.stat.ino },
-          );
-        }));
+        add(withVerifiedSource(
+          descriptor.sourceLocation,
+          (source, fd) => {
+            const { root: project, allPathsInWorkspace } = metadataForAntigravity(
+              fd,
+              statSizeNumber(source.stat),
+              realWorkspace,
+              fsRead,
+            );
+            const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
+            return describeSession(
+              descriptor,
+              "antigravity",
+              source,
+              matchesWorkspace,
+              project,
+              undefined,
+              undefined,
+              { path: root.path, dev: rootDev, ino: rootIno },
+            );
+          },
+          descriptor.sourceLocation,
+          { dev: descriptor.pinnedDev, ino: descriptor.pinnedIno },
+          fsOps,
+        ));
       } catch {
         // Ignore unsafe or unreadable sources.
       }
@@ -455,7 +561,7 @@ export async function resolveExplicitSourcePath(
   }
   return withVerifiedSource(path, (source, fd) => {
     if (consent) {
-      const { root, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, workspace);
+      const { root, allPathsInWorkspace } = metadataForAntigravity(fd, statSizeNumber(source.stat), workspace);
       if (!matchesAntigravityWorkspace(workspace, root, allPathsInWorkspace)) {
         throw new Error("Cannot verify Antigravity source belongs to this workspace");
       }

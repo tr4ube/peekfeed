@@ -1,18 +1,39 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync,
-  type Stats,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  type BigIntStats,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RawAgentEvent, RawSubagentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import {
+  statDevBigInt,
+  statInoBigInt,
+  statMtimeMsNumber,
+  statSizeNumber,
+  toFsIdentityValue,
+  type FsIdentityValue,
+} from "./fs-identity.ts";
+import {
   computeHistoryObservedFingerprint,
   JsonlFileTailer,
+  normalizeFsPin,
   SourceLostError,
   type ObservedByteFingerprint,
+  type PinnedFsOps,
 } from "./jsonl-tailer.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
+
+export interface AntigravityFsOps extends PinnedFsOps {
+  realpathSync?: ((path: string) => string) & { native?: (path: string) => string };
+}
 
 export interface AntigravityAdapterOptions {
   /** Opt-in directory of conversation folders and/or direct JSONL transcript files. */
@@ -23,9 +44,9 @@ export interface AntigravityAdapterOptions {
    */
   pinnedBrainDir?: string;
   /** Pinned device ID of `brainDir` captured at discovery/selection time. */
-  pinnedBrainDirDev?: number;
+  pinnedBrainDirDev?: FsIdentityValue;
   /** Pinned inode ID of `brainDir` captured at discovery/selection time. */
-  pinnedBrainDirIno?: number;
+  pinnedBrainDirIno?: FsIdentityValue;
   pollIntervalMs?: number;
   /**
    * Test seam: invoked after pre-watch identity checks pass and right before `new JsonlFileTailer`
@@ -38,6 +59,8 @@ export interface AntigravityAdapterOptions {
    * records in that startup window.
    */
   beforeTailerDrain?: () => void;
+  /** Test seam: override synchronous filesystem calls. */
+  fsOps?: AntigravityFsOps;
 }
 
 // Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
@@ -268,26 +291,42 @@ function isWithin(root: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function sameFile(actual: Stats, expected: Stats): boolean {
-  return actual.isFile() && actual.dev === expected.dev && actual.ino === expected.ino;
+function resolveRealpath(path: string, fsOps?: AntigravityFsOps): string {
+  if (fsOps?.realpathSync?.native) {
+    return fsOps.realpathSync.native(path);
+  }
+  if (fsOps?.realpathSync) {
+    return fsOps.realpathSync(path);
+  }
+  return realpathSync.native(path);
+}
+
+function sameFile(actual: BigIntStats, expected: BigIntStats): boolean {
+  return (
+    actual.isFile() &&
+    statDevBigInt(actual) === statDevBigInt(expected) &&
+    statInoBigInt(actual) === statInoBigInt(expected)
+  );
 }
 
 function assertPinnedIdentity(
-  stat: Stats,
+  stat: BigIntStats,
   session: Pick<SessionDescriptor, "pinnedDev" | "pinnedIno">,
 ): void {
-  if (session.pinnedDev !== undefined && stat.dev !== session.pinnedDev) {
+  const expectedDev = normalizeFsPin(session.pinnedDev, "Antigravity transcript device pin");
+  const expectedIno = normalizeFsPin(session.pinnedIno, "Antigravity transcript inode pin");
+  if (expectedDev !== undefined && statDevBigInt(stat) !== expectedDev) {
     throw new SourceLostError("Antigravity transcript device does not match pin");
   }
-  if (session.pinnedIno !== undefined && stat.ino !== session.pinnedIno) {
+  if (expectedIno !== undefined && statInoBigInt(stat) !== expectedIno) {
     throw new SourceLostError("Antigravity transcript inode does not match pin");
   }
 }
 
 interface AntigravityHistoryHandoff {
   path: string;
-  dev: number;
-  ino: number;
+  dev: bigint;
+  ino: bigint;
   offset: number;
   observedByteLength: number;
   observedFingerprint?: ObservedByteFingerprint;
@@ -296,14 +335,19 @@ interface AntigravityHistoryHandoff {
   requestedStartOffset?: number;
 }
 
-function checkedSource(filePath: string, root?: string): { path: string; stat: Stats } {
-  const stat = lstatSync(filePath);
+function checkedSource(
+  filePath: string,
+  root?: string,
+  fsOps?: AntigravityFsOps,
+): { path: string; stat: BigIntStats } {
+  const fsLstat = fsOps?.lstatSync ?? lstatSync;
+  const stat = fsLstat(filePath, { bigint: true });
   if (!stat.isFile()) throw new Error("Antigravity transcript must be a regular file");
-  const path = realpathSync.native(filePath);
+  const path = resolveRealpath(filePath, fsOps);
   if (root !== undefined && !isWithin(root, path)) {
     throw new Error("Antigravity transcript is outside brainDir");
   }
-  if (!sameFile(lstatSync(path), stat)) {
+  if (!sameFile(fsLstat(path, { bigint: true }), stat)) {
     throw new Error("Antigravity transcript changed during path validation");
   }
   return { path, stat };
@@ -313,7 +357,7 @@ function describeFile(
   filePath: string,
   title?: string,
   updatedAt?: number,
-  pin?: { dev: number; ino: number },
+  pin?: { dev: bigint; ino: bigint },
 ): SessionDescriptor {
   const logDir = dirname(filePath);
   const generatedDir = dirname(logDir);
@@ -326,7 +370,9 @@ function describeFile(
     title: title ?? `Antigravity (${sessionId})`,
     sourceLocation: filePath,
     updatedAt,
-    ...(pin !== undefined ? { pinnedDev: pin.dev, pinnedIno: pin.ino } : {}),
+    ...(pin !== undefined
+      ? { pinnedDev: toFsIdentityValue(pin.dev), pinnedIno: toFsIdentityValue(pin.ino) }
+      : {}),
   };
 }
 
@@ -334,17 +380,18 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly brainDir?: string;
   private readonly pinnedBrainDir?: string;
-  private readonly pinnedBrainDirDev?: number;
-  private readonly pinnedBrainDirIno?: number;
+  private readonly pinnedBrainDirDev?: bigint;
+  private readonly pinnedBrainDirIno?: bigint;
   private readonly pollIntervalMs: number;
   private readonly beforeTailerStart?: () => void;
   private readonly beforeTailerDrain?: () => void;
+  private readonly fsOps?: AntigravityFsOps;
   private readonly historyPins = new WeakMap<
     SessionDescriptor,
     {
       path: string;
-      dev: number;
-      ino: number;
+      dev: bigint;
+      ino: bigint;
       observedByteLength: number;
       observedFingerprint?: ObservedByteFingerprint;
     }
@@ -352,20 +399,32 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, AntigravityHistoryHandoff>();
 
   constructor(options: AntigravityAdapterOptions = {}) {
+    this.fsOps = options.fsOps;
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
     let pinnedBrainDir = options.pinnedBrainDir ? resolve(options.pinnedBrainDir) : undefined;
-    let pinnedBrainDirDev = options.pinnedBrainDirDev;
-    let pinnedBrainDirIno = options.pinnedBrainDirIno;
+    let pinnedBrainDirDev = normalizeFsPin(
+      options.pinnedBrainDirDev,
+      "Antigravity brainDir device pin",
+    );
+    let pinnedBrainDirIno = normalizeFsPin(
+      options.pinnedBrainDirIno,
+      "Antigravity brainDir inode pin",
+    );
+    const fsLstat = this.fsOps?.lstatSync ?? lstatSync;
     if (this.brainDir !== undefined && pinnedBrainDir === undefined) {
       try {
-        const stat = lstatSync(this.brainDir);
+        const stat = fsLstat(this.brainDir, { bigint: true });
         if (stat.isDirectory()) {
-          const canonical = realpathSync.native(this.brainDir);
-          const canonicalStat = lstatSync(canonical);
-          if (canonicalStat.isDirectory() && canonicalStat.dev === stat.dev && canonicalStat.ino === stat.ino) {
+          const canonical = resolveRealpath(this.brainDir, this.fsOps);
+          const canonicalStat = fsLstat(canonical, { bigint: true });
+          const statDev = statDevBigInt(stat);
+          const statIno = statInoBigInt(stat);
+          const canonicalDev = statDevBigInt(canonicalStat);
+          const canonicalIno = statInoBigInt(canonicalStat);
+          if (canonicalStat.isDirectory() && canonicalDev === statDev && canonicalIno === statIno) {
             pinnedBrainDir = canonical;
-            pinnedBrainDirDev ??= canonicalStat.dev;
-            pinnedBrainDirIno ??= canonicalStat.ino;
+            pinnedBrainDirDev ??= canonicalDev;
+            pinnedBrainDirIno ??= canonicalIno;
           }
         }
       } catch {
@@ -383,20 +442,21 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
     let updatedAt: number | undefined;
     try {
-      const stat = lstatSync(filePath);
-      if (stat.isFile()) updatedAt = stat.mtimeMs;
+      const stat = lstatSync(filePath, { bigint: true });
+      if (stat.isFile()) updatedAt = statMtimeMsNumber(stat);
     } catch {
       // A descriptor can be created before its source exists.
     }
     return describeFile(filePath, title, updatedAt);
   }
 
-  private canonicalBrainDir(): { path: string; stat: Stats } | undefined {
+  private canonicalBrainDir(): { path: string; stat: BigIntStats } | undefined {
     const configuredDir = this.brainDir ?? this.pinnedBrainDir;
     if (configuredDir === undefined) return undefined;
-    let stat: Stats;
+    const fsLstat = this.fsOps?.lstatSync ?? lstatSync;
+    let stat: BigIntStats;
     try {
-      stat = lstatSync(configuredDir);
+      stat = fsLstat(configuredDir, { bigint: true });
     } catch (err) {
       if (this.pinnedBrainDir !== undefined && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
         throw new SourceLostError("Antigravity brainDir disappeared");
@@ -409,25 +469,29 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       }
       throw new Error("Antigravity brainDir must be a directory");
     }
-    const resolvedPath = realpathSync.native(configuredDir);
-    const canonicalStat = lstatSync(resolvedPath);
-    if (!canonicalStat.isDirectory() || canonicalStat.dev !== stat.dev || canonicalStat.ino !== stat.ino) {
+    const resolvedPath = resolveRealpath(configuredDir, this.fsOps);
+    const canonicalStat = fsLstat(resolvedPath, { bigint: true });
+    const statDev = statDevBigInt(stat);
+    const statIno = statInoBigInt(stat);
+    const canonicalDev = statDevBigInt(canonicalStat);
+    const canonicalIno = statInoBigInt(canonicalStat);
+    if (!canonicalStat.isDirectory() || canonicalDev !== statDev || canonicalIno !== statIno) {
       throw new SourceLostError("Antigravity brainDir changed during path validation");
     }
     if (this.pinnedBrainDir !== undefined && resolvedPath !== this.pinnedBrainDir) {
       throw new SourceLostError("Antigravity brainDir canonical path does not match authorized root");
     }
-    if (this.pinnedBrainDirDev !== undefined && canonicalStat.dev !== this.pinnedBrainDirDev) {
+    if (this.pinnedBrainDirDev !== undefined && canonicalDev !== this.pinnedBrainDirDev) {
       throw new SourceLostError("Antigravity brainDir device does not match authorized root");
     }
-    if (this.pinnedBrainDirIno !== undefined && canonicalStat.ino !== this.pinnedBrainDirIno) {
+    if (this.pinnedBrainDirIno !== undefined && canonicalIno !== this.pinnedBrainDirIno) {
       throw new SourceLostError("Antigravity brainDir inode does not match authorized root");
     }
     return { path: resolvedPath, stat: canonicalStat };
   }
 
   private assertBrainRootUnchanged(
-    expected: { path: string; stat: Stats } | undefined,
+    expected: { path: string; stat: BigIntStats } | undefined,
     context: string,
   ): void {
     if (expected === undefined) return;
@@ -435,8 +499,8 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     if (
       !current ||
       current.path !== expected.path ||
-      current.stat.dev !== expected.stat.dev ||
-      current.stat.ino !== expected.stat.ino
+      statDevBigInt(current.stat) !== statDevBigInt(expected.stat) ||
+      statInoBigInt(current.stat) !== statInoBigInt(expected.stat)
     ) {
       throw new SourceLostError(`Antigravity brainDir changed ${context}`);
     }
@@ -444,6 +508,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
   async discoverSessions(): Promise<SessionDescriptor[]> {
     const sessions: SessionDescriptor[] = [];
+    const fsLstat = this.fsOps?.lstatSync ?? lstatSync;
     try {
       const brainRoot = this.canonicalBrainDir();
       if (brainRoot === undefined) return [];
@@ -454,15 +519,23 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           if (entry.isDirectory()) {
             const generated = join(filePath, ".system_generated");
             const logs = join(generated, "logs");
-            if (!lstatSync(generated).isDirectory() || !lstatSync(logs).isDirectory()) continue;
+            if (
+              !fsLstat(generated, { bigint: true }).isDirectory() ||
+              !fsLstat(logs, { bigint: true }).isDirectory()
+            ) {
+              continue;
+            }
             filePath = join(logs, "transcript.jsonl");
           } else if (!entry.isFile() || !entry.name.endsWith(".jsonl")) {
             continue;
           }
-          const { path, stat } = checkedSource(filePath, root);
+          const { path, stat } = checkedSource(filePath, root, this.fsOps);
           this.assertBrainRootUnchanged(brainRoot, "during discovery");
           sessions.push(
-            describeFile(path, undefined, stat.mtimeMs, { dev: stat.dev, ino: stat.ino }),
+            describeFile(path, undefined, statMtimeMsNumber(stat), {
+              dev: statDevBigInt(stat),
+              ino: statInoBigInt(stat),
+            }),
           );
         } catch {
           // Skip incomplete, inaccessible, or unsafe transcript paths.
@@ -476,19 +549,23 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     const brainRoot = this.canonicalBrainDir();
-    const { path, stat } = checkedSource(session.sourceLocation, brainRoot?.path);
+    const { path, stat } = checkedSource(session.sourceLocation, brainRoot?.path, this.fsOps);
     assertPinnedIdentity(stat, session);
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    const fsOpen = this.fsOps?.openSync ?? openSync;
+    const fsFstat = this.fsOps?.fstatSync ?? fstatSync;
+    const fsReadFile = this.fsOps?.readFileSync ?? readFileSync;
+    const fsClose = this.fsOps?.closeSync ?? closeSync;
+    const fd = fsOpen(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     let raw: Buffer;
-    let fdStat: Stats;
+    let fdStat: BigIntStats;
     try {
-      fdStat = fstatSync(fd);
+      fdStat = fsFstat(fd, { bigint: true });
       if (!sameFile(fdStat, stat)) throw new Error("Antigravity transcript changed before history read");
       assertPinnedIdentity(fdStat, session);
       this.assertBrainRootUnchanged(brainRoot, "before history read");
-      raw = readFileSync(fd);
+      raw = fsReadFile(fd);
     } finally {
-      closeSync(fd);
+      fsClose(fd);
     }
 
     const parser = new AntigravitySessionParser();
@@ -526,19 +603,21 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       }
     }
 
-    const observedByteLength = Math.max(fdStat.size, raw.length);
+    const observedByteLength = Math.max(statSizeNumber(fdStat), raw.length);
     const observedFingerprint = computeHistoryObservedFingerprint(raw, handoffOffset);
+    const fdDev = statDevBigInt(fdStat);
+    const fdIno = statInoBigInt(fdStat);
     this.historyPins.set(session, {
       path,
-      dev: fdStat.dev,
-      ino: fdStat.ino,
+      dev: fdDev,
+      ino: fdIno,
       observedByteLength,
       observedFingerprint,
     });
     this.historyHandoffs.set(session, {
       path,
-      dev: fdStat.dev,
-      ino: fdStat.ino,
+      dev: fdDev,
+      ino: fdIno,
       offset: handoffOffset,
       observedByteLength,
       observedFingerprint,
@@ -553,14 +632,25 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const requestedPinnedDev = normalizeFsPin(
+      session.pinnedDev,
+      "Antigravity transcript device pin",
+    );
+    const requestedPinnedIno = normalizeFsPin(
+      session.pinnedIno,
+      "Antigravity transcript inode pin",
+    );
     const candidate = this.historyHandoffs.get(session);
     const historyPin = this.historyPins.get(session);
     const cachedPin = candidate ?? historyPin;
     const brainRoot = this.canonicalBrainDir();
     const root = brainRoot?.path;
     const source = resolve(session.sourceLocation);
-    const { path, stat } = checkedSource(source, root);
+    const { path, stat } = checkedSource(source, root, this.fsOps);
     assertPinnedIdentity(stat, session);
+    const statDev = statDevBigInt(stat);
+    const statIno = statInoBigInt(stat);
+    const statSize = statSizeNumber(stat);
 
     let handoff: AntigravityHistoryHandoff | undefined;
     let callerRepinnedAway = false;
@@ -569,20 +659,20 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     let observedFingerprint: ObservedByteFingerprint | undefined;
     if (cachedPin) {
       const cachedPinMatchesFile =
-        cachedPin.path === path && stat.dev === cachedPin.dev && stat.ino === cachedPin.ino;
+        cachedPin.path === path && statDev === cachedPin.dev && statIno === cachedPin.ino;
       if (cachedPinMatchesFile) {
         const matchingHistoryPin =
           historyPin &&
           historyPin.path === path &&
-          historyPin.dev === stat.dev &&
-          historyPin.ino === stat.ino
+          historyPin.dev === statDev &&
+          historyPin.ino === statIno
             ? historyPin
             : undefined;
         observedByteLength = Math.max(
           cachedPin.observedByteLength,
           matchingHistoryPin?.observedByteLength ?? 0,
         );
-        if (stat.size < observedByteLength) {
+        if (statSize < observedByteLength) {
           throw new SourceLostError("Antigravity transcript shrunk after history read");
         }
         if (candidate && candidate.requestedStartOffset === session.startOffset) {
@@ -598,13 +688,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
             matchingHistoryPin?.observedFingerprint ?? cachedPin.observedFingerprint;
         }
       } else {
-        const devChanged = stat.dev !== cachedPin.dev;
-        const inoChanged = stat.ino !== cachedPin.ino;
+        const devChanged = statDev !== cachedPin.dev;
+        const inoChanged = statIno !== cachedPin.ino;
         const pathChanged = path !== cachedPin.path;
         const devRefreshed =
-          !devChanged || (session.pinnedDev !== undefined && session.pinnedDev === stat.dev);
+          !devChanged || (requestedPinnedDev !== undefined && requestedPinnedDev === statDev);
         const inoRefreshed =
-          !inoChanged || (session.pinnedIno !== undefined && session.pinnedIno === stat.ino);
+          !inoChanged || (requestedPinnedIno !== undefined && requestedPinnedIno === statIno);
         callerRepinnedAway =
           (devChanged || inoChanged) && !pathChanged && devRefreshed && inoRefreshed;
         if (!callerRepinnedAway) {
@@ -622,17 +712,18 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const pinnedDev =
       handoff !== undefined
         ? handoff.dev
-        : (session.pinnedDev ?? (callerRepinnedAway ? stat.dev : cachedPin?.dev) ?? stat.dev);
+        : (requestedPinnedDev ?? (callerRepinnedAway ? statDev : cachedPin?.dev) ?? statDev);
     const pinnedIno =
       handoff !== undefined
         ? handoff.ino
-        : (session.pinnedIno ?? (callerRepinnedAway ? stat.ino : cachedPin?.ino) ?? stat.ino);
+        : (requestedPinnedIno ?? (callerRepinnedAway ? statIno : cachedPin?.ino) ?? statIno);
     // Clone the handoff parser so a startup open/drain or initial-delivery failure never mutates
     // the preserved handoff sequence state before a caller retries watch().
     const parser = handoff ? handoff.parser.clone() : new AntigravitySessionParser();
+    const fsLstat = this.fsOps?.lstatSync ?? lstatSync;
     try {
       this.assertBrainRootUnchanged(brainRoot, "before live tailing");
-      if (!sameFile(lstatSync(path), stat)) {
+      if (!sameFile(fsLstat(path, { bigint: true }), stat)) {
         throw new SourceLostError("Antigravity transcript changed before live tailing");
       }
       this.beforeTailerStart?.();
@@ -652,10 +743,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       startOffset,
       observedByteLength,
       observedFingerprint,
+      fsOps: this.fsOps,
     });
     if (
       handoff !== undefined &&
-      (!tailer.isOpen || tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino)
+      (!tailer.isOpen ||
+        tailer.openedDevBigInt !== handoff.dev ||
+        tailer.openedInoBigInt !== handoff.ino)
     ) {
       tailer.stop();
       throw new SourceLostError("Antigravity transcript identity changed before checkpoint resumption");
@@ -688,7 +782,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         if (stopped) return;
         try {
           this.assertBrainRootUnchanged(brainRoot, "during live tailing");
-          const current = checkedSource(source, root);
+          const current = checkedSource(source, root, this.fsOps);
           if (current.path !== path || !sameFile(current.stat, stat)) {
             throw new SourceLostError("Antigravity transcript changed during live tailing");
           }
@@ -718,7 +812,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       stopped ||
       !tailer.isOpen ||
       (handoff !== undefined &&
-        (tailer.openedDev !== handoff.dev || tailer.openedIno !== handoff.ino))
+        (tailer.openedDevBigInt !== handoff.dev || tailer.openedInoBigInt !== handoff.ino))
     ) {
       stopped = true;
       stop();
@@ -727,7 +821,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
 
     try {
       this.assertBrainRootUnchanged(brainRoot, "during startup");
-      const current = checkedSource(source, root);
+      const current = checkedSource(source, root, this.fsOps);
       if (current.path !== path || !sameFile(current.stat, stat)) {
         throw new SourceLostError("Antigravity transcript changed during startup");
       }
@@ -742,9 +836,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       observedByteLength ?? 0,
       tailer.observedByteLength,
     );
-    const checkpointObservedFingerprint = tailer.getTrailingFingerprint() ?? observedFingerprint;
-    const checkpointDev = tailer.openedDev ?? pinnedDev;
-    const checkpointIno = tailer.openedIno ?? pinnedIno;
+    const needsHistoryPinUpdate = cachedPin !== undefined;
+    const needsCheckpointFingerprint = needsHistoryPinUpdate || initialEvents.length > 0;
+    const checkpointObservedFingerprint = needsCheckpointFingerprint
+      ? (tailer.getTrailingFingerprint() ?? observedFingerprint)
+      : observedFingerprint;
+    const checkpointDev = tailer.openedDevBigInt ?? pinnedDev;
+    const checkpointIno = tailer.openedInoBigInt ?? pinnedIno;
 
     const saveRetryCheckpoint = (fromIndex: number) => {
       this.historyHandoffs.set(session, {
