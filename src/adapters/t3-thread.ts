@@ -1158,6 +1158,7 @@ export interface T3DeltaCursor {
   unresolvedCeiling?: number;
   unresolvedPositions?: Set<number>;
   unresolvedItems?: Map<string, number>;
+  prunedThroughPosition?: number;
 }
 
 interface T3DeltaOptions {
@@ -1430,7 +1431,6 @@ function computeHydrationBaseFingerprint(
     .update(
       JSON.stringify([
         item.type,
-        item.position,
         effectiveThreadId ?? null,
         normalizeMetadataValue(item.createdAt),
         normalizeMetadataValue(item.updatedAt),
@@ -1449,7 +1449,6 @@ function computePreShareIdentityFingerprint(
     .update(
       JSON.stringify([
         item.type,
-        item.position,
         effectiveThreadId ?? null,
         normalizeMetadataValue(item.createdAt),
         normalizeMetadataValue(item.updatedAt),
@@ -1466,7 +1465,6 @@ function computePreShareBaseFingerprint(
     .update(
       JSON.stringify([
         item.type,
-        item.position,
         effectiveThreadId ?? null,
         normalizeMetadataValue(item.createdAt),
         normalizeMetadataValue(item.updatedAt),
@@ -1595,6 +1593,7 @@ interface UnresolvedOverflowState {
   unresolvedCeiling?: number;
   unresolvedPositions?: Set<number>;
   unresolvedItems?: Map<string, number>;
+  prunedThroughPosition?: number;
 }
 
 interface OverflowPollTracker {
@@ -1603,29 +1602,48 @@ interface OverflowPollTracker {
   remainingPositionCounts: Map<number, number>;
   newOverflowPositions: Set<number>;
   newOverflowItems: Map<string, number>;
+  newOverflowPositionCounts: Map<number, number>;
 }
 
-function addRemainingOverflowItem(
-  remainingItems: Map<string, number>,
-  remainingPositionCounts: Map<number, number>,
-  remainingPositions: Set<number>,
+function addTrackedOverflowItem(
+  items: Map<string, number>,
+  positionCounts: Map<number, number>,
+  positions: Set<number>,
   key: string,
   pos: number,
 ): void {
-  const prevPos = remainingItems.get(key);
+  const prevPos = items.get(key);
   if (prevPos !== undefined && prevPos !== pos) {
-    const prevCount = (remainingPositionCounts.get(prevPos) ?? 0) - 1;
+    const prevCount = (positionCounts.get(prevPos) ?? 0) - 1;
     if (prevCount <= 0) {
-      remainingPositionCounts.delete(prevPos);
-      remainingPositions.delete(prevPos);
+      positionCounts.delete(prevPos);
+      positions.delete(prevPos);
     } else {
-      remainingPositionCounts.set(prevPos, prevCount);
+      positionCounts.set(prevPos, prevCount);
     }
   }
   if (prevPos !== pos) {
-    remainingItems.set(key, pos);
-    remainingPositionCounts.set(pos, (remainingPositionCounts.get(pos) ?? 0) + 1);
-    remainingPositions.add(pos);
+    items.set(key, pos);
+    positionCounts.set(pos, (positionCounts.get(pos) ?? 0) + 1);
+    positions.add(pos);
+  }
+}
+
+function removeTrackedOverflowItem(
+  items: Map<string, number>,
+  positionCounts: Map<number, number>,
+  positions: Set<number>,
+  key: string,
+): void {
+  const prevPos = items.get(key);
+  if (prevPos === undefined) return;
+  items.delete(key);
+  const nextCount = (positionCounts.get(prevPos) ?? 0) - 1;
+  if (nextCount <= 0) {
+    positionCounts.delete(prevPos);
+    positions.delete(prevPos);
+  } else {
+    positionCounts.set(prevPos, nextCount);
   }
 }
 
@@ -1646,7 +1664,7 @@ function createOverflowPollTracker(
   const remainingPositionCounts = new Map<number, number>();
   if (prev?.unresolvedItems) {
     for (const [key, pos] of prev.unresolvedItems) {
-      addRemainingOverflowItem(remainingItems, remainingPositionCounts, remainingPositions, key, pos);
+      addTrackedOverflowItem(remainingItems, remainingPositionCounts, remainingPositions, key, pos);
     }
   }
   while (mutablePositions.size > MAX_TRACKED_ITEMS_PER_THREAD) {
@@ -1654,7 +1672,7 @@ function createOverflowPollTracker(
     if (oldest === undefined) break;
     const [key, pos] = oldest;
     mutablePositions.delete(key);
-    addRemainingOverflowItem(remainingItems, remainingPositionCounts, remainingPositions, key, pos);
+    addTrackedOverflowItem(remainingItems, remainingPositionCounts, remainingPositions, key, pos);
     if (
       remainingPositions.size > MAX_OVERFLOW_OBSERVED_POSITIONS ||
       remainingItems.size > MAX_OVERFLOW_OBSERVED_POSITIONS ||
@@ -1669,21 +1687,23 @@ function createOverflowPollTracker(
     remainingPositionCounts,
     newOverflowPositions: new Set<number>(),
     newOverflowItems: new Map<string, number>(),
+    newOverflowPositionCounts: new Map<number, number>(),
   };
 }
 
 function observeOverflowItem(tracker: OverflowPollTracker, key: string, pos: number): void {
-  const prevPos = tracker.remainingItems.get(key);
-  if (prevPos !== undefined) {
-    tracker.remainingItems.delete(key);
-    const nextCount = (tracker.remainingPositionCounts.get(prevPos) ?? 0) - 1;
-    if (nextCount <= 0) {
-      tracker.remainingPositionCounts.delete(prevPos);
-      tracker.remainingPositions.delete(prevPos);
-    } else {
-      tracker.remainingPositionCounts.set(prevPos, nextCount);
-    }
-  }
+  removeTrackedOverflowItem(
+    tracker.remainingItems,
+    tracker.remainingPositionCounts,
+    tracker.remainingPositions,
+    key,
+  );
+  removeTrackedOverflowItem(
+    tracker.newOverflowItems,
+    tracker.newOverflowPositionCounts,
+    tracker.newOverflowPositions,
+    key,
+  );
   // Support legacy cursors that only carried unresolvedPositions/unresolvedFloor without unresolvedItems.
   if (tracker.remainingPositions.has(pos) && !tracker.remainingPositionCounts.has(pos)) {
     tracker.remainingPositions.delete(pos);
@@ -1691,8 +1711,13 @@ function observeOverflowItem(tracker: OverflowPollTracker, key: string, pos: num
 }
 
 function recordOverflowItem(tracker: OverflowPollTracker, key: string, pos: number): void {
-  tracker.newOverflowItems.set(key, pos);
-  tracker.newOverflowPositions.add(pos);
+  addTrackedOverflowItem(
+    tracker.newOverflowItems,
+    tracker.newOverflowPositionCounts,
+    tracker.newOverflowPositions,
+    key,
+    pos,
+  );
   if (
     tracker.newOverflowPositions.size > MAX_OVERFLOW_OBSERVED_POSITIONS ||
     tracker.newOverflowItems.size > MAX_OVERFLOW_OBSERVED_POSITIONS
@@ -1834,9 +1859,9 @@ function pruneSettledCompletedItems(
   mutablePositions: ReadonlyMap<string, number>,
   unresolvedItems?: ReadonlyMap<string, number>,
   tracker?: OverflowPollTracker,
-): void {
+): number {
   if (completedItems.size <= MAX_REPLAY_WINDOW_REVISIONS) {
-    return;
+    return -1;
   }
   const excess = completedItems.size - MAX_REPLAY_WINDOW_REVISIONS;
   const prunable: Array<{ id: string; pos: number }> = [];
@@ -1854,9 +1879,15 @@ function pruneSettledCompletedItems(
     throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
   }
   prunable.sort((a, b) => a.pos - b.pos);
+  let maxPrunedPos = -1;
   for (let i = 0; i < excess; i += 1) {
-    completedItems.delete(prunable[i]!.id);
+    const { id, pos } = prunable[i]!;
+    completedItems.delete(id);
+    if (pos > maxPrunedPos) {
+      maxPrunedPos = pos;
+    }
   }
+  return maxPrunedPos;
 }
 
 function isTruncatedSnapshotOfCompleted(
@@ -2041,30 +2072,14 @@ function pruneSettledReplayEntries(
   suppressedPreShare?: Map<string, T3PreShareSuppression>,
   unresolvedItems?: ReadonlyMap<string, number>,
   tracker?: OverflowPollTracker,
-): void {
+): number {
   const isPinned = (id: string): boolean =>
     mutablePositions.has(id) ||
     (unresolvedItems?.has(id) ?? false) ||
     (tracker ? isTrackerOverflowKey(tracker, id) : false);
-  for (const id of baseline.keys()) {
-    if ((positions.get(id) ?? -1) <= settledThrough && !isPinned(id)) {
-      baseline.delete(id);
-      positions.delete(id);
-      hydrations?.delete(id);
-      hydratedFingerprints?.delete(id);
-      cappedHydrationFingerprints?.delete(id);
-      suppressedPreShare?.delete(id);
-    }
-  }
-  for (const id of positions.keys()) {
-    if ((positions.get(id) ?? -1) <= settledThrough && !isPinned(id)) {
-      positions.delete(id);
-      hydrations?.delete(id);
-      hydratedFingerprints?.delete(id);
-      cappedHydrationFingerprints?.delete(id);
-      suppressedPreShare?.delete(id);
-    }
-  }
+
+  // Release in-flight partial hydration buffers for settled items immediately; they hold raw
+  // text up to MAX_HYDRATION_TOTAL_BYTES and are never needed once an item is no longer mutable.
   if (hydrations) {
     for (const id of hydrations.keys()) {
       if ((positions.get(id) ?? -1) <= settledThrough && !isPinned(id)) {
@@ -2072,27 +2087,63 @@ function pruneSettledReplayEntries(
       }
     }
   }
+
+  // Retain settled revision, position, hydration fingerprint, and pre-share suppression metadata
+  // up to MAX_REPLAY_WINDOW_REVISIONS so settled or suppressed pre-share items that reappear at a
+  // higher position on a later poll are recognized as duplicates instead of re-emitted.
+  const upperBound =
+    baseline.size +
+    positions.size +
+    (hydratedFingerprints?.size ?? 0) +
+    (cappedHydrationFingerprints?.size ?? 0) +
+    (suppressedPreShare?.size ?? 0);
+  if (upperBound <= MAX_REPLAY_WINDOW_REVISIONS) {
+    return -1;
+  }
+
+  const allKeys = new Set<string>();
+  for (const id of baseline.keys()) allKeys.add(id);
+  for (const id of positions.keys()) allKeys.add(id);
   if (hydratedFingerprints) {
-    for (const id of hydratedFingerprints.keys()) {
-      if ((positions.get(id) ?? -1) <= settledThrough && !isPinned(id)) {
-        hydratedFingerprints.delete(id);
-      }
-    }
+    for (const id of hydratedFingerprints.keys()) allKeys.add(id);
   }
   if (cappedHydrationFingerprints) {
-    for (const id of cappedHydrationFingerprints.keys()) {
-      if ((positions.get(id) ?? -1) <= settledThrough && !isPinned(id)) {
-        cappedHydrationFingerprints.delete(id);
-      }
-    }
+    for (const id of cappedHydrationFingerprints.keys()) allKeys.add(id);
   }
   if (suppressedPreShare) {
-    for (const id of suppressedPreShare.keys()) {
-      if ((positions.get(id) ?? -1) <= settledThrough && !isPinned(id)) {
-        suppressedPreShare.delete(id);
-      }
+    for (const id of suppressedPreShare.keys()) allKeys.add(id);
+  }
+
+  if (allKeys.size <= MAX_REPLAY_WINDOW_REVISIONS) {
+    return -1;
+  }
+
+  const excess = allKeys.size - MAX_REPLAY_WINDOW_REVISIONS;
+  const prunable: Array<{ id: string; pos: number }> = [];
+  for (const id of allKeys) {
+    const pos = positions.get(id) ?? -1;
+    if (pos <= settledThrough && !isPinned(id)) {
+      prunable.push({ id, pos });
     }
   }
+  if (prunable.length < excess) {
+    throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);
+  }
+  prunable.sort((a, b) => a.pos - b.pos);
+  let maxPrunedPos = -1;
+  for (let i = 0; i < excess; i += 1) {
+    const { id, pos } = prunable[i]!;
+    baseline.delete(id);
+    positions.delete(id);
+    hydrations?.delete(id);
+    hydratedFingerprints?.delete(id);
+    cappedHydrationFingerprints?.delete(id);
+    suppressedPreShare?.delete(id);
+    if (pos > maxPrunedPos) {
+      maxPrunedPos = pos;
+    }
+  }
+  return maxPrunedPos;
 }
 
 function getTotalHydrationBytes(
@@ -2116,6 +2167,7 @@ export function reduceT3ThreadPage(
   const pageThreadId = nonEmptyString(options?.threadId ?? page.thread?.threadId ?? page.threadId);
   const runningTimestamps = new Map(cursor?.runningTimestamps);
   const completedItems = new Map(cursor?.completedItems);
+  let prunedThroughPosition = cursor?.prunedThroughPosition ?? -1;
   let staleSkipped = 0;
   let rawHighWaterMark = Math.max(cursor?.afterPosition ?? -1, page.nextPosition ?? -1);
   const filteredItems: T3ThreadItem[] = [];
@@ -2125,6 +2177,17 @@ export function reduceT3ThreadPage(
     if (!eff.valid) continue;
     const key = itemTrackingKey(eff.value, item.itemId);
     if (isStaleItemRevision(item, runningTimestamps.get(key), completedItems.get(key))) {
+      staleSkipped += 1;
+      continue;
+    }
+    if (
+      !(cursor?.baseline.has(key) ?? false) &&
+      !completedItems.has(key) &&
+      !runningTimestamps.has(key) &&
+      !(cursor?.mutablePositions?.has(key) ?? false) &&
+      !(cursor?.unresolvedItems?.has(key) ?? false) &&
+      item.position <= prunedThroughPosition
+    ) {
       staleSkipped += 1;
       continue;
     }
@@ -2201,17 +2264,23 @@ export function reduceT3ThreadPage(
     }
     prunable.sort((a, b) => a.pos - b.pos);
     for (let i = 0; i < excess; i += 1) {
-      const { id } = prunable[i]!;
+      const { id, pos } = prunable[i]!;
       baseline.delete(id);
       positions.delete(id);
+      if (pos > prunedThroughPosition) {
+        prunedThroughPosition = pos;
+      }
     }
   }
-  pruneSettledCompletedItems(
+  const prunedCompletedPos = pruneSettledCompletedItems(
     completedItems,
     nextAfterPosition,
     mutablePositions,
     overflow.unresolvedItems,
   );
+  if (prunedCompletedPos > prunedThroughPosition) {
+    prunedThroughPosition = prunedCompletedPos;
+  }
   return {
     ...delta,
     skipped: delta.skipped + staleSkipped,
@@ -2222,6 +2291,7 @@ export function reduceT3ThreadPage(
       ...(mutablePositions.size > 0 ? { mutablePositions } : {}),
       ...(runningTimestamps.size > 0 ? { runningTimestamps } : {}),
       ...(completedItems.size > 0 ? { completedItems } : {}),
+      ...(prunedThroughPosition >= 0 ? { prunedThroughPosition } : {}),
       ...overflow,
     },
   };
@@ -2847,6 +2917,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const cappedHydrationFingerprints = new Map(cursor?.cappedHydrationFingerprints);
     const suppressedPreShare = new Map(cursor?.suppressedPreShare);
     const overflowTracker = createOverflowPollTracker(mutablePositions, cursor);
+    let prunedThroughPosition = cursor?.prunedThroughPosition ?? -1;
     let afterPosition = cursor?.afterPosition ?? -1;
     let highWaterMark = afterPosition;
 
@@ -2878,6 +2949,19 @@ export class T3ThreadAdapter implements PublisherAdapter {
             completedItems.get(key),
             { requireNextTextOffset: true },
           )
+        ) {
+          continue;
+        }
+        if (
+          !baseline.has(key) &&
+          !completedItems.has(key) &&
+          !mutablePositions.has(key) &&
+          !hydrations.has(key) &&
+          !hydratedFingerprints.has(key) &&
+          !cappedHydrationFingerprints.has(key) &&
+          !suppressedPreShare.has(key) &&
+          !isTrackerOverflowKey(overflowTracker, key) &&
+          item.position <= prunedThroughPosition
         ) {
           continue;
         }
@@ -2961,6 +3045,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
             }
             positions.delete(key);
             positions.set(key, item.position);
+            const prevCompleted = completedItems.get(key);
+            if (prevCompleted && item.position > prevCompleted.position) {
+              completedItems.set(key, { ...prevCompleted, position: item.position });
+            }
             validRawItems.push(item);
             skipDeltaIndices.add(outIdx);
             items.push({ ...item, textTruncated: alreadyCapped, nextTextOffset: null });
@@ -3162,8 +3250,9 @@ export class T3ThreadAdapter implements PublisherAdapter {
           firstMutablePosition = Math.min(firstMutablePosition, pos);
         }
         const nextAfterPosition = Math.min(highWaterMark, firstMutablePosition - 1);
-        // Prune revisions, positions, and hydration progress only for entries strictly behind the cursor.
-        pruneSettledReplayEntries(
+        // Prune oldest settled entries only when tracked metadata exceeds MAX_REPLAY_WINDOW_REVISIONS,
+        // while releasing in-flight hydration buffers for settled items immediately.
+        const prunedReplayPos = pruneSettledReplayEntries(
           baseline,
           positions,
           mutablePositions,
@@ -3174,11 +3263,16 @@ export class T3ThreadAdapter implements PublisherAdapter {
           suppressedPreShare,
           overflow.unresolvedItems,
         );
-        pruneSettledCompletedItems(
+        const prunedCompletedPos = pruneSettledCompletedItems(
           completedItems,
           nextAfterPosition,
           mutablePositions,
           overflow.unresolvedItems,
+        );
+        prunedThroughPosition = Math.max(
+          prunedThroughPosition,
+          prunedReplayPos,
+          prunedCompletedPos,
         );
         // Never evict entries still inside the active replay window; fail closed instead of
         // risking silent re-emission of unchanged history on subsequent polls.
@@ -3197,6 +3291,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             ...(hydratedFingerprints.size > 0 ? { hydratedFingerprints } : {}),
             ...(cappedHydrationFingerprints.size > 0 ? { cappedHydrationFingerprints } : {}),
             ...(suppressedPreShare.size > 0 ? { suppressedPreShare } : {}),
+            ...(prunedThroughPosition >= 0 ? { prunedThroughPosition } : {}),
             ...overflow,
           },
           updates,
@@ -3210,11 +3305,14 @@ export class T3ThreadAdapter implements PublisherAdapter {
       if (
         baseline.size > MAX_REPLAY_WINDOW_REVISIONS ||
         positions.size > MAX_REPLAY_WINDOW_REVISIONS ||
-        completedItems.size > MAX_REPLAY_WINDOW_REVISIONS
+        completedItems.size > MAX_REPLAY_WINDOW_REVISIONS ||
+        hydratedFingerprints.size > MAX_REPLAY_WINDOW_REVISIONS ||
+        cappedHydrationFingerprints.size > MAX_REPLAY_WINDOW_REVISIONS ||
+        suppressedPreShare.size > MAX_REPLAY_WINDOW_REVISIONS
       ) {
         const currentFirstMutable = computeTrackerFirstMutable(mutablePositions, overflowTracker);
         const settledThrough = Math.min(afterPosition, currentFirstMutable - 1);
-        pruneSettledReplayEntries(
+        const prunedReplayPos = pruneSettledReplayEntries(
           baseline,
           positions,
           mutablePositions,
@@ -3226,12 +3324,17 @@ export class T3ThreadAdapter implements PublisherAdapter {
           undefined,
           overflowTracker,
         );
-        pruneSettledCompletedItems(
+        const prunedCompletedPos = pruneSettledCompletedItems(
           completedItems,
           settledThrough,
           mutablePositions,
           undefined,
           overflowTracker,
+        );
+        prunedThroughPosition = Math.max(
+          prunedThroughPosition,
+          prunedReplayPos,
+          prunedCompletedPos,
         );
         if (baseline.size > MAX_REPLAY_WINDOW_REVISIONS || positions.size > MAX_REPLAY_WINDOW_REVISIONS) {
           throw new Error(REPLAY_WINDOW_CAPACITY_ERROR);

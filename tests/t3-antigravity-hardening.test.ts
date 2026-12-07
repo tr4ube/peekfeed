@@ -12550,4 +12550,560 @@ describe("Antigravity transcript adapter hardening", () => {
     ]);
     expect(afterRejectValid.nextAfterPosition).toBe(0);
   });
+
+  test("Astra re-review 5 (P1): fresh watch() retains settled pre-share revision/suppression state when unchanged completed item reappears at a higher position", async () => {
+    const preTs = "2026-01-01T00:00:00.000Z";
+    const olderTs = "2025-12-31T00:00:00.000Z";
+    const postTs = "2026-01-03T00:00:00.000Z";
+
+    // 1. Exact Astra reproduction via fresh watch() without sinceTs:
+    //    Poll 1 returns completed message at position 0; Poll 2 returns the exact same itemId,
+    //    text, and updatedAt at position 1. Live callback must receive ZERO events.
+    const thread1 = { threadId: "synthetic-preshare-higher-pos" };
+    let poll1 = 0;
+    const afterPositions1: number[] = [];
+    const adapter1 = new T3ThreadAdapter({
+      threadId: thread1.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        poll1 += 1;
+        afterPositions1.push(req.afterPosition ?? -1);
+        if (poll1 === 1) {
+          return {
+            thread: thread1,
+            items: [
+              threadItem(0, {
+                itemId: "pre-msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-SECRET-TEXT",
+                updatedAt: preTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 0,
+          };
+        }
+        if (poll1 === 2) {
+          return {
+            thread: thread1,
+            items: [
+              threadItem(1, {
+                itemId: "pre-msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-SECRET-TEXT",
+                updatedAt: preTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          };
+        }
+        if (poll1 === 3) {
+          // Stale older completed revision and stale running replay at higher positions must also be suppressed.
+          return {
+            thread: thread1,
+            items: [
+              threadItem(2, {
+                itemId: "pre-msg-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-STALE-OLDER-DRAFT",
+                updatedAt: olderTs,
+              }),
+              threadItem(3, {
+                itemId: "pre-msg-0",
+                type: "assistant_message",
+                status: "running",
+                text: "SYNTHETIC-STALE-RUNNING-REPLAY",
+                updatedAt: preTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 3,
+          };
+        }
+        return { thread: thread1, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session1] = await adapter1.discoverSessions();
+    const live1: RawAgentEvent[] = [];
+    const errors1: Error[] = [];
+    const stop1 = await adapter1.watch(
+      session1!,
+      (ev) => live1.push(ev),
+      (err) => errors1.push(err),
+    );
+    try {
+      await until(() => poll1 >= 4, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errors1).toEqual([]);
+      expect(live1).toEqual([]);
+      expect(afterPositions1.slice(0, 4)).toEqual([-1, 0, 1, 3]);
+    } finally {
+      stop1();
+    }
+
+    // 2. Fresh watch() WITH sinceTs: unchanged pre-share completed item AND truncated pre-share
+    //    completed item expanding inline at higher positions emit ZERO events, while legitimate
+    //    post-share edits and new messages still emit cleanly.
+    const thread2 = { threadId: "synthetic-preshare-higher-pos-sincets" };
+    const sinceTs = Date.parse("2026-01-02T00:00:00.000Z");
+    let poll2 = 0;
+    const adapter2 = new T3ThreadAdapter({
+      threadId: thread2.threadId,
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: async () => {
+        poll2 += 1;
+        if (poll2 === 1) {
+          return {
+            thread: thread2,
+            items: [
+              threadItem(0, {
+                itemId: "pre-plain",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-PLAIN",
+                updatedAt: preTs,
+              }),
+              threadItem(1, {
+                itemId: "pre-trunc",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-TRUNC-PREFIX",
+                textTruncated: true,
+                nextTextOffset: null,
+                updatedAt: preTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          };
+        }
+        if (poll2 === 2) {
+          return {
+            thread: thread2,
+            items: [
+              threadItem(2, {
+                itemId: "pre-plain",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-SHARE-PLAIN",
+                updatedAt: preTs,
+              }),
+              threadItem(3, {
+                itemId: "pre-trunc",
+                type: "assistant_message",
+                status: "completed",
+                text: "SYNTHETIC-PRE-TRUNC-PREFIX and pre-share remainder",
+                textTruncated: false,
+                nextTextOffset: null,
+                updatedAt: preTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 3,
+          };
+        }
+        if (poll2 === 3) {
+          return {
+            thread: thread2,
+            items: [
+              threadItem(4, {
+                itemId: "pre-plain",
+                type: "assistant_message",
+                status: "completed",
+                text: "Legitimate post-share edit",
+                updatedAt: postTs,
+              }),
+              threadItem(5, {
+                itemId: "post-new",
+                type: "assistant_message",
+                status: "completed",
+                text: "Brand new post-share message",
+                updatedAt: postTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 5,
+          };
+        }
+        return { thread: thread2, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session2] = await adapter2.discoverSessions();
+    const live2: RawAgentEvent[] = [];
+    const errors2: Error[] = [];
+    const stop2 = await adapter2.watch(
+      session2!,
+      (ev) => live2.push(ev),
+      (err) => errors2.push(err),
+    );
+    try {
+      await until(() => poll2 >= 4 && live2.length >= 2, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errors2).toEqual([]);
+      expect(live2).toMatchObject([
+        { id: "pre-plain", text: "Legitimate post-share edit" },
+        { id: "post-new", text: "Brand new post-share message" },
+      ]);
+    } finally {
+      stop2();
+    }
+
+    // 3. Pull-mode readHistory() -> watch(), T3IngestState, and reduceT3ThreadPage all deduplicate
+    //    an unchanged completed item reappearing at a higher position.
+    const thread3 = { threadId: "synthetic-pull-higher-pos-dedup" };
+    let poll3 = 0;
+    const adapter3 = new T3ThreadAdapter({
+      threadId: thread3.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async () => {
+        poll3 += 1;
+        if (poll3 === 1) {
+          return {
+            thread: thread3,
+            items: [
+              threadItem(0, {
+                itemId: "hist-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "Completed history message",
+                updatedAt: preTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 0,
+          };
+        }
+        if (poll3 === 2) {
+          return {
+            thread: thread3,
+            items: [
+              threadItem(1, {
+                itemId: "hist-0",
+                type: "assistant_message",
+                status: "completed",
+                text: "Completed history message",
+                updatedAt: preTs,
+              }),
+              threadItem(2, {
+                itemId: "live-2",
+                type: "assistant_message",
+                status: "completed",
+                text: "Sentinel live message",
+                updatedAt: postTs,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: 2,
+          };
+        }
+        return { thread: thread3, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session3] = await adapter3.discoverSessions();
+    const hist3 = await adapter3.readHistory(session3!);
+    expect(hist3).toMatchObject([{ id: "hist-0", text: "Completed history message" }]);
+    const live3: RawAgentEvent[] = [];
+    const stop3 = await adapter3.watch(session3!, (ev) => live3.push(ev));
+    try {
+      await until(() => poll3 >= 3 && live3.some((ev) => ev.id === "live-2"), 2000);
+      expect(live3).toMatchObject([{ id: "live-2", text: "Sentinel live message" }]);
+    } finally {
+      stop3();
+    }
+
+    const ingest = new T3IngestState();
+    const ing1 = ingest.ingestPage(
+      {
+        thread: { threadId: "synthetic-ingest-higher-pos" },
+        items: [
+          threadItem(0, {
+            itemId: "ing-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "Settled ingest item",
+            updatedAt: preTs,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 0,
+      },
+      { threadId: "synthetic-ingest-higher-pos" },
+    );
+    expect(ing1.updates).toHaveLength(1);
+    const ing2 = ingest.ingestPage(
+      {
+        thread: { threadId: "synthetic-ingest-higher-pos" },
+        items: [
+          threadItem(1, {
+            itemId: "ing-0",
+            type: "assistant_message",
+            status: "completed",
+            text: "Settled ingest item",
+            updatedAt: preTs,
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: "synthetic-ingest-higher-pos" },
+    );
+    expect(ing2.updates).toEqual([]);
+    expect(ing2.skipped).toBe(1);
+    expect(ing2.nextAfterPosition).toBe(1);
+  });
+
+  test("Astra re-review 6 (P2): overflowed item completing on a later page of the same poll clears newOverflowItems and advances cursor to 10,001", async () => {
+    const totalRunning = MAX_TRACKED_ITEMS_PER_THREAD + 1; // 5,001 items
+    const jan3 = "2026-01-03T00:00:00.000Z";
+    const jan4 = "2026-01-04T00:00:00.000Z";
+
+    const page1Running: T3ThreadItem[] = Array.from({ length: totalRunning }, (_, pos) =>
+      threadItem(pos, {
+        itemId: `same-poll-overflow-${pos}`,
+        type: "assistant_message",
+        status: "running",
+        text: `Running #${pos}`,
+        updatedAt: jan3,
+      }),
+    );
+    const page2Completed: T3ThreadItem[] = Array.from({ length: totalRunning }, (_, idx) =>
+      threadItem(totalRunning + idx, {
+        itemId: `same-poll-overflow-${idx}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Completed #${idx}`,
+        updatedAt: jan4,
+      }),
+    );
+    const expectedFinalPosition = totalRunning * 2 - 1; // 5001 + 5000 = 10001
+    expect(expectedFinalPosition).toBe(10_001);
+
+    // 1. Pull-mode T3ThreadAdapter.readDelta (2 pages in one poll via readHistory -> watch):
+    //    Page 1 has 5,001 running items (pos 0..5000, hasMore: true);
+    //    Page 2 has all 5,001 completions at higher positions (pos 5001..10001, hasMore: false).
+    //    Returned cursor must advance to 10,001 with unresolvedItems empty, and subsequent watch()
+    //    poll must start from afterPosition = 10,001 without rereading settled history.
+    const pullThread = { threadId: "synthetic-same-poll-overflow-complete" };
+    const requestedAfterPositions: number[] = [];
+    let fetchCount = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: pullThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        fetchCount += 1;
+        const after = req.afterPosition ?? -1;
+        requestedAfterPositions.push(after);
+        if (fetchCount === 1) {
+          return {
+            thread: pullThread,
+            items: page1Running,
+            hasMore: true,
+            nextPosition: totalRunning - 1, // 5000
+          };
+        }
+        if (fetchCount === 2) {
+          return {
+            thread: pullThread,
+            items: page2Completed,
+            hasMore: false,
+            nextPosition: expectedFinalPosition, // 10001
+          };
+        }
+        if (fetchCount === 3) {
+          return {
+            thread: pullThread,
+            items: [
+              threadItem(expectedFinalPosition + 1, {
+                itemId: "after-overflow-clear",
+                type: "assistant_message",
+                status: "completed",
+                text: "New item after clean advance",
+                updatedAt: jan4,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: expectedFinalPosition + 1,
+          };
+        }
+        return { thread: pullThread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [session] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(totalRunning);
+    expect(history.at(-1)).toMatchObject({
+      id: `same-poll-overflow-${totalRunning - 1}`,
+      text: `Completed #${totalRunning - 1}`,
+    });
+
+    const historyCursor = (adapter as unknown as { historyCursor?: T3DeltaCursor }).historyCursor;
+    expect(historyCursor).toBeDefined();
+    expect(historyCursor!.afterPosition).toBe(expectedFinalPosition);
+    expect(historyCursor!.unresolvedItems).toBeUndefined();
+    expect(historyCursor!.unresolvedFloor).toBeUndefined();
+    expect(historyCursor!.unresolvedPositions).toBeUndefined();
+    expect(historyCursor!.mutablePositions?.size ?? 0).toBe(0);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => fetchCount >= 4 && live.some((ev) => ev.id === "after-overflow-clear"), 2000);
+      expect(errors).toEqual([]);
+      expect(requestedAfterPositions.slice(0, 4)).toEqual([
+        -1,
+        totalRunning - 1,
+        expectedFinalPosition,
+        expectedFinalPosition + 1,
+      ]);
+      expect(live).toMatchObject([
+        { id: "after-overflow-clear", text: "New item after clean advance" },
+      ]);
+    } finally {
+      stop();
+    }
+
+    // 2. Shared-position overflow in the same poll: two overflowed items share position 5000 on
+    //    page 1; page 2 completes only the first (plus items 0..4999) at higher positions. The
+    //    completed overflow item must be cleared while the still-unresolved sibling stays pinned
+    //    at position 5000 until it completes on the next poll.
+    const sharedThread = { threadId: "synthetic-shared-pos-overflow" };
+    const sharedPage1: T3ThreadItem[] = [
+      ...page1Running,
+      threadItem(totalRunning - 1, {
+        itemId: "same-poll-overflow-5000-sibling",
+        type: "assistant_message",
+        status: "running",
+        text: "Running sibling at 5000",
+        updatedAt: jan3,
+      }),
+    ];
+    let sharedFetches = 0;
+    const sharedAfterPositions: number[] = [];
+    const sharedAdapter = new T3ThreadAdapter({
+      threadId: sharedThread.threadId,
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        sharedFetches += 1;
+        sharedAfterPositions.push(req.afterPosition ?? -1);
+        if (sharedFetches === 1) {
+          return {
+            thread: sharedThread,
+            items: sharedPage1,
+            hasMore: true,
+            nextPosition: totalRunning - 1,
+          };
+        }
+        if (sharedFetches === 2) {
+          return {
+            thread: sharedThread,
+            items: page2Completed,
+            hasMore: false,
+            nextPosition: expectedFinalPosition,
+          };
+        }
+        if (sharedFetches === 3) {
+          return {
+            thread: sharedThread,
+            items: [
+              threadItem(expectedFinalPosition + 1, {
+                itemId: "same-poll-overflow-5000-sibling",
+                type: "assistant_message",
+                status: "completed",
+                text: "Completed sibling",
+                updatedAt: jan4,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: expectedFinalPosition + 1,
+          };
+        }
+        return { thread: sharedThread, items: [], hasMore: false, nextPosition: null };
+      },
+    });
+    const [sharedSession] = await sharedAdapter.discoverSessions();
+    await sharedAdapter.readHistory(sharedSession!);
+    const sharedCursor = (sharedAdapter as unknown as { historyCursor?: T3DeltaCursor }).historyCursor;
+    expect(sharedCursor).toBeDefined();
+    expect(sharedCursor!.afterPosition).toBe(totalRunning - 2); // 4999 (pinned for unresolved sibling at 5000)
+    expect(sharedCursor!.unresolvedItems?.size).toBe(1);
+    expect(
+      Array.from(sharedCursor!.unresolvedItems?.keys() ?? []).some((k) =>
+        k.endsWith(":same-poll-overflow-5000-sibling"),
+      ),
+    ).toBe(true);
+    expect(
+      Array.from(sharedCursor!.unresolvedItems?.keys() ?? []).some((k) =>
+        k.endsWith(`:same-poll-overflow-${totalRunning - 1}`),
+      ),
+    ).toBe(false);
+
+    const sharedLive: RawAgentEvent[] = [];
+    const stopShared = await sharedAdapter.watch(sharedSession!, (ev) => sharedLive.push(ev));
+    try {
+      await until(() => sharedFetches >= 4 && sharedLive.some((ev) => ev.id === "same-poll-overflow-5000-sibling"), 2000);
+      expect(sharedAfterPositions.slice(0, 4)).toEqual([
+        -1,
+        totalRunning - 1,
+        totalRunning - 2,
+        expectedFinalPosition + 1,
+      ]);
+    } finally {
+      stopShared();
+    }
+
+    // 3. T3IngestState and reduceT3ThreadPage: 5,001 running items on page 1 (pos 0..5000) and
+    //    all 5,001 completions at higher positions (pos 5001..10001) on page 2 advance cleanly to
+    //    10,001 with unresolvedItems empty.
+    const ingest = new T3IngestState();
+    const ingestThread = { threadId: "synthetic-ingest-5001-two-page" };
+    const ing1 = ingest.ingestPage(
+      {
+        thread: ingestThread,
+        items: page1Running,
+        hasMore: true,
+        nextPosition: totalRunning - 1,
+      },
+      { threadId: ingestThread.threadId },
+    );
+    expect(ing1.nextAfterPosition).toBe(-1);
+    const ing2 = ingest.ingestPage(
+      {
+        thread: ingestThread,
+        items: page2Completed,
+        hasMore: false,
+        nextPosition: expectedFinalPosition,
+      },
+      { threadId: ingestThread.threadId },
+    );
+    expect(ing2.updates).toHaveLength(totalRunning);
+    expect(ing2.nextAfterPosition).toBe(expectedFinalPosition);
+
+    const red1 = reduceT3ThreadPage(
+      { items: page1Running, hasMore: true, nextPosition: totalRunning - 1 },
+      undefined,
+      { threadId: "synthetic-reduce-5001-two-page" },
+    );
+    expect(red1.nextCursor.afterPosition).toBe(-1);
+    expect(red1.nextCursor.unresolvedItems?.size).toBe(1);
+    const red2 = reduceT3ThreadPage(
+      { items: page2Completed, hasMore: false, nextPosition: expectedFinalPosition },
+      red1.nextCursor,
+      { threadId: "synthetic-reduce-5001-two-page" },
+    );
+    expect(red2.updates).toHaveLength(totalRunning);
+    expect(red2.nextCursor.afterPosition).toBe(expectedFinalPosition);
+    expect(red2.nextCursor.unresolvedItems).toBeUndefined();
+    expect(red2.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(red2.nextCursor.unresolvedPositions).toBeUndefined();
+  });
 });
