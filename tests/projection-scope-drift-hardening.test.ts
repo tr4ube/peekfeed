@@ -1132,10 +1132,10 @@ describe("verifyEventWorkspaceContainment hardening", () => {
       });
     }
 
-    // Relative attachment paths escaping past the base or canonicalWorkspaceRoot fail closed.
+    // Relative attachment paths escaping canonicalWorkspaceRoot or traversing outward symlinks fail closed.
     for (const escapingPath of [
       "../escape/secret.png",
-      "../../outside/secret.png",
+      "../../../outside/secret.png",
       "../../../repo/escape/secret.png",
     ]) {
       expect(verifyEventWorkspaceContainment(makeSubMsg(escapingPath, subRepo), workspace)).toEqual({
@@ -3762,7 +3762,7 @@ describe("Astra security & correctness regression hardening", () => {
       scope: fromNowScope,
       clock: () => now,
     });
-    expect(session.previewEvent(invalidHistorical)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(session.previewEvent(invalidHistorical)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     expect(session.ingest(invalidHistorical)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     const batchResults = session.ingestBatch([invalidHistorical, validLive]);
     expect(batchResults).toHaveLength(1);
@@ -4845,9 +4845,9 @@ describe("Astra security & correctness regression hardening", () => {
       scope: fromNowScope,
       clock: () => now,
     });
-    expect(fromNowSession.previewEvent(history[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowSession.previewEvent(history[0]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     expect(fromNowSession.ingest(history[0]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
-    expect(fromNowSession.previewEvent(history[1]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowSession.previewEvent(history[1]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     expect(fromNowSession.ingest(history[1]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     const batchResults = fromNowSession.ingestBatch(history);
     expect(batchResults).toHaveLength(1);
@@ -6361,5 +6361,389 @@ describe("Astra security & correctness regression hardening", () => {
     } finally {
       await sidecar.close();
     }
+  });
+
+  test("41. blocklist command scanner catches shell-escaped spaces and space-bearing denied files and symlinks", () => {
+    const ws = createFixtureDir();
+    mkdirSync(join(ws, "private dir"), { recursive: true });
+    mkdirSync(join(ws, "dir"), { recursive: true });
+    mkdirSync(join(ws, "path", "to"), { recursive: true });
+    writeFileSync(join(ws, ".env"), "DUMMY_SECRET=synthetic_space_token\n", "utf8");
+    writeFileSync(join(ws, "private dir", "note.txt"), "synthetic private note\n", "utf8");
+    writeFileSync(join(ws, "dir", "secret key.pem"), "synthetic pem content\n", "utf8");
+    writeFileSync(join(ws, "dir", "benign file.txt"), "synthetic benign content\n", "utf8");
+    writeFileSync(join(ws, "secret file.env"), "DUMMY_ENV=synthetic_1\n", "utf8");
+    writeFileSync(join(ws, "path", "to", "my .env"), "DUMMY_ENV=synthetic_2\n", "utf8");
+    writeFileSync(join(ws, ".env backup"), "DUMMY_ENV=synthetic_3\n", "utf8");
+    if (process.platform !== "win32") {
+      symlinkSync("../.env", join(ws, "dir", "secret alias"));
+      symlinkSync(".env", join(ws, " "));
+    }
+
+    const extraDenyPatterns = [
+      "private dir/**",
+      "secret file.env",
+      "path/to/my .env",
+      ".env backup",
+    ];
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns,
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns },
+    });
+
+    const blockedCommands = [
+      "cat secret\\ file.env",
+      "cat path/to/my\\ .env",
+      "cat dir/secret\\ key.pem",
+      "cat .env\\ backup",
+      "cat private\\ dir/note.txt",
+      "TARGET=private\\ dir/note.txt cat",
+      "cat foo\\\\ .env",
+      'cat "private dir"/note.txt',
+      "cat 'private dir'/note.txt",
+      ...(process.platform !== "win32"
+        ? [
+            "cat dir/secret\\ alias",
+            "cat \\ ",
+            "cat dir/'secret alias'",
+          ]
+        : []),
+    ];
+
+    for (const [idx, cmd] of blockedCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd), `command blocked: ${cmd}`).toBe(true);
+      const ev: RawAgentEvent = {
+        id: `cmd-space-blocked-${idx}`,
+        ts: 1_000 + idx,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Read file via command",
+        command: cmd,
+      };
+      expect(pipeline.project(ev, idx + 1, DEFAULT_DISCLOSURE_CONFIG), `pipeline drop: ${cmd}`).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    const benignCommands = [
+      "cat dir/benign\\ file.txt",
+      "echo hello\\ world",
+      "echo foo\\\\ bar",
+      'cat "dir/benign file.txt"',
+    ];
+    for (const [idx, cmd] of benignCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd), `command allowed: ${cmd}`).toBe(false);
+      const ev: RawAgentEvent = {
+        id: `cmd-space-ok-${idx}`,
+        ts: 2_000 + idx,
+        kind: "tool_call",
+        toolName: "Bash",
+        summary: "Read benign file",
+        command: cmd,
+      };
+      expect(pipeline.project(ev, idx + 1, DEFAULT_DISCLOSURE_CONFIG).status, `pipeline emit: ${cmd}`).toBe(
+        "emitted",
+      );
+    }
+
+    // Win32 UNC workspace root still allows benign UNC commands while catching escaped-space denied files.
+    const winBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "\\\\?\\UNC\\server\\share\\repo",
+      extraDenyPatterns: ["secret file.env", "private dir/**"],
+      platform: "win32",
+      fsOps: {
+        realpathSync: () => {
+          throw new Error("unexpected realpathSync");
+        },
+        lstatSync: () => {
+          throw new Error("unexpected lstatSync");
+        },
+        readlinkSync: () => {
+          throw new Error("unexpected readlinkSync");
+        },
+      },
+    });
+    expect(winBlocklist.containsBlockedPathReference("type \\\\server\\share\\readme.md")).toBe(false);
+    expect(winBlocklist.containsBlockedPathReference('type "\\\\server\\share\\readme.md"')).toBe(false);
+    expect(winBlocklist.containsBlockedPathReference("cat secret\\ file.env")).toBe(true);
+    expect(winBlocklist.containsBlockedPathReference("cat private\\ dir/note.txt")).toBe(true);
+  });
+
+  test("42. drift-guard allows relative paths climbing above nested cwd when canonically contained in workspace, while blocking workspace and symlink escapes", () => {
+    const root = createFixtureDir();
+    const workspace = join(root, "repo");
+    const appCwd = join(workspace, "packages", "app");
+    const sharedDir = join(workspace, "packages", "shared");
+    const outside = join(root, "outside");
+    mkdirSync(appCwd, { recursive: true });
+    mkdirSync(sharedDir, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(sharedDir, "index.ts"), "export const shared = true;\n", "utf8");
+    writeFileSync(join(workspace, "README.md"), "# repo\n", "utf8");
+    writeFileSync(join(outside, "secret.ts"), "export const outside = true;\n", "utf8");
+
+    if (process.platform !== "win32") {
+      symlinkSync(outside, join(workspace, "packages", "escape"), "dir");
+      symlinkSync(outside, join(appCwd, "link-out"), "dir");
+      symlinkSync(appCwd, join(workspace, "packages", "app-link"), "dir");
+    }
+
+    const makeFileChange = (filePath: string, repoPath?: string): RawAgentEvent => ({
+      id: `fc-${filePath}`,
+      ts: 100,
+      kind: "file_change",
+      filePath,
+      changeType: "modify",
+      context: repoPath === undefined ? undefined : { repoPath },
+    });
+
+    // Relative paths leaving nested cwd (`repo/packages/app`) but staying within `repo` must NOT trigger drift.
+    expect(verifyEventWorkspaceContainment(makeFileChange("../shared/index.ts", appCwd), workspace)).toEqual({
+      allowed: true,
+    });
+    expect(
+      verifyEventWorkspaceContainment(makeFileChange("../shared/new-file.ts", appCwd), workspace),
+    ).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFileChange("../../README.md", appCwd), workspace)).toEqual({
+      allowed: true,
+    });
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "tc-rel-cwd",
+          ts: 101,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read sibling shared module",
+          filePath: "../shared/index.ts",
+          context: { repoPath: join("packages", "app") },
+        },
+        workspace,
+      ),
+    ).toEqual({ allowed: true });
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "msg-rel-att",
+          ts: 102,
+          kind: "message",
+          role: "assistant",
+          text: "Attached shared module",
+          context: { repoPath: appCwd },
+          attachments: [
+            {
+              id: "att-1",
+              name: "index.ts",
+              mimeType: "text/plain",
+              kind: "file",
+              sourcePath: "../shared/index.ts",
+            },
+          ],
+        },
+        workspace,
+      ),
+    ).toEqual({ allowed: true });
+
+    if (process.platform !== "win32") {
+      expect(
+        verifyEventWorkspaceContainment(
+          makeFileChange("../shared/index.ts", join(workspace, "packages", "app-link")),
+          workspace,
+        ),
+      ).toEqual({ allowed: true });
+    }
+
+    // Escaping past the shared workspace root or via symlinks MUST still trigger workspace_drift.
+    const escapingCases: Array<{ filePath: string; repoPath?: string }> = [
+      { filePath: "../../../outside/secret.ts", repoPath: appCwd },
+      { filePath: "../../../repo/README.md", repoPath: appCwd },
+      { filePath: "../repo/README.md", repoPath: workspace },
+      { filePath: "../outside/secret.ts", repoPath: undefined },
+      ...(process.platform !== "win32"
+        ? [
+            { filePath: "../escape/secret.ts", repoPath: appCwd },
+            { filePath: "link-out/../secret.ts", repoPath: appCwd },
+          ]
+        : []),
+    ];
+    for (const tc of escapingCases) {
+      expect(
+        verifyEventWorkspaceContainment(makeFileChange(tc.filePath, tc.repoPath), workspace),
+        `expected drift for ${tc.filePath} from ${tc.repoPath ?? "(root)"}`,
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: tc.filePath,
+      });
+    }
+
+    // Deterministic Win32 check with synthetic fsOps.
+    const winExisting = new Set([
+      "C:\\",
+      "C:\\repo",
+      "C:\\repo\\packages",
+      "C:\\repo\\packages\\app",
+      "C:\\repo\\packages\\shared",
+      "C:\\repo\\packages\\shared\\index.ts",
+    ]);
+    const winOpts = {
+      platform: "win32" as const,
+      fsOps: {
+        realpathSync: (p: string) => {
+          if (winExisting.has(p)) return p;
+          const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        },
+        lstatSync: (p: string) => (winExisting.has(p) ? { isSymbolicLink: () => false } : undefined),
+        readlinkSync: () => {
+          throw new Error("unexpected readlinkSync");
+        },
+      },
+    };
+    expect(
+      verifyEventWorkspaceContainment(
+        makeFileChange("..\\shared\\index.ts", "C:\\repo\\packages\\app"),
+        "C:\\repo",
+        winOpts,
+      ),
+    ).toEqual({ allowed: true });
+    expect(
+      verifyEventWorkspaceContainment(
+        makeFileChange("..\\..\\..\\outside\\secret.ts", "C:\\repo\\packages\\app"),
+        "C:\\repo",
+        winOpts,
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "..\\..\\..\\outside\\secret.ts",
+    });
+  });
+
+  test("43. previewEvent and previewAllEvents drop explicitly invalid timestamps consistently with ingest under all, last_n, and time cutoffs (never emitting ts: NaN)", () => {
+    const fixedNow = 1_700_000_000_000;
+    const parsedInvalidRecords = [
+      JSON.stringify({ id: "prev-bad-null", ts: null, kind: "message", role: "assistant", text: "Null ts" }),
+      JSON.stringify({ id: "prev-bad-str", ts: "not-a-ts", kind: "message", role: "assistant", text: "String ts" }),
+      JSON.stringify({ id: "prev-bad-oor-hi", ts: 1e20, kind: "goal_update", goal: "Out of range high" }),
+      JSON.stringify({ id: "prev-bad-oor-lo", ts: -1e20, kind: "goal_update", goal: "Out of range low" }),
+      JSON.stringify({
+        id: "prev-bad-spoof",
+        ts: "bad",
+        tsOmitted: true,
+        kind: "message",
+        role: "assistant",
+        text: "Spoofed tsOmitted",
+      }),
+    ].map((line, idx) => {
+      const ev = parseGenericEventLine(line, idx + 1);
+      expect(ev).not.toBeNull();
+      return ev!;
+    });
+
+    const directInvalidRecords: RawAgentEvent[] = [
+      { id: "direct-nan", ts: Number.NaN, kind: "goal_update", goal: "NaN ts" },
+      { id: "direct-inf", ts: Number.POSITIVE_INFINITY, kind: "goal_update", goal: "Inf ts" },
+      { id: "direct-ninf", ts: Number.NEGATIVE_INFINITY, kind: "goal_update", goal: "-Inf ts" },
+      { id: "direct-null", ts: null as unknown as number, kind: "goal_update", goal: "Null ts" },
+      { id: "direct-str", ts: "bad" as unknown as number, kind: "goal_update", goal: "String ts" },
+    ];
+
+    const omittedRecord = parseGenericEventLine(
+      JSON.stringify({ id: "prev-omitted-ts", kind: "goal_update", goal: "Omitted ts" }),
+      99,
+      Number.NaN,
+    )!;
+    expect(Number.isNaN(omittedRecord.ts)).toBe(true);
+    expect(omittedRecord.tsOmitted).toBe(true);
+    const validRecord: RawAgentEvent = {
+      id: "prev-valid",
+      ts: fixedNow + 100,
+      kind: "message",
+      role: "assistant",
+      text: "Valid event",
+    };
+
+    const scopes: StreamScope[] = [
+      { kind: "session", cutoff: { mode: "all" } },
+      { kind: "session", cutoff: { mode: "last_n", count: 10 } },
+      { kind: "session", cutoff: { mode: "from_now", sinceTs: fixedNow } },
+      {
+        kind: "session",
+        cutoff: { mode: "time_window", sinceTs: fixedNow - 1_000, untilTs: fixedNow + 1_000 },
+      },
+    ];
+
+    for (const scope of scopes) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom", sessionId: `preview-ts-${scope.cutoff.mode}` },
+        scope,
+        clock: () => fixedNow,
+      });
+
+      for (const badEv of [...parsedInvalidRecords, ...directInvalidRecords]) {
+        const previewRes = session.previewEvent(badEv);
+        const ingestRes = session.ingest(badEv);
+        expect(previewRes, `previewEvent(${badEv.id}) under ${scope.cutoff.mode}`).toEqual({
+          status: "dropped",
+          reason: "invalid_timestamp",
+        });
+        expect(ingestRes, `ingest(${badEv.id}) under ${scope.cutoff.mode}`).toEqual({
+          status: "dropped",
+          reason: "invalid_timestamp",
+        });
+      }
+
+      // previewAllEvents must drop all invalid records and never emit ts: NaN.
+      const previewedBatch = session.previewAllEvents([
+        ...parsedInvalidRecords,
+        ...directInvalidRecords,
+        validRecord,
+      ]);
+      expect(previewedBatch.map((e) => e.id)).toEqual(["prev-valid"]);
+      expect(previewedBatch.every((e) => Number.isFinite(e.ts))).toBe(true);
+
+      // Omitted-ts parity: admitted with finite clock ts under all/last_n, dropped as before_cutoff under time cutoffs.
+      const omittedPreview = session.previewEvent(omittedRecord);
+      const omittedIngest = session.ingest(omittedRecord);
+      if (scope.cutoff.mode === "all" || scope.cutoff.mode === "last_n") {
+        expect(omittedPreview.status).toBe("emitted");
+        expect(omittedIngest.status).toBe("emitted");
+        if (omittedPreview.status === "emitted") {
+          expect(omittedPreview.event.ts).toBe(fixedNow);
+        }
+      } else {
+        expect(omittedPreview).toEqual({ status: "dropped", reason: "before_cutoff" });
+        expect(omittedIngest).toEqual({ status: "dropped", reason: "before_cutoff" });
+      }
+    }
+
+    // Even for an omitted-ts event under mode: "all", if the session clock returns NaN,
+    // previewEvent and ingest both drop as invalid_timestamp instead of emitting ts: NaN.
+    let badClockCalls = 0;
+    const badClockSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "preview-bad-clock" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => {
+        badClockCalls += 1;
+        return badClockCalls === 1 ? fixedNow : Number.NaN;
+      },
+    });
+    expect(badClockSession.previewEvent(omittedRecord)).toEqual({
+      status: "dropped",
+      reason: "invalid_timestamp",
+    });
+    expect(badClockSession.ingest(omittedRecord)).toEqual({
+      status: "dropped",
+      reason: "invalid_timestamp",
+    });
   });
 });

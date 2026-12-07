@@ -21,8 +21,34 @@ export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
 /** Placeholder offending path reported when a message's attachment list exceeds the bound. */
 export const ATTACHMENTS_OVERFLOW_OFFENDING_PATH = "(attachments overflow)";
 
-function escapesRelativeRoot(path: string, platform: NodeJS.Platform): boolean {
+function getRelativeBaseDepth(
+  canonicalWorkspaceRoot: string,
+  relativeBase: string,
+  platform: NodeJS.Platform,
+): number | null {
+  const pathApi = platform === "win32" ? win32 : posix;
+  const rel = pathApi.relative(canonicalWorkspaceRoot, relativeBase);
+  if (rel === "" || rel === ".") {
+    return 0;
+  }
+  if (rel === ".." || rel.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(rel)) {
+    return null;
+  }
   let depth = 0;
+  for (const part of rel.split(platform === "win32" ? /[/\\]/ : "/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") return null;
+    depth += 1;
+  }
+  return depth;
+}
+
+function escapesWorkspaceRelativeRoot(
+  path: string,
+  initialDepth: number,
+  platform: NodeJS.Platform,
+): boolean {
+  let depth = initialDepth;
   for (const part of path.split(platform === "win32" ? /[/\\]/ : "/")) {
     if (part === "" || part === ".") continue;
     depth += part === ".." ? -1 : 1;
@@ -90,7 +116,12 @@ function resolveContainedPath(
   try {
     const pathApi = platform === "win32" ? win32 : posix;
     const absolute = pathApi.isAbsolute(path);
-    if (!absolute && escapesRelativeRoot(path, platform)) return null;
+    if (!absolute) {
+      const baseDepth = getRelativeBaseDepth(canonicalWorkspaceRoot, relativeBase, platform);
+      if (baseDepth === null || escapesWorkspaceRelativeRoot(path, baseDepth, platform)) {
+        return null;
+      }
+    }
     // Preserve intermediate symlinks and dot segments for the filesystem lookup.
     const target = absolute ? path : joinPreservingSegments(relativeBase, path, platform);
     if (isUnsafeOrCrossPlatformPath(target, platform)) return null;

@@ -823,6 +823,199 @@ function tryCanonicalizeForBlocklist(
   }
 }
 
+const COMMAND_TOKEN_DELIMITERS = new Set(['"', "'", "`", "<", ">", "|", ";", "&", "(", ")"]);
+const COMPOSITE_WORD_DELIMITERS = new Set(["`", "<", ">", "|", ";", "&", "(", ")"]);
+
+function isHorizontalWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t";
+}
+
+function isCommandDelimiter(ch: string): boolean {
+  return COMMAND_TOKEN_DELIMITERS.has(ch) || /\s/.test(ch);
+}
+
+function isCompositeWordDelimiter(ch: string): boolean {
+  return COMPOSITE_WORD_DELIMITERS.has(ch) || /\s/.test(ch);
+}
+
+interface ShellCommandToken {
+  raw: string;
+  unescaped: string;
+  hasEscape: boolean;
+}
+
+function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): ShellCommandToken[] {
+  const results: ShellCommandToken[] = [];
+  let i = 0;
+  const len = text.length;
+
+  while (i < len) {
+    while (i < len && isCommandDelimiter(text[i]!)) {
+      i += 1;
+    }
+    if (i >= len) {
+      break;
+    }
+
+    let raw = "";
+    let unescaped = "";
+    let hasEscape = false;
+
+    while (i < len) {
+      const ch = text[i]!;
+      if (ch === "\\" && i + 1 < len) {
+        const next = text[i + 1]!;
+        if (isHorizontalWhitespace(next)) {
+          raw += "\\" + next;
+          unescaped += next;
+          hasEscape = true;
+          i += 2;
+          continue;
+        }
+        if (next === "\\") {
+          // Consume `\\` together so whitespace immediately after an escaped backslash
+          // still terminates the token (e.g. `cat foo\\ .env` splits before `.env`).
+          raw += "\\\\";
+          if (platform !== "win32") {
+            unescaped += "\\";
+            hasEscape = true;
+          } else {
+            unescaped += "\\\\";
+          }
+          i += 2;
+          continue;
+        }
+        if (platform !== "win32" && next !== "\n" && next !== "\r") {
+          raw += "\\" + next;
+          unescaped += next;
+          hasEscape = true;
+          i += 2;
+          continue;
+        }
+      }
+      if (isCommandDelimiter(ch)) {
+        break;
+      }
+      raw += ch;
+      unescaped += ch;
+      i += 1;
+    }
+
+    if (raw.length > 0) {
+      results.push({ raw, unescaped, hasEscape });
+    }
+  }
+
+  return results;
+}
+
+function extractCompositeQuotedTokens(text: string, platform: NodeJS.Platform): string[] {
+  const results: string[] = [];
+  let i = 0;
+  const len = text.length;
+  let noMoreSingleQuote = false;
+  let noMoreDoubleQuote = false;
+
+  while (i < len) {
+    while (i < len && isCompositeWordDelimiter(text[i]!)) {
+      i += 1;
+    }
+    if (i >= len) {
+      break;
+    }
+
+    let word = "";
+    let sawQuote = false;
+
+    while (i < len) {
+      const ch = text[i]!;
+      if (ch === "'" && !noMoreSingleQuote) {
+        const closeIdx = text.indexOf("'", i + 1);
+        if (closeIdx === -1) {
+          noMoreSingleQuote = true;
+          i += 1;
+          break;
+        }
+        word += text.slice(i + 1, closeIdx);
+        sawQuote = true;
+        i = closeIdx + 1;
+        continue;
+      }
+      if (ch === '"' && !noMoreDoubleQuote) {
+        let j = i + 1;
+        let segment = "";
+        let closed = false;
+        while (j < len) {
+          const inner = text[j]!;
+          if (inner === "\\") {
+            if (j + 1 < len) {
+              const escaped = text[j + 1]!;
+              if (
+                escaped === '"' ||
+                (platform !== "win32" && (escaped === "\\" || escaped === "$" || escaped === "`"))
+              ) {
+                segment += escaped;
+              } else {
+                segment += "\\" + escaped;
+              }
+              j += 2;
+              continue;
+            }
+          }
+          if (inner === '"') {
+            closed = true;
+            j += 1;
+            break;
+          }
+          segment += inner;
+          j += 1;
+        }
+        if (!closed) {
+          noMoreDoubleQuote = true;
+          i += 1;
+          break;
+        }
+        word += segment;
+        sawQuote = true;
+        i = j;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < len) {
+        const next = text[i + 1]!;
+        if (isHorizontalWhitespace(next)) {
+          word += next;
+          i += 2;
+          continue;
+        }
+        if (next === "\\") {
+          word += platform !== "win32" ? "\\" : "\\\\";
+          i += 2;
+          continue;
+        }
+        if (platform !== "win32" && next !== "\n" && next !== "\r") {
+          word += next;
+          i += 2;
+          continue;
+        }
+      }
+      if (isCompositeWordDelimiter(ch) || ch === "'" || ch === '"') {
+        if (ch === "'" || ch === '"') {
+          i += 1;
+        }
+        break;
+      }
+      word += ch;
+      i += 1;
+    }
+
+    if (sawQuote && word.length > 0) {
+      results.push(word);
+    }
+  }
+
+  return results;
+}
+
 export class PathSourceBlocklist {
   private readonly compiledEnvPatterns: RegExp[];
   private readonly compiledStrictPatterns: RegExp[];
@@ -1221,28 +1414,71 @@ export class PathSourceBlocklist {
     if (!text.trim()) {
       return false;
     }
-    const tokens = text.match(/[^\s"'`<>|;&()]+/g) ?? [];
-    for (const rawToken of tokens) {
-      const cleaned = rawToken.replace(/^[([{]+|[)\]},:;]+$/g, "");
-      if (cleaned && this.isBlockedPathInternal(cleaned, basePath, true)) {
-        return true;
+    const checked = new Set<string>();
+    const checkCandidate = (candidate: string, checkRawLiteral = false): boolean => {
+      if (!candidate) {
+        return false;
       }
-      const eqIdx = cleaned.indexOf("=");
-      if (eqIdx > 0 && eqIdx < cleaned.length - 1) {
-        const rhs = cleaned.slice(eqIdx + 1);
-        if (rhs && this.isBlockedPathInternal(rhs, basePath, true)) {
+      if (checkRawLiteral && !checked.has(candidate)) {
+        checked.add(candidate);
+        if (this.isBlockedPathInternal(candidate, basePath, true)) {
           return true;
         }
       }
+      const cleaned = candidate.replace(/^[([{]+|[)\]},:;]+$/g, "");
+      if (cleaned && !checked.has(cleaned)) {
+        checked.add(cleaned);
+        if (this.isBlockedPathInternal(cleaned, basePath, true)) {
+          return true;
+        }
+      }
+      const target = cleaned || (checkRawLiteral ? candidate : "");
+      const eqIdx = target.indexOf("=");
+      if (eqIdx > 0 && eqIdx < target.length - 1) {
+        const rhs = target.slice(eqIdx + 1);
+        if (rhs && !checked.has(rhs)) {
+          checked.add(rhs);
+          if (this.isBlockedPathInternal(rhs, basePath, true)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const tokens = text.match(/[^\s"'`<>|;&()]+/g) ?? [];
+    for (const rawToken of tokens) {
+      if (checkCandidate(rawToken)) {
+        return true;
+      }
     }
-    // Also inspect quoted arguments so whitespace-only or space-bearing filenames (e.g. `cat " "`)
-    // are canonicalized and checked against deny rules.
+    // Recognize shell-escaped spaces (and POSIX backslash escapes) within command tokens,
+    // checking both raw and unescaped candidates so denied filenames with spaces
+    // (e.g. `cat secret\ file.env` or `cat path/to/my\ .env`) cannot bypass deny rules.
+    for (const token of extractShellEscapedTokens(text, this.platform)) {
+      if (checkCandidate(token.raw)) {
+        return true;
+      }
+      if (token.hasEscape && checkCandidate(token.unescaped, true)) {
+        return true;
+      }
+    }
+    // Also inspect quoted arguments and adjacent quoted/unquoted shell words so space-bearing
+    // or whitespace-only filenames (e.g. `cat " "`, `cat "private dir"/secret.txt`) are
+    // canonicalized and checked against deny rules.
     const quotedRe = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'/g;
     let match: RegExpExecArray | null;
     while ((match = quotedRe.exec(text)) !== null) {
       const quoted = match[1] ?? match[2] ?? "";
-      if (quoted.length > 0 && this.isBlockedPathInternal(quoted, basePath, true)) {
+      if (quoted.length > 0 && checkCandidate(quoted, true)) {
         return true;
+      }
+    }
+    if (text.includes('"') || text.includes("'")) {
+      for (const composite of extractCompositeQuotedTokens(text, this.platform)) {
+        if (checkCandidate(composite, true)) {
+          return true;
+        }
       }
     }
     return false;

@@ -575,30 +575,49 @@ export class SharedStreamSession {
 
   // --- Host Live Preview (no side effects) ---
 
+  private resolveEventForScope(
+    rawEvent: RawAgentEvent,
+  ):
+    | { ok: true; event: RawAgentEvent }
+    | { ok: false; reason: "invalid_timestamp" | NonNullable<ScopeEvaluation["reason"]> } {
+    let effectiveEvent = rawEvent;
+    if (!isValidTimestampMs(rawEvent.ts)) {
+      if (!this.isOmittedTimestampEvent(rawEvent)) {
+        return { ok: false, reason: "invalid_timestamp" };
+      }
+      if (this.isTimeBasedCutoff()) {
+        const scopeResult = evaluateScope(rawEvent, this.stream.scope, this.scopeOptions);
+        return { ok: false, reason: scopeResult.reason ?? "before_cutoff" };
+      }
+      const fallbackTs = this.clock();
+      if (!isValidTimestampMs(fallbackTs)) {
+        return { ok: false, reason: "invalid_timestamp" };
+      }
+      effectiveEvent = { ...rawEvent, ts: fallbackTs };
+    }
+
+    const scopeResult = evaluateScope(effectiveEvent, this.stream.scope, this.scopeOptions);
+    if (!scopeResult.allowed) {
+      return { ok: false, reason: scopeResult.reason! };
+    }
+    return { ok: true, event: effectiveEvent };
+  }
+
   previewEvent(
     rawEvent: RawAgentEvent,
     overrideDisclosure?: Partial<DisclosureConfig>,
-  ): ProjectionResult | { status: "dropped"; reason: NonNullable<ScopeEvaluation["reason"]> } {
-    const scopeResult = evaluateScope(rawEvent, this.stream.scope, this.scopeOptions);
-    if (!scopeResult.allowed) {
-      return { status: "dropped", reason: scopeResult.reason! };
-    }
-    let effectiveEvent = rawEvent;
-    if (
-      !isValidTimestampMs(rawEvent.ts) &&
-      this.isOmittedTimestampEvent(rawEvent) &&
-      !this.isTimeBasedCutoff()
-    ) {
-      const fallbackTs = this.clock();
-      if (isValidTimestampMs(fallbackTs)) {
-        effectiveEvent = { ...rawEvent, ts: fallbackTs };
-      }
+  ):
+    | ProjectionResult
+    | { status: "dropped"; reason: "invalid_timestamp" | NonNullable<ScopeEvaluation["reason"]> } {
+    const resolved = this.resolveEventForScope(rawEvent);
+    if (!resolved.ok) {
+      return { status: "dropped", reason: resolved.reason };
     }
     const effectiveDisclosure: DisclosureConfig = {
       ...this.stream.disclosure,
       ...overrideDisclosure,
     };
-    return this.pipeline.project(effectiveEvent, 0, effectiveDisclosure, {
+    return this.pipeline.project(resolved.event, 0, effectiveDisclosure, {
       expandedSubagentIds: this.expandedSubagentIds,
     });
   }
@@ -627,26 +646,11 @@ export class SharedStreamSession {
     if (this.stream.state === "stopped") {
       return { status: "dropped", reason: "stream_stopped" };
     }
-    let effectiveEvent = rawEvent;
-    if (!isValidTimestampMs(rawEvent.ts)) {
-      if (!this.isOmittedTimestampEvent(rawEvent)) {
-        return { status: "dropped", reason: "invalid_timestamp" };
-      }
-      if (this.isTimeBasedCutoff()) {
-        const scopeResult = evaluateScope(rawEvent, this.stream.scope, this.scopeOptions);
-        return { status: "dropped", reason: scopeResult.reason ?? "before_cutoff" };
-      }
-      const fallbackTs = this.clock();
-      if (!isValidTimestampMs(fallbackTs)) {
-        return { status: "dropped", reason: "invalid_timestamp" };
-      }
-      effectiveEvent = { ...rawEvent, ts: fallbackTs };
+    const resolved = this.resolveEventForScope(rawEvent);
+    if (!resolved.ok) {
+      return { status: "dropped", reason: resolved.reason };
     }
-
-    const scopeResult = evaluateScope(effectiveEvent, this.stream.scope, this.scopeOptions);
-    if (!scopeResult.allowed) {
-      return { status: "dropped", reason: scopeResult.reason! };
-    }
+    const effectiveEvent = resolved.event;
 
     const projection = this.pipeline.project(
       effectiveEvent,
