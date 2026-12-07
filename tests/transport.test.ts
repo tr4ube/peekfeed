@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn as nodeSpawn, type ChildProcess, type spawn } from "node:child_process";
-import { createShareCleanup, createShareShutdown } from "../src/cli.ts";
+import { createShareCleanup, createShareShutdown, handleShareStartupFailure } from "../src/cli.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { signalGroup, terminate, type ProcessKillFn } from "../src/transport/command.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
@@ -690,7 +690,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
     },
   );
 
-  test("POSIX terminate() fails closed without signaling when group leader already exited before teardown", async () => {
+  test("POSIX terminate() fails closed without destructive signals when group leader already exited before teardown", async () => {
     const { proc } = createFakePosixChild(4242, true);
     const signals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];
     const killImpl: ProcessKillFn = (pid, sig) => {
@@ -700,7 +700,8 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
     await expect(
       terminate(proc, () => false, { isWindows: false, killImpl, termGraceMs: 30, killWaitMs: 30 }),
     ).rejects.toThrow(/leader already exited before teardown.*refusing to signal a potentially reused PGID/i);
-    expect(signals).toEqual([]);
+    // Only a non-destructive signal-0 existence probe is permitted; never SIGTERM/SIGKILL.
+    expect(signals).toEqual([{ pid: -4242, signal: 0 }]);
   });
 
   test("POSIX terminate() fails closed without SIGKILL if leader exits during SIGTERM grace window", async () => {
@@ -803,7 +804,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
     }
   });
 
-  test("CommandTunnelAdapter close() rejects on EPERM without caching success, then retries and caches on ESRCH", async () => {
+  posixTest("CommandTunnelAdapter close() rejects on EPERM without caching success, then retries and caches on ESRCH", async () => {
     const fake = createFakePosixChild(4248, false);
     const spawnStub = (() => {
       setTimeout(() => {
@@ -992,7 +993,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
     },
   );
 
-  test("createShareShutdown retains CommandTunnelAdapter cleanup handle across failed close() and succeeds on retry", async () => {
+  posixTest("createShareShutdown retains CommandTunnelAdapter cleanup handle across failed close() and succeeds on retry", async () => {
     const fake = createFakePosixChild(4249, false);
     const spawnStub = (() => {
       setTimeout(() => {
@@ -1075,5 +1076,482 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
     expect(metadataRemoveCalls).toBe(1);
     expect(completeCount).toBe(1);
     expect(exitCodes).toEqual([0]);
+  });
+
+  posixTest(
+    "real POSIX supervisor preserves stdin pin across transient SIGKILL EPERM so retry close() cleanly terminates and reaps it",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "peekfeed-sup-retry-"));
+      const childPidFile = join(dir, "child.pid");
+      const pgidFile = join(dir, "pgid.txt");
+      let childPid = 0;
+      let pgid = 0;
+      let failedSigkillOnce = false;
+      try {
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; ps -o pgid= -p $$ > '${pgidFile}'; echo https://real-sup-retry.example.test; wait`,
+          startupTimeoutMs: 5000,
+          killImpl: (pid, sig) => {
+            if (sig === "SIGKILL" && !failedSigkillOnce) {
+              failedSigkillOnce = true;
+              throw errnoError("EPERM", "transient SIGKILL EPERM");
+            }
+            return process.kill(pid, sig);
+          },
+        });
+
+        const handle = await adapter.start({ localPort: 4173, streamId: "s-sup-retry" });
+        expect(handle.publicUrl).toBe("https://real-sup-retry.example.test");
+        childPid = readPid(childPidFile);
+        pgid = readPid(pgidFile);
+        expect(pgid).toBeGreaterThan(0);
+        expect(pidAlive(pgid)).toBe(true);
+        expect(pidAlive(childPid)).toBe(true);
+
+        // Attempt 1: SIGTERM stops the inner command, then SIGKILL throws transient EPERM.
+        // The supervisor control pipe (stdin) MUST stay open so the supervisor does NOT exit.
+        await expect(handle.close()).rejects.toThrow(/transient SIGKILL EPERM/);
+        expect(failedSigkillOnce).toBe(true);
+
+        // Wait briefly to prove the supervisor stayed blocked on stdin and kept PGID pinned.
+        await new Promise((r) => setTimeout(r, 120));
+        expect(pidAlive(pgid)).toBe(true);
+
+        // Attempt 2: retry succeeds cleanly, terminating and reaping the supervisor.
+        const secondClose = handle.close();
+        await secondClose;
+        expect(pidAlive(childPid)).toBe(false);
+        expect(pidAlive(pgid)).toBe(false);
+        if (process.platform === "linux") {
+          expect(existsSync(`/proc/${pgid}`)).toBe(false);
+        }
+
+        // Subsequent close() reuses the cached resolved promise.
+        expect(handle.close()).toBe(secondClose);
+      } finally {
+        if (childPid && pidAlive(childPid)) {
+          try {
+            process.kill(childPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        if (pgid && pidAlive(pgid)) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("POSIX terminate() retry recognizes group disappearance after killWaitMs via non-destructive signal-0 ESRCH probe while refusing destructive signals otherwise", async () => {
+    // 1. Group disappears just after killWaitMs: retry sees reaped leader, probes signal 0 -> ESRCH -> resolves cleanly without SIGTERM/SIGKILL.
+    {
+      const { proc, markExited } = createFakePosixChild(4251, false);
+      let groupDisappeared = false;
+      const retrySignals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];
+      let inRetry = false;
+      const killImpl: ProcessKillFn = (pid, sig) => {
+        if (inRetry) {
+          retrySignals.push({ pid, signal: sig });
+        }
+        if (sig === "SIGKILL") {
+          markExited(null, "SIGKILL");
+          return true;
+        }
+        if (sig === 0 && groupDisappeared) {
+          throw errnoError("ESRCH", "No such process");
+        }
+        return true;
+      };
+
+      await expect(
+        terminate(proc, () => false, {
+          isWindows: false,
+          killImpl,
+          pinnedPosixSupervisor: true,
+          waitForDescendantsGone: async () => {},
+          termGraceMs: 20,
+          killWaitMs: 30,
+        }),
+      ).rejects.toThrow(/Failed to terminate tunnel process group/);
+
+      // Last group member finishes exiting after killWaitMs elapsed.
+      groupDisappeared = true;
+      inRetry = true;
+      await terminate(proc, () => false, {
+        isWindows: false,
+        killImpl,
+        pinnedPosixSupervisor: true,
+        termGraceMs: 20,
+        killWaitMs: 30,
+      });
+      expect(retrySignals).toEqual([{ pid: -4251, signal: 0 }]);
+    }
+
+    // 2. Reaped leader whose PGID still responds to signal 0 (alive or reused) -> rejects without SIGTERM/SIGKILL.
+    {
+      const { proc } = createFakePosixChild(4252, true);
+      const signals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];
+      await expect(
+        terminate(proc, () => false, {
+          isWindows: false,
+          pinnedPosixSupervisor: true,
+          killImpl: (pid, sig) => {
+            signals.push({ pid, signal: sig });
+            return true;
+          },
+          termGraceMs: 20,
+          killWaitMs: 20,
+        }),
+      ).rejects.toThrow(/leader already exited before teardown.*refusing to signal/i);
+      expect(signals).toEqual([{ pid: -4252, signal: 0 }]);
+    }
+
+    // 3. Reaped leader whose PGID probe throws EPERM -> rejects with EPERM without SIGTERM/SIGKILL.
+    {
+      const { proc } = createFakePosixChild(4253, true);
+      const signals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];
+      await expect(
+        terminate(proc, () => false, {
+          isWindows: false,
+          pinnedPosixSupervisor: true,
+          killImpl: (pid, sig) => {
+            signals.push({ pid, signal: sig });
+            throw errnoError("EPERM", "probe EPERM on unpinned PGID");
+          },
+          termGraceMs: 20,
+          killWaitMs: 20,
+        }),
+      ).rejects.toThrow(/probe EPERM on unpinned PGID/);
+      expect(signals).toEqual([{ pid: -4253, signal: 0 }]);
+    }
+  });
+
+  posixTest(
+    "CommandTunnelAdapter retry resolves via ESRCH probe after real supervised group disappears past killWaitMs",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "peekfeed-sup-late-reap-"));
+      const pgidFile = join(dir, "pgid.txt");
+      let pgid = 0;
+      let suppressEsrchDuringFirstWait = true;
+      let sigkillCalls = 0;
+      let sigtermCalls = 0;
+      try {
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: `ps -o pgid= -p $$ > '${pgidFile}'; echo https://late-reap.example.test; sleep 30`,
+          startupTimeoutMs: 5000,
+          termGraceMs: 100,
+          killWaitMs: 40,
+          killImpl: (pid, sig) => {
+            if (sig === "SIGTERM") sigtermCalls += 1;
+            if (sig === "SIGKILL") sigkillCalls += 1;
+            if (sig === 0 && suppressEsrchDuringFirstWait) {
+              // Simulate a lingering group member not yet reaped during attempt 1's killWaitMs.
+              return true;
+            }
+            return process.kill(pid, sig);
+          },
+        });
+
+        const handle = await adapter.start({ localPort: 4173, streamId: "s-late-reap" });
+        pgid = readPid(pgidFile);
+        expect(pidAlive(pgid)).toBe(true);
+
+        // Attempt 1 sends real SIGKILL (killing the supervisor) but signal-0 probe reports alive past killWaitMs.
+        await expect(handle.close()).rejects.toThrow(/Failed to terminate tunnel process group/);
+        expect(sigkillCalls).toBe(1);
+
+        // Wait until the real kernel has finished reaping the killed supervisor group.
+        expect(await waitFor(() => !pidAlive(pgid), 3000)).toBe(true);
+
+        // Attempt 2: supervisor is already reaped, real signal-0 probe returns ESRCH -> resolves without re-sending SIGTERM/SIGKILL.
+        suppressEsrchDuringFirstWait = false;
+        const retryPromise = handle.close();
+        await retryPromise;
+        expect(sigtermCalls).toBe(1);
+        expect(sigkillCalls).toBe(1);
+        expect(handle.close()).toBe(retryPromise);
+      } finally {
+        if (pgid && pidAlive(pgid)) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("handleShareStartupFailure retains cleanup handle across failed teardown and exits non-zero (1) once retry succeeds", async () => {
+    let transportCloseAttempts = 0;
+    let sidecarCloseCalls = 0;
+    let hostCloseCalls = 0;
+    let retainedCount = 0;
+    let signalsDetached = false;
+    const errors: string[] = [];
+    const completedExitCodes: number[] = [];
+    const exitCodes: number[] = [];
+    let startupError: Error | undefined;
+
+    const cleanup = createShareCleanup(() => ({
+      guestSidecar: {
+        stopAndTerminate: () => {},
+        close: async () => {
+          sidecarCloseCalls += 1;
+        },
+      },
+      hostServer: {
+        stopAndTerminate: () => {},
+        close: async () => {
+          hostCloseCalls += 1;
+        },
+      },
+      adapterStops: [],
+      transportHandle: {
+        close: async () => {
+          transportCloseAttempts += 1;
+          if (transportCloseAttempts === 1) {
+            throw errnoError("EPERM", "startup cleanup EPERM");
+          }
+        },
+      },
+    }));
+
+    const shutdown = createShareShutdown({
+      cleanup,
+      onError: (msg) => errors.push(msg),
+      successExitCode: () => (startupError ? 1 : 0),
+      onComplete: (code) => {
+        signalsDetached = true;
+        completedExitCodes.push(code);
+      },
+      onFailureRetained: () => {
+        retainedCount += 1;
+      },
+      exit: (code) => exitCodes.push(code),
+    });
+
+    // Ordinary startup error (NOT triggered by SIGINT/SIGTERM) while cleanup fails on attempt 1.
+    await handleShareStartupFailure({
+      error: new Error("Timed out waiting for tunnel URL"),
+      shutdownTriggeredBySignal: false,
+      startupAborted: false,
+      markStartupError: (err) => {
+        startupError = err;
+      },
+      shutdown,
+      onError: (msg) => errors.push(msg),
+    });
+
+    // Handle and signal listeners MUST be retained (no immediate exit), and both errors are reported.
+    expect(transportCloseAttempts).toBe(1);
+    expect(sidecarCloseCalls).toBe(1);
+    expect(hostCloseCalls).toBe(1);
+    expect(retainedCount).toBe(1);
+    expect(signalsDetached).toBe(false);
+    expect(exitCodes).toEqual([]);
+    expect(errors.some((e) => e.includes("Timed out waiting for tunnel URL"))).toBe(true);
+    expect(errors.some((e) => e.includes("startup cleanup EPERM"))).toBe(true);
+
+    // User retries via SIGINT/SIGTERM -> failed transport close retries cleanly and exits with status 1.
+    await shutdown();
+    expect(transportCloseAttempts).toBe(2);
+    expect(sidecarCloseCalls).toBe(1);
+    expect(hostCloseCalls).toBe(1);
+    expect(signalsDetached).toBe(true);
+    expect(completedExitCodes).toEqual([1]);
+    expect(exitCodes).toEqual([1]);
+
+    // Immediate-clean startup failure also exits with status 1 right away.
+    const immediateExits: number[] = [];
+    let immediateStartupErr: Error | undefined;
+    const immediateShutdown = createShareShutdown({
+      cleanup: async () => [],
+      successExitCode: () => (immediateStartupErr ? 1 : 0),
+      exit: (code) => immediateExits.push(code),
+      onError: () => {},
+    });
+    await handleShareStartupFailure({
+      error: new Error("Unknown --tunnel mode"),
+      shutdownTriggeredBySignal: false,
+      startupAborted: false,
+      markStartupError: (err) => {
+        immediateStartupErr = err;
+      },
+      shutdown: immediateShutdown,
+      onError: () => {},
+    });
+    expect(immediateExits).toEqual([1]);
+  });
+
+  test("CloudflareTunnelAdapter close() rejects on EPERM or surviving child after SIGKILL timeout without caching, and recovers on retry", async () => {
+    // 1. EPERM on SIGTERM rejects without caching; retry exits cleanly and caches the resolved promise.
+    {
+      const fake = createFakePosixChild(5101, false);
+      let killCalls = 0;
+      fake.proc.kill = ((signal?: NodeJS.Signals | number) => {
+        killCalls += 1;
+        if (killCalls === 1) {
+          throw errnoError("EPERM", "cloudflared EPERM");
+        }
+        fake.markExited(null, (signal as NodeJS.Signals) ?? "SIGTERM");
+        return true;
+      }) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/fake/cloudflared",
+        startupTimeoutMs: 2000,
+        termGraceMs: 30,
+        killWaitMs: 30,
+        killImpl: () => true,
+        spawnImpl: (() => {
+          setTimeout(() => {
+            fake.stderr.write("https://cf-eperm-retry.trycloudflare.com\n");
+          }, 10);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-cf-eperm" });
+      await expect(handle.close()).rejects.toThrow(/cloudflared EPERM/);
+      expect(killCalls).toBe(1);
+
+      const second = handle.close();
+      await second;
+      expect(killCalls).toBe(2);
+
+      // Cached after success.
+      const third = handle.close();
+      expect(third).toBe(second);
+      await third;
+      expect(killCalls).toBe(2);
+    }
+
+    // 2. Child ignores SIGTERM and remains alive past post-SIGKILL timeout -> rejects without caching; retry confirms exit/ESRCH.
+    {
+      const fake = createFakePosixChild(5102, false);
+      const seenSignals: string[] = [];
+      let allowExitOnRetry = false;
+      let processGone = false;
+      fake.proc.kill = ((signal?: NodeJS.Signals | number) => {
+        const sig = String(signal ?? "SIGTERM");
+        seenSignals.push(sig);
+        if (allowExitOnRetry && sig === "SIGTERM") {
+          processGone = true;
+          fake.proc.emit("close", null, "SIGKILL");
+          return true;
+        }
+        return true;
+      }) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/fake/cloudflared",
+        startupTimeoutMs: 2000,
+        termGraceMs: 25,
+        killWaitMs: 35,
+        killImpl: () => {
+          if (processGone) {
+            throw errnoError("ESRCH", "No such process");
+          }
+          return true;
+        },
+        spawnImpl: (() => {
+          setTimeout(() => {
+            fake.stderr.write("https://cf-survive-retry.trycloudflare.com\n");
+          }, 10);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-cf-survive" });
+      await expect(handle.close()).rejects.toThrow(/remained alive after SIGKILL/i);
+      expect(seenSignals).toEqual(["SIGTERM", "SIGKILL"]);
+
+      // Retry succeeds once the child closes / disappears, and caches the resolved promise.
+      allowExitOnRetry = true;
+      const retry = handle.close();
+      await retry;
+      expect(seenSignals).toEqual(["SIGTERM", "SIGKILL", "SIGTERM"]);
+      expect(handle.close()).toBe(retry);
+    }
+
+    // 3. SIGTERM returns false while child is still alive -> rejects; retry with ESRCH resolves cleanly.
+    {
+      const fake = createFakePosixChild(5103, false);
+      let absent = false;
+      fake.proc.kill = (() => false) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/fake/cloudflared",
+        startupTimeoutMs: 2000,
+        termGraceMs: 25,
+        killWaitMs: 25,
+        killImpl: () => {
+          if (absent) {
+            throw errnoError("ESRCH", "No such process");
+          }
+          return true;
+        },
+        spawnImpl: (() => {
+          setTimeout(() => {
+            fake.stderr.write("https://cf-false-retry.trycloudflare.com\n");
+          }, 10);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-cf-false" });
+      await expect(handle.close()).rejects.toThrow(/SIGTERM did not succeed and child is still alive/i);
+
+      absent = true;
+      await handle.close();
+    }
+
+    // 4. Startup timeout + EPERM on teardown still leaves onPendingHandle retryable.
+    {
+      const fake = createFakePosixChild(5104, false);
+      let killAttempts = 0;
+      let pendingClose: (() => Promise<void>) | undefined;
+      fake.proc.kill = ((signal?: NodeJS.Signals | number) => {
+        killAttempts += 1;
+        if (killAttempts === 1) {
+          throw errnoError("EPERM", "startup cf EPERM");
+        }
+        fake.markExited(null, (signal as NodeJS.Signals) ?? "SIGTERM");
+        return true;
+      }) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/fake/cloudflared",
+        startupTimeoutMs: 40,
+        termGraceMs: 25,
+        killWaitMs: 25,
+        killImpl: () => true,
+        spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+      });
+
+      await expect(
+        adapter.start({
+          localPort: 4173,
+          streamId: "s-cf-start-eperm",
+          onPendingHandle: (h) => {
+            pendingClose = h.close;
+          },
+        }),
+      ).rejects.toThrow(/startup cf EPERM/);
+      expect(typeof pendingClose).toBe("function");
+      expect(killAttempts).toBe(1);
+
+      // Retained pending handle retries cleanly.
+      await pendingClose!();
+      expect(killAttempts).toBe(2);
+    }
   });
 });

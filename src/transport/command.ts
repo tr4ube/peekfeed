@@ -821,6 +821,10 @@ export interface CommandTunnelOptions {
   spawnImpl?: typeof spawn;
   /** Optional custom signal function for POSIX process-group teardown (for deterministic unit tests). */
   killImpl?: ProcessKillFn;
+  /** Override SIGTERM grace window in ms for teardown (defaults to 2000ms). */
+  termGraceMs?: number;
+  /** Override post-SIGKILL reap/probe window in ms for teardown (defaults to 1000ms). */
+  killWaitMs?: number;
   /** Optional custom teardown implementation (for deterministic unit tests). */
   terminateImpl?: (child: ChildProcess, groupKnownGone: () => boolean) => Promise<void>;
 }
@@ -1006,6 +1010,7 @@ export async function terminate(
   const shellWrapped = opts.shellWrapped ?? true;
   const pid = child.pid;
   const leaderGoneAtStart = child.exitCode !== null || !!child.signalCode;
+  let confirmedTerminated = false;
 
   try {
     if (isWindows && pid !== undefined) {
@@ -1017,6 +1022,7 @@ export async function terminate(
             "Failed to confirm tunnel process tree termination (shell leader already exited before tree kill; refusing to run taskkill on a potentially recycled PID)",
           );
         }
+        confirmedTerminated = true;
         return;
       }
       const res = await taskkill(pid);
@@ -1053,11 +1059,12 @@ export async function terminate(
       }
     } else if (!isWindows && pid !== undefined) {
       if (leaderGoneAtStart) {
-        if (groupKnownGone()) {
+        if (groupKnownGone() || !signalGroup(pid, 0, killFn)) {
+          confirmedTerminated = true;
           return;
         }
         // Once the POSIX group leader has exited and been reaped, the OS may reuse its PGID for
-        // an unrelated process group. Never signal an unpinned PGID blindly.
+        // an unrelated process group. Never send destructive signals to an unpinned PGID.
         throw new Error(
           "Failed to confirm tunnel process group termination (process group leader already exited before teardown; refusing to signal a potentially reused PGID)",
         );
@@ -1070,6 +1077,7 @@ export async function terminate(
         if (!termSignaled) {
           // ESRCH: entire group (including leader) is already confirmed absent.
           await waitForExit(child, killWaitMs);
+          confirmedTerminated = true;
           return;
         }
 
@@ -1081,6 +1089,10 @@ export async function terminate(
 
         // Re-verify the pinning leader is still alive before sending SIGKILL to `-pid`.
         if (child.exitCode !== null || !!child.signalCode) {
+          if (!signalGroup(pid, 0, killFn)) {
+            confirmedTerminated = true;
+            return;
+          }
           throw new Error(
             "Failed to confirm tunnel process group termination (process group leader exited during teardown; refusing to send SIGKILL to a potentially reused PGID)",
           );
@@ -1098,10 +1110,15 @@ export async function terminate(
         const termSignaled = signalGroup(pid, "SIGTERM", killFn);
         if (!termSignaled) {
           await waitForExit(child, killWaitMs);
+          confirmedTerminated = true;
           return;
         }
         if (!(await waitForGroupGone(pid, termGraceMs, killFn))) {
           if (child.exitCode !== null || !!child.signalCode) {
+            if (!signalGroup(pid, 0, killFn)) {
+              confirmedTerminated = true;
+              return;
+            }
             throw new Error(
               "Failed to confirm tunnel process group termination (process group leader exited during teardown; refusing to send SIGKILL to a potentially reused PGID)",
             );
@@ -1133,8 +1150,13 @@ export async function terminate(
         }
       }
     }
+    confirmedTerminated = true;
   } finally {
-    destroyStdio(child);
+    // Preserve the supervisor control pipe (stdin) and tracking pipes across retryable failures
+    // while the pinning supervisor is still alive so closing stdin cannot release the PGID pin.
+    if (confirmedTerminated || !pinnedPosixSupervisor || child.exitCode !== null || !!child.signalCode) {
+      destroyStdio(child);
+    }
   }
 }
 
@@ -1332,12 +1354,18 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       this.options.terminateImpl ??
       ((targetChild: ChildProcess, knownGone: () => boolean) => {
         if (!usePosixSupervisor) {
-          return terminate(targetChild, knownGone, { killImpl: killFn });
+          return terminate(targetChild, knownGone, {
+            killImpl: killFn,
+            termGraceMs: this.options.termGraceMs,
+            killWaitMs: this.options.killWaitMs,
+          });
         }
         const pipeAlreadyClosed = descendantPipeClosed;
         const innerAlreadyExited = innerExited;
         return terminate(targetChild, knownGone, {
           killImpl: killFn,
+          termGraceMs: this.options.termGraceMs,
+          killWaitMs: this.options.killWaitMs,
           pinnedPosixSupervisor: true,
           waitForDescendantsGone: (graceMs: number) => {
             if (!pipeAlreadyClosed) {

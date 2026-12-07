@@ -503,8 +503,13 @@ export interface ShareShutdownOptions {
   cleanup: () => Promise<CleanupFailure[]>;
   onError?: (message: string) => void;
   exit?: (code: number) => void;
-  /** Called once cleanup finishes with zero failures, right before `exit(0)`. */
-  onComplete?: () => void;
+  /**
+   * Exit code used once shutdown cleanup succeeds. Can be a number or getter so startup failures
+   * that enter retry-retention still exit non-zero once cleanup eventually succeeds. Defaults to 0.
+   */
+  successExitCode?: number | (() => number);
+  /** Called once cleanup finishes with zero failures, right before `exit(exitCode)`. */
+  onComplete?: (exitCode: number) => void;
   /**
    * Called when cleanup fails and the shutdown handle is retained for retry (instead of exiting
    * immediately and discarding the cleanup handle).
@@ -694,15 +699,42 @@ export function createShareShutdown(options: ShareShutdownOptions): () => Promis
         return;
       }
 
+      const resolvedExitCode =
+        typeof options.successExitCode === "function"
+          ? options.successExitCode()
+          : options.successExitCode;
+      const finalExitCode = typeof resolvedExitCode === "number" ? resolvedExitCode : 0;
+
       completedPromise = attemptPromise;
       inFlight = undefined;
-      options.onComplete?.();
-      exit(0);
+      options.onComplete?.(finalExitCode);
+      exit(finalExitCode);
     })();
 
     inFlight = attemptPromise;
     return attemptPromise;
   };
+}
+
+export async function handleShareStartupFailure(options: {
+  error: unknown;
+  shutdownTriggeredBySignal: boolean;
+  startupAborted: boolean;
+  activeSignalShutdown?: Promise<void>;
+  markStartupError: (error: Error) => void;
+  shutdown: () => Promise<void>;
+  onError?: (message: string) => void;
+}): Promise<void> {
+  if (options.shutdownTriggeredBySignal || options.startupAborted) {
+    // SIGINT/SIGTERM triggered shutdown during startup; let shutdown() own exit or retry retention.
+    await (options.activeSignalShutdown ?? options.shutdown());
+    return;
+  }
+  const startupFailure = toCleanupError(options.error);
+  options.markStartupError(startupFailure);
+  const onError = options.onError ?? ((message: string) => console.error(message));
+  onError(`[peekfeed] Error: ${sanitizeTerminalText(startupFailure.message)}`);
+  await options.shutdown();
 }
 
 async function runShare(flags: Record<string, string | boolean>): Promise<void> {
@@ -952,6 +984,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   let shutdownTriggeredBySignal = false;
   let activeSignalShutdown: Promise<void> | undefined;
+  let startupError: Error | undefined;
   const onSignal = () => {
     shutdownTriggeredBySignal = true;
     activeSignalShutdown = shutdown();
@@ -980,10 +1013,11 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       stop?.();
     },
     cleanup: cleanupResources,
-    onComplete: () => {
+    successExitCode: () => (startupError ? 1 : 0),
+    onComplete: (exitCode) => {
       clearRetryKeepAlive();
       detachSignalHandlers();
-      process.exitCode = 0;
+      process.exitCode = exitCode;
     },
     onFailureRetained: () => {
       process.exitCode = 1;
@@ -1223,24 +1257,17 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       startedAt: now,
     });
   } catch (err) {
-    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
-      // SIGINT/SIGTERM triggered shutdown during startup; let shutdown() own exit or retry retention.
-      await (activeSignalShutdown ?? shutdown());
-      return;
-    }
-    const cleanupErrors = await cleanupResources();
-    for (const failure of cleanupErrors) {
-      console.error(
-        `[peekfeed] Cleanup failed (${failure.resource}): ${sanitizeTerminalText(failure.error.message)}`,
-      );
-    }
-    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
-      await (activeSignalShutdown ?? shutdown());
-      return;
-    }
-    clearRetryKeepAlive();
-    detachSignalHandlers();
-    throw err;
+    await handleShareStartupFailure({
+      error: err,
+      shutdownTriggeredBySignal,
+      startupAborted: startupAbort.signal.aborted,
+      activeSignalShutdown,
+      markStartupError: (startupFailure) => {
+        startupError = startupFailure;
+      },
+      shutdown,
+    });
+    return;
   }
 
   expiryWatcher = setInterval(() => {
