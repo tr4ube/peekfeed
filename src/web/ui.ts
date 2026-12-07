@@ -3701,17 +3701,22 @@ ${SHARED_VIEWER_JS}
             }
           }
           if (liveBuffer && liveBuffer.length > 0) {
+            const unverifiedBoundarySeq = targetLatestSeq !== null ? targetLatestSeq : cursor;
             for (let i = 0; i < liveBuffer.length; i += 1) {
               const buffered = liveBuffer[i];
               const liveEv = buffered && buffered.ev ? buffered.ev : buffered;
               const liveRev = buffered && typeof buffered.revision === "number" ? buffered.revision : null;
               if (baselineRev !== null && liveRev !== baselineRev) continue;
               const liveLatest = eventLatestSeq(liveEv);
-              if (liveLatest == null || liveLatest <= cursor) continue;
+              if (liveLatest == null) continue;
+              if (baselineRev === null && liveLatest <= unverifiedBoundarySeq) continue;
               if (!isEventAllowedByDisclosure(liveEv, effectiveLevel)) continue;
               const safeLiveEv = sanitizeEventForClientDisclosure(liveEv, effectiveLevel);
               if (liveLatest > stagedMaxSeq) stagedMaxSeq = liveLatest;
-              upsertEventRecord(received, byEventId, seenNoIdSeqs, safeLiveEv);
+              const liveRes = upsertEventRecord(received, byEventId, seenNoIdSeqs, safeLiveEv);
+              if (liveRes.changed) {
+                totalAdded += 1;
+              }
             }
           }
           maxSeenSeq = stagedMaxSeq;

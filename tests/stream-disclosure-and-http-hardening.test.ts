@@ -5912,3 +5912,165 @@ describe("Astra re-review round 5: fixed resync latestSeq boundary & O(1) Subage
     }
   });
 });
+
+describe("Astra re-review round 6: live-buffer merge when retention window advances during resync", () => {
+  test("preserves revision-verified buffered SSE event 11 when status.latestSeq=10, buffered SSE=11..13, and 2-event backlog returns [12, 13]", async () => {
+    const piiEmail = "retention.window.owner@example.test";
+    const session = new SharedStreamSession({
+      title: `Retention Resync for ${piiEmail}`,
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      maxBufferedEvents: 2,
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+
+    for (let i = 1; i <= 10; i += 1) {
+      const res = session.ingest({
+        id: `ret-init-${i}`,
+        ts: 1_700_000_000_000 + i * 100,
+        kind: "message",
+        role: "assistant",
+        text: `Initial message #${i} for ${piiEmail}`,
+      });
+      expect(res.status).toBe("emitted");
+    }
+
+    let guestId = "";
+    let triggerRetentionAdvance = false;
+    let resyncStatusLatestSeq: number | null = null;
+    let resyncBacklogSeqs: number[] = [];
+
+    const { api, getEl, eventSources } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "RetentionViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "synthetic-retention-resync-token",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        const snapshot = session.getStatusForGuest(guestId);
+        if (triggerRetentionAdvance) {
+          triggerRetentionAdvance = false;
+          resyncStatusLatestSeq = snapshot.latestSeq;
+          // After status snapshot (latestSeq=10) is captured under rev=1, ingest 3 new events
+          // (seqs 11, 12, 13) and deliver them over SSE into the resync live buffer.
+          // With maxBufferedEvents=2, the server's backlog window advances to [12, 13], evicting 11.
+          const labels = ["Buffered event eleven", "Buffered event twelve", "Buffered event thirteen"];
+          for (let offset = 0; offset < labels.length; offset += 1) {
+            const seqNum = 11 + offset;
+            const liveRes = session.ingest({
+              id: `ret-ev-${seqNum}`,
+              ts: 1_700_100_000_000 + seqNum * 100,
+              kind: "message",
+              role: "assistant",
+              text: `${labels[offset]} for ${piiEmail}`,
+            });
+            expect(liveRes.status).toBe("emitted");
+            if (liveRes.status === "emitted") {
+              expect(liveRes.event.seq).toBe(seqNum);
+              eventSources[0]?.emit("stream_event", liveRes.event);
+            }
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => snapshot,
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, {
+          afterSeq,
+          limit,
+          direction: "forward",
+        });
+        if (resyncStatusLatestSeq !== null) {
+          resyncBacklogSeqs = events.map((ev) => ev.seq);
+        }
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    // Wait for initial boot to settle.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(eventSources).toHaveLength(1);
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    expect(api.getReceived().map((ev) => ev.seq)).toEqual([9, 10]);
+    expect(api.getMaxSeq()).toBe(10);
+
+    // Host toggles redactPii ON (rev 0 -> 1); trigger resync while retention window advances past seq 11.
+    session.setDisclosure({ redactPii: true });
+    expect(session.getDisclosureRevision()).toBe(1);
+    triggerRetentionAdvance = true;
+
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Confirm we actually reproduced the exact failing setup: status.latestSeq=10, backlog=[12, 13].
+    expect(resyncStatusLatestSeq).toBe(10);
+    expect(resyncBacklogSeqs).toEqual([12, 13]);
+
+    // Event 11 MUST be preserved in order alongside 12 and 13, with zero duplicates!
+    const finalReceived = api.getReceived();
+    expect(finalReceived.map((ev) => ev.seq)).toEqual([11, 12, 13]);
+    expect(finalReceived.map((ev) => ev.id)).toEqual(["ret-ev-11", "ret-ev-12", "ret-ev-13"]);
+    expect(api.getMaxSeq()).toBe(13);
+
+    const feedHtml = getEl("g-feed").innerHTML;
+    expect(feedHtml).not.toContain("Refreshing view…");
+    expect(feedHtml).not.toContain(piiEmail);
+    expect(feedHtml).toContain("REDACTED:EMAIL");
+
+    const idx11 = feedHtml.indexOf("Buffered event eleven");
+    const idx12 = feedHtml.indexOf("Buffered event twelve");
+    const idx13 = feedHtml.indexOf("Buffered event thirteen");
+    expect(idx11).toBeGreaterThan(-1);
+    expect(idx12).toBeGreaterThan(idx11);
+    expect(idx13).toBeGreaterThan(idx12);
+
+    // Ensure no duplicate rendering of overlapping events 12 and 13 (or 11).
+    expect(feedHtml.split("Buffered event eleven").length - 1).toBe(1);
+    expect(feedHtml.split("Buffered event twelve").length - 1).toBe(1);
+    expect(feedHtml.split("Buffered event thirteen").length - 1).toBe(1);
+  });
+});
