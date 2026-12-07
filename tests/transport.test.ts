@@ -217,7 +217,7 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
     }
   });
 
-  posixTest("early wrapper exit with surviving grandchild fails closed instead of signaling unverified PGID", async () => {
+  posixTest("early wrapper exit with surviving grandchild fails closed with TunnelTerminationError (no unsafe PGID kill) and resolves retry once gone", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
     const childPidFile = join(dir, "child.pid");
     let childPid = 0;
@@ -235,10 +235,20 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
       expect(caught).toBeInstanceOf(TunnelTerminationError);
       expect((caught as Error).message).toMatch(/exited early/);
       expect((caught as Error).message).toMatch(/ownership can no longer be verified/i);
+      expect(typeof (caught as TunnelTerminationError).retryClose).toBe("function");
+
       childPid = readPid(childPidFile);
       // Leader already exited while grandchild kept the PGID alive, so the adapter refused
       // to send SIGTERM/SIGKILL to a potentially recycled PGID.
       expect(pidAlive(childPid)).toBe(true);
+      await expect((caught as TunnelTerminationError).retryClose!()).rejects.toBeInstanceOf(
+        TunnelTerminationError,
+      );
+
+      // Once descendant exits, non-destructive probe confirms ESRCH and retry resolves cleanly.
+      process.kill(childPid, "SIGKILL");
+      expect(await waitFor(() => !pidAlive(childPid), 3000)).toBe(true);
+      await expect((caught as TunnelTerminationError).retryClose!()).resolves.toBeUndefined();
     } finally {
       if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
       rmSync(dir, { recursive: true, force: true });
@@ -457,7 +467,7 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     expect(taskkillCalls).toBe(1);
   });
 
-  test("leader alive + taskkill failure falls back to child.kill() and preserves TunnelTerminationError without retrying taskkill", async () => {
+  test("leader alive + taskkill failure rejects with TunnelTerminationError without calling child.kill(), and if leader later exits retry preserves prior error without re-invoking taskkill", async () => {
     const { child, killed } = fakeChild(false);
     const boom = new Error("boom");
     let taskkillCalls = 0;
@@ -471,13 +481,16 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     } catch (err) {
       caught = err;
     }
-    expect(killed).toEqual(["kill"]);
+    // Must keep the leader alive so retries can still invoke taskkill /T /F /PID <leaderPid>.
+    expect(killed).toEqual([]);
+    expect(child.exitCode).toBeNull();
     expect(taskkillCalls).toBe(1);
     expect(caught).toBeInstanceOf(TunnelTerminationError);
     expect((caught as Error).message).toMatch(/taskkill/);
     expect((caught as Error).cause).toBe(boom);
 
-    // Retry after leader exited must preserve the unconfirmed error and never call taskkill again.
+    // If the leader later exits before retry, retry must preserve the prior failure without calling taskkill on the retired PID.
+    (child as any).exitCode = 0;
     let retryErr: unknown;
     try {
       await terminate(child, () => false, win(async () => {
@@ -490,18 +503,25 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     expect(retryErr).toBeInstanceOf(TunnelTerminationError);
     expect((retryErr as Error).cause).toBe(boom);
     expect(taskkillCalls).toBe(1);
-    expect(killed).toEqual(["kill"]);
+    expect(killed).toEqual([]);
   });
 
-  test("CommandTunnelAdapter Windows close() preserves unconfirmed TunnelTerminationError across retries when worker survives after fallback child.kill()", async () => {
+  test("leader alive + taskkill not-found (128) still rejects with TunnelTerminationError without calling child.kill()", async () => {
+    const { child, killed } = fakeChild(false);
+    await expect(
+      terminate(child, () => false, win(async () => ({ code: 128 }))),
+    ).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(killed).toEqual([]);
+    expect(child.exitCode).toBeNull();
+  });
+
+  test("CommandTunnelAdapter Windows close() rejects with TunnelTerminationError when taskkill fails without calling child.kill() and retries against intact leader", async () => {
     const pid = 54321;
     const child = new EventEmitter() as ChildProcess;
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     let exitCode: number | null = null;
     let killCalls = 0;
-    // Model a descendant tunnel worker that survives when fallback child.kill() only kills the shell.
-    const workerAlive = true;
     Object.defineProperty(child, "pid", { value: pid });
     Object.defineProperty(child, "stdout", { value: stdout });
     Object.defineProperty(child, "stderr", { value: stderr });
@@ -528,9 +548,9 @@ describe("terminate() Windows branch (injected taskkill)", () => {
         if (taskkillAttempt === 1) {
           return { code: null, error: taskkillError };
         }
-        // If erroneously retried after the shell exited, taskkill would report 128 even though
-        // the descendant worker is still running.
-        return { code: 128 };
+        exitCode = 0;
+        child.emit("exit", 0, null);
+        return { code: 0 };
       },
       spawnImpl: (() => {
         setTimeout(() => {
@@ -547,30 +567,24 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     } catch (err) {
       closeErr = err;
     }
-    expect(killCalls).toBe(1);
+    expect(killCalls).toBe(0);
+    expect(exitCode).toBeNull();
     expect(taskkillAttempt).toBe(1);
-    expect(workerAlive).toBe(true);
     expect(closeErr).toBeInstanceOf(TunnelTerminationError);
     expect((closeErr as Error).message).toMatch(/taskkill/);
     expect((closeErr as Error).cause).toBe(taskkillError);
 
-    // Subsequent close() retries must NOT call taskkill on the retired PID or treat 128 as success:
-    // they must continue rejecting with the unconfirmed TunnelTerminationError while the worker may survive.
-    let retryErr: unknown;
-    try {
-      await handle.close();
-    } catch (err) {
-      retryErr = err;
-    }
-    expect(retryErr).toBeInstanceOf(TunnelTerminationError);
-    expect((retryErr as Error).message).toMatch(/taskkill/);
-    expect((retryErr as Error).cause).toBe(taskkillError);
-    expect(taskkillAttempt).toBe(1);
-    expect(killCalls).toBe(1);
-    expect(workerAlive).toBe(true);
+    // Rejection is not cached: retrying taskkill /T /F against the intact process tree resolves cleanly.
+    await expect(handle.close()).resolves.toBeUndefined();
+    expect(taskkillAttempt).toBe(2);
+    expect(killCalls).toBe(0);
+
+    // Subsequent close() after confirmed tree termination never invokes taskkill again.
+    await expect(handle.close()).resolves.toBeUndefined();
+    expect(taskkillAttempt).toBe(2);
   });
 
-  test("CommandTunnelAdapter Windows close() rejects with TunnelTerminationError on non-zero taskkill exit code even when child.kill() succeeds", async () => {
+  test("CommandTunnelAdapter Windows close() rejects with TunnelTerminationError on non-zero taskkill exit code without calling child.kill()", async () => {
     const pid = 54322;
     const child = new EventEmitter() as ChildProcess;
     const stdout = new PassThrough();
@@ -610,13 +624,20 @@ describe("terminate() Windows branch (injected taskkill)", () => {
 
     const handle = await adapter.start({ localPort: 4173, streamId: "win-taskkill-2" });
     await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-    expect(killCalls).toBe(1);
+    expect(killCalls).toBe(0);
+    expect(exitCode).toBeNull();
     expect(taskkillCalls).toBe(1);
 
-    // Retry must also fail closed without invoking taskkill on the retired PID.
+    // Retry while leader is still alive re-runs taskkill against the intact leader (still fails with code 1).
     await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-    expect(killCalls).toBe(1);
-    expect(taskkillCalls).toBe(1);
+    expect(killCalls).toBe(0);
+    expect(taskkillCalls).toBe(2);
+
+    // Once leader exits without confirmed tree termination, retry fails closed without invoking taskkill on the retired PID.
+    exitCode = 0;
+    child.emit("exit", 0, null);
+    await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(taskkillCalls).toBe(2);
   });
 
   test("CommandTunnelAdapter Windows delayed close() after natural leader exit never invokes taskkill on a retired/reused PID and rejects with TunnelTerminationError", async () => {
@@ -680,9 +701,10 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     Object.defineProperty(child, "exitCode", { get: () => exitCode });
     Object.defineProperty(child, "signalCode", { get: () => null });
     child.kill = (() => {
-      // Fallback kill fails to terminate the live leader, so PID remains pinned by the leader.
       killCalls += 1;
-      return false;
+      exitCode = 1;
+      queueMicrotask(() => child.emit("exit", 1, null));
+      return true;
     }) as ChildProcess["kill"];
 
     const adapter = new CommandTunnelAdapter({
@@ -712,11 +734,13 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     const handle = await adapter.start({ localPort: 4173, streamId: "win-retry-alive" });
     await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
     expect(taskkillAttempt).toBe(1);
-    expect(killCalls).toBe(1);
+    expect(killCalls).toBe(0);
+    expect(exitCode).toBeNull();
 
     // Leader is still alive, so retrying close() safely re-runs taskkill and resolves on exit 0.
     await expect(handle.close()).resolves.toBeUndefined();
     expect(taskkillAttempt).toBe(2);
+    expect(killCalls).toBe(0);
 
     // Subsequent close() after confirmed tree termination resolves without invoking taskkill again.
     await expect(handle.close()).resolves.toBeUndefined();

@@ -220,7 +220,7 @@ export async function terminate(
       }
 
       const res = await taskkill(pid);
-      if (res.code === 0) {
+      if (!res.error && res.code === 0) {
         windowsPriorFailures.delete(child);
         windowsConfirmedTrees.add(child);
         markGroupGone();
@@ -231,39 +231,22 @@ export async function terminate(
           ? `error: ${res.error.message}`
           : `exit code ${res.code}`;
         if (!leaderGone) {
-          // Tree kill failed with a live leader: perform best-effort leader cleanup, then still
-          // fail closed because descendant tunnel subprocesses may survive a failed tree kill.
-          let fallbackKillError: unknown;
-          try {
-            child.kill();
-          } catch (err) {
-            if (!isErrnoCode(err, "ESRCH")) {
-              fallbackKillError = err;
-            }
-          }
-          await waitForExit(child, termGraceMs);
-          if (!hasChildExited()) {
-            const cause = res.error ?? fallbackKillError;
-            const err = new TunnelTerminationError(
-              `Failed to terminate tunnel process tree (taskkill ${taskkillReason}): leader did not exit after fallback kill`,
-              cause ? { cause } : undefined,
-            );
-            windowsPriorFailures.set(child, err);
-            throw err;
-          }
-          windowsPriorFailures.delete(child);
+          // Never fall back to child.kill() when taskkill /T /F fails: killing only the shell
+          // leader can leave tunnel descendants running and sever the process tree so retries
+          // can no longer invoke taskkill /T /F /PID <leaderPid>. Keep the leader intact so
+          // subsequent retries can re-run taskkill against the full tree.
           const err = new TunnelTerminationError(
-            `Failed to confirm tunnel process tree termination (taskkill ${taskkillReason}): leader exited after fallback kill, but descendant subprocesses may still be running`,
+            `Failed to terminate tunnel process tree (pid=${pid}, taskkill ${taskkillReason})`,
             res.error ? { cause: res.error } : undefined,
           );
-          windowsUnconfirmedErrors.set(child, err);
+          windowsPriorFailures.set(child, err);
           throw err;
         }
         // Leader exited during a non-zero taskkill (including exit code 128 "not found"):
         // taskkill never confirmed descendant termination, and the retired PID must not be retried.
         windowsPriorFailures.delete(child);
         const err = new TunnelTerminationError(
-          `Failed to confirm tunnel process tree termination (taskkill ${taskkillReason}): leader exited without confirmed tree termination and descendant subprocesses may still be running`,
+          `Failed to confirm tunnel process tree termination (pid=${pid}, taskkill ${taskkillReason}): leader exited without confirmed tree termination and descendant subprocesses may still be running`,
           res.error ? { cause: res.error } : undefined,
         );
         windowsUnconfirmedErrors.set(child, err);
@@ -348,8 +331,8 @@ export async function terminate(
           markGroupGone();
         }
       }
-    } else if (!leaderGoneAtStart) {
-      // No pid (e.g. injected spawn stub): fall back to signalling the child directly.
+    } else if (!hasChildExited()) {
+      // No usable pid (e.g. injected spawn stub): fall back to signalling the child directly.
       const exited = waitForExit(child, termGraceMs);
       let signalError: unknown;
       try {
@@ -460,7 +443,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const canSignalPid =
       pid !== undefined && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
     let childExited = child.exitCode !== null || Boolean(child.signalCode);
-    let groupGone = false;
+    let groupGone =
+      !isWindows && childExited && canSignalPid && !isGroupAlive(pid, killProcess);
     const groupKnownGone = () => groupGone;
     const markGroupGone = () => {
       groupGone = true;
@@ -474,15 +458,28 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       hasExited: () => childExited,
       markGroupGone,
     };
-    if (!isWindows && childExited && canSignalPid && !isGroupAlive(pid, killProcess)) {
-      groupGone = true;
-    }
     child.once("exit", () => {
       childExited = true;
       if (!isWindows && canSignalPid && !groupGone && !isGroupAlive(pid, killProcess)) {
         groupGone = true;
       }
     });
+
+    let closePromise: Promise<void> | undefined;
+    // Not `async`: concurrent callers share the exact same promise; rejections clear so retries can run.
+    const stopChild = (): Promise<void> => {
+      if (closePromise) {
+        return closePromise;
+      }
+      const promise = stopProcess(child, groupKnownGone, terminateOpts).catch((err) => {
+        if (closePromise === promise) {
+          closePromise = undefined;
+        }
+        throw err;
+      });
+      closePromise = promise;
+      return promise;
+    };
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
@@ -501,25 +498,25 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         child.stderr?.off("data", onData);
         if (err) {
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
-          void stopProcess(child, groupKnownGone, terminateOpts).then(
+          void stopChild().then(
             () => rejectUrl(err),
             (teardownErr) =>
               rejectUrl(
                 new TunnelTerminationError(
                   `${err.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-                  { cause: teardownErr },
+                  { cause: teardownErr, retryClose: () => stopChild() },
                 ),
               ),
           );
         } else if (params.signal?.aborted) {
           const abortErr = new Error("Tunnel command startup aborted");
-          void stopProcess(child, groupKnownGone, terminateOpts).then(
+          void stopChild().then(
             () => rejectUrl(abortErr),
             (teardownErr) =>
               rejectUrl(
                 new TunnelTerminationError(
                   `${abortErr.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-                  { cause: teardownErr },
+                  { cause: teardownErr, retryClose: () => stopChild() },
                 ),
               ),
           );
@@ -557,24 +554,10 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       }
     });
 
-    let closePromise: Promise<void> | undefined;
     return {
       mode: "local_tunnel",
       publicUrl,
-      // Not `async`: concurrent callers share the exact same promise; rejections clear so retries can run.
-      close: () => {
-        if (closePromise) {
-          return closePromise;
-        }
-        const promise = stopProcess(child, groupKnownGone, terminateOpts).catch((err) => {
-          if (closePromise === promise) {
-            closePromise = undefined;
-          }
-          throw err;
-        });
-        closePromise = promise;
-        return promise;
-      },
+      close: () => stopChild(),
     };
   }
 }

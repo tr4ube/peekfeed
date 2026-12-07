@@ -2089,7 +2089,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
               rejectUrl(
                 new TunnelTerminationError(
                   `${err.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-                  { cause: teardownErr },
+                  { cause: teardownErr, retryClose: () => stopChild() },
                 ),
               ),
           );
@@ -2101,7 +2101,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
               rejectUrl(
                 new TunnelTerminationError(
                   `${abortErr.message}; ${teardownErr instanceof Error ? teardownErr.message : String(teardownErr)}`,
-                  { cause: teardownErr },
+                  { cause: teardownErr, retryClose: () => stopChild() },
                 ),
               ),
           );

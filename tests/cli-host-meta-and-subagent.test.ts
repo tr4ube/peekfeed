@@ -50,7 +50,7 @@ import {
   resolveCloudflaredBinary,
   TunnelTerminationError,
 } from "../src/transport/cloudflare.ts";
-import { CommandTunnelAdapter } from "../src/transport/command.ts";
+import { CommandTunnelAdapter, terminate as terminateCommandTunnel } from "../src/transport/command.ts";
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const HOST_META_MODULE_PATH = fileURLToPath(new URL("../src/server/host-meta.ts", import.meta.url));
@@ -9256,6 +9256,140 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     expect(killLog3.some((entry) => entry.target === -pid3 && entry.signal === "SIGKILL")).toBe(
       false,
     );
+
+    // Case 4 (CommandTunnelAdapter): Leader exits while descendant keeps PGID alive -> OS recycles
+    // PGID before close() -> initial close() AND retry close() perform ONLY non-destructive probes,
+    // send ZERO SIGTERM/SIGKILL, and fail closed until ESRCH retires the PGID.
+    const cmdPid1 = 525261;
+    let cmdGroupPresent1 = true;
+    const cmdKillLog1: Array<{ target: number; signal: string | number | undefined }> = [];
+    let cmdChildKillCalls1 = 0;
+
+    const cmdChild1 = new EventEmitter() as ChildProcess;
+    const cmdStdout1 = new PassThrough();
+    const cmdStderr1 = new PassThrough();
+    let cmdExitCode1: number | null = null;
+    Object.defineProperty(cmdChild1, "pid", { value: cmdPid1 });
+    Object.defineProperty(cmdChild1, "stdout", { value: cmdStdout1 });
+    Object.defineProperty(cmdChild1, "stderr", { value: cmdStderr1 });
+    Object.defineProperty(cmdChild1, "exitCode", { get: () => cmdExitCode1 });
+    Object.defineProperty(cmdChild1, "signalCode", { get: () => null });
+    cmdChild1.kill = (() => {
+      cmdChildKillCalls1 += 1;
+      return true;
+    }) as ChildProcess["kill"];
+
+    const cmdAdapter1 = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        cmdKillLog1.push({ target, signal });
+        if (target === -cmdPid1 && cmdGroupPresent1) {
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process group");
+      }) as typeof process.kill,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          cmdStdout1.write("https://cmd-recycled-pgid-1.example.test\n");
+        }, 10);
+        return cmdChild1;
+      }) as unknown as typeof spawn,
+    });
+
+    const cmdHandle1 = await cmdAdapter1.start({ localPort: 4173, streamId: "cmd-recycled-pgid-1" });
+    cmdExitCode1 = 0;
+    cmdChild1.emit("exit", 0, null);
+    expect(cmdKillLog1).toEqual([{ target: -cmdPid1, signal: 0 }]);
+
+    // Descendant exits and OS recycles PGID -> initial close() and retry close() never send SIGTERM/SIGKILL.
+    cmdKillLog1.length = 0;
+    await expect(cmdHandle1.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    await expect(cmdHandle1.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(cmdKillLog1).toEqual([
+      { target: -cmdPid1, signal: 0 },
+      { target: -cmdPid1, signal: 0 },
+    ]);
+    expect(cmdChildKillCalls1).toBe(0);
+
+    // Once probe observes ESRCH, retry close() resolves cleanly and retires PGID permanently.
+    cmdGroupPresent1 = false;
+    cmdKillLog1.length = 0;
+    await expect(cmdHandle1.close()).resolves.toBeUndefined();
+    expect(cmdKillLog1).toEqual([{ target: -cmdPid1, signal: 0 }]);
+
+    // Even if OS later recycles the PGID again, subsequent close() never probes or signals it.
+    cmdGroupPresent1 = true;
+    cmdKillLog1.length = 0;
+    await expect(cmdHandle1.close()).resolves.toBeUndefined();
+    expect(cmdKillLog1).toEqual([]);
+
+    // Case 5 (CommandTunnelAdapter): Leader is alive at close() (SIGTERM sent to -pid), exits
+    // during termGraceMs while descendant (or recycled PGID) keeps -pid alive -> escalation MUST
+    // NOT send SIGKILL to -pid, retries MUST NOT send SIGTERM/SIGKILL, and retry resolves on ESRCH.
+    const cmdPid2 = 525262;
+    let cmdGroupPresent2 = true;
+    const cmdKillLog2: Array<{ target: number; signal: string | number | undefined }> = [];
+    const cmdChild2 = new EventEmitter() as ChildProcess;
+    const cmdStdout2 = new PassThrough();
+    const cmdStderr2 = new PassThrough();
+    let cmdExitCode2: number | null = null;
+    Object.defineProperty(cmdChild2, "pid", { value: cmdPid2 });
+    Object.defineProperty(cmdChild2, "stdout", { value: cmdStdout2 });
+    Object.defineProperty(cmdChild2, "stderr", { value: cmdStderr2 });
+    Object.defineProperty(cmdChild2, "exitCode", { get: () => cmdExitCode2 });
+    Object.defineProperty(cmdChild2, "signalCode", { get: () => null });
+    cmdChild2.kill = (() => true) as ChildProcess["kill"];
+
+    const cmdAdapter2 = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      termGraceMs: 40,
+      killWaitMs: 40,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        cmdKillLog2.push({ target, signal });
+        if (target === -cmdPid2 && signal === "SIGTERM") {
+          cmdExitCode2 = 0;
+          queueMicrotask(() => cmdChild2.emit("exit", 0, null));
+        }
+        if (target === -cmdPid2 && cmdGroupPresent2) {
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process group");
+      }) as typeof process.kill,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          cmdStdout2.write("https://cmd-recycled-pgid-2.example.test\n");
+        }, 10);
+        return cmdChild2;
+      }) as unknown as typeof spawn,
+    });
+
+    const cmdHandle2 = await cmdAdapter2.start({ localPort: 4173, streamId: "cmd-recycled-pgid-2" });
+    await expect(cmdHandle2.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(cmdKillLog2.some((entry) => entry.target === -cmdPid2 && entry.signal === "SIGTERM")).toBe(
+      true,
+    );
+    expect(cmdKillLog2.some((entry) => entry.target === -cmdPid2 && entry.signal === "SIGKILL")).toBe(
+      false,
+    );
+
+    // Retrying while group is still present sends ZERO SIGTERM/SIGKILL (non-destructive probe only).
+    cmdKillLog2.length = 0;
+    await expect(cmdHandle2.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(cmdKillLog2).toEqual([{ target: -cmdPid2, signal: 0 }]);
+
+    // Once group disappears (ESRCH), retry resolves cleanly and retires PGID.
+    cmdGroupPresent2 = false;
+    cmdKillLog2.length = 0;
+    await expect(cmdHandle2.close()).resolves.toBeUndefined();
+    expect(cmdKillLog2).toEqual([{ target: -cmdPid2, signal: 0 }]);
+    cmdGroupPresent2 = true;
+    cmdKillLog2.length = 0;
+    await expect(cmdHandle2.close()).resolves.toBeUndefined();
+    expect(cmdKillLog2).toEqual([]);
   });
 
   test("Astra re-review Finding 3: PATH entries containing symlink/.. select the OS-resolved executable (/b/cloudflared) instead of lexically collapsing to /a/cloudflared", async () => {
@@ -9638,6 +9772,588 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         process.env.PATH = savedPath;
       }
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 2 (Windows): CommandTunnelAdapter rejects failed taskkill with TunnelTerminationError without calling child.kill() even if leader would exit", async () => {
+    // 1. Direct terminate() check: taskkill fails while shell leader is alive; child.kill() is
+    //    instrumented to exit the leader if called. Teardown MUST reject with TunnelTerminationError
+    //    and MUST NOT call child.kill(), keeping the leader tree intact for a subsequent retry.
+    const child1 = new EventEmitter() as ChildProcess;
+    let exitCode1: number | null = null;
+    let childKillCalls1 = 0;
+    Object.defineProperty(child1, "pid", { value: 44101 });
+    Object.defineProperty(child1, "exitCode", { get: () => exitCode1 });
+    Object.defineProperty(child1, "signalCode", { get: () => null });
+    child1.kill = (() => {
+      childKillCalls1 += 1;
+      exitCode1 = 1;
+      queueMicrotask(() => child1.emit("exit", 1, null));
+      return true;
+    }) as ChildProcess["kill"];
+
+    const taskkillCalls1: number[] = [];
+    let taskkillAttempt1 = 0;
+    const taskkill1 = async (pid: number) => {
+      taskkillCalls1.push(pid);
+      taskkillAttempt1 += 1;
+      if (taskkillAttempt1 === 1) {
+        return { code: 1 };
+      }
+      if (taskkillAttempt1 === 2) {
+        return { code: null, error: new Error("taskkill access denied") };
+      }
+      exitCode1 = 0;
+      child1.emit("exit", 0, null);
+      return { code: 0 };
+    };
+
+    await expect(
+      terminateCommandTunnel(child1, () => false, { isWindows: true, taskkill: taskkill1 }),
+    ).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(childKillCalls1).toBe(0);
+    expect(exitCode1).toBeNull();
+
+    const secondErr = await terminateCommandTunnel(child1, () => false, {
+      isWindows: true,
+      taskkill: taskkill1,
+    }).catch((err) => err);
+    expect(secondErr).toBeInstanceOf(TunnelTerminationError);
+    expect(((secondErr as Error).cause as Error)?.message).toBe("taskkill access denied");
+    expect(childKillCalls1).toBe(0);
+    expect(exitCode1).toBeNull();
+
+    // Retry once taskkill /T /F succeeds against the still-intact leader PID -> resolves cleanly.
+    await expect(
+      terminateCommandTunnel(child1, () => false, { isWindows: true, taskkill: taskkill1 }),
+    ).resolves.toBeUndefined();
+    expect(taskkillCalls1).toEqual([44101, 44101, 44101]);
+    expect(childKillCalls1).toBe(0);
+
+    // 2. Leader exits during/after a failed taskkill -> still rejects with TunnelTerminationError
+    //    because descendant termination was NOT confirmed.
+    const child2 = new EventEmitter() as ChildProcess;
+    let exitCode2: number | null = null;
+    let childKillCalls2 = 0;
+    Object.defineProperty(child2, "pid", { value: 44102 });
+    Object.defineProperty(child2, "exitCode", { get: () => exitCode2 });
+    Object.defineProperty(child2, "signalCode", { get: () => null });
+    child2.kill = (() => {
+      childKillCalls2 += 1;
+      return true;
+    }) as ChildProcess["kill"];
+
+    await expect(
+      terminateCommandTunnel(child2, () => false, {
+        isWindows: true,
+        taskkill: async () => {
+          exitCode2 = 0;
+          child2.emit("exit", 0, null);
+          return { code: 1 };
+        },
+      }),
+    ).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(childKillCalls2).toBe(0);
+
+    // 3. End-to-end CommandTunnelAdapter (isWindows: true) close() rejects on failed taskkill
+    //    without calling child.kill(), and retries taskkill /T /F /PID <leaderPid> until success.
+    const child3 = new EventEmitter() as ChildProcess;
+    const stdout3 = new PassThrough();
+    const stderr3 = new PassThrough();
+    let exitCode3: number | null = null;
+    let childKillCalls3 = 0;
+    Object.defineProperty(child3, "pid", { value: 44103 });
+    Object.defineProperty(child3, "stdout", { value: stdout3 });
+    Object.defineProperty(child3, "stderr", { value: stderr3 });
+    Object.defineProperty(child3, "exitCode", { get: () => exitCode3 });
+    Object.defineProperty(child3, "signalCode", { get: () => null });
+    child3.kill = (() => {
+      childKillCalls3 += 1;
+      exitCode3 = 1;
+      queueMicrotask(() => child3.emit("exit", 1, null));
+      return true;
+    }) as ChildProcess["kill"];
+
+    let winAttempts = 0;
+    const winAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-win-tunnel --port {port}",
+      startupTimeoutMs: 5_000,
+      isWindows: true,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          stdout3.write("https://win-tree-kill.example.test\n");
+        }, 10);
+        return child3;
+      }) as unknown as typeof spawn,
+      taskkillImpl: async (pid) => {
+        expect(pid).toBe(44103);
+        winAttempts += 1;
+        if (winAttempts === 1) {
+          return { code: 1 };
+        }
+        exitCode3 = 0;
+        child3.emit("exit", 0, null);
+        return { code: 0 };
+      },
+    });
+
+    const winHandle = await winAdapter.start({ localPort: 4173, streamId: "win-tree-1" });
+    await expect(winHandle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+    expect(childKillCalls3).toBe(0);
+    expect(exitCode3).toBeNull();
+
+    await expect(winHandle.close()).resolves.toBeUndefined();
+    expect(winAttempts).toBe(2);
+    expect(childKillCalls3).toBe(0);
+  });
+
+  test("Astra re-review Finding 3a: CloudflareTunnelAdapter pre-URL abort teardown failure retains retryClose handle across launcher.close() retries", async () => {
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    const dirA = makeTempDir("launcher-preurl-cf-retry");
+    const wsA = resolve(dirA, "workspace");
+    mkdirSync(wsA, { recursive: true, mode: 0o700 });
+    chmodSync(wsA, 0o700);
+
+    let cfSpawnedResolve!: () => void;
+    const cfSpawned = new Promise<void>((r) => {
+      cfSpawnedResolve = r;
+    });
+    const cfPid = 535351;
+    let cfAlive = true;
+    let cfFailTeardown = true;
+    let cfTermAttempts = 0;
+    let cfExitCode: number | null = null;
+    const cfChild = new EventEmitter() as ChildProcess;
+    const cfStdout = new PassThrough();
+    const cfStderr = new PassThrough();
+    Object.defineProperty(cfChild, "pid", { value: cfPid });
+    Object.defineProperty(cfChild, "stdout", { value: cfStdout });
+    Object.defineProperty(cfChild, "stderr", { value: cfStderr });
+    Object.defineProperty(cfChild, "exitCode", { get: () => cfExitCode });
+    Object.defineProperty(cfChild, "signalCode", { get: () => null });
+    cfChild.kill = ((signal?: NodeJS.Signals | number) => {
+      if (cfFailTeardown) {
+        throw makeErrno("EPERM", `child.kill(${String(signal)}) EPERM`);
+      }
+      cfAlive = false;
+      cfExitCode = 0;
+      queueMicrotask(() => cfChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"));
+      return true;
+    }) as ChildProcess["kill"];
+
+    const cfAdapter = new CloudflareTunnelAdapter({
+      binaryPath: "/fake/cloudflared",
+      startupTimeoutMs: 10_000,
+      termGraceMs: 25,
+      killWaitMs: 25,
+      spawnImpl: (() => {
+        // Never emit a trycloudflare URL so startup stays in-flight pre-URL until aborted.
+        cfSpawnedResolve();
+        return cfChild;
+      }) as unknown as typeof spawn,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        if (target === -cfPid || target === cfPid) {
+          if (signal === "SIGTERM") {
+            cfTermAttempts += 1;
+          }
+          if (!cfAlive) {
+            throw makeErrno("ESRCH", "No such process");
+          }
+          if (signal === 0) {
+            return true;
+          }
+          if (cfFailTeardown) {
+            throw makeErrno("EPERM", `kill(${target}, ${String(signal)}) EPERM`);
+          }
+          cfAlive = false;
+          cfExitCode = 0;
+          queueMicrotask(() =>
+            cfChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+          );
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process");
+      }) as typeof process.kill,
+    });
+
+    const launcherA = new PeekfeedLauncherServer({
+      workspaceDir: wsA,
+      discoverOptions: { workspaceDir: wsA, includeDefaultAgentDirs: false },
+      disableControlFile: true,
+      consentConfigDir: resolve(dirA, "consent-config"),
+      renderHtml: () => "<html></html>",
+      tunnelFactory: (opts) => cfAdapter.start(opts),
+    });
+
+    try {
+      const started = await launcherA.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      const startReq = fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "55555555-5555-4555-8555-555555555555",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      }).catch(() => undefined);
+
+      await cfSpawned;
+
+      // 1st launcher.close(): pre-URL abort teardown fails -> rejects with TunnelTerminationError
+      // AND registers the retryable cleanup handle in pendingTransportClosures.
+      await expect(launcherA.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+      expect(launcherA.getPendingTransportTeardownCount()).toBe(1);
+      expect(cfAlive).toBe(true);
+      expect(cfTermAttempts).toBe(1);
+
+      // 2nd launcher.close() while teardown still fails -> still rejects and keeps retry handle!
+      await expect(launcherA.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+      expect(launcherA.getPendingTransportTeardownCount()).toBe(1);
+      expect(cfAlive).toBe(true);
+      expect(cfTermAttempts).toBe(2);
+
+      // 3rd launcher.close() once teardown succeeds -> invokes retryClose, terminates child, resolves!
+      cfFailTeardown = false;
+      await expect(launcherA.close()).resolves.toBeUndefined();
+      expect(cfAlive).toBe(false);
+      expect(cfTermAttempts).toBe(3);
+      expect(launcherA.getPendingTransportTeardownCount()).toBe(0);
+      await startReq;
+    } finally {
+      cfFailTeardown = false;
+      await launcherA.close().catch(() => undefined);
+      rmSync(dirA, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 3b: CommandTunnelAdapter pre-URL abort teardown failure retains retryClose handle across launcher.close() retries", async () => {
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    const dirB = makeTempDir("launcher-preurl-cmd-retry");
+    const wsB = resolve(dirB, "workspace");
+    mkdirSync(wsB, { recursive: true, mode: 0o700 });
+    chmodSync(wsB, 0o700);
+
+    let cmdSpawnedResolve!: () => void;
+    const cmdSpawned = new Promise<void>((r) => {
+      cmdSpawnedResolve = r;
+    });
+    const cmdPid = 535352;
+    let cmdAlive = true;
+    let cmdFailTeardown = true;
+    let cmdTermAttempts = 0;
+    let cmdExitCode: number | null = null;
+    const cmdChild = new EventEmitter() as ChildProcess;
+    const cmdStdout = new PassThrough();
+    const cmdStderr = new PassThrough();
+    Object.defineProperty(cmdChild, "pid", { value: cmdPid });
+    Object.defineProperty(cmdChild, "stdout", { value: cmdStdout });
+    Object.defineProperty(cmdChild, "stderr", { value: cmdStderr });
+    Object.defineProperty(cmdChild, "exitCode", { get: () => cmdExitCode });
+    Object.defineProperty(cmdChild, "signalCode", { get: () => null });
+    cmdChild.kill = (() => true) as ChildProcess["kill"];
+
+    const cmdAdapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-cmd-tunnel --port {port}",
+      startupTimeoutMs: 10_000,
+      termGraceMs: 25,
+      killWaitMs: 25,
+      isWindows: false,
+      spawnImpl: (() => {
+        cmdSpawnedResolve();
+        return cmdChild;
+      }) as unknown as typeof spawn,
+      processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+        if (target === -cmdPid) {
+          if (signal === "SIGTERM") {
+            cmdTermAttempts += 1;
+          }
+          if (!cmdAlive) {
+            throw makeErrno("ESRCH", "No such process group");
+          }
+          if (signal === 0) {
+            return true;
+          }
+          if (cmdFailTeardown) {
+            throw makeErrno("EPERM", `kill(${target}, ${String(signal)}) EPERM`);
+          }
+          cmdAlive = false;
+          cmdExitCode = 0;
+          queueMicrotask(() =>
+            cmdChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+          );
+          return true;
+        }
+        throw makeErrno("ESRCH", "No such process group");
+      }) as typeof process.kill,
+    });
+
+    const launcherB = new PeekfeedLauncherServer({
+      workspaceDir: wsB,
+      discoverOptions: { workspaceDir: wsB, includeDefaultAgentDirs: false },
+      disableControlFile: true,
+      consentConfigDir: resolve(dirB, "consent-config"),
+      renderHtml: () => "<html></html>",
+      tunnelFactory: (opts) => cmdAdapter.start(opts),
+    });
+
+    try {
+      const started = await launcherB.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      const startReq = fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "66666666-6666-4666-8666-666666666666",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      }).catch(() => undefined);
+
+      await cmdSpawned;
+
+      await expect(launcherB.close()).rejects.toBeInstanceOf(TunnelTerminationError);
+      expect(launcherB.getPendingTransportTeardownCount()).toBe(1);
+      expect(cmdAlive).toBe(true);
+      expect(cmdTermAttempts).toBe(1);
+
+      cmdFailTeardown = false;
+      await expect(launcherB.close()).resolves.toBeUndefined();
+      expect(cmdAlive).toBe(false);
+      expect(cmdTermAttempts).toBe(2);
+      expect(launcherB.getPendingTransportTeardownCount()).toBe(0);
+      await startReq;
+    } finally {
+      cmdFailTeardown = false;
+      await launcherB.close().catch(() => undefined);
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 3c: pre-URL startup timeout teardown failure is retried by /stop and replacement POST /api/launcher/start", async () => {
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    const dirC = makeTempDir("launcher-preurl-replace-retry");
+    const wsC = resolve(dirC, "workspace");
+    mkdirSync(wsC, { recursive: true, mode: 0o700 });
+    chmodSync(wsC, 0o700);
+
+    const leakedPid = 535353;
+    let leakedAlive = true;
+    let leakedFailTeardown = true;
+    let leakedTermAttempts = 0;
+    let leakedExitCode: number | null = null;
+    const leakedChild = new EventEmitter() as ChildProcess;
+    const leakedStdout = new PassThrough();
+    const leakedStderr = new PassThrough();
+    Object.defineProperty(leakedChild, "pid", { value: leakedPid });
+    Object.defineProperty(leakedChild, "stdout", { value: leakedStdout });
+    Object.defineProperty(leakedChild, "stderr", { value: leakedStderr });
+    Object.defineProperty(leakedChild, "exitCode", { get: () => leakedExitCode });
+    Object.defineProperty(leakedChild, "signalCode", { get: () => null });
+    leakedChild.kill = ((signal?: NodeJS.Signals | number) => {
+      if (leakedFailTeardown) {
+        throw makeErrno("EPERM", "EPERM");
+      }
+      leakedAlive = false;
+      leakedExitCode = 0;
+      queueMicrotask(() =>
+        leakedChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+      );
+      return true;
+    }) as ChildProcess["kill"];
+
+    let factoryCalls = 0;
+    const launcherC = new PeekfeedLauncherServer({
+      workspaceDir: wsC,
+      discoverOptions: { workspaceDir: wsC, includeDefaultAgentDirs: false },
+      disableControlFile: true,
+      consentConfigDir: resolve(dirC, "consent-config"),
+      renderHtml: () => "<html></html>",
+      tunnelFactory: async (opts) => {
+        factoryCalls += 1;
+        if (factoryCalls === 1) {
+          const timeoutAdapter = new CloudflareTunnelAdapter({
+            binaryPath: "/fake/cloudflared",
+            startupTimeoutMs: 40,
+            termGraceMs: 20,
+            killWaitMs: 20,
+            spawnImpl: (() => leakedChild) as unknown as typeof spawn,
+            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+              if (target === -leakedPid || target === leakedPid) {
+                if (signal === "SIGTERM") {
+                  leakedTermAttempts += 1;
+                }
+                if (!leakedAlive) {
+                  throw makeErrno("ESRCH", "No such process");
+                }
+                if (signal === 0) return true;
+                if (leakedFailTeardown) {
+                  throw makeErrno("EPERM", "EPERM");
+                }
+                leakedAlive = false;
+                leakedExitCode = 0;
+                queueMicrotask(() =>
+                  leakedChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+                );
+                return true;
+              }
+              throw makeErrno("ESRCH", "No such process");
+            }) as typeof process.kill,
+          });
+          return timeoutAdapter.start(opts);
+        }
+        return {
+          mode: "local_tunnel",
+          publicUrl: `https://recovered-${opts.streamId}.trycloudflare.com`,
+          close: async () => undefined,
+        };
+      },
+    });
+
+    try {
+      const started = await launcherC.start();
+      const origin = started.localUrl;
+      const bootRes = await fetch(`${origin}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+      const authHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: origin,
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      // 1st start times out pre-URL and teardown fails -> HTTP 500 + pending teardown registered.
+      const firstStartRes = await fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: "77777777-7777-4777-8777-777777777777",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      });
+      expect(firstStartRes.status).toBe(500);
+      expect(((await firstStartRes.json()) as { code?: string }).code).toBe(
+        "tunnel_teardown_failed",
+      );
+      expect(launcherC.getPendingTransportTeardownCount()).toBe(1);
+      expect(leakedAlive).toBe(true);
+      expect(leakedTermAttempts).toBe(1);
+
+      // /api/launcher/active exposes the pending pre-URL shareId so /stop can target it.
+      const activeRes = await fetch(`${origin}/api/launcher/active`, {
+        headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+      });
+      expect(activeRes.status).toBe(200);
+      const activeBody = (await activeRes.json()) as {
+        active: boolean;
+        pendingTeardownShareIds?: string[];
+      };
+      expect(activeBody.active).toBe(false);
+      expect(activeBody.pendingTeardownShareIds).toHaveLength(1);
+      const leakedShareId = activeBody.pendingTeardownShareIds![0]!;
+
+      // Retrying /stop while teardown still fails -> HTTP 500 and keeps pending entry.
+      const stopFailRes = await fetch(`${origin}/api/host/shares/${leakedShareId}/stop`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(stopFailRes.status).toBe(500);
+      expect(leakedTermAttempts).toBe(2);
+      expect(launcherC.getPendingTransportTeardownCount()).toBe(1);
+
+      // Replacement start while teardown still fails -> retries teardown, rejects 500, does NOT launch 2nd tunnel!
+      const blockedReplaceRes = await fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: "88888888-8888-4888-8888-888888888888",
+          target: { kind: "demo" },
+          online: false,
+        }),
+      });
+      expect(blockedReplaceRes.status).toBe(500);
+      expect(((await blockedReplaceRes.json()) as { code?: string }).code).toBe(
+        "tunnel_teardown_failed",
+      );
+      expect(leakedTermAttempts).toBe(3);
+      expect(launcherC.getPendingTransportTeardownCount()).toBe(1);
+
+      // Once teardown can succeed, replacement start retries and clears pending teardown, then starts cleanly!
+      leakedFailTeardown = false;
+      const okReplaceRes = await fetch(`${origin}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: "99999999-9999-4999-8999-999999999999",
+          target: { kind: "demo" },
+          online: false,
+        }),
+      });
+      expect(okReplaceRes.status).toBe(200);
+      expect(leakedAlive).toBe(false);
+      expect(leakedTermAttempts).toBe(4);
+      expect(launcherC.getPendingTransportTeardownCount()).toBe(0);
+    } finally {
+      leakedFailTeardown = false;
+      await launcherC.close().catch(() => undefined);
+      rmSync(dirC, { recursive: true, force: true });
     }
   });
 });

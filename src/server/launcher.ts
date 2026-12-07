@@ -542,7 +542,7 @@ interface DisposeShareResult {
 
 interface PendingTransportTeardown {
   shareId: string;
-  handle: TransportHandle;
+  handle: Pick<TransportHandle, "close">;
   notifyOnSuccess: boolean;
   lastError: TunnelTerminationError;
 }
@@ -551,6 +551,17 @@ interface ActiveStartPreparation {
   abortController: AbortController;
   settled: Promise<void>;
   getTeardownError: () => TunnelTerminationError | undefined;
+}
+
+function extractRetryClose(reason: unknown): (() => Promise<void>) | undefined {
+  let current: unknown = reason;
+  for (let depth = 0; depth < 4 && current != null; depth += 1) {
+    if (current instanceof TunnelTerminationError && typeof current.retryClose === "function") {
+      return current.retryClose;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return undefined;
 }
 
 function toTunnelTerminationError(reason: unknown): TunnelTerminationError {
@@ -800,15 +811,27 @@ export class PeekfeedLauncherServer {
     this.removeControlFile?.();
     this.removeControlFile = undefined;
     const previouslyPending = Array.from(this.pendingTransportClosures);
-    const closingServer = new Promise<void>((done) => {
-      if (!this.server) {
-        done();
+    const srv = this.server;
+    this.server = undefined;
+    const closeHttpServer = async (): Promise<void> => {
+      if (!srv) {
         return;
       }
-      this.server.close(() => done());
-      this.server.closeAllConnections();
-      this.server = undefined;
-    });
+      await new Promise<void>((done) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          done();
+        };
+        try {
+          srv.close(finish);
+          srv.closeAllConnections();
+        } catch {
+          finish();
+        }
+      });
+    };
 
     const drainAndStop = async (): Promise<void> => {
       // Cancel and await all in-flight start preparations OUTSIDE runExclusive() so a
@@ -846,9 +869,10 @@ export class PeekfeedLauncherServer {
       }
     };
 
-    const [, stopResult] = await Promise.allSettled([closingServer, drainAndStop()]);
-    if (stopResult.status === "rejected") {
-      throw stopResult.reason;
+    try {
+      await drainAndStop();
+    } finally {
+      await closeHttpServer();
     }
   }
 
@@ -1302,6 +1326,19 @@ export class PeekfeedLauncherServer {
     if (this.isClosing || signal?.aborted) {
       throw new HttpError(503, "Launcher is closing");
     }
+    if (this.pendingTransportClosures.size > 0) {
+      await this.runExclusive(async () => {
+        const pendingErr = await this.flushPendingTransportClosures(
+          Array.from(this.pendingTransportClosures),
+        );
+        if (pendingErr) {
+          throw pendingErr;
+        }
+      });
+      if (this.isClosing || signal?.aborted) {
+        throw new HttpError(503, "Launcher is closing");
+      }
+    }
     const { target, level, admissionMode, ttlMs, online, shareAll, previewId } = request;
 
     let pinnedCandidate: PinnedCandidate | undefined;
@@ -1713,6 +1750,19 @@ export class PeekfeedLauncherServer {
       });
       if (teardownError) {
         throw teardownError;
+      }
+      if (!prepared.transport) {
+        const retryClose = extractRetryClose(error);
+        if (retryClose) {
+          const startTeardownError = toTunnelTerminationError(error);
+          this.pendingTransportClosures.add({
+            shareId: prepared.shareId,
+            handle: { close: retryClose },
+            notifyOnSuccess: false,
+            lastError: startTeardownError,
+          });
+          throw startTeardownError;
+        }
       }
       throw error;
     }

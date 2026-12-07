@@ -2,9 +2,16 @@ export type TransportMode = "local_tunnel" | "e2e_relay";
 
 export class TunnelTerminationError extends Error {
   readonly code = "TUNNEL_TERMINATION_FAILED" as const;
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
+  readonly retryClose?: () => Promise<void>;
+  constructor(
+    message: string,
+    options?: { cause?: unknown; retryClose?: () => Promise<void> },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "TunnelTerminationError";
+    if (options?.retryClose) {
+      this.retryClose = options.retryClose;
+    }
   }
 }
 
