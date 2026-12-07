@@ -195,6 +195,7 @@ interface RunningShare {
   agent: string;
   sourceLocation?: string;
   canonicalWorkspaceRoot: string;
+  workspaceAliases: string[];
   transport?: TransportHandle;
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => void;
@@ -431,9 +432,11 @@ function createRecordParser(agent: DiscoveredAgentKind): (line: string) => RawAg
 function checkRecordBatchContainment(
   events: readonly RawAgentEvent[],
   canonicalWorkspaceRoot: string,
+  workspaceAliases?: readonly string[],
 ): { allowed: true } | { allowed: false; offendingPath: string } {
+  const options = workspaceAliases && workspaceAliases.length > 0 ? { workspaceAliases } : undefined;
   for (const ev of events) {
-    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot);
+    const check = verifyEventWorkspaceContainment(ev, canonicalWorkspaceRoot, options);
     if (!check.allowed) {
       return { allowed: false, offendingPath: check.offendingPath };
     }
@@ -924,12 +927,23 @@ export class PeekfeedLauncherServer {
    * Revalidates a pinned candidate on disk using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat`
    * and returns the verified open file descriptor (caller owns and MUST close it once).
    */
+  private collectWorkspaceAliases(...candidates: Array<string | undefined>): string[] {
+    const aliases: string[] = [];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.length > 0 && !aliases.includes(candidate)) {
+        aliases.push(candidate);
+      }
+    }
+    return aliases;
+  }
+
   private openVerifiedPinnedCandidate(candidate: PinnedCandidate): {
     fd: number;
     size: number;
     dev: number;
     ino: number;
     canonicalWorkspaceRoot: string;
+    workspaceAliases: string[];
   } {
     const { session } = candidate;
     if (session.resolvable === false || !session.resolvedWorkspaceDir) {
@@ -993,6 +1007,11 @@ export class PeekfeedLauncherServer {
         dev: st.dev,
         ino: st.ino,
         canonicalWorkspaceRoot: wsReal,
+        workspaceAliases: this.collectWorkspaceAliases(
+          this.workspaceDir,
+          session.resolvedWorkspaceDir,
+          session.lexicalWorkspaceDir,
+        ),
       };
     } catch (err) {
       try {
@@ -1061,7 +1080,7 @@ export class PeekfeedLauncherServer {
 
     let pinnedCandidate: PinnedCandidate | undefined;
     let verifiedInfo:
-      | { size: number; dev: number; ino: number; canonicalWorkspaceRoot: string }
+      | { size: number; dev: number; ino: number; canonicalWorkspaceRoot: string; workspaceAliases: string[] }
       | undefined;
     let openFd: number | undefined;
     const closeOpenFd = () => {
@@ -1102,6 +1121,7 @@ export class PeekfeedLauncherServer {
         dev: opened.dev,
         ino: opened.ino,
         canonicalWorkspaceRoot: opened.canonicalWorkspaceRoot,
+        workspaceAliases: opened.workspaceAliases,
       };
     }
 
@@ -1131,6 +1151,8 @@ export class PeekfeedLauncherServer {
     const kind = agent === "claude" || agent === "codex" ? agent : "custom";
     const hostToken = randomBytes(24).toString("hex");
     const redactionWorkspace = verifiedInfo?.canonicalWorkspaceRoot ?? this.canonicalWorkspaceDir;
+    const workspaceAliases =
+      verifiedInfo?.workspaceAliases ?? this.collectWorkspaceAliases(this.workspaceDir);
     const freshness: StreamFreshness =
       target.kind === "discovered"
         ? {
@@ -1200,6 +1222,7 @@ export class PeekfeedLauncherServer {
       agent,
       sourceLocation: discovered?.sourceLocation,
       canonicalWorkspaceRoot: redactionWorkspace,
+      workspaceAliases,
       paused: false,
       pauseReason: null,
     };
@@ -1227,7 +1250,7 @@ export class PeekfeedLauncherServer {
               const recordEvents = parseLine(trimmed);
               if (recordEvents.length === 0) continue;
               // Record-level drift guard BEFORE emitting any event from this record (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace, workspaceAliases);
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
@@ -1262,7 +1285,7 @@ export class PeekfeedLauncherServer {
               const recordEvents = liveParser(line);
               if (recordEvents.length === 0) return;
               // Validate ALL events from the complete record BEFORE emitting its first event (H3).
-              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+              const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace, workspaceAliases);
               if (!batchCheck.allowed) {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
@@ -1291,7 +1314,7 @@ export class PeekfeedLauncherServer {
         const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(this.workspaceDir, title);
         prepared.stopAdapter = await sensor.watch(descriptor, (event) => {
           if (prepared.paused) return;
-          const check = verifyEventWorkspaceContainment(event, redactionWorkspace);
+          const check = verifyEventWorkspaceContainment(event, redactionWorkspace, { workspaceAliases });
           if (!check.allowed) {
             prepared.paused = true;
             prepared.pauseReason = "workspace_drift";
@@ -1461,7 +1484,11 @@ export class PeekfeedLauncherServer {
       if (!trimmed) continue;
       const recordEvents = parseLine(trimmed);
       if (recordEvents.length === 0) continue;
-      const batchCheck = checkRecordBatchContainment(recordEvents, opened.canonicalWorkspaceRoot);
+      const batchCheck = checkRecordBatchContainment(
+        recordEvents,
+        opened.canonicalWorkspaceRoot,
+        opened.workspaceAliases,
+      );
       if (!batchCheck.allowed) {
         throw new HttpError(
           422,
@@ -1583,7 +1610,11 @@ export class PeekfeedLauncherServer {
     if (share.paused) {
       throw new HttpError(409, "share_paused", share.pauseReason ?? "source_lost");
     }
-    const batchCheck = checkRecordBatchContainment(events, share.canonicalWorkspaceRoot);
+    const batchCheck = checkRecordBatchContainment(
+      events,
+      share.canonicalWorkspaceRoot,
+      share.workspaceAliases,
+    );
     if (!batchCheck.allowed) {
       share.paused = true;
       share.pauseReason = "workspace_drift";

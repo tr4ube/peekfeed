@@ -302,6 +302,10 @@ function isAbsolutePathSpelling(rawPath: string): boolean {
   return rawPath.startsWith("/") || rawPath.startsWith("\\") || /^[A-Za-z]:/.test(rawPath);
 }
 
+function isWin32DriveRelativePath(rawPath: string): boolean {
+  return /^[A-Za-z]:(?![\\/])/.test(rawPath);
+}
+
 function isLocalAbsoluteFsPath(
   rawPath: string,
   platform: NodeJS.Platform = process.platform,
@@ -2015,6 +2019,32 @@ export class PathSourceBlocklist {
     }
 
     const trimmed = trimAsciiShellWhitespace(filePath, this.platform);
+    if (this.platform === "win32") {
+      // Windows drive-relative paths (`C:alias.txt`, `C:`) resolve against Windows' hidden
+      // per-drive current working directory (`=C:`). Without a trusted per-drive base directory
+      // and handle-verified resolution, fail closed so drive-relative aliases cannot bypass
+      // on-disk symlink/junction deny checks.
+      if (isWin32DriveRelativePath(filePath) || isWin32DriveRelativePath(trimmed)) {
+        return true;
+      }
+      if (
+        typeof basePath === "string" &&
+        basePath.length > 0 &&
+        (isWin32DriveRelativePath(basePath) ||
+          isWin32DriveRelativePath(trimAsciiShellWhitespace(basePath, this.platform)))
+      ) {
+        return true;
+      }
+      if (
+        !isAbsolutePathSpelling(filePath) &&
+        typeof this.workspaceRoot === "string" &&
+        this.workspaceRoot.length > 0 &&
+        (isWin32DriveRelativePath(this.workspaceRoot) ||
+          isWin32DriveRelativePath(trimAsciiShellWhitespace(this.workspaceRoot, this.platform)))
+      ) {
+        return true;
+      }
+    }
     if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
       const tildeExpanded = `home/${normalizePathForMatch(trimmed).slice(2)}`;
       const resolvedTilde = resolvePathForMatch(tildeExpanded);
@@ -2452,6 +2482,21 @@ export class PathSourceBlocklist {
         (typeof event.command !== "string" || this.containsBlockedPathReference(event.command, eventBasePath))
       ) {
         return { blocked: true, reason: "blocked_path" };
+      }
+      return { blocked: false };
+    }
+
+    if (event.kind === "subagent_event") {
+      if (event.touchedFiles !== undefined) {
+        const touchedFiles = event.touchedFiles as unknown;
+        if (!Array.isArray(touchedFiles)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
+        for (let i = 0; i < touchedFiles.length; i += 1) {
+          if (this.isBlockedStructuredPath(touchedFiles[i], eventBasePath)) {
+            return { blocked: true, reason: "blocked_path" };
+          }
+        }
       }
       return { blocked: false };
     }

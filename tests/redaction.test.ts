@@ -459,9 +459,9 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     });
   });
 
-  test("sanitizes subagent touched file paths after dropping internal artifacts", () => {
+  test("sanitizes safe subagent touched file paths and drops subagent events touching internal artifacts", () => {
     const pipeline = new RedactionPipeline({ workspaceRoot: "/home/alice/repo" });
-    const result = pipeline.project({
+    const safeResult = pipeline.project({
       id: "subagent",
       ts: 1,
       kind: "subagent_event",
@@ -473,17 +473,35 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
         "/home/alice/repo/src/a.ts",
         String.raw`C:\Users\carol\repo\b.ts`,
         "src/c.ts",
-        "/home/alice/repo/handoffs/note.md",
       ],
     }, 1);
 
-    expect(result).toMatchObject({
+    expect(safeResult).toMatchObject({
       status: "emitted",
       event: {
         kind: "subagent_summary",
         payload: { touchedFiles: ["src/a.ts", "[REDACTED:HOME]/repo/b.ts", "src/c.ts"] },
-        redactions: { count: 3, categories: ["local_path", "blocked_path"] },
+        redactions: { count: 2, categories: ["local_path"] },
       },
+    });
+
+    const blockedResult = pipeline.project({
+      id: "subagent-internal-artifact",
+      ts: 2,
+      kind: "subagent_event",
+      parentEventId: "tool",
+      childId: "child",
+      title: "Checked handoff notes",
+      status: "done",
+      touchedFiles: [
+        "/home/alice/repo/src/a.ts",
+        "/home/alice/repo/handoffs/note.md",
+      ],
+      summary: "Synthetic handoff summary that must not leak",
+    }, 2);
+    expect(blockedResult).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
     });
   });
 

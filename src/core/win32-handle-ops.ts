@@ -1824,6 +1824,10 @@ parentPort.on("message", (msg) => {
     closeOrphanedHandle(msg.handle);
     return;
   }
+  if (msg && msg.type === "cancel" && typeof msg.reqId === "number") {
+    pending.delete(msg.reqId);
+    return;
+  }
   if (!msg || msg.type !== "request" || typeof msg.reqId !== "number" || !msg.ctrlBuf || !msg.dataBuf) {
     return;
   }
@@ -2120,6 +2124,12 @@ export function createSyncWorkerWin32HandleOps(
         }
         if (retireOnTimeout) {
           retireBridge(bridge);
+        } else {
+          try {
+            bridge.worker.postMessage({ type: "cancel", reqId });
+          } catch {
+            retireBridge(bridge);
+          }
         }
         return null;
       }

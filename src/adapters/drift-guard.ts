@@ -54,6 +54,16 @@ export type DriftCheckResult =
   | { allowed: true }
   | { allowed: false; reason: "workspace_drift"; offendingPath: string };
 
+export interface DriftGuardOptions extends ScopeRuntimeOptions {
+  /**
+   * Optional lexical workspace alias prefixes (e.g. `/tmp/project` when the canonical workspace
+   * root is `/private/tmp/project`). On POSIX, an alias prefix is accepted ONLY after verifying
+   * via `realpathSync` that it resolves to the canonical workspace root; descendants after that
+   * prefix are walked component-by-component strictly inside the canonical workspace root.
+   */
+  workspaceAliases?: readonly string[];
+}
+
 /** Placeholder offending path reported when a call's observed-path list overflowed. */
 export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
 
@@ -217,6 +227,125 @@ interface WalkBounds {
   steps: number;
 }
 
+interface VerifiedPosixAlias {
+  path: string;
+  segments: string[];
+}
+
+function normalizePosixWorkspaceAlias(rawAlias: string): VerifiedPosixAlias | null {
+  if (typeof rawAlias !== "string" || isUnsafeOrCrossPlatformPath(rawAlias, "linux")) {
+    return null;
+  }
+  const parsed = parseAbsoluteLocalPath(rawAlias, "linux");
+  if (!parsed) {
+    return null;
+  }
+  const segments: string[] = [];
+  for (const seg of parsed.segments) {
+    if (seg === "" || seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      return null;
+    }
+    segments.push(seg);
+  }
+  if (segments.length === 0) {
+    return null;
+  }
+  return {
+    path: posix.join("/", ...segments),
+    segments,
+  };
+}
+
+function matchPosixAliasPrefix(
+  pathSegments: readonly string[],
+  verifiedAliases: readonly VerifiedPosixAlias[],
+): string[] | null {
+  for (const alias of verifiedAliases) {
+    let matched = 0;
+    let i = 0;
+    let failed = false;
+    while (i < pathSegments.length && matched < alias.segments.length) {
+      const seg = pathSegments[i]!;
+      i += 1;
+      if (seg === "" || seg === ".") {
+        continue;
+      }
+      if (seg === ".." || seg !== alias.segments[matched]) {
+        failed = true;
+        break;
+      }
+      matched += 1;
+    }
+    if (!failed && matched === alias.segments.length) {
+      return pathSegments.slice(i);
+    }
+  }
+  return null;
+}
+
+function resolvePosixWorkspaceContext(
+  normalizedWorkspaceRoot: string,
+  fsOps: ScopeFsOps,
+  workspaceAliases?: readonly string[],
+): { canonicalRoot: string; verifiedAliases: VerifiedPosixAlias[] } | null {
+  let canonicalRoot = normalizedWorkspaceRoot;
+  let workspaceExists = true;
+  try {
+    const realRoot = fsOps.realpathSync(normalizedWorkspaceRoot);
+    if (
+      typeof realRoot !== "string" ||
+      isUnsafeOrCrossPlatformPath(realRoot, "linux") ||
+      !posix.isAbsolute(realRoot)
+    ) {
+      return null;
+    }
+    canonicalRoot = realRoot;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      workspaceExists = false;
+    } else {
+      return null;
+    }
+  }
+
+  const verifiedAliases: VerifiedPosixAlias[] = [];
+  const seenAliasPaths = new Set<string>();
+  const addVerifiedAlias = (rawAlias: string, alreadyVerified: boolean): void => {
+    const normalized = normalizePosixWorkspaceAlias(rawAlias);
+    if (!normalized || normalized.path === canonicalRoot || seenAliasPaths.has(normalized.path)) {
+      return;
+    }
+    if (!alreadyVerified) {
+      if (!workspaceExists) {
+        return;
+      }
+      try {
+        if (fsOps.realpathSync(normalized.path) !== canonicalRoot) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+    seenAliasPaths.add(normalized.path);
+    verifiedAliases.push(normalized);
+  };
+
+  if (workspaceExists && normalizedWorkspaceRoot !== canonicalRoot) {
+    addVerifiedAlias(normalizedWorkspaceRoot, true);
+  }
+  if (workspaceAliases) {
+    for (const alias of workspaceAliases) {
+      addVerifiedAlias(alias, false);
+    }
+  }
+
+  return { canonicalRoot, verifiedAliases };
+}
+
 function isWithinOrWorkspaceAncestor(
   candidate: string,
   canonicalWorkspaceRoot: string,
@@ -261,10 +390,59 @@ function isWin32LexicalPreStepAllowed(
   return false;
 }
 
+function walkPosixAbsolutePath(
+  parsedPath: { root: string; segments: string[] },
+  canonicalWorkspaceRoot: string,
+  verifiedAliases: readonly VerifiedPosixAlias[],
+  fsOps: ScopeFsOps,
+  platform: NodeJS.Platform,
+  bounds: WalkBounds,
+  allowMissing: boolean,
+): { canonical: string; exists: boolean; state: WalkState } | null {
+  const aliasRemainder = matchPosixAliasPrefix(parsedPath.segments, verifiedAliases);
+  if (aliasRemainder !== null) {
+    return walkPosixSegmentsContained(
+      {
+        currentCanonical: canonicalWorkspaceRoot,
+        missingParts: [],
+        enteredWorkspace: true,
+      },
+      aliasRemainder,
+      canonicalWorkspaceRoot,
+      verifiedAliases,
+      fsOps,
+      platform,
+      bounds,
+      allowMissing,
+    );
+  }
+  let rootCanonical: string;
+  try {
+    rootCanonical = fsOps.realpathSync(parsedPath.root);
+  } catch {
+    return null;
+  }
+  return walkPosixSegmentsContained(
+    {
+      currentCanonical: rootCanonical,
+      missingParts: [],
+      enteredWorkspace: isWithin(canonicalWorkspaceRoot, rootCanonical, platform),
+    },
+    parsedPath.segments,
+    canonicalWorkspaceRoot,
+    verifiedAliases,
+    fsOps,
+    platform,
+    bounds,
+    allowMissing,
+  );
+}
+
 function walkPosixSegmentsContained(
   initial: WalkState,
   segments: readonly string[],
   canonicalWorkspaceRoot: string,
+  verifiedAliases: readonly VerifiedPosixAlias[],
   fsOps: ScopeFsOps,
   platform: NodeJS.Platform,
   bounds: WalkBounds,
@@ -394,20 +572,10 @@ function walkPosixSegmentsContained(
         if (!parsedTarget) {
           return null;
         }
-        let targetRootCanonical: string;
-        try {
-          targetRootCanonical = fsOps.realpathSync(parsedTarget.root);
-        } catch {
-          return null;
-        }
-        resolvedTarget = walkPosixSegmentsContained(
-          {
-            currentCanonical: targetRootCanonical,
-            missingParts: [],
-            enteredWorkspace: isWithin(canonicalWorkspaceRoot, targetRootCanonical, platform),
-          },
-          parsedTarget.segments,
+        resolvedTarget = walkPosixAbsolutePath(
+          parsedTarget,
           canonicalWorkspaceRoot,
+          verifiedAliases,
           fsOps,
           platform,
           bounds,
@@ -423,6 +591,7 @@ function walkPosixSegmentsContained(
           },
           relSegments,
           canonicalWorkspaceRoot,
+          verifiedAliases,
           fsOps,
           platform,
           bounds,
@@ -852,7 +1021,7 @@ function resolveContainedPath(
   path: unknown,
   relativeBase: string,
   canonicalWorkspaceRoot: string,
-  options?: ScopeRuntimeOptions,
+  options?: DriftGuardOptions,
 ): string | null {
   const platform = options?.platform ?? process.platform;
   if (
@@ -875,6 +1044,16 @@ function resolveContainedPath(
       return resolveWin32ContainedPath(path, relativeBase, normalizedWorkspaceRoot, fsOps.win32HandleOps);
     }
 
+    const posixWorkspace = resolvePosixWorkspaceContext(
+      normalizedWorkspaceRoot,
+      fsOps,
+      options?.workspaceAliases,
+    );
+    if (!posixWorkspace) {
+      return null;
+    }
+    const { canonicalRoot: effectiveWorkspaceRoot, verifiedAliases } = posixWorkspace;
+
     const pathApi = posix;
     const bounds: WalkBounds = { hops: 0, steps: 0 };
     const absolute = pathApi.isAbsolute(path);
@@ -884,34 +1063,54 @@ function resolveContainedPath(
       if (!normalizedRelativeBase) {
         return null;
       }
-      const baseDepth = getRelativeBaseDepth(normalizedWorkspaceRoot, normalizedRelativeBase, platform);
-      if (baseDepth === null || escapesWorkspaceRelativeRoot(path, baseDepth, platform)) {
+      const parsedBase = parseAbsoluteLocalPath(normalizedRelativeBase, platform);
+      if (!parsedBase) {
         return null;
+      }
+      const lexicalBaseDepth = getRelativeBaseDepth(
+        effectiveWorkspaceRoot,
+        normalizedRelativeBase,
+        platform,
+      );
+      if (lexicalBaseDepth !== null && escapesWorkspaceRelativeRoot(path, lexicalBaseDepth, platform)) {
+        return null;
+      }
+      if (lexicalBaseDepth === null) {
+        const aliasBaseRemainder = matchPosixAliasPrefix(parsedBase.segments, verifiedAliases);
+        if (aliasBaseRemainder === null) {
+          return null;
+        }
+        const aliasBaseDepth = aliasBaseRemainder.filter((seg) => seg !== "" && seg !== ".").length;
+        if (
+          aliasBaseRemainder.includes("..") ||
+          escapesWorkspaceRelativeRoot(path, aliasBaseDepth, platform)
+        ) {
+          return null;
+        }
       }
       const target = joinPreservingSegments(normalizedRelativeBase, path, platform);
       if (isUnsafeOrCrossPlatformPath(target, platform)) {
         return null;
       }
 
-      const parsedBase = parseAbsoluteLocalPath(normalizedRelativeBase, platform);
-      if (!parsedBase) {
-        return null;
-      }
-      const rootCanonical = fsOps.realpathSync(parsedBase.root);
-      const baseWalk = walkPosixSegmentsContained(
-        {
-          currentCanonical: rootCanonical,
-          missingParts: [],
-          enteredWorkspace: isWithin(normalizedWorkspaceRoot, rootCanonical, platform),
-        },
-        parsedBase.segments,
-        normalizedWorkspaceRoot,
+      const baseWalk = walkPosixAbsolutePath(
+        parsedBase,
+        effectiveWorkspaceRoot,
+        verifiedAliases,
         fsOps,
         platform,
         bounds,
         true,
       );
-      if (!baseWalk || !isWithin(normalizedWorkspaceRoot, baseWalk.canonical, platform)) {
+      if (!baseWalk || !isWithin(effectiveWorkspaceRoot, baseWalk.canonical, platform)) {
+        return null;
+      }
+      const canonicalBaseDepth = getRelativeBaseDepth(
+        effectiveWorkspaceRoot,
+        baseWalk.canonical,
+        platform,
+      );
+      if (canonicalBaseDepth === null || escapesWorkspaceRelativeRoot(path, canonicalBaseDepth, platform)) {
         return null;
       }
 
@@ -919,13 +1118,14 @@ function resolveContainedPath(
       const walked = walkPosixSegmentsContained(
         { ...baseWalk.state, enteredWorkspace: true },
         relSegments,
-        normalizedWorkspaceRoot,
+        effectiveWorkspaceRoot,
+        verifiedAliases,
         fsOps,
         platform,
         bounds,
         true,
       );
-      if (!walked || !isWithin(normalizedWorkspaceRoot, walked.canonical, platform)) {
+      if (!walked || !isWithin(effectiveWorkspaceRoot, walked.canonical, platform)) {
         return null;
       }
       return walked.canonical;
@@ -935,21 +1135,16 @@ function resolveContainedPath(
     if (!parsedPath) {
       return null;
     }
-    const rootCanonical = fsOps.realpathSync(parsedPath.root);
-    const walked = walkPosixSegmentsContained(
-      {
-        currentCanonical: rootCanonical,
-        missingParts: [],
-        enteredWorkspace: isWithin(normalizedWorkspaceRoot, rootCanonical, platform),
-      },
-      parsedPath.segments,
-      normalizedWorkspaceRoot,
+    const walked = walkPosixAbsolutePath(
+      parsedPath,
+      effectiveWorkspaceRoot,
+      verifiedAliases,
       fsOps,
       platform,
       bounds,
       true,
     );
-    if (!walked || !isWithin(normalizedWorkspaceRoot, walked.canonical, platform)) {
+    if (!walked || !isWithin(effectiveWorkspaceRoot, walked.canonical, platform)) {
       return null;
     }
     return walked.canonical;
@@ -962,7 +1157,7 @@ function resolveContainedPath(
 export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
-  options?: ScopeRuntimeOptions,
+  options?: DriftGuardOptions,
 ): DriftCheckResult {
   const rawContext = event.context as unknown;
   if (rawContext !== undefined && (rawContext === null || typeof rawContext !== "object" || Array.isArray(rawContext))) {

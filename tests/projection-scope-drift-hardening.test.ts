@@ -467,6 +467,19 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
         rawToolLog: 8,
       }),
       JSON.stringify({
+        id: "bad-subagent-non-path",
+        ts: 404,
+        kind: "subagent_event",
+        parentEventId: 1,
+        childId: 2,
+        title: 3,
+        status: 4,
+        touchedFiles: ["src/ok.ts"],
+        summary: 5,
+        rawTranscript: 6,
+        rawToolLog: 8,
+      }),
+      JSON.stringify({
         id: "valid-after-bad",
         ts: 405,
         kind: "message",
@@ -550,6 +563,7 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
     const results = parsedEvents.map((ev) => session.ingest(ev));
     expect(results[1]).toEqual({ status: "dropped", reason: "blocked_path" });
     expect(results[2]).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(results[6]).toEqual({ status: "dropped", reason: "blocked_path" });
     expect(results.at(-1)?.status).toBe("emitted");
 
     const emitted = session.getHostPreviewEvents();
@@ -558,7 +572,7 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
       "bad-speaker-id",
       "bad-speaker-fields",
       "bad-goal",
-      "bad-subagent",
+      "bad-subagent-non-path",
       "valid-after-bad",
     ]);
     const finalEvent = emitted.at(-1)!;
@@ -1885,26 +1899,20 @@ describe("Astra security & correctness regression hardening", () => {
       expect(pipeline.project(ev, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
     }
 
-    const awsSubRes = pipeline.project(
-      {
-        id: "sub-aws",
-        ts: 7,
-        kind: "subagent_event",
-        parentEventId: "p1",
-        childId: "c1",
-        title: "Sub",
-        status: "done",
-        touchedFiles: ["credentials", "notes.txt"],
-        context: { repoPath: "/ws/.aws" },
-      },
-      1,
-    );
-    expect(awsSubRes.status).toBe("emitted");
-    if (awsSubRes.status !== "emitted" || awsSubRes.event.kind !== "subagent_summary") {
-      throw new Error("Expected subagent_summary");
-    }
-    expect(awsSubRes.event.payload.touchedFiles).toEqual(["notes.txt"]);
-    expect(awsSubRes.event.redactions.categories).toContain("blocked_path");
+    const awsSubEvent: RawAgentEvent = {
+      id: "sub-aws",
+      ts: 7,
+      kind: "subagent_event",
+      parentEventId: "p1",
+      childId: "c1",
+      title: "Sub",
+      status: "done",
+      touchedFiles: ["credentials", "notes.txt"],
+      summary: "Synthetic credentials summary that must never leak",
+      context: { repoPath: "/ws/.aws" },
+    };
+    expect(blocklist.checkEvent(awsSubEvent)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(awsSubEvent, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
 
     // (B) In-workspace symlinks pointing to denied targets: /ws/public.txt -> /ws/.env and /ws/pub -> /ws/.aws.
     const root = createTmpWorkspace();
@@ -2038,26 +2046,20 @@ describe("Astra security & correctness regression hardening", () => {
     expect(symAttachmentCallbacks.map((a) => a.name)).toEqual(["safe.txt"]);
     expect(symMsgRes.event.redactions.categories).toContain("blocked_path");
 
-    const symSubRes = wsPipeline.project(
-      {
-        id: "sub-sym-touched",
-        ts: 17,
-        kind: "subagent_event",
-        parentEventId: "p1",
-        childId: "c1",
-        title: "Sub",
-        status: "done",
-        touchedFiles: ["public.txt", "pub/credentials", "safe.txt"],
-        context: { repoPath: ws },
-      },
-      1,
-    );
-    expect(symSubRes.status).toBe("emitted");
-    if (symSubRes.status !== "emitted" || symSubRes.event.kind !== "subagent_summary") {
-      throw new Error("Expected subagent_summary");
-    }
-    expect(symSubRes.event.payload.touchedFiles).toEqual(["safe.txt"]);
-    expect(symSubRes.event.redactions.categories).toContain("blocked_path");
+    const symSubEvent: RawAgentEvent = {
+      id: "sub-sym-touched",
+      ts: 17,
+      kind: "subagent_event",
+      parentEventId: "p1",
+      childId: "c1",
+      title: "Sub",
+      status: "done",
+      touchedFiles: ["public.txt", "pub/credentials", "safe.txt"],
+      summary: "Synthetic symlinked blocked file summary",
+      context: { repoPath: ws },
+    };
+    expect(wsBlocklist.checkEvent(symSubEvent)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(wsPipeline.project(symSubEvent, 1)).toEqual({ status: "dropped", reason: "blocked_path" });
   });
 
   test("3. deny globs match paths containing newlines, carriage returns, and multi-line directory segments", () => {
@@ -11144,67 +11146,46 @@ describe("Astra security & correctness regression hardening", () => {
     }
   });
 
-  test("66. broken child stdin pipe (EPIPE) and Worker error events retire the bridge generation cleanly without terminating the host", async () => {
+  test("66. broken child stdin pipe (EPIPE), immediate child exit, and Worker error events retire the bridge generation cleanly without terminating the host", async () => {
     const dir = createFixtureDir();
+    const { Worker } = await import("node:worker_threads");
 
-    // Part A: Child records its PID trace and immediately breaks its stdin pipe (closes fd 0 while
-    // staying alive on POSIX; closes fd 0 and exits immediately on Windows) while a large initial
-    // script write is in flight on `proc.stdin`. The worker MUST catch the pipe/exit error (never
-    // crashing the host or falling back to `BRIDGE_TIMEOUT`), fail the pending request immediately,
-    // and tear down the child process.
-    const epipeTracePath = join(dir, "epipe-trace.jsonl");
-    const epipeChildPath = join(dir, "epipe-child.cjs");
+    // Part A1 (immediate child exit — cross-platform coverage): Child records its PID trace and
+    // exits immediately while a large initial script write is in flight on `proc.stdin`.
+    const exitTracePath = join(dir, "immediate-exit-trace.jsonl");
+    const exitChildPath = join(dir, "immediate-exit-child.cjs");
     writeFileSync(
-      epipeChildPath,
+      exitChildPath,
       [
         'const fs = require("node:fs");',
-        `const tracePath = ${JSON.stringify(epipeTracePath)};`,
+        `const tracePath = ${JSON.stringify(exitTracePath)};`,
         'const pid = process.pid;',
         'fs.appendFileSync(tracePath, JSON.stringify({ started: true, pid }) + "\\n");',
-        'try { fs.closeSync(0); } catch {}',
         'process.exit(0);',
       ].join("\n"),
       "utf8",
     );
-    const epipeOps = createSyncWorkerWin32HandleOps(
-      process.platform === "win32"
-        ? {
-            executablePath: process.execPath,
-            args: [epipeChildPath],
-            cwd: dir,
-            script: "x".repeat(200_000),
-            initTimeoutMs: 5_000,
-            callTimeoutMs: 500,
-          }
-        : {
-            executablePath: "/bin/sh",
-            args: [
-              "-c",
-              `echo '{"started":true,"pid":'$$'}' >> ${JSON.stringify(epipeTracePath)}; exec 0<&-; exec sleep 10`,
-            ],
-            cwd: dir,
-            script: "x".repeat(200_000),
-            initTimeoutMs: 5_000,
-            callTimeoutMs: 500,
-          },
-    );
-    expect(epipeOps).toBeDefined();
+    const exitOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [exitChildPath],
+      cwd: dir,
+      script: "x".repeat(200_000),
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 500,
+    });
+    expect(exitOps).toBeDefined();
     try {
       const startedAt = Date.now();
-      const res = epipeOps!.openRootDir("C:\\");
+      const res = exitOps!.openRootDir("C:\\");
       const elapsedMs = Date.now() - startedAt;
       expect(res.kind).toBe("error");
       if (res.kind === "error") {
-        // On BOTH Windows and POSIX, broken pipe / immediate exit MUST fail via pipe/exit error
-        // handling and NEVER pass through ordinary `BRIDGE_TIMEOUT` cleanup.
         expect(["POWERSHELL_UNAVAILABLE", "BRIDGE_EXITED", "BRIDGE_DEAD"]).toContain(res.code);
         expect(res.code).not.toBe("BRIDGE_TIMEOUT");
         expect(elapsedMs).toBeLessThan(4_000);
       }
-
-      // PID trace MUST be present and the broken child process MUST be torn down by the worker.
-      expect(existsSyncSafe(epipeTracePath)).toBe(true);
-      const rows = readFileSync(epipeTracePath, "utf8")
+      expect(existsSyncSafe(exitTracePath)).toBe(true);
+      const rows = readFileSync(exitTracePath, "utf8")
         .trim()
         .split("\n")
         .filter(Boolean)
@@ -11213,7 +11194,182 @@ describe("Astra security & correctness regression hardening", () => {
       expect(typeof rows[0]?.pid).toBe("number");
       expect(await waitForPidExit(rows[0]!.pid!, 2_000)).toBe(true);
     } finally {
-      epipeOps!.shutdown();
+      exitOps!.shutdown();
+    }
+
+    // Part A2 (POSIX real OS EPIPE on a live sleeping child): Child closes fd 0 and stays alive
+    // via `sleep 10` so the large stdin write hits a real OS EPIPE while the child is alive.
+    if (process.platform !== "win32") {
+      const posixEpipeTracePath = join(dir, "posix-epipe-trace.jsonl");
+      const posixEpipeOps = createSyncWorkerWin32HandleOps({
+        executablePath: "/bin/sh",
+        args: [
+          "-c",
+          `echo '{"started":true,"pid":'$$'}' >> ${JSON.stringify(posixEpipeTracePath)}; exec 0<&-; exec sleep 10`,
+        ],
+        cwd: dir,
+        script: "x".repeat(200_000),
+        initTimeoutMs: 5_000,
+        callTimeoutMs: 500,
+      });
+      expect(posixEpipeOps).toBeDefined();
+      try {
+        const startedAt = Date.now();
+        const res = posixEpipeOps!.openRootDir("C:\\");
+        const elapsedMs = Date.now() - startedAt;
+        expect(res.kind).toBe("error");
+        if (res.kind === "error") {
+          expect(["POWERSHELL_UNAVAILABLE", "BRIDGE_EXITED", "BRIDGE_DEAD"]).toContain(res.code);
+          expect(res.code).not.toBe("BRIDGE_TIMEOUT");
+          expect(elapsedMs).toBeLessThan(4_000);
+        }
+        expect(existsSyncSafe(posixEpipeTracePath)).toBe(true);
+        const rows = readFileSync(posixEpipeTracePath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as { pid?: number });
+        expect(rows.length).toBeGreaterThan(0);
+        expect(typeof rows[0]?.pid).toBe("number");
+        expect(await waitForPidExit(rows[0]!.pid!, 2_000)).toBe(true);
+      } finally {
+        posixEpipeOps!.shutdown();
+      }
+    }
+
+    // Part A3 (deterministic cross-platform stdin write EPIPE on a LIVE child — runs on BOTH
+    // Windows and POSIX): Real stay-alive child never exits on its own; `child.stdin.write` fails
+    // with an explicit `EPIPE` error while `child.exitCode === null && child.signalCode === null`.
+    // Asserts the write failure wakes the caller immediately (never `BRIDGE_TIMEOUT`) and tears
+    // down the still-running child process.
+    const livePostReadyTracePath = join(dir, "live-post-ready-epipe-trace.jsonl");
+    const livePostReadyChildPath = join(dir, "live-post-ready-child.cjs");
+    writeFileSync(
+      livePostReadyChildPath,
+      [
+        'const fs = require("node:fs");',
+        `const tracePath = ${JSON.stringify(livePostReadyTracePath)};`,
+        'fs.appendFileSync(tracePath, JSON.stringify({ started: true, pid: process.pid }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n");',
+        'setInterval(() => {}, 30_000);',
+      ].join("\n"),
+      "utf8",
+    );
+    const livePostReadyWorkerLogPath = join(dir, "live-post-ready-worker-log.jsonl");
+    const livePostReadyOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [livePostReadyChildPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 5_000,
+      workerFactoryForTesting: (code, opts) => {
+        const instrumentedCode = `${code}
+(() => {
+  const fsMod = require("node:fs");
+  const logPath = ${JSON.stringify(livePostReadyWorkerLogPath)};
+  if (child && child.stdin) {
+    const origWrite = child.stdin.write.bind(child.stdin);
+    child.stdin.write = function (chunk, encoding, cb) {
+      const callback = typeof encoding === "function" ? encoding : cb;
+      const alive = child !== null && child.exitCode === null && child.signalCode === null;
+      fsMod.appendFileSync(logPath, JSON.stringify({ phase: "post-ready-write", alive, pid: child ? child.pid : null }) + "\\n");
+      const err = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+      queueMicrotask(() => {
+        if (typeof callback === "function") {
+          callback(err);
+        }
+        if (child && child.stdin) {
+          child.stdin.emit("error", err);
+        }
+      });
+      return false;
+    };
+  }
+})();
+`;
+        return new Worker(instrumentedCode, opts);
+      },
+    });
+    expect(livePostReadyOps).toBeDefined();
+    try {
+      const startedAt = Date.now();
+      const res = livePostReadyOps!.openRootDir("C:\\");
+      const elapsedMs = Date.now() - startedAt;
+      expect(res).toEqual({ kind: "error", code: "BRIDGE_EXITED" });
+      expect(elapsedMs).toBeLessThan(3_000);
+
+      expect(existsSyncSafe(livePostReadyWorkerLogPath)).toBe(true);
+      const workerRows = readFileSync(livePostReadyWorkerLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { phase: string; alive: boolean; pid: number | null });
+      expect(workerRows.length).toBeGreaterThan(0);
+      // Confirm the child process was genuinely still alive when stdin write failed.
+      expect(workerRows[0]!.alive).toBe(true);
+      expect(typeof workerRows[0]!.pid).toBe("number");
+      // Confirm `handlePipeFailure` -> `terminateChild()` actually tore down the live child.
+      expect(await waitForPidExit(workerRows[0]!.pid!, 2_000)).toBe(true);
+    } finally {
+      livePostReadyOps!.shutdown();
+    }
+
+    // Part A4 (deterministic cross-platform pre-ready stdin `"error"` event on a LIVE unready child):
+    // Real stay-alive child never emits `ready` and never exits on its own; `child.stdin` emits
+    // `EPIPE` while the child is still alive and a request is pending. Asserts immediate
+    // `POWERSHELL_UNAVAILABLE` wakeup (never `BRIDGE_TIMEOUT`) and live child teardown.
+    const livePreReadyChildPath = join(dir, "live-pre-ready-child.cjs");
+    writeFileSync(
+      livePreReadyChildPath,
+      'setInterval(() => {}, 30_000);\n',
+      "utf8",
+    );
+    const livePreReadyWorkerLogPath = join(dir, "live-pre-ready-worker-log.jsonl");
+    const livePreReadyOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [livePreReadyChildPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 5_000,
+      workerFactoryForTesting: (code, opts) => {
+        const instrumentedCode = `${code}
+parentPort.on("message", (m) => {
+  if (m && m.type === "request" && child && child.stdin) {
+    const fsMod = require("node:fs");
+    const alive = child.exitCode === null && child.signalCode === null;
+    fsMod.appendFileSync(${JSON.stringify(livePreReadyWorkerLogPath)}, JSON.stringify({ phase: "pre-ready-stdin-error", alive, pid: child.pid }) + "\\n");
+    const err = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    queueMicrotask(() => {
+      if (child && child.stdin) {
+        child.stdin.emit("error", err);
+      }
+    });
+  }
+});
+`;
+        return new Worker(instrumentedCode, opts);
+      },
+    });
+    expect(livePreReadyOps).toBeDefined();
+    try {
+      const startedAt = Date.now();
+      const res = livePreReadyOps!.openRootDir("C:\\");
+      const elapsedMs = Date.now() - startedAt;
+      expect(res).toEqual({ kind: "error", code: "POWERSHELL_UNAVAILABLE" });
+      expect(elapsedMs).toBeLessThan(3_000);
+
+      expect(existsSyncSafe(livePreReadyWorkerLogPath)).toBe(true);
+      const workerRows = readFileSync(livePreReadyWorkerLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { phase: string; alive: boolean; pid: number | null });
+      expect(workerRows.length).toBeGreaterThan(0);
+      expect(workerRows[0]!.alive).toBe(true);
+      expect(typeof workerRows[0]!.pid).toBe("number");
+      expect(await waitForPidExit(workerRows[0]!.pid!, 2_000)).toBe(true);
+    } finally {
+      livePreReadyOps!.shutdown();
     }
 
     // Part B: Direct `Worker` `"error"` event in parent (`startBridge`) MUST be handled without
@@ -11498,35 +11654,77 @@ describe("Astra security & correctness regression hardening", () => {
         'setTimeout(() => {',
         '  log({ readySent: true });',
         '  process.stdout.write(JSON.stringify({ ready: true }) + "\\n");',
-        '}, 450);',
+        '}, 600);',
       ].join("\n"),
       "utf8",
     );
 
     const { Worker } = await import("node:worker_threads");
-    let liveWorker: InstanceType<typeof Worker> | null = null;
-    const inspectPending = async (): Promise<{ size: number; keys: number[]; ready: boolean }> => {
-      if (!liveWorker) throw new Error("expected live worker");
+    const makePendingInspector = (getWorker: () => InstanceType<typeof Worker> | null) => async (): Promise<{ size: number; keys: number[]; ready: boolean }> => {
+      const w = getWorker();
+      if (!w) throw new Error("expected live worker");
       return await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("timed out inspecting worker pending map")), 2_000);
         const onMessage = (msg: unknown) => {
           const rec = msg as { type?: string; size?: number; keys?: number[]; ready?: boolean };
           if (rec && rec.type === "__test_pending_snapshot") {
             clearTimeout(timer);
-            liveWorker?.off("message", onMessage);
+            w.off("message", onMessage);
             resolve({ size: rec.size ?? -1, keys: rec.keys ?? [], ready: Boolean(rec.ready) });
           }
         };
-        liveWorker!.on("message", onMessage);
-        liveWorker!.postMessage({ type: "__test_inspect_pending" });
+        w.on("message", onMessage);
+        w.postMessage({ type: "__test_inspect_pending" });
       });
     };
+
+    // Part A: Permanently-unready child that NEVER emits `ready` (retireOnTimeout: false).
+    // Every timed-out request MUST be cancelled and evicted from `pending` immediately while
+    // `ready === false` (zero retained 256 KiB buffers).
+    const neverReadyChildPath = join(dir, "never-ready-child.cjs");
+    writeFileSync(neverReadyChildPath, "setInterval(() => {}, 30_000);\n", "utf8");
+    let neverReadyWorker: InstanceType<typeof Worker> | null = null;
+    const inspectNeverReady = makePendingInspector(() => neverReadyWorker);
+    const neverReadyOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [neverReadyChildPath],
+      cwd: dir,
+      initTimeoutMs: 60,
+      callTimeoutMs: 60,
+      retireOnTimeout: false,
+      workerFactoryForTesting: (code, opts) => {
+        const instrumentedCode = `${code}\nparentPort.on("message", (m) => { if (m && m.type === "__test_inspect_pending") { parentPort.postMessage({ type: "__test_pending_snapshot", size: pending.size, keys: Array.from(pending.keys()), ready }); } });\n`;
+        const w = new Worker(instrumentedCode, opts);
+        neverReadyWorker = w;
+        return w;
+      },
+    });
+    expect(neverReadyOps).toBeDefined();
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        expect(neverReadyOps!.openRootDir("C:\\")).toEqual({
+          kind: "error",
+          code: "BRIDGE_TIMEOUT",
+        });
+        const unreadySnapshot = await inspectNeverReady();
+        expect(unreadySnapshot.ready).toBe(false);
+        expect(unreadySnapshot.size).toBe(0);
+        expect(unreadySnapshot.keys).toEqual([]);
+      }
+    } finally {
+      neverReadyOps!.shutdown();
+    }
+
+    // Part B: Delayed-ready child — verify `pending.size === 0` BEFORE `ready` is sent,
+    // AND verify reuse after `ready` arrives.
+    let liveWorker: InstanceType<typeof Worker> | null = null;
+    const inspectPending = makePendingInspector(() => liveWorker);
 
     const delayedOps = createSyncWorkerWin32HandleOps({
       executablePath: process.execPath,
       args: [childPath],
       cwd: dir,
-      initTimeoutMs: 150,
+      initTimeoutMs: 120,
       callTimeoutMs: 2_000,
       retireOnTimeout: false,
       workerFactoryForTesting: (code, opts) => {
@@ -11538,20 +11736,25 @@ describe("Astra security & correctness regression hardening", () => {
     });
     expect(delayedOps).toBeDefined();
     try {
-      // Request 1 arrives before child emits `ready` and times out at 150ms.
+      // Request 1 arrives before child emits `ready` and times out at 120ms.
       expect(delayedOps!.openRootDir("C:\\")).toEqual({
         kind: "error",
         code: "BRIDGE_TIMEOUT",
       });
 
-      // Wait for the child to emit `{ ready: true }` and the worker to drain its startup queue.
-      let snapshot = await inspectPending();
+      // Immediately after timeout — while child is STILL unready — `pending` MUST already be empty.
+      const beforeReadySnapshot = await inspectPending();
+      expect(beforeReadySnapshot.ready).toBe(false);
+      expect(beforeReadySnapshot.size).toBe(0);
+      expect(beforeReadySnapshot.keys).toEqual([]);
+
+      // Wait for the child to emit `{ ready: true }` and confirm `pending` stays empty.
+      let snapshot = beforeReadySnapshot;
       for (let attempt = 0; attempt < 80 && !snapshot.ready; attempt += 1) {
         await new Promise((r) => setTimeout(r, 25));
         snapshot = await inspectPending();
       }
       expect(snapshot.ready).toBe(true);
-      // Timed-out pre-readiness request MUST have been deleted from `pending` (no buffer leak).
       expect(snapshot.size).toBe(0);
       expect(snapshot.keys).toEqual([]);
 
@@ -11601,6 +11804,407 @@ describe("Astra security & correctness regression hardening", () => {
     expect(seenIds).not.toContain(1);
     expect(seenIds).not.toContain(999);
     expect(seenIds).toContain(2);
+  });
+
+  test("70. subagent events touching blocked files drop cleanly so summary, title, transcript, and toolLog never disclose blocked contents (collapsed and expanded)", () => {
+    const ws = createFixtureDir();
+    mkdirSync(join(ws, "src"), { recursive: true });
+    writeFileSync(join(ws, "fixture.txt"), "SYNTHETIC_FIXTURE_BODY_987654\n", "utf8");
+    writeFileSync(join(ws, "src", "ok.ts"), "export const ok = true;\n", "utf8");
+    if (process.platform !== "win32") {
+      symlinkSync(join(ws, "fixture.txt"), join(ws, "safe-alias.txt"), "file");
+    }
+
+    const extraDenyPatterns = ["fixture.txt"];
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: ws, extraDenyPatterns });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns },
+    });
+
+    const blockedSubagentVariants: RawAgentEvent[] = [
+      {
+        id: "sub-blocked-only",
+        ts: 100,
+        kind: "subagent_event",
+        parentEventId: "parent-1",
+        childId: "child-fixture-1",
+        title: "Read fixture.txt (SYNTHETIC_FIXTURE_BODY_987654)",
+        status: "done",
+        touchedFiles: ["fixture.txt"],
+        summary: "Contents of denied file: SYNTHETIC_FIXTURE_BODY_987654",
+        rawTranscript: "Transcript containing SYNTHETIC_FIXTURE_BODY_987654",
+        rawToolLog: "Tool log containing SYNTHETIC_FIXTURE_BODY_987654",
+      },
+      {
+        id: "sub-blocked-mixed",
+        ts: 101,
+        kind: "subagent_event",
+        parentEventId: "parent-1",
+        childId: "child-fixture-2",
+        title: "Inspect workspace",
+        status: "done",
+        touchedFiles: ["src/ok.ts", "fixture.txt"],
+        summary: "Mixed summary leaking SYNTHETIC_FIXTURE_BODY_987654",
+        rawTranscript: "Mixed transcript leaking SYNTHETIC_FIXTURE_BODY_987654",
+        rawToolLog: "Mixed toolLog leaking SYNTHETIC_FIXTURE_BODY_987654",
+      },
+      {
+        id: "sub-blocked-non-array",
+        ts: 102,
+        kind: "subagent_event",
+        parentEventId: "parent-1",
+        childId: "child-fixture-3",
+        title: "Malformed touchedFiles",
+        status: "done",
+        touchedFiles: "fixture.txt" as unknown as string[],
+        summary: "Malformed summary leaking SYNTHETIC_FIXTURE_BODY_987654",
+      },
+    ];
+    if (process.platform !== "win32") {
+      blockedSubagentVariants.push({
+        id: "sub-blocked-symlink",
+        ts: 103,
+        kind: "subagent_event",
+        parentEventId: "parent-1",
+        childId: "child-fixture-4",
+        title: "Read alias",
+        status: "done",
+        touchedFiles: ["safe-alias.txt"],
+        summary: "Alias summary leaking SYNTHETIC_FIXTURE_BODY_987654",
+        rawTranscript: "Alias transcript leaking SYNTHETIC_FIXTURE_BODY_987654",
+        rawToolLog: "Alias toolLog leaking SYNTHETIC_FIXTURE_BODY_987654",
+      });
+    }
+
+    const collapsedDisclosure: DisclosureConfig = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: false,
+    };
+    const expandedDisclosure: DisclosureConfig = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeSubagentLogs: true,
+    };
+
+    for (const ev of blockedSubagentVariants) {
+      expect(blocklist.checkEvent(ev), `checkEvent ${ev.id}`).toEqual({
+        blocked: true,
+        reason: "blocked_path",
+      });
+      // Collapsed track
+      expect(pipeline.project(ev, 1, collapsedDisclosure), `collapsed ${ev.id}`).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+      // Globally expanded track
+      expect(pipeline.project(ev, 2, expandedDisclosure), `expanded ${ev.id}`).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+      // Per-track expanded ID
+      expect(
+        pipeline.project(ev, 3, collapsedDisclosure, {
+          expandedSubagentIds: new Set([ev.kind === "subagent_event" ? ev.childId : ""]),
+        }),
+        `per-track expanded ${ev.id}`,
+      ).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    // End-to-end SharedStreamSession check (both collapsed and expanded): blocked contents never
+    // appear anywhere while a safe control subagent event emits normally.
+    for (const includeSubagentLogs of [false, true]) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom", sessionId: `subagent-block-${includeSubagentLogs}` },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+        disclosure: { includeSubagentLogs },
+        workspaceRoot: ws,
+        blocklist: { extraDenyPatterns },
+        clock: () => 500,
+      });
+      const guest = session.knock({ guestName: "Guest" });
+      session.approveGuest(guest.guestId);
+      session.expandSubagent("child-fixture-1");
+      session.expandSubagent("child-fixture-2");
+      session.expandSubagent("child-fixture-4");
+
+      for (const ev of blockedSubagentVariants) {
+        expect(session.ingest(ev)).toEqual({ status: "dropped", reason: "blocked_path" });
+      }
+      const safeRes = session.ingest({
+        id: "sub-safe-control",
+        ts: 200,
+        kind: "subagent_event",
+        parentEventId: "parent-1",
+        childId: "child-safe",
+        title: "Safe check",
+        status: "done",
+        touchedFiles: ["src/ok.ts"],
+        summary: "Verified safe module",
+        rawTranscript: "Safe transcript text",
+        rawToolLog: "Safe toolLog text",
+      });
+      expect(safeRes.status).toBe("emitted");
+
+      const guestPayload = JSON.stringify({
+        status: session.getStatusForGuest(guest.guestId),
+        events: session.getRecentEventsForGuest(guest.guestId, { afterSeq: 0 }),
+        search: session.searchEventsForGuest(guest.guestId, "SYNTHETIC_FIXTURE_BODY_987654"),
+      });
+      expect(guestPayload).not.toContain("SYNTHETIC_FIXTURE_BODY_987654");
+      expect(guestPayload).toContain("Verified safe module");
+    }
+  });
+
+  test("71. Win32 drive-relative paths (e.g. C:alias.txt) fail closed in blocklist and pipeline with or without a handle provider", () => {
+    const pathnameCalls: string[] = [];
+    const noHandleFsOps = {
+      realpathSync: (p: string) => {
+        pathnameCalls.push(`realpath:${p}`);
+        return p;
+      },
+      lstatSync: (p: string) => {
+        pathnameCalls.push(`lstat:${p}`);
+        return { isSymbolicLink: () => false };
+      },
+      readlinkSync: (p: string) => {
+        pathnameCalls.push(`readlink:${p}`);
+        return "";
+      },
+      win32HandleOps: undefined,
+    };
+
+    const driveRelativeInputs = [
+      "C:alias.txt",
+      "  C:alias.txt  ",
+      "c:sub\\alias.txt",
+      "C:sub/alias.txt",
+      "C:",
+      "D:note.txt",
+    ];
+
+    // 1. Windows workspace + NO usable handle provider: must fail closed with zero pathname FS calls.
+    const winNoHandleBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      extraDenyPatterns: ["private/**"],
+      platform: "win32",
+      fsOps: noHandleFsOps,
+    });
+    const winNoHandlePipeline = new RedactionPipeline({
+      workspaceRoot: "C:\\ws",
+      blocklist: {
+        extraDenyPatterns: ["private/**"],
+        platform: "win32",
+        fsOps: noHandleFsOps,
+      },
+    });
+    for (const candidate of driveRelativeInputs) {
+      expect(winNoHandleBlocklist.isBlockedPath(candidate), `no-handle isBlockedPath(${candidate})`).toBe(true);
+      expect(winNoHandleBlocklist.isBlockedPath(candidate, "C:\\ws"), `no-handle base isBlockedPath(${candidate})`).toBe(true);
+      expect(
+        winNoHandleBlocklist.containsBlockedPathReference(`type ${candidate}`),
+        `no-handle command(${candidate})`,
+      ).toBe(true);
+    }
+    expect(winNoHandleBlocklist.isBlockedPath("alias.txt", "C:subdir")).toBe(true);
+    expect(
+      winNoHandlePipeline.project(
+        { id: "win-dr-fc", ts: 1, kind: "file_change", filePath: "C:alias.txt", changeType: "modify" },
+        1,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      winNoHandlePipeline.project(
+        { id: "win-dr-tc", ts: 2, kind: "tool_call", toolName: "Read", summary: "Read", filePath: "C:alias.txt" },
+        2,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      winNoHandlePipeline.project(
+        { id: "win-dr-cmd", ts: 3, kind: "tool_call", toolName: "Bash", summary: "Run", command: "type C:alias.txt" },
+        3,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(
+      winNoHandlePipeline.project(
+        {
+          id: "win-dr-sub",
+          ts: 4,
+          kind: "subagent_event",
+          parentEventId: "p1",
+          childId: "c1",
+          title: "Sub",
+          status: "done",
+          touchedFiles: ["C:alias.txt"],
+          summary: "Must drop",
+        },
+        4,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
+    expect(pathnameCalls).toEqual([]);
+
+    // 2. Windows workspace + synthetic handle provider: drive-relative paths STILL fail closed
+    // (no trusted per-drive CWD), while normal local drive-rooted and workspace-relative paths pass.
+    const winFs = createSyntheticWin32HandleFs({
+      files: new Set(["C:\\ws\\safe.txt"]),
+      reparsePoints: new Map([["C:\\ws\\alias.txt", "C:\\ws\\.env"]]),
+    });
+    const winWithHandleBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      platform: "win32",
+      fsOps: winFs.fsOps,
+    });
+    for (const candidate of driveRelativeInputs) {
+      expect(winWithHandleBlocklist.isBlockedPath(candidate), `with-handle isBlockedPath(${candidate})`).toBe(true);
+    }
+    expect(winWithHandleBlocklist.isBlockedPath("safe.txt")).toBe(false);
+    expect(winWithHandleBlocklist.isBlockedPath("C:\\ws\\safe.txt")).toBe(false);
+    expect(winWithHandleBlocklist.isBlockedPath("alias.txt")).toBe(true);
+    expect(winFs.pathnameCalls).toEqual([]);
+    expect(winFs.openHandles.size).toBe(0);
+
+    // 3. No workspaceRoot on Win32: drive-relative paths STILL fail closed.
+    const bareWinBlocklist = new PathSourceBlocklist({
+      platform: "win32",
+      fsOps: noHandleFsOps,
+    });
+    expect(bareWinBlocklist.isBlockedPath("C:alias.txt")).toBe(true);
+    expect(pathnameCalls).toEqual([]);
+
+    // 4. POSIX control: a benign relative filename `C:benign.txt` in a POSIX workspace stays allowed.
+    if (process.platform !== "win32") {
+      const posixWs = createFixtureDir();
+      writeFileSync(join(posixWs, "C:benign.txt"), "safe posix content\n", "utf8");
+      const posixBlocklist = new PathSourceBlocklist({ workspaceRoot: posixWs, platform: "linux" });
+      expect(posixBlocklist.isBlockedPath("C:benign.txt")).toBe(false);
+    }
+  });
+
+  test("72. POSIX drift-guard accepts verified lexical workspace aliases (symlinked parent layout) while still rejecting descendant symlink escapes and sibling/unverified aliases", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const root = createFixtureDir();
+    const realParent = join(root, "real-parent");
+    const realProject = join(realParent, "project");
+    const realSub = join(realProject, "sub");
+    const realOther = join(realParent, "other");
+    const realEvilPrefix = join(realParent, "project-evil");
+    const outsideDir = join(root, "outside");
+
+    mkdirSync(realSub, { recursive: true });
+    mkdirSync(realOther, { recursive: true });
+    mkdirSync(realEvilPrefix, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    writeFileSync(join(realProject, "a.txt"), "project file\n", "utf8");
+    writeFileSync(join(realSub, "b.txt"), "nested file\n", "utf8");
+    writeFileSync(join(realOther, "other.txt"), "other project\n", "utf8");
+    writeFileSync(join(realEvilPrefix, "evil.txt"), "prefix sibling\n", "utf8");
+    writeFileSync(join(outsideDir, "secret.txt"), "outside secret\n", "utf8");
+
+    // macOS-like symlinked parent layout: `<root>/alias-parent` -> `<root>/real-parent`.
+    const aliasParent = join(root, "alias-parent");
+    symlinkSync(realParent, aliasParent, "dir");
+    const aliasProject = join(aliasParent, "project");
+
+    // Descendant symlinks inside the workspace that escape outside.
+    symlinkSync(join(outsideDir, "secret.txt"), join(realProject, "escape.txt"), "file");
+    symlinkSync(outsideDir, join(realProject, "escape-dir"), "dir");
+    // Outside bounce symlink in parent pointing back into the workspace (must stay rejected).
+    symlinkSync(join(realProject, "a.txt"), join(realParent, "parent-bounce"), "file");
+    symlinkSync(join(realParent, "parent-bounce"), join(realProject, "bounce-link"), "file");
+
+    const canonicalProject = realpathSync(realProject);
+    const makeFc = (filePath: string, repoPath?: string): RawAgentEvent => ({
+      id: "alias-fc",
+      ts: 1,
+      kind: "file_change",
+      filePath,
+      changeType: "modify",
+      context: repoPath ? { repoPath } : undefined,
+    });
+
+    // A. Canonical workspace root + verified lexical alias in options:
+    const aliasOpts = { workspaceAliases: [aliasProject] };
+    expect(verifyEventWorkspaceContainment(makeFc(join(aliasProject, "a.txt")), canonicalProject, aliasOpts)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFc(join(aliasProject, "sub", "b.txt")), canonicalProject, aliasOpts)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFc(join(aliasProject, "future", "new.txt")), canonicalProject, aliasOpts)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFc("a.txt", aliasProject), canonicalProject, aliasOpts)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFc("b.txt", join(aliasProject, "sub")), canonicalProject, aliasOpts)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFc(join(canonicalProject, "a.txt")), canonicalProject, aliasOpts)).toEqual({
+      allowed: true,
+    });
+
+    // B. Calling verifyEventWorkspaceContainment directly with the lexical workspace root also works:
+    expect(verifyEventWorkspaceContainment(makeFc(join(aliasProject, "a.txt")), aliasProject)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFc(join(canonicalProject, "a.txt")), aliasProject)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFc("a.txt"), aliasProject)).toEqual({
+      allowed: true,
+    });
+    expect(verifyEventWorkspaceContainment(makeFc("a.txt", aliasProject), aliasProject)).toEqual({
+      allowed: true,
+    });
+
+    // C. Descendant symlink escapes, dot-dot escapes, sibling directories under the same
+    // symlinked parent, prefix collisions, and parent bounces MUST STILL be rejected as drift.
+    const rejectedCases: Array<{ filePath: string; repoPath?: string; label: string }> = [
+      { filePath: join(aliasProject, "escape.txt"), label: "descendant file symlink escape" },
+      { filePath: join(aliasProject, "escape-dir", "secret.txt"), label: "descendant dir symlink escape" },
+      { filePath: "escape.txt", repoPath: aliasProject, label: "relative descendant symlink escape" },
+      { filePath: "escape-dir/secret.txt", repoPath: aliasProject, label: "relative dir symlink escape" },
+      { filePath: `${aliasProject}/../other/other.txt`, label: "dot-dot escape from alias root" },
+      { filePath: `${aliasProject}/sub/../../other/other.txt`, label: "nested dot-dot escape from alias" },
+      { filePath: `${aliasProject}/../project/a.txt`, label: "dot-dot bounce out and back from alias" },
+      { filePath: join(aliasParent, "other", "other.txt"), label: "sibling under symlinked parent" },
+      { filePath: join(aliasParent, "project-evil", "evil.txt"), label: "prefix-collision sibling" },
+      { filePath: join(aliasProject, "bounce-link"), label: "parent-symlink bounce via alias" },
+    ];
+    for (const c of rejectedCases) {
+      expect(
+        verifyEventWorkspaceContainment(makeFc(c.filePath, c.repoPath), canonicalProject, aliasOpts),
+        `canonical+aliasOpts reject: ${c.label}`,
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: c.filePath,
+      });
+      expect(
+        verifyEventWorkspaceContainment(makeFc(c.filePath, c.repoPath), aliasProject),
+        `lexical root reject: ${c.label}`,
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: c.filePath,
+      });
+    }
+
+    // D. Spoofed / unverified alias pointing outside the canonical workspace is ignored and rejected.
+    expect(
+      verifyEventWorkspaceContainment(makeFc(join(outsideDir, "secret.txt")), canonicalProject, {
+        workspaceAliases: [outsideDir, `${aliasProject}/../outside`],
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: join(outsideDir, "secret.txt"),
+    });
   });
 });
 

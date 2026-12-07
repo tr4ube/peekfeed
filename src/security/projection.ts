@@ -502,20 +502,21 @@ export class RedactionPipeline {
         const rawTouchedFiles = rawEvent.touchedFiles as unknown;
         if (rawTouchedFiles !== undefined) {
           if (!Array.isArray(rawTouchedFiles)) {
-            acc.add("blocked_path");
-          } else {
-            for (let i = 0; i < rawTouchedFiles.length; i += 1) {
-              const filePath = rawTouchedFiles[i];
-              if (
-                typeof filePath !== "string" ||
-                filePath.length === 0 ||
-                this.blocklist.isBlockedPath(filePath, eventBasePath)
-              ) {
-                acc.add("blocked_path");
-              } else {
-                safeTouchedFiles.push(cleanPath(filePath));
-              }
+            return { status: "dropped", reason: "blocked_path" };
+          }
+          for (let i = 0; i < rawTouchedFiles.length; i += 1) {
+            const filePath = rawTouchedFiles[i];
+            if (
+              typeof filePath !== "string" ||
+              filePath.length === 0 ||
+              this.blocklist.isBlockedPath(filePath, eventBasePath)
+            ) {
+              // Drop the entire subagent event when any touched file is blocked or invalid so
+              // content-bearing fields (`summary`, `title`, `transcript`, `toolLog`) whose
+              // provenance cannot be separated from the blocked file never disclose its contents.
+              return { status: "dropped", reason: "blocked_path" };
             }
+            safeTouchedFiles.push(cleanPath(filePath));
           }
         }
 

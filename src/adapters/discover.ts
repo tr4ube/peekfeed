@@ -25,6 +25,8 @@ export interface DiscoveredSession {
   workspaceHint?: string;
   /** Canonical workspace root verified from session metadata (never sent to guests). */
   resolvedWorkspaceDir?: string;
+  /** Optional lexical workspace alias when the configured/session path resolves via symlinked parents (never sent to guests). */
+  lexicalWorkspaceDir?: string;
   resolvable?: boolean;
   dev?: number;
   ino?: number;
@@ -217,6 +219,7 @@ function describeSession(
   workspace?: VerifiedPath,
   branch?: string,
   workspaceHint = workspace ? basename(workspace.path) : undefined,
+  lexicalWorkspaceDir?: string,
 ): DiscoveredSession {
   const id = createHash("sha256").update(`${agent}:${source.path}`).digest("hex").slice(0, 32);
   return {
@@ -229,6 +232,10 @@ function describeSession(
     branch,
     workspaceHint,
     resolvedWorkspaceDir: workspace?.path,
+    lexicalWorkspaceDir:
+      lexicalWorkspaceDir && workspace && lexicalWorkspaceDir !== workspace.path
+        ? lexicalWorkspaceDir
+        : undefined,
     sourceLocation: source.path,
     resolvable: workspace !== undefined,
     dev: source.stat.dev,
@@ -269,7 +276,8 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
           const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
           const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
           const workspaceHint = realCwd ? basename(realCwd.path) : cwd ? basename(cwd) : undefined;
-          return describeSession(descriptor, agent, source, matchesWorkspace, realCwd, branch, workspaceHint);
+          const lexicalCwd = cwd && realCwd ? resolve(cwd) : undefined;
+          return describeSession(descriptor, agent, source, matchesWorkspace, realCwd, branch, workspaceHint, lexicalCwd);
         }));
       } catch {
         // Ignore unsafe or unreadable sources.
@@ -320,6 +328,7 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
           add(withVerifiedSource(path, (source) => describeSession(
             GenericJsonlAdapter.descriptorForFile(path), "generic", source,
             matchesWorkspace, matchesWorkspace ? realWorkspace : undefined,
+            undefined, undefined, matchesWorkspace ? workspaceDir : undefined,
           )));
         } catch {
           // The entry can change after readdir.
@@ -388,6 +397,15 @@ export async function resolveExplicitSourcePath(
       }
       return describeSession(AntigravityTranscriptAdapter.descriptorForFile(path), "antigravity", source, true, root);
     }
-    return describeSession(GenericJsonlAdapter.descriptorForFile(path), "generic", source, true, workspace);
+    return describeSession(
+      GenericJsonlAdapter.descriptorForFile(path),
+      "generic",
+      source,
+      true,
+      workspace,
+      undefined,
+      undefined,
+      resolve(options.workspaceDir),
+    );
   }, suppliedPath);
 }

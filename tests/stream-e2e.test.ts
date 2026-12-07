@@ -75,7 +75,20 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
         diffSummary: "Added nextSeq field to SessionsResponse",
         rawFileContent: "full file contents hidden by default",
       },
-      // Subagent work (collapsed by default)
+      // Subagent touching a blocked file -> entire event must be dropped so summary cannot leak
+      {
+        id: "sub-blocked",
+        ts: now + 35,
+        kind: "subagent_event",
+        parentEventId: "tool-1",
+        childId: "sub-blocked-env",
+        title: "Inspect env secrets",
+        status: "done",
+        touchedFiles: ["src/types/api.ts", ".env"],
+        summary: "SYNTHETIC_BLOCKED_SUBAGENT_SUMMARY_CONTENT",
+        rawTranscript: "SYNTHETIC_BLOCKED_SUBAGENT_TRANSCRIPT",
+      },
+      // Legitimate subagent work (collapsed by default)
       {
         id: "sub-1",
         ts: now + 40,
@@ -84,7 +97,7 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
         childId: "sub-typecheck",
         title: "Verify TypeScript API types",
         status: "done",
-        touchedFiles: ["src/types/api.ts", ".env"],
+        touchedFiles: ["src/types/api.ts"],
         summary: "All consumer types match nextSeq cursor",
         rawTranscript: "PRIVATE SUBAGENT TRANSCRIPT",
       },
@@ -137,6 +150,8 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
     expect(serialized).not.toContain("RAW STDOUT LEAK");
     expect(serialized).not.toContain("full file contents hidden by default");
     expect(serialized).not.toContain("PRIVATE SUBAGENT TRANSCRIPT");
+    expect(serialized).not.toContain("SYNTHETIC_BLOCKED_SUBAGENT_SUMMARY_CONTENT");
+    expect(serialized).not.toContain("SYNTHETIC_BLOCKED_SUBAGENT_TRANSCRIPT");
     expect(serialized).not.toContain("Earlier private discussion");
     expect(serialized).not.toContain("Top secret system instructions");
 
@@ -153,7 +168,7 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
     expect(session.getHostPreviewEvents().map((e) => e.seq)).toEqual([1, 5]);
     expect(session.searchHostPreviewEvents("nextSeq")).toEqual([]);
     expect(session.searchEventsForGuest(guest.guestId, "SessionsResponse").map((e) => e.seq)).toEqual([5]);
-    for (const event of rawEvents.slice(4, 7)) {
+    for (const event of rawEvents.filter((e) => e.id === "tool-1" || e.id === "file-1" || e.id === "sub-1")) {
       expect(session.ingest(event)).toEqual({ status: "dropped", reason: "disclosure_chat_only" });
     }
 
