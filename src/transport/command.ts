@@ -1,7 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
-import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
+import type {
+  PendingTransportHandle,
+  StreamTransportAdapter,
+  TransportErrorWithPendingHandle,
+  TransportHandle,
+} from "./types.ts";
 
 const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:[/?][^\s"<>`\x00-\x1f\x7f#]*)?/i;
 const URL_AUTHORITY_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s"<>`\x00-\x1f\x7f/?#]*@/gi;
@@ -1821,7 +1826,9 @@ const POSIX_SUPERVISOR_SCRIPT = [
  *   until either all descendants exit or the parent writes `"TERMINATE\n"` to stdin, triggering
  *   `TerminateJobObject` and waiting for `ActiveProcesses == 0` before exiting.
  */
-const WINDOWS_JOB_SUPERVISOR_SCRIPT = `
+const WINDOWS_SUPERVISOR_UNCONFIRMED_EXIT_CODE = 3;
+
+export const WINDOWS_JOB_SUPERVISOR_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 $cmdB64 = $env:PEEKFEED_TUNNEL_CMD_B64
 [Environment]::SetEnvironmentVariable('PEEKFEED_TUNNEL_CMD_B64', $null)
@@ -1843,6 +1850,7 @@ public static class PeekfeedWinJob {
   public const int JobObjectBasicAccountingInformation = 1;
   public const int JobObjectExtendedLimitInformation = 9;
   public const uint STILL_ACTIVE = 259;
+  public const uint WAIT_OBJECT_0 = 0x00000000;
 
   [StructLayout(LayoutKind.Sequential)]
   public struct STARTUPINFO {
@@ -1905,6 +1913,9 @@ public static class PeekfeedWinJob {
   [DllImport("kernel32.dll", SetLastError = true)]
   public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
 
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   public static extern bool CreateProcessW(
     string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
@@ -1922,6 +1933,30 @@ public static class PeekfeedWinJob {
 
   [DllImport("kernel32.dll", SetLastError = true)]
   public static extern bool CloseHandle(IntPtr hObject);
+
+  public static bool ConfigureKillOnClose(IntPtr hJob) {
+    var ext = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+    ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+    IntPtr ptr = Marshal.AllocHGlobal(size);
+    try {
+      Marshal.StructureToPtr(ext, ptr, false);
+      return SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, ptr, (uint)size);
+    } finally {
+      Marshal.FreeHGlobal(ptr);
+    }
+  }
+
+  public static bool TerminateAndWaitProcess(IntPtr hProcess, uint exitCode, uint waitMs) {
+    uint effectiveWait = waitMs < 50 ? 50 : waitMs;
+    bool terminated = TerminateProcess(hProcess, exitCode);
+    if (!terminated) {
+      // TerminateProcess returns false if the process already exited or access failed;
+      // confirm exit via WaitForSingleObject before treating teardown as complete.
+      return WaitForSingleObject(hProcess, effectiveWait) == WAIT_OBJECT_0;
+    }
+    return WaitForSingleObject(hProcess, effectiveWait) == WAIT_OBJECT_0;
+  }
 
   public static uint GetActiveProcesses(IntPtr hJob) {
     int size = Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
@@ -1943,18 +1978,9 @@ public static class PeekfeedWinJob {
 $hJob = [PeekfeedWinJob]::CreateJobObjectW([IntPtr]::Zero, $null)
 if ($hJob -eq [IntPtr]::Zero) { exit 2 }
 
-$ext = New-Object PeekfeedWinJob+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-$ext.BasicLimitInformation.LimitFlags = [PeekfeedWinJob]::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-$extSize = [System.Runtime.InteropServices.Marshal]::SizeOf($ext)
-$extPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($extSize)
-try {
-  [System.Runtime.InteropServices.Marshal]::StructureToPtr($ext, $extPtr, $false)
-  if (-not [PeekfeedWinJob]::SetInformationJobObject($hJob, [PeekfeedWinJob]::JobObjectExtendedLimitInformation, $extPtr, [uint32]$extSize)) {
-    [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
-    exit 2
-  }
-} finally {
-  [System.Runtime.InteropServices.Marshal]::FreeHGlobal($extPtr)
+if (-not [PeekfeedWinJob]::ConfigureKillOnClose($hJob)) {
+  [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+  exit 2
 }
 
 $si = New-Object PeekfeedWinJob+STARTUPINFO
@@ -1968,13 +1994,29 @@ if (-not [PeekfeedWinJob]::CreateProcessW($comspec, $cmdLine, [IntPtr]::Zero, [I
 }
 
 if (-not [PeekfeedWinJob]::AssignProcessToJobObject($hJob, $pi.hProcess)) {
+  $terminated = [PeekfeedWinJob]::TerminateAndWaitProcess($pi.hProcess, 1, [uint32][Math]::Max(50, $killWaitMs))
   [PeekfeedWinJob]::TerminateJobObject($hJob, 1) | Out-Null
   [PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
   [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
   [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+  if (-not $terminated) {
+    [Console]::Error.WriteLine('Failed to confirm termination of suspended child process after AssignProcessToJobObject failure')
+    exit 3
+  }
   exit 2
 }
-[PeekfeedWinJob]::ResumeThread($pi.hThread) | Out-Null
+if ([PeekfeedWinJob]::ResumeThread($pi.hThread) -eq [uint32]::MaxValue) {
+  $terminated = [PeekfeedWinJob]::TerminateAndWaitProcess($pi.hProcess, 1, [uint32][Math]::Max(50, $killWaitMs))
+  [PeekfeedWinJob]::TerminateJobObject($hJob, 1) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+  [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+  if (-not $terminated) {
+    [Console]::Error.WriteLine('Failed to confirm termination of child process after ResumeThread failure')
+    exit 3
+  }
+  exit 2
+}
 [PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
 
 $readTask = [Console]::In.ReadLineAsync()
@@ -2029,10 +2071,17 @@ function createWindowsJobSupervisorHandle(
   child: ChildProcess,
   killWaitMs: number,
 ): WindowsProcessTreeHandle {
+  const isUnconfirmedOrphanExit = () =>
+    child.exitCode === WINDOWS_SUPERVISOR_UNCONFIRMED_EXIT_CODE;
   const isGone = () => child.exitCode !== null || !!child.signalCode;
   return {
-    isTreeEmpty: () => isGone(),
+    isTreeEmpty: () => isGone() && !isUnconfirmedOrphanExit(),
     terminateTree: async () => {
+      if (isUnconfirmedOrphanExit()) {
+        throw new Error(
+          "Windows tunnel supervisor failed to confirm termination of unassigned child process",
+        );
+      }
       if (isGone()) {
         return;
       }
@@ -2044,6 +2093,11 @@ function createWindowsJobSupervisorHandle(
         // Ignore broken-pipe write errors if supervisor is already exiting.
       }
       await waitForExit(child, killWaitMs);
+      if (isUnconfirmedOrphanExit()) {
+        throw new Error(
+          "Windows tunnel supervisor failed to confirm termination of unassigned child process",
+        );
+      }
       if (!isGone()) {
         throw new Error("Failed to confirm Windows tunnel process tree termination");
       }
@@ -2448,7 +2502,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     localPort: number;
     streamId: string;
     signal?: AbortSignal;
-    onPendingHandle?: (handle: { close: () => Promise<void> }) => void;
+    onPendingHandle?: (handle: PendingTransportHandle) => void | Promise<void>;
   }): Promise<TransportHandle> {
     if (
       !Number.isInteger(params.localPort) ||
@@ -2650,10 +2704,30 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       });
 
     const closeTransport = () => stopProcess(child, groupKnownGone, effectiveTerminateImpl);
-    params.onPendingHandle?.({ close: closeTransport });
+    const pendingHandle: PendingTransportHandle = { close: closeTransport };
+
+    const toError = (err: unknown): Error =>
+      err instanceof Error ? err : new Error(String(err));
+
+    const buildTeardownFailureError = (
+      causeErr: Error,
+      teardownErr: unknown,
+    ): TransportErrorWithPendingHandle => {
+      const teardownMessage =
+        teardownErr instanceof Error ? teardownErr.message : String(teardownErr);
+      const combined = new Error(`${causeErr.message}\n${teardownMessage}`, {
+        cause: causeErr,
+      }) as TransportErrorWithPendingHandle;
+      combined.pendingHandle = pendingHandle;
+      combined.teardownError = teardownErr;
+      return combined;
+    };
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
+      let startupDetached = false;
+      let registrationPending = false;
+      let pendingResolvedUrl: string | undefined;
       let stdoutEnded = !child.stdout;
       let stderrEnded = !child.stderr;
       let earlyExitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2678,13 +2752,13 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         };
 
         const consumeText = (text: string, flushRemaining: boolean) => {
-          if (settled) return;
+          if (settled || startupDetached) return;
           if (text) {
             diagnosticLogs.append(text);
           }
 
           for (let i = 0; i < text.length; i += 1) {
-            if (settled) return;
+            if (settled || startupDetached) return;
             const ch = text[i]!;
 
             if (isHardDelimiterChar(ch)) {
@@ -2720,7 +2794,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             }
           }
 
-          if (flushRemaining && !settled) {
+          if (flushRemaining && !settled && !startupDetached) {
             // Never flush unfinished (non-newline-terminated) diagnostic lines on stream EOF.
             if (discardUntilDelimiter) {
               discardUntilDelimiter = false;
@@ -2760,7 +2834,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const maybeFinishPendingInnerExit = () => {
-        if (settled || pendingInnerExitCode === undefined) return;
+        if (settled || startupDetached || pendingInnerExitCode === undefined) return;
         if (stdoutEnded && stderrEnded) {
           const code = pendingInnerExitCode;
           pendingInnerExitCode = undefined;
@@ -2780,13 +2854,25 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         maybeFinishPendingInnerExit();
       };
 
+      const ignoreLateChildError = () => {
+        // Prevent late spawn errors emitted during teardown from crashing as unhandled events.
+      };
+
       const onAbort = () => {
         finish(new Error("Tunnel startup aborted"));
       };
 
-      const finish = (err: Error | null, url?: string) => {
-        if (settled) return;
-        settled = true;
+      const onChildError = (err: Error) => {
+        finish(err);
+      };
+
+      const onChildExit = (code: number | null) => {
+        reportEarlyExit(code);
+      };
+
+      const detachStartupListeners = () => {
+        if (startupDetached) return;
+        startupDetached = true;
         clearTimeout(timer);
         if (earlyExitTimer) {
           clearTimeout(earlyExitTimer);
@@ -2798,21 +2884,39 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         child.stdout?.off("end", onStdoutEnd);
         child.stderr?.off("data", stderrScanner.onData);
         child.stderr?.off("end", onStderrEnd);
+        child.off("exit", onChildExit);
+        child.on("error", ignoreLateChildError);
+        child.off("error", onChildError);
+      };
+
+      const completeSuccess = (url: string) => {
+        if (settled) return;
+        settled = true;
+        child.off("error", ignoreLateChildError);
+        // Keep stdio draining so long-lived tunnel processes cannot block on full pipe buffers.
+        child.stdout?.resume();
+        child.stderr?.resume();
+        if (usePosixSupervisor) {
+          (child.stdio[3] as NodeJS.ReadableStream | null | undefined)?.resume?.();
+          child.unref?.();
+        }
+        resolveUrl(url);
+      };
+
+      const finish = (err: Error | null, url?: string) => {
+        if (settled) return;
+        detachStartupListeners();
         if (err) {
+          settled = true;
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
           void closeTransport().then(
             () => rejectUrl(err),
-            (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
+            (teardownErr) => rejectUrl(buildTeardownFailureError(err, teardownErr)),
           );
+        } else if (registrationPending) {
+          pendingResolvedUrl = url!;
         } else {
-          // Keep stdio draining so long-lived tunnel processes cannot block on full pipe buffers.
-          child.stdout?.resume();
-          child.stderr?.resume();
-          if (usePosixSupervisor) {
-            (child.stdio[3] as NodeJS.ReadableStream | null | undefined)?.resume?.();
-            child.unref?.();
-          }
-          resolveUrl(url!);
+          completeSuccess(url!);
         }
       };
 
@@ -2824,9 +2928,41 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         );
       }, timeoutMs);
 
+      child.once("error", onChildError);
+      child.once("exit", onChildExit);
+
+      if (params.onPendingHandle) {
+        let regResult: unknown;
+        try {
+          regResult = params.onPendingHandle(pendingHandle);
+        } catch (regErr) {
+          finish(toError(regErr));
+          return;
+        }
+        if (
+          regResult !== null &&
+          (typeof regResult === "object" || typeof regResult === "function") &&
+          typeof (regResult as PromiseLike<unknown>).then === "function"
+        ) {
+          registrationPending = true;
+          Promise.resolve(regResult).then(
+            () => {
+              registrationPending = false;
+              if (!settled && pendingResolvedUrl !== undefined) {
+                completeSuccess(pendingResolvedUrl);
+              }
+            },
+            (regErr) => {
+              registrationPending = false;
+              finish(toError(regErr));
+            },
+          );
+        }
+      }
+
       if (usePosixSupervisor) {
         onInnerEarlyExit = (code: number | null) => {
-          if (settled) return;
+          if (settled || startupDetached) return;
           pendingInnerExitCode = code;
           if (stdoutEnded && stderrEnded) {
             maybeFinishPendingInnerExit();
@@ -2835,7 +2971,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           // Give buffered stdout/stderr from the exited inner shell a brief window to flush
           // before failing startup (a surviving background child may keep stdout/stderr open).
           earlyExitTimer = setTimeout(() => {
-            if (!settled && pendingInnerExitCode !== undefined) {
+            if (!settled && !startupDetached && pendingInnerExitCode !== undefined) {
               const exitCode = pendingInnerExitCode;
               pendingInnerExitCode = undefined;
               reportEarlyExit(exitCode);
@@ -2859,10 +2995,6 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       child.stdout?.once("end", onStdoutEnd);
       child.stderr?.on("data", stderrScanner.onData);
       child.stderr?.once("end", onStderrEnd);
-      child.once("error", (err) => finish(err));
-      child.once("exit", (code) => {
-        reportEarlyExit(code);
-      });
     });
 
     return {

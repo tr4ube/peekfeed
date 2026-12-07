@@ -61,24 +61,61 @@ import {
 } from "./transport/index.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
 import {
+  canShellQuoteCmd,
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
+  isCrossShellSafeArg,
+  shellQuoteCmd,
   shellQuotePosix,
+  shellQuotePowerShell,
+  shellQuoteWindows,
 } from "./web/discord.ts";
 import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
 
-export function formatShareCliCommands(
-  shareUrl: string,
-  options?: { token?: string },
-): {
+export interface ShareCliCommandPair {
   mcpCommand: string;
   watchCommand: string;
-} {
-  const quotedShareUrl = shellQuotePosix(shareUrl);
-  const tokenFlag = options?.token ? ` --token ${shellQuotePosix(options.token)}` : "";
+}
+
+export interface ShareCliCommands extends ShareCliCommandPair {
+  needsShellQuoting: boolean;
+  posix: ShareCliCommandPair;
+  powershell: ShareCliCommandPair;
+  cmd: ShareCliCommandPair | null;
+}
+
+export function formatShareCliCommands(
+  shareUrl: string,
+  options?: { token?: string; platform?: NodeJS.Platform },
+): ShareCliCommands {
+  const platform = options?.platform ?? process.platform;
+  const token = options?.token;
+  const needsShellQuoting =
+    !isCrossShellSafeArg(shareUrl) || (token !== undefined && !isCrossShellSafeArg(token));
+
+  const buildPair = (quote: (arg: string) => string): ShareCliCommandPair => {
+    const quotedShareUrl = quote(shareUrl);
+    const tokenFlag = token ? ` --token ${quote(token)}` : "";
+    return {
+      mcpCommand: `bun run src/cli.ts mcp ${quotedShareUrl}${tokenFlag}`,
+      watchCommand: `bun run src/cli.ts watch ${quotedShareUrl} --json`,
+    };
+  };
+
+  const posix = buildPair(shellQuotePosix);
+  const powershell = buildPair(shellQuotePowerShell);
+  const cmdSupported =
+    canShellQuoteCmd(shareUrl) && (token === undefined || canShellQuoteCmd(token));
+  const cmd = cmdSupported ? buildPair(shellQuoteCmd) : null;
+  const primary = platform === "win32" ? buildPair(shellQuoteWindows) : posix;
+
   return {
-    mcpCommand: `bun run src/cli.ts mcp ${quotedShareUrl}${tokenFlag}`,
-    watchCommand: `bun run src/cli.ts watch ${quotedShareUrl} --json`,
+    mcpCommand: primary.mcpCommand,
+    watchCommand: primary.watchCommand,
+    needsShellQuoting,
+    posix,
+    powershell,
+    cmd,
   };
 }
 
@@ -1307,7 +1344,7 @@ export async function runShare(flags: Record<string, string | boolean>): Promise
     const safeShareUrl = sanitizeTerminalText(shareUrl);
     const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
     const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
-    const safeMcpCommand = formatShareCliCommands(safeShareUrl).mcpCommand;
+    const safeCommands = formatShareCliCommands(safeShareUrl);
 
     console.log(`\npeekfeed sidecar running!`);
     console.log(`  Guest Share URL : ${safeShareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
@@ -1319,8 +1356,28 @@ export async function runShare(flags: Record<string, string | boolean>): Promise
     console.log(`\nPass to ANY agent (simplest):`);
     console.log(`  ${safeGuestAgentPrompt}`);
     console.log(`\nOr connect via Read-only MCP:`);
-    console.log(`  ${safeMcpCommand}`);
+    console.log(`  ${safeCommands.mcpCommand}`);
+    if (safeCommands.needsShellQuoting) {
+      if (process.platform === "win32") {
+        console.log(`  POSIX sh        : ${safeCommands.posix.mcpCommand}`);
+      }
+      console.log(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
+      if (safeCommands.cmd) {
+        console.log(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
+      }
+    }
   } catch (err) {
+    if (
+      !transportHandle &&
+      !pendingTransportHandle &&
+      err &&
+      typeof err === "object" &&
+      "pendingHandle" in err &&
+      err.pendingHandle &&
+      typeof (err.pendingHandle as { close?: unknown }).close === "function"
+    ) {
+      pendingTransportHandle = err.pendingHandle as { close: () => Promise<void> };
+    }
     await handleShareStartupFailure({
       error: err,
       shutdownTriggeredBySignal,
@@ -1457,6 +1514,7 @@ export async function fetchWatchEvents(
   const requestUrl = buildEndpointUrl(baseUrl, "/api/stream/events", {
     afterSeq: String(afterSeq),
     limit: String(limit),
+    waitMs: undefined,
   });
   const sanitizeAndScrub = (text: string) => sanitizeAndScrubToken(text, guestToken);
 

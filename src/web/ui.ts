@@ -3140,7 +3140,10 @@ ${SHARED_VIEWER_JS}
       const target = new URL(u.origin);
       target.pathname = mountPath + parsedEndpoint.pathname;
       const rawBaseQuery = u.search.startsWith("?") ? u.search.slice(1) : "";
-      target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams);
+      const stripBaseKeys = isStreamEventsPath(parsedEndpoint.pathname)
+        ? getStreamEventsOwnedQueryKeys()
+        : null;
+      target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams, stripBaseKeys);
       target.hash = "";
       return target.toString();
     }
@@ -3155,25 +3158,41 @@ ${SHARED_VIEWER_JS}
         const target = new URL(parsed.origin);
         target.pathname = basePath + parsedEp.pathname;
         const rawBaseQuery = parsed.search.startsWith("?") ? parsed.search.slice(1) : "";
-        target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams);
+        const stripBaseKeys = isStreamEventsPath(parsedEp.pathname)
+          ? getStreamEventsOwnedQueryKeys()
+          : null;
+        target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams, stripBaseKeys);
         target.hash = "";
         return target.toString();
       } catch {
         const fallback = baseUrl + ep.rawPath;
-        const merged = mergeRawQuery("", ep.rawQuery, extraParams);
+        const merged = mergeRawQuery("", ep.rawQuery, extraParams, null);
         return merged ? fallback + merged : fallback;
       }
+    }
+
+    function getStreamEventsOwnedQueryKeys() {
+      return ["afterSeq", "limit", "waitMs"];
+    }
+
+    function isStreamEventsPath(pathname) {
+      return pathname === "/api/stream/events" || pathname.endsWith("/api/stream/events");
     }
 
     function decodeRawQueryKey(rawSegment) {
       if (!rawSegment) return undefined;
       const eqIdx = rawSegment.indexOf("=");
       const rawKey = eqIdx === -1 ? rawSegment : rawSegment.slice(0, eqIdx);
-      const withSpaces = rawKey.replace(/\\+/g, " ");
-      try {
-        return decodeURIComponent(withSpaces);
-      } catch {
-        return withSpaces;
+      if (rawKey.length === 0) return "";
+      const parsedKey = new URLSearchParams(rawKey).keys().next().value;
+      return parsedKey ?? "";
+    }
+
+    function deleteRawQueryKey(segments, key) {
+      for (let i = segments.length - 1; i >= 0; i -= 1) {
+        if (decodeRawQueryKey(segments[i]) === key) {
+          segments.splice(i, 1);
+        }
       }
     }
 
@@ -3195,14 +3214,14 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    function mergeRawQuery(rawBaseQuery, rawEndpointQuery, extraParams) {
-      const hasExtra =
-        Boolean(extraParams) &&
-        Object.values(extraParams).some((v) => v !== undefined && v !== null);
-      if (!rawEndpointQuery && !hasExtra) {
+    function mergeRawQuery(rawBaseQuery, rawEndpointQuery, extraParams, stripBaseKeys) {
+      const hasExtra = Boolean(extraParams) && Object.keys(extraParams).length > 0;
+      const hasStrip = Boolean(stripBaseKeys && stripBaseKeys.length > 0 && rawBaseQuery.length > 0);
+      if (!rawEndpointQuery && !hasExtra && !hasStrip) {
         return rawBaseQuery ? "?" + rawBaseQuery : "";
       }
       const segments = rawBaseQuery ? rawBaseQuery.split("&") : [];
+      const suppliedKeys = new Set();
       if (rawEndpointQuery) {
         const epSegs = rawEndpointQuery.split("&");
         const epKeys = new Set();
@@ -3210,7 +3229,10 @@ ${SHARED_VIEWER_JS}
           const rawSeg = epSegs[i];
           if (!rawSeg) continue;
           const key = decodeRawQueryKey(rawSeg);
-          if (key !== undefined) epKeys.add(key);
+          if (key !== undefined) {
+            epKeys.add(key);
+            suppliedKeys.add(key);
+          }
         }
         if (epKeys.size > 0) {
           for (let i = segments.length - 1; i >= 0; i -= 1) {
@@ -3228,9 +3250,19 @@ ${SHARED_VIEWER_JS}
       }
       if (extraParams) {
         for (const [k, v] of Object.entries(extraParams)) {
-          if (v !== undefined && v !== null) {
+          if (v === undefined || v === null) {
+            deleteRawQueryKey(segments, k);
+          } else {
+            suppliedKeys.add(k);
             const encoded = new URLSearchParams([[k, String(v)]]).toString();
             setRawQuerySegment(segments, k, encoded);
+          }
+        }
+      }
+      if (hasStrip) {
+        for (let i = 0; i < stripBaseKeys.length; i += 1) {
+          if (!suppliedKeys.has(stripBaseKeys[i])) {
+            deleteRawQueryKey(segments, stripBaseKeys[i]);
           }
         }
       }
@@ -3250,8 +3282,78 @@ ${SHARED_VIEWER_JS}
       };
     }
 
+    function isCrossShellSafeArg(arg) {
+      const s = String(arg);
+      return s.length > 0 && /^[A-Za-z0-9._:/-][A-Za-z0-9._~:/@-]*$/.test(s);
+    }
+
+    function isWindowsClient() {
+      if (typeof navigator === "undefined" || !navigator) return false;
+      const plat =
+        (navigator.userAgentData && typeof navigator.userAgentData.platform === "string"
+          ? navigator.userAgentData.platform
+          : "") ||
+        (typeof navigator.platform === "string" ? navigator.platform : "") ||
+        (typeof navigator.userAgent === "string" ? navigator.userAgent : "");
+      return /win/i.test(plat);
+    }
+
+    function shellQuotePosix(arg) {
+      const s = String(arg);
+      if (isCrossShellSafeArg(s)) return s;
+      return "'" + s.replace(/'/g, "'\\\\''") + "'";
+    }
+
+    function shellQuotePowerShell(arg) {
+      const s = String(arg);
+      if (isCrossShellSafeArg(s)) return s;
+      return "'" + s.replace(/'/g, "''") + "'";
+    }
+
+    function canShellQuoteCmd(arg) {
+      return !/["!\\r\\n]/.test(String(arg));
+    }
+
+    function wrapCmdDoubleQuotedSegment(segment) {
+      if (!segment) return '""';
+      return '"' + segment.replace(/\\\\+$/g, (m) => m + m) + '"';
+    }
+
+    function shellQuoteCmd(arg) {
+      const s = String(arg);
+      if (isCrossShellSafeArg(s)) return s;
+      if (!canShellQuoteCmd(s)) {
+        throw new Error("Argument cannot be safely quoted for cmd.exe");
+      }
+      if (!s.includes("%")) {
+        return wrapCmdDoubleQuotedSegment(s);
+      }
+      const parts = s.split("%");
+      const out = [];
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        const isEdge = i === 0 || i === parts.length - 1;
+        if (part.length > 0 || !isEdge) {
+          out.push(wrapCmdDoubleQuotedSegment(part));
+        }
+        if (i < parts.length - 1) {
+          out.push("%");
+        }
+      }
+      return out.join("");
+    }
+
+    function shellQuoteWindows(arg) {
+      const s = String(arg);
+      if (isCrossShellSafeArg(s)) return s;
+      if (/^[^"$\`%!\\\\\\r\\n]+$/.test(s)) {
+        return '"' + s + '"';
+      }
+      return shellQuotePowerShell(s);
+    }
+
     function shellQuote(arg) {
-      return "'" + String(arg).replace(/'/g, "'\\\\''") + "'";
+      return isWindowsClient() ? shellQuoteWindows(arg) : shellQuotePosix(arg);
     }
 
     function buildGuestAgentCopyText() {
@@ -3900,7 +4002,7 @@ ${SHARED_VIEWER_JS}
             if (pageTimeout.signal) fetchOpts.signal = pageTimeout.signal;
             const eventsRes = await pageTimeout.race(
               fetch(
-                buildGuestRuntimeUrl("/api/stream/events", { afterSeq: cursor, limit: pageLimit }),
+                buildGuestRuntimeUrl("/api/stream/events", { afterSeq: cursor, limit: pageLimit, waitMs: undefined }),
                 fetchOpts,
               ),
             );
@@ -4389,7 +4491,7 @@ ${SHARED_VIEWER_JS}
       const waitMs = opts && typeof opts.waitMs === "number" && opts.waitMs > 0 ? opts.waitMs : 0;
       const pollParams = waitMs > 0
         ? { afterSeq: getMaxSeq(), limit: 200, waitMs }
-        : { afterSeq: getMaxSeq(), limit: 200 };
+        : { afterSeq: getMaxSeq(), limit: 200, waitMs: undefined };
       pollInFlight = true;
       const activeEpoch = syncEpoch;
       try {

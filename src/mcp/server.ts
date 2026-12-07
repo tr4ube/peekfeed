@@ -756,13 +756,14 @@ function decodeQuerySegmentKey(rawSegment: string): string | undefined {
   }
   const eqIdx = rawSegment.indexOf("=");
   const rawKey = eqIdx === -1 ? rawSegment : rawSegment.slice(0, eqIdx);
-  const withSpaces = rawKey.replace(/\+/g, " ");
-  try {
-    return decodeURIComponent(withSpaces);
-  } catch {
-    return withSpaces;
+  if (rawKey.length === 0) {
+    return "";
   }
+  const parsedKey = new URLSearchParams(rawKey).keys().next().value;
+  return parsedKey ?? "";
 }
+
+const STREAM_EVENTS_OWNED_QUERY_KEYS = ["afterSeq", "limit", "waitMs"] as const;
 
 function setRawQuerySegment(segments: string[], key: string, encodedSegment: string): void {
   let replaced = false;
@@ -809,17 +810,24 @@ export function buildEndpointUrl(
 
   // Merge query parameters directly onto url.search without mutating url.searchParams so raw
   // bytes of untouched routing/signed query segments (e.g. %20, %2F, and empty segments &&)
-  // stay verbatim while colliding keys are replaced or deleted.
+  // stay verbatim while colliding or endpoint-owned keys are replaced or deleted.
   const rawBaseQuery = url.search.startsWith("?") ? url.search.slice(1) : "";
+  const isStreamEventsEndpoint =
+    cleanEndpointPath === "/api/stream/events" ||
+    cleanEndpointPath.endsWith("/api/stream/events");
   const hasMutations =
-    Boolean(rawEndpointQuery) || (query !== undefined && Object.keys(query).length > 0);
+    Boolean(rawEndpointQuery) ||
+    (query !== undefined && Object.keys(query).length > 0) ||
+    (isStreamEventsEndpoint && rawBaseQuery.length > 0);
   if (hasMutations) {
     const segments = rawBaseQuery.length > 0 ? rawBaseQuery.split("&") : [];
+    const suppliedKeys = new Set<string>();
     if (rawEndpointQuery) {
       for (const rawSeg of rawEndpointQuery.split("&")) {
         if (!rawSeg) continue;
         const key = decodeQuerySegmentKey(rawSeg);
         if (key !== undefined) {
+          suppliedKeys.add(key);
           setRawQuerySegment(segments, key, rawSeg);
         }
       }
@@ -829,7 +837,15 @@ export function buildEndpointUrl(
         if (value === undefined) {
           deleteRawQueryKey(segments, key);
         } else {
+          suppliedKeys.add(key);
           setRawQuerySegment(segments, key, new URLSearchParams([[key, value]]).toString());
+        }
+      }
+    }
+    if (isStreamEventsEndpoint) {
+      for (const ownedKey of STREAM_EVENTS_OWNED_QUERY_KEYS) {
+        if (!suppliedKeys.has(ownedKey)) {
+          deleteRawQueryKey(segments, ownedKey);
         }
       }
     }
@@ -942,6 +958,7 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     const res = await this.fetchJson<unknown>("/api/stream/events", {
       afterSeq: afterSeq !== undefined ? String(afterSeq) : undefined,
       limit: limit !== undefined ? String(limit) : undefined,
+      waitMs: undefined,
     });
     if (!isPlainObject(res) || !Array.isArray(res.events)) {
       invalidRemoteResponse();
@@ -1061,6 +1078,74 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function isValidJsonRpcParamsEnvelope(params: unknown): boolean {
+  return params === undefined || isPlainObject(params) || Array.isArray(params);
+}
+
+export function validateMcpMethodParams(
+  method: string,
+  rawParams: unknown,
+): { ok: true; params: Record<string, unknown> } | { ok: false } {
+  if (method === "initialize") {
+    if (rawParams !== undefined && !isPlainObject(rawParams)) {
+      return { ok: false };
+    }
+    const params = rawParams ?? {};
+    if (params.protocolVersion !== undefined && typeof params.protocolVersion !== "string") {
+      return { ok: false };
+    }
+    if (params.capabilities !== undefined && !isPlainObject(params.capabilities)) {
+      return { ok: false };
+    }
+    if (params.clientInfo !== undefined && !isPlainObject(params.clientInfo)) {
+      return { ok: false };
+    }
+    if (params._meta !== undefined && !isPlainObject(params._meta)) {
+      return { ok: false };
+    }
+    return { ok: true, params };
+  }
+  if (method === "ping") {
+    if (rawParams !== undefined && !isPlainObject(rawParams)) {
+      return { ok: false };
+    }
+    const params = rawParams ?? {};
+    if (params._meta !== undefined && !isPlainObject(params._meta)) {
+      return { ok: false };
+    }
+    return { ok: true, params };
+  }
+  if (method === "tools/list") {
+    if (rawParams !== undefined && !isPlainObject(rawParams)) {
+      return { ok: false };
+    }
+    const params = rawParams ?? {};
+    if (params.cursor !== undefined && typeof params.cursor !== "string") {
+      return { ok: false };
+    }
+    if (params._meta !== undefined && !isPlainObject(params._meta)) {
+      return { ok: false };
+    }
+    return { ok: true, params };
+  }
+  if (method === "tools/call") {
+    if (!isPlainObject(rawParams)) {
+      return { ok: false };
+    }
+    if (typeof rawParams.name !== "string" || rawParams.name.length === 0) {
+      return { ok: false };
+    }
+    if (rawParams.arguments !== undefined && !isPlainObject(rawParams.arguments)) {
+      return { ok: false };
+    }
+    if (rawParams._meta !== undefined && !isPlainObject(rawParams._meta)) {
+      return { ok: false };
+    }
+    return { ok: true, params: rawParams };
+  }
+  return { ok: true, params: isPlainObject(rawParams) ? rawParams : {} };
+}
+
 export async function handleMcpJsonRpcRequest(
   request: JsonRpcRequest,
   client: ReadOnlyStreamClient,
@@ -1105,6 +1190,24 @@ export async function handleMcpJsonRpcRequest(
     });
   }
 
+  const rawParams: unknown = (request as { params?: unknown }).params;
+  if (!isValidJsonRpcParamsEnvelope(rawParams)) {
+    return reply({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: "Invalid params" },
+    });
+  }
+
+  const validated = validateMcpMethodParams(request.method, rawParams);
+  if (!validated.ok) {
+    return reply({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: "Invalid params" },
+    });
+  }
+
   if (request.method === "initialize") {
     return reply({
       jsonrpc: "2.0",
@@ -1137,25 +1240,10 @@ export async function handleMcpJsonRpcRequest(
   }
 
   if (request.method === "tools/call") {
-    const rawParams: unknown = request.params;
-    if (rawParams !== undefined && !isPlainObject(rawParams)) {
-      return reply({
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32602, message: "Invalid params" },
-      });
-    }
-    const params = rawParams ?? {};
+    const params = validated.params;
     const rawArgs: unknown = params.arguments;
-    if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
-      return reply({
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32602, message: "Invalid params" },
-      });
-    }
-    const toolName = typeof params.name === "string" ? params.name : "";
-    const args = rawArgs ?? {};
+    const toolName = params.name as string;
+    const args = isPlainObject(rawArgs) ? rawArgs : {};
 
     try {
       let data: unknown;

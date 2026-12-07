@@ -46,9 +46,15 @@ import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 import { CommandTunnelAdapter, createDiagnosticLogBuffer } from "../src/transport/command.ts";
 import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
+  canShellQuoteCmd,
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
+  isCrossShellSafeArg,
   renderOpenGraphMetaTags,
+  shellQuoteCmd,
+  shellQuotePosix,
+  shellQuotePowerShell,
+  shellQuoteWindows,
 } from "../src/web/discord.ts";
 import { renderGuestUiHtml } from "../src/web/ui.ts";
 
@@ -2134,16 +2140,36 @@ describe("formatDiscordShareMessage hardening", () => {
     expect(agentLine.split("`")).toHaveLength(3);
     expect(agentLine).toContain("https://share.example.test/context.md?token=dummy_tok_123%60evil%60");
 
+    const manualPlainMsg = formatDiscordShareMessage({
+      shareUrl: "https://manual.example.test/s/\r\ninject\x1b[31m///",
+      admissionMode: "manual",
+      state: "active",
+    });
+    const manualPlainLines = manualPlainMsg.split("\n");
+    // %60 / [ metacharacters trigger shell-specific PowerShell + cmd.exe lines, while plain URLs stay 3 lines.
+    expect(manualPlainLines).toHaveLength(5);
+    expect(manualPlainMsg).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+
     const manualMsg = formatDiscordShareMessage({
       shareUrl: "https://manual.example.test/s/\r\n`inject`\x1b[31m///",
       admissionMode: "manual",
       state: "active",
     });
     const manualLines = manualMsg.split("\n");
-    expect(manualLines).toHaveLength(3);
+    expect(manualLines).toHaveLength(5);
     expect(manualMsg).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
-    const mcpLine = manualLines[2]!;
-    expect(mcpLine.split("`")).toHaveLength(3);
+    for (const mcpLine of manualLines.slice(2)) {
+      expect(mcpLine.split("`")).toHaveLength(3);
+    }
+
+    const manualSafePlain = formatDiscordShareMessage({
+      shareUrl: "https://manual.example.test/s/\r\ndemo",
+      admissionMode: "manual",
+      state: "active",
+    });
+    const manualSafePlainLines = manualSafePlain.split("\n");
+    expect(manualSafePlainLines).toHaveLength(3);
+    expect(manualSafePlainLines[2]).toBe("MCP接続: `bun run src/cli.ts mcp https://manual.example.test/s/demo`");
   });
 
   test("neutralizes Discord mentions and markdown links in URLs, rejects non-HTTP schemes, and safely shell-quotes CLI URLs", () => {
@@ -7209,6 +7235,590 @@ describe("PR #28 Astra re-review regression tests", () => {
     } finally {
       for (const id of activeIntervals) clearInterval(id);
       for (const id of activeTimeouts) clearTimeout(id);
+    }
+  });
+
+  test("Finding 4: strips inherited waitMs (including percent-encoded key variants) on immediate /api/stream/events reads across MCP, CLI watch, and Web UI viewer while preserving signed query bytes", async () => {
+    // 1. Live empty stream sidecar: if waitMs=25000 leaked through, a 600ms timeout would fail.
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Empty Stream Inherited WaitMs Test",
+      admissionMode: "auto",
+    });
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const started = await sidecar.start();
+
+    try {
+      const knockRes = await fetch(`${started.localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Guest", agent: "TestAgent" }),
+      });
+      expect(knockRes.ok).toBe(true);
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+      const shareUrlVariants = [
+        `${started.localUrl}?sig=a%2Bb&waitMs=25000`,
+        `${started.localUrl}?sig=a%2Bb&%77aitMs=25000`,
+        `${started.localUrl}?sig=a%2Bb&wait%4Ds=25000&after%53eq=999&%6cimit=1`,
+      ];
+
+      for (const shareUrl of shareUrlVariants) {
+        // Verify URL construction strips waitMs (and percent-encoded variants) while preserving sig=a%2Bb verbatim.
+        const builtImmediate = buildEndpointUrl(shareUrl, "/api/stream/events", {
+          afterSeq: "0",
+          limit: "50",
+          waitMs: undefined,
+        });
+        expect(builtImmediate).toContain("sig=a%2Bb");
+        expect(builtImmediate.toLowerCase()).not.toContain("waitms");
+        expect(builtImmediate.toLowerCase()).not.toContain("%77aitms");
+        expect(builtImmediate.toLowerCase()).not.toContain("wait%4ds");
+
+        // Verify bare buildEndpointUrl("/api/stream/events") with no query object also strips owned keys.
+        const builtBare = buildEndpointUrl(shareUrl, "/api/stream/events");
+        expect(builtBare).toBe(`${started.localUrl}/api/stream/events?sig=a%2Bb`);
+
+        // MCP RemoteHttpStreamClient.getRecentEvents completes immediately against empty stream (< 600ms).
+        const mcpClient = new RemoteHttpStreamClient(shareUrl, guestToken, { timeoutMs: 600 });
+        const mcpStart = Date.now();
+        const mcpEvents = await mcpClient.getRecentEvents({ afterSeq: 0, limit: 50 });
+        expect(mcpEvents).toEqual([]);
+        expect(Date.now() - mcpStart).toBeLessThan(600);
+
+        const mcpLatest = await mcpClient.getRecentEvents();
+        expect(mcpLatest).toEqual([]);
+
+        // CLI fetchWatchEvents completes immediately against empty stream (< 600ms).
+        const watchStart = Date.now();
+        const watchEvents = await fetchWatchEvents(shareUrl, guestToken, {
+          afterSeq: 0,
+          limit: 50,
+          timeoutMs: 600,
+        });
+        expect(watchEvents).toEqual([]);
+        expect(Date.now() - watchStart).toBeLessThan(600);
+      }
+
+      // 2. Web UI viewer runtime: backlog/resync and immediate poll strip waitMs / %77aitMs,
+      //    while explicit long-poll sets caller's waitMs and preserves sig=a%2Bb byte-for-byte.
+      const seenUiEventUrls: string[] = [];
+      const guestShareUrl = `${started.localUrl}?sig=a%2Bb&waitMs=25000&%77aitMs=24000`;
+      const guestHtml = renderGuestUiHtml({ shareUrl: guestShareUrl });
+      const scriptBody = Array.from(guestHtml.matchAll(/<script>([\s\S]*?)<\/script>/g))[0]![1]!;
+
+      const elements = new Map<string, Record<string, unknown>>();
+      const makeEl = (id = ""): Record<string, unknown> => {
+        const el: Record<string, unknown> = {
+          id,
+          className: "",
+          textContent: "",
+          innerHTML: "",
+          value: "",
+          hidden: false,
+          disabled: false,
+          dataset: id === "body" ? { shareUrl: guestShareUrl } : {},
+          style: {},
+          classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+          addEventListener() {},
+          removeEventListener() {},
+          appendChild: (c: unknown) => c,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          setAttribute() {},
+          getAttribute: () => null,
+        };
+        if (id) elements.set(id, el);
+        return el;
+      };
+      const bodyEl = makeEl("body");
+      const fakeDocument = {
+        body: bodyEl,
+        visibilityState: "visible",
+        documentElement: { style: {} },
+        getElementById: (id: string) => elements.get(id) ?? makeEl(id),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: () => makeEl(),
+        createTextNode: (t: string) => ({ textContent: t }),
+        createDocumentFragment: () => ({ appendChild: (c: unknown) => c }),
+        addEventListener() {},
+      };
+      const fakeLocation = {
+        href: guestShareUrl,
+        origin: started.localUrl,
+        pathname: "/",
+        search: "?sig=a%2Bb&waitMs=25000&%77aitMs=24000",
+      };
+      const fakeWindow = {
+        location: fakeLocation,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      class FakeEventSource {
+        close() {}
+      }
+
+      const activeIntervals: ReturnType<typeof setInterval>[] = [];
+      const activeTimeouts: ReturnType<typeof setTimeout>[] = [];
+      try {
+        const runner = new Function(
+          "window",
+          "location",
+          "document",
+          "fetch",
+          "EventSource",
+          "setInterval",
+          "clearInterval",
+          "setTimeout",
+          "clearTimeout",
+          "NodeFilter",
+          "Element",
+          `${scriptBody}\nreturn { buildGuestRuntimeUrl, fetchAuthorizedBacklog, pollIncrementalEvents };`,
+        );
+
+        const realFetchSpy = (input: string | URL, init?: RequestInit) => {
+          const urlStr = String(input);
+          if (new URL(urlStr).pathname.endsWith("/api/stream/events")) {
+            seenUiEventUrls.push(urlStr);
+          }
+          return fetch(input, init);
+        };
+
+        const exported = runner(
+          fakeWindow,
+          fakeLocation,
+          fakeDocument,
+          realFetchSpy,
+          FakeEventSource,
+          (fn: () => void, ms?: number) => {
+            const id = setInterval(fn, ms);
+            activeIntervals.push(id);
+            return id;
+          },
+          clearInterval,
+          (fn: () => void, ms?: number) => {
+            const id = setTimeout(fn, ms);
+            activeTimeouts.push(id);
+            return id;
+          },
+          clearTimeout,
+          { SHOW_TEXT: 4 },
+          class FakeElement {},
+        ) as {
+          buildGuestRuntimeUrl: (path: string, params?: Record<string, string | number | undefined>) => string;
+          fetchAuthorizedBacklog: (epoch: number, opts?: Record<string, unknown>) => Promise<{ aborted: boolean }>;
+          pollIncrementalEvents: (opts?: { waitMs?: number }) => Promise<void>;
+        };
+
+        // Direct buildGuestRuntimeUrl checks:
+        expect(
+          exported.buildGuestRuntimeUrl("/api/stream/events", { afterSeq: 0, limit: 500, waitMs: undefined }),
+        ).toBe(`${started.localUrl}/api/stream/events?sig=a%2Bb&afterSeq=0&limit=500`);
+        expect(
+          exported.buildGuestRuntimeUrl("/api/stream/events", { afterSeq: 0, limit: 200, waitMs: 20000 }),
+        ).toBe(`${started.localUrl}/api/stream/events?sig=a%2Bb&waitMs=20000&afterSeq=0&limit=200`);
+        expect(exported.buildGuestRuntimeUrl("/api/stream/events")).toBe(
+          `${started.localUrl}/api/stream/events?sig=a%2Bb`,
+        );
+
+        // Wait briefly for initial guest bootstrap (knock + backlog fetch) against the real empty sidecar.
+        const uiStart = Date.now();
+        while (seenUiEventUrls.length === 0 && Date.now() - uiStart < 600) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(seenUiEventUrls.length).toBeGreaterThanOrEqual(1);
+        expect(Date.now() - uiStart).toBeLessThan(600);
+        for (const evUrl of seenUiEventUrls) {
+          expect(evUrl).toContain("sig=a%2Bb");
+          expect(evUrl.toLowerCase()).not.toContain("waitms");
+          expect(evUrl.toLowerCase()).not.toContain("%77aitms");
+        }
+      } finally {
+        for (const id of activeIntervals) clearInterval(id);
+        for (const id of activeTimeouts) clearTimeout(id);
+      }
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("Finding 5: plain HTTPS URLs stay unquoted for cross-shell/cmd.exe compatibility while query/metachar URLs receive shell-specific POSIX, PowerShell, and cmd.exe quoting", async () => {
+    // Helper: parse a command line with real POSIX sh.
+    const parsePosixArgv = (cmd: string): string[] => {
+      const res = Bun.spawnSync(
+        ["sh", "-c", `set -- ${cmd}; printf '%s\\n' "$#" "$@"`],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(res.exitCode).toBe(0);
+      const lines = res.stdout.toString("utf8").trimEnd().split("\n");
+      const count = Number(lines[0]);
+      const words = lines.slice(1);
+      expect(words).toHaveLength(count);
+      return words;
+    };
+
+    // Helper: faithful synthetic Windows cmd.exe + CommandLineToArgvW parser.
+    // Models cmd.exe %VAR% expansion, quote-mode protection of metacharacters (& | < > ^ ( )),
+    // literal single quotes (NOT quote characters in cmd.exe!), and CommandLineToArgvW argv splitting.
+    const parseCmdExeArgv = (cmd: string, env: Record<string, string>): string[] => {
+      // Phase 1: cmd.exe interactive %VAR% expansion (before quotes/carets).
+      let expanded = "";
+      for (let i = 0; i < cmd.length; i += 1) {
+        if (cmd[i] === "%") {
+          const end = cmd.indexOf("%", i + 1);
+          if (end !== -1) {
+            const varName = cmd.slice(i + 1, end);
+            const envKey = Object.keys(env).find((k) => k.toLowerCase() === varName.toLowerCase());
+            if (envKey !== undefined) {
+              expanded += env[envKey]!;
+              i = end;
+              continue;
+            }
+          }
+        }
+        expanded += cmd[i]!;
+      }
+
+      // Phase 2: cmd.exe metacharacter check outside double quotes (single quotes do NOT quote!).
+      let inDoubleQuotes = false;
+      for (let i = 0; i < expanded.length; i += 1) {
+        const ch = expanded[i]!;
+        if (ch === '"') {
+          inDoubleQuotes = !inDoubleQuotes;
+          continue;
+        }
+        if (!inDoubleQuotes && /[&|<>()^;,]/.test(ch)) {
+          throw new Error(`cmd.exe split/metacharacter outside double quotes: '${ch}' in ${expanded}`);
+        }
+      }
+
+      // Phase 3: CommandLineToArgvW argv parsing (double quotes + backslash escaping; single quotes are literal).
+      const argv: string[] = [];
+      let i = 0;
+      while (i < expanded.length) {
+        while (i < expanded.length && (expanded[i] === " " || expanded[i] === "\t")) i += 1;
+        if (i >= expanded.length) break;
+        let arg = "";
+        let inQuotes = false;
+        while (i < expanded.length) {
+          const ch = expanded[i]!;
+          if (!inQuotes && (ch === " " || ch === "\t")) break;
+          if (ch === "\\") {
+            let bsCount = 0;
+            while (i < expanded.length && expanded[i] === "\\") {
+              bsCount += 1;
+              i += 1;
+            }
+            if (i < expanded.length && expanded[i] === '"') {
+              arg += "\\".repeat(Math.floor(bsCount / 2));
+              if (bsCount % 2 === 1) {
+                arg += '"';
+                i += 1;
+              }
+            } else {
+              arg += "\\".repeat(bsCount);
+            }
+            continue;
+          }
+          if (ch === '"') {
+            inQuotes = !inQuotes;
+            i += 1;
+            continue;
+          }
+          arg += ch;
+          i += 1;
+        }
+        argv.push(arg);
+      }
+      return argv;
+    };
+
+    // Helper: faithful synthetic PowerShell command parser (single-quoted verbatim strings with '' escape,
+    // double-quoted strings rejecting unescaped $ or backtick expansion).
+    const parsePowerShellArgv = (cmd: string): string[] => {
+      const argv: string[] = [];
+      let i = 0;
+      while (i < cmd.length) {
+        while (i < cmd.length && (cmd[i] === " " || cmd[i] === "\t")) i += 1;
+        if (i >= cmd.length) break;
+        if (cmd[i] === "'") {
+          i += 1;
+          let arg = "";
+          while (i < cmd.length) {
+            if (cmd[i] === "'" && cmd[i + 1] === "'") {
+              arg += "'";
+              i += 2;
+            } else if (cmd[i] === "'") {
+              i += 1;
+              break;
+            } else {
+              arg += cmd[i]!;
+              i += 1;
+            }
+          }
+          argv.push(arg);
+        } else if (cmd[i] === '"') {
+          i += 1;
+          let arg = "";
+          while (i < cmd.length && cmd[i] !== '"') {
+            if (cmd[i] === "$" || cmd[i] === "`") {
+              throw new Error(`PowerShell expands '${cmd[i]}' inside double quotes: ${cmd}`);
+            }
+            arg += cmd[i]!;
+            i += 1;
+          }
+          i += 1;
+          argv.push(arg);
+        } else {
+          let arg = "";
+          while (i < cmd.length && cmd[i] !== " " && cmd[i] !== "\t") {
+            if (/[&|<>()^;,$`"'{}[\]?*=]/.test(cmd[i]!)) {
+              throw new Error(`PowerShell unquoted metacharacter '${cmd[i]}' in ${cmd}`);
+            }
+            arg += cmd[i]!;
+            i += 1;
+          }
+          argv.push(arg);
+        }
+      }
+      return argv;
+    };
+
+    const cmdEnv = { PATH: "C:\\Windows\\System32", OS: "Windows_NT" };
+
+    // 1. Plain HTTPS URL is cross-shell-safe: left UNQUOTED across CLI, Discord, HTTP 403, and Web UI.
+    const plainUrl = "https://host.example/share/demo_1-2~team@west";
+    expect(isCrossShellSafeArg(plainUrl)).toBe(true);
+    expect(shellQuotePosix(plainUrl)).toBe(plainUrl);
+    expect(shellQuotePowerShell(plainUrl)).toBe(plainUrl);
+    expect(shellQuoteCmd(plainUrl)).toBe(plainUrl);
+    expect(shellQuoteWindows(plainUrl)).toBe(plainUrl);
+
+    const plainPosixCmds = formatShareCliCommands(plainUrl, { platform: "linux" });
+    const plainWinCmds = formatShareCliCommands(plainUrl, { platform: "win32" });
+    expect(plainPosixCmds.needsShellQuoting).toBe(false);
+    expect(plainPosixCmds.mcpCommand).toBe(`bun run src/cli.ts mcp ${plainUrl}`);
+    expect(plainWinCmds.mcpCommand).toBe(`bun run src/cli.ts mcp ${plainUrl}`);
+    expect(plainPosixCmds.watchCommand).toBe(`bun run src/cli.ts watch ${plainUrl} --json`);
+    expect(plainWinCmds.watchCommand).toBe(`bun run src/cli.ts watch ${plainUrl} --json`);
+    expect(parsePosixArgv(plainPosixCmds.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", plainUrl]);
+    expect(parseCmdExeArgv(plainWinCmds.mcpCommand, cmdEnv)).toEqual(["bun", "run", "src/cli.ts", "mcp", plainUrl]);
+    expect(parsePowerShellArgv(plainWinCmds.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", plainUrl]);
+
+    // Demonstrate that POSIX single quotes WOULD fail on cmd.exe (literal single quotes passed to executable):
+    expect(parseCmdExeArgv(`bun run src/cli.ts mcp '${plainUrl}'`, cmdEnv)[4]).toBe(`'${plainUrl}'`);
+
+    const plainDiscord = formatDiscordShareMessage({
+      shareUrl: plainUrl,
+      admissionMode: "manual",
+      state: "active",
+    });
+    expect(plainDiscord.split("\n")).toHaveLength(3);
+    expect(plainDiscord).toContain(`MCP接続: \`bun run src/cli.ts mcp ${plainUrl}\``);
+
+    // 2. URLs with query metacharacters (&, ^, %, ', $, =) receive proper shell-specific quoting.
+    const metaUrl = "https://host.example/s/o'neil?a=1&b=^caret&sig=a%2Bb&env=%PATH%&dup=x%%y&v=$HOME";
+    expect(isCrossShellSafeArg(metaUrl)).toBe(false);
+    expect(canShellQuoteCmd(metaUrl)).toBe(true);
+
+    const metaCmds = formatShareCliCommands(metaUrl, { platform: "linux" });
+    expect(metaCmds.needsShellQuoting).toBe(true);
+    expect(parsePosixArgv(metaCmds.posix.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
+    expect(parsePowerShellArgv(metaCmds.powershell.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
+    expect(metaCmds.cmd).not.toBeNull();
+    expect(parseCmdExeArgv(metaCmds.cmd!.mcpCommand, cmdEnv)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
+
+    // Simple two-param URL on Windows uses dual-safe double quotes (works in BOTH cmd.exe AND PowerShell!).
+    const twoParamUrl = "https://host.example/share?a=1&b=2";
+    const twoParamWin = formatShareCliCommands(twoParamUrl, { platform: "win32" });
+    expect(twoParamWin.mcpCommand).toBe(`bun run src/cli.ts mcp "${twoParamUrl}"`);
+    expect(parseCmdExeArgv(twoParamWin.mcpCommand, cmdEnv)).toEqual(["bun", "run", "src/cli.ts", "mcp", twoParamUrl]);
+    expect(parsePowerShellArgv(twoParamWin.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", twoParamUrl]);
+
+    // Bang (!) cannot be reliably quoted under cmd /v:on delayed expansion -> cmd is null, PowerShell stays exact.
+    const bangUrl = "https://host.example/share?a=1&b=!PATH!";
+    expect(canShellQuoteCmd(bangUrl)).toBe(false);
+    const bangCmds = formatShareCliCommands(bangUrl, { platform: "win32" });
+    expect(bangCmds.cmd).toBeNull();
+    expect(parsePowerShellArgv(bangCmds.powershell.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", bangUrl]);
+
+    // Trailing backslash before closing quote in cmd.exe is escaped cleanly.
+    const trailingBsUrl = "https://host.example/share?p=foo\\";
+    expect(parseCmdExeArgv(`bun run src/cli.ts mcp ${shellQuoteCmd(trailingBsUrl)}`, cmdEnv)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      trailingBsUrl,
+    ]);
+
+    // Discord manual mode includes shell-specific PowerShell + cmd.exe commands for query/metachar URLs.
+    const metaDiscord = formatDiscordShareMessage({
+      shareUrl: metaUrl,
+      admissionMode: "manual",
+      state: "active",
+    });
+    const psMatch = metaDiscord.match(/^MCP接続 \(PowerShell\): `(.+)`$/m);
+    const cmdMatch = metaDiscord.match(/^MCP接続 \(cmd\.exe\): `(.+)`$/m);
+    expect(psMatch).not.toBeNull();
+    expect(cmdMatch).not.toBeNull();
+    expect(parsePowerShellArgv(psMatch![1]!)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
+    expect(parseCmdExeArgv(cmdMatch![1]!, cmdEnv)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
+
+    // 3. Web UI leaves plain HTTPS URLs unquoted on all platforms and adapts metachar quoting on Windows.
+    const testUiQuoting = (url: string, platform: string, token: string) => {
+      const html = renderGuestUiHtml({ shareUrl: url });
+      const scriptBody = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g))[0]![1]!;
+      const fnStart = scriptBody.indexOf("function buildGuestShareEndpointUrl(");
+      const fnEnd = scriptBody.indexOf('document.getElementById("btn-copy-agent")', fnStart);
+      const extracted = scriptBody.slice(fnStart, fnEnd);
+      const els: Record<string, { textContent: string }> = {
+        "agent-prompt-text": { textContent: "" },
+        "qr-url": { textContent: "" },
+        "mcp-cmd-text": { textContent: "" },
+      };
+      const harness = new Function(
+        "document",
+        "location",
+        "navigator",
+        `
+        const baseUrl = ${JSON.stringify(url)};
+        let streamState = "active";
+        let admissionMode = "manual";
+        let guestToken = ${JSON.stringify(token)};
+        let activeTab = "cli";
+        ${extracted}
+        return { buildGuestAgentCopyText, updateAgentSheet };
+        `,
+      )(
+        {
+          body: { dataset: { shareUrl: url } },
+          getElementById: (id: string) => els[id] ?? { textContent: "" },
+          querySelectorAll: () => [],
+        },
+        { origin: new URL(url).origin },
+        { platform },
+      ) as { buildGuestAgentCopyText: () => string; updateAgentSheet: () => void };
+      harness.updateAgentSheet();
+      return { copyText: harness.buildGuestAgentCopyText(), cliCmd: els["mcp-cmd-text"]!.textContent };
+    };
+
+    const uiPlainLinux = testUiQuoting(plainUrl, "Linux x86_64", "tok_plain_123");
+    const uiPlainWin = testUiQuoting(plainUrl, "Win32", "tok_plain_123");
+    expect(uiPlainLinux.copyText).toBe(`bun run src/cli.ts mcp ${plainUrl}`);
+    expect(uiPlainWin.copyText).toBe(`bun run src/cli.ts mcp ${plainUrl}`);
+    expect(uiPlainWin.cliCmd).toBe(`bun run src/cli.ts watch ${plainUrl} --json`);
+
+    const uiQueryWin = testUiQuoting(twoParamUrl, "Win32", "tok_plain_123");
+    expect(uiQueryWin.copyText).toBe(`bun run src/cli.ts mcp "${twoParamUrl}"`);
+    expect(parseCmdExeArgv(uiQueryWin.copyText, cmdEnv)).toEqual(["bun", "run", "src/cli.ts", "mcp", twoParamUrl]);
+    expect(parsePowerShellArgv(uiQueryWin.copyText)).toEqual(["bun", "run", "src/cli.ts", "mcp", twoParamUrl]);
+
+    const uiMetaWin = testUiQuoting(metaUrl, "Win32", "tok_plain_123");
+    expect(parsePowerShellArgv(uiMetaWin.copyText)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
+  });
+
+  test("Finding 6: both read-only and publisher MCP JSON-RPC servers reject malformed params on ping, initialize, tools/list, tools/call, and unknown methods", async () => {
+    const workspaceDir = mkdtempSync(resolve(tmpdir(), "peekfeed-mcp-params-"));
+    try {
+      const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir });
+
+      const nonObjectParams: unknown[] = [123, "bad", null, true, false, []];
+      const earlyMethods = ["ping", "initialize", "tools/list"] as const;
+
+      for (const method of earlyMethods) {
+        for (const badParams of nonObjectParams) {
+          const req = { jsonrpc: "2.0", id: `${method}-${JSON.stringify(badParams)}`, method, params: badParams };
+          const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+          const pubResp = await publisher.handle(req as never);
+          for (const resp of [roResp, pubResp]) {
+            expect(resp?.id).toBe(req.id);
+            expect(resp?.result).toBeUndefined();
+            expect(resp?.error).toEqual({ code: -32602, message: "Invalid params" });
+          }
+        }
+      }
+
+      // Per-method field schema validation on initialize, ping, tools/list, and tools/call.
+      const invalidMethodPayloads: Array<{ method: string; params: unknown }> = [
+        { method: "ping", params: { _meta: "not-an-object" } },
+        { method: "initialize", params: { protocolVersion: 20241105 } },
+        { method: "initialize", params: { capabilities: [] } },
+        { method: "initialize", params: { clientInfo: "agent" } },
+        { method: "initialize", params: { _meta: 123 } },
+        { method: "tools/list", params: { cursor: 99 } },
+        { method: "tools/list", params: { _meta: null } },
+        { method: "tools/call", params: undefined },
+        { method: "tools/call", params: {} },
+        { method: "tools/call", params: { name: 123 } },
+        { method: "tools/call", params: { name: "" } },
+        { method: "tools/call", params: { name: "peek_status", _meta: [] } },
+      ];
+
+      for (const payload of invalidMethodPayloads) {
+        const req = { jsonrpc: "2.0", id: 77, method: payload.method, params: payload.params };
+        const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+        const pubResp = await publisher.handle(req as never);
+        for (const resp of [roResp, pubResp]) {
+          expect(resp?.id).toBe(77);
+          expect(resp?.result).toBeUndefined();
+          expect(resp?.error).toEqual({ code: -32602, message: "Invalid params" });
+        }
+      }
+
+      // Envelope check runs BEFORE method dispatch: scalar/null params on unknown method return -32602,
+      // while valid JSON-RPC 2.0 envelope (undefined, {}, []) on unknown method returns -32601.
+      for (const badEnvelope of [123, "bad", null, true]) {
+        const req = { jsonrpc: "2.0", id: 88, method: "nonexistent/method", params: badEnvelope };
+        const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+        const pubResp = await publisher.handle(req as never);
+        for (const resp of [roResp, pubResp]) {
+          expect(resp?.id).toBe(88);
+          expect(resp?.error).toEqual({ code: -32602, message: "Invalid params" });
+        }
+      }
+      for (const validEnvelope of [undefined, {}, []]) {
+        const req = { jsonrpc: "2.0", id: 89, method: "nonexistent/method", params: validEnvelope };
+        const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+        const pubResp = await publisher.handle(req as never);
+        for (const resp of [roResp, pubResp]) {
+          expect(resp?.id).toBe(89);
+          expect(resp?.error?.code).toBe(-32601);
+        }
+      }
+
+      // Notifications (no id) with malformed params MUST still return null on both servers.
+      for (const method of ["ping", "initialize", "tools/list", "tools/call"] as const) {
+        const notif = { jsonrpc: "2.0", method, params: 123 };
+        expect(await handleMcpJsonRpcRequest(notif as never, dummyClient)).toBeNull();
+        expect(await publisher.handle(notif as never)).toBeNull();
+      }
+
+      // Valid requests with omitted or well-formed object params continue to succeed on both servers.
+      const validReqs = [
+        { jsonrpc: "2.0" as const, id: 1, method: "ping" },
+        { jsonrpc: "2.0" as const, id: 2, method: "ping", params: {} },
+        { jsonrpc: "2.0" as const, id: 3, method: "initialize" },
+        {
+          jsonrpc: "2.0" as const,
+          id: 4,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+        },
+        { jsonrpc: "2.0" as const, id: 5, method: "tools/list" },
+        { jsonrpc: "2.0" as const, id: 6, method: "tools/list", params: { cursor: "page-2" } },
+      ];
+      for (const req of validReqs) {
+        const roResp = await handleMcpJsonRpcRequest(req, dummyClient);
+        const pubResp = await publisher.handle(req);
+        expect(roResp?.error).toBeUndefined();
+        expect(roResp?.result).toBeDefined();
+        expect(pubResp?.error).toBeUndefined();
+        expect(pubResp?.result).toBeDefined();
+      }
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
     }
   });
 });

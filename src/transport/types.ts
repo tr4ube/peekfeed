@@ -6,16 +6,25 @@ export interface TransportHandle {
   close(): Promise<void>;
 }
 
+export interface PendingTransportHandle {
+  close: () => Promise<void>;
+}
+
+export type TransportErrorWithPendingHandle = Error & {
+  pendingHandle?: PendingTransportHandle;
+  teardownError?: unknown;
+};
+
 export interface TransportStartOptions {
   localPort: number;
   streamId: string;
   /** Optional abort signal to cancel and tear down an in-flight startup. */
   signal?: AbortSignal;
   /**
-   * Optional callback invoked synchronously as soon as the underlying tunnel process is spawned,
+   * Optional callback invoked as soon as the underlying tunnel process is spawned,
    * before startup finishes, so callers can register cleanup immediately.
    */
-  onPendingHandle?: (handle: { close: () => Promise<void> }) => void;
+  onPendingHandle?: (handle: PendingTransportHandle) => void | Promise<void>;
 }
 
 /**

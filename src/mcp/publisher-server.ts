@@ -10,11 +10,13 @@ import type {
 } from "../core/model.ts";
 import { DEFAULT_HOST_FILE } from "../server/host-meta.ts";
 import {
+  isValidJsonRpcParamsEnvelope,
   MAX_MCP_TOOL_OUTPUT_BYTES,
   MAX_REMOTE_RESPONSE_BYTES,
   readBoundedResponseText,
   ResponseTooLargeError,
   serializeBoundedCompactJson,
+  validateMcpMethodParams,
   type JsonRpcRequest,
   type JsonRpcResponse,
 } from "./server.ts";
@@ -379,6 +381,16 @@ export class PeekfeedPublisherMcpServer {
         },
       });
     }
+
+    const rawParams: unknown = (request as { params?: unknown }).params;
+    if (!isValidJsonRpcParamsEnvelope(rawParams)) {
+      return reply({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
+    }
+    const validated = validateMcpMethodParams(request.method, rawParams);
+    if (!validated.ok) {
+      return reply({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
+    }
+
     if (request.method === "initialize") {
       return reply({
         jsonrpc: "2.0",
@@ -397,17 +409,10 @@ export class PeekfeedPublisherMcpServer {
       return reply({ jsonrpc: "2.0", id, result: { tools: PUBLISHER_MCP_TOOLS } });
     }
     if (request.method === "tools/call") {
-      const rawParams: unknown = request.params;
-      if (rawParams !== undefined && !isPlainObject(rawParams)) {
-        return reply({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
-      }
-      const params = rawParams ?? {};
+      const params = validated.params;
       const rawArgs: unknown = params.arguments;
-      if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
-        return reply({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
-      }
-      const toolName = typeof params.name === "string" ? params.name : "";
-      const args = rawArgs ?? {};
+      const toolName = params.name as string;
+      const args = isPlainObject(rawArgs) ? rawArgs : {};
       if (!PUBLISHER_MCP_TOOLS.some((tool) => tool.name === toolName)) {
         return reply({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } });
       }

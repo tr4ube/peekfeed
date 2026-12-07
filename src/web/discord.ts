@@ -114,8 +114,76 @@ function formatDiscordViewUrl(url: string): string {
   return /@(everyone|here)\b/i.test(url) ? `\`${url}\`` : `<${url}>`;
 }
 
+// Characters safe to pass unquoted in POSIX sh/bash/zsh, PowerShell, and Windows cmd.exe.
+// Excludes query/shell metacharacters (?, &, =, ;, ,, %, !, ^, $, `, ', ", (, ), [, ], {, },
+// |, <, >, *, #, \, whitespace) and avoids leading ~ or @ (tilde/splatting expansion).
+const CROSS_SHELL_SAFE_ARG_RE = /^[A-Za-z0-9._:/-][A-Za-z0-9._~:/@-]*$/;
+// Safe inside double quotes in BOTH Windows cmd.exe and PowerShell.
+const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$`%!\\\r\n]+$/;
+
+export function isCrossShellSafeArg(arg: string): boolean {
+  return arg.length > 0 && CROSS_SHELL_SAFE_ARG_RE.test(arg);
+}
+
 export function shellQuotePosix(arg: string): string {
+  if (isCrossShellSafeArg(arg)) {
+    return arg;
+  }
   return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+export function shellQuotePowerShell(arg: string): string {
+  if (isCrossShellSafeArg(arg)) {
+    return arg;
+  }
+  return `'${arg.replace(/'/g, "''")}'`;
+}
+
+export function canShellQuoteCmd(arg: string): boolean {
+  return !/["!\r\n]/.test(arg);
+}
+
+function wrapCmdDoubleQuotedSegment(segment: string): string {
+  if (!segment) {
+    return '""';
+  }
+  const escaped = segment.replace(/\\+$/g, (m) => m + m);
+  return `"${escaped}"`;
+}
+
+export function shellQuoteCmd(arg: string): string {
+  if (isCrossShellSafeArg(arg)) {
+    return arg;
+  }
+  if (!canShellQuoteCmd(arg)) {
+    throw new Error("Argument contains characters that cannot be safely quoted for cmd.exe");
+  }
+  if (!arg.includes("%")) {
+    return wrapCmdDoubleQuotedSegment(arg);
+  }
+  const parts = arg.split("%");
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    const isEdge = i === 0 || i === parts.length - 1;
+    if (part.length > 0 || !isEdge) {
+      out.push(wrapCmdDoubleQuotedSegment(part));
+    }
+    if (i < parts.length - 1) {
+      out.push("%");
+    }
+  }
+  return out.join("");
+}
+
+export function shellQuoteWindows(arg: string): string {
+  if (isCrossShellSafeArg(arg)) {
+    return arg;
+  }
+  if (DOUBLE_QUOTE_WIN_DUAL_SAFE_RE.test(arg)) {
+    return `"${arg}"`;
+  }
+  return shellQuotePowerShell(arg);
 }
 
 const DISCORD_MARKDOWN_ESCAPE_RE = /[\\`*_~|[\]()<>#]/g;
@@ -209,11 +277,23 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
   }
 
   if (options.admissionMode === "manual") {
-    return [
+    const needsQuoting = !isCrossShellSafeArg(cleanShareUrl);
+    const lines = [
       "**peekfeed** — ライブ共有（Read-Only・手動ノック）",
       `閲覧 / ノック: ${formatDiscordViewUrl(cleanShareUrl)}`,
       `MCP接続: \`bun run src/cli.ts mcp ${shellQuotePosix(cleanShareUrl)}\``,
-    ].join("\n");
+    ];
+    if (needsQuoting) {
+      lines.push(
+        `MCP接続 (PowerShell): \`bun run src/cli.ts mcp ${shellQuotePowerShell(cleanShareUrl)}\``,
+      );
+      if (canShellQuoteCmd(cleanShareUrl)) {
+        lines.push(
+          `MCP接続 (cmd.exe): \`bun run src/cli.ts mcp ${shellQuoteCmd(cleanShareUrl)}\``,
+        );
+      }
+    }
+    return lines.join("\n");
   }
 
   const contextUrl = options.contextUrl

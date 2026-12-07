@@ -21,10 +21,14 @@ import {
   type JsonRpcRequest,
 } from "../mcp/server.ts";
 import {
+  canShellQuoteCmd,
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
+  isCrossShellSafeArg,
   renderOpenGraphMetaTags,
+  shellQuoteCmd,
   shellQuotePosix,
+  shellQuotePowerShell,
 } from "../web/discord.ts";
 import { renderGuestUiHtml, renderHostUiHtml } from "../web/ui.ts";
 
@@ -1079,10 +1083,20 @@ export class PeekfeedSidecarServer {
           sendText(res, 200, this.session.renderMarkdownContext());
           return;
         }
+        const manualHints = [
+          "This peekfeed session requires host knock approval.",
+          `Open ${this.shareUrl} or connect via: peekfeed mcp ${shellQuotePosix(this.shareUrl)}`,
+        ];
+        if (!isCrossShellSafeArg(this.shareUrl)) {
+          manualHints.push(`Windows (PowerShell): peekfeed mcp ${shellQuotePowerShell(this.shareUrl)}`);
+          if (canShellQuoteCmd(this.shareUrl)) {
+            manualHints.push(`Windows (cmd.exe): peekfeed mcp ${shellQuoteCmd(this.shareUrl)}`);
+          }
+        }
         sendText(
           res,
           403,
-          `This peekfeed session requires host knock approval.\nOpen ${this.shareUrl} or connect via: peekfeed mcp ${shellQuotePosix(this.shareUrl)}\n`,
+          `${manualHints.join("\n")}\n`,
           "text/plain; charset=utf-8",
         );
         return;

@@ -2,7 +2,12 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createDiagnosticLogBuffer } from "./command.ts";
-import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
+import type {
+  PendingTransportHandle,
+  StreamTransportAdapter,
+  TransportErrorWithPendingHandle,
+  TransportHandle,
+} from "./types.ts";
 
 const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 
@@ -381,7 +386,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     streamId: string;
     expectedLocalPort?: number;
     signal?: AbortSignal;
-    onPendingHandle?: (handle: { close: () => Promise<void> }) => void;
+    onPendingHandle?: (handle: PendingTransportHandle) => void | Promise<void>;
   }): Promise<TransportHandle> {
     const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
     if (expectedPort !== undefined && params.localPort !== expectedPort) {
@@ -447,12 +452,31 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       }
       return closePromise;
     };
-    params.onPendingHandle?.({ close: closeChild });
-
+    const pendingHandle: PendingTransportHandle = { close: closeChild };
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
+
+    const toError = (err: unknown): Error =>
+      err instanceof Error ? err : new Error(String(err));
+
+    const buildTeardownFailureError = (
+      causeErr: Error,
+      teardownErr: unknown,
+    ): TransportErrorWithPendingHandle => {
+      const teardownMessage =
+        teardownErr instanceof Error ? teardownErr.message : String(teardownErr);
+      const combined = new Error(`${causeErr.message}\n${teardownMessage}`, {
+        cause: causeErr,
+      }) as TransportErrorWithPendingHandle;
+      combined.pendingHandle = pendingHandle;
+      combined.teardownError = teardownErr;
+      return combined;
+    };
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
+      let startupDetached = false;
+      let registrationPending = false;
+      let pendingResolvedUrl: string | undefined;
       let capturedLogs = "";
       const stdoutDiag = createDiagnosticLogBuffer();
       const stderrDiag = createDiagnosticLogBuffer();
@@ -461,26 +485,65 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           .filter((part) => part.length > 0)
           .join("\n");
 
+      const ignoreLateChildError = () => {
+        // Prevent late spawn errors emitted during teardown from crashing as unhandled events.
+      };
+
       const onAbort = () => {
         finish(new Error("Cloudflare Quick Tunnel startup aborted"));
       };
 
-      const finish = (err: Error | null, url?: string) => {
-        if (settled) return;
-        settled = true;
+      const onChildError = (err: Error) => {
+        if (child.pid === undefined) {
+          spawnFailed = true;
+        }
+        finish(new Error(`Failed to launch cloudflared: ${err.message}`));
+      };
+
+      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        finish(
+          new Error(
+            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}). Output:\n${getDiagnosticOutput()}`,
+          ),
+        );
+      };
+
+      const detachStartupListeners = () => {
+        if (startupDetached) return;
+        startupDetached = true;
         clearTimeout(timer);
         params.signal?.removeEventListener("abort", onAbort);
         child.stdout?.off("data", onStdoutChunk);
         child.stderr?.off("data", onStderrChunk);
+        child.off("exit", onChildExit);
+        // Keep a no-op error listener attached before removing onChildError so any late
+        // error emitted during teardown cannot become an unhandled EventEmitter error.
+        child.on("error", ignoreLateChildError);
+        child.off("error", onChildError);
+      };
+
+      const completeSuccess = (url: string) => {
+        if (settled) return;
+        settled = true;
+        child.off("error", ignoreLateChildError);
+        child.stdout?.resume();
+        child.stderr?.resume();
+        resolveUrl(url);
+      };
+
+      const finish = (err: Error | null, url?: string) => {
+        if (settled) return;
+        detachStartupListeners();
         if (err) {
+          settled = true;
           void closeChild().then(
             () => rejectUrl(err),
-            (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
+            (teardownErr) => rejectUrl(buildTeardownFailureError(err, teardownErr)),
           );
+        } else if (registrationPending) {
+          pendingResolvedUrl = url!;
         } else {
-          child.stdout?.resume();
-          child.stderr?.resume();
-          resolveUrl(url!);
+          completeSuccess(url!);
         }
       };
 
@@ -488,6 +551,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         diag: ReturnType<typeof createDiagnosticLogBuffer>,
         chunk: Buffer | string,
       ) => {
+        if (settled || startupDetached) return;
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
         diag.append(text);
         capturedLogs = (capturedLogs + text).slice(-4000);
@@ -507,6 +571,38 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         );
       }, timeoutMs);
 
+      child.once("error", onChildError);
+      child.once("exit", onChildExit);
+
+      if (params.onPendingHandle) {
+        let regResult: unknown;
+        try {
+          regResult = params.onPendingHandle(pendingHandle);
+        } catch (regErr) {
+          finish(toError(regErr));
+          return;
+        }
+        if (
+          regResult !== null &&
+          (typeof regResult === "object" || typeof regResult === "function") &&
+          typeof (regResult as PromiseLike<unknown>).then === "function"
+        ) {
+          registrationPending = true;
+          Promise.resolve(regResult).then(
+            () => {
+              registrationPending = false;
+              if (!settled && pendingResolvedUrl !== undefined) {
+                completeSuccess(pendingResolvedUrl);
+              }
+            },
+            (regErr) => {
+              registrationPending = false;
+              finish(toError(regErr));
+            },
+          );
+        }
+      }
+
       if (params.signal) {
         if (params.signal.aborted) {
           onAbort();
@@ -517,19 +613,6 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
 
       child.stdout?.on("data", onStdoutChunk);
       child.stderr?.on("data", onStderrChunk);
-      child.once("error", (err) => {
-        if (child.pid === undefined) {
-          spawnFailed = true;
-        }
-        finish(new Error(`Failed to launch cloudflared: ${err.message}`));
-      });
-      child.once("exit", (code, signal) => {
-        finish(
-          new Error(
-            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}). Output:\n${getDiagnosticOutput()}`,
-          ),
-        );
-      });
     });
 
     return {

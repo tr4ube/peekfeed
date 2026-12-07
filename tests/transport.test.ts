@@ -13,6 +13,7 @@ import {
   runTaskkill,
   signalGroup,
   terminate,
+  WINDOWS_JOB_SUPERVISOR_SCRIPT,
   type ProcessKillFn,
   type WindowsProcessTreeHandle,
 } from "../src/transport/command.ts";
@@ -21,6 +22,7 @@ import {
   CloudflareTunnelAdapter,
   CommandTunnelAdapter,
   extractTryCloudflareUrl,
+  type TransportErrorWithPendingHandle,
 } from "../src/transport/index.ts";
 
 function createFakeChild() {
@@ -1936,5 +1938,302 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
         }
       }
     }
+  });
+
+  test("CommandTunnelAdapter cleans up spawned child when onPendingHandle throws synchronously or rejects asynchronously, and preserves retry handle on teardown failure", async () => {
+    // 1. Synchronous throw in onPendingHandle tears down child before rejecting.
+    {
+      const fake = createFakePosixChild(6101, false);
+      let terminated = false;
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: false,
+        termGraceMs: 25,
+        killWaitMs: 25,
+        spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+        terminateImpl: async () => {
+          terminated = true;
+          fake.markExited(0, "SIGTERM");
+        },
+      });
+
+      await expect(
+        adapter.start({
+          localPort: 4173,
+          streamId: "s-cmd-reg-sync-throw",
+          onPendingHandle: () => {
+            throw new Error("sync registration boom");
+          },
+        }),
+      ).rejects.toThrow(/sync registration boom/);
+      expect(terminated).toBe(true);
+      expect(fake.proc.exitCode).toBe(0);
+    }
+
+    // 2. Async rejection in onPendingHandle tears down child even if URL arrives before rejection.
+    {
+      const fake = createFakePosixChild(6102, false);
+      let terminated = false;
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: false,
+        termGraceMs: 25,
+        killWaitMs: 25,
+        spawnImpl: (() => {
+          queueMicrotask(() => {
+            fake.stdout.write("https://cmd-async-reg-fail.example.test/share\n");
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+        terminateImpl: async () => {
+          terminated = true;
+          fake.markExited(0, "SIGTERM");
+        },
+      });
+
+      await expect(
+        adapter.start({
+          localPort: 4173,
+          streamId: "s-cmd-reg-async-reject",
+          onPendingHandle: async () => {
+            await new Promise((r) => setTimeout(r, 15));
+            throw new Error("async registration boom");
+          },
+        }),
+      ).rejects.toThrow(/async registration boom/);
+      expect(terminated).toBe(true);
+      expect(fake.proc.exitCode).toBe(0);
+    }
+
+    // 3. Throwing onPendingHandle + failing teardown preserves a retryable pendingHandle on the error.
+    {
+      const fake = createFakePosixChild(6103, false);
+      let terminateAttempts = 0;
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: false,
+        termGraceMs: 25,
+        killWaitMs: 25,
+        spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+        terminateImpl: async () => {
+          terminateAttempts += 1;
+          if (terminateAttempts === 1) {
+            throw new Error("EPERM during command teardown");
+          }
+          fake.markExited(0, "SIGTERM");
+        },
+      });
+
+      let caught: TransportErrorWithPendingHandle | undefined;
+      try {
+        await adapter.start({
+          localPort: 4173,
+          streamId: "s-cmd-reg-retry",
+          onPendingHandle: () => {
+            throw new Error("registration threw before saving handle");
+          },
+        });
+      } catch (err) {
+        caught = err as TransportErrorWithPendingHandle;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught!.message).toContain("registration threw before saving handle");
+      expect(caught!.message).toContain("EPERM during command teardown");
+      expect(typeof caught!.pendingHandle?.close).toBe("function");
+      expect(terminateAttempts).toBe(1);
+
+      await caught!.pendingHandle!.close();
+      expect(terminateAttempts).toBe(2);
+      expect(fake.proc.exitCode).toBe(0);
+    }
+  });
+
+  test("CloudflareTunnelAdapter cleans up spawned child when onPendingHandle throws synchronously or rejects asynchronously, and preserves retry handle on teardown failure", async () => {
+    // 1. Synchronous throw in onPendingHandle tears down child before rejecting.
+    {
+      const fake = createFakePosixChild(6201, false);
+      let killed = false;
+      fake.proc.kill = ((signal?: NodeJS.Signals | number) => {
+        killed = true;
+        fake.markExited(null, (signal as NodeJS.Signals) ?? "SIGTERM");
+        return true;
+      }) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/fake/cloudflared",
+        termGraceMs: 25,
+        killWaitMs: 25,
+        spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+      });
+
+      await expect(
+        adapter.start({
+          localPort: 4173,
+          streamId: "s-cf-reg-sync-throw",
+          onPendingHandle: () => {
+            throw new Error("cf sync registration boom");
+          },
+        }),
+      ).rejects.toThrow(/cf sync registration boom/);
+      expect(killed).toBe(true);
+    }
+
+    // 2. Async rejection in onPendingHandle tears down child even if trycloudflare URL arrives first.
+    {
+      const fake = createFakePosixChild(6202, false);
+      let killed = false;
+      fake.proc.kill = ((signal?: NodeJS.Signals | number) => {
+        killed = true;
+        fake.markExited(null, (signal as NodeJS.Signals) ?? "SIGTERM");
+        return true;
+      }) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/fake/cloudflared",
+        termGraceMs: 25,
+        killWaitMs: 25,
+        spawnImpl: (() => {
+          queueMicrotask(() => {
+            fake.stderr.write("https://cf-async-reg-fail.trycloudflare.com\n");
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      await expect(
+        adapter.start({
+          localPort: 4173,
+          streamId: "s-cf-reg-async-reject",
+          onPendingHandle: async () => {
+            await new Promise((r) => setTimeout(r, 15));
+            throw new Error("cf async registration boom");
+          },
+        }),
+      ).rejects.toThrow(/cf async registration boom/);
+      expect(killed).toBe(true);
+    }
+
+    // 3. Throwing onPendingHandle + failing teardown preserves a retryable pendingHandle on the error.
+    {
+      const fake = createFakePosixChild(6203, false);
+      let killAttempts = 0;
+      fake.proc.kill = ((signal?: NodeJS.Signals | number) => {
+        killAttempts += 1;
+        if (killAttempts === 1) {
+          throw errnoError("EPERM", "cf EPERM during teardown");
+        }
+        fake.markExited(null, (signal as NodeJS.Signals) ?? "SIGTERM");
+        return true;
+      }) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/fake/cloudflared",
+        termGraceMs: 25,
+        killWaitMs: 25,
+        killImpl: () => true,
+        spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+      });
+
+      let caught: TransportErrorWithPendingHandle | undefined;
+      try {
+        await adapter.start({
+          localPort: 4173,
+          streamId: "s-cf-reg-retry",
+          onPendingHandle: () => {
+            throw new Error("cf registration threw before saving handle");
+          },
+        });
+      } catch (err) {
+        caught = err as TransportErrorWithPendingHandle;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught!.message).toContain("cf registration threw before saving handle");
+      expect(caught!.message).toContain("cf EPERM during teardown");
+      expect(typeof caught!.pendingHandle?.close).toBe("function");
+      expect(killAttempts).toBe(1);
+
+      await caught!.pendingHandle!.close();
+      expect(killAttempts).toBe(2);
+    }
+  });
+
+  test("Windows Job Object supervisor sets JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE in C# (no PowerShell nested struct copy) and terminates + waits on pi.hProcess on AssignProcessToJobObject failure", async () => {
+    const script = WINDOWS_JOB_SUPERVISOR_SCRIPT;
+
+    // Split out the PowerShell section outside Add-Type C# block.
+    const csharpStart = script.indexOf('Add-Type -TypeDefinition @"');
+    const csharpEnd = script.indexOf('"@', csharpStart + 27);
+    expect(csharpStart).toBeGreaterThan(-1);
+    expect(csharpEnd).toBeGreaterThan(csharpStart);
+    const csharpBlock = script.slice(csharpStart, csharpEnd);
+    const psTail = script.slice(csharpEnd + 2);
+
+    // 1. PowerShell code must NEVER mutate a nested struct field copy like `$ext.BasicLimitInformation.LimitFlags = ...`.
+    expect(psTail).not.toMatch(/\$[A-Za-z_]\w*\.[A-Za-z_]\w*\.[A-Za-z_]\w*\s*=/);
+    expect(psTail).toContain("[PeekfeedWinJob]::ConfigureKillOnClose($hJob)");
+
+    // 2. C# helper configures JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE directly on the struct and calls SetInformationJobObject.
+    expect(csharpBlock).toContain("public static bool ConfigureKillOnClose(IntPtr hJob)");
+    expect(csharpBlock).toContain("ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;");
+    expect(csharpBlock).toContain(
+      "SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, ptr, (uint)size)",
+    );
+
+    // 3. C# helper imports TerminateProcess and confirms exit via WaitForSingleObject (including when TerminateProcess returns false).
+    expect(csharpBlock).toContain("public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);");
+    expect(csharpBlock).toContain("public static bool TerminateAndWaitProcess(IntPtr hProcess, uint exitCode, uint waitMs)");
+    expect(csharpBlock).toContain("TerminateProcess(hProcess, exitCode)");
+    expect(csharpBlock).toContain("WaitForSingleObject(hProcess, effectiveWait) == WAIT_OBJECT_0");
+
+    // 4. AssignProcessToJobObject failure branch calls TerminateAndWaitProcess($pi.hProcess, ...) BEFORE closing pi.hThread / pi.hProcess,
+    //    and exits with code 3 when termination cannot be confirmed.
+    const assignMatch = psTail.match(
+      /if\s*\(-not\s*\[PeekfeedWinJob\]::AssignProcessToJobObject\(\$hJob,\s*\$pi\.hProcess\)\)\s*\{([\s\S]*?)\n\}/,
+    );
+    expect(assignMatch).not.toBeNull();
+    const assignFailureBranch = assignMatch![1]!;
+    const termIdx = assignFailureBranch.indexOf(
+      "[PeekfeedWinJob]::TerminateAndWaitProcess($pi.hProcess, 1,",
+    );
+    const closeThreadIdx = assignFailureBranch.indexOf("[PeekfeedWinJob]::CloseHandle($pi.hThread)");
+    const closeProcIdx = assignFailureBranch.indexOf("[PeekfeedWinJob]::CloseHandle($pi.hProcess)");
+    expect(termIdx).toBeGreaterThan(-1);
+    expect(closeThreadIdx).toBeGreaterThan(termIdx);
+    expect(closeProcIdx).toBeGreaterThan(termIdx);
+    expect(assignFailureBranch).toContain("if (-not $terminated)");
+    expect(assignFailureBranch).toContain("exit 3");
+
+    // 5. CommandTunnelAdapter does NOT count supervisor exit code 3 (unconfirmed unassigned child termination) as successful cleanup.
+    const fake = createFakePosixChild(6301, false);
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "fake-tunnel --port {port}",
+      isWindows: true,
+      useWindowsJobSupervisor: true,
+      killWaitMs: 25,
+      spawnImpl: (() => {
+        queueMicrotask(() => {
+          fake.stderr.write(
+            "Failed to confirm termination of suspended child process after AssignProcessToJobObject failure\n",
+          );
+          fake.markExited(3, null);
+        });
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let caught: TransportErrorWithPendingHandle | undefined;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-win-assign-unconfirmed" });
+    } catch (err) {
+      caught = err as TransportErrorWithPendingHandle;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught!.message).toContain("Tunnel command exited early (code=3)");
+    expect(caught!.message).toContain(
+      "Windows tunnel supervisor failed to confirm termination of unassigned child process",
+    );
   });
 });
