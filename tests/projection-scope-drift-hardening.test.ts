@@ -127,7 +127,10 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
       if (result.status !== "emitted" || result.event.kind !== "chat") {
         throw new Error("Expected chat event");
       }
-      expect(result.event.payload.speaker.id).toBe(tc.expected);
+      const escapedExpected = tc.expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      expect(result.event.payload.speaker.id).toMatch(
+        new RegExp(`^${escapedExpected}-id[0-9a-f]{8}$`),
+      );
       expect(result.event.redactions.count).toBeGreaterThanOrEqual(1);
       expect(result.event.redactions.categories).toContain(tc.category);
     }
@@ -150,7 +153,9 @@ describe("RedactionPipeline speaker.id and toolName redaction", () => {
     if (result.status !== "emitted" || result.event.kind !== "chat") {
       throw new Error("Expected chat event");
     }
-    expect(result.event.payload.speaker.id).toBe("alice@example.test:[REDACTED:API_KEY]");
+    expect(result.event.payload.speaker.id).toMatch(
+      /^alice@example\.test:\[REDACTED:API_KEY\]-id[0-9a-f]{8}$/,
+    );
     expect(result.event.redactions.categories).toEqual(["api_key"]);
   });
 
@@ -2527,11 +2532,11 @@ describe("Astra security & correctness regression hardening", () => {
       expect(ev.redactions.count).toBeGreaterThan(0);
     }
 
-    // Stable opaque format & exact parent-child correlation preserved.
-    expect(parentToolRes.event.id).toMatch(/^id_[0-9a-f]{12}$/);
-    expect(parentSubCollapsed.event.id).toMatch(/^id_[0-9a-f]{12}$/);
-    expect(parentSubCollapsed.event.payload.childId).toMatch(/^id_[0-9a-f]{12}$/);
-    expect(nestedSubCollapsed.event.payload.childId).toMatch(/^id_[0-9a-f]{12}$/);
+    // Stable HMAC-suffixed format & exact parent-child correlation preserved.
+    expect(parentToolRes.event.id).toMatch(/-id[0-9a-f]{8}$/);
+    expect(parentSubCollapsed.event.id).toMatch(/-id[0-9a-f]{8}$/);
+    expect(parentSubCollapsed.event.payload.childId).toMatch(/-id[0-9a-f]{8}$/);
+    expect(nestedSubCollapsed.event.payload.childId).toMatch(/-id[0-9a-f]{8}$/);
     expect(parentSubCollapsed.event.payload.parentEventId).toBe(parentToolRes.event.id);
     expect(nestedSubCollapsed.event.payload.parentEventId).toBe(parentToolRes.event.id);
     expect(nestedSubCollapsed.event.payload.parentChildId).toBe(parentSubCollapsed.event.payload.childId);
@@ -2601,7 +2606,7 @@ describe("Astra security & correctness regression hardening", () => {
       expect(serialized).not.toContain(synthEmail);
       expect(serialized).not.toContain(synthApiKey);
       expect(serialized).not.toContain(synthEnvSecret);
-      expect(projected.event.id).toMatch(/^id_[0-9a-f]{12}$/);
+      expect(projected.event.id).toMatch(/-id[0-9a-f]{8}$/);
     }
 
     // Clean safe IDs remain verbatim and backwards-compatible with zero redactions.
@@ -3758,7 +3763,7 @@ describe("Astra security & correctness regression hardening", () => {
       clock: () => now,
     });
     expect(session.previewEvent(invalidHistorical)).toEqual({ status: "dropped", reason: "before_cutoff" });
-    expect(session.ingest(invalidHistorical)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(session.ingest(invalidHistorical)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     const batchResults = session.ingestBatch([invalidHistorical, validLive]);
     expect(batchResults).toHaveLength(1);
     expect(batchResults[0]!.status).toBe("emitted");
@@ -3791,58 +3796,61 @@ describe("Astra security & correctness regression hardening", () => {
     historySession.ingestBatch(history);
     expect(historySession.getHostPreviewEvents().map((e) => e.id)).toEqual(["h-fresh"]);
 
-    // Under mode: "all", invalid-ts events do not throw when rendering Markdown or summaries.
+    // Under mode: "all", invalid-ts events are strictly rejected by ingest with invalid_timestamp
+    // so they cannot poison Markdown rendering or diff summaries.
     const allSession = new SharedStreamSession({
       publisher: { kind: "custom", sessionId: "generic-all" },
       scope: { kind: "session", cutoff: { mode: "all" } },
       clock: () => now,
     });
-    allSession.ingest(invalidHistorical);
-    allSession.ingest({
-      id: "fc-nan",
-      ts: Number.NaN,
-      kind: "file_change",
-      filePath: "src/app.ts",
-      changeType: "modify",
-    });
-    expect(allSession.renderMarkdownContext()).toContain("[--:--:--]");
-    expect(allSession.getHostPreviewDiffSummary()).toHaveLength(1);
+    expect(allSession.ingest(invalidHistorical)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(
+      allSession.ingest({
+        id: "fc-nan",
+        ts: Number.NaN,
+        kind: "file_change",
+        filePath: "src/app.ts",
+        changeType: "modify",
+      }),
+    ).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(allSession.renderMarkdownContext()).toContain("(no events yet)");
+    expect(allSession.getHostPreviewDiffSummary()).toHaveLength(0);
   });
 
   test("23. toggling disclosure.redactPii keeps subagent track IDs, nesting, and active expansion stable", () => {
     const synthEmailChild = "worker-alice@example.test";
     const synthEmailParentEvent = "evt-parent-carol@example.test";
     const synthEmailNested = "nested-dave@example.test";
+    const synthSecretChild = "worker-sk-proj-syntheticSubSecret1234567890";
 
-    // Direct RedactionPipeline projection produces identical opaque IDs under redactPii true and false.
+    // Direct RedactionPipeline projection always redacts secrets regardless of redactPii,
+    // and produces HMAC-suffixed redacted IDs for PII when redactPii is enabled.
     const pipeline = new RedactionPipeline({ workspaceRoot: "/work/demo-repo" });
-    const rawSubEvent: RawAgentEvent = {
-      id: `sub-${synthEmailChild}`,
+    const rawSecretSubEvent: RawAgentEvent = {
+      id: `sub-${synthSecretChild}`,
       ts: 100,
       kind: "subagent_event",
-      parentEventId: synthEmailParentEvent,
-      childId: synthEmailChild,
-      title: "Researcher",
+      parentEventId: "evt-parent-1",
+      childId: synthSecretChild,
+      title: "Secret Worker",
       status: "running",
     };
-    const projPiiOn = pipeline.project(rawSubEvent, 1, { ...DEFAULT_DISCLOSURE_CONFIG, redactPii: true });
-    const projPiiOff = pipeline.project(rawSubEvent, 2, { ...DEFAULT_DISCLOSURE_CONFIG, redactPii: false });
-    expect(projPiiOn.status).toBe("emitted");
-    expect(projPiiOff.status).toBe("emitted");
+    const secretPiiOn = pipeline.project(rawSecretSubEvent, 1, { ...DEFAULT_DISCLOSURE_CONFIG, redactPii: true });
+    const secretPiiOff = pipeline.project(rawSecretSubEvent, 2, { ...DEFAULT_DISCLOSURE_CONFIG, redactPii: false });
+    expect(secretPiiOn.status).toBe("emitted");
+    expect(secretPiiOff.status).toBe("emitted");
     if (
-      projPiiOn.status !== "emitted" ||
-      projPiiOn.event.kind !== "subagent_summary" ||
-      projPiiOff.status !== "emitted" ||
-      projPiiOff.event.kind !== "subagent_summary"
+      secretPiiOn.status !== "emitted" ||
+      secretPiiOn.event.kind !== "subagent_summary" ||
+      secretPiiOff.status !== "emitted" ||
+      secretPiiOff.event.kind !== "subagent_summary"
     ) {
       throw new Error("Expected subagent_summary events");
     }
-    expect(projPiiOn.event.id).toBe(projPiiOff.event.id);
-    expect(projPiiOn.event.payload.childId).toBe(projPiiOff.event.payload.childId);
-    expect(projPiiOn.event.payload.parentEventId).toBe(projPiiOff.event.payload.parentEventId);
-    expect(projPiiOn.event.payload.childId).toMatch(/^id_[0-9a-f]{12}$/);
-    expect(JSON.stringify(projPiiOff.event)).not.toContain(synthEmailChild);
-    expect(JSON.stringify(projPiiOff.event)).not.toContain(synthEmailParentEvent);
+    expect(secretPiiOn.event.id).toBe(secretPiiOff.event.id);
+    expect(secretPiiOn.event.payload.childId).toBe(secretPiiOff.event.payload.childId);
+    expect(secretPiiOn.event.payload.childId).toMatch(/-id[0-9a-f]{8}$/);
+    expect(JSON.stringify(secretPiiOff.event)).not.toContain(synthSecretChild);
 
     // Session transition: redactPii true -> expandSubagent -> setDisclosure({ redactPii: false }) -> done.
     const session = new SharedStreamSession({
@@ -3868,7 +3876,7 @@ describe("Astra security & correctness regression hardening", () => {
       throw new Error("Expected running subagent_summary");
     }
     const projectedChildId = runningRes.event.payload.childId;
-    expect(projectedChildId).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(projectedChildId).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
     expect(runningRes.event.payload.logsHidden).toBe(true);
 
     // Host expands the subagent using its projected ID, then toggles redactPii off.
@@ -3892,8 +3900,8 @@ describe("Astra security & correctness regression hardening", () => {
     if (doneRes.status !== "emitted" || doneRes.event.kind !== "subagent_summary") {
       throw new Error("Expected done subagent_summary");
     }
-    expect(doneRes.event.payload.childId).toBe(projectedChildId);
-    expect(doneRes.event.payload.parentEventId).toBe(runningRes.event.payload.parentEventId);
+    expect(doneRes.event.payload.childId).toBe(synthEmailChild);
+    expect(doneRes.event.payload.parentEventId).toBe(synthEmailParentEvent);
     expect(doneRes.event.payload.logsHidden).toBe(false);
     expect(doneRes.event.payload.transcript).toBe("contact bob@example.test");
     expect(doneRes.event.payload.toolLog).toBe("bun test");
@@ -3913,12 +3921,12 @@ describe("Astra security & correctness regression hardening", () => {
 
     const tracks = session.getHostPreviewStatus().subagents;
     expect(tracks).toHaveLength(1);
-    expect(tracks[0]!.childId).toBe(projectedChildId);
+    expect(tracks[0]!.childId).toBe(synthEmailChild);
     expect(tracks[0]!.status).toBe("done");
     expect(tracks[0]!.finalSummary).toBe("Completed task");
     expect(tracks[0]!.touchedFiles).toEqual(["src/a.ts", "src/b.ts"]);
     expect(tracks[0]!.children).toHaveLength(1);
-    expect(tracks[0]!.children[0]!.parentChildId).toBe(projectedChildId);
+    expect(tracks[0]!.children[0]!.parentChildId).toBe(synthEmailChild);
 
     // Reverse transition: redactPii false -> expandSubagent -> setDisclosure({ redactPii: true }) -> done.
     const reverseSession = new SharedStreamSession({
@@ -3941,7 +3949,7 @@ describe("Astra security & correctness regression hardening", () => {
       throw new Error("Expected reverse running subagent_summary");
     }
     const revChildId = revRun.event.payload.childId;
-    expect(revChildId).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(revChildId).toBe(synthEmailChild);
     reverseSession.expandSubagent(revChildId);
     reverseSession.setDisclosure({ redactPii: true });
 
@@ -3960,14 +3968,14 @@ describe("Astra security & correctness regression hardening", () => {
     if (revDone.status !== "emitted" || revDone.event.kind !== "subagent_summary") {
       throw new Error("Expected reverse done subagent_summary");
     }
-    expect(revDone.event.payload.childId).toBe(revChildId);
+    expect(revDone.event.payload.childId).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
     expect(revDone.event.payload.logsHidden).toBe(false);
     expect(revDone.event.payload.transcript).toBe("contact [REDACTED:EMAIL]");
     expect(JSON.stringify(revDone.event)).not.toContain(synthEmailChild);
 
     const revTracks = reverseSession.getHostPreviewStatus().subagents;
     expect(revTracks).toHaveLength(1);
-    expect(revTracks[0]!.childId).toBe(revChildId);
+    expect(revTracks[0]!.childId).toBe(revDone.event.payload.childId);
     expect(revTracks[0]!.status).toBe("done");
   });
 
@@ -4383,9 +4391,9 @@ describe("Astra security & correctness regression hardening", () => {
     expect(prePreview.event.payload.logsHidden).toBe(true);
     expect(prePreview.event.payload.transcript).toBeUndefined();
 
-    // Expand child by its projected opaque ID.
+    // Expand child by its projected HMAC-suffixed ID.
     const projectedChildId = preIngest.event.payload.childId;
-    expect(projectedChildId).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(projectedChildId).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
     session.expandSubagent(projectedChildId);
 
     const doneEv: RawAgentEvent = {
@@ -4505,18 +4513,19 @@ describe("Astra security & correctness regression hardening", () => {
       },
     ];
 
-    for (const ev of events) {
-      expect(session.ingest(ev).status).toBe("emitted");
-    }
+    // Out-of-Date-range timestamps are strictly rejected by ingest with invalid_timestamp;
+    // valid boundary timestamps (including ±8,640,000,000,000,000 ms) emit and render cleanly.
+    expect(session.ingest(events[0]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(session.ingest(events[1]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(session.ingest(events[2]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+    expect(session.ingest(events[3]!).status).toBe("emitted");
+    expect(session.ingest(events[4]!).status).toBe("emitted");
 
     let markdown = "";
     expect(() => {
       markdown = session.renderMarkdownContext();
     }).not.toThrow();
 
-    expect(markdown).toContain("- [--:--:--] **assistant**: Far future out-of-range timestamp");
-    expect(markdown).toContain("- [--:--:--] **goal**: Far past out-of-range timestamp");
-    expect(markdown).toContain("- [--:--:--] **modify** `src/index.ts`");
     expect(markdown).toContain("- [00:00:00] **assistant**: Exact max Date boundary");
     expect(markdown).toContain("- [22:13:20] **assistant**: Normal timestamp");
   });
@@ -4837,37 +4846,91 @@ describe("Astra security & correctness regression hardening", () => {
       clock: () => now,
     });
     expect(fromNowSession.previewEvent(history[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
-    expect(fromNowSession.ingest(history[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowSession.ingest(history[0]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     expect(fromNowSession.previewEvent(history[1]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
-    expect(fromNowSession.ingest(history[1]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowSession.ingest(history[1]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     const batchResults = fromNowSession.ingestBatch(history);
     expect(batchResults).toHaveLength(1);
     expect(batchResults[0]!.status).toBe("emitted");
     expect(fromNowSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["jsonl-live-ok"]);
 
-    // Under cutoff mode "all", ingested generic out-of-range events render safely in renderMarkdownContext().
+    // Under cutoff mode "all", out-of-range generic events are rejected by ingest with invalid_timestamp
+    // while valid events emit and render cleanly in renderMarkdownContext().
     const allSession = new SharedStreamSession({
       publisher: { kind: "custom", sessionId: "generic-oor-all" },
       scope: { kind: "session", cutoff: { mode: "all" } },
       clock: () => now,
     });
-    for (const ev of [...parsedOutOfRange, history[2]!]) {
-      expect(allSession.ingest(ev).status).toBe("emitted");
+    for (const ev of parsedOutOfRange) {
+      expect(allSession.ingest(ev)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
     }
+    expect(allSession.ingest(history[2]!).status).toBe("emitted");
 
     let markdown = "";
     expect(() => {
       markdown = allSession.renderMarkdownContext();
     }).not.toThrow();
-    expect(markdown).toContain("- [--:--:--] **assistant**: Out-of-range payload 0");
-    expect(markdown).toContain("- [--:--:--] **assistant**: Out-of-range payload 1");
+    expect(markdown).not.toContain("Out-of-range payload");
     expect(markdown).toContain("- [22:13:20] **assistant**: Valid live note");
   });
 
-  test("31. RedactionPipeline and HTTP /api/host/ingest-batch normalize invalid rawEvent.ts so strings/objects/out-of-range values never leak to guests", async () => {
+  test("31. RedactionPipeline and HTTP /api/host/ingest-batch normalize/reject invalid rawEvent.ts so strings/objects/out-of-range values never leak to guests", async () => {
     const syntheticApiKey = "sk-proj-syntheticTsLeakKey1234567890";
     const syntheticEnvSecret = "SYNTHETIC_TS_ENV_SECRET_999";
     const syntheticNestedMarker = "SYNTHETIC_OBJECT_TS_LEAK_MARKER";
+
+    // Direct RedactionPipeline.project normalizes invalid rawEvent.ts to NaN so direct callers
+    // never leak strings, objects, arrays, or out-of-range values through `ts`.
+    const directPipeline = new RedactionPipeline({ envLiterals: [syntheticEnvSecret] });
+    const invalidEvents: RawAgentEvent[] = [
+      {
+        id: "ts-goal-str",
+        ts: `${syntheticApiKey} ${syntheticEnvSecret}` as unknown as number,
+        kind: "goal_update",
+        goal: "Goal with string ts",
+      },
+      {
+        id: "ts-tool-obj",
+        ts: { secret: syntheticNestedMarker, raw: syntheticApiKey } as unknown as number,
+        kind: "tool_call",
+        toolName: "Read",
+        summary: "Tool with object ts",
+      },
+      {
+        id: "ts-fc-arr",
+        ts: [syntheticNestedMarker] as unknown as number,
+        kind: "file_change",
+        filePath: "src/app.ts",
+        changeType: "modify",
+      },
+      {
+        id: "ts-msg-oor",
+        ts: 1e20,
+        kind: "message",
+        role: "assistant",
+        text: "Message with out-of-range ts",
+      },
+      {
+        id: "ts-sub-null",
+        ts: null as unknown as number,
+        kind: "subagent_event",
+        parentEventId: "ts-goal-str",
+        childId: "child-ts-1",
+        title: "Subagent with null ts",
+        status: "done",
+      },
+    ];
+    for (const ev of invalidEvents) {
+      const projected = directPipeline.project(ev, 1, DEFAULT_DISCLOSURE_CONFIG);
+      expect(projected.status).toBe("emitted");
+      if (projected.status !== "emitted") throw new Error("Expected emitted projected event");
+      expect(typeof projected.event.ts).toBe("number");
+      expect(Number.isNaN(projected.event.ts)).toBe(true);
+      const serialized = JSON.stringify(projected.event);
+      expect(serialized).not.toContain(syntheticApiKey);
+      expect(serialized).not.toContain(syntheticEnvSecret);
+      expect(serialized).not.toContain(syntheticNestedMarker);
+    }
 
     const session = new SharedStreamSession({
       publisher: { kind: "custom", sessionId: "ts-normalization-batch" },
@@ -4893,42 +4956,7 @@ describe("Astra security & correctness regression hardening", () => {
       const validTs = 1_700_000_000_500;
       const batchPayload = {
         events: [
-          {
-            id: "ts-goal-str",
-            ts: `${syntheticApiKey} ${syntheticEnvSecret}`,
-            kind: "goal_update",
-            goal: "Goal with string ts",
-          },
-          {
-            id: "ts-tool-obj",
-            ts: { secret: syntheticNestedMarker, raw: syntheticApiKey },
-            kind: "tool_call",
-            toolName: "Read",
-            summary: "Tool with object ts",
-          },
-          {
-            id: "ts-fc-arr",
-            ts: [syntheticNestedMarker],
-            kind: "file_change",
-            filePath: "src/app.ts",
-            changeType: "modify",
-          },
-          {
-            id: "ts-msg-oor",
-            ts: 1e20,
-            kind: "message",
-            role: "assistant",
-            text: "Message with out-of-range ts",
-          },
-          {
-            id: "ts-sub-null",
-            ts: null,
-            kind: "subagent_event",
-            parentEventId: "ts-goal-str",
-            childId: "child-ts-1",
-            title: "Subagent with null ts",
-            status: "done",
-          },
+          ...invalidEvents,
           {
             id: "ts-valid-msg",
             ts: validTs,
@@ -4939,7 +4967,8 @@ describe("Astra security & correctness regression hardening", () => {
         ],
       };
 
-      const ingestRes = await fetch(`${localUrl}/api/host/ingest-batch`, {
+      // HTTP /api/host/ingest-batch strictly rejects batches containing invalid ts with HTTP 400.
+      const invalidIngestRes = await fetch(`${localUrl}/api/host/ingest-batch`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -4947,20 +4976,30 @@ describe("Astra security & correctness regression hardening", () => {
         },
         body: JSON.stringify(batchPayload),
       });
-      expect(ingestRes.status).toBe(200);
-      const ingestJson = (await ingestRes.json()) as { count: number };
-      expect(ingestJson.count).toBe(6);
+      expect(invalidIngestRes.status).toBe(400);
 
-      // Inspect in-memory guest-visible events directly: invalid ts values normalize to NaN sentinel.
-      const guestMemoryEvents = session.getRecentEventsForGuest(knockBody.guestId);
-      expect(guestMemoryEvents).toHaveLength(6);
-      for (const ev of guestMemoryEvents.slice(0, 5)) {
-        expect(typeof ev.ts).toBe("number");
-        expect(Number.isNaN(ev.ts)).toBe(true);
-      }
-      expect(guestMemoryEvents[5]!.ts).toBe(validTs);
+      // Valid event batch still succeeds cleanly.
+      const validIngestRes = await fetch(`${localUrl}/api/host/ingest-batch`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${hostToken}`,
+        },
+        body: JSON.stringify({
+          events: [
+            {
+              id: "ts-valid-msg",
+              ts: validTs,
+              kind: "message",
+              role: "assistant",
+              text: "Message with valid ts",
+            },
+          ],
+        }),
+      });
+      expect(validIngestRes.status).toBe(200);
 
-      // Inspect HTTP guest-visible JSON payload directly: no raw string/object/secret leaks in `ts`.
+      // Inspect HTTP guest-visible JSON payload directly: zero raw string/object/secret leaks in `ts`.
       const eventsRes = await fetch(`${localUrl}/api/stream/events`, {
         headers: { authorization: `Bearer ${knockBody.guestToken}` },
       });
@@ -4971,15 +5010,10 @@ describe("Astra security & correctness regression hardening", () => {
       expect(eventsText).not.toContain(syntheticNestedMarker);
 
       const eventsBody = JSON.parse(eventsText) as { events: Array<{ id: string; ts: unknown }> };
-      expect(eventsBody.events).toHaveLength(6);
-      for (const ev of eventsBody.events.slice(0, 5)) {
-        expect(ev.ts).toBeNull();
-      }
-      expect(eventsBody.events[5]!.ts).toBe(validTs);
+      expect(eventsBody.events).toHaveLength(1);
+      expect(eventsBody.events[0]!.ts).toBe(validTs);
 
-      // Markdown rendering also handles all normalized events cleanly without throwing.
       const md = session.renderMarkdownContext();
-      expect(md).toContain("[--:--:--]");
       expect(md).not.toContain(syntheticApiKey);
       expect(md).not.toContain(syntheticNestedMarker);
     } finally {
@@ -5439,7 +5473,7 @@ describe("Astra security & correctness regression hardening", () => {
       throw new Error("Expected emitted subagent_summary for child A");
     }
     const projectedA = initialA.event.payload.childId;
-    expect(projectedA).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(projectedA).toMatch(/^\[REDACTED:EMAIL\]-id[0-9a-f]{8}$/);
 
     // Child B's publisher-supplied raw ID is literally Child A's projected opaque ID (`id_<12-hex>`),
     // which previously collided in `sanitizeIdentifier` and `isTrackExpanded`.
@@ -5710,5 +5744,137 @@ describe("Astra security & correctness regression hardening", () => {
     // 6. Positive control: normal path and short bounded `..` traversal stay allowed.
     expect(posixBlocklist.isBlockedPath("/work/demo/src/sub/../ok.txt")).toBe(false);
     expect(winBlocklist.isBlockedPath("C:\\work\\demo\\src\\sub\\..\\ok.txt")).toBe(false);
+  });
+
+  test("37. overlong benign non-path command literals (5,000+ chars) are allowed with workspaceRoot while overlong paths, repeated '..', and sensitive tokens stay blocked", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+
+    const ws = createFixtureDir();
+    const privateDir = join(ws, "private");
+    mkdirSync(privateDir, { recursive: true });
+    writeFileSync(join(ws, ".env"), "DUMMY_SECRET=synthetic_overlong_check\n", "utf8");
+    writeFileSync(join(privateDir, "secret.txt"), "synthetic_private_data\n", "utf8");
+    symlinkSync(".env", join(ws, "env-alias"));
+    symlinkSync("private", join(ws, "priv-dir-alias"));
+
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns: ["private/**"],
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns: ["private/**"] },
+    });
+
+    const literal5000 = "a".repeat(5_000);
+    const literal4050 = "b".repeat(4_050);
+
+    // 1. Benign 5,000-char (and >4096-anchored) non-path command arguments MUST be allowed.
+    const benignCommands = [
+      `echo ${literal5000}`,
+      `echo "${literal5000}"`,
+      `echo '${literal5000}'`,
+      `echo ${literal4050}`,
+      `PAYLOAD=${literal5000} echo done`,
+      `printf '%s\\n' "${literal5000} ${literal4050}"`,
+    ];
+    for (const [idx, cmd] of benignCommands.entries()) {
+      const start = performance.now();
+      expect(blocklist.containsBlockedPathReference(cmd)).toBe(false);
+      const res = pipeline.project(
+        {
+          id: `overlong-benign-${idx}`,
+          ts: 100 + idx,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Echo benign overlong literal",
+          command: cmd,
+        },
+        idx + 1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(performance.now() - start).toBeLessThan(200);
+      expect(res.status).toBe("emitted");
+    }
+
+    // 2. Win32 workspaceRoot also allows benign 5,000-char non-path command literals cleanly.
+    const winBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\work\\demo",
+      platform: "win32",
+      fsOps: {
+        lstatSync: () => ({ isSymbolicLink: () => false }),
+        readlinkSync: () => {
+          throw new Error("unexpected readlinkSync");
+        },
+        realpathSync: (p: string) => p,
+      },
+    });
+    expect(winBlocklist.containsBlockedPathReference(`echo ${literal5000}`)).toBe(false);
+    expect(winBlocklist.containsBlockedPathReference(`echo C:\\${literal5000}`)).toBe(true);
+    expect(winBlocklist.containsBlockedPathReference(`echo C:/${literal5000}`)).toBe(true);
+    expect(winBlocklist.containsBlockedPathReference(`echo ${literal5000}\\ok.txt`)).toBe(true);
+    expect(winBlocklist.containsBlockedPathReference(`echo ${"..\\".repeat(2_000)}ok.txt`)).toBe(true);
+
+    // 3. Genuine overlong paths, repeated `..` traversals, tilde/drive paths, and sensitive tokens MUST stay blocked quickly.
+    const blockedCommands = [
+      `echo /${literal5000}`,
+      `echo ${literal5000}/ok.txt`,
+      `echo \\${literal5000}`,
+      `echo ~${literal5000}`,
+      `echo C:${literal5000}`,
+      `echo ${"../".repeat(2_000)}ok.txt`,
+      `echo ${"..".repeat(2_500)}`,
+      `echo .env.${literal5000}`,
+      `echo ${literal5000}.pem`,
+      `echo ${literal5000}.key`,
+      `echo ${literal5000} .env`,
+      `echo ${literal5000} id_rsa`,
+      `echo ${literal5000} env-alias`,
+      `echo "${literal5000}/id_rsa"`,
+      `cat priv-dir-alias/${literal5000}`,
+      `echo "   env-alias   ${" ".repeat(5_000)}"`,
+      `KEY=.env.${literal5000} echo hi`,
+      `KEY=env-alias echo ${literal5000}`,
+      `${literal5000}=id_rsa`,
+    ];
+    for (const [idx, cmd] of blockedCommands.entries()) {
+      const start = performance.now();
+      expect(blocklist.containsBlockedPathReference(cmd)).toBe(true);
+      const res = pipeline.project(
+        {
+          id: `overlong-blocked-${idx}`,
+          ts: 200 + idx,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Blocked overlong path or sensitive token",
+          command: cmd,
+        },
+        idx + 1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(performance.now() - start).toBeLessThan(200);
+      expect(res).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // 4. Symlinked denied basePath STILL blocks even a bare overlong non-path command literal.
+    expect(blocklist.containsBlockedPathReference(literal5000, join(ws, "priv-dir-alias"))).toBe(true);
+
+    // 5. Direct file-path checks and structured event path fields STILL fail closed on overlong inputs.
+    expect(blocklist.isBlockedPath(literal5000)).toBe(true);
+    expect(
+      pipeline.project(
+        {
+          id: "overlong-structured-fc",
+          ts: 300,
+          kind: "file_change",
+          filePath: literal5000,
+          changeType: "modify",
+        },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
   });
 });

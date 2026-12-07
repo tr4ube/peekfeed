@@ -45,6 +45,21 @@ const DEFAULT_BLOCKLIST_FS_OPS: BlocklistFsOps = {
 const MAX_SYMLINK_HOPS = 40;
 const MAX_WALK_PATH_LENGTH = 4096;
 const MAX_WALK_COMPONENTS = 256;
+const MAX_FS_COMPONENT_LENGTH = 255;
+
+function isOverlongNonPathCommandLiteral(candidate: string): boolean {
+  if (candidate.length <= MAX_FS_COMPONENT_LENGTH) {
+    return false;
+  }
+  return (
+    !candidate.includes("/") &&
+    !candidate.includes("\\") &&
+    !candidate.includes("..") &&
+    !candidate.includes("~") &&
+    !candidate.includes("\0") &&
+    !/^[A-Za-z]:/.test(candidate)
+  );
+}
 
 const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
 
@@ -1048,6 +1063,14 @@ export class PathSourceBlocklist {
         return;
       }
       if (localBasePath && (this.platform !== "win32" || !isAbsolutePathSpelling(candidate))) {
+        if (fromCommandToken && isOverlongNonPathCommandLiteral(candidate)) {
+          // A single >255-char non-path command literal cannot exist as a filesystem entry or
+          // symlink on POSIX/Win32; lexical deny checks above have already vetted the token.
+          // Still check `localBasePath` itself so symlinked/denied anchors stay blocked without
+          // tripping `MAX_WALK_PATH_LENGTH` on benign overlong command arguments.
+          addFsTarget(localBasePath);
+          return;
+        }
         addFsTarget(joinPreservingSegmentsForPlatform(localBasePath, candidate, this.platform));
         if (this.platform !== "win32") {
           addFsTarget(pathApi.resolve(normalizeLocalFsPath(localBasePath, this.platform), candidate));
@@ -1055,11 +1078,17 @@ export class PathSourceBlocklist {
       }
     };
     const isWin32UncInput = this.platform === "win32" && isWin32UncOrDevicePath(trimmed);
+    const isOverlongLiteralInput = fromCommandToken && isOverlongNonPathCommandLiteral(filePath);
     addLocalCandidate(filePath);
     if (trimmed.length > 0 && trimmed !== filePath) {
       addLocalCandidate(trimmed);
     }
-    if (!isWin32UncInput && lexicalCandidate && isLocalAbsoluteFsPath(lexicalCandidate, this.platform)) {
+    if (
+      !isOverlongLiteralInput &&
+      !isWin32UncInput &&
+      lexicalCandidate &&
+      isLocalAbsoluteFsPath(lexicalCandidate, this.platform)
+    ) {
       addFsTarget(lexicalCandidate);
     }
 

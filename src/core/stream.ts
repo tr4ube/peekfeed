@@ -636,14 +636,14 @@ export class SharedStreamSession {
     }
 
     const event = projection.event;
-    this.registerEventId(rawEvent.id, event.id);
+    this.registerEventId(rawEvent.id, event.id, true);
     if (
       rawEvent.kind === "message" &&
       rawEvent.speaker?.id &&
       event.kind === "chat" &&
       event.payload.speaker.id
     ) {
-      this.registerSpeakerId(rawEvent.speaker.id, event.payload.speaker.id);
+      this.registerSpeakerId(rawEvent.speaker.id, event.payload.speaker.id, true);
     }
     const rawSubagentIds: SubagentRawIdentifiers | undefined =
       rawEvent.kind === "subagent_event"
@@ -654,11 +654,11 @@ export class SharedStreamSession {
           }
         : undefined;
     if (rawEvent.kind === "subagent_event" && event.kind === "subagent_summary") {
-      this.registerSubagentId(rawEvent.childId, event.payload.childId);
+      this.registerSubagentId(rawEvent.childId, event.payload.childId, true);
       if (rawEvent.parentChildId && event.payload.parentChildId) {
-        this.registerSubagentId(rawEvent.parentChildId, event.payload.parentChildId);
+        this.registerSubagentId(rawEvent.parentChildId, event.payload.parentChildId, true);
       }
-      this.registerEventId(rawEvent.parentEventId, event.payload.parentEventId);
+      this.registerEventId(rawEvent.parentEventId, event.payload.parentEventId, true);
     }
     this.nextSeq += 1;
     if (this.stream.freshness && (event.kind === "chat" || event.kind === "goal_update")) {
@@ -950,11 +950,12 @@ export class SharedStreamSession {
     map: Map<string, string>,
     rawOrAliasId: string,
     projectedId?: string,
+    isCanonicalRaw = false,
   ): void {
     if (!rawOrAliasId) {
       return;
     }
-    const canonicalRaw = map.get(rawOrAliasId) ?? rawOrAliasId;
+    const canonicalRaw = isCanonicalRaw ? rawOrAliasId : (map.get(rawOrAliasId) ?? rawOrAliasId);
     if (projectedId && projectedId !== canonicalRaw) {
       // Refresh LRU insertion order so active/reused aliases stay fresh.
       map.delete(projectedId);
@@ -969,13 +970,23 @@ export class SharedStreamSession {
     }
   }
 
-  private registerEventId(rawOrAliasId: string, projectedId?: string): void {
-    const canonicalRaw = this.getCanonicalRawIdentifier(rawOrAliasId, "event");
-    this.registerBoundedAlias(this.eventIdAliasToRaw, canonicalRaw, projectedId);
+  private registerEventId(
+    rawOrAliasId: string,
+    projectedId?: string,
+    isCanonicalRaw = false,
+  ): void {
+    const canonicalRaw = isCanonicalRaw
+      ? rawOrAliasId
+      : this.getCanonicalRawIdentifier(rawOrAliasId, "event");
+    this.registerBoundedAlias(this.eventIdAliasToRaw, canonicalRaw, projectedId, isCanonicalRaw);
   }
 
-  private registerSpeakerId(rawOrAliasId: string, projectedId?: string): void {
-    this.registerBoundedAlias(this.speakerIdAliasToRaw, rawOrAliasId, projectedId);
+  private registerSpeakerId(
+    rawOrAliasId: string,
+    projectedId?: string,
+    isCanonicalRaw = false,
+  ): void {
+    this.registerBoundedAlias(this.speakerIdAliasToRaw, rawOrAliasId, projectedId, isCanonicalRaw);
   }
 
   private getCanonicalRawIdentifier(id: string, kind: ProjectedIdentifierKind): string {
@@ -999,11 +1010,17 @@ export class SharedStreamSession {
     return this.pipeline.redactIdentifier(canonicalRaw, this.stream.disclosure);
   }
 
-  private registerSubagentId(rawId: string, projectedId?: string): void {
+  private registerSubagentId(
+    rawId: string,
+    projectedId?: string,
+    isCanonicalRaw = false,
+  ): void {
     if (!rawId) {
       return;
     }
-    const canonicalRaw = this.getCanonicalRawIdentifier(rawId, "subagent");
+    const canonicalRaw = isCanonicalRaw
+      ? rawId
+      : this.getCanonicalRawIdentifier(rawId, "subagent");
     if (projectedId && projectedId !== canonicalRaw) {
       this.subagentAliasToRaw.set(projectedId, canonicalRaw);
     }
