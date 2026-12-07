@@ -801,14 +801,21 @@ describe("launcher HTTP server", () => {
   test("CLI carries verified bigint pinnedDev/pinnedIno from selection into readHistory() and watch() and fails closed on rotation", async () => {
     const cliRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-cli-pin-")));
     const workspaceDir = join(cliRoot, "repo");
-    const claudeDir = join(cliRoot, "claude");
+    const unitDir = join(cliRoot, "unit");
+    const bindClaudeDir = join(cliRoot, "claude-bind");
+    const autoAllClaudeDir = join(cliRoot, "claude-auto-all");
+    const autoWatchClaudeDir = join(cliRoot, "claude-auto-watch");
     mkdirSync(workspaceDir, { recursive: true });
-    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(unitDir, { recursive: true });
+    mkdirSync(bindClaudeDir, { recursive: true });
+    mkdirSync(autoAllClaudeDir, { recursive: true });
+    mkdirSync(autoWatchClaudeDir, { recursive: true });
+    const baseTs = Date.now();
 
     try {
       // Unit check: createTranscriptAdapter preserves exact 64-bit bigint IDs on descriptors across adapters.
-      const dummyPath = join(claudeDir, "unit.jsonl");
-      writeJsonl(dummyPath, Date.now(), {
+      const dummyPath = join(unitDir, "unit.jsonl");
+      writeJsonl(dummyPath, baseTs, {
         type: "assistant",
         uuid: "u-unit",
         timestamp: "2026-12-06T02:00:00.000Z",
@@ -827,9 +834,10 @@ describe("launcher HTTP server", () => {
       }
 
       const rotateFile = (targetPath: string, replacementText: string) => {
-        const originalIno = statSync(targetPath, { bigint: true }).ino;
-        const replacementPath = `${targetPath}.replacement`;
-        writeJsonl(replacementPath, Date.now(), {
+        const originalStat = statSync(targetPath, { bigint: true });
+        // Create replacement while targetPath is still linked so the filesystem allocates a distinct inode.
+        const replacementPath = `${targetPath}.replacement.${randomUUID()}`;
+        writeJsonl(replacementPath, Number(originalStat.mtimeMs), {
           type: "assistant",
           uuid: "u-rotated",
           timestamp: "2026-12-06T02:05:00.000Z",
@@ -837,24 +845,26 @@ describe("launcher HTTP server", () => {
           message: { role: "assistant", content: [{ type: "text", text: replacementText }] },
         });
         renameSync(replacementPath, targetPath);
-        expect(statSync(targetPath, { bigint: true }).ino).not.toBe(originalIno);
+        expect(statSync(targetPath, { bigint: true }).ino).not.toBe(originalStat.ino);
       };
 
       // Case 1: --bind --all rotates between nonce bind selection and readHistory() -> rejects with SourceLostError.
-      const bindFile = join(claudeDir, "bind-session.jsonl");
-      writeJsonl(bindFile, Date.now(), {
+      const bindFile = join(bindClaudeDir, "bind-session.jsonl");
+      writeJsonl(bindFile, baseTs + 1_000, {
         type: "assistant",
         uuid: "u-bind",
         timestamp: "2026-12-06T02:00:00.000Z",
         cwd: workspaceDir,
         message: { role: "assistant", content: [{ type: "text", text: "Original bound history" }] },
       });
-      const [boundCandidate] = await discoverSessions({
+      const discoveredForBind = await discoverSessions({
         workspaceDir,
-        claudeProjectsDir: claudeDir,
+        claudeProjectsDir: bindClaudeDir,
         includeDefaultAgentDirs: false,
       });
-      expect(boundCandidate).toBeDefined();
+      expect(discoveredForBind).toHaveLength(1);
+      const boundCandidate = discoveredForBind[0];
+      expect(boundCandidate?.sourceLocation).toBe(realpathSync(bindFile));
       expect(typeof boundCandidate!.dev).toBe("bigint");
       expect(typeof boundCandidate!.ino).toBe("bigint");
 
@@ -878,8 +888,8 @@ describe("launcher HTTP server", () => {
       ).rejects.toThrow(SourceLostError);
 
       // Case 2: automatic discovery with --all rotates between selection and readHistory() -> rejects with SourceLostError.
-      const autoAllFile = join(claudeDir, "auto-all-session.jsonl");
-      writeJsonl(autoAllFile, Date.now() + 1_000, {
+      const autoAllFile = join(autoAllClaudeDir, "auto-all-session.jsonl");
+      writeJsonl(autoAllFile, baseTs + 2_000, {
         type: "assistant",
         uuid: "u-auto-all",
         timestamp: "2026-12-06T02:00:00.000Z",
@@ -888,11 +898,14 @@ describe("launcher HTTP server", () => {
       });
       const discoveredForAll = await discoverSessions({
         workspaceDir,
-        claudeProjectsDir: claudeDir,
+        claudeProjectsDir: autoAllClaudeDir,
         includeDefaultAgentDirs: false,
       });
+      expect(discoveredForAll).toHaveLength(1);
       const bestForAll = pickBestWorkspaceSession(discoveredForAll);
       expect(bestForAll?.sourceLocation).toBe(realpathSync(autoAllFile));
+      expect(typeof bestForAll!.dev).toBe("bigint");
+      expect(typeof bestForAll!.ino).toBe("bigint");
 
       await expect(
         runShare(
@@ -913,8 +926,8 @@ describe("launcher HTTP server", () => {
       ).rejects.toThrow(SourceLostError);
 
       // Case 3: automatic discovery without --all rotates between selection and watch() -> rejects with SourceLostError.
-      const autoWatchFile = join(claudeDir, "auto-watch-session.jsonl");
-      writeJsonl(autoWatchFile, Date.now() + 2_000, {
+      const autoWatchFile = join(autoWatchClaudeDir, "auto-watch-session.jsonl");
+      writeJsonl(autoWatchFile, baseTs + 3_000, {
         type: "assistant",
         uuid: "u-auto-watch",
         timestamp: "2026-12-06T02:00:00.000Z",
@@ -923,11 +936,14 @@ describe("launcher HTTP server", () => {
       });
       const discoveredForWatch = await discoverSessions({
         workspaceDir,
-        claudeProjectsDir: claudeDir,
+        claudeProjectsDir: autoWatchClaudeDir,
         includeDefaultAgentDirs: false,
       });
+      expect(discoveredForWatch).toHaveLength(1);
       const bestForWatch = pickBestWorkspaceSession(discoveredForWatch);
       expect(bestForWatch?.sourceLocation).toBe(realpathSync(autoWatchFile));
+      expect(typeof bestForWatch!.dev).toBe("bigint");
+      expect(typeof bestForWatch!.ino).toBe("bigint");
 
       await expect(
         runShare(
