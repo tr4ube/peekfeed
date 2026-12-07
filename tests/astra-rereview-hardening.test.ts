@@ -1916,3 +1916,589 @@ describe("Astra PR #32 follow-up hardening regressions (round 4): watch retry ha
     }
   });
 });
+
+describe("Astra PR #32 follow-up hardening regressions (round 5): readHistory failure retention, tailer restart race, and >8 MiB from_now recovery", () => {
+  test("Finding 1: failed readHistory() refresh while transcript is absent retains prior handoff pin and invalidation across all four adapters", async () => {
+    const root = createTempDir("peekfeed-r5-readhistory-fail-");
+    const brainDir = join(root, "brain");
+    mkdirSync(brainDir, { recursive: true });
+
+    const cases = [
+      {
+        name: "generic",
+        path: join(root, "generic.jsonl"),
+        original:
+          JSON.stringify({ id: "g1", ts: 1_700_000_000_000, kind: "message", role: "assistant", text: "orig-generic" }) + "\n",
+        extra:
+          JSON.stringify({ id: "g2", ts: 1_700_000_000_001, kind: "message", role: "assistant", text: "extra-generic" }) + "\n",
+        replacement:
+          JSON.stringify({ id: "g3", ts: 1_700_000_000_002, kind: "message", role: "assistant", text: "EVIL-GENERIC-REPLACEMENT" }) + "\n",
+        future:
+          JSON.stringify({ id: "g4", ts: 1_700_000_000_003, kind: "message", role: "assistant", text: "EVIL-GENERIC-FUTURE" }) + "\n",
+        makeAdapter: () => new GenericJsonlAdapter({ pollIntervalMs: 15 }),
+        makeDescriptor: (p: string) => GenericJsonlAdapter.descriptorForFile(p),
+      },
+      {
+        name: "claude",
+        path: join(root, "claude.jsonl"),
+        original:
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:00.000Z", message: { content: [{ type: "text", text: "orig-claude" }] } }) + "\n",
+        extra:
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:01.000Z", message: { content: [{ type: "text", text: "extra-claude" }] } }) + "\n",
+        replacement:
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:02.000Z", message: { content: [{ type: "text", text: "EVIL-CLAUDE-REPLACEMENT" }] } }) + "\n",
+        future:
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:03.000Z", message: { content: [{ type: "text", text: "EVIL-CLAUDE-FUTURE" }] } }) + "\n",
+        makeAdapter: () => new ClaudeCodeAdapter({ pollIntervalMs: 15 }),
+        makeDescriptor: (p: string) => ClaudeCodeAdapter.descriptorForFile(p),
+      },
+      {
+        name: "codex",
+        path: join(root, "codex.jsonl"),
+        original:
+          JSON.stringify({ timestamp: "2026-12-07T00:00:00.000Z", type: "event_msg", payload: { type: "agent_message", message: "orig-codex" } }) + "\n",
+        extra:
+          JSON.stringify({ timestamp: "2026-12-07T00:00:01.000Z", type: "event_msg", payload: { type: "agent_message", message: "extra-codex" } }) + "\n",
+        replacement:
+          JSON.stringify({ timestamp: "2026-12-07T00:00:02.000Z", type: "event_msg", payload: { type: "agent_message", message: "EVIL-CODEX-REPLACEMENT" } }) + "\n",
+        future:
+          JSON.stringify({ timestamp: "2026-12-07T00:00:03.000Z", type: "event_msg", payload: { type: "agent_message", message: "EVIL-CODEX-FUTURE" } }) + "\n",
+        makeAdapter: () => new CodexCliAdapter({ pollIntervalMs: 15 }),
+        makeDescriptor: (p: string) => CodexCliAdapter.descriptorForFile(p),
+      },
+      {
+        name: "antigravity",
+        path: join(brainDir, "conv-r5-refresh", ".system_generated", "logs", "transcript.jsonl"),
+        original: JSON.stringify({ type: "USER_INPUT", content: "orig-antigravity" }) + "\n",
+        extra: JSON.stringify({ type: "USER_INPUT", content: "extra-antigravity" }) + "\n",
+        replacement: JSON.stringify({ type: "USER_INPUT", content: "EVIL-ANTIGRAVITY-REPLACEMENT" }) + "\n",
+        future: JSON.stringify({ type: "USER_INPUT", content: "EVIL-ANTIGRAVITY-FUTURE" }) + "\n",
+        makeAdapter: () => new AntigravityTranscriptAdapter({ brainDir, pollIntervalMs: 15 }),
+        makeDescriptor: (p: string) => AntigravityTranscriptAdapter.descriptorForFile(p),
+      },
+    ];
+
+    for (const item of cases) {
+      mkdirSync(dirname(item.path), { recursive: true });
+
+      // Subcase A: readHistory() pins identity -> watch() rejects replacement -> failed readHistory()
+      // while absent MUST NOT clear the pin -> subsequent watch() still fails closed with SourceLostError.
+      writeFileSync(item.path, item.original, "utf8");
+      const adapterA = item.makeAdapter();
+      const unpinnedA = item.makeDescriptor(item.path);
+      expect(unpinnedA.pinnedDev).toBeUndefined();
+      expect(unpinnedA.pinnedIno).toBeUndefined();
+      expect(await adapterA.readHistory(unpinnedA)).toHaveLength(1);
+
+      const staging = join(root, `${item.name}-r5-swap.jsonl`);
+      writeFileSync(staging, item.replacement, "utf8");
+      fs.renameSync(staging, item.path);
+
+      const leakedA: RawAgentEvent[] = [];
+      await expect(adapterA.watch(unpinnedA, (ev) => leakedA.push(ev))).rejects.toThrow(SourceLostError);
+
+      // Transcript temporarily disappears while caller attempts readHistory() refresh.
+      rmSync(item.path);
+      await expect(adapterA.readHistory(unpinnedA)).rejects.toThrow();
+
+      // Replacement reappears and gets future records: watch() MUST STILL fail closed!
+      writeFileSync(item.path, item.replacement + item.future, "utf8");
+      await expect(adapterA.watch(unpinnedA, (ev) => leakedA.push(ev))).rejects.toThrow(SourceLostError);
+      expect(leakedA).toEqual([]);
+
+      // Subcase B: watch() fails AFTER parser mutation (setting handoff.invalidated = true) ->
+      // caller tries readHistory() refresh while transcript is temporarily absent (fails) ->
+      // replacement appears -> watch() MUST STILL fail closed with invalidated SourceLostError!
+      const pathB = join(dirname(item.path), `${item.name === "antigravity" ? "transcript.jsonl" : `${item.name}-b.jsonl`}`);
+      writeFileSync(pathB, item.original, "utf8");
+      const adapterB = item.makeAdapter();
+      const unpinnedB = item.makeDescriptor(pathB);
+      expect(await adapterB.readHistory(unpinnedB)).toHaveLength(1);
+
+      // Append a line so watch()'s initial sync drain mutates parser state, then throw from onEvent.
+      appendFileSync(pathB, item.extra, "utf8");
+      await expect(
+        adapterB.watch(unpinnedB, () => {
+          throw new Error("synthetic consumer failure during initial drain");
+        }),
+      ).rejects.toThrow("synthetic consumer failure");
+
+      // Confirm handoff is now invalidated.
+      const leakedB: RawAgentEvent[] = [];
+      await expect(adapterB.watch(unpinnedB, (ev) => leakedB.push(ev))).rejects.toThrow(SourceLostError);
+
+      // Temporarily absent during readHistory() refresh -> fails without erasing invalidation!
+      rmSync(pathB);
+      await expect(adapterB.readHistory(unpinnedB)).rejects.toThrow();
+
+      // Replacement appears -> watch() MUST STILL reject with SourceLostError and emit nothing.
+      writeFileSync(pathB, item.replacement + item.future, "utf8");
+      await expect(adapterB.watch(unpinnedB, (ev) => leakedB.push(ev))).rejects.toThrow(SourceLostError);
+      expect(leakedB).toEqual([]);
+
+      // Positive control: once a valid readHistory() SUCCEEDS, watch() replaces the handoff and streams live.
+      expect(await adapterB.readHistory(unpinnedB)).toHaveLength(2);
+      const liveEvents: RawAgentEvent[] = [];
+      const stopB = await adapterB.watch(unpinnedB, (ev) => liveEvents.push(ev));
+      try {
+        appendFileSync(pathB, item.extra, "utf8");
+        await waitFor(() => liveEvents.length === 1);
+      } finally {
+        await stopB();
+      }
+    }
+  });
+
+  test("Finding 2: restarting JsonlFileTailer during an in-flight async read isolates callbacks, closes the detached old fd, and preserves full continuity checks on the new fd", async () => {
+    const root = createTempDir("peekfeed-r5-tailer-restart-");
+    const filePath = join(root, "restart-race.jsonl");
+    const line0 = JSON.stringify({ seq: 0, msg: "original-line-alpha" }) + "\n";
+    const line0Tampered = JSON.stringify({ seq: 0, msg: "TAMPERED-line-alpha" }) + "\n";
+    expect(Buffer.byteLength(line0)).toBe(Buffer.byteLength(line0Tampered));
+    writeFileSync(filePath, line0, "utf8");
+    const st = statSync(filePath, { bigint: true });
+
+    const realOpenSync = fs.openSync;
+    const realCloseSync = fs.closeSync;
+    const realRead = fs.read;
+    const openedFds: number[] = [];
+    const closedFds: number[] = [];
+    let pausedRead: (() => void) | undefined;
+    let pauseNextAsyncRead = false;
+
+    const openSpy = spyOn(fs, "openSync").mockImplementation((path, ...rest) => {
+      const fd = realOpenSync(path, ...(rest as [fs.OpenMode, fs.Mode?]));
+      if (String(path) === filePath) {
+        openedFds.push(fd);
+      }
+      return fd;
+    });
+    const closeSpy = spyOn(fs, "closeSync").mockImplementation((fd) => {
+      closedFds.push(fd);
+      return realCloseSync(fd);
+    });
+    const readSpy = spyOn(fs, "read").mockImplementation(((...args: unknown[]) => {
+      if (pauseNextAsyncRead && pausedRead === undefined) {
+        pauseNextAsyncRead = false;
+        pausedRead = () => {
+          (realRead as (...a: unknown[]) => unknown)(...args);
+        };
+        return undefined;
+      }
+      return (realRead as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fs.read);
+
+    let stop2: (() => void) | undefined;
+    const tailer = new JsonlFileTailer(filePath, {
+      startFrom: "end",
+      pollIntervalMs: 15,
+      pinnedDev: st.dev,
+      pinnedIno: st.ino,
+      verifyPrefixContinuity: true,
+    });
+
+    try {
+      expect(openedFds).toHaveLength(1);
+      const oldFd = openedFds[0]!;
+
+      const oldLines: string[] = [];
+      const oldErrors: Error[] = [];
+      const stop1 = tailer.start(
+        (line) => oldLines.push(line),
+        (err) => oldErrors.push(err),
+      );
+
+      // Pause the in-flight async continuity read triggered by appending line1.
+      pauseNextAsyncRead = true;
+      const line1 = JSON.stringify({ seq: 1, msg: "during-run-1" }) + "\n";
+      appendFileSync(filePath, line1, "utf8");
+      await waitFor(() => pausedRead !== undefined);
+
+      // Stop run 1 while its async read is STILL in flight, and immediately start run 2.
+      stop1();
+      // Old fd must stay open until its in-flight fs.read settles (prevents fd-reuse race).
+      expect(closedFds).not.toContain(oldFd);
+
+      const newLines: string[] = [];
+      const newErrors: Error[] = [];
+      stop2 = tailer.start(
+        (line) => newLines.push(line),
+        (err) => newErrors.push(err),
+      );
+
+      // Run 2 MUST open a fresh fd (never reuse the detached old fd!).
+      expect(openedFds).toHaveLength(2);
+      const newFd = openedFds[1]!;
+      expect(newFd).not.toBe(oldFd);
+
+      // Now let run 1's paused async read settle!
+      pausedRead!();
+      await waitFor(() => closedFds.includes(oldFd));
+      await Bun.sleep(40);
+
+      // (a) Old callback and error handler receive ZERO events/errors.
+      expect(oldLines).toEqual([]);
+      expect(oldErrors).toEqual([]);
+      // (b) Detached old fd was closed cleanly once its in-flight read settled.
+      expect(closedFds).toContain(oldFd);
+      expect(closedFds).not.toContain(newFd);
+
+      // (c) Run 2 streams new live lines normally to the new callback only.
+      const line2 = JSON.stringify({ seq: 2, msg: "live-on-run-2" }) + "\n";
+      appendFileSync(filePath, line2, "utf8");
+      await waitFor(() => newLines.length === 1);
+      expect(JSON.parse(newLines[0]!).msg).toBe("live-on-run-2");
+      expect(oldLines).toEqual([]);
+
+      // (d) Run 2 maintains FULL prefix continuity / rewrite detection on its fresh fd!
+      const rwFd = realOpenSync(filePath, "r+");
+      try {
+        writeSync(rwFd, line0Tampered, 0, "utf8");
+      } finally {
+        realCloseSync(rwFd);
+      }
+      appendFileSync(filePath, JSON.stringify({ seq: 3, msg: "MUST-NOT-EMIT-AFTER-REWRITE" }) + "\n", "utf8");
+      await waitFor(() => newErrors.length > 0);
+      expect(newErrors[0]).toBeInstanceOf(SourceLostError);
+      expect(newErrors[0]!.message).toContain("checkpoint digest mismatch");
+      expect(newLines.join("\n")).not.toContain("MUST-NOT-EMIT-AFTER-REWRITE");
+      expect(oldLines).toEqual([]);
+      expect(oldErrors).toEqual([]);
+
+      // Clean close of newFd as well.
+      stop2();
+      stop2 = undefined;
+      await waitFor(() => closedFds.includes(newFd));
+    } finally {
+      stop2?.();
+      tailer.stop();
+      readSpy.mockRestore();
+      openSpy.mockRestore();
+      closeSpy.mockRestore();
+    }
+  });
+
+  test("Finding 3: >8 MiB transcripts under default 8 MiB limit recover cleanly via from_now for non-Codex and reconcile Codex without synchronous multi-MB stalls", async () => {
+    const root = createTempDir("peekfeed-r5-over8mb-fromnow-");
+    const ws = join(root, "repo");
+    const claudeDir = join(root, "claude-projects");
+    const codexDir = join(root, "codex-sessions");
+    const rolloutDir = join(codexDir, "2026", "12", "07");
+    const consentHomeDir = join(root, "home");
+    mkdirSync(join(ws, ".git"), { recursive: true });
+    mkdirSync(join(claudeDir, "proj"), { recursive: true });
+    mkdirSync(rolloutDir, { recursive: true });
+    mkdirSync(consentHomeDir, { recursive: true });
+
+    // Generate a real >8.2 MiB newline-terminated Claude transcript quickly in memory.
+    const claudeLargePath = join(claudeDir, "proj", "large-over-8mb.jsonl");
+    const pad16k = "x".repeat(16 * 1024);
+    const claudeRecordLine =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "hist-pad",
+        cwd: ws,
+        timestamp: "2026-12-07T00:00:00.000Z",
+        message: { content: [{ type: "text", text: `PRE_SHARE_LARGE_HISTORY_${pad16k}` }] },
+      }) + "\n";
+    const claudeCopies = Math.ceil((DEFAULT_MAX_PREFIX_VERIFY_BYTES + 256 * 1024) / Buffer.byteLength(claudeRecordLine, "utf8"));
+    writeFileSync(claudeLargePath, claudeRecordLine.repeat(claudeCopies), "utf8");
+    const claudeSize = statSync(claudeLargePath).size;
+    expect(claudeSize).toBeGreaterThan(DEFAULT_MAX_PREFIX_VERIFY_BYTES);
+
+    // Generate a real >8.2 MiB Codex transcript AND a ~256 KiB Codex transcript (<=8 MiB).
+    const codexLargePath = join(rolloutDir, "rollout-over-8mb.jsonl");
+    const codexMeta =
+      JSON.stringify({ timestamp: "2026-12-07T00:00:00.000Z", type: "session_meta", payload: { id: "codex-8mb", cwd: ws } }) + "\n";
+    const codexPadLine =
+      JSON.stringify({ timestamp: "2026-12-07T00:00:01.000Z", type: "event_msg", payload: { type: "agent_message", message: pad16k } }) + "\n";
+    const codexCopies = Math.ceil((DEFAULT_MAX_PREFIX_VERIFY_BYTES + 256 * 1024) / Buffer.byteLength(codexPadLine, "utf8"));
+    writeFileSync(codexLargePath, codexMeta + codexPadLine.repeat(codexCopies), "utf8");
+    const codexLargeStat = statSync(codexLargePath, { bigint: true });
+    expect(Number(codexLargeStat.size)).toBeGreaterThan(DEFAULT_MAX_PREFIX_VERIFY_BYTES);
+
+    const codexMediumPath = join(rolloutDir, "rollout-medium-256k.jsonl");
+    writeFileSync(codexMediumPath, codexMeta + codexPadLine.repeat(16), "utf8");
+    const codexMediumStat = statSync(codexMediumPath, { bigint: true });
+    expect(Number(codexMediumStat.size)).toBeGreaterThan(256 * 1024);
+    expect(Number(codexMediumStat.size)).toBeLessThan(DEFAULT_MAX_PREFIX_VERIFY_BYTES);
+
+    // Use ACTUAL default maxPreviewBytes (8 MiB — no override!).
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: ws,
+      port: 0,
+      controlFilePath: join(root, "launcher.json"),
+      renderHtml: renderLauncherPickerHtml,
+      discoverOptions: {
+        workspaceDir: ws,
+        homeDir: consentHomeDir,
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: codexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+      consentStore: new DirectoryConsentStore({
+        configDir: join(root, "config", "peekfeed"),
+        homeDir: consentHomeDir,
+      }),
+    });
+
+    try {
+      const started = await launcher.start();
+      const bs = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bs.status).toBe(200);
+      const { sessionBearer } = (await bs.json()) as { sessionBearer: string };
+      const getHeaders = { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" };
+      const postHeaders = {
+        ...getHeaders,
+        "Content-Type": "application/json",
+        Origin: started.localUrl,
+      };
+
+      const { sessions } = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+      ).json()) as {
+        sessions: Array<{ pin: string; agent: string; title: string }>;
+      };
+      const claudeLarge = sessions.find((s) => s.agent === "claude" && s.title.includes("large-over-8mb"));
+      const codexLarge = sessions.find((s) => s.agent === "codex" && s.title.includes("rollout-over-8mb"));
+      const codexMedium = sessions.find((s) => s.agent === "codex" && s.title.includes("rollout-medium-256k"));
+      expect(claudeLarge).toBeDefined();
+      expect(codexLarge).toBeDefined();
+      expect(codexMedium).toBeDefined();
+
+      // 1. Claude >8.2 MiB: preview rejects with 413 preview_too_large advising from_now.
+      const claudePreview = await fetch(`${started.localUrl}/api/launcher/preview`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ pin: claudeLarge!.pin, disclosure: "activity_plus_chat" }),
+      });
+      expect(claudePreview.status).toBe(413);
+      const claudePreviewBody = (await claudePreview.json()) as { code: string; error: string };
+      expect(claudePreviewBody.code).toBe("preview_too_large");
+      expect(claudePreviewBody.error).toContain("from_now");
+
+      // 2. Claude >8.2 MiB: following the advice to share from_now SUCCEEDS and streams new live events!
+      const claudeStart = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: claudeLarge!.pin },
+          level: "activity_plus_chat",
+          admissionMode: "auto",
+          ttl: "1h",
+          online: false,
+          shareAll: false,
+        }),
+      });
+      expect(claudeStart.status).toBe(200);
+      const claudeStartBody = (await claudeStart.json()) as { shareUrl: string; paused: boolean };
+      expect(claudeStartBody.paused).toBe(false);
+
+      const liveTs = new Date(Date.now() + 5_000).toISOString();
+      const liveClaudeLine =
+        JSON.stringify({
+          type: "assistant",
+          uuid: "live-over-8mb-1",
+          cwd: ws,
+          timestamp: liveTs,
+          message: { content: [{ type: "text", text: "LIVE_OVER_8MB_CLAUDE_MESSAGE" }] },
+        }) + "\n";
+      appendFileSync(claudeLargePath, liveClaudeLine, "utf8");
+
+      const knockRes = await fetch(`${claudeStartBody.shareUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "LargeFromNowGuest", agentName: "test-agent" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+      let guestText = "";
+      await waitFor(async () => {
+        const res = await fetch(`${claudeStartBody.shareUrl}/api/stream/events`, {
+          headers: { Authorization: `Bearer ${guestToken}` },
+        });
+        expect(res.status).toBe(200);
+        guestText = JSON.stringify(await res.json());
+        return guestText.includes("LIVE_OVER_8MB_CLAUDE_MESSAGE");
+      });
+      expect(guestText).toContain("LIVE_OVER_8MB_CLAUDE_MESSAGE");
+      expect(guestText).not.toContain("PRE_SHARE_LARGE_HISTORY_");
+
+      // 3. Anchor continuity still catches in-place rewrites of live-tailed bytes on the >8.2 MiB share.
+      const tamperedLiveLine = liveClaudeLine.replace("LIVE_OVER_8MB_CLAUDE_MESSAGE", "TAMPERED_8MB_CLAUDE_MESSAGE!");
+      expect(Buffer.byteLength(tamperedLiveLine)).toBe(Buffer.byteLength(liveClaudeLine));
+      const rwFd = openSync(claudeLargePath, "r+");
+      try {
+        writeSync(rwFd, tamperedLiveLine, claudeSize, "utf8");
+      } finally {
+        closeSync(rwFd);
+      }
+      appendFileSync(
+        claudeLargePath,
+        JSON.stringify({
+          type: "assistant",
+          uuid: "live-over-8mb-2",
+          cwd: ws,
+          timestamp: new Date(Date.now() + 6_000).toISOString(),
+          message: { content: [{ type: "text", text: "MUST_NOT_LEAK_AFTER_ANCHOR_REWRITE" }] },
+        }) + "\n",
+        "utf8",
+      );
+      await waitFor(async () => {
+        const activeRes = await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders });
+        const activeBody = (await activeRes.json()) as {
+          active?: boolean;
+          share?: { paused?: boolean; pauseReason?: string | null };
+        };
+        return activeBody.share?.paused === true && activeBody.share?.pauseReason === "source_lost";
+      });
+      const afterRewriteText = JSON.stringify(
+        await (
+          await fetch(`${claudeStartBody.shareUrl}/api/stream/events`, {
+            headers: { Authorization: `Bearer ${guestToken}` },
+          })
+        ).json(),
+      );
+      expect(afterRewriteText).not.toContain("MUST_NOT_LEAK_AFTER_ANCHOR_REWRITE");
+
+      // 4. Codex >8.2 MiB: preview does NOT give misleading from_now advice, and from_now fails
+      //    closed immediately with 413 transcript_too_large and ZERO bytes read from the large file.
+      let codexLargeSyncReadBytes = 0;
+      let codexLargeAsyncReads = 0;
+      const realReadSync = fs.readSync;
+      const realRead = fs.read;
+      const readSyncSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        const n = realReadSync(fd, buffer, offset, length, position);
+        try {
+          const fSt = fs.fstatSync(fd, { bigint: true });
+          if (fSt.dev === codexLargeStat.dev && fSt.ino === codexLargeStat.ino) {
+            codexLargeSyncReadBytes += n;
+          }
+        } catch {
+          // ignore
+        }
+        return n;
+      });
+      const readAsyncSpy = spyOn(fs, "read").mockImplementation(((...args: unknown[]) => {
+        try {
+          const fd = args[0] as number;
+          const fSt = fs.fstatSync(fd, { bigint: true });
+          if (fSt.dev === codexLargeStat.dev && fSt.ino === codexLargeStat.ino) {
+            codexLargeAsyncReads += 1;
+          }
+        } catch {
+          // ignore
+        }
+        return (realRead as (...a: unknown[]) => unknown)(...args);
+      }) as typeof fs.read);
+
+      try {
+        const codexLargePreview = await fetch(`${started.localUrl}/api/launcher/preview`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({ pin: codexLarge!.pin, disclosure: "activity_plus_chat" }),
+        });
+        expect(codexLargePreview.status).toBe(413);
+        const codexLargePreviewBody = (await codexLargePreview.json()) as { code: string; error: string };
+        expect(codexLargePreviewBody.code).toBe("preview_too_large");
+        expect(codexLargePreviewBody.error).not.toContain("from_now");
+
+        const codexLargeStart = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: codexLarge!.pin },
+            level: "activity_plus_chat",
+            admissionMode: "auto",
+            ttl: "1h",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(codexLargeStart.status).toBe(413);
+        const codexLargeStartBody = (await codexLargeStart.json()) as { code: string; error: string };
+        expect(codexLargeStartBody.code).toBe("transcript_too_large");
+        expect(codexLargeStartBody.error).not.toContain("from_now");
+        expect(codexLargeSyncReadBytes).toBe(0);
+        expect(codexLargeAsyncReads).toBe(0);
+      } finally {
+        readSyncSpy.mockRestore();
+        readAsyncSpy.mockRestore();
+      }
+
+      // 5. Codex ~256 KiB (<=8 MiB): from_now primes asynchronously via fs.read and streams live events cleanly.
+      let codexMediumAsyncPrimingCalls = 0;
+      const mediumReadAsyncSpy = spyOn(fs, "read").mockImplementation(((...args: unknown[]) => {
+        try {
+          const fd = args[0] as number;
+          const fSt = fs.fstatSync(fd, { bigint: true });
+          if (fSt.dev === codexMediumStat.dev && fSt.ino === codexMediumStat.ino) {
+            codexMediumAsyncPrimingCalls += 1;
+          }
+        } catch {
+          // ignore
+        }
+        return (realRead as (...a: unknown[]) => unknown)(...args);
+      }) as typeof fs.read);
+      try {
+        const codexMedStart = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: codexMedium!.pin },
+            level: "activity_plus_chat",
+            admissionMode: "auto",
+            ttl: "1h",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(codexMedStart.status).toBe(200);
+        const codexMedBody = (await codexMedStart.json()) as { shareUrl: string; paused: boolean };
+        expect(codexMedBody.paused).toBe(false);
+        expect(codexMediumAsyncPrimingCalls).toBeGreaterThanOrEqual(4);
+
+        appendFileSync(
+          codexMediumPath,
+          JSON.stringify({
+            timestamp: new Date(Date.now() + 5_000).toISOString(),
+            type: "event_msg",
+            payload: { type: "agent_message", message: "CODEX_ASYNC_PRIMED_LIVE_MSG" },
+          }) + "\n",
+          "utf8",
+        );
+        const medKnock = await fetch(`${codexMedBody.shareUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "CodexMediumGuest", agentName: "test-agent" }),
+        });
+        expect(medKnock.status).toBe(201);
+        const { guestToken: medToken } = (await medKnock.json()) as { guestToken: string };
+        await waitFor(async () => {
+          const res = await fetch(`${codexMedBody.shareUrl}/api/stream/events`, {
+            headers: { Authorization: `Bearer ${medToken}` },
+          });
+          expect(res.status).toBe(200);
+          return JSON.stringify(await res.json()).includes("CODEX_ASYNC_PRIMED_LIVE_MSG");
+        });
+      } finally {
+        mediumReadAsyncSpy.mockRestore();
+      }
+    } finally {
+      await launcher.close();
+    }
+  });
+});

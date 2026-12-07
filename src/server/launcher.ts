@@ -50,10 +50,11 @@ import {
 } from "../adapters/drift-guard.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
 import {
+  DEFAULT_MAX_PREFIX_VERIFY_BYTES,
   JsonlFileTailer,
   parseJsonlBufferForHandoff,
   SourceLostError,
-  streamJsonlFdPrefixWithDigest,
+  streamJsonlFdPrefixWithDigestAsync,
 } from "../adapters/jsonl-tailer.ts";
 import { parseExactStatSize, sameStatId } from "../adapters/stat-id.ts";
 import { T3IngestState } from "../adapters/t3-thread.ts";
@@ -1578,11 +1579,23 @@ export class PeekfeedLauncherServer {
               }
             }
           } else if (discovered.agent === "codex" && initialOffset > 0) {
+            if (initialOffset > DEFAULT_MAX_PREFIX_VERIFY_BYTES) {
+              throw new HttpError(
+                413,
+                `Codex transcript exceeds maximum verifiable size (${DEFAULT_MAX_PREFIX_VERIFY_BYTES} bytes); start a new Codex session to share`,
+                "transcript_too_large",
+              );
+            }
             fromNowCutoffOffset = initialOffset;
             const recordParser = createRecordParser(discovered.agent);
-            const streamed = streamJsonlFdPrefixWithDigest(openFd, initialOffset, (trimmed) => {
-              recordParser.parseLine(trimmed);
-            });
+            const streamed = await streamJsonlFdPrefixWithDigestAsync(
+              openFd,
+              initialOffset,
+              (trimmed) => {
+                recordParser.parseLine(trimmed);
+              },
+              { maxFileBytes: DEFAULT_MAX_PREFIX_VERIFY_BYTES },
+            );
             recordParser.markPreShareCutoff?.();
             initialOffset = streamed.handoffOffset;
             handoffPrefixSha256 = streamed.prefixSha256;
@@ -1608,6 +1621,7 @@ export class PeekfeedLauncherServer {
             pinnedIno: verifiedInfo.ino,
             startOffset: initialOffset,
             expectedPrefixSha256: handoffPrefixSha256,
+            continuityMode: handoffPrefixSha256 !== undefined ? "full" : "anchor",
           });
           const stopTailer = tailer.start(
             (line, meta) => {
@@ -1863,6 +1877,13 @@ export class PeekfeedLauncherServer {
     try {
       // H2: Never silently truncate preview below EOF (which would allow live tail to drain unpreviewed bytes).
       if (opened.size > this.maxPreviewBytes) {
+        if (candidate.session.agent === "codex" && opened.size > DEFAULT_MAX_PREFIX_VERIFY_BYTES) {
+          throw new HttpError(
+            413,
+            `Codex transcript exceeds maximum verifiable size (${DEFAULT_MAX_PREFIX_VERIFY_BYTES} bytes); start a new Codex session to share`,
+            "preview_too_large",
+          );
+        }
         throw new HttpError(
           413,
           "Transcript exceeds history preview size limit; share from_now instead",

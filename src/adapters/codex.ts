@@ -13,10 +13,12 @@ import {
   DEFAULT_MAX_HISTORY_BYTES,
   DEFAULT_MAX_HISTORY_EVENTS,
   DEFAULT_MAX_HISTORY_LINES,
+  DEFAULT_MAX_PREFIX_VERIFY_BYTES,
   HistoryLimitError,
   JsonlFileTailer,
   SourceLostError,
   streamPinnedJsonlPrefixForHandoff,
+  streamPinnedJsonlPrefixForHandoffAsync,
 } from "./jsonl-tailer.ts";
 import { sameStatId } from "./stat-id.ts";
 
@@ -862,7 +864,6 @@ export class CodexCliAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    this.historyHandoffs.delete(session);
     const canonicalWorkspaceRoot =
       session.workspaceRoot !== undefined
         ? (() => {
@@ -875,40 +876,56 @@ export class CodexCliAdapter implements PublisherAdapter {
         : undefined;
     const parser = new CodexSessionParser();
     const events: RawAgentEvent[] = [];
-    const { handoffOffset, prefixSha256, dev, ino } = streamPinnedJsonlPrefixForHandoff(
-      session.sourceLocation,
-      {
-        pinnedDev: session.pinnedDev,
-        pinnedIno: session.pinnedIno,
-        maxFileBytes: this.maxHistoryBytes,
-        maxLines: this.maxHistoryLines,
-      },
-      (trimmed) => {
-        const recordEvents = parser.parseLine(trimmed);
-        if (canonicalWorkspaceRoot !== undefined) {
-          const ctxCheck = verifyContextWorkspaceContainment(
-            parser.currentContext,
-            canonicalWorkspaceRoot,
-          );
-          if (!ctxCheck.allowed) {
-            throw new WorkspaceDriftError(ctxCheck.offendingPath);
-          }
-          if (recordEvents.length > 0) {
-            const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-            if (!check.allowed) {
-              throw new WorkspaceDriftError(check.offendingPath);
+    let streamed: ReturnType<typeof streamPinnedJsonlPrefixForHandoff>;
+    try {
+      streamed = streamPinnedJsonlPrefixForHandoff(
+        session.sourceLocation,
+        {
+          pinnedDev: session.pinnedDev,
+          pinnedIno: session.pinnedIno,
+          maxFileBytes: this.maxHistoryBytes,
+          maxLines: this.maxHistoryLines,
+        },
+        (trimmed) => {
+          const recordEvents = parser.parseLine(trimmed);
+          if (canonicalWorkspaceRoot !== undefined) {
+            const ctxCheck = verifyContextWorkspaceContainment(
+              parser.currentContext,
+              canonicalWorkspaceRoot,
+            );
+            if (!ctxCheck.allowed) {
+              throw new WorkspaceDriftError(ctxCheck.offendingPath);
+            }
+            if (recordEvents.length > 0) {
+              const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+              if (!check.allowed) {
+                throw new WorkspaceDriftError(check.offendingPath);
+              }
             }
           }
-        }
-        if (recordEvents.length === 0) return;
-        if (events.length + recordEvents.length > this.maxHistoryEvents) {
-          throw new HistoryLimitError(
-            `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
-          );
-        }
-        events.push(...recordEvents);
-      },
-    );
+          if (recordEvents.length === 0) return;
+          if (events.length + recordEvents.length > this.maxHistoryEvents) {
+            throw new HistoryLimitError(
+              `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+            );
+          }
+          events.push(...recordEvents);
+        },
+      );
+    } catch (err) {
+      if (
+        err instanceof HistoryLimitError &&
+        canonicalWorkspaceRoot !== undefined &&
+        this.maxHistoryBytes >= DEFAULT_MAX_PREFIX_VERIFY_BYTES &&
+        err.message.includes("exceeds maximum size")
+      ) {
+        throw new HistoryLimitError(
+          `Codex transcript exceeds maximum verifiable size (${DEFAULT_MAX_PREFIX_VERIFY_BYTES} bytes); start a new Codex session to share`,
+        );
+      }
+      throw err;
+    }
+    const { handoffOffset, prefixSha256, dev, ino } = streamed;
 
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
@@ -967,17 +984,19 @@ export class CodexCliAdapter implements PublisherAdapter {
           ? (session.startOffset < 0 ? 0 : session.startOffset)
           : undefined;
       try {
-        const { handoffOffset, prefixSha256, fileSize, dev, ino } = streamPinnedJsonlPrefixForHandoff(
-          session.sourceLocation,
-          {
-            pinnedDev: session.pinnedDev,
-            pinnedIno: session.pinnedIno,
-            maxBytes: explicitMaxBytes,
-          },
-          (trimmed) => {
-            parser.parseLine(trimmed);
-          },
-        );
+        const { handoffOffset, prefixSha256, fileSize, dev, ino } =
+          await streamPinnedJsonlPrefixForHandoffAsync(
+            session.sourceLocation,
+            {
+              pinnedDev: session.pinnedDev,
+              pinnedIno: session.pinnedIno,
+              maxBytes: explicitMaxBytes,
+              maxFileBytes: DEFAULT_MAX_PREFIX_VERIFY_BYTES,
+            },
+            (trimmed) => {
+              parser.parseLine(trimmed);
+            },
+          );
         fromNowCutoffOffset = explicitMaxBytes ?? fileSize;
         parser.markPreShareCutoff();
         primedOffset = handoffOffset;
@@ -985,6 +1004,11 @@ export class CodexCliAdapter implements PublisherAdapter {
         primedDev = dev;
         primedIno = ino;
       } catch (err) {
+        if (err instanceof HistoryLimitError) {
+          throw new HistoryLimitError(
+            `Codex transcript exceeds maximum verifiable size (${DEFAULT_MAX_PREFIX_VERIFY_BYTES} bytes); start a new Codex session to share`,
+          );
+        }
         const isDeferredMissing =
           session.pinnedDev === undefined &&
           session.pinnedIno === undefined &&
@@ -1008,14 +1032,16 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
     }
 
+    const expectedPrefixSha256 = primedPrefixSha256 ?? handoff?.prefixSha256;
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: deferredMissing ? "start" : "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev: session.pinnedDev ?? handoff?.dev ?? primedDev,
       pinnedIno: session.pinnedIno ?? handoff?.ino ?? primedIno,
       startOffset: primedOffset ?? handoff?.offset ?? session.startOffset,
-      expectedPrefixSha256: primedPrefixSha256 ?? handoff?.prefixSha256,
+      expectedPrefixSha256,
       verifyPrefixContinuity: true,
+      continuityMode: expectedPrefixSha256 !== undefined ? "full" : "anchor",
     });
     let stopped = false;
     let starting = true;

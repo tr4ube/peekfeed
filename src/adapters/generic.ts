@@ -107,7 +107,6 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    this.historyHandoffs.delete(session);
     const canonicalWorkspaceRoot =
       session.workspaceRoot !== undefined
         ? (() => {
@@ -200,6 +199,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       startOffset: session.startOffset ?? handoff?.offset,
       expectedPrefixSha256: handoff?.prefixSha256,
       verifyPrefixContinuity: true,
+      continuityMode: handoff ? "full" : "anchor",
     });
     let stopped = false;
     let starting = true;
