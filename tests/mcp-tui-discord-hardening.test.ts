@@ -3488,6 +3488,17 @@ describe("PR #28 Astra re-review regression tests", () => {
           };
         }
         if (path.endsWith("/api/stream/events")) {
+          const afterSeq = Number(parsed.searchParams.get("afterSeq") || "0");
+          if (afterSeq >= 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [],
+                nextCursor: afterSeq,
+              }),
+            };
+          }
           return {
             ok: true,
             status: 200,
@@ -3500,6 +3511,7 @@ describe("PR #28 Astra re-review regression tests", () => {
                   kind: "chat",
                   payload: {
                     role: "assistant",
+                    speaker: { name: "Agent", kind: "agent" },
                     text: "Screenshot attached",
                     attachments: [
                       {

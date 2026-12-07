@@ -240,7 +240,8 @@ describe("Web UI Viewer (Guest & Host)", () => {
     expect(guestHtml).toContain("ts - lastSseMessageAt > 20000");
     expect(guestHtml).toContain('es.addEventListener("ping"');
     expect(guestHtml).toContain('buildGuestRuntimeUrl("/api/stream/events", pollParams)');
-    expect(guestHtml).toContain("afterSeq: getMaxSeq(), limit: 200");
+    expect(guestHtml).toContain("const requestedCursor = getMaxSeq();");
+    expect(guestHtml).toContain("afterSeq: requestedCursor, limit: 200");
     expect(guestHtml).toContain(", 1000);");
 
     // Debounced status refresh (~800ms) instead of bursting /api/stream/status on every SSE event
@@ -671,7 +672,7 @@ describe("Web UI Viewer (Guest & Host)", () => {
       seq: 6,
       ts: nowMs + 2500,
       kind: "activity",
-      payload: { toolName: "read_file", summary: "Read src/web/ui.ts", filePath: "src/web/ui.ts" },
+      payload: { toolName: "read_file", summary: "Read src/web/ui.ts", filePath: "src/web/ui.ts", suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     });
     expect(api.getUnreadCount()).toBe(1);
