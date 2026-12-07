@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import {
   appendFileSync,
   existsSync,
@@ -17,8 +18,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, request, type Server } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import { discoverSessions } from "../src/adapters/discover.ts";
 import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
@@ -130,6 +132,12 @@ afterEach(async () => {
 });
 
 async function startV3Launcher(options: Partial<LauncherServerOptions> = {}) {
+  const consentHomeDir = join(root, "home");
+  mkdirSync(consentHomeDir, { recursive: true });
+  const consentConfigDir = options.consentConfigDir ?? join(root, "config", "peekfeed");
+  const consentStore =
+    options.consentStore ??
+    new DirectoryConsentStore({ configDir: consentConfigDir, homeDir: consentHomeDir });
   launcher = new PeekfeedLauncherServer({
     workspaceDir,
     discoverOptions: {
@@ -139,7 +147,7 @@ async function startV3Launcher(options: Partial<LauncherServerOptions> = {}) {
       genericDirs: [],
       includeDefaultAgentDirs: false,
     },
-    consentConfigDir: join(root, "config", "peekfeed"),
+    consentStore,
     controlFilePath: join(root, "runtime", "peekfeed", "launcher.json"),
     renderHtml: renderLauncherPickerHtml,
     tunnelBinaryPath: join(root, "absent-cloudflared"),
@@ -1458,6 +1466,41 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
       expect(lpRes.status).toBe(403);
     } finally {
       await Promise.all([pairedGuestL2.close(), pairedHostL1.close()]);
+    }
+  });
+
+  test("launcher consent store probes stay strictly inside synthetic fixture home without touching process HOME", async () => {
+    const processHome = homedir();
+    const agentDirs = [".claude", ".codex", ".gemini", ".antigravity", ".t3"];
+    const probed: string[] = [];
+    const realLstat = fs.lstatSync;
+    const realRealpathNative = fs.realpathSync.native;
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((path, ...rest) => {
+      probed.push(String(path));
+      return realLstat(path, ...(rest as [fs.StatSyncOptions?]));
+    });
+    const realpathSpy = spyOn(fs.realpathSync, "native").mockImplementation((path, ...rest) => {
+      probed.push(String(path));
+      return realRealpathNative(path, ...(rest as [fs.EncodingOption?]));
+    });
+    try {
+      const started = await startV3Launcher();
+      const client = await bootstrapSession(started);
+      const consentsRes = await fetch(`${started.localUrl}/api/launcher/consents`, {
+        headers: client.getHeaders,
+      });
+      expect(consentsRes.status).toBe(200);
+    } finally {
+      lstatSpy.mockRestore();
+      realpathSpy.mockRestore();
+    }
+
+    const syntheticHome = join(root, "home");
+    for (const name of agentDirs) {
+      expect(probed).toContain(join(syntheticHome, name));
+      if (processHome !== syntheticHome) {
+        expect(probed).not.toContain(join(processHome, name));
+      }
     }
   });
 });

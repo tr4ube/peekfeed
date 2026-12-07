@@ -1874,7 +1874,13 @@ function scanFileTailForBindExecution(
     let totalRead = 0;
     while (totalRead < readLength) {
       const remaining = readLength - totalRead;
-      const bytesRead = fsReadSync(fd, buffer, totalRead, remaining, readStart + totalRead);
+      let bytesRead: number;
+      try {
+        bytesRead = fsReadSync(fd, buffer, totalRead, remaining, readStart + totalRead);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EINTR") continue;
+        return "unreadable";
+      }
       if (bytesRead <= 0 || bytesRead > remaining) return "unreadable";
       totalRead += bytesRead;
     }
@@ -1986,10 +1992,17 @@ export async function findSessionByBindNonce(
 
   if (requestedLimit === 0) return undefined;
 
+  const callerFilter = discoverOptions.sessionFilter;
+  const isEligibleForBind = (session: DiscoveredSession): boolean =>
+    (session.matchesWorkspace ||
+      (allowAnyWorkspace && typeof session.resolvedWorkspaceDir === "string" && session.resolvedWorkspaceDir !== "")) &&
+    (!callerFilter || callerFilter(session));
+
   const { sessions: rawSessions, truncated } = await discoverSessionsWithMeta({
     ...discoverOptions,
-    // Discovery sorts workspace matches first; fetch one extra slot so truncation of eligible
-    // sessions is detected rather than silently dropping candidates beyond the limit.
+    // Apply eligibility before bounded collection so ineligible transcripts never evict eligible candidates,
+    // and fetch one extra slot so truncation of eligible sessions is detected.
+    sessionFilter: isEligibleForBind,
     limit: probeLimit,
   });
 
@@ -2004,10 +2017,7 @@ export async function findSessionByBindNonce(
     discoveryOverflow && (allowAnyWorkspace || Boolean(rawSessions[requestedLimit]?.matchesWorkspace));
 
   const eligible = sessions
-    .filter((session) =>
-      session.matchesWorkspace ||
-      (allowAnyWorkspace && typeof session.resolvedWorkspaceDir === "string" && session.resolvedWorkspaceDir !== ""),
-    )
+    .filter(isEligibleForBind)
     .sort((a, b) => b.updatedAt - a.updatedAt);
 
   const candidates = eligible.slice(0, candidateCap);

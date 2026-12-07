@@ -1941,15 +1941,16 @@ const PICKER_SCRIPT = `
       const bannerEl = document.getElementById("ambiguous-banner-text");
       const ctaBtn = document.getElementById("btn-ambiguous-start");
       const nonceBoxEl = document.getElementById("nonce-box");
+      const nonceBtnEl = document.getElementById("btn-nonce-bind");
       const nonceCmdEl = document.getElementById("nonce-cmd-text");
       const nonceWaitEl = document.getElementById("nonce-wait-badge");
       const nonceStatusEl = document.getElementById("nonce-status-text");
-      const canNonceBind = Boolean(sessionsAmbiguous && ambiguousPins.length >= 2);
+      const canNonceBind = Boolean(sessionsAmbiguous && !sessionsTruncated && ambiguousPins.length >= 2);
 
       if (bannerEl) {
-        bannerEl.textContent = sessionsAmbiguous
-          ? ("⚠ 同じリポジトリで " + matched.length + " 件が直近更新 — 対象を選んでください")
-          : "⚠ セッション探索が上限に達したため自動選択を保留しました — 対象を選んでください";
+        bannerEl.textContent = sessionsTruncated
+          ? "⚠ セッション探索が上限に達したため自動選択を保留しました — 対象を選んでください"
+          : ("⚠ 同じリポジトリで " + matched.length + " 件が直近更新 — 対象を選んでください");
       }
       if (listEl) {
         clearEl(listEl);
@@ -1962,6 +1963,9 @@ const PICKER_SCRIPT = `
       }
       if (nonceBoxEl) {
         nonceBoxEl.classList.toggle("hidden", !canNonceBind);
+      }
+      if (nonceBtnEl) {
+        nonceBtnEl.disabled = !canNonceBind || isBusy;
       }
       if (nonceCmdEl) {
         nonceCmdEl.textContent = activeNonceCommand || "echo pf-bind-...";
@@ -2173,6 +2177,9 @@ const PICKER_SCRIPT = `
       sessionsTruncated = Boolean(data && data.truncated);
       ambiguousPins = Array.isArray(data && data.ambiguousPins) ? data.ambiguousPins : [];
       sessionsLoaded = true;
+      if (!sessionsAmbiguous || sessionsTruncated || ambiguousPins.length < 2) {
+        stopNoncePolling();
+      }
 
       const byKey = new Map();
       const byPin = new Map();
@@ -2658,7 +2665,7 @@ const PICKER_SCRIPT = `
     }
 
     async function startNonceBind() {
-      if (isBusy || authState !== "ready" || !sessionsAmbiguous || ambiguousPins.length < 2) return;
+      if (isBusy || authState !== "ready" || !sessionsAmbiguous || sessionsTruncated || ambiguousPins.length < 2) return;
       stopNoncePolling();
       nonceStatusText = "特定コマンドを発行中...";
       renderAll();

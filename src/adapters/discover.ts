@@ -42,6 +42,8 @@ export interface DiscoverSessionsOptions {
   genericDirs?: string[];
   includeDefaultAgentDirs?: boolean;
   limit?: number;
+  /** Optional predicate applied before bounded result collection so ineligible sessions do not evict eligible ones. */
+  sessionFilter?: (session: DiscoveredSession) => boolean;
 }
 
 export interface DiscoverSessionsResult {
@@ -83,6 +85,12 @@ const EMPTY_CONSENT_SNAPSHOT: DirectoryConsentSnapshot = {
 };
 
 const TRUNCATED_DISCOVERY_RESULTS = new WeakSet<readonly DiscoveredSession[]>();
+const UNREADABLE_IO_ERROR_CODES = new Set(["EIO", "EACCES", "EPERM", "EMFILE", "ENFILE", "EBUSY", "EAGAIN"]);
+
+function isUnreadableCandidateIoError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && UNREADABLE_IO_ERROR_CODES.has(code);
+}
 
 function safeConsentSnapshot(store?: DirectoryConsentStore): DirectoryConsentSnapshot {
   if (!store) return EMPTY_CONSENT_SNAPSHOT;
@@ -189,6 +197,7 @@ class BoundedSessionCollector {
   private readonly matching: DiscoveredSession[] = [];
   private readonly nonMatching: DiscoveredSession[] = [];
   private readonly limit: number;
+  private omitted = false;
 
   constructor(limit: number) {
     this.limit = limit;
@@ -199,7 +208,7 @@ class BoundedSessionCollector {
     return Math.max(0, this.limit - this.matching.length);
   }
 
-  private insertSorted(target: DiscoveredSession[], session: DiscoveredSession, cap: number): void {
+  private insertSorted(target: DiscoveredSession[], session: DiscoveredSession, cap: number): boolean {
     const existingIndex = target.findIndex((item) => item.id === session.id);
     if (existingIndex !== -1) {
       target.splice(existingIndex, 1);
@@ -212,17 +221,25 @@ class BoundedSessionCollector {
       target.splice(idx, 0, session);
       if (target.length > cap) {
         target.length = cap;
+        return true;
       }
+      return false;
     }
+    return true;
   }
 
   add(session: DiscoveredSession): void {
-    if (this.limit <= 0) return;
+    if (this.limit <= 0) {
+      this.omitted = true;
+      return;
+    }
 
     const matchingIdx = this.matching.findIndex((item) => item.id === session.id);
     if (matchingIdx !== -1) {
       if (!session.matchesWorkspace) return;
-      this.insertSorted(this.matching, session, this.limit);
+      if (this.insertSorted(this.matching, session, this.limit)) {
+        this.omitted = true;
+      }
       return;
     }
 
@@ -231,27 +248,42 @@ class BoundedSessionCollector {
       if (nonMatchingIdx !== -1) {
         this.nonMatching.splice(nonMatchingIdx, 1);
       }
-      this.insertSorted(this.matching, session, this.limit);
+      if (this.insertSorted(this.matching, session, this.limit)) {
+        this.omitted = true;
+      }
       const allowedNonMatching = this.maxNonMatching();
       if (this.nonMatching.length > allowedNonMatching) {
         this.nonMatching.length = allowedNonMatching;
+        this.omitted = true;
       }
       return;
     }
 
     const allowedNonMatching = this.maxNonMatching();
-    if (allowedNonMatching <= 0) return;
+    if (allowedNonMatching <= 0) {
+      this.omitted = true;
+      return;
+    }
     if (nonMatchingIdx !== -1) {
-      this.insertSorted(this.nonMatching, session, allowedNonMatching);
+      if (this.insertSorted(this.nonMatching, session, allowedNonMatching)) {
+        this.omitted = true;
+      }
       return;
     }
     if (
       this.nonMatching.length >= allowedNonMatching &&
       session.updatedAt <= this.nonMatching[allowedNonMatching - 1]!.updatedAt
     ) {
+      this.omitted = true;
       return;
     }
-    this.insertSorted(this.nonMatching, session, allowedNonMatching);
+    if (this.insertSorted(this.nonMatching, session, allowedNonMatching)) {
+      this.omitted = true;
+    }
+  }
+
+  wasTruncated(): boolean {
+    return this.omitted;
   }
 
   canStopForMtime(candidateMtimeMs: number): boolean {
@@ -861,20 +893,29 @@ export async function discoverSessionsWithMeta(
   const workspaceCandidates = workspaceGenericPool.toSortedArray();
   const generalCandidates = generalPool.toSortedArray();
   const collector = new BoundedSessionCollector(limit);
+  const sessionFilter = options.sessionFilter;
+  const collect = (session: DiscoveredSession): void => {
+    if (sessionFilter && !sessionFilter(session)) return;
+    collector.add(session);
+  };
   let stoppedWithUnexaminedCandidates = false;
   let metadataBudgetExhausted = false;
+  let metadataReadErrored = false;
 
   // Verify workspace-local generic candidates first (no file-content metadata reads required).
   for (const candidate of workspaceCandidates) {
     if (collector.canStopForMtime(candidate.mtimeMs)) {
-      if (limit < 2) stoppedWithUnexaminedCandidates = true;
+      stoppedWithUnexaminedCandidates = true;
       break;
     }
     try {
-      collector.add(withVerifiedSource(candidate.sourceLocation, (source) => describeSession(
+      collect(withVerifiedSource(candidate.sourceLocation, (source) => describeSession(
         candidate.descriptor, "generic", source, true, realWorkspace,
       )));
-    } catch {
+    } catch (error) {
+      if (isUnreadableCandidateIoError(error)) {
+        metadataReadErrored = true;
+      }
       // Ignore unsafe or disappearing sources.
     }
   }
@@ -883,17 +924,23 @@ export async function discoverSessionsWithMeta(
   let metadataReads = 0;
   for (const candidate of generalCandidates) {
     if (collector.canStopForMtime(candidate.mtimeMs)) {
-      if (limit < 2) stoppedWithUnexaminedCandidates = true;
+      stoppedWithUnexaminedCandidates = true;
       break;
     }
 
     if (candidate.agent === "generic") {
-      if (!collector.canAcceptNonMatchingMtime(candidate.mtimeMs)) continue;
+      if (!sessionFilter && !collector.canAcceptNonMatchingMtime(candidate.mtimeMs)) {
+        stoppedWithUnexaminedCandidates = true;
+        continue;
+      }
       try {
-        collector.add(withVerifiedSource(candidate.sourceLocation, (source) => describeSession(
+        collect(withVerifiedSource(candidate.sourceLocation, (source) => describeSession(
           candidate.descriptor, "generic", source, false, undefined,
         )));
-      } catch {
+      } catch (error) {
+        if (isUnreadableCandidateIoError(error)) {
+          metadataReadErrored = true;
+        }
         // Ignore unsafe or disappearing sources.
       }
       continue;
@@ -911,7 +958,7 @@ export async function discoverSessionsWithMeta(
     metadataReads++;
     try {
       if (candidate.agent === "claude" || candidate.agent === "codex") {
-        collector.add(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
+        collect(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
           const { cwd, branch } = metadataForFile(fd, source.stat.size, candidate.agent as "claude" | "codex");
           const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
           const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
@@ -927,13 +974,16 @@ export async function discoverSessionsWithMeta(
           );
         }));
       } else {
-        collector.add(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
+        collect(withVerifiedSource(candidate.sourceLocation, (source, fd) => {
           const { root: project, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, realWorkspace);
           const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
           return describeSession(candidate.descriptor, "antigravity", source, matchesWorkspace, project);
         }));
       }
-    } catch {
+    } catch (error) {
+      if (isUnreadableCandidateIoError(error)) {
+        metadataReadErrored = true;
+      }
       // Ignore unsafe or unreadable sources.
     }
   }
@@ -945,7 +995,9 @@ export async function discoverSessionsWithMeta(
     workspaceGenericPool.wasTruncated() ||
     generalPool.wasTruncated() ||
     metadataBudgetExhausted ||
-    stoppedWithUnexaminedCandidates;
+    metadataReadErrored ||
+    stoppedWithUnexaminedCandidates ||
+    collector.wasTruncated();
 
   return {
     sessions: collector.results(),

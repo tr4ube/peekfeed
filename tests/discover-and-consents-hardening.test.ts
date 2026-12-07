@@ -10,10 +10,12 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  AmbiguousBindNonceError, findSessionByBindNonce, generateBindNonce, IncompleteBindScanError, waitForBindNonce,
+  AmbiguousBindNonceError, findSessionByBindNonce, generateBindNonce, IncompleteBindScanError,
+  scanCandidatesForBindNonce, waitForBindNonce,
 } from "../src/adapters/bind.ts";
 import {
-  DirectoryConsentStore, parseGetfaclMinimalOnly, parseNsswitchLocalOnly, parsePosixGroupMembers,
+  DirectoryConsentStore, getCurrentProcessNamespaceIdentity, parseGetfaclMinimalOnly,
+  parseNsswitchLocalOnly, parsePosixGroupMembers,
   type ConsentStoreOptions, type DirectoryConsent,
 } from "../src/adapters/consents.ts";
 import {
@@ -786,7 +788,8 @@ describe("discover.ts hardening", () => {
       await launcher.close();
     }
 
-    // Truncated scan with >= 2 visible recent workspace matches DOES set ambiguous: true with >= 2 pins and supports nonce bind.
+    // Truncated scan with >= 2 visible recent workspace matches sets ambiguous: true with >= 2 pins,
+    // suppresses auto-focus, and refuses nonce bind because hidden sessions may also match.
     const twoMatchTruncDir = join(root, "claude-two-match-trunc");
     writeJsonl(
       join(twoMatchTruncDir, "proj", "match-a.jsonl"),
@@ -1760,16 +1763,17 @@ describe("consents.ts hardening", () => {
     expect(existsSync(join(configDir, ".consents.lock"))).toBe(false);
     expect(existsSync(join(configDir, ".consents.lock.reclaim"))).toBe(false);
 
-    // Stale lock recovery: dead PID lock is safely reclaimed.
+    // Stale lock recovery: same-namespace dead PID lock is safely reclaimed.
     const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
     expect(deadChild.status).toBe(0);
     const deadPid = deadChild.pid;
+    const localNs = getCurrentProcessNamespaceIdentity();
     const staleBrain = join(root, "brain-after-dead-lock");
     mkdirSync(staleBrain);
     const lockPath = join(configDir, ".consents.lock");
     writeFileSync(
       lockPath,
-      JSON.stringify({ pid: deadPid, token: "dead-lock-token", createdAt: Date.now() }) + "\n",
+      JSON.stringify({ pid: deadPid, token: "dead-lock-token", createdAt: Date.now(), ...(localNs ?? {}) }) + "\n",
       { mode: 0o600 },
     );
     const recoveredGrant = store.grant("antigravity", staleBrain);
@@ -2265,12 +2269,13 @@ describe("consents.ts hardening", () => {
     const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
     expect(deadChild.status).toBe(0);
     const deadPid = deadChild.pid;
+    const localNs = getCurrentProcessNamespaceIdentity();
 
     const lockPath = join(configDir, ".consents.lock");
     const deadMainToken = "dead-main-lock-token";
     writeFileSync(
       lockPath,
-      JSON.stringify({ pid: deadPid, token: deadMainToken, createdAt: Date.now() - 10_000 }) + "\n",
+      JSON.stringify({ pid: deadPid, token: deadMainToken, createdAt: Date.now() - 10_000, ...(localNs ?? {}) }) + "\n",
       { mode: 0o600 },
     );
     const mainStat = lstatSync(lockPath, { bigint: true });
@@ -2283,7 +2288,7 @@ describe("consents.ts hardening", () => {
     const gen2Path = join(configDir, `.consents.lock.reclaim.${staleKey}.2`);
     writeFileSync(
       gen0Path,
-      JSON.stringify({ pid: deadPid, token: "dead-reclaim-gen0", createdAt: Date.now() - 10_000 }) + "\n",
+      JSON.stringify({ pid: deadPid, token: "dead-reclaim-gen0", createdAt: Date.now() - 10_000, ...(localNs ?? {}) }) + "\n",
       { mode: 0o600 },
     );
     const gen0Stat = lstatSync(gen0Path, { bigint: true });
@@ -2350,7 +2355,7 @@ describe("consents.ts hardening", () => {
     const multiLockPath = join(multiConfigDir, ".consents.lock");
     writeFileSync(
       multiLockPath,
-      JSON.stringify({ pid: deadPid, token: "dead-multi-main", createdAt: Date.now() - 10_000 }) + "\n",
+      JSON.stringify({ pid: deadPid, token: "dead-multi-main", createdAt: Date.now() - 10_000, ...(localNs ?? {}) }) + "\n",
       { mode: 0o600 },
     );
     const multiMainStat = lstatSync(multiLockPath, { bigint: true });
@@ -2360,7 +2365,7 @@ describe("consents.ts hardening", () => {
       .slice(0, 24);
     writeFileSync(
       join(multiConfigDir, `.consents.lock.reclaim.${multiKey}.0`),
-      JSON.stringify({ pid: deadPid, token: "dead-multi-gen0", createdAt: Date.now() - 10_000 }) + "\n",
+      JSON.stringify({ pid: deadPid, token: "dead-multi-gen0", createdAt: Date.now() - 10_000, ...(localNs ?? {}) }) + "\n",
       { mode: 0o600 },
     );
 
@@ -2895,14 +2900,15 @@ describe("consents.ts hardening", () => {
     // Writer 1 completed cleanly and preserved both grantA and grantB with zero lost updates.
     expect(store.list()).toEqual([grantA, grantB]);
 
-    // Contrast: once a holder PID is confirmed dead (ESRCH), a contender cleanly reclaims the lock.
+    // Contrast: once a same-namespace holder PID is confirmed dead (ESRCH), a contender cleanly reclaims the lock.
     const deadHolder = spawnSync(process.execPath, ["-e", "process.exit(0)"], {
       env: isolatedChildEnv(),
     });
     expect(deadHolder.status).toBe(0);
+    const localNs = getCurrentProcessNamespaceIdentity();
     writeFileSync(
       lockPath,
-      JSON.stringify({ pid: deadHolder.pid, token: "dead-holder-token", createdAt: Date.now() }) + "\n",
+      JSON.stringify({ pid: deadHolder.pid, token: "dead-holder-token", createdAt: Date.now(), ...(localNs ?? {}) }) + "\n",
       { mode: 0o600 },
     );
     const grantC = store.grant("antigravity", brainC);
@@ -2968,5 +2974,709 @@ describe("consents.ts hardening", () => {
         expect(realAclStore.list()).toEqual([grant]);
       }
     }
+  });
+
+  test("rejects launcher nonce bind on truncated snapshot with 2 visible recent workspace sessions and a 3rd hidden behind metadata budget, while preserving manual selection", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-three-trunc");
+    const foreignDir = join(root, "repo-three-foreign");
+    const claudeProjectsDir = join(root, "claude-three-trunc");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+    mkdirSync(claudeProjectsDir, { recursive: true });
+
+    const nonce = generateBindNonce();
+    const baseTime = Date.now() - 10_000;
+    const claudeBindExec = (cwd: string) => ({
+      type: "assistant",
+      cwd,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+
+    // 2 visible recent workspace sessions (visible #1 has the nonce, visible #2 does not),
+    // 120 foreign sessions exhausting the default 120-read budget, and a 3rd workspace session
+    // behind the metadata budget that ALSO executed the same nonce.
+    writeJsonl(
+      join(claudeProjectsDir, "proj", "ws-visible-1.jsonl"),
+      baseTime,
+      claudeBindExec(workspaceDir),
+    );
+    writeJsonl(
+      join(claudeProjectsDir, "proj", "ws-visible-2.jsonl"),
+      baseTime - 5_000,
+      { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+    );
+    for (let i = 0; i < 120; i++) {
+      writeJsonl(
+        join(claudeProjectsDir, "proj", `foreign-pad-${String(i).padStart(3, "0")}.jsonl`),
+        baseTime - 10_000 - i * 500,
+        { type: "assistant", cwd: foreignDir, gitBranch: "other" },
+      );
+    }
+    writeJsonl(
+      join(claudeProjectsDir, "proj", "ws-hidden-3.jsonl"),
+      baseTime - 120_000,
+      claudeBindExec(workspaceDir),
+    );
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir,
+        includeDefaultAgentDirs: false,
+      },
+      consentStore: createConsentStore({ configDir: join(root, "launcher-three-cfg", "peekfeed") }),
+      controlFilePath: join(root, "launcher-three-rt", "launcher.json"),
+      renderHtml: () => "",
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+    try {
+      const started = await launcher.start();
+      const exchangeRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(exchangeRes.status).toBe(200);
+      const { sessionBearer } = (await exchangeRes.json()) as { sessionBearer: string };
+
+      const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Sec-Fetch-Site": "same-origin",
+        },
+      });
+      expect(sessionsRes.status).toBe(200);
+      const snapshot = (await sessionsRes.json()) as {
+        snapshotId: string;
+        sessions: Array<{ pin: string; matchesWorkspace: boolean }>;
+        ambiguous: boolean;
+        ambiguousPins: string[];
+        focus: string | null;
+        truncated: boolean;
+      };
+      expect(snapshot.truncated).toBe(true);
+      expect(snapshot.ambiguous).toBe(true);
+      expect(snapshot.ambiguousPins).toHaveLength(2);
+      expect(snapshot.focus).toBeNull();
+
+      // POST /api/launcher/bind MUST reject this truncated generation both without pins and with ambiguousPins.
+      for (const payload of [
+        { snapshotId: snapshot.snapshotId },
+        { snapshotId: snapshot.snapshotId, pins: snapshot.ambiguousPins },
+      ]) {
+        const bindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify(payload),
+        });
+        expect(bindRes.status).toBe(409);
+        const errBody = (await bindRes.json()) as { error?: string; code?: string };
+        expect(errBody.code ?? errBody.error).toBe("discovery_truncated");
+      }
+
+      // Manual selection of a visible pinned session still starts cleanly.
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "22222222-2222-4222-8222-222222222222",
+          target: { kind: "discovered", pin: snapshot.ambiguousPins[0]! },
+          online: false,
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+    } finally {
+      await launcher.close();
+    }
+  });
+
+  test("marks discovery truncated on 31 recent workspace transcripts (default limit 30) and preserves verified foreign bind candidates past 199 unresolved transcripts", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-31-ws");
+    const foreignDir = join(root, "repo-31-foreign");
+    const claude31Dir = join(root, "claude-31");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+    mkdirSync(claude31Dir, { recursive: true });
+
+    const baseTime = Date.now() - 10_000;
+    for (let i = 0; i < 31; i++) {
+      writeJsonl(
+        join(claude31Dir, "proj", `ws-${String(i).padStart(2, "0")}.jsonl`),
+        baseTime - i * 1_000,
+        { type: "assistant", cwd: workspaceDir, gitBranch: "main" },
+      );
+    }
+
+    // Subcase A: 31 workspace transcripts with default limit 30 -> canStopForMtime skips #31 and MUST set truncated: true.
+    const meta31 = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claude31Dir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(meta31.sessions).toHaveLength(30);
+    expect(meta31.truncated).toBe(true);
+
+    const legacy31 = await discoverSessions({
+      workspaceDir,
+      claudeProjectsDir: claude31Dir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(isDiscoveryTruncated(legacy31)).toBe(true);
+    expect(pickBestWorkspaceSession(legacy31)).toBeUndefined();
+    await expect(
+      resolveAutoDetectedShareSession({
+        workspaceDir,
+        claudeProjectsDir: claude31Dir,
+        includeDefaultAgentDirs: false,
+      }),
+    ).rejects.toThrow(/truncated/i);
+
+    // Also verify workspace-local generic transcripts (31 files) set truncated: true.
+    const genericWs = join(root, "repo-31-generic");
+    mkdirSync(join(genericWs, ".git"), { recursive: true });
+    for (let i = 0; i < 31; i++) {
+      writeJsonl(
+        join(genericWs, ".peekfeed", `stream-${String(i).padStart(2, "0")}.jsonl`),
+        baseTime - i * 1_000,
+        { id: `ev-${i}`, ts: baseTime - i * 1_000, kind: "message", role: "assistant", text: "hi" },
+      );
+    }
+    const genericMeta31 = await discoverSessionsWithMeta({
+      workspaceDir: genericWs,
+      includeDefaultAgentDirs: false,
+    });
+    expect(genericMeta31.sessions).toHaveLength(30);
+    expect(genericMeta31.truncated).toBe(true);
+
+    // Subcase B: allowAnyWorkspace: true with 199 newer unresolved transcripts + 2 verified foreign transcripts
+    // (total 201 <= 256 metadata read budget). Both verified sessions contain the nonce.
+    const claude201Dir = join(root, "claude-199-unresolved");
+    const nonce = generateBindNonce();
+    const claudeBindExec = (cwd: string) => ({
+      type: "assistant",
+      cwd,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+    for (let i = 0; i < 199; i++) {
+      writeJsonl(
+        join(claude201Dir, "proj", `unresolved-${String(i).padStart(3, "0")}.jsonl`),
+        baseTime - i * 100,
+        { type: "summary", summary: `Unresolved session ${i}` },
+      );
+    }
+    const verifiedForeign1 = writeJsonl(
+      join(claude201Dir, "proj", "foreign-verified-1.jsonl"),
+      baseTime - 30_000,
+      claudeBindExec(foreignDir),
+    );
+    const verifiedForeign2 = writeJsonl(
+      join(claude201Dir, "proj", "foreign-verified-2.jsonl"),
+      baseTime - 31_000,
+      claudeBindExec(foreignDir),
+    );
+
+    // Unfiltered discoverSessionsWithMeta(limit: 200) drops the 201st session and MUST report truncated: true.
+    const unfiltered200 = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claude201Dir,
+      includeDefaultAgentDirs: false,
+      limit: 200,
+    });
+    expect(unfiltered200.sessions).toHaveLength(200);
+    expect(unfiltered200.truncated).toBe(true);
+
+    // findSessionByBindNonce(allowAnyWorkspace: true) MUST NOT return foreign-verified-1 as a unique match;
+    // with pre-collector eligibility filtering, both verified foreign sessions are inspected -> AmbiguousBindNonceError.
+    await expect(
+      findSessionByBindNonce(nonce, {
+        workspaceDir,
+        claudeProjectsDir: claude201Dir,
+        includeDefaultAgentDirs: false,
+        allowAnyWorkspace: true,
+      }),
+    ).rejects.toBeInstanceOf(AmbiguousBindNonceError);
+
+    // If only the 2nd verified foreign session contains the nonce (1st does not), pre-collector eligibility
+    // ensures it is still found cleanly rather than dropped by the 199 unresolved transcripts.
+    writeJsonl(verifiedForeign1, baseTime - 30_000, { type: "assistant", cwd: foreignDir, gitBranch: "other" });
+    const uniqueForeign = await findSessionByBindNonce(nonce, {
+      workspaceDir,
+      claudeProjectsDir: claude201Dir,
+      includeDefaultAgentDirs: false,
+      allowAnyWorkspace: true,
+    });
+    expect(uniqueForeign?.sourceLocation).toBe(verifiedForeign2);
+  });
+
+  test("refuses unique bind match on candidate read EIO/unexpected EOF and loops to complete short reads within byte budget", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-bind-io");
+    const claudeDir = join(root, "claude-bind-io");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    const nonce = generateBindNonce();
+    const baseTime = Date.now() - 5_000;
+    const claudeBindExec = (cwd: string, pad: string) => ({
+      type: "assistant",
+      cwd,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: pad },
+          { type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } },
+        ],
+      },
+    });
+
+    const sess1 = writeJsonl(
+      join(claudeDir, "proj", "cand-1.jsonl"),
+      baseTime,
+      claudeBindExec(workspaceDir, "a".repeat(250)),
+    );
+    const sess2 = writeJsonl(
+      join(claudeDir, "proj", "cand-2.jsonl"),
+      baseTime - 1_000,
+      claudeBindExec(workspaceDir, "b".repeat(250)),
+    );
+    const stat1 = lstatSync(sess1);
+    const stat2 = lstatSync(sess2);
+    const pinnedCandidates = [
+      { sourceLocation: sess1, agent: "claude" as const, dev: stat1.dev, ino: stat1.ino },
+      { sourceLocation: sess2, agent: "claude" as const, dev: stat2.dev, ino: stat2.ino },
+    ];
+
+    // 1. Transient EIO reading candidate 2: BOTH scanCandidatesForBindNonce and findSessionByBindNonce
+    // MUST throw IncompleteBindScanError instead of falsely returning candidate 1 as unique.
+    const realReadSync = fs.readSync;
+    let injectEio = true;
+    const eioSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (injectEio && typeof position === "number") {
+        try {
+          const st = fs.fstatSync(fd);
+          if (st.ino === stat2.ino && st.dev === stat2.dev) {
+            const err = new Error("Synthetic EIO on candidate 2") as NodeJS.ErrnoException;
+            err.code = "EIO";
+            throw err;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EIO") throw err;
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+    try {
+      expect(() => scanCandidatesForBindNonce(nonce, pinnedCandidates)).toThrow(IncompleteBindScanError);
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+        }),
+      ).rejects.toBeInstanceOf(IncompleteBindScanError);
+
+      // Inject EIO ONLY after discovery (during bind scan) via onCandidatesDiscovered so both candidates are discovered.
+      injectEio = false;
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+          onCandidatesDiscovered: () => {
+            injectEio = true;
+          },
+        }),
+      ).rejects.toBeInstanceOf(IncompleteBindScanError);
+    } finally {
+      eioSpy.mockRestore();
+    }
+
+    // 2. Short reads (32 bytes per readSync call): MUST loop to read the full planned tail window within maxScanBytes.
+    let shortReadCalls = 0;
+    const shortReadSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (typeof position === "number" && typeof length === "number" && length > 32) {
+        shortReadCalls++;
+        return realReadSync(fd, buffer, offset, 32, position);
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+    try {
+      // With both candidates containing the nonce under short reads -> AmbiguousBindNonceError (neither missed!).
+      expect(() => scanCandidatesForBindNonce(nonce, pinnedCandidates)).toThrow(AmbiguousBindNonceError);
+      expect(shortReadCalls).toBeGreaterThan(4);
+
+      // With only candidate 1 containing the nonce -> loops through short reads and finds candidate 1 cleanly.
+      shortReadCalls = 0;
+      const single = scanCandidatesForBindNonce(nonce, [pinnedCandidates[0]!]);
+      expect(single?.sourceLocation).toBe(sess1);
+      expect(shortReadCalls).toBeGreaterThan(2);
+    } finally {
+      shortReadSpy.mockRestore();
+    }
+
+    // 3. Unexpected EOF mid-tail on candidate 2 (after partial short read) MUST NOT count as verified non-match.
+    const seenCand2Fds = new Set<number>();
+    const eofSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (typeof position === "number") {
+        try {
+          const st = fs.fstatSync(fd);
+          if (st.ino === stat2.ino && st.dev === stat2.dev) {
+            if (!seenCand2Fds.has(fd)) {
+              seenCand2Fds.add(fd);
+              return realReadSync(fd, buffer, offset, Math.min(16, length ?? 16), position);
+            }
+            return 0; // Unexpected EOF before full planned window
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+    try {
+      expect(() => scanCandidatesForBindNonce(nonce, pinnedCandidates)).toThrow(IncompleteBindScanError);
+    } finally {
+      eofSpy.mockRestore();
+    }
+
+    // 4. End-to-end launcher GET /api/launcher/bind/:nonce under transient EIO on candidate 2 stays pending
+    // (never falsely reports candidate 1 as matched), then detects 409 ambiguous_bind_nonce once EIO recovers.
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+      },
+      consentStore: createConsentStore({ configDir: join(root, "launcher-bind-eio-cfg", "peekfeed") }),
+      controlFilePath: join(root, "launcher-bind-eio-rt", "launcher.json"),
+      renderHtml: () => "",
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+    try {
+      const started = await launcher.start();
+      const { sessionBearer } = (await (
+        await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        })
+      ).json()) as { sessionBearer: string };
+      const snap = (await (
+        await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        })
+      ).json()) as { snapshotId: string; ambiguousPins: string[] };
+      expect(snap.ambiguousPins).toHaveLength(2);
+
+      const bindCreated = (await (
+        await fetch(`${started.localUrl}/api/launcher/bind`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ snapshotId: snap.snapshotId, pins: snap.ambiguousPins }),
+        })
+      ).json()) as { nonce: string };
+
+      const liveExec = (cwd: string) => ({
+        type: "assistant",
+        cwd,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${bindCreated.nonce}` } }],
+        },
+      });
+      fs.appendFileSync(sess1, JSON.stringify(liveExec(workspaceDir)) + "\n");
+      fs.appendFileSync(sess2, JSON.stringify(liveExec(workspaceDir)) + "\n");
+
+      let failCand2 = true;
+      const pollEioSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        if (failCand2 && typeof position === "number") {
+          try {
+            const st = fs.fstatSync(fd);
+            if (st.ino === stat2.ino && st.dev === stat2.dev) {
+              const err = new Error("Synthetic transient EIO during bind poll") as NodeJS.ErrnoException;
+              err.code = "EIO";
+              throw err;
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EIO") throw err;
+          }
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      });
+      try {
+        const firstPoll = await fetch(`${started.localUrl}/api/launcher/bind/${bindCreated.nonce}`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(firstPoll.status).toBe(200);
+        const firstBody = (await firstPoll.json()) as { status: string; matched: boolean; incompleteScan?: boolean };
+        expect(firstBody).toMatchObject({ status: "pending", matched: false, incompleteScan: true });
+
+        // Once transient EIO clears, next poll reads both candidates and returns 409 ambiguous_bind_nonce.
+        failCand2 = false;
+        const secondPoll = await fetch(`${started.localUrl}/api/launcher/bind/${bindCreated.nonce}`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(secondPoll.status).toBe(409);
+        expect(await secondPoll.json()).toEqual({ error: "ambiguous_bind_nonce" });
+      } finally {
+        pollEioSpy.mockRestore();
+      }
+    } finally {
+      await launcher.close();
+    }
+  });
+
+  test("recovers cleanly after a one-shot verifyHeldLock read error so subsequent grant/revoke in the same process succeeds", () => {
+    const root = fixture();
+    const configDir = join(root, "oneshot-io-recover", "peekfeed");
+    const brainA = join(root, "oneshot-brain-a");
+    const brainB = join(root, "oneshot-brain-b");
+    mkdirSync(brainA);
+    mkdirSync(brainB);
+
+    const store = createConsentStore({ configDir, lockTimeoutMs: 250 });
+    const grantA = store.grant("antigravity", brainA);
+    const lockPath = join(configDir, ".consents.lock");
+
+    // Case 1: One-shot EIO on the first lock-file read during verifyHeldLock (post-link or pre-write).
+    const realReadSync = fs.readSync;
+    let failedOnce = false;
+    const readSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (!failedOnce && existsSync(lockPath)) {
+        try {
+          const lockStat = lstatSync(lockPath, { bigint: true });
+          const fdStat = fs.fstatSync(fd, { bigint: true });
+          if (fdStat.dev === lockStat.dev && fdStat.ino === lockStat.ino) {
+            failedOnce = true;
+            const err = new Error("Synthetic one-shot EIO reading held lock") as NodeJS.ErrnoException;
+            err.code = "EIO";
+            throw err;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EIO") throw err;
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+
+    try {
+      expect(() => store.revoke(grantA.id)).toThrow(/lock ownership lost|directory changed/i);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    expect(failedOnce).toBe(true);
+    // Cleanup independently reverified pinned inode/PID/token after I/O recovered and released the lock!
+    expect(existsSync(lockPath)).toBe(false);
+    // Failed revoke did not mutate consents.json.
+    expect(store.list()).toEqual([grantA]);
+
+    // A second operation in the SAME process succeeds immediately without waiting for process exit.
+    expect(store.revoke(grantA.id)).toEqual(grantA);
+    expect(store.list()).toEqual([]);
+    const grantB = store.grant("antigravity", brainB);
+    expect(store.list()).toEqual([grantB]);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Case 2: One-shot EIO on the 2nd verifyHeldLock call (inside persistUnlocked, after acquireWriteLock succeeded).
+    // Each readBoundedUtf8() does 2 readSync calls (payload + EOF), so the 2nd verifyHeldLock begins at read #3.
+    let lockReadsSeen = 0;
+    let failedInPersist = false;
+    const persistReadSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      if (!failedInPersist && existsSync(lockPath)) {
+        try {
+          const lockStat = lstatSync(lockPath, { bigint: true });
+          const fdStat = fs.fstatSync(fd, { bigint: true });
+          if (fdStat.dev === lockStat.dev && fdStat.ino === lockStat.ino) {
+            lockReadsSeen++;
+            if (lockReadsSeen === 3) {
+              failedInPersist = true;
+              const err = new Error("Synthetic one-shot EIO in persistUnlocked verifyHeldLock") as NodeJS.ErrnoException;
+              err.code = "EIO";
+              throw err;
+            }
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EIO") throw err;
+        }
+      }
+      return realReadSync(fd, buffer, offset, length, position);
+    });
+    try {
+      expect(() => store.revoke(grantB.id)).toThrow(/lock ownership lost/i);
+    } finally {
+      persistReadSpy.mockRestore();
+    }
+
+    expect(failedInPersist).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(store.list()).toEqual([grantB]);
+    // Revocation immediately succeeds in the same process after recovery.
+    expect(store.revoke(grantB.id)).toEqual(grantB);
+    expect(store.list()).toEqual([]);
+  });
+
+  test("scopes PID liveness checks to verified common host and PID namespace so cross-namespace contenders cannot steal a live writer's lock", () => {
+    const root = fixture();
+    const configDir = join(root, "cross-pidns", "peekfeed");
+    const brainA = join(root, "pidns-brain-a");
+    const brainB = join(root, "pidns-brain-b");
+    const brainC = join(root, "pidns-brain-c");
+    mkdirSync(brainA);
+    mkdirSync(brainB);
+    mkdirSync(brainC);
+
+    const nsContainerA = { bootId: "boot-shared-host-1", pidNs: "pid:[4026531001]" };
+    const nsContainerB = { bootId: "boot-shared-host-1", pidNs: "pid:[4026532002]" };
+    const nsOtherHost = { bootId: "boot-other-host-2", pidNs: "pid:[4026531001]" };
+
+    const storeA = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => nsContainerA,
+    });
+    const storeB = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => nsContainerB,
+    });
+    const storeOtherHost = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => nsOtherHost,
+    });
+    const storeUnknownNs = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => undefined,
+    });
+
+    const grantA = storeA.grant("antigravity", brainA);
+    const lockPath = join(configDir, ".consents.lock");
+
+    // 1. Pause Container A right before renameSync; make kill(holderPid, 0) return ESRCH as seen from Container B.
+    // Container B MUST NOT steal Container A's lock despite ESRCH and aged mtime.
+    const realRenameSync = fs.renameSync;
+    const realKill = process.kill;
+    let paused = false;
+    let killSpyCalls = 0;
+
+    const renameSpy = spyOn(fs, "renameSync").mockImplementation((oldPath, newPath) => {
+      if (!paused && String(newPath) === join(configDir, "consents.json")) {
+        paused = true;
+        const agedAt = Date.now() - 60_000;
+        utimesSync(lockPath, agedAt / 1000, agedAt / 1000);
+        const beforeStat = lstatSync(lockPath, { bigint: true });
+        const beforeContent = readFileSync(lockPath, "utf8");
+
+        const killSpy = spyOn(process, "kill").mockImplementation((pid, signal) => {
+          killSpyCalls++;
+          const err = new Error("ESRCH in different PID namespace") as NodeJS.ErrnoException;
+          err.code = "ESRCH";
+          throw err;
+        });
+        try {
+          expect(() => storeB.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
+        } finally {
+          killSpy.mockRestore();
+        }
+
+        // Cross-namespace contender did not call kill() and left Container A's lock completely untouched.
+        expect(killSpyCalls).toBe(0);
+        expect(existsSync(lockPath)).toBe(true);
+        const afterStat = lstatSync(lockPath, { bigint: true });
+        expect(afterStat.dev).toBe(beforeStat.dev);
+        expect(afterStat.ino).toBe(beforeStat.ino);
+        expect(readFileSync(lockPath, "utf8")).toBe(beforeContent);
+      }
+      return realRenameSync(oldPath, newPath);
+    });
+
+    let grantB: DirectoryConsent;
+    try {
+      grantB = storeA.grant("antigravity", brainB);
+    } finally {
+      renameSpy.mockRestore();
+    }
+
+    expect(paused).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(storeA.list()).toEqual([grantA, grantB]);
+    // After Container A finishes and releases its lock, Container B cleanly revokes grantA without losing grantB.
+    expect(storeB.revoke(grantA.id)).toEqual(grantA);
+    expect(storeB.list()).toEqual([grantB]);
+
+    // 2. Dead PID lock from Container A MUST fail closed for:
+    //    - Container B (different pidNs)
+    //    - Other Host (different bootId)
+    //    - Unknown local namespace (getProcessNamespace returns undefined)
+    //    - Legacy lock missing bootId/pidNs
+    const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"], { env: isolatedChildEnv() });
+    expect(deadChild.status).toBe(0);
+    const deadPid = deadChild.pid;
+
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadPid, token: "dead-container-a", createdAt: Date.now() - 60_000, ...nsContainerA }) + "\n",
+      { mode: 0o600 },
+    );
+    expect(() => storeB.grant("antigravity", brainC)).toThrow(/timed out acquiring consent store lock/i);
+    expect(() => storeOtherHost.grant("antigravity", brainC)).toThrow(/timed out acquiring consent store lock/i);
+    expect(() => storeUnknownNs.grant("antigravity", brainC)).toThrow(/timed out acquiring consent store lock/i);
+    expect(existsSync(lockPath)).toBe(true);
+
+    // Same host + same PID namespace DOES reclaim the confirmed-dead lock cleanly.
+    const grantC = storeA.grant("antigravity", brainC);
+    expect(storeA.list()).toEqual([grantB, grantC]);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Legacy lock without namespace metadata also fails closed rather than trusting ESRCH.
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadPid, token: "legacy-no-ns", createdAt: Date.now() - 60_000 }) + "\n",
+      { mode: 0o600 },
+    );
+    expect(() => storeA.revoke(grantC.id)).toThrow(/timed out acquiring consent store lock/i);
+    expect(existsSync(lockPath)).toBe(true);
+    unlinkSync(lockPath);
+    expect(realKill).toBeTypeOf("function");
   });
 });

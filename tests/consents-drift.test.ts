@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
   lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
@@ -34,10 +35,12 @@ function fileChange(filePath: string): RawAgentEvent {
 describe("directory consents", () => {
   test("stores private grants, deduplicates, validates directory identity, and revokes", () => {
     const root = fixture();
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir, { recursive: true });
     const configDir = join(root, "config", "peekfeed");
     const transcripts = join(root, "brain");
     mkdirSync(transcripts);
-    const store = new DirectoryConsentStore({ configDir });
+    const store = new DirectoryConsentStore({ configDir, homeDir });
 
     expect(store.list()).toEqual([]);
     const grant = store.grant("antigravity", transcripts);
@@ -46,7 +49,7 @@ describe("directory consents", () => {
     expect(lstatSync(configDir).mode & 0o777).toBe(0o700);
     expect(lstatSync(join(configDir, "consents.json")).mode & 0o777).toBe(0o600);
     expect(store.grant("antigravity", transcripts)).toEqual(grant);
-    expect(new DirectoryConsentStore({ configDir }).list()).toEqual([grant]);
+    expect(new DirectoryConsentStore({ configDir, homeDir }).list()).toEqual([grant]);
     expect(store.hasValidConsent("antigravity", transcripts)).toBe(true);
 
     renameSync(transcripts, join(root, "old-brain"));
@@ -57,23 +60,25 @@ describe("directory consents", () => {
     expect(store.list()).toEqual([replacement]);
     expect(store.revoke(grant.id)).toBeUndefined();
     expect(store.revoke(replacement.id)).toEqual(replacement);
-    expect(new DirectoryConsentStore({ configDir }).list()).toEqual([]);
+    expect(new DirectoryConsentStore({ configDir, homeDir }).list()).toEqual([]);
     expect(store.hasValidConsent("antigravity", transcripts)).toBe(false);
   });
 
   test("refuses symlinked grant directories, config directories, and consent files", () => {
     const root = fixture();
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir, { recursive: true });
     const target = join(root, "target");
     const link = join(root, "link");
     mkdirSync(target);
     symlinkSync(target, link, "dir");
 
-    expect(() => new DirectoryConsentStore({ configDir: link }).grant("antigravity", target)).toThrow(/symlink/);
-    expect(() => new DirectoryConsentStore({ configDir: join(link, "config") }).list()).toThrow(/symlink/);
+    expect(() => new DirectoryConsentStore({ configDir: link, homeDir }).grant("antigravity", target)).toThrow(/symlink/);
+    expect(() => new DirectoryConsentStore({ configDir: join(link, "config"), homeDir }).list()).toThrow(/symlink/);
 
     const configDir = join(root, "config");
     mkdirSync(configDir, { mode: 0o700 });
-    const store = new DirectoryConsentStore({ configDir });
+    const store = new DirectoryConsentStore({ configDir, homeDir });
     store.grant("antigravity", target);
     expect(() => store.grant("antigravity", link)).toThrow(/symlink/);
     expect(() => store.grant("antigravity", link + "/")).toThrow(/symlink/);
@@ -87,6 +92,46 @@ describe("directory consents", () => {
     expect(() => store.grant("antigravity", target)).toThrow(/symlink/);
     expect(store.hasValidConsent("antigravity", target)).toBe(false);
     expect(lstatSync(storeFile).isSymbolicLink()).toBe(true);
+  });
+
+  test("never probes the process real home directory when a synthetic fixture homeDir is supplied", () => {
+    const root = fixture();
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir, { recursive: true });
+    const configDir = join(root, "config", "peekfeed");
+    const brain = join(root, "brain");
+    mkdirSync(brain);
+
+    const processHome = homedir();
+    const agentDirs = [".claude", ".codex", ".gemini", ".antigravity", ".t3"];
+    const probed: string[] = [];
+    const realLstat = fs.lstatSync;
+    const realRealpathNative = fs.realpathSync.native;
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((path, ...rest) => {
+      probed.push(String(path));
+      return realLstat(path, ...(rest as [fs.StatSyncOptions?]));
+    });
+    const realpathSpy = spyOn(fs.realpathSync, "native").mockImplementation((path, ...rest) => {
+      probed.push(String(path));
+      return realRealpathNative(path, ...(rest as [fs.EncodingOption?]));
+    });
+
+    try {
+      const store = new DirectoryConsentStore({ configDir, homeDir });
+      const grant = store.grant("antigravity", brain);
+      expect(store.list()).toEqual([grant]);
+      expect(store.revoke(grant.id)).toEqual(grant);
+    } finally {
+      lstatSpy.mockRestore();
+      realpathSpy.mockRestore();
+    }
+
+    for (const name of agentDirs) {
+      expect(probed).toContain(join(homeDir, name));
+      if (processHome !== homeDir) {
+        expect(probed).not.toContain(join(processHome, name));
+      }
+    }
   });
 });
 
@@ -154,7 +199,9 @@ describe("Antigravity discovery", () => {
     writeFileSync(join(brain, "conflict-across-lines.jsonl"), planner({ Cwd: foreign }) + planner({ Path: file }));
 
     const consentRoot = fixture();
-    const consentStore = new DirectoryConsentStore({ configDir: join(consentRoot, "config") });
+    const consentHome = join(consentRoot, "home");
+    mkdirSync(consentHome, { recursive: true });
+    const consentStore = new DirectoryConsentStore({ configDir: join(consentRoot, "config"), homeDir: consentHome });
     const options = { workspaceDir, consentStore, includeDefaultAgentDirs: false };
     expect(await discoverSessions({ ...options, antigravityBrainDir: brain })).toEqual([]);
     const grant = consentStore.grant("antigravity", brain);
@@ -188,7 +235,9 @@ describe("Antigravity discovery", () => {
     mkdirSync(brain);
     symlinkSync(foreign, join(workspaceDir, "escape"), "dir");
     const consentRoot = fixture();
-    const consentStore = new DirectoryConsentStore({ configDir: join(consentRoot, "config") });
+    const consentHome = join(consentRoot, "home");
+    mkdirSync(consentHome, { recursive: true });
+    const consentStore = new DirectoryConsentStore({ configDir: join(consentRoot, "config"), homeDir: consentHome });
     consentStore.grant("antigravity", brain);
 
     const records = {

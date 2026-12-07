@@ -28,6 +28,13 @@ export type ConsentStatId = number | string;
 export type GroupMemberLookup = (gid: bigint) => Iterable<bigint> | null | undefined;
 export type ExtendedAclChecker = (dirPath: string) => boolean;
 
+export interface ProcessNamespaceIdentity {
+  bootId: string;
+  pidNs: string;
+}
+
+export type ProcessNamespaceProvider = () => ProcessNamespaceIdentity | undefined;
+
 export interface DirectoryConsent {
   id: string;
   agent: "antigravity";
@@ -48,6 +55,7 @@ export interface ConsentStoreOptions {
   lockTimeoutMs?: number;
   lookupGroupMembers?: GroupMemberLookup;
   checkNoExtendedAcl?: ExtendedAclChecker;
+  getProcessNamespace?: ProcessNamespaceProvider;
 }
 
 class BoundedReadSizeError extends Error {
@@ -61,6 +69,8 @@ interface LockMetadata {
   pid: number;
   token: string;
   createdAt: number;
+  bootId?: string;
+  pidNs?: string;
 }
 
 interface AcquiredLock {
@@ -68,6 +78,8 @@ interface AcquiredLock {
   lockStat: BigIntStats;
   pid: number;
   token: string;
+  bootId?: string;
+  pidNs?: string;
   fd?: number;
   ownershipLost: boolean;
 }
@@ -359,6 +371,76 @@ function sleepSync(ms: number): void {
   if (ms > 0) {
     Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
   }
+}
+
+let cachedProcessNamespace: ProcessNamespaceIdentity | undefined;
+
+function normalizeProcessNamespace(
+  ns: ProcessNamespaceIdentity | undefined,
+): ProcessNamespaceIdentity | undefined {
+  if (!ns || typeof ns !== "object") return undefined;
+  const bootId = typeof ns.bootId === "string" ? ns.bootId.trim() : "";
+  const pidNs = typeof ns.pidNs === "string" ? ns.pidNs.trim() : "";
+  if (!bootId || !pidNs) return undefined;
+  return { bootId, pidNs };
+}
+
+export function getCurrentProcessNamespaceIdentity(): ProcessNamespaceIdentity | undefined {
+  if (cachedProcessNamespace) return cachedProcessNamespace;
+  if (process.platform === "linux") {
+    let fd: number | undefined;
+    try {
+      fd = openSync("/proc/sys/kernel/random/boot_id", constants.O_RDONLY);
+      const bootId = readBoundedUtf8(fd, 256).trim();
+      closeSync(fd);
+      fd = undefined;
+      const pidNs = readlinkSync("/proc/self/ns/pid").trim();
+      const normalized = normalizeProcessNamespace({ bootId, pidNs });
+      if (normalized) {
+        cachedProcessNamespace = normalized;
+      }
+      return normalized;
+    } catch {
+      closeQuietly(fd);
+      return undefined;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const result = spawnSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
+        encoding: "utf8",
+        timeout: 2_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (result.error || result.status !== 0 || typeof result.stdout !== "string") {
+        return undefined;
+      }
+      const normalized = normalizeProcessNamespace({
+        bootId: result.stdout.trim(),
+        pidNs: "darwin-host",
+      });
+      if (normalized) {
+        cachedProcessNamespace = normalized;
+      }
+      return normalized;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function isSameProcessNamespace(
+  localNs: ProcessNamespaceIdentity | undefined,
+  meta: LockMetadata,
+): boolean {
+  return Boolean(
+    localNs &&
+    localNs.bootId.length > 0 &&
+    localNs.pidNs.length > 0 &&
+    meta.bootId === localNs.bootId &&
+    meta.pidNs === localNs.pidNs,
+  );
 }
 
 function isProcessConfirmedDead(pid: number): boolean {
@@ -682,7 +764,23 @@ function parseLockMetadata(raw: string): LockMetadata | undefined {
       typeof parsed.createdAt === "number" &&
       Number.isFinite(parsed.createdAt)
     ) {
-      return { pid: parsed.pid, token: parsed.token, createdAt: parsed.createdAt };
+      let bootId: string | undefined;
+      let pidNs: string | undefined;
+      if (parsed.bootId !== undefined) {
+        if (typeof parsed.bootId !== "string" || parsed.bootId.trim().length === 0) return undefined;
+        bootId = parsed.bootId.trim();
+      }
+      if (parsed.pidNs !== undefined) {
+        if (typeof parsed.pidNs !== "string" || parsed.pidNs.trim().length === 0) return undefined;
+        pidNs = parsed.pidNs.trim();
+      }
+      return {
+        pid: parsed.pid,
+        token: parsed.token,
+        createdAt: parsed.createdAt,
+        ...(bootId !== undefined ? { bootId } : {}),
+        ...(pidNs !== undefined ? { pidNs } : {}),
+      };
     }
   } catch {
     // Incomplete or corrupted lock file.
@@ -714,7 +812,9 @@ function sameStaleLockIdentity(expected: LockInspection, current: LockInspection
     return (
       current.meta !== undefined &&
       current.meta.pid === expected.meta.pid &&
-      current.meta.token === expected.meta.token
+      current.meta.token === expected.meta.token &&
+      current.meta.bootId === expected.meta.bootId &&
+      current.meta.pidNs === expected.meta.pidNs
     );
   }
   return current.meta === undefined;
@@ -727,6 +827,7 @@ function safeUnlinkVerifiedStaleTombstone(
   expected: LockInspection,
   corruptGraceMs: number,
   uid: bigint | undefined,
+  localNs: ProcessNamespaceIdentity | undefined,
   lookupGroupMembers: GroupMemberLookup,
   checkNoExtendedAcl: ExtendedAclChecker,
 ): void {
@@ -734,7 +835,7 @@ function safeUnlinkVerifiedStaleTombstone(
   try {
     const currentDir = checkedConfigDir(configDir, false, lookupGroupMembers, checkNoExtendedAcl);
     if (!currentDir || !sameIdentity(currentDir, expectedConfig)) return;
-    const recheck = inspectLockFile(tombstonePath, corruptGraceMs, uid);
+    const recheck = inspectLockFile(tombstonePath, corruptGraceMs, uid, localNs);
     if (recheck.status !== "stale" || !sameStaleLockIdentity(expected, recheck)) return;
     unlinkSync(tombstonePath);
   } catch {
@@ -746,6 +847,7 @@ function inspectLockFile(
   lockPath: string,
   corruptGraceMs: number,
   uid: bigint | undefined,
+  localNs: ProcessNamespaceIdentity | undefined,
 ): LockInspection {
   let stat: BigIntStats | undefined;
   try {
@@ -809,9 +911,18 @@ function inspectLockFile(
     if (!oversized) {
       const meta = parseLockMetadata(raw);
       if (meta) {
-        // Never reclaim a lock while its owner PID is still alive (or cannot be confirmed dead with ESRCH).
+        // Scope PID liveness checks strictly to a verified common host boot and PID namespace.
+        // If common namespace cannot be proven (e.g. separate container PID namespace, different host,
+        // or missing namespace metadata), fail closed and never steal the lock via ESRCH.
+        if (isSameProcessNamespace(localNs, meta)) {
+          return {
+            status: isProcessConfirmedDead(meta.pid) ? "stale" : "live",
+            stat: opened,
+            meta,
+          };
+        }
         return {
-          status: isProcessConfirmedDead(meta.pid) ? "stale" : "live",
+          status: "live",
           stat: opened,
           meta,
         };
@@ -940,6 +1051,7 @@ export class DirectoryConsentStore {
   private readonly lockTimeoutMs: number;
   private readonly lookupGroupMembers: GroupMemberLookup;
   private readonly checkNoExtendedAcl: ExtendedAclChecker;
+  private readonly getProcessNamespace: ProcessNamespaceProvider;
   private lastReadMeta: ConsentStoreReadMeta | undefined;
 
   constructor(options: ConsentStoreOptions = {}) {
@@ -964,6 +1076,7 @@ export class DirectoryConsentStore {
         : LOCK_TIMEOUT_MS;
     this.lookupGroupMembers = options.lookupGroupMembers ?? lookupPosixGroupMembers;
     this.checkNoExtendedAcl = options.checkNoExtendedAcl ?? checkPosixNoExtendedAcl;
+    this.getProcessNamespace = options.getProcessNamespace ?? getCurrentProcessNamespaceIdentity;
     this.assertSafeConfigLocation();
   }
 
@@ -1139,14 +1252,24 @@ export class DirectoryConsentStore {
     return this.snapshot();
   }
 
+  private currentNamespace(): ProcessNamespaceIdentity | undefined {
+    try {
+      return normalizeProcessNamespace(this.getProcessNamespace());
+    } catch {
+      return undefined;
+    }
+  }
+
   private stagePopulatedLockFile(
     configStat: BigIntStats,
     uid: bigint | undefined,
   ): StagedLockFile {
+    const ns = this.currentNamespace();
     const meta: LockMetadata = {
       pid: process.pid,
       token: randomUUID(),
       createdAt: Date.now(),
+      ...(ns ? { bootId: ns.bootId, pidNs: ns.pidNs } : {}),
     };
     const stagingPath = join(this.configDir, `.consents-lock-${process.pid}-${randomUUID()}.tmp`);
     const fd = openSync(
@@ -1246,7 +1369,13 @@ export class DirectoryConsentStore {
         this.failLockOwnership(lock);
       }
       const meta = parseLockMetadata(raw);
-      if (!meta || meta.pid !== lock.pid || meta.token !== lock.token) {
+      if (
+        !meta ||
+        meta.pid !== lock.pid ||
+        meta.token !== lock.token ||
+        meta.bootId !== lock.bootId ||
+        meta.pidNs !== lock.pidNs
+      ) {
         this.failLockOwnership(lock);
       }
     } finally {
@@ -1257,13 +1386,23 @@ export class DirectoryConsentStore {
   private releaseLock(lock: AcquiredLock, lockPath: string = this.lockPath): void {
     const uid = currentUid();
     try {
-      if (lock.ownershipLost) return;
+      // Independently reverify configDir, pinned inode, mode, uid, PID, token, and namespace
+      // even if an earlier verifyHeldLock aborted on a transient read error.
+      this.assertSafeConfigLocation();
       const currentDir = checkedConfigDir(this.configDir, false, this.lookupGroupMembers, this.checkNoExtendedAcl);
-      if (!currentDir || !sameIdentity(currentDir, lock.configStat)) return;
+      if (!currentDir || !sameIdentity(currentDir, lock.configStat) || (currentDir.mode & 0o777n) !== 0o700n) {
+        return;
+      }
 
       if (lock.fd !== undefined) {
         const pinned = fstatSync(lock.fd, { bigint: true });
-        if (!pinned.isFile() || !sameIdentity(pinned, lock.lockStat) || pinned.nlink === 0n) {
+        if (
+          !pinned.isFile() ||
+          !sameIdentity(pinned, lock.lockStat) ||
+          pinned.nlink === 0n ||
+          (pinned.mode & 0o777n) !== 0o600n ||
+          (uid !== undefined && pinned.uid !== uid)
+        ) {
           return;
         }
       }
@@ -1273,6 +1412,7 @@ export class DirectoryConsentStore {
         !currentFile ||
         !currentFile.isFile() ||
         !sameIdentity(currentFile, lock.lockStat) ||
+        (currentFile.mode & 0o777n) !== 0o600n ||
         (uid !== undefined && currentFile.uid !== uid)
       ) {
         return;
@@ -1285,13 +1425,20 @@ export class DirectoryConsentStore {
           !opened.isFile() ||
           !sameIdentity(opened, lock.lockStat) ||
           opened.nlink === 0n ||
+          (opened.mode & 0o777n) !== 0o600n ||
           (uid !== undefined && opened.uid !== uid)
         ) {
           return;
         }
         const raw = readBoundedUtf8(readFd, MAX_LOCK_FILE_BYTES);
         const meta = parseLockMetadata(raw);
-        if (!meta || meta.pid !== lock.pid || meta.token !== lock.token) {
+        if (
+          !meta ||
+          meta.pid !== lock.pid ||
+          meta.token !== lock.token ||
+          meta.bootId !== lock.bootId ||
+          meta.pidNs !== lock.pidNs
+        ) {
           return;
         }
       } finally {
@@ -1315,13 +1462,14 @@ export class DirectoryConsentStore {
 
   private tryReclaimStaleLock(configStat: BigIntStats): boolean {
     const uid = currentUid();
+    const localNs = this.currentNamespace();
     this.assertSafeConfigLocation();
     const currentConfig = checkedConfigDir(this.configDir, false, this.lookupGroupMembers, this.checkNoExtendedAcl);
     if (!currentConfig || !sameIdentity(currentConfig, configStat) || (currentConfig.mode & 0o777n) !== 0o700n) {
       throw new Error("Consent config directory changed while acquiring lock");
     }
 
-    const inspection = inspectLockFile(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid);
+    const inspection = inspectLockFile(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid, localNs);
     if (inspection.status === "missing") return true; // Disappeared between EEXIST and inspect; retry immediately.
     if (inspection.status !== "stale" || !inspection.stat) return false;
 
@@ -1354,6 +1502,8 @@ export class DirectoryConsentStore {
             lockStat: staged.stagingStat,
             pid: staged.meta.pid,
             token: staged.meta.token,
+            bootId: staged.meta.bootId,
+            pidNs: staged.meta.pidNs,
             fd: staged.fd,
             ownershipLost: false,
           };
@@ -1364,7 +1514,7 @@ export class DirectoryConsentStore {
           }
           // NEVER unlink a dead generation-g reclaim lock in place; leave it as a tombstone
           // and atomically compete via linkSync for generation g + 1.
-          const reclaimCheck = inspectLockFile(candidatePath, LOCK_CORRUPT_GRACE_MS, uid);
+          const reclaimCheck = inspectLockFile(candidatePath, LOCK_CORRUPT_GRACE_MS, uid, localNs);
           if (reclaimCheck.status === "missing") {
             const mainCheck = lstatSync(this.lockPath, { bigint: true, throwIfNoEntry: false });
             return !mainCheck;
@@ -1413,7 +1563,7 @@ export class DirectoryConsentStore {
         supersededByNextGen = true;
         return false;
       }
-      const recheck = inspectLockFile(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid);
+      const recheck = inspectLockFile(this.lockPath, LOCK_CORRUPT_GRACE_MS, uid, localNs);
       if (recheck.status === "missing") {
         targetLockGone = true;
         return true;
@@ -1450,6 +1600,7 @@ export class DirectoryConsentStore {
             tombstone.inspection,
             LOCK_CORRUPT_GRACE_MS,
             uid,
+            localNs,
             this.lookupGroupMembers,
             this.checkNoExtendedAcl,
           );
@@ -1525,6 +1676,8 @@ export class DirectoryConsentStore {
           lockStat: staged.stagingStat,
           pid: staged.meta.pid,
           token: staged.meta.token,
+          bootId: staged.meta.bootId,
+          pidNs: staged.meta.pidNs,
           fd: staged.fd,
           ownershipLost: false,
         };

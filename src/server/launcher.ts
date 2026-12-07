@@ -6,9 +6,9 @@ import { fileURLToPath } from "node:url";
 import { AntigravitySessionParser } from "../adapters/antigravity.ts";
 import {
   AmbiguousBindNonceError,
-  IncompleteBindScanError,
   formatBindCommand,
   generateBindNonce,
+  IncompleteBindScanError,
   scanCandidatesForBindNonce,
 } from "../adapters/bind.ts";
 import { ClaudeSessionParser } from "../adapters/claude.ts";
@@ -167,6 +167,7 @@ interface SnapshotGeneration {
   createdAt: number;
   entries: Map<string, PinnedCandidate>;
   ambiguousPins: string[];
+  truncated: boolean;
 }
 
 interface StoredPreview {
@@ -879,6 +880,7 @@ export class PeekfeedLauncherServer {
     if (reuseLatest) {
       latest.entries = entries;
       latest.ambiguousPins = ambiguousPins;
+      latest.truncated = analyzed.truncated;
     } else {
       this.snapshotGenerations.push({
         snapshotId,
@@ -886,6 +888,7 @@ export class PeekfeedLauncherServer {
         createdAt: now,
         entries,
         ambiguousPins,
+        truncated: analyzed.truncated,
       });
       if (this.snapshotGenerations.length > MAX_PIN_GENERATIONS) {
         this.snapshotGenerations = this.snapshotGenerations.slice(-MAX_PIN_GENERATIONS);
@@ -1961,6 +1964,9 @@ export class PeekfeedLauncherServer {
         if (!generation) {
           throw new HttpError(409, "stale_selection", "stale_selection");
         }
+        if (generation.truncated) {
+          throw new HttpError(409, "discovery_truncated", "discovery_truncated");
+        }
         if (generation.ambiguousPins.length < 2) {
           throw new HttpError(409, "not_ambiguous", "not_ambiguous");
         }
@@ -2043,8 +2049,7 @@ export class PeekfeedLauncherServer {
             return;
           }
           if (err instanceof IncompleteBindScanError) {
-            this.activeBinds.delete(nonce);
-            sendJson(res, 409, { error: "incomplete_bind_scan" });
+            sendJson(res, 200, { status: "pending", matched: false, incompleteScan: true });
             return;
           }
           throw err;
