@@ -2554,21 +2554,31 @@ describe("consents.ts hardening", () => {
 
     const nonce = generateBindNonce();
     const baseTime = Date.now() - 10_000;
-    const claudeBindExec = (cwd: string) => ({
-      type: "assistant",
-      cwd,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+    const claudeBindExec = (cwd: string) => [
+      {
+        type: "assistant",
+        cwd,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "bind-trunc-1", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
       },
-    });
+      {
+        type: "user",
+        cwd,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-trunc-1", content: `${nonce}\n` }],
+        },
+      },
+    ];
 
     // Two workspace sessions both executed the bind nonce, with 256 foreign sessions ranked between them.
     const newestMatch = writeJsonl(
       join(claudeProjectsDir, "proj", "ws-newest.jsonl"),
       baseTime,
-      claudeBindExec(workspaceDir),
+      ...claudeBindExec(workspaceDir),
     );
     for (let i = 0; i < 256; i++) {
       writeJsonl(
@@ -2580,7 +2590,7 @@ describe("consents.ts hardening", () => {
     writeJsonl(
       join(claudeProjectsDir, "proj", "ws-oldest.jsonl"),
       baseTime - 300_000,
-      claudeBindExec(workspaceDir),
+      ...claudeBindExec(workspaceDir),
     );
 
     const meta = await discoverSessionsWithMeta({
@@ -2616,8 +2626,8 @@ describe("consents.ts hardening", () => {
 
     // Also fail closed when maxCandidates clips eligible workspace candidates (even without discovery budget truncation).
     const smallClaudeDir = join(root, "claude-bind-cap");
-    writeJsonl(join(smallClaudeDir, "proj", "ws-a.jsonl"), baseTime, claudeBindExec(workspaceDir));
-    writeJsonl(join(smallClaudeDir, "proj", "ws-b.jsonl"), baseTime - 1_000, claudeBindExec(workspaceDir));
+    writeJsonl(join(smallClaudeDir, "proj", "ws-a.jsonl"), baseTime, ...claudeBindExec(workspaceDir));
+    writeJsonl(join(smallClaudeDir, "proj", "ws-b.jsonl"), baseTime - 1_000, ...claudeBindExec(workspaceDir));
     await expect(
       findSessionByBindNonce(nonce, {
         workspaceDir,
@@ -2638,7 +2648,11 @@ describe("consents.ts hardening", () => {
 
     // Positive control: untruncated scan with a single unique match still binds cleanly.
     const uniqueClaudeDir = join(root, "claude-bind-unique");
-    const uniquePath = writeJsonl(join(uniqueClaudeDir, "proj", "ws-only.jsonl"), baseTime, claudeBindExec(workspaceDir));
+    const uniquePath = writeJsonl(
+      join(uniqueClaudeDir, "proj", "ws-only.jsonl"),
+      baseTime,
+      ...claudeBindExec(workspaceDir),
+    );
     writeJsonl(join(uniqueClaudeDir, "proj", "foreign-only.jsonl"), baseTime - 1_000, {
       type: "assistant",
       cwd: foreignDir,
@@ -2987,15 +3001,25 @@ describe("consents.ts hardening", () => {
 
     const nonce = generateBindNonce();
     const baseTime = Date.now() - 10_000;
-    const claudeBindExec = (cwd: string) => ({
-      type: "assistant",
-      cwd,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+    const claudeBindExec = (cwd: string) => [
+      {
+        type: "assistant",
+        cwd,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "bind-ambig-1", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
       },
-    });
+      {
+        type: "user",
+        cwd,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-ambig-1", content: `${nonce}\n` }],
+        },
+      },
+    ];
 
     // 2 visible recent workspace sessions (visible #1 has the nonce, visible #2 does not),
     // 120 foreign sessions exhausting the default 120-read budget, and a 3rd workspace session
@@ -3003,7 +3027,7 @@ describe("consents.ts hardening", () => {
     writeJsonl(
       join(claudeProjectsDir, "proj", "ws-visible-1.jsonl"),
       baseTime,
-      claudeBindExec(workspaceDir),
+      ...claudeBindExec(workspaceDir),
     );
     writeJsonl(
       join(claudeProjectsDir, "proj", "ws-visible-2.jsonl"),
@@ -3020,7 +3044,7 @@ describe("consents.ts hardening", () => {
     writeJsonl(
       join(claudeProjectsDir, "proj", "ws-hidden-3.jsonl"),
       baseTime - 120_000,
-      claudeBindExec(workspaceDir),
+      ...claudeBindExec(workspaceDir),
     );
 
     const launcher = new PeekfeedLauncherServer({
@@ -3174,15 +3198,25 @@ describe("consents.ts hardening", () => {
     // (total 201 <= 256 metadata read budget). Both verified sessions contain the nonce.
     const claude201Dir = join(root, "claude-199-unresolved");
     const nonce = generateBindNonce();
-    const claudeBindExec = (cwd: string) => ({
-      type: "assistant",
-      cwd,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+    const claudeBindExec = (cwd: string) => [
+      {
+        type: "assistant",
+        cwd,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "bind-201-1", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
       },
-    });
+      {
+        type: "user",
+        cwd,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-201-1", content: `${nonce}\n` }],
+        },
+      },
+    ];
     for (let i = 0; i < 199; i++) {
       writeJsonl(
         join(claude201Dir, "proj", `unresolved-${String(i).padStart(3, "0")}.jsonl`),
@@ -3193,12 +3227,12 @@ describe("consents.ts hardening", () => {
     const verifiedForeign1 = writeJsonl(
       join(claude201Dir, "proj", "foreign-verified-1.jsonl"),
       baseTime - 30_000,
-      claudeBindExec(foreignDir),
+      ...claudeBindExec(foreignDir),
     );
     const verifiedForeign2 = writeJsonl(
       join(claude201Dir, "proj", "foreign-verified-2.jsonl"),
       baseTime - 31_000,
-      claudeBindExec(foreignDir),
+      ...claudeBindExec(foreignDir),
     );
 
     // Unfiltered discoverSessionsWithMeta(limit: 200) drops the 201st session and MUST report truncated: true.
@@ -3243,28 +3277,38 @@ describe("consents.ts hardening", () => {
 
     const nonce = generateBindNonce();
     const baseTime = Date.now() - 5_000;
-    const claudeBindExec = (cwd: string, pad: string) => ({
-      type: "assistant",
-      cwd,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [
-          { type: "text", text: pad },
-          { type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } },
-        ],
+    const claudeBindExec = (cwd: string, pad: string) => [
+      {
+        type: "assistant",
+        cwd,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: pad },
+            { type: "tool_use", id: "bind-io-1", name: "Bash", input: { command: `echo ${nonce}` } },
+          ],
+        },
       },
-    });
+      {
+        type: "user",
+        cwd,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-io-1", content: `${nonce}\n` }],
+        },
+      },
+    ];
 
     const sess1 = writeJsonl(
       join(claudeDir, "proj", "cand-1.jsonl"),
       baseTime,
-      claudeBindExec(workspaceDir, "a".repeat(250)),
+      ...claudeBindExec(workspaceDir, "a".repeat(250)),
     );
     const sess2 = writeJsonl(
       join(claudeDir, "proj", "cand-2.jsonl"),
       baseTime - 1_000,
-      claudeBindExec(workspaceDir, "b".repeat(250)),
+      ...claudeBindExec(workspaceDir, "b".repeat(250)),
     );
     const stat1 = lstatSync(sess1);
     const stat2 = lstatSync(sess2);
@@ -3413,17 +3457,30 @@ describe("consents.ts hardening", () => {
         })
       ).json()) as { nonce: string };
 
-      const liveExec = (cwd: string) => ({
-        type: "assistant",
-        cwd,
-        gitBranch: "main",
-        message: {
-          role: "assistant",
-          content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${bindCreated.nonce}` } }],
-        },
-      });
-      fs.appendFileSync(sess1, JSON.stringify(liveExec(workspaceDir)) + "\n");
-      fs.appendFileSync(sess2, JSON.stringify(liveExec(workspaceDir)) + "\n");
+      const liveExec = (cwd: string) =>
+        [
+          {
+            type: "assistant",
+            cwd,
+            gitBranch: "main",
+            message: {
+              role: "assistant",
+              content: [{ type: "tool_use", id: "live-bind-1", name: "Bash", input: { command: `echo ${bindCreated.nonce}` } }],
+            },
+          },
+          {
+            type: "user",
+            cwd,
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "live-bind-1", content: `${bindCreated.nonce}\n` }],
+            },
+          },
+        ]
+          .map((record) => JSON.stringify(record) + "\n")
+          .join("");
+      fs.appendFileSync(sess1, liveExec(workspaceDir));
+      fs.appendFileSync(sess2, liveExec(workspaceDir));
 
       let failCand2 = true;
       const pollEioSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
@@ -3813,24 +3870,48 @@ describe("consents.ts hardening", () => {
     const nonce = generateBindNonce();
     // Two Claude candidates: cand1 references workspaceDir directly; cand2 references subWorkspace (eligible!).
     // Both execute the bind nonce; cand3 references a deleted path (ENOENT) which must NOT truncate discovery.
-    const cand1 = writeJsonl(join(claudeDir, "proj", "cand1.jsonl"), now, {
-      type: "assistant",
-      cwd: workspaceDir,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+    const cand1 = writeJsonl(
+      join(claudeDir, "proj", "cand1.jsonl"),
+      now,
+      {
+        type: "assistant",
+        cwd: workspaceDir,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "bind-eio-1", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
       },
-    });
-    const cand2 = writeJsonl(join(claudeDir, "proj", "cand2.jsonl"), now - 1000, {
-      type: "assistant",
-      cwd: subWorkspace,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      {
+        type: "user",
+        cwd: workspaceDir,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-eio-1", content: `${nonce}\n` }],
+        },
       },
-    });
+    );
+    const cand2 = writeJsonl(
+      join(claudeDir, "proj", "cand2.jsonl"),
+      now - 1000,
+      {
+        type: "assistant",
+        cwd: subWorkspace,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "bind-eio-2", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
+      },
+      {
+        type: "user",
+        cwd: subWorkspace,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-eio-2", content: `${nonce}\n` }],
+        },
+      },
+    );
     writeJsonl(join(claudeDir, "proj", "deleted-cwd.jsonl"), now - 2000, {
       type: "assistant",
       cwd: deletedWorkspace,
@@ -4299,15 +4380,27 @@ describe("consents.ts hardening", () => {
 
     const now = Date.now();
     const nonce = generateBindNonce();
-    const claudeFile = writeJsonl(join(claudeDir, "proj", "claude-only.jsonl"), now, {
-      type: "assistant",
-      cwd: workspaceDir,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+    const claudeFile = writeJsonl(
+      join(claudeDir, "proj", "claude-only.jsonl"),
+      now,
+      {
+        type: "assistant",
+        cwd: workspaceDir,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "bind-codex-1", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
       },
-    });
+      {
+        type: "user",
+        cwd: workspaceDir,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-codex-1", content: `${nonce}\n` }],
+        },
+      },
+    );
     writeJsonl(join(codexDir, "2026", "01", "01", "codex-hidden.jsonl"), now - 500, {
       type: "session_meta",
       payload: { cwd: workspaceDir, git: { branch: "main" } },
@@ -4386,7 +4479,15 @@ describe("consents.ts hardening", () => {
       gitBranch: "main",
       message: {
         role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+        content: [{ type: "tool_use", id: "bind-boundary-1", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+    const bindResultRecord = JSON.stringify({
+      type: "user",
+      cwd: workspaceDir,
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "bind-boundary-1", content: `${nonce}\n` }],
       },
     });
     const paddingRecord = JSON.stringify({
@@ -4397,11 +4498,11 @@ describe("consents.ts hardening", () => {
 
     // Candidate 1: short file (start === 0) with the same bind nonce.
     const cand1 = join(claudeDir, "proj", "cand-short.jsonl");
-    writeFileSync(cand1, `${bindRecord}\n`);
+    writeFileSync(cand1, `${bindRecord}\n${bindResultRecord}\n`);
     utimesSync(cand1, now / 1000, now / 1000);
 
     // Candidate 2: nonzero tail offset lands at the EXACT start of `bindRecord` (immediately after LF 0x0a).
-    const tailChunk = `${bindRecord}\n`;
+    const tailChunk = `${bindRecord}\n${bindResultRecord}\n`;
     const exactBoundaryScanBytes = Buffer.byteLength(tailChunk, "utf8");
     const cand2 = join(claudeDir, "proj", "cand-exact-boundary.jsonl");
     writeFileSync(cand2, `${paddingRecord}\n${tailChunk}`);
@@ -4436,8 +4537,9 @@ describe("consents.ts hardening", () => {
 
     // CRLF boundary cases: preceding `\r\n` (byte at start-1 is 0x0a) AND boundary splitting `\r` | `\n`.
     const candCrlf = join(root, "cand-crlf.jsonl");
-    writeFileSync(candCrlf, `${paddingRecord}\r\n${bindRecord}\r\n`);
-    const crlfTailBytes = Buffer.byteLength(`${bindRecord}\r\n`, "utf8");
+    const crlfTailChunk = `${bindRecord}\r\n${bindResultRecord}\r\n`;
+    writeFileSync(candCrlf, `${paddingRecord}\r\n${crlfTailChunk}`);
+    const crlfTailBytes = Buffer.byteLength(crlfTailChunk, "utf8");
     expect(
       scanCandidatesForBindNonce(nonce, [{ sourceLocation: candCrlf, agent: "claude" }], crlfTailBytes)?.sourceLocation,
     ).toBe(candCrlf);
@@ -4448,7 +4550,7 @@ describe("consents.ts hardening", () => {
     // Negative security case: preceding byte is NOT LF (mid-line fragment resembling a valid JSON bind record).
     // Must discard the partial first line so a mid-line fragment cannot forge a match or trigger false ambiguity.
     const candMidLine = join(root, "cand-midline-fragment.jsonl");
-    writeFileSync(candMidLine, `{"type":"user","junk":"${"a".repeat(300)}${bindRecord}\n`);
+    writeFileSync(candMidLine, `{"type":"user","junk":"${"a".repeat(300)}${bindRecord}\n${bindResultRecord}\n`);
     expect(
       scanCandidatesForBindNonce(nonce, [{ sourceLocation: candMidLine, agent: "claude" }], exactBoundaryScanBytes),
     ).toBeUndefined();
@@ -4754,24 +4856,48 @@ describe("consents.ts hardening", () => {
     const now = Date.now();
     const nonce = generateBindNonce();
 
-    const claudeCand1 = writeJsonl(join(claudeDir, "proj", "cand-1.jsonl"), now, {
-      type: "assistant",
-      cwd: workspaceDir,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+    const claudeCand1 = writeJsonl(
+      join(claudeDir, "proj", "cand-1.jsonl"),
+      now,
+      {
+        type: "assistant",
+        cwd: workspaceDir,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "bind-etimedout-1", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
       },
-    });
-    const claudeCand2 = writeJsonl(join(claudeDir, "proj", "cand-2.jsonl"), now - 1000, {
-      type: "assistant",
-      cwd: workspaceDir,
-      gitBranch: "main",
-      message: {
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      {
+        type: "user",
+        cwd: workspaceDir,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-etimedout-1", content: `${nonce}\n` }],
+        },
       },
-    });
+    );
+    const claudeCand2 = writeJsonl(
+      join(claudeDir, "proj", "cand-2.jsonl"),
+      now - 1000,
+      {
+        type: "assistant",
+        cwd: workspaceDir,
+        gitBranch: "main",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "bind-etimedout-2", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
+      },
+      {
+        type: "user",
+        cwd: workspaceDir,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "bind-etimedout-2", content: `${nonce}\n` }],
+        },
+      },
+    );
     const wsGenericOk = writeJsonl(join(workspaceDir, ".peekfeed", "ws-ok.jsonl"), now, {
       id: "1",
       ts: now,
@@ -4965,7 +5091,14 @@ describe("consents.ts hardening", () => {
         type: "assistant",
         cwd: workspaceDir,
         message: {
-          content: [{ type: "tool_use", id: "tool_1", name: "Bash", input: { command: `peekfeed-bind:${nonce}` } }],
+          content: [{ type: "tool_use", id: "tool_1", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
+      },
+      {
+        type: "user",
+        cwd: workspaceDir,
+        message: {
+          content: [{ type: "tool_result", tool_use_id: "tool_1", content: `${nonce}\n` }],
         },
       },
     );
@@ -5171,7 +5304,14 @@ describe("consents.ts hardening", () => {
         type: "assistant",
         cwd: workspaceDir,
         message: {
-          content: [{ type: "tool_use", id: "tool_1", name: "Bash", input: { command: `peekfeed-bind:${nonce}` } }],
+          content: [{ type: "tool_use", id: "tool_1", name: "Bash", input: { command: `echo ${nonce}` } }],
+        },
+      },
+      {
+        type: "user",
+        cwd: workspaceDir,
+        message: {
+          content: [{ type: "tool_result", tool_use_id: "tool_1", content: `${nonce}\n` }],
         },
       },
     );
