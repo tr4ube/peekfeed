@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import {
   appendFileSync,
+  chmodSync,
   closeSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -20,9 +23,20 @@ import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
 import { CodexCliAdapter } from "../src/adapters/codex.ts";
-import { DirectoryConsentStore } from "../src/adapters/consents.ts";
-import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
-import { runShare } from "../src/cli.ts";
+import {
+  DirectoryConsentStore,
+  parseDarwinLsAclSafe,
+  type DarwinAclCheckOptions,
+} from "../src/adapters/consents.ts";
+import { WorkspaceDriftError } from "../src/adapters/drift-guard.ts";
+import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
+import {
+  HistoryLimitError,
+  JsonlFileTailer,
+  readPinnedJsonlFile,
+  SourceLostError,
+} from "../src/adapters/jsonl-tailer.ts";
+import { attachTranscriptShareSource, runShare } from "../src/cli.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 import { PeekfeedLauncherServer, readBoundedFromOpenFd } from "../src/server/launcher.ts";
 import { renderLauncherPickerHtml } from "../src/web/picker-ui.ts";
@@ -35,10 +49,10 @@ function createTempDir(prefix: string): string {
   return dir;
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 2500, intervalMs = 15): Promise<void> {
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 2500, intervalMs = 15): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await Bun.sleep(intervalMs);
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
@@ -588,5 +602,929 @@ describe("Astra PR #32 re-review hardening regressions", () => {
         stopSpy.mockRestore();
       }
     }
+  });
+});
+
+describe("Astra PR #32 follow-up hardening regressions (round 3)", () => {
+  async function bootstrapLauncher(launcher: PeekfeedLauncherServer) {
+    const started = await launcher.start();
+    const bs = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+    });
+    expect(bs.status).toBe(200);
+    const { sessionBearer } = (await bs.json()) as { sessionBearer: string };
+    const authHeaders = {
+      Authorization: `Bearer ${sessionBearer}`,
+      "Content-Type": "application/json",
+      Origin: started.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+    };
+    return { started, sessionBearer, authHeaders };
+  }
+
+  async function readGuestEventsText(shareUrl: string, guestToken: string): Promise<string> {
+    const res = await fetch(`${shareUrl}/api/stream/events`, {
+      headers: { Authorization: `Bearer ${guestToken}` },
+    });
+    expect(res.status).toBe(200);
+    return JSON.stringify(await res.json());
+  }
+
+  test("Finding 1: Codex from_now suppresses pre-share tool call command/summary/filePath on post-share completion in both launcher and CLI while preserving drift checks", async () => {
+    const root = createTempDir("peekfeed-codex-preshare-call-");
+    const wsA = join(root, "ws-a");
+    const wsB = join(root, "ws-b");
+    const codexSessionsDir = join(root, "codex-sessions");
+    const rolloutDir = join(codexSessionsDir, "2026", "12", "07");
+    const hostMetaBaseDir = join(root, "host-meta");
+    mkdirSync(join(wsA, ".git"), { recursive: true });
+    mkdirSync(join(wsB, ".git"), { recursive: true });
+    mkdirSync(rolloutDir, { recursive: true });
+    mkdirSync(hostMetaBaseDir, { recursive: true });
+
+    const preShareTs = new Date(Date.now() - 60_000).toISOString();
+    const makeInitialPreShareLines = () =>
+      [
+        JSON.stringify({
+          timestamp: preShareTs,
+          type: "session_meta",
+          payload: { id: "codex-preshare-1", cwd: wsA },
+        }),
+        JSON.stringify({
+          timestamp: preShareTs,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-pre-1",
+            command: ["echo", "PRE_SHARE_SECRET_COMMAND_ALPHA"],
+            workdir: wsA,
+          },
+        }),
+        JSON.stringify({
+          timestamp: preShareTs,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-pre-file",
+            name: "read_file",
+            arguments: JSON.stringify({ file_path: join(wsA, "pre-share-private-notes.md") }),
+          },
+        }),
+        JSON.stringify({
+          timestamp: preShareTs,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-pre-sub",
+            name: "spawn_agent",
+            arguments: JSON.stringify({ title: "PRE_SHARE_SUBAGENT_SECRET_TITLE" }),
+          },
+        }),
+      ].join("\n") + "\n";
+
+    // (A) Launcher from_now path
+    const launcherRollout = join(rolloutDir, "rollout-preshare-launcher.jsonl");
+    writeFileSync(launcherRollout, makeInitialPreShareLines(), "utf8");
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: wsA,
+      port: 0,
+      controlFilePath: join(root, "launcher.json"),
+      renderHtml: renderLauncherPickerHtml,
+      discoverOptions: {
+        workspaceDir: wsA,
+        homeDir: root,
+        codexSessionsDir,
+        includeDefaultAgentDirs: false,
+      },
+      consentStore: new DirectoryConsentStore({
+        configDir: join(root, "config-launcher", "peekfeed"),
+        homeDir: root,
+      }),
+    });
+
+    try {
+      const { started, sessionBearer, authHeaders } = await bootstrapLauncher(launcher);
+      const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+        headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+      });
+      expect(sessionsRes.status).toBe(200);
+      const { sessions } = (await sessionsRes.json()) as {
+        sessions: Array<{ pin: string; agent: string }>;
+      };
+      const codexTarget = sessions.find((s) => s.agent === "codex");
+      expect(codexTarget).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: codexTarget!.pin },
+          level: "activity_plus_chat",
+          admissionMode: "auto",
+          ttl: "1h",
+          online: false,
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const { shareUrl, paused } = (await startRes.json()) as { shareUrl: string; paused: boolean };
+      expect(paused).toBe(false);
+
+      const postShareTs = new Date(Date.now() + 5_000).toISOString();
+      // Complete pre-share calls, then run a genuinely post-share command and live message.
+      appendFileSync(
+        launcherRollout,
+        [
+          JSON.stringify({
+            timestamp: postShareTs,
+            type: "event_msg",
+            payload: { type: "exec_command_end", call_id: "call-pre-1", stdout: "ok" },
+          }),
+          JSON.stringify({
+            timestamp: postShareTs,
+            type: "response_item",
+            payload: { type: "function_call_output", call_id: "call-pre-file", output: "done" },
+          }),
+          JSON.stringify({
+            timestamp: postShareTs,
+            type: "response_item",
+            payload: { type: "function_call_output", call_id: "call-pre-sub", output: "sub done" },
+          }),
+          JSON.stringify({
+            timestamp: postShareTs,
+            type: "event_msg",
+            payload: {
+              type: "exec_command_begin",
+              call_id: "call-post-1",
+              command: ["echo", "POST_SHARE_VISIBLE_COMMAND"],
+              workdir: wsA,
+            },
+          }),
+          JSON.stringify({
+            timestamp: postShareTs,
+            type: "event_msg",
+            payload: { type: "exec_command_end", call_id: "call-post-1", stdout: "post-ok" },
+          }),
+          JSON.stringify({
+            timestamp: postShareTs,
+            type: "event_msg",
+            payload: { type: "agent_message", message: "LAUNCHER_POST_SHARE_MARKER" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const knockRes = await fetch(`${shareUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "PreShareGuest", agentName: "test-agent" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+      let guestText = "";
+      await waitFor(async () => {
+        guestText = await readGuestEventsText(shareUrl, guestToken);
+        return guestText.includes("LAUNCHER_POST_SHARE_MARKER");
+      });
+      expect(guestText).toContain("LAUNCHER_POST_SHARE_MARKER");
+      expect(guestText).toContain("POST_SHARE_VISIBLE_COMMAND");
+      expect(guestText).not.toContain("PRE_SHARE_SECRET_COMMAND_ALPHA");
+      expect(guestText).not.toContain("pre-share-private-notes.md");
+      expect(guestText).not.toContain("PRE_SHARE_SUBAGENT_SECRET_TITLE");
+    } finally {
+      await launcher.close();
+    }
+
+    // (B) CLI from_now path (runShare --all=false)
+    const cliRollout = join(rolloutDir, "rollout-preshare-cli.jsonl");
+    writeFileSync(cliRollout, makeInitialPreShareLines(), "utf8");
+    await runShare(
+      {
+        workspace: wsA,
+        agent: "codex",
+        session: cliRollout,
+        all: false,
+        auto: true,
+        "no-tui": true,
+        "poll-ms": "15",
+      },
+      {
+        hostMetaBaseDir,
+        onShareReady: async ({ shareUrl, cleanup }) => {
+          try {
+            const postShareTs = new Date(Date.now() + 5_000).toISOString();
+            appendFileSync(
+              cliRollout,
+              [
+                JSON.stringify({
+                  timestamp: postShareTs,
+                  type: "event_msg",
+                  payload: { type: "exec_command_end", call_id: "call-pre-1", stdout: "ok" },
+                }),
+                JSON.stringify({
+                  timestamp: postShareTs,
+                  type: "response_item",
+                  payload: { type: "function_call_output", call_id: "call-pre-file", output: "done" },
+                }),
+                JSON.stringify({
+                  timestamp: postShareTs,
+                  type: "response_item",
+                  payload: { type: "function_call_output", call_id: "call-pre-sub", output: "sub done" },
+                }),
+                JSON.stringify({
+                  timestamp: postShareTs,
+                  type: "event_msg",
+                  payload: {
+                    type: "exec_command_begin",
+                    call_id: "call-post-cli",
+                    command: ["echo", "CLI_POST_SHARE_VISIBLE_COMMAND"],
+                    workdir: wsA,
+                  },
+                }),
+                JSON.stringify({
+                  timestamp: postShareTs,
+                  type: "event_msg",
+                  payload: { type: "agent_message", message: "CLI_POST_SHARE_MARKER" },
+                }),
+              ].join("\n") + "\n",
+              "utf8",
+            );
+
+            const knockRes = await fetch(`${shareUrl}/api/knock`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ guestName: "CliGuest", agentName: "test-agent" }),
+            });
+            expect(knockRes.status).toBe(201);
+            const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+            let guestText = "";
+            await waitFor(async () => {
+              guestText = await readGuestEventsText(shareUrl, guestToken);
+              return guestText.includes("CLI_POST_SHARE_MARKER");
+            });
+            expect(guestText).toContain("CLI_POST_SHARE_MARKER");
+            expect(guestText).toContain("CLI_POST_SHARE_VISIBLE_COMMAND");
+            expect(guestText).not.toContain("PRE_SHARE_SECRET_COMMAND_ALPHA");
+            expect(guestText).not.toContain("pre-share-private-notes.md");
+            expect(guestText).not.toContain("PRE_SHARE_SUBAGENT_SECRET_TITLE");
+          } finally {
+            await cleanup();
+          }
+        },
+      },
+    );
+
+    // (C) Drift preservation: pre-share call referencing a file outside workspace still trips WorkspaceDriftError on completion!
+    const driftRollout = join(rolloutDir, "rollout-preshare-file-drift.jsonl");
+    writeFileSync(
+      driftRollout,
+      [
+        JSON.stringify({
+          timestamp: preShareTs,
+          type: "session_meta",
+          payload: { id: "codex-preshare-drift", cwd: wsA },
+        }),
+        JSON.stringify({
+          timestamp: preShareTs,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-drift-file",
+            name: "read_file",
+            arguments: JSON.stringify({ file_path: join(wsB, "sibling-secret.txt") }),
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const driftAdapter = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const driftEvents: RawAgentEvent[] = [];
+    const driftErrors: Error[] = [];
+    const stopDrift = await driftAdapter.watch(
+      {
+        ...CodexCliAdapter.descriptorForFile(driftRollout),
+        workspaceRoot: wsA,
+      },
+      (ev) => driftEvents.push(ev),
+      (err) => driftErrors.push(err),
+    );
+    try {
+      appendFileSync(
+        driftRollout,
+        JSON.stringify({
+          timestamp: new Date(Date.now() + 5_000).toISOString(),
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-drift-file", output: "SIBLING_DATA" },
+        }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => driftErrors.length > 0);
+      expect(driftErrors[0]).toBeInstanceOf(WorkspaceDriftError);
+      expect(driftEvents).toHaveLength(0);
+    } finally {
+      stopDrift();
+    }
+  });
+
+  test("Finding 2: Codex from_now suppresses split timestamp-free pre-share agent_message while still enforcing split turn_context drift in both launcher and CLI", async () => {
+    const root = createTempDir("peekfeed-codex-split-chat-");
+    const wsA = join(root, "ws-a");
+    const wsB = join(root, "ws-b");
+    const codexSessionsDir = join(root, "codex-sessions");
+    const rolloutDir = join(codexSessionsDir, "2026", "12", "07");
+    const hostMetaBaseDir = join(root, "host-meta");
+    mkdirSync(join(wsA, ".git"), { recursive: true });
+    mkdirSync(join(wsB, ".git"), { recursive: true });
+    mkdirSync(rolloutDir, { recursive: true });
+    mkdirSync(hostMetaBaseDir, { recursive: true });
+
+    const preShareTs = new Date(Date.now() - 60_000).toISOString();
+    const metaLine =
+      JSON.stringify({
+        timestamp: preShareTs,
+        type: "session_meta",
+        payload: { id: "codex-split-chat-1", cwd: wsA },
+      }) + "\n";
+    // Timestamp-free agent_message whose text is ALREADY written before from_now starts;
+    // only the closing JSON delimiters `"}}\n` arrive after sharing starts.
+    const splitChatPrefix = '{"type":"event_msg","payload":{"type":"agent_message","message":"PRE_SHARE_SPLIT_CHAT_SECRET';
+    const splitChatSuffix = '"}}\n';
+
+    // (A) Launcher from_now path
+    const launcherRollout = join(rolloutDir, "rollout-split-chat-launcher.jsonl");
+    writeFileSync(launcherRollout, metaLine + splitChatPrefix, "utf8");
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: wsA,
+      port: 0,
+      controlFilePath: join(root, "launcher.json"),
+      renderHtml: renderLauncherPickerHtml,
+      discoverOptions: {
+        workspaceDir: wsA,
+        homeDir: root,
+        codexSessionsDir,
+        includeDefaultAgentDirs: false,
+      },
+      consentStore: new DirectoryConsentStore({
+        configDir: join(root, "config-split", "peekfeed"),
+        homeDir: root,
+      }),
+    });
+
+    try {
+      const { started, sessionBearer, authHeaders } = await bootstrapLauncher(launcher);
+      const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+        headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+      });
+      const { sessions } = (await sessionsRes.json()) as {
+        sessions: Array<{ pin: string; agent: string }>;
+      };
+      const target = sessions.find((s) => s.agent === "codex");
+      expect(target).toBeDefined();
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "discovered", pin: target!.pin },
+          level: "activity_plus_chat",
+          admissionMode: "auto",
+          ttl: "1h",
+          online: false,
+          shareAll: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const { shareUrl, paused } = (await startRes.json()) as { shareUrl: string; paused: boolean };
+      expect(paused).toBe(false);
+
+      // Append closing delimiters for the pre-share split record + a fresh live message.
+      appendFileSync(
+        launcherRollout,
+        splitChatSuffix +
+          JSON.stringify({
+            timestamp: new Date(Date.now() + 5_000).toISOString(),
+            type: "event_msg",
+            payload: { type: "agent_message", message: "FRESH_LIVE_CHAT_AFTER_SPLIT" },
+          }) +
+          "\n",
+        "utf8",
+      );
+
+      const knockRes = await fetch(`${shareUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "SplitChatGuest", agentName: "test-agent" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+      let guestText = "";
+      await waitFor(async () => {
+        guestText = await readGuestEventsText(shareUrl, guestToken);
+        return guestText.includes("FRESH_LIVE_CHAT_AFTER_SPLIT");
+      });
+      expect(guestText).toContain("FRESH_LIVE_CHAT_AFTER_SPLIT");
+      expect(guestText).not.toContain("PRE_SHARE_SPLIT_CHAT_SECRET");
+    } finally {
+      await launcher.close();
+    }
+
+    // (B) CLI from_now path (runShare --all=false)
+    const cliRollout = join(rolloutDir, "rollout-split-chat-cli.jsonl");
+    writeFileSync(cliRollout, metaLine + splitChatPrefix, "utf8");
+    await runShare(
+      {
+        workspace: wsA,
+        agent: "codex",
+        session: cliRollout,
+        all: false,
+        auto: true,
+        "no-tui": true,
+        "poll-ms": "15",
+      },
+      {
+        hostMetaBaseDir,
+        onShareReady: async ({ shareUrl, cleanup }) => {
+          try {
+            appendFileSync(
+              cliRollout,
+              splitChatSuffix +
+                JSON.stringify({
+                  timestamp: new Date(Date.now() + 5_000).toISOString(),
+                  type: "event_msg",
+                  payload: { type: "agent_message", message: "CLI_FRESH_LIVE_AFTER_SPLIT" },
+                }) +
+                "\n",
+              "utf8",
+            );
+
+            const knockRes = await fetch(`${shareUrl}/api/knock`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ guestName: "CliSplitGuest", agentName: "test-agent" }),
+            });
+            expect(knockRes.status).toBe(201);
+            const { guestToken } = (await knockRes.json()) as { guestToken: string };
+
+            let guestText = "";
+            await waitFor(async () => {
+              guestText = await readGuestEventsText(shareUrl, guestToken);
+              return guestText.includes("CLI_FRESH_LIVE_AFTER_SPLIT");
+            });
+            expect(guestText).toContain("CLI_FRESH_LIVE_AFTER_SPLIT");
+            expect(guestText).not.toContain("PRE_SHARE_SPLIT_CHAT_SECRET");
+          } finally {
+            await cleanup();
+          }
+        },
+      },
+    );
+
+    // (C) Paired split turn_context regression: boundary-crossing turn_context switching to wsB
+    //     MUST still update parser context and trigger drift pause / WorkspaceDriftError!
+    const splitTurnFull =
+      JSON.stringify({
+        timestamp: preShareTs,
+        type: "turn_context",
+        payload: { cwd: wsB },
+      }) + "\n";
+    const splitTurnPart1 = splitTurnFull.slice(0, Math.floor(splitTurnFull.length / 2));
+    const splitTurnPart2 = splitTurnFull.slice(Math.floor(splitTurnFull.length / 2));
+
+    const cliDriftRollout = join(rolloutDir, "rollout-split-turn-cli.jsonl");
+    writeFileSync(cliDriftRollout, metaLine + splitTurnPart1, "utf8");
+    const driftAdapter = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const driftEvents: RawAgentEvent[] = [];
+    const driftErrors: Error[] = [];
+    const stopDrift = await driftAdapter.watch(
+      { ...CodexCliAdapter.descriptorForFile(cliDriftRollout), workspaceRoot: wsA },
+      (ev) => driftEvents.push(ev),
+      (err) => driftErrors.push(err),
+    );
+    try {
+      appendFileSync(
+        cliDriftRollout,
+        splitTurnPart2 +
+          JSON.stringify({
+            timestamp: new Date(Date.now() + 5_000).toISOString(),
+            type: "event_msg",
+            payload: { type: "agent_message", message: "MUST_NOT_LEAK_AFTER_SPLIT_TURN" },
+          }) +
+          "\n",
+        "utf8",
+      );
+      await waitFor(() => driftErrors.length > 0);
+      expect(driftErrors[0]).toBeInstanceOf(WorkspaceDriftError);
+      expect(driftEvents).toHaveLength(0);
+    } finally {
+      stopDrift();
+    }
+
+    // (D) Split exec_command_begin across from_now cutoff: neither start nor subsequent completion leaks pre-share command.
+    const splitCmdFull =
+      JSON.stringify({
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "call-split-1",
+          command: ["echo", "SPLIT_PRE_SHARE_CMD_SECRET"],
+          workdir: wsA,
+        },
+      }) + "\n";
+    const splitCmdPart1 = splitCmdFull.slice(0, splitCmdFull.length - 5);
+    const splitCmdPart2 = splitCmdFull.slice(splitCmdFull.length - 5);
+    const splitCmdRollout = join(rolloutDir, "rollout-split-cmd.jsonl");
+    writeFileSync(splitCmdRollout, metaLine + splitCmdPart1, "utf8");
+
+    const cmdAdapter = new CodexCliAdapter({ pollIntervalMs: 15 });
+    const cmdEvents: RawAgentEvent[] = [];
+    const stopCmd = await cmdAdapter.watch(
+      { ...CodexCliAdapter.descriptorForFile(splitCmdRollout), workspaceRoot: wsA },
+      (ev) => cmdEvents.push(ev),
+    );
+    try {
+      appendFileSync(
+        splitCmdRollout,
+        splitCmdPart2 +
+          JSON.stringify({
+            timestamp: new Date(Date.now() + 5_000).toISOString(),
+            type: "event_msg",
+            payload: { type: "exec_command_end", call_id: "call-split-1", stdout: "done" },
+          }) +
+          "\n" +
+          JSON.stringify({
+            timestamp: new Date(Date.now() + 5_000).toISOString(),
+            type: "event_msg",
+            payload: { type: "agent_message", message: "AFTER_SPLIT_CMD_OK" },
+          }) +
+          "\n",
+        "utf8",
+      );
+      await waitFor(() => JSON.stringify(cmdEvents).includes("AFTER_SPLIT_CMD_OK"));
+      const serialized = JSON.stringify(cmdEvents);
+      expect(serialized).toContain("AFTER_SPLIT_CMD_OK");
+      expect(serialized).not.toContain("SPLIT_PRE_SHARE_CMD_SECRET");
+    } finally {
+      stopCmd();
+    }
+  });
+
+  test("Finding 3: CLI --all history reads enforce byte, line, and event limits without full-file buffering across all four JSONL adapters", async () => {
+    const root = createTempDir("peekfeed-cli-history-bounds-");
+    const ws = join(root, "ws");
+    const brainDir = join(root, "brain");
+    const hostMetaBaseDir = join(root, "host-meta");
+    mkdirSync(join(ws, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(hostMetaBaseDir, { recursive: true });
+
+    // 1. Oversized blank-line transcript (> 8 MiB of "\n", producing 0 events):
+    //    MUST fail closed immediately via fstat limit without allocating a full-file Buffer.concat!
+    const oversizedBlankPath = join(brainDir, "oversized-blanks.jsonl");
+    writeFileSync(oversizedBlankPath, "\n".repeat(8 * 1024 * 1024 + 4096), "utf8");
+
+    let maxConcatBytes = 0;
+    const origConcat = Buffer.concat;
+    const concatSpy = spyOn(Buffer, "concat").mockImplementation(((list: readonly Uint8Array[], totalLength?: number) => {
+      const len =
+        totalLength ?? list.reduce((sum, item) => sum + item.byteLength, 0);
+      if (len > maxConcatBytes) maxConcatBytes = len;
+      return origConcat(list, totalLength);
+    }) as typeof Buffer.concat);
+
+    try {
+      // Direct readPinnedJsonlFile enforces default 8 MiB bound.
+      expect(() => readPinnedJsonlFile(oversizedBlankPath)).toThrow(HistoryLimitError);
+
+      // All four JSONL adapters reject oversized blank-line history cleanly.
+      const claudeAdapter = new ClaudeCodeAdapter();
+      await expect(
+        claudeAdapter.readHistory(ClaudeCodeAdapter.descriptorForFile(oversizedBlankPath)),
+      ).rejects.toThrow(HistoryLimitError);
+
+      const codexAdapter = new CodexCliAdapter();
+      await expect(
+        codexAdapter.readHistory(CodexCliAdapter.descriptorForFile(oversizedBlankPath)),
+      ).rejects.toThrow(HistoryLimitError);
+
+      const agyAdapter = new AntigravityTranscriptAdapter({ brainDir });
+      await expect(
+        agyAdapter.readHistory(AntigravityTranscriptAdapter.descriptorForFile(oversizedBlankPath)),
+      ).rejects.toThrow(HistoryLimitError);
+
+      const genericAdapter = new GenericJsonlAdapter({ filePath: oversizedBlankPath });
+      await expect(
+        genericAdapter.readHistory(GenericJsonlAdapter.descriptorForFile(oversizedBlankPath)),
+      ).rejects.toThrow(HistoryLimitError);
+
+      // CLI `runShare --all` rejects oversized blank-line history cleanly.
+      await expect(
+        runShare(
+          {
+            workspace: ws,
+            agent: "codex",
+            session: oversizedBlankPath,
+            all: true,
+            auto: true,
+            "no-tui": true,
+          },
+          {
+            hostMetaBaseDir,
+            onShareReady: async ({ cleanup }) => {
+              await cleanup();
+            },
+          },
+        ),
+      ).rejects.toThrow(HistoryLimitError);
+
+      expect(maxConcatBytes).toBeLessThan(64 * 1024);
+
+      // 2. Line-count bound rejects blank-line flood even below byte limit.
+      const manyBlanksPath = join(brainDir, "many-blanks.jsonl");
+      writeFileSync(manyBlanksPath, "\n".repeat(120), "utf8");
+      const boundedLineCodex = new CodexCliAdapter({ maxHistoryLines: 50 });
+      await expect(
+        boundedLineCodex.readHistory(CodexCliAdapter.descriptorForFile(manyBlanksPath)),
+      ).rejects.toThrow(HistoryLimitError);
+
+      // 3. Event-count bound rejects compact high-event transcript.
+      const manyEventsPath = join(brainDir, "many-events.jsonl");
+      const eventLines = Array.from({ length: 12 }, (_, i) =>
+        JSON.stringify({
+          id: `g-${i}`,
+          ts: 1_700_000_000_000 + i,
+          kind: "message",
+          role: "assistant",
+          text: `msg-${i}`,
+          context: { repoPath: ws },
+        }),
+      ).join("\n") + "\n";
+      writeFileSync(manyEventsPath, eventLines, "utf8");
+      const boundedEventGeneric = new GenericJsonlAdapter({
+        filePath: manyEventsPath,
+        maxHistoryEvents: 5,
+      });
+      await expect(
+        boundedEventGeneric.readHistory(GenericJsonlAdapter.descriptorForFile(manyEventsPath)),
+      ).rejects.toThrow(HistoryLimitError);
+
+      // 4. Positive control: multi-chunk (~200 KiB) CLI `--all` history read streams line-by-line
+      //    WITHOUT allocating a full-file Buffer.concat, and delivers all events cleanly.
+      const multiChunkCodexPath = join(root, "multi-chunk-codex.jsonl");
+      const chunks: string[] = [
+        JSON.stringify({
+          timestamp: "2026-04-01T00:00:00.000Z",
+          type: "session_meta",
+          payload: { id: "multi-chunk-1", cwd: ws },
+        }),
+      ];
+      const pad = "x".repeat(1024);
+      for (let i = 0; i < 190; i += 1) {
+        chunks.push(
+          JSON.stringify({
+            timestamp: `2026-04-01T00:00:${String(i % 60).padStart(2, "0")}.000Z`,
+            type: "event_msg",
+            payload: { type: "agent_message", message: `chunk-msg-${i}-${pad}` },
+          }),
+        );
+      }
+      writeFileSync(multiChunkCodexPath, chunks.join("\n") + "\n", "utf8");
+      expect(statSync(multiChunkCodexPath).size).toBeGreaterThan(190 * 1024);
+
+      maxConcatBytes = 0;
+      const streamedEvents: RawAgentEvent[] = [];
+      const stopStreamed = await attachTranscriptShareSource(
+        {
+          agent: "codex",
+          sessionPath: multiChunkCodexPath,
+          workspaceRoot: ws,
+          pollIntervalMs: 50,
+        },
+        {
+          shareAll: true,
+          onEvent: (ev) => streamedEvents.push(ev),
+        },
+      );
+      try {
+        expect(streamedEvents).toHaveLength(190);
+        // Must NEVER concatenate the whole ~200 KiB file into one buffer!
+        expect(maxConcatBytes).toBeLessThan(16 * 1024);
+      } finally {
+        await stopStreamed();
+      }
+    } finally {
+      concatSpy.mockRestore();
+    }
+  });
+
+  test("Finding 4: macOS consent-store ACL validation rejects non-owner write/append/delete/chmod/chown ACLs on 0600 file, 0700 configDir, and non-group-writable ancestors and fails closed on probe error", () => {
+    const root = createTempDir("peekfeed-darwin-acl-");
+    const realRoot = realpathSync.native(root);
+    const parent0755 = join(realRoot, "parent-0755");
+    const configDir = join(parent0755, "peekfeed");
+    const storeFile = join(configDir, "consents.json");
+    const brainDir = join(realRoot, "brain");
+    mkdirSync(parent0755, { mode: 0o755 });
+    chmodSync(parent0755, 0o755);
+    mkdirSync(configDir, { mode: 0o700 });
+    chmodSync(configDir, 0o700);
+    mkdirSync(brainDir, { mode: 0o700 });
+
+    // 1. Pure unit tests for parseDarwinLsAclSafe()
+    expect(
+      parseDarwinLsAclSafe("-rw-------  1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n", {
+        ownerUsername: "alice",
+        expectDirectory: false,
+      }),
+    ).toBe(true);
+    expect(
+      parseDarwinLsAclSafe(
+        "drwxr-xr-x+ 5 alice  staff  160 Dec  7 12:00 /Users/alice\n 0: group:everyone deny delete\n",
+        { ownerUsername: "alice", allowRoot: true, expectDirectory: true },
+      ),
+    ).toBe(true);
+    expect(
+      parseDarwinLsAclSafe(
+        "-rw-------+ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n 0: user:alice allow read,write,append,delete\n",
+        { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      ),
+    ).toBe(true);
+    expect(
+      parseDarwinLsAclSafe(
+        "drwxr-xr-x+ 5 root  wheel  160 Dec  7 12:00 /Users\n 0: user:root allow write\n 1: group:staff allow list,search,readattr\n",
+        { ownerUsername: "alice", allowRoot: true, expectDirectory: true },
+      ),
+    ).toBe(true);
+
+    // Non-owner write/append/delete/chmod(writesecurity)/chown/add_file/delete_child/inherited/UUID/malformed -> ALL rejected!
+    const unsafeDarwinOutputs: Array<{ label: string; out: string; opts: DarwinAclCheckOptions }> = [
+      {
+        label: "named user write on 0600 file",
+        out: "-rw-------+ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n 0: user:mallory allow write\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "named user append on 0600 file",
+        out: "-rw-------+ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n 0: user:mallory allow append\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "named user delete on 0600 file",
+        out: "-rw-------+ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n 0: user:mallory allow delete\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "named user writesecurity (chmod/ACL) on 0600 file",
+        out: "-rw-------+ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n 0: user:mallory allow writesecurity\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "named user chown on 0600 file",
+        out: "-rw-------+ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n 0: user:mallory allow chown\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "inherited write ACL on 0700 dir",
+        out: "drwx------+ 2 alice  staff  64 Dec  7 12:00 /tmp/peekfeed\n 0: user:mallory inherited allow add_file,delete_child\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: true },
+      },
+      {
+        label: "group write ACL on 0755 ancestor",
+        out: "drwxr-xr-x+ 2 alice  staff  64 Dec  7 12:00 /tmp/parent\n 0: group:staff allow add_file\n",
+        opts: { ownerUsername: "alice", allowRoot: true, expectDirectory: true },
+      },
+      {
+        label: "unresolved UUID write ACL",
+        out: "-rw-------+ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n 0: AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE allow write\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "xattr @ header still inspects accompanying malicious write ACL",
+        out: "-rw-------@ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n 0: user:mallory allow write\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "plus flag with missing ACL lines (truncated output)",
+        out: "-rw-------+ 1 alice  staff  2 Dec  7 12:00 /tmp/consents.json\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "symlink header",
+        out: "lrwxr-xr-x  1 alice  staff  2 Dec  7 12:00 /tmp/consents.json -> /etc/passwd\n",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+      {
+        label: "empty output",
+        out: "",
+        opts: { ownerUsername: "alice", allowRoot: false, expectDirectory: false },
+      },
+    ];
+    for (const tc of unsafeDarwinOutputs) {
+      expect(parseDarwinLsAclSafe(tc.out, tc.opts), tc.label).toBe(false);
+    }
+
+    // 2. End-to-end mocked-Darwin DirectoryConsentStore tests
+    const aclOutputs = new Map<string, string>();
+    const checkedPaths: string[] = [];
+    const mockDarwinAcl = (targetPath: string, opts?: DarwinAclCheckOptions): boolean => {
+      checkedPaths.push(targetPath);
+      const custom = aclOutputs.get(targetPath);
+      if (custom !== undefined) {
+        return parseDarwinLsAclSafe(custom, { ...opts, ownerUsername: "alice" });
+      }
+      const st = lstatSync(targetPath, { bigint: true });
+      const header = st.isDirectory()
+        ? `drwxr-xr-x+ 2 alice  staff  64 Dec  7 12:00 ${targetPath}\n 0: group:everyone deny delete\n`
+        : `-rw-------  1 alice  staff  2 Dec  7 12:00 ${targetPath}\n`;
+      return parseDarwinLsAclSafe(header, { ...opts, ownerUsername: "alice" });
+    };
+
+    const darwinStore = new DirectoryConsentStore({
+      configDir,
+      homeDir: realRoot,
+      platform: "darwin",
+      checkDarwinAcl: mockDarwinAcl,
+    });
+
+    // Positive control: clean mocked-Darwin store grants, lists, snapshots, and refreshes cleanly.
+    const grant = darwinStore.grant("antigravity", brainDir);
+    expect(statSync(configDir).mode & 0o777).toBe(0o700);
+    expect(statSync(storeFile).mode & 0o777).toBe(0o600);
+    expect(darwinStore.list()).toEqual([grant]);
+    const snap = darwinStore.snapshot();
+    expect(snap.hasValidConsent("antigravity", brainDir)).toBe(true);
+    expect(darwinStore.refreshSnapshot(snap)).toBe(snap);
+    expect(checkedPaths).toContain(parent0755);
+    expect(checkedPaths).toContain(configDir);
+    expect(checkedPaths).toContain(storeFile);
+
+    // (a) Named write ACL on 0600 consents.json (POSIX mode remains 0600!) -> MUST reject!
+    aclOutputs.set(
+      storeFile,
+      `-rw-------+ 1 alice  staff  64 Dec  7 12:00 ${storeFile}\n 0: user:mallory allow write,append,delete,writesecurity,chown\n`,
+    );
+    expect(statSync(storeFile).mode & 0o777).toBe(0o600);
+    expect(() => darwinStore.list()).toThrow(/macOS ACL/i);
+    expect(() => darwinStore.snapshot()).toThrow(/macOS ACL/i);
+    expect(() => darwinStore.refreshSnapshot(snap)).toThrow(/macOS ACL/i);
+    expect(() => darwinStore.grant("antigravity", brainDir)).toThrow(/macOS ACL/i);
+    expect(darwinStore.hasValidConsent("antigravity", brainDir)).toBe(false);
+    expect(darwinStore.checkConsentStatus("antigravity", brainDir)).toBe("io_error");
+    aclOutputs.delete(storeFile);
+
+    // (b) Named write ACL on 0700 configDir (POSIX mode remains 0700!) -> MUST reject!
+    aclOutputs.set(
+      configDir,
+      `drwx------+ 2 alice  staff  64 Dec  7 12:00 ${configDir}\n 0: user:mallory allow add_file,delete_child\n`,
+    );
+    expect(statSync(configDir).mode & 0o777).toBe(0o700);
+    expect(() => darwinStore.list()).toThrow(/macOS ACL/i);
+    expect(() => darwinStore.refreshSnapshot(snap)).toThrow(/macOS ACL/i);
+    expect(() => darwinStore.grant("antigravity", brainDir)).toThrow(/macOS ACL/i);
+    expect(darwinStore.hasValidConsent("antigravity", brainDir)).toBe(false);
+    aclOutputs.delete(configDir);
+
+    // (c) Named write ACL on non-group-writable 0755 ancestor -> MUST reject!
+    aclOutputs.set(
+      parent0755,
+      `drwxr-xr-x+ 3 alice  staff  96 Dec  7 12:00 ${parent0755}\n 0: user:mallory allow add_file,write\n`,
+    );
+    expect(statSync(parent0755).mode & 0o777).toBe(0o755);
+    expect(() => darwinStore.list()).toThrow(/macOS ACL/i);
+    expect(() => darwinStore.grant("antigravity", brainDir)).toThrow(/macOS ACL/i);
+    expect(darwinStore.hasValidConsent("antigravity", brainDir)).toBe(false);
+    aclOutputs.delete(parent0755);
+
+    // (d) ACL inspection failure on macOS fails closed!
+    for (const failingProbe of [
+      () => false,
+      () => {
+        throw new Error("ls probe unavailable");
+      },
+    ]) {
+      const failingStore = new DirectoryConsentStore({
+        configDir,
+        homeDir: realRoot,
+        platform: "darwin",
+        checkDarwinAcl: failingProbe,
+      });
+      expect(() => failingStore.list()).toThrow(/macOS ACL/i);
+      expect(() => failingStore.grant("antigravity", brainDir)).toThrow(/macOS ACL/i);
+      expect(failingStore.hasValidConsent("antigravity", brainDir)).toBe(false);
+    }
+
+    // Cleanup revoke works once ACLs are clean again.
+    expect(darwinStore.revoke(grant.id)).toEqual(grant);
+    expect(darwinStore.list()).toEqual([]);
   });
 });

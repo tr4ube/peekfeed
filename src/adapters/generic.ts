@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
@@ -9,10 +8,13 @@ import {
   WorkspaceDriftError,
 } from "./drift-guard.ts";
 import {
+  DEFAULT_MAX_HISTORY_BYTES,
+  DEFAULT_MAX_HISTORY_EVENTS,
+  DEFAULT_MAX_HISTORY_LINES,
+  HistoryLimitError,
   JsonlFileTailer,
-  parseJsonlBufferForHandoff,
-  readPinnedJsonlFile,
   SourceLostError,
+  streamPinnedJsonlPrefixForHandoff,
 } from "./jsonl-tailer.ts";
 import { sameStatId } from "./stat-id.ts";
 
@@ -48,6 +50,9 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxHistoryLines: number;
+  private readonly maxHistoryEvents: number;
   private readonly historyHandoffs = new WeakMap<
     SessionDescriptor,
     {
@@ -60,9 +65,20 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     }
   >();
 
-  constructor(options: { filePath?: string; pollIntervalMs?: number } = {}) {
+  constructor(
+    options: {
+      filePath?: string;
+      pollIntervalMs?: number;
+      maxHistoryBytes?: number;
+      maxHistoryLines?: number;
+      maxHistoryEvents?: number;
+    } = {},
+  ) {
     this.filePath = options.filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+    this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
+    this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -101,28 +117,35 @@ export class GenericJsonlAdapter implements PublisherAdapter {
             }
           })()
         : undefined;
-    const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-    });
     const events: RawAgentEvent[] = [];
     let seq = 0;
-    const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
-      seq += 1;
-      const ev = parseGenericEventLine(trimmed, seq);
-      if (ev) {
-        if (canonicalWorkspaceRoot !== undefined) {
-          const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
-          if (!check.allowed) {
-            throw new WorkspaceDriftError(check.offendingPath);
+    const { handoffOffset, prefixSha256, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+      session.sourceLocation,
+      {
+        pinnedDev: session.pinnedDev,
+        pinnedIno: session.pinnedIno,
+        maxFileBytes: this.maxHistoryBytes,
+        maxLines: this.maxHistoryLines,
+      },
+      (trimmed) => {
+        seq += 1;
+        const ev = parseGenericEventLine(trimmed, seq);
+        if (ev) {
+          if (canonicalWorkspaceRoot !== undefined) {
+            const check = checkRecordBatchContainment([ev], canonicalWorkspaceRoot);
+            if (!check.allowed) {
+              throw new WorkspaceDriftError(check.offendingPath);
+            }
           }
+          if (events.length + 1 > this.maxHistoryEvents) {
+            throw new HistoryLimitError(
+              `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+            );
+          }
+          events.push(ev);
         }
-        events.push(ev);
-      }
-    });
-    const prefixSha256 = createHash("sha256")
-      .update(content.subarray(0, handoffOffset))
-      .digest("hex");
+      },
+    );
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,

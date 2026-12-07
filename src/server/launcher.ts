@@ -454,6 +454,7 @@ interface LauncherRecordParser {
     canonicalWorkspaceRoot: string,
   ) => DriftCheckResult;
   checkActiveContext: (canonicalWorkspaceRoot: string) => DriftCheckResult;
+  markPreShareCutoff?: () => void;
 }
 
 function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
@@ -486,6 +487,7 @@ function createRecordParser(agent: DiscoveredAgentKind): LauncherRecordParser {
       },
       checkActiveContext: (canonicalWorkspaceRoot) =>
         verifyContextWorkspaceContainment(parser.currentContext, canonicalWorkspaceRoot),
+      markPreShareCutoff: () => parser.markPreShareCutoff(),
     };
   }
   if (agent === "antigravity") {
@@ -1518,6 +1520,7 @@ export class PeekfeedLauncherServer {
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
+        let fromNowCutoffOffset: number | undefined;
         let handoffParser: LauncherRecordParser | undefined;
         let handoffPrefixSha256: string | undefined;
         try {
@@ -1575,10 +1578,12 @@ export class PeekfeedLauncherServer {
               }
             }
           } else if (discovered.agent === "codex" && initialOffset > 0) {
+            fromNowCutoffOffset = initialOffset;
             const recordParser = createRecordParser(discovered.agent);
             const streamed = streamJsonlFdPrefixWithDigest(openFd, initialOffset, (trimmed) => {
               recordParser.parseLine(trimmed);
             });
+            recordParser.markPreShareCutoff?.();
             initialOffset = streamed.handoffOffset;
             handoffPrefixSha256 = streamed.prefixSha256;
             const ctxCheck = recordParser.checkActiveContext(redactionWorkspace);
@@ -1605,7 +1610,7 @@ export class PeekfeedLauncherServer {
             expectedPrefixSha256: handoffPrefixSha256,
           });
           const stopTailer = tailer.start(
-            (line) => {
+            (line, meta) => {
               if (prepared.paused) return;
               if (
                 discovered.agent === "antigravity" &&
@@ -1640,6 +1645,13 @@ export class PeekfeedLauncherServer {
                 prepared.paused = true;
                 prepared.pauseReason = "workspace_drift";
                 tailer.stop();
+                return;
+              }
+              if (fromNowCutoffOffset !== undefined && meta.startOffset < fromNowCutoffOffset) {
+                // Boundary-crossing record started before the from_now cutoff: retain its
+                // workspace/drift state, scrub any newly opened pre-share calls, and suppress
+                // outward emission.
+                liveParser.markPreShareCutoff?.();
                 return;
               }
               if (recordEvents.length === 0) return;

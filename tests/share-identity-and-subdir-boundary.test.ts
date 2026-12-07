@@ -2999,11 +2999,12 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
         expect(startBody.pauseReason).toBe("workspace_drift");
         expect(maxConcatBytes).toBeLessThan(8 * 1024);
 
-        // Appending a post-drift message must never reach guests.
+        // Appending a live (post-startup timestamp) post-drift message must never reach guests.
+        const livePostStartTs = new Date(Date.now() + 5_000).toISOString();
         appendFileSync(
           driftedRollout,
           codexLine({
-            timestamp: "2026-12-07T12:05:00.000Z",
+            timestamp: livePostStartTs,
             type: "event_msg",
             payload: { type: "agent_message", message: "LEAKED LARGE FROM-NOW POST-DRIFT" },
           }),
@@ -3023,6 +3024,74 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
         expect(eventsRes.status).toBe(200);
         const guestText = JSON.stringify(await eventsRes.json());
         expect(guestText).not.toContain("LEAKED LARGE FROM-NOW POST-DRIFT");
+
+        // Positive control through the launcher under the SAME from_now cutoff & relative timestamp:
+        // an equivalent large in-workspace Codex transcript DOES deliver its live message to a guest.
+        const safeRolloutLauncher = join(rolloutDir, "rollout-large-safe-launcher.jsonl");
+        writeFileSync(safeRolloutLauncher, buildLargeCodexTranscript(wsA), "utf8");
+        const safeSessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}` },
+        });
+        expect(safeSessionsRes.status).toBe(200);
+        const safeSnapshot = (await safeSessionsRes.json()) as {
+          sessions: Array<{ pin: string; id: string; agent: string; title: string }>;
+        };
+        const safeTarget = safeSnapshot.sessions.find(
+          (s) => s.agent === "codex" && s.title.includes("rollout-large-safe-launcher"),
+        );
+        expect(safeTarget).toBeDefined();
+
+        maxConcatBytes = 0;
+        const safeStartRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: safeTarget!.pin },
+            level: "activity_plus_chat",
+            admissionMode: "auto",
+            ttl: "1h",
+            online: false,
+            shareAll: false,
+          }),
+        });
+        expect(safeStartRes.status).toBe(200);
+        const safeStartBody = (await safeStartRes.json()) as {
+          shareUrl: string;
+          paused: boolean;
+          pauseReason: string | null;
+        };
+        expect(safeStartBody.paused).toBe(false);
+        expect(safeStartBody.pauseReason).toBeNull();
+        expect(maxConcatBytes).toBeLessThan(8 * 1024);
+
+        const safeLiveTs = new Date(Date.now() + 5_000).toISOString();
+        appendFileSync(
+          safeRolloutLauncher,
+          codexLine({
+            timestamp: safeLiveTs,
+            type: "event_msg",
+            payload: { type: "agent_message", message: "SAFE LARGE FROM-NOW GUEST MESSAGE" },
+          }),
+          "utf8",
+        );
+        const safeKnockRes = await fetch(`${safeStartBody.shareUrl}/api/knock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestName: "SafeLargeGuest", agentName: "test-agent" }),
+        });
+        expect(safeKnockRes.status).toBe(201);
+        const { guestToken: safeGuestToken } = (await safeKnockRes.json()) as { guestToken: string };
+        let safeGuestText = "";
+        await waitFor(async () => {
+          const res = await fetch(`${safeStartBody.shareUrl}/api/stream/events`, {
+            headers: { Authorization: `Bearer ${safeGuestToken}` },
+          });
+          if (res.status !== 200) return false;
+          safeGuestText = JSON.stringify(await res.json());
+          return safeGuestText.includes("SAFE LARGE FROM-NOW GUEST MESSAGE");
+        }, 2500);
+        expect(safeGuestText).toContain("SAFE LARGE FROM-NOW GUEST MESSAGE");
       } finally {
         await launcher.close();
       }
@@ -3052,7 +3121,7 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
       appendFileSync(
         safeRollout,
         codexLine({
-          timestamp: "2026-12-07T12:06:00.000Z",
+          timestamp: new Date(Date.now() + 5_000).toISOString(),
           type: "event_msg",
           payload: { type: "agent_message", message: "Safe live reply after 160KiB streamed prefix" },
         }),

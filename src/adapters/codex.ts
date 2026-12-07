@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
@@ -11,9 +10,11 @@ import {
   WorkspaceDriftError,
 } from "./drift-guard.ts";
 import {
+  DEFAULT_MAX_HISTORY_BYTES,
+  DEFAULT_MAX_HISTORY_EVENTS,
+  DEFAULT_MAX_HISTORY_LINES,
+  HistoryLimitError,
   JsonlFileTailer,
-  parseJsonlBufferForHandoff,
-  readPinnedJsonlFile,
   SourceLostError,
   streamPinnedJsonlPrefixForHandoff,
 } from "./jsonl-tailer.ts";
@@ -26,6 +27,9 @@ export interface CodexAdapterOptions {
    */
   sessionsDir?: string;
   pollIntervalMs?: number;
+  maxHistoryBytes?: number;
+  maxHistoryLines?: number;
+  maxHistoryEvents?: number;
 }
 
 interface CodexRolloutLine {
@@ -201,6 +205,8 @@ interface PendingCall {
   summary: string;
   context: EventContext;
   track: CallTrack;
+  /** True when the tool call opened before a `from_now` sharing cutoff. */
+  preShare?: boolean;
 }
 
 type MessageSource = "event_msg" | "response_item";
@@ -333,7 +339,7 @@ export class CodexSessionParser {
   private readonly pendingCalls = new Map<string, PendingCall>();
   private readonly pendingSubagents = new Map<
     string,
-    { title: string; parentEventId: string; context: EventContext }
+    { title: string; parentEventId: string; context: EventContext; preShare?: boolean }
   >();
   /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
   private readonly startedCalls = new Map<string, CallTrack>();
@@ -346,6 +352,24 @@ export class CodexSessionParser {
 
   get currentContext(): EventContext {
     return cloneContext(this.context);
+  }
+
+  /**
+   * Marks all currently open tool calls and subagents as having started before the `from_now`
+   * sharing cutoff, clearing their historical display fields while retaining all observed path
+   * evidence for workspace drift and blocklist checks upon completion.
+   */
+  markPreShareCutoff(): void {
+    for (const call of this.pendingCalls.values()) {
+      call.preShare = true;
+      call.command = undefined;
+      call.filePath = undefined;
+      call.summary = "Prior tool call";
+    }
+    for (const sub of this.pendingSubagents.values()) {
+      sub.preShare = true;
+      sub.title = "Prior subagent";
+    }
   }
 
   private callContext(...dirs: unknown[]): { context: EventContext; explicitDir: boolean } {
@@ -447,7 +471,7 @@ export class CodexSessionParser {
     if (absFile !== undefined) recordObserved(track, track.observedFiles, absFile);
     if (prior && dirSeen && fileSeen) return [];
 
-    name = pending?.name ?? name;
+    name = pending && !pending.preShare ? pending.name : name;
     command = command ?? pending?.command;
     const summary = command
       ? `${name}: ${command.length > 80 ? `${command.slice(0, 77)}...` : command}`
@@ -458,13 +482,15 @@ export class CodexSessionParser {
     if (!prior) {
       this.pendingCalls.set(callId, { name, command, filePath: absFile, summary, context: { ...context }, track });
     } else if (pending) {
-      if (command && !pending.command) {
+      if (command && !pending.command && !pending.preShare) {
         pending.command = command;
         pending.summary = summary;
       }
       if (absFile !== undefined && track.primaryFile === undefined) {
         track.primaryFile = absFile;
-        pending.filePath = absFile;
+        if (!pending.preShare) {
+          pending.filePath = absFile;
+        }
       }
     }
     this.markCallStarted(callId, track);
@@ -501,13 +527,18 @@ export class CodexSessionParser {
     const repoPath = track.firstExplicitDir ?? track.primaryDir;
     if (repoPath !== undefined) context.repoPath = repoPath;
     // The primary file was anchored to its own start's directory when that start was parsed.
-    const filePath = call.filePath ?? track.primaryFile;
+    // For calls opened before the `from_now` cutoff, suppress historical display fields while
+    // retaining ALL observed directories and files in `context` for drift/blocklist checks.
+    const filePath = call.preShare ? undefined : (call.filePath ?? track.primaryFile);
     const extraPathSet = new Set<string>(context.extraPaths ?? []);
     for (const observed of dirs) {
       if (observed !== repoPath) extraPathSet.add(observed);
     }
     for (const observed of track.observedFiles) {
-      if (observed !== track.primaryFile) extraPathSet.add(observed);
+      if (call.preShare || observed !== track.primaryFile) extraPathSet.add(observed);
+    }
+    if (call.preShare && track.primaryFile !== undefined) {
+      extraPathSet.add(track.primaryFile);
     }
     const extraPaths = [...extraPathSet];
     if (extraPaths.length > 0) context.extraPaths = extraPaths;
@@ -518,10 +549,10 @@ export class CodexSessionParser {
         id: `${id}:out`,
         ts,
         kind: "tool_call",
-        toolName: call.name,
-        summary: `${call.summary} (completed)`,
+        toolName: call.preShare ? "prior_tool_call" : call.name,
+        summary: call.preShare ? "Prior tool call (completed)" : `${call.summary} (completed)`,
         filePath,
-        command: call.command,
+        command: call.preShare ? undefined : call.command,
         rawStdout: output || undefined,
         context,
       },
@@ -775,11 +806,17 @@ export class CodexCliAdapter implements PublisherAdapter {
   readonly kind = "codex" as const;
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxHistoryLines: number;
+  private readonly maxHistoryEvents: number;
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, CodexHistoryHandoff>();
 
   constructor(options: CodexAdapterOptions = {}) {
     this.sessionsDir = options.sessionsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+    this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
+    this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -835,35 +872,43 @@ export class CodexCliAdapter implements PublisherAdapter {
             }
           })()
         : undefined;
-    const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-    });
-
     const parser = new CodexSessionParser();
     const events: RawAgentEvent[] = [];
-    const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
-      const recordEvents = parser.parseLine(trimmed);
-      if (canonicalWorkspaceRoot !== undefined) {
-        const ctxCheck = verifyContextWorkspaceContainment(
-          parser.currentContext,
-          canonicalWorkspaceRoot,
-        );
-        if (!ctxCheck.allowed) {
-          throw new WorkspaceDriftError(ctxCheck.offendingPath);
-        }
-        if (recordEvents.length > 0) {
-          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-          if (!check.allowed) {
-            throw new WorkspaceDriftError(check.offendingPath);
+    const { handoffOffset, prefixSha256, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+      session.sourceLocation,
+      {
+        pinnedDev: session.pinnedDev,
+        pinnedIno: session.pinnedIno,
+        maxFileBytes: this.maxHistoryBytes,
+        maxLines: this.maxHistoryLines,
+      },
+      (trimmed) => {
+        const recordEvents = parser.parseLine(trimmed);
+        if (canonicalWorkspaceRoot !== undefined) {
+          const ctxCheck = verifyContextWorkspaceContainment(
+            parser.currentContext,
+            canonicalWorkspaceRoot,
+          );
+          if (!ctxCheck.allowed) {
+            throw new WorkspaceDriftError(ctxCheck.offendingPath);
+          }
+          if (recordEvents.length > 0) {
+            const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+            if (!check.allowed) {
+              throw new WorkspaceDriftError(check.offendingPath);
+            }
           }
         }
-      }
-      if (recordEvents.length === 0) return;
-      events.push(...recordEvents);
-    });
+        if (recordEvents.length === 0) return;
+        if (events.length + recordEvents.length > this.maxHistoryEvents) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+          );
+        }
+        events.push(...recordEvents);
+      },
+    );
 
-    const prefixSha256 = createHash("sha256").update(content.subarray(0, handoffOffset)).digest("hex");
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,
@@ -908,6 +953,7 @@ export class CodexCliAdapter implements PublisherAdapter {
     let primedIno: bigint | undefined;
     let primedOffset: number | undefined;
     let primedPrefixSha256: string | undefined;
+    let fromNowCutoffOffset: number | undefined;
     let deferredMissing = false;
     if (!handoff && canonicalWorkspaceRoot !== undefined) {
       const explicitMaxBytes =
@@ -915,7 +961,7 @@ export class CodexCliAdapter implements PublisherAdapter {
           ? (session.startOffset < 0 ? 0 : session.startOffset)
           : undefined;
       try {
-        const { handoffOffset, prefixSha256, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+        const { handoffOffset, prefixSha256, fileSize, dev, ino } = streamPinnedJsonlPrefixForHandoff(
           session.sourceLocation,
           {
             pinnedDev: session.pinnedDev,
@@ -926,6 +972,8 @@ export class CodexCliAdapter implements PublisherAdapter {
             parser.parseLine(trimmed);
           },
         );
+        fromNowCutoffOffset = explicitMaxBytes ?? fileSize;
+        parser.markPreShareCutoff();
         primedOffset = handoffOffset;
         primedPrefixSha256 = prefixSha256;
         primedDev = dev;
@@ -976,7 +1024,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
       onError?.(error);
     };
-    const stop = tailer.start((line) => {
+    const stop = tailer.start((line, meta) => {
       if (stopped) return;
       const recordEvents = parser.parseLine(line);
       if (canonicalWorkspaceRoot !== undefined) {
@@ -995,6 +1043,12 @@ export class CodexCliAdapter implements PublisherAdapter {
             return;
           }
         }
+      }
+      if (fromNowCutoffOffset !== undefined && meta.startOffset < fromNowCutoffOffset) {
+        // Boundary-crossing record began before the from_now cutoff: preserve its workspace/drift
+        // state, scrub any newly opened pre-share calls, and suppress outward emission.
+        parser.markPreShareCutoff();
+        return;
       }
       if (recordEvents.length === 0) return;
       for (const ev of recordEvents) {

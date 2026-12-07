@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
@@ -10,10 +9,13 @@ import {
   WorkspaceDriftError,
 } from "./drift-guard.ts";
 import {
+  DEFAULT_MAX_HISTORY_BYTES,
+  DEFAULT_MAX_HISTORY_EVENTS,
+  DEFAULT_MAX_HISTORY_LINES,
+  HistoryLimitError,
   JsonlFileTailer,
-  parseJsonlBufferForHandoff,
-  readPinnedJsonlFile,
   SourceLostError,
+  streamPinnedJsonlPrefixForHandoff,
 } from "./jsonl-tailer.ts";
 import { sameStatId } from "./stat-id.ts";
 
@@ -26,6 +28,9 @@ export interface ClaudeAdapterOptions {
   projectsDir?: string;
   /** Poll interval for JSONL tailer fallback (ms). */
   pollIntervalMs?: number;
+  maxHistoryBytes?: number;
+  maxHistoryLines?: number;
+  maxHistoryEvents?: number;
 }
 
 interface ClaudeContentBlock {
@@ -736,6 +741,9 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   readonly kind = "claude" as const;
   private readonly projectsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxHistoryLines: number;
+  private readonly maxHistoryEvents: number;
   private readonly historyHandoffs = new WeakMap<
     SessionDescriptor,
     {
@@ -751,6 +759,9 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+    this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
+    this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -808,35 +819,42 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
             }
           })()
         : undefined;
-    const { content, dev, ino } = readPinnedJsonlFile(session.sourceLocation, {
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
-    });
     const parser = new ClaudeSessionParser();
     const events: RawAgentEvent[] = [];
-    const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
-      if (canonicalWorkspaceRoot !== undefined) {
-        const rawPaths = extractClaudeRawLineWorkspacePaths(trimmed);
-        if (rawPaths.length > 0) {
-          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
-          if (!rawCheck.allowed) {
-            throw new WorkspaceDriftError(rawCheck.offendingPath);
+    const { handoffOffset, prefixSha256, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+      session.sourceLocation,
+      {
+        pinnedDev: session.pinnedDev,
+        pinnedIno: session.pinnedIno,
+        maxFileBytes: this.maxHistoryBytes,
+        maxLines: this.maxHistoryLines,
+      },
+      (trimmed) => {
+        if (canonicalWorkspaceRoot !== undefined) {
+          const rawPaths = extractClaudeRawLineWorkspacePaths(trimmed);
+          if (rawPaths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+            if (!rawCheck.allowed) {
+              throw new WorkspaceDriftError(rawCheck.offendingPath);
+            }
           }
         }
-      }
-      const recordEvents = parser.parseLine(trimmed);
-      if (recordEvents.length === 0) return;
-      if (canonicalWorkspaceRoot !== undefined) {
-        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-        if (!check.allowed) {
-          throw new WorkspaceDriftError(check.offendingPath);
+        const recordEvents = parser.parseLine(trimmed);
+        if (recordEvents.length === 0) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            throw new WorkspaceDriftError(check.offendingPath);
+          }
         }
-      }
-      events.push(...recordEvents);
-    });
-    const prefixSha256 = createHash("sha256")
-      .update(content.subarray(0, handoffOffset))
-      .digest("hex");
+        if (events.length + recordEvents.length > this.maxHistoryEvents) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+          );
+        }
+        events.push(...recordEvents);
+      },
+    );
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,

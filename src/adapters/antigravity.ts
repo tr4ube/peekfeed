@@ -10,10 +10,13 @@ import {
   WorkspaceDriftError,
 } from "./drift-guard.ts";
 import {
+  DEFAULT_MAX_HISTORY_BYTES,
+  DEFAULT_MAX_HISTORY_EVENTS,
+  DEFAULT_MAX_HISTORY_LINES,
+  HistoryLimitError,
   JsonlFileTailer,
-  parseJsonlBufferForHandoff,
-  readPinnedJsonlFile,
   SourceLostError,
+  streamPinnedJsonlPrefixForHandoff,
 } from "./jsonl-tailer.ts";
 import { sameStatId, statMtimeMs } from "./stat-id.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
@@ -22,6 +25,9 @@ export interface AntigravityAdapterOptions {
   /** Opt-in directory of conversation folders and/or direct JSONL transcript files. */
   brainDir?: string;
   pollIntervalMs?: number;
+  maxHistoryBytes?: number;
+  maxHistoryLines?: number;
+  maxHistoryEvents?: number;
 }
 
 // Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
@@ -434,6 +440,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly brainDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxHistoryLines: number;
+  private readonly maxHistoryEvents: number;
   private readonly historyHandoffs = new WeakMap<
     SessionDescriptor,
     {
@@ -449,6 +458,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   constructor(options: AntigravityAdapterOptions = {}) {
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
     this.pollIntervalMs = options.pollIntervalMs ?? 200;
+    this.maxHistoryBytes = options.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+    this.maxHistoryLines = options.maxHistoryLines ?? DEFAULT_MAX_HISTORY_LINES;
+    this.maxHistoryEvents = options.maxHistoryEvents ?? DEFAULT_MAX_HISTORY_EVENTS;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -518,39 +530,46 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     if (session.pinnedIno !== undefined && !sameStatId(session.pinnedIno, stat.ino)) {
       throw new SourceLostError("Antigravity transcript inode does not match pin");
     }
-    const { content, dev, ino } = readPinnedJsonlFile(path, {
-      pinnedDev: session.pinnedDev ?? stat.dev,
-      pinnedIno: session.pinnedIno ?? stat.ino,
-    });
+    const parser = new AntigravitySessionParser();
+    const events: RawAgentEvent[] = [];
+    const { handoffOffset, prefixSha256, dev, ino } = streamPinnedJsonlPrefixForHandoff(
+      path,
+      {
+        pinnedDev: session.pinnedDev ?? stat.dev,
+        pinnedIno: session.pinnedIno ?? stat.ino,
+        maxFileBytes: this.maxHistoryBytes,
+        maxLines: this.maxHistoryLines,
+      },
+      (trimmed) => {
+        if (canonicalWorkspaceRoot !== undefined) {
+          const rawPaths = extractAntigravityRawLinePaths(trimmed);
+          if (rawPaths.length > 0) {
+            const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
+            if (!rawCheck.allowed) {
+              throw new WorkspaceDriftError(rawCheck.offendingPath);
+            }
+          }
+        }
+        const recordEvents = parser.parseLine(trimmed);
+        if (recordEvents.length === 0) return;
+        if (canonicalWorkspaceRoot !== undefined) {
+          const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
+          if (!check.allowed) {
+            throw new WorkspaceDriftError(check.offendingPath);
+          }
+        }
+        if (events.length + recordEvents.length > this.maxHistoryEvents) {
+          throw new HistoryLimitError(
+            `Transcript history exceeds maximum event count of ${this.maxHistoryEvents}; share with --from-now instead`,
+          );
+        }
+        events.push(...recordEvents);
+      },
+    );
     const post = checkedSource(session.sourceLocation, root);
     if (post.path !== path || post.stat.dev !== dev || post.stat.ino !== ino) {
       throw new SourceLostError("Antigravity transcript changed during history read");
     }
-    const parser = new AntigravitySessionParser();
-    const events: RawAgentEvent[] = [];
-    const handoffOffset = parseJsonlBufferForHandoff(content, (trimmed) => {
-      if (canonicalWorkspaceRoot !== undefined) {
-        const rawPaths = extractAntigravityRawLinePaths(trimmed);
-        if (rawPaths.length > 0) {
-          const rawCheck = verifyPathsWorkspaceContainment(rawPaths, canonicalWorkspaceRoot);
-          if (!rawCheck.allowed) {
-            throw new WorkspaceDriftError(rawCheck.offendingPath);
-          }
-        }
-      }
-      const recordEvents = parser.parseLine(trimmed);
-      if (recordEvents.length === 0) return;
-      if (canonicalWorkspaceRoot !== undefined) {
-        const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);
-        if (!check.allowed) {
-          throw new WorkspaceDriftError(check.offendingPath);
-        }
-      }
-      events.push(...recordEvents);
-    });
-    const prefixSha256 = createHash("sha256")
-      .update(content.subarray(0, handoffOffset))
-      .digest("hex");
     this.historyHandoffs.set(session, {
       sourceLocation: session.sourceLocation,
       offset: handoffOffset,

@@ -21,11 +21,26 @@ export class SourceLostError extends Error {
   }
 }
 
+export class HistoryLimitError extends Error {
+  readonly code = "history_too_large" as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "HistoryLimitError";
+  }
+}
+
+export const DEFAULT_MAX_HISTORY_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_MAX_HISTORY_LINES = 200_000;
+export const DEFAULT_MAX_HISTORY_EVENTS = 50_000;
+
 export interface ReadPinnedJsonlOptions {
   /** Expected device ID for strict open-fd pinning. */
   pinnedDev?: FileStatId;
   /** Expected inode for strict open-fd pinning. */
   pinnedIno?: FileStatId;
+  /** Maximum file size in bytes before failing closed (default: DEFAULT_MAX_HISTORY_BYTES). */
+  maxBytes?: number;
 }
 
 export interface ReadPinnedJsonlResult {
@@ -40,6 +55,17 @@ export interface StreamJsonlPrefixOptions {
   chunkSize?: number;
   /** Maximum single-line byte length before failing closed (default: 16 MiB). */
   maxLineBytes?: number;
+  /** Optional hard cap on total bytes scanned; throws HistoryLimitError before reading if exceeded. */
+  maxFileBytes?: number;
+  /** Optional hard cap on total lines scanned (including blank lines); throws HistoryLimitError if exceeded. */
+  maxLines?: number;
+}
+
+export interface JsonlLineMeta {
+  /** Exact file byte offset where this line begins. */
+  startOffset: number;
+  /** Exact file byte offset immediately after this line's terminating newline. */
+  endOffset: number;
 }
 
 export interface StreamPinnedJsonlPrefixOptions
@@ -125,6 +151,10 @@ export function readPinnedJsonlFile(
   if (options.pinnedIno !== undefined && expectedIno === undefined) {
     throw new SourceLostError("Source file inode pin is invalid or lost precision");
   }
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new SourceLostError("Source file maximum history size is invalid");
+  }
 
   let pathStat: BigIntStats;
   try {
@@ -177,6 +207,11 @@ export function readPinnedJsonlFile(
     if (fileSize === undefined) {
       throw new SourceLostError("Source file size exceeds supported range");
     }
+    if (fileSize > maxBytes) {
+      throw new HistoryLimitError(
+        `Transcript history exceeds maximum size of ${maxBytes} bytes; share with --from-now instead`,
+      );
+    }
 
     const chunkSize = 65536;
     while (bytesRead < fileSize) {
@@ -193,6 +228,11 @@ export function readPinnedJsonlFile(
       }
       if (n <= 0) {
         throw new SourceLostError("Source file shrunk during history read");
+      }
+      if (bytesRead + n > maxBytes) {
+        throw new HistoryLimitError(
+          `Transcript history exceeds maximum size of ${maxBytes} bytes; share with --from-now instead`,
+        );
       }
       chunks.push(buf.subarray(0, n));
       bytesRead += n;
@@ -303,6 +343,21 @@ export function streamJsonlFdPrefixWithDigest(
   if (!Number.isSafeInteger(targetBytes) || targetBytes < 0) {
     throw new SourceLostError("Invalid prefix byte length");
   }
+  const maxFileBytes = options.maxFileBytes;
+  if (maxFileBytes !== undefined) {
+    if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 0) {
+      throw new SourceLostError("Invalid maximum history byte limit");
+    }
+    if (targetBytes > maxFileBytes) {
+      throw new HistoryLimitError(
+        `Transcript history exceeds maximum size of ${maxFileBytes} bytes; share with --from-now instead`,
+      );
+    }
+  }
+  const maxLines = options.maxLines;
+  if (maxLines !== undefined && (!Number.isSafeInteger(maxLines) || maxLines < 0)) {
+    throw new SourceLostError("Invalid maximum history line limit");
+  }
   const hash = createHash("sha256");
   if (targetBytes === 0) {
     return { handoffOffset: 0, prefixSha256: hash.digest("hex") };
@@ -314,6 +369,7 @@ export function streamJsonlFdPrefixWithDigest(
 
   let fileOffset = 0;
   let lineStartOffset = 0;
+  let linesScanned = 0;
   let partialChunks: Buffer[] = [];
   let partialBytes = 0;
 
@@ -339,6 +395,12 @@ export function streamJsonlFdPrefixWithDigest(
     let nlIdx = chunk.indexOf(0x0a, cursor);
 
     while (nlIdx !== -1) {
+      linesScanned += 1;
+      if (maxLines !== undefined && linesScanned > maxLines) {
+        throw new HistoryLimitError(
+          `Transcript history exceeds maximum line count of ${maxLines}; share with --from-now instead`,
+        );
+      }
       const segment = chunk.subarray(cursor, nlIdx);
       const totalLineBytes = partialBytes + segment.length;
       if (totalLineBytes > maxLineBytes) {
@@ -413,6 +475,12 @@ export function streamJsonlFdPrefixWithDigest(
       isValidJson = false;
     }
     if (isValidJson) {
+      linesScanned += 1;
+      if (maxLines !== undefined && linesScanned > maxLines) {
+        throw new HistoryLimitError(
+          `Transcript history exceeds maximum line count of ${maxLines}; share with --from-now instead`,
+        );
+      }
       for (const p of partialChunks) {
         hash.update(p);
       }
@@ -459,8 +527,18 @@ export function streamPinnedJsonlPrefixForHandoff(
   if (options.pinnedIno !== undefined && expectedIno === undefined) {
     throw new SourceLostError("Source file inode pin is invalid or lost precision");
   }
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_HISTORY_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new SourceLostError("Source file maximum history size is invalid");
+  }
   if (options.maxBytes !== undefined && (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 0)) {
     throw new SourceLostError("Source file start offset is invalid");
+  }
+  if (options.maxFileBytes !== undefined && (!Number.isSafeInteger(options.maxFileBytes) || options.maxFileBytes < 0)) {
+    throw new SourceLostError("Invalid maximum history byte limit");
+  }
+  if (options.maxLines !== undefined && (!Number.isSafeInteger(options.maxLines) || options.maxLines < 0)) {
+    throw new SourceLostError("Invalid maximum history line limit");
   }
 
   let pathStat: BigIntStats;
@@ -516,9 +594,16 @@ export function streamPinnedJsonlPrefixForHandoff(
     }
 
     const targetBytes = options.maxBytes ?? fileSize;
+    if (options.maxFileBytes !== undefined && targetBytes > options.maxFileBytes) {
+      throw new HistoryLimitError(
+        `Transcript history exceeds maximum size of ${options.maxFileBytes} bytes; share with --from-now instead`,
+      );
+    }
     const { handoffOffset, prefixSha256 } = streamJsonlFdPrefixWithDigest(fd, targetBytes, onLine, {
       chunkSize: options.chunkSize,
       maxLineBytes: options.maxLineBytes,
+      maxFileBytes: options.maxFileBytes,
+      maxLines: options.maxLines,
     });
 
     const postFdStat = fstatSync(fd, { bigint: true });
@@ -601,6 +686,7 @@ export class JsonlFileTailer {
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
   private offset = 0;
+  private currentLineStartOffset = 0;
   private consumedPrefixHash?: Hash;
   private lastStatMtimeNs?: bigint;
   private lastStatCtimeNs?: bigint;
@@ -774,6 +860,7 @@ export class JsonlFileTailer {
       this.pinnedDev = fdStat.dev;
       this.pinnedIno = fdStat.ino;
       this.offset = startOffset;
+      this.currentLineStartOffset = startOffset;
       this.consumedPrefixHash = prefixHash;
       this.lastStatMtimeNs = verifiedStat.mtimeNs;
       this.lastStatCtimeNs = verifiedStat.ctimeNs;
@@ -789,7 +876,7 @@ export class JsonlFileTailer {
     }
   }
 
-  start(onLine: (line: string) => void, onError?: (err: Error) => void): () => void {
+  start(onLine: (line: string, meta: JsonlLineMeta) => void, onError?: (err: Error) => void): () => void {
     this.stopped = false;
     let initialDrain = true;
     let startupError: Error | undefined;
@@ -867,6 +954,7 @@ export class JsonlFileTailer {
             return;
           }
           this.offset = 0;
+          this.currentLineStartOffset = 0;
           this.pendingChunks = [];
           this.pendingBytes = 0;
           if (this.verifyPrefixContinuity) {
@@ -948,10 +1036,11 @@ export class JsonlFileTailer {
           this.lastStatMtimeNs = postFdStat.mtimeNs;
           this.lastStatCtimeNs = postFdStat.ctimeNs;
 
+          const chunkStartOffset = this.offset;
           const incoming = readBuf.subarray(0, bytesRead);
           this.consumedPrefixHash?.update(incoming);
           this.offset += bytesRead;
-          const lines: string[] = [];
+          const lines: Array<{ raw: string; startOffset: number; endOffset: number }> = [];
           let cursor = 0;
           let nlIdx = incoming.indexOf(0x0a, cursor);
           while (nlIdx !== -1) {
@@ -960,6 +1049,9 @@ export class JsonlFileTailer {
               failLost("JSONL line exceeds maximum buffered size");
               return;
             }
+            const lineStartOffset =
+              this.pendingChunks.length > 0 ? this.currentLineStartOffset : chunkStartOffset + cursor;
+            const lineEndOffset = chunkStartOffset + nlIdx + 1;
             let lineBuf: Buffer;
             if (this.pendingChunks.length > 0) {
               if (segment.length > 0) {
@@ -980,13 +1072,21 @@ export class JsonlFileTailer {
             if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
               lineEnd -= 1;
             }
-            lines.push(lineBuf.subarray(0, lineEnd).toString("utf8"));
+            lines.push({
+              raw: lineBuf.subarray(0, lineEnd).toString("utf8"),
+              startOffset: lineStartOffset,
+              endOffset: lineEndOffset,
+            });
 
             cursor = nlIdx + 1;
+            this.currentLineStartOffset = chunkStartOffset + cursor;
             nlIdx = incoming.indexOf(0x0a, cursor);
           }
 
           if (cursor < incoming.length) {
+            if (this.pendingChunks.length === 0) {
+              this.currentLineStartOffset = chunkStartOffset + cursor;
+            }
             const tail = Buffer.from(incoming.subarray(cursor));
             if (this.pendingBytes + tail.length > DEFAULT_MAX_LINE_BYTES) {
               failLost("JSONL line exceeds maximum buffered size");
@@ -996,11 +1096,11 @@ export class JsonlFileTailer {
             this.pendingBytes += tail.length;
           }
 
-          for (const rawLine of lines) {
+          for (const entry of lines) {
             if (this.stopped) break;
-            const trimmed = rawLine.trim();
+            const trimmed = entry.raw.trim();
             if (trimmed) {
-              onLine(trimmed);
+              onLine(trimmed, { startOffset: entry.startOffset, endOffset: entry.endOffset });
             }
           }
         }
@@ -1047,6 +1147,7 @@ export class JsonlFileTailer {
 
   stop(): void {
     this.stopped = true;
+    this.currentLineStartOffset = 0;
     this.pendingChunks = [];
     this.pendingBytes = 0;
     this.consumedPrefixHash = undefined;
