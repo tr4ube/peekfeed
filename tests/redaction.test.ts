@@ -158,7 +158,7 @@ describe("Stage 2: Synthetic dummy .env literal masker", () => {
     expect(parsed).toEqual(["dummy_token_abc123"]);
   });
 
-  test("parseEnvLiterals handles unquoted inline #comments across dotenv and python-dotenv semantics", () => {
+  test("parseEnvLiterals handles unquoted inline #comments across dotenv, python-dotenv, and shell semantics", () => {
     const parsed = parseEnvLiterals(
       [
         "TOKEN=dummy-value#comment",
@@ -168,7 +168,8 @@ describe("Stage 2: Synthetic dummy .env literal masker", () => {
         "SPACED_TOKEN = dummy-spaced   # trailing comment",
         "export EXPORTED_SECRET=dummy-exported#c",
         "export   PADDED_KEY=dummy-padded",
-        "EMPTY_TOKEN=#only-a-comment",
+        "LEADING_HASH_TOKEN=#dummy-leading-hash # trailing comment",
+        "EMPTY_TOKEN= #only-a-comment",
         "WS_TOKEN=\"        \"",
         "# FULL_LINE_TOKEN=dummy-commented-out",
         "   # INDENTED_TOKEN=dummy-indented-comment",
@@ -183,6 +184,7 @@ describe("Stage 2: Synthetic dummy .env literal masker", () => {
     expect(parsed).toContain("dummy-exported");
     expect(parsed).toContain("dummy-exported#c");
     expect(parsed).toContain("dummy-padded");
+    expect(parsed).toContain("#dummy-leading-hash");
     expect(parsed).not.toContain("only-a-comment");
     expect(parsed).not.toContain("#only-a-comment");
     expect(parsed.some((v) => v.includes("trailing comment"))).toBe(false);
@@ -198,7 +200,7 @@ describe("Stage 2: Synthetic dummy .env literal masker", () => {
       expect(env.SINGLE).toBe("dummy-value#kept");
     }
 
-    // The masker catches both strict-comment and python-dotenv embedded-# readings.
+    // The masker catches strict-comment, python-dotenv embedded-#, and POSIX shell leading-# readings.
     const masker = new EnvLiteralMasker(parsed);
     const masked = masker.mask("app booted with token=dummy-value and quoted=dummy-value#kept");
     expect(masked.text).not.toContain("dummy-value");
@@ -206,6 +208,9 @@ describe("Stage 2: Synthetic dummy .env literal masker", () => {
     const maskedEmbedded = masker.mask("python-dotenv token=dummy-value#comment");
     expect(maskedEmbedded.text).toBe("python-dotenv token=[REDACTED:ENV]");
     expect(maskedEmbedded.count).toBe(1);
+    const maskedLeading = masker.mask("shell token=#dummy-leading-hash");
+    expect(maskedLeading.text).toBe("shell token=[REDACTED:ENV]");
+    expect(maskedLeading.count).toBe(1);
   });
 
   test("parseEnvLiterals handles CRLF, multiline quotes, escapes and unclosed quotes", () => {

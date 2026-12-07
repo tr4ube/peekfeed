@@ -3541,8 +3541,10 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
         "SAFE_PREFIX_TOKEN=true#sample",
         "APP_CONFIG=ab#sample",
         "MULTI_HASH_TOKEN=a#b#c # comment",
-        "EMPTY_TOKEN=#only-a-comment",
+        "LEADING_HASH_TOKEN=#synthetic_dummy # trailing comment",
+        "EMPTY_TOKEN= # only a comment",
         "SPACED_EMPTY=   #only-a-comment",
+        "TAB_EMPTY=\t#only-a-comment",
       ].join("\n"),
     );
 
@@ -3552,7 +3554,9 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
     expect(bothParsed).not.toContain("true");
     expect(bothParsed).toContain("ab#sample");
     expect(bothParsed).toContain("a#b#c");
+    expect(bothParsed).toContain("#synthetic_dummy");
     expect(bothParsed).not.toContain("#only-a-comment");
+    expect(bothParsed.some((v) => v.includes("only a comment"))).toBe(false);
     expect(bothParsed.some((v) => v.includes("trailing comment"))).toBe(false);
 
     const bothMasker = new EnvLiteralMasker(bothParsed);
@@ -3561,6 +3565,55 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
     expect(bothMasker.mask("true#sample")).toEqual({ text: "[REDACTED:ENV]", count: 1 });
     expect(bothMasker.mask("true")).toEqual({ text: "true", count: 0 });
     expect(bothMasker.mask("a#b#c")).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+    expect(bothMasker.mask("#synthetic_dummy")).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+  });
+
+  test("extracts and masks unquoted secrets starting with # immediately after = while ignoring whitespace-preceded # comments", () => {
+    for (const envBody of [
+      "TOKEN=#synthetic_dummy",
+      "TOKEN=#synthetic_dummy # trailing comment",
+      "TOKEN=#synthetic_dummy\t# tab comment",
+      "TOKEN=#synthetic_dummy   ",
+      "export TOKEN=#synthetic_dummy",
+      "APP_CONFIG=#synthetic_dummy",
+    ]) {
+      const parsed = parseEnvLiterals(envBody);
+      expect(parsed).toContain("#synthetic_dummy");
+      expect(parsed.some((v) => v.includes("comment"))).toBe(false);
+
+      const masker = new EnvLiteralMasker(parsed);
+      expect(masker.mask("#synthetic_dummy")).toEqual({ text: "[REDACTED:ENV]", count: 1 });
+      expect(masker.mask("printed token=#synthetic_dummy ok")).toEqual({
+        text: "printed token=[REDACTED:ENV] ok",
+        count: 1,
+      });
+      expect(masker.mask("trailing comment")).toEqual({ text: "trailing comment", count: 0 });
+    }
+
+    // Whitespace between `=` and `#` begins a comment in POSIX sh / Bash and dotenv runtimes.
+    const commentsOnly = parseEnvLiterals(
+      [
+        "TOKEN= # only a comment",
+        "TOKEN=   #only-a-comment",
+        "TOKEN=\t#tab-comment",
+        "APP_CONFIG= # long_comment_that_would_pass_minlen",
+      ].join("\n"),
+    );
+    expect(commentsOnly).toEqual([]);
+
+    // Length thresholds still apply to leading-# unquoted values.
+    const shortParsed = parseEnvLiterals(
+      [
+        "TOKEN=#ab",
+        "APP_CONFIG=#short",
+        "TOKEN=#a#b # comment",
+      ].join("\n"),
+    );
+    expect(shortParsed).toEqual(["#a#b"]);
+    expect(new EnvLiteralMasker(shortParsed).mask("#a#b")).toEqual({
+      text: "[REDACTED:ENV]",
+      count: 1,
+    });
   });
 
   test("extracts and masks both multiline backtick spans and intervening standalone assignments", () => {

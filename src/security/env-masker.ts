@@ -177,8 +177,10 @@ function addUnquotedVariants(values: Set<string>, rawValue: string): void {
   if (strictValue) {
     values.add(strictValue);
   }
-  if (hashIdx > 0) {
-    // python-dotenv and shell-like parsers preserve embedded `#` unless preceded by whitespace.
+  if (hashIdx !== -1) {
+    // POSIX sh / Bash (`source .env`) and python-dotenv preserve `#` unless preceded by
+    // whitespace — including a leading `#` immediately after `=` (`TOKEN=#secret`), while
+    // `TOKEN= # comment` has whitespace before `#` and remains a comment.
     const wsHashIdx = rawValue.search(/\s#/);
     const embeddedHashValue = (wsHashIdx === -1 ? rawValue : rawValue.slice(0, wsHashIdx)).trim();
     if (embeddedHashValue) {
@@ -191,10 +193,11 @@ function addUnquotedVariants(values: Set<string>, rawValue: string): void {
  * Dotenv-compatible assignment parser covering cross-runtime differences across Node's
  * `util.parseEnv`, Bun, npm `dotenv`, `python-dotenv`, `godotenv`, and shell-like loaders:
  *
- * - unquoted values with embedded `#` report both the strict-comment reading (cut at the first
- *   `#`, matching Node `util.parseEnv` / Bun / npm `dotenv`) and the embedded-`#` reading
- *   (preserving `#` not preceded by whitespace and cutting only at whitespace-introduced `#`,
- *   matching `python-dotenv` / shell-like parsers) before length filtering;
+ * - unquoted values with embedded or leading `#` report both the strict-comment reading (cut at
+ *   the first `#`, matching Node `util.parseEnv` / Bun / npm `dotenv`) and the shell /
+ *   `python-dotenv` reading (preserving `#` not preceded by whitespace — including a leading `#`
+ *   immediately after `=` as in `TOKEN=#secret` — while still treating whitespace-introduced `#`
+ *   such as `TOKEN= # comment` as a comment) before length filtering;
  * - `'...'`, `"..."` and `` `...` `` values keep `#` literally and may span multiple lines;
  * - `` `...` `` quotes are not recognized by `python-dotenv` (which treats backticks as ordinary
  *   characters), so backtick values also record the unquoted line reading and multiline backtick
@@ -252,7 +255,8 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
 
       const strictKey = STRICT_ENV_KEY_RE.test(key);
 
-      let i = pos + eqIndex + 1;
+      const rhsStart = pos + eqIndex + 1;
+      let i = rhsStart;
       while (i < lineEnd && isInlineSpace(src[i])) {
         i += 1;
       }
@@ -339,7 +343,7 @@ function parseEnvAssignments(content: string): Array<{ key: string; values: stri
         continue;
       }
 
-      const rawValue = src.slice(i, lineEnd);
+      const rawValue = src.slice(rhsStart, lineEnd);
       const unquotedValues = new Set<string>();
       addUnquotedVariants(unquotedValues, rawValue);
       out.push({ key, values: Array.from(unquotedValues) });
