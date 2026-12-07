@@ -1226,6 +1226,8 @@ const PICKER_SCRIPT = `
     const NONCE_POLL_TIMEOUT_MS = 5000;
     const LAUNCHER_READ_TIMEOUT_MS = 8000;
     const activeReadTimeouts = new Set();
+    const activeShareReadTimeouts = new Set();
+    let activeShareRequestSeq = 0;
     let sessionBearer = "";
     let bearerExpiresAt = 0;
     let bearerGeneration = 0;
@@ -1550,8 +1552,20 @@ const PICKER_SCRIPT = `
       return createRequestTimeout(timeoutMs, "Bearer refresh");
     }
 
+    function invalidateActiveShareReads(reason) {
+      activeShareRequestSeq += 1;
+      for (const reqTimeout of Array.from(activeShareReadTimeouts)) {
+        activeShareReadTimeouts.delete(reqTimeout);
+        activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error(reason || "Active share read superseded")); } catch {}
+        reqTimeout.cleanup();
+      }
+      return activeShareRequestSeq;
+    }
+
     function enterReauthState() {
       stopNoncePolling();
+      invalidateActiveShareReads("Reauth required");
       for (const reqTimeout of Array.from(activeReadTimeouts)) {
         activeReadTimeouts.delete(reqTimeout);
         try { reqTimeout.abort(new Error("Reauth required")); } catch {}
@@ -2516,15 +2530,17 @@ const PICKER_SCRIPT = `
 
     async function fetchActiveShare() {
       if (authState !== "ready") return false;
+      const reqSeq = invalidateActiveShareReads("Superseded by newer active share read");
       const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Active share fetch");
       activeReadTimeouts.add(reqTimeout);
+      activeShareReadTimeouts.add(reqTimeout);
       try {
         const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
         const res = await reqTimeout.race(authenticatedFetch("/api/launcher/active", fetchOpts, false));
-        if (!res || authState !== "ready" || reqTimeout.isAborted()) return false;
+        if (!res || authState !== "ready" || reqTimeout.isAborted() || reqSeq !== activeShareRequestSeq) return false;
         if (!res.ok) return false;
         const data = await reqTimeout.race(res.json());
-        if (authState !== "ready" || reqTimeout.isAborted()) return false;
+        if (authState !== "ready" || reqTimeout.isAborted() || reqSeq !== activeShareRequestSeq) return false;
         activeShare = data && data.active && data.share ? data.share : null;
         pendingKnocks = Array.isArray(data && data.pendingKnocks)
           ? data.pendingKnocks
@@ -2537,6 +2553,7 @@ const PICKER_SCRIPT = `
       } catch {
         return false;
       } finally {
+        activeShareReadTimeouts.delete(reqTimeout);
         activeReadTimeouts.delete(reqTimeout);
         reqTimeout.cleanup();
       }
@@ -2618,6 +2635,7 @@ const PICKER_SCRIPT = `
       showBanner("");
       const willUseTunnel = Boolean(payload.online && tunnelAvailable);
       isBusy = true;
+      invalidateActiveShareReads("Start share started");
       busyActionLabel = willUseTunnel ? "トンネル接続中..." : "起動中...";
       busyTargetKey = targetKey;
       renderAll();
@@ -2648,6 +2666,7 @@ const PICKER_SCRIPT = `
         }
 
         stopNoncePolling();
+        invalidateActiveShareReads("Start share succeeded");
         lastFailedStart = null;
         activeShare = startedShare;
         pendingKnocks = Array.isArray(data && data.pendingKnocks)
@@ -2737,6 +2756,7 @@ const PICKER_SCRIPT = `
       if (isBusy || authState !== "ready") return;
       showBanner("");
       isBusy = true;
+      invalidateActiveShareReads("Stop share started");
       busyActionLabel = "停止中...";
       busyTargetKey = "stop";
       renderAll();
@@ -2761,6 +2781,7 @@ const PICKER_SCRIPT = `
           showBanner("共有の停止に失敗しました (" + res.status + ")", "error");
           return;
         }
+        invalidateActiveShareReads("Stop share succeeded");
         activeShare = null;
         pendingKnocks = [];
         clipboardRecoveryNeeded = false;
@@ -2784,6 +2805,7 @@ const PICKER_SCRIPT = `
         return;
       }
       isBusy = true;
+      invalidateActiveShareReads("Knock response started");
       busyActionLabel = "処理中...";
       busyTargetKey = "knock:" + guestId;
       renderAll();
@@ -2804,6 +2826,7 @@ const PICKER_SCRIPT = `
           showBanner("ノックの" + (decision === "approve" ? "許可" : "拒否") + "に失敗しました (" + res.status + ")", "error");
           return;
         }
+        invalidateActiveShareReads("Knock response succeeded");
         pendingKnocks = pendingKnocks.filter((k) => String(k.id || k.guestId || "") !== guestId);
         renderAll();
         await fetchActiveShare();
@@ -2820,6 +2843,7 @@ const PICKER_SCRIPT = `
     async function updateLiveShareOption(kind, body) {
       if (!activeShare || !activeShare.shareId || isBusy || authState !== "ready") return;
       isBusy = true;
+      invalidateActiveShareReads("Live share option update started");
       busyActionLabel = "更新中...";
       busyTargetKey = "live-opt";
       renderAll();

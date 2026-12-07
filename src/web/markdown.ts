@@ -376,13 +376,16 @@ function matchHeading(line) {
     i += 1;
   }
   if (i === spaceStart) return null;
+  if (i === len) {
+    if (i - spaceStart < 2) return null;
+    return { level: level, text: line.charAt(len - 1) };
+  }
   var end = len;
   while (end > i) {
     var ech = line.charCodeAt(end - 1);
     if (ech !== 32 && ech !== 9) break;
     end -= 1;
   }
-  if (end <= i) return null;
   var hashEnd = end;
   while (hashEnd > i && line.charCodeAt(hashEnd - 1) === 35) {
     hashEnd -= 1;

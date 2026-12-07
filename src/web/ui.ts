@@ -3165,6 +3165,7 @@ ${SHARED_VIEWER_JS}
     let sseReconnectTimer = null;
     const MAX_DISCLOSURE_RESYNC_RETRIES = 5;
     const DISCLOSURE_RESYNC_FETCH_TIMEOUT_MS = 10000;
+    const POLL_FETCH_TIMEOUT_BUFFER_MS = 10000;
     const MAX_RESYNC_LIVE_BUFFER_EVENTS = 1000;
     const MAX_RESYNC_LIVE_BUFFER_BYTES = 2 * 1024 * 1024;
     const MAX_RESYNC_OVERFLOW_BUCKET_RANGES = 512;
@@ -3179,6 +3180,8 @@ ${SHARED_VIEWER_JS}
     let lastSseMessageAt = 0;
     let sseErrored = false;
     let pollInFlight = false;
+    let activePollAbortController = null;
+    let pollRearmTimer = null;
     let fallbackPollTimer = null;
     let ttlTimer = null;
     let statusRefreshTimer = null;
@@ -3256,6 +3259,22 @@ ${SHARED_VIEWER_JS}
       }
       activeResyncLiveBuffer = null;
       activeResyncEpoch = -1;
+    }
+
+    function clearPollRearmTimer() {
+      if (pollRearmTimer !== null) {
+        clearTimeout(pollRearmTimer);
+        pollRearmTimer = null;
+      }
+    }
+
+    function abortActivePoll() {
+      clearPollRearmTimer();
+      if (activePollAbortController) {
+        const ctrl = activePollAbortController;
+        activePollAbortController = null;
+        try { ctrl.abort(); } catch {}
+      }
     }
 
     function clearDisclosureResyncState() {
@@ -3588,6 +3607,7 @@ ${SHARED_VIEWER_JS}
       clearDisclosureResyncRetry();
       clearSseReconnectTimer();
       abortActiveResync();
+      abortActivePoll();
       if (fallbackPollTimer !== null) {
         clearInterval(fallbackPollTimer);
         fallbackPollTimer = null;
@@ -4240,7 +4260,9 @@ ${SHARED_VIEWER_JS}
       return {
         signal: controller ? controller.signal : undefined,
         race(promise) {
-          return Promise.race([promise, abortPromise]);
+          const p = Promise.resolve(promise);
+          p.catch(() => {});
+          return Promise.race([p, abortPromise]);
         },
         isTimedOut() {
           return timedOut;
@@ -5922,28 +5944,42 @@ ${SHARED_VIEWER_JS}
 
       const waitMs = opts && typeof opts.waitMs === "number" && opts.waitMs > 0 ? opts.waitMs : 0;
       const waitParam = waitMs > 0 ? "&waitMs=" + encodeURIComponent(String(waitMs)) : "";
+      const pollTimeoutMs = waitMs + POLL_FETCH_TIMEOUT_BUFFER_MS;
+      clearPollRearmTimer();
+      const pollController = typeof AbortController === "function" ? new AbortController() : null;
+      activePollAbortController = pollController;
+      const pollTimeout = createFetchTimeout(
+        pollTimeoutMs,
+        pollController ? pollController.signal : undefined,
+      );
       pollInFlight = true;
       let pollSucceeded = false;
       const activeEpoch = syncEpoch;
       try {
         const requestedCursor = getMaxSeq();
-        const res = await fetch(
-          "/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200" + waitParam,
-          { headers: { "Authorization": "Bearer " + guestToken } },
+        const fetchOpts = { headers: { "Authorization": "Bearer " + guestToken } };
+        if (pollTimeout.signal) fetchOpts.signal = pollTimeout.signal;
+        const res = await pollTimeout.race(
+          fetch(
+            "/api/stream/events?afterSeq=" + encodeURIComponent(String(getMaxSeq())) + "&limit=200" + waitParam,
+            fetchOpts,
+          ),
         );
         if (activeEpoch !== syncEpoch) return;
         if (streamState !== "active") return;
+        if (pollTimeout.signal && pollTimeout.signal.aborted) return;
         if (isTerminalStreamStatus(res.status)) {
           let errBody = null;
-          try { errBody = await res.json(); } catch {}
-          if (activeEpoch !== syncEpoch || streamState !== "active") return;
+          try { errBody = await pollTimeout.race(res.json()); } catch {}
+          if (activeEpoch !== syncEpoch || streamState !== "active" || (pollController && pollController.signal.aborted)) return;
           await applyTerminalStreamStatus(res.status, errBody, activeEpoch);
           return;
         }
         if (!res.ok) return;
-        const payload = await res.json();
+        const payload = await pollTimeout.race(res.json());
         if (activeEpoch !== syncEpoch) return;
         if (streamState !== "active") return;
+        if (pollTimeout.signal && pollTimeout.signal.aborted) return;
         if (!isValidStreamEventsPage(payload, requestedCursor)) return;
         pollSucceeded = true;
 
@@ -6044,9 +6080,24 @@ ${SHARED_VIEWER_JS}
           scheduleRefreshStatus(200);
         }
       } catch {} finally {
+        pollTimeout.cleanup();
+        if (activePollAbortController === pollController) {
+          activePollAbortController = null;
+        }
         pollInFlight = false;
-        if (pollSucceeded && waitMs > 0 && streamState === "active" && document.visibilityState !== "hidden" && isSseStale()) {
-          setTimeout(() => { void pollIncrementalEvents({ waitMs }); }, 50);
+        if (
+          pollSucceeded &&
+          waitMs > 0 &&
+          streamState === "active" &&
+          document.visibilityState !== "hidden" &&
+          isSseStale() &&
+          (!pollController || !pollController.signal.aborted)
+        ) {
+          clearPollRearmTimer();
+          pollRearmTimer = setTimeout(() => {
+            pollRearmTimer = null;
+            void pollIncrementalEvents({ waitMs });
+          }, 50);
         }
       }
     }

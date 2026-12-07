@@ -238,6 +238,8 @@ function createPickerHarness(opts: PickerHarnessOptions) {
       selectCandidateExplicitly,
       requestHistoryPreview,
       startShare,
+      stopShare,
+      updateLiveShareOption,
       setBusy: (v) => { isBusy = v; },
       setBearerExpiresAt: (v) => { bearerExpiresAt = v; },
       setAuthState: (v) => { authState = v; },
@@ -248,6 +250,7 @@ function createPickerHarness(opts: PickerHarnessOptions) {
         bearerExpiresAt,
         isBusy,
         activeShare,
+        activeShareRequestSeq,
         pinnedSessionKey,
         explicitlySelectedKey,
         pinnedSessionObj,
@@ -298,6 +301,8 @@ function createPickerHarness(opts: PickerHarnessOptions) {
     selectCandidateExplicitly: (k: string) => void;
     requestHistoryPreview: () => Promise<void>;
     startShare: (target: unknown, key: string) => Promise<void>;
+    stopShare: () => Promise<void>;
+    updateLiveShareOption: (kind: string, body: Record<string, unknown>) => Promise<void>;
     setBusy: (v: boolean) => void;
     setBearerExpiresAt: (v: number) => void;
     setAuthState: (v: string) => void;
@@ -308,6 +313,7 @@ function createPickerHarness(opts: PickerHarnessOptions) {
       bearerExpiresAt: number;
       isBusy: boolean;
       activeShare: Record<string, unknown> | null;
+      activeShareRequestSeq: number;
       pinnedSessionKey: string;
       explicitlySelectedKey: string;
       pinnedSessionObj: Record<string, unknown> | null;
@@ -382,6 +388,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
   };
 
   const docListeners = new Map<string, Array<(e: unknown) => void>>();
+  const winListeners = new Map<string, Array<(e: unknown) => void>>();
   const scheduledTimeouts: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
   const scheduledIntervals: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
   let nextTimerId = 1;
@@ -412,7 +419,11 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     innerHeight: 800,
     scrollY: 0,
     scrollTo: () => {},
-    addEventListener: () => {},
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = winListeners.get(type) ?? [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
   };
 
   const createdEventSources: Array<{ url: string; closed: boolean; listeners: Map<string, Array<(e: unknown) => void>> }> = [];
@@ -592,6 +603,10 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     scheduledTimeouts,
     scheduledIntervals,
     createdEventSources,
+    dispatchWinEvent: (type: string, ev?: unknown) => {
+      const hs = winListeners.get(type) ?? [];
+      for (const fn of hs) fn(ev ?? {});
+    },
   };
 }
 
@@ -1923,6 +1938,19 @@ describe("Web UI Hardening regressions", () => {
     expect(renderSafeMarkdown("# C#")).toContain("<h1>C#</h1>");
     expect(renderSafeMarkdown("   ### Foo   ###   ")).toContain("<h3>Foo</h3>");
     expect(renderSafeMarkdown("# ###")).toContain("<h1>###</h1>");
+    // Whitespace-only headings preserve exact base regex semantics while remaining O(n)
+    expect(renderSafeMarkdown("#   ")).toBe('<div class="md-body"><h1> </h1></div>');
+    expect(renderSafeMarkdown("##  ")).toBe('<div class="md-body"><h2> </h2></div>');
+    expect(renderSafeMarkdown("#   \t ")).toBe('<div class="md-body"><h1> </h1></div>');
+    expect(renderSafeMarkdown("  ##  \t")).toBe('<div class="md-body"><h2>\t</h2></div>');
+    // Single trailing whitespace after hashes did not match base regex (.+? requires >= 1 char after [ \t]+)
+    expect(renderSafeMarkdown("# ")).toBe('<div class="md-body"><p># </p></div>');
+    expect(renderSafeMarkdown("## ")).toBe('<div class="md-body"><p>## </p></div>');
+    const headingSpacesAdversarial = "#" + " ".repeat(99995);
+    const t4 = performance.now();
+    const hSpacesOut = renderSafeMarkdown(headingSpacesAdversarial);
+    expect(performance.now() - t4).toBeLessThan(150);
+    expect(hSpacesOut).toBe('<div class="md-body"><h1> </h1></div>');
     expect(renderSafeMarkdown("####### Not a heading")).not.toContain("<h");
     expect(renderSafeMarkdown("    # Four leading spaces")).not.toContain("<h1>");
     expect(renderSafeMarkdown("```\ncode\n   ```   ")).toContain("code</code></pre>");
@@ -8706,5 +8734,360 @@ describe("Web UI Hardening regressions", () => {
     expect(() => h.api.toggleFileFilter("src/other.ts")).not.toThrow();
     expect(() => h.api.renderFeed()).not.toThrow();
     expect(h.getEl("g-feed").innerHTML).not.toContain("Updated src/app.ts cleanly");
+  });
+
+  test("Astra R15-1: stale fetchActiveShare response cannot overwrite confirmed disclosure change, stopShare, or trigger reauth", async () => {
+    const html = renderLauncherPickerHtml({
+      bootstrapMode: true,
+      workspaceName: "disclosure-race-ws",
+      tunnelAvailable: false,
+    });
+
+    for (const staleOutcome of ["old_level", "stale_inactive", "stale_401"] as const) {
+      let currentLevel = "activity_plus_chat";
+      let holdNextActiveRead = false;
+      let heldActiveSignal: AbortSignal | undefined;
+      let resolveHeldActive: ((val: { ok: boolean; status: number; json: () => Promise<unknown> }) => void) | null = null;
+      let activeCalls = 0;
+
+      const makeShare = (level: string) => ({
+        shareId: "shr_r14_1",
+        title: "Synthetic Session",
+        agent: "claude",
+        disclosureLevel: level,
+        admissionMode: "manual",
+        localUrl: "http://127.0.0.1:4321/s/demo",
+        shareUrl: "http://127.0.0.1:4321/s/demo",
+        hostUiUrl: "http://127.0.0.1:4321/host/demo",
+        expiresAt: Date.now() + 3_600_000,
+        pendingKnocks: [],
+      });
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_r14_1",
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                sessionBearer: "bearer_r14_1",
+                expiresAt: Date.now() + 600_000,
+              }),
+            };
+          }
+          if (url === "/api/launcher/sessions") {
+            return { ok: true, status: 200, json: async () => ({ sessions: [], ambiguous: false }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+          }
+          if (url === "/api/host/shares/shr_r14_1/disclosure") {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { level?: string };
+            if (parsed.level) currentLevel = parsed.level;
+            return { ok: true, status: 200, json: async () => ({ ok: true, disclosureLevel: currentLevel }) };
+          }
+          if (url === "/api/host/shares/shr_r14_1/stop") {
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          }
+          if (url === "/api/launcher/active") {
+            activeCalls += 1;
+            if (holdNextActiveRead) {
+              holdNextActiveRead = false;
+              heldActiveSignal = init?.signal ?? undefined;
+              return await new Promise((resolve) => {
+                resolveHeldActive = resolve;
+              });
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                active: true,
+                share: makeShare(currentLevel),
+                pendingKnocks: [],
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      // Wait for initial bootstrap + refreshAll
+      for (let i = 0; i < 20 && activeCalls < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(h.api.getState().authState, staleOutcome).toBe("ready");
+      expect(h.api.getState().activeShare?.disclosureLevel, staleOutcome).toBe("activity_plus_chat");
+
+      // 1. Start an older periodic fetchActiveShare() read (in flight while disclosure is still activity_plus_chat)
+      holdNextActiveRead = true;
+      const staleReadPromise = h.api.fetchActiveShare();
+      for (let i = 0; i < 20 && !resolveHeldActive; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(heldActiveSignal, staleOutcome).toBeDefined();
+      expect(heldActiveSignal!.aborted, staleOutcome).toBe(false);
+
+      // 2. Host changes disclosure level to chat_only -> invalidates older read and confirms chat_only
+      await h.api.updateLiveShareOption("disclosure", { level: "chat_only" });
+      expect(heldActiveSignal!.aborted, staleOutcome).toBe(true);
+      expect(await staleReadPromise, staleOutcome).toBe(false);
+      expect(h.api.getState().activeShare?.disclosureLevel, staleOutcome).toBe("chat_only");
+
+      // 3. Older /api/launcher/active response finally arrives LAST with stale payload or 401
+      if (staleOutcome === "old_level") {
+        resolveHeldActive!({
+          ok: true,
+          status: 200,
+          json: async () => ({ active: true, share: makeShare("activity_plus_chat"), pendingKnocks: [] }),
+        });
+      } else if (staleOutcome === "stale_inactive") {
+        resolveHeldActive!({
+          ok: true,
+          status: 200,
+          json: async () => ({ active: false, share: null, pendingKnocks: [] }),
+        });
+      } else {
+        resolveHeldActive!({
+          ok: false,
+          status: 401,
+          json: async () => ({ error: "stale_unauthorized" }),
+        });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Picker MUST preserve confirmed chat_only and stay authenticated
+      expect(h.api.getState().authState, staleOutcome).toBe("ready");
+      expect(h.api.getState().activeShare?.disclosureLevel, staleOutcome).toBe("chat_only");
+
+      // 4. Stale fetchActiveShare resolving after stopShare() must not resurrect activeShare
+      holdNextActiveRead = true;
+      resolveHeldActive = null;
+      const staleBeforeStop = h.api.fetchActiveShare();
+      for (let i = 0; i < 20 && !resolveHeldActive; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await h.api.stopShare();
+      expect(await staleBeforeStop, staleOutcome).toBe(false);
+      resolveHeldActive!({
+        ok: true,
+        status: 200,
+        json: async () => ({ active: true, share: makeShare("chat_only"), pendingKnocks: [] }),
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(h.api.getState().activeShare, staleOutcome).toBeNull();
+    }
+  });
+
+  test("Astra R15-2: stalled guest long poll times out and aborts (headers and body) so next timer tick recovers, and page teardown aborts in-flight poll", async () => {
+    const makeEv = (seq: number) => ({
+      id: `r14_ev_${seq}`,
+      seq,
+      kind: "chat",
+      ts: 60_000 + seq,
+      payload: { role: "assistant", text: `Recovered event ${seq}` },
+      redactions: { count: 0, categories: [] },
+    });
+
+    // Part A: Header stall and body stall both time out after waitMs + 10000ms, clear pollInFlight, and recover on next tick
+    for (const stallMode of ["hanging_headers", "hanging_body"] as const) {
+      let pollCalls = 0;
+      let stallNextPoll = false;
+      let stalledSignal: AbortSignal | undefined;
+      let resolveLateHeaders: ((val: { ok: boolean; status: number; json: () => Promise<unknown> }) => void) | null = null;
+      let resolveLateBody: ((val: unknown) => void) | null = null;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url, init) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (!url.includes("waitMs=")) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: [],
+                  nextCursor: 0,
+                  disclosureLevel: "activity_plus_chat",
+                  disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: ["all", "chat_only", "activity_only"],
+                }),
+              };
+            }
+            pollCalls += 1;
+            if (stallNextPoll) {
+              stallNextPoll = false;
+              stalledSignal = init?.signal ?? undefined;
+              if (stallMode === "hanging_headers") {
+                return await new Promise((resolve) => {
+                  resolveLateHeaders = resolve;
+                });
+              }
+              return {
+                ok: true,
+                status: 200,
+                json: () =>
+                  new Promise((resolve) => {
+                    resolveLateBody = resolve;
+                  }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: [makeEv(1)],
+                nextCursor: 1,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r14_poll", "tok_r14_poll");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 15));
+      h.api.setSseErrored(true);
+      h.scheduledTimeouts.length = 0;
+
+      const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
+      expect(pollInterval, stallMode).toBeDefined();
+
+      // Tick 1: starts long poll (waitMs=20000) which stalls in transit
+      stallNextPoll = true;
+      pollInterval!.fn();
+      for (let i = 0; i < 20 && !stalledSignal; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(pollCalls, stallMode).toBe(1);
+      expect(h.api.getState().pollInFlight, stallMode).toBe(true);
+      expect(stalledSignal, stallMode).toBeDefined();
+      expect(stalledSignal!.aborted, stallMode).toBe(false);
+
+      // Tick 2 while stalled: guarded by pollInFlight (does not overlap)
+      pollInterval!.fn();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(pollCalls, stallMode).toBe(1);
+
+      // Client-side deadline timer (20000 + 10000 = 30000ms) fires -> aborts request and resets pollInFlight
+      const deadlineTimers = h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared);
+      expect(deadlineTimers, stallMode).toHaveLength(1);
+      deadlineTimers[0]!.cleared = true;
+      deadlineTimers[0]!.fn();
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(stalledSignal!.aborted, stallMode).toBe(true);
+      expect(h.api.getState().pollInFlight, stallMode).toBe(false);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 50 && !t.cleared), stallMode).toHaveLength(0);
+
+      // Late completion of stalled request must not corrupt state or throw
+      if (resolveLateHeaders) {
+        resolveLateHeaders({
+          ok: true,
+          status: 200,
+          json: async () => ({ events: [makeEv(99)], nextCursor: 99 }),
+        });
+      }
+      if (resolveLateBody) {
+        resolveLateBody({ events: [makeEv(99)], nextCursor: 99 });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      expect(h.api.getState().maxSeenSeq, stallMode).toBe(0);
+
+      // Tick 3: fresh poll executes cleanly and delivers recovered event 1
+      pollInterval!.fn();
+      for (let i = 0; i < 20 && h.api.getState().maxSeenSeq < 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(pollCalls, stallMode).toBe(2);
+      expect(h.api.getState().pollInFlight, stallMode).toBe(false);
+      expect(h.api.getState().maxSeenSeq, stallMode).toBe(1);
+      expect(h.api.getState().received.map((e) => e.seq), stallMode).toEqual([1]);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared), stallMode).toHaveLength(0);
+    }
+
+    // Part B: Page teardown (pagehide and beforeunload) aborts an in-flight long poll and clears timers
+    for (const teardownEvent of ["pagehide", "beforeunload"] as const) {
+      let inFlightSignal: AbortSignal | undefined;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url, init) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+            inFlightSignal = init?.signal ?? undefined;
+            return await new Promise(() => {});
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [],
+              nextCursor: 0,
+              disclosureLevel: "activity_plus_chat",
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+            }),
+          };
+        },
+      });
+
+      h.api.setGuestAuth("g_r14_teardown", "tok_r14_teardown");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 15));
+      h.api.setSseErrored(true);
+      h.scheduledTimeouts.length = 0;
+
+      const pollInterval = h.scheduledIntervals.find((iv) => iv.ms === 1000 && !iv.cleared);
+      expect(pollInterval, teardownEvent).toBeDefined();
+      pollInterval!.fn();
+      for (let i = 0; i < 20 && !inFlightSignal; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(h.api.getState().pollInFlight, teardownEvent).toBe(true);
+      expect(inFlightSignal!.aborted, teardownEvent).toBe(false);
+
+      h.dispatchWinEvent(teardownEvent);
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(inFlightSignal!.aborted, teardownEvent).toBe(true);
+      expect(h.api.getState().pollInFlight, teardownEvent).toBe(false);
+      expect(h.api.getState().fallbackPollTimer, teardownEvent).toBeNull();
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 30000 && !t.cleared), teardownEvent).toHaveLength(0);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 50 && !t.cleared), teardownEvent).toHaveLength(0);
+    }
   });
 });
