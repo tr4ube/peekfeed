@@ -10,7 +10,12 @@ import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
 import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
-import { discoverSessions, pickBestWorkspaceSession, type DiscoveredSession } from "./adapters/discover.ts";
+import {
+  discoverSessions,
+  pickBestWorkspaceSession,
+  type DiscoveredSession,
+  type DiscoverSessionsOptions,
+} from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
@@ -345,6 +350,8 @@ function captureCanonicalDirPin(
 }
 
 export interface RunShareHooks {
+  /** Test seam: override discovery roots (e.g. synthetic claudeProjectsDir / codexSessionsDir / genericDirs). */
+  discoverOptions?: Pick<DiscoverSessionsOptions, "claudeProjectsDir" | "codexSessionsDir" | "genericDirs">;
   /** Test seam: invoked right after automatic or bind selection pins a session, before startup reads or watches it. */
   onSessionSelected?: (selected: DiscoveredSession) => void | Promise<void>;
   /** Test seam: invoked right before adapter.watch() starts (after any readHistory() under --all). */
@@ -488,6 +495,7 @@ export async function runShare(
     const bound = await waitForBindNonce(nonce, {
       workspaceDir,
       antigravityBrainDir,
+      ...hooks?.discoverOptions,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
       timeoutMs: bindTimeoutMs,
     });
@@ -524,6 +532,7 @@ export async function runShare(
     const discovered = await discoverSessions({
       workspaceDir,
       antigravityBrainDir,
+      ...hooks?.discoverOptions,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
     });
     const candidates = explicitAgent

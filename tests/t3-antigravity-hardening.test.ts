@@ -12,6 +12,9 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
+import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
+import { CodexCliAdapter } from "../src/adapters/codex.ts";
+import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import { runShare } from "../src/cli.ts";
 import {
@@ -7732,5 +7735,251 @@ describe("Antigravity transcript adapter hardening", () => {
       { kind: "file_change", changeType: "create" },
       { kind: "file_change", filePath: "src/new.ts", changeType: "create" },
     ]);
+  });
+
+  test("CLI runShare rejects Claude, Codex, and generic transcript swaps between selection and --all history load without ingesting replacement events", async () => {
+    type CaseKind = "claude" | "codex" | "generic";
+    type SwapKind = "inode" | "symlink";
+
+    const buildTranscript = (agent: CaseKind, workspaceDir: string, marker: string): string => {
+      if (agent === "claude") {
+        return [
+          JSON.stringify({
+            type: "user",
+            uuid: `claude-${marker}-1`,
+            timestamp: "2026-12-07T01:00:00.000Z",
+            cwd: workspaceDir,
+            message: { role: "user", content: `Claude ${marker} prompt` },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: `claude-${marker}-2`,
+            timestamp: "2026-12-07T01:00:01.000Z",
+            cwd: workspaceDir,
+            message: { role: "assistant", content: [{ type: "text", text: `Claude ${marker} reply` }] },
+          }),
+        ].join("\n") + "\n";
+      }
+      if (agent === "codex") {
+        return [
+          JSON.stringify({
+            timestamp: "2026-12-07T01:00:00.000Z",
+            type: "session_meta",
+            payload: { cwd: workspaceDir, git: { branch: "main" } },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-07T01:00:01.000Z",
+            type: "event_msg",
+            payload: { type: "user_message", message: `Codex ${marker} prompt` },
+          }),
+        ].join("\n") + "\n";
+      }
+      return [
+        JSON.stringify({
+          id: `generic-${marker}-1`,
+          ts: 1_700_000_000_100,
+          kind: "message",
+          role: "user",
+          text: `Generic ${marker} prompt`,
+        }),
+      ].join("\n") + "\n";
+    };
+
+    for (const agent of ["claude", "codex", "generic"] as const) {
+      for (const swapKind of ["inode", "symlink"] as const satisfies readonly SwapKind[]) {
+        const fixture = createFixture();
+        const workspaceDir = join(fixture, "repo");
+        mkdirSync(workspaceDir, { recursive: true });
+
+        let transcriptPath: string;
+        const discoverOptions: { claudeProjectsDir?: string; codexSessionsDir?: string } = {};
+        if (agent === "claude") {
+          const claudeDir = join(fixture, "claude-projects");
+          transcriptPath = join(claudeDir, "encoded-repo", "session-swap.jsonl");
+          mkdirSync(dirname(transcriptPath), { recursive: true });
+          discoverOptions.claudeProjectsDir = claudeDir;
+        } else if (agent === "codex") {
+          const codexDir = join(fixture, "codex-sessions");
+          transcriptPath = join(codexDir, "2026", "12", "07", "rollout-swap.jsonl");
+          mkdirSync(dirname(transcriptPath), { recursive: true });
+          discoverOptions.codexSessionsDir = codexDir;
+        } else {
+          transcriptPath = join(workspaceDir, ".peekfeed", "generic-swap.jsonl");
+          mkdirSync(dirname(transcriptPath), { recursive: true });
+        }
+
+        writeFileSync(transcriptPath, buildTranscript(agent, workspaceDir, "original"));
+        const originalStat = statSync(transcriptPath);
+        const replacementPath = join(fixture, `replacement-${agent}-${swapKind}.jsonl`);
+        writeFileSync(replacementPath, buildTranscript(agent, workspaceDir, "SYNTHETIC_REPLACEMENT_SECRET"));
+
+        const ingested: RawAgentEvent[] = [];
+        let selectedObserved = false;
+
+        await expect(
+          runShare(
+            {
+              workspace: workspaceDir,
+              "no-default-dirs": true,
+              "no-tui": true,
+              port: "0",
+              all: true,
+            },
+            {
+              discoverOptions,
+              onSessionSelected: (selected) => {
+                selectedObserved = true;
+                expect(selected.agent).toBe(agent);
+                expect(selected.dev).toBe(originalStat.dev);
+                expect(selected.ino).toBe(originalStat.ino);
+
+                if (swapKind === "inode") {
+                  renameSync(replacementPath, selected.sourceLocation);
+                } else {
+                  rmSync(selected.sourceLocation);
+                  symlinkSync(replacementPath, selected.sourceLocation, "file");
+                }
+              },
+              onEventIngested: (ev) => ingested.push(ev),
+            },
+          ),
+        ).rejects.toThrow(SourceLostError);
+
+        expect(selectedObserved).toBe(true);
+        expect(ingested).toEqual([]);
+      }
+
+      // Also verify direct adapter readHistory() fails closed on device/inode/unlink/symlink pin mismatches.
+      const directFixture = createFixture();
+      const directWorkspace = join(directFixture, "repo");
+      mkdirSync(directWorkspace, { recursive: true });
+      const filePath = join(directFixture, `${agent}-direct.jsonl`);
+      writeFileSync(filePath, buildTranscript(agent, directWorkspace, "direct-original"));
+      const origStat = statSync(filePath);
+      const replacementPath = join(directFixture, `${agent}-direct-replacement.jsonl`);
+      writeFileSync(replacementPath, buildTranscript(agent, directWorkspace, "direct-replacement"));
+
+      const adapter =
+        agent === "claude"
+          ? new ClaudeCodeAdapter()
+          : agent === "codex"
+            ? new CodexCliAdapter()
+            : new GenericJsonlAdapter({ filePath });
+      const baseDesc =
+        agent === "claude"
+          ? ClaudeCodeAdapter.descriptorForFile(filePath)
+          : agent === "codex"
+            ? CodexCliAdapter.descriptorForFile(filePath)
+            : GenericJsonlAdapter.descriptorForFile(filePath);
+      const pinnedDesc = { ...baseDesc, pinnedDev: origStat.dev, pinnedIno: origStat.ino };
+
+      const okHistory = await adapter.readHistory(pinnedDesc);
+      expect(okHistory.length).toBeGreaterThan(0);
+
+      await expect(
+        adapter.readHistory({ ...pinnedDesc, pinnedDev: origStat.dev + 1 }),
+      ).rejects.toThrow(SourceLostError);
+
+      renameSync(replacementPath, filePath);
+      await expect(adapter.readHistory(pinnedDesc)).rejects.toThrow(SourceLostError);
+
+      rmSync(filePath);
+      await expect(adapter.readHistory(pinnedDesc)).rejects.toThrow(SourceLostError);
+    }
+  });
+
+  test("AntigravityTranscriptAdapter.discoverSessions() preserves verified (dev, ino) pins so swapped transcripts fail closed in readHistory() and watch()", async () => {
+    const fixture = createFixture();
+    const brainDir = join(fixture, "brain");
+    const nestedPath = join(brainDir, "conv-pinned", ".system_generated", "logs", "transcript.jsonl");
+    const flatPath = join(brainDir, "flat-pinned.jsonl");
+    const intactPath = join(brainDir, "intact-pinned.jsonl");
+    mkdirSync(dirname(nestedPath), { recursive: true });
+
+    writeFileSync(
+      nestedPath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>Original nested</USER_REQUEST>" }) + "\n",
+    );
+    writeFileSync(
+      flatPath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>Original flat</USER_REQUEST>" }) + "\n",
+    );
+    writeFileSync(
+      intactPath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>Original intact</USER_REQUEST>" }) + "\n",
+    );
+
+    const nestedOrigStat = statSync(nestedPath);
+    const flatOrigStat = statSync(flatPath);
+    const intactOrigStat = statSync(intactPath);
+
+    const adapter = new AntigravityTranscriptAdapter({ brainDir, pollIntervalMs: POLL_MS });
+    const discovered = await adapter.discoverSessions();
+    const nestedDesc = discovered.find((d) => d.sessionId === "conv-pinned");
+    const flatDesc = discovered.find((d) => d.sessionId === "flat-pinned");
+    const intactDesc = discovered.find((d) => d.sessionId === "intact-pinned");
+
+    expect(nestedDesc).toBeDefined();
+    expect(flatDesc).toBeDefined();
+    expect(intactDesc).toBeDefined();
+    expect(nestedDesc?.pinnedDev).toBe(nestedOrigStat.dev);
+    expect(nestedDesc?.pinnedIno).toBe(nestedOrigStat.ino);
+    expect(flatDesc?.pinnedDev).toBe(flatOrigStat.dev);
+    expect(flatDesc?.pinnedIno).toBe(flatOrigStat.ino);
+    expect(intactDesc?.pinnedDev).toBe(intactOrigStat.dev);
+    expect(intactDesc?.pinnedIno).toBe(intactOrigStat.ino);
+
+    // Swap nested and flat transcripts to new regular-file inodes AFTER discoverSessions()
+    // and BEFORE calling readHistory() or watch().
+    const nestedReplacement = join(fixture, "nested-replacement.jsonl");
+    writeFileSync(
+      nestedReplacement,
+      JSON.stringify({ type: "USER_INPUT", step_index: 2, content: "<USER_REQUEST>Swapped nested secret</USER_REQUEST>" }) + "\n",
+    );
+    renameSync(nestedReplacement, nestedPath);
+
+    const flatReplacement = join(fixture, "flat-replacement.jsonl");
+    writeFileSync(
+      flatReplacement,
+      JSON.stringify({ type: "USER_INPUT", step_index: 2, content: "<USER_REQUEST>Swapped flat secret</USER_REQUEST>" }) + "\n",
+    );
+    renameSync(flatReplacement, flatPath);
+
+    const emitted: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+
+    for (const swappedDesc of [nestedDesc!, flatDesc!]) {
+      await expect(adapter.readHistory(swappedDesc)).rejects.toThrow(SourceLostError);
+      await expect(
+        adapter.watch(
+          swappedDesc,
+          (ev) => emitted.push(ev),
+          (err) => errors.push(err),
+        ),
+      ).rejects.toThrow(SourceLostError);
+    }
+    expect(emitted).toEqual([]);
+    expect(errors).toEqual([]);
+
+    // Non-swapped discovered descriptor succeeds for readHistory(), then rejects watch() if swapped afterward.
+    const intactHistory = await adapter.readHistory(intactDesc!);
+    expect(intactHistory).toMatchObject([{ id: "agy-1-user", kind: "message", text: "Original intact" }]);
+
+    const intactReplacement = join(fixture, "intact-replacement.jsonl");
+    writeFileSync(
+      intactReplacement,
+      JSON.stringify({ type: "USER_INPUT", step_index: 3, content: "<USER_REQUEST>Swapped after readHistory</USER_REQUEST>" }) + "\n",
+    );
+    renameSync(intactReplacement, intactPath);
+
+    await expect(
+      adapter.watch(
+        intactDesc!,
+        (ev) => emitted.push(ev),
+        (err) => errors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+    expect(emitted).toEqual([]);
+    expect(errors).toEqual([]);
   });
 });

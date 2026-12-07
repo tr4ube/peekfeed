@@ -1,9 +1,9 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, readPinnedFile } from "./jsonl-tailer.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -652,6 +652,10 @@ export class CodexCliAdapter implements PublisherAdapter {
   readonly kind = "codex" as const;
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyPins = new WeakMap<
+    SessionDescriptor,
+    { path: string; dev: number; ino: number }
+  >();
 
   constructor(options: CodexAdapterOptions = {}) {
     this.sessionsDir = options.sessionsDir;
@@ -682,9 +686,12 @@ export class CodexCliAdapter implements PublisherAdapter {
     const files = collectRolloutFiles(this.sessionsDir, 4);
     const descriptors: SessionDescriptor[] = [];
     for (const filePath of files) {
-      let updatedAt = 0;
+      let st;
       try {
-        updatedAt = statSync(filePath).mtimeMs;
+        st = lstatSync(filePath);
+        if (!st.isFile()) {
+          continue;
+        }
       } catch {
         continue;
       }
@@ -692,24 +699,34 @@ export class CodexCliAdapter implements PublisherAdapter {
         kind: "codex",
         sessionId: basename(filePath, ".jsonl"),
         title: `Codex CLI (${basename(filePath, ".jsonl")})`,
-        updatedAt,
+        updatedAt: st.mtimeMs,
         sourceLocation: filePath,
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
       });
     }
     return descriptors.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const raw = readFileSync(session.sourceLocation, "utf8");
+    const { raw, stat } = readPinnedFile(session.sourceLocation, {
+      pinnedDev: session.pinnedDev,
+      pinnedIno: session.pinnedIno,
+    });
     const parser = new CodexSessionParser();
     const events: RawAgentEvent[] = [];
-    for (const line of raw.split(/\r?\n/)) {
+    for (const line of raw.toString("utf8").split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) {
         continue;
       }
       events.push(...parser.parseLine(trimmed));
     }
+    this.historyPins.set(session, {
+      path: session.sourceLocation,
+      dev: stat.dev,
+      ino: stat.ino,
+    });
     return events;
   }
 
@@ -718,18 +735,41 @@ export class CodexCliAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const historyPin = this.historyPins.get(session);
+    const matchingHistoryPin = historyPin?.path === session.sourceLocation ? historyPin : undefined;
+    const hasExplicitPin = session.pinnedDev !== undefined || session.pinnedIno !== undefined;
+    const pinnedDev = hasExplicitPin ? session.pinnedDev : matchingHistoryPin?.dev;
+    const pinnedIno = hasExplicitPin ? session.pinnedIno : matchingHistoryPin?.ino;
+    const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
     const parser = new CodexSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
+      pinnedDev,
+      pinnedIno,
       startOffset: session.startOffset,
     });
-    return tailer.start((line) => {
-      for (const ev of parser.parseLine(line)) {
-        onEvent(ev);
-      }
-    }, onError);
+    let starting = true;
+    let startupError: Error | undefined;
+    const stop = tailer.start(
+      (line) => {
+        for (const ev of parser.parseLine(line)) {
+          onEvent(ev);
+        }
+      },
+      (err) => {
+        if (starting && strictPin) {
+          startupError = err;
+          return;
+        }
+        onError?.(err);
+      },
+    );
+    starting = false;
+    if (startupError) {
+      stop();
+      throw startupError;
+    }
+    return stop;
   }
 }

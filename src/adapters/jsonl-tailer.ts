@@ -1,4 +1,15 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  watch,
+  type FSWatcher,
+  type Stats,
+} from "node:fs";
 
 export class SourceLostError extends Error {
   readonly code = "source_lost" as const;
@@ -6,6 +17,106 @@ export class SourceLostError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "SourceLostError";
+  }
+}
+
+export interface PinnedFileReadOptions {
+  /** Expected device ID verified via fstat on the open fd. */
+  pinnedDev?: number;
+  /** Expected inode verified via fstat on the open fd. */
+  pinnedIno?: number;
+}
+
+export interface PinnedFileReadResult {
+  raw: Buffer;
+  stat: Stats;
+}
+
+/**
+ * Opens a regular transcript file with O_RDONLY | O_NONBLOCK | O_NOFOLLOW, verifies fstat
+ * identity against the pathname and optional (dev, ino) pins, and reads directly from the
+ * verified file descriptor. Fails closed with SourceLostError on symlink, non-file, unlink,
+ * missing pinned file, or identity change before/during the read.
+ */
+export function readPinnedFile(
+  filePath: string,
+  options: PinnedFileReadOptions = {},
+): PinnedFileReadResult {
+  const strictPin = options.pinnedDev !== undefined || options.pinnedIno !== undefined;
+  let pathStat: Stats;
+  try {
+    pathStat = lstatSync(filePath);
+  } catch (err) {
+    if (strictPin && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new SourceLostError("Source file disappeared before history read");
+    }
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new SourceLostError("Source file is a symlink or non-file");
+  }
+  if (options.pinnedDev !== undefined && pathStat.dev !== options.pinnedDev) {
+    throw new SourceLostError("Source file device does not match pin");
+  }
+  if (options.pinnedIno !== undefined && pathStat.ino !== options.pinnedIno) {
+    throw new SourceLostError("Source file inode does not match pin");
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
+      throw new SourceLostError("Source file is a symlink or non-file");
+    }
+    if (strictPin && code === "ENOENT") {
+      throw new SourceLostError("Source file disappeared before history read");
+    }
+    throw err;
+  }
+
+  try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+      throw new SourceLostError("Source file identity changed during history read");
+    }
+    if (options.pinnedDev !== undefined && fdStat.dev !== options.pinnedDev) {
+      throw new SourceLostError("Source file device does not match pin");
+    }
+    if (options.pinnedIno !== undefined && fdStat.ino !== options.pinnedIno) {
+      throw new SourceLostError("Source file inode does not match pin");
+    }
+    if (fdStat.nlink === 0) {
+      throw new SourceLostError("Source file has been unlinked");
+    }
+
+    const raw = readFileSync(fd);
+
+    let afterStat: Stats;
+    try {
+      afterStat = lstatSync(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Source file disappeared during history read");
+      }
+      throw err;
+    }
+    if (
+      afterStat.isSymbolicLink() ||
+      !afterStat.isFile() ||
+      afterStat.dev !== fdStat.dev ||
+      afterStat.ino !== fdStat.ino
+    ) {
+      throw new SourceLostError("Source file identity changed during history read");
+    }
+
+    return { raw, stat: fdStat };
+  } finally {
+    closeSync(fd);
   }
 }
 

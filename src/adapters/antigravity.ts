@@ -301,7 +301,12 @@ function checkedSource(filePath: string, root?: string): { path: string; stat: S
   return { path, stat };
 }
 
-function describeFile(filePath: string, title?: string, updatedAt?: number): SessionDescriptor {
+function describeFile(
+  filePath: string,
+  title?: string,
+  updatedAt?: number,
+  pin?: { dev: number; ino: number },
+): SessionDescriptor {
   const logDir = dirname(filePath);
   const generatedDir = dirname(logDir);
   const nestedTranscript = basename(filePath) === "transcript.jsonl" &&
@@ -313,6 +318,7 @@ function describeFile(filePath: string, title?: string, updatedAt?: number): Ses
     title: title ?? `Antigravity (${sessionId})`,
     sourceLocation: filePath,
     updatedAt,
+    ...(pin !== undefined ? { pinnedDev: pin.dev, pinnedIno: pin.ino } : {}),
   };
 }
 
@@ -435,8 +441,11 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           } else if (!entry.isFile() || !entry.name.endsWith(".jsonl")) {
             continue;
           }
-          const { stat } = checkedSource(filePath, root);
-          sessions.push(describeFile(filePath, undefined, stat.mtimeMs));
+          const { path, stat } = checkedSource(filePath, root);
+          this.assertBrainRootUnchanged(brainRoot, "during discovery");
+          sessions.push(
+            describeFile(path, undefined, stat.mtimeMs, { dev: stat.dev, ino: stat.ino }),
+          );
         } catch {
           // Skip incomplete, inaccessible, or unsafe transcript paths.
         }

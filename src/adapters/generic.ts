@@ -1,8 +1,8 @@
-import { readFileSync, statSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, readPinnedFile } from "./jsonl-tailer.ts";
 
 const VALID_KINDS = new Set([
   "goal_update",
@@ -36,6 +36,10 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyPins = new WeakMap<
+    SessionDescriptor,
+    { path: string; dev: number; ino: number }
+  >();
 
   constructor(options: { filePath?: string; pollIntervalMs?: number } = {}) {
     this.filePath = options.filePath;
@@ -63,14 +67,27 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     if (!this.filePath) {
       return [];
     }
-    return [GenericJsonlAdapter.descriptorForFile(this.filePath)];
+    const descriptor = GenericJsonlAdapter.descriptorForFile(this.filePath);
+    try {
+      const st = lstatSync(this.filePath);
+      if (st.isFile()) {
+        descriptor.pinnedDev = st.dev;
+        descriptor.pinnedIno = st.ino;
+      }
+    } catch {
+      // Allow descriptor creation before the source file exists.
+    }
+    return [descriptor];
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const raw = readFileSync(session.sourceLocation, "utf8");
+    const { raw, stat } = readPinnedFile(session.sourceLocation, {
+      pinnedDev: session.pinnedDev,
+      pinnedIno: session.pinnedIno,
+    });
     const events: RawAgentEvent[] = [];
     let seq = 0;
-    for (const line of raw.split(/\r?\n/)) {
+    for (const line of raw.toString("utf8").split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) {
         continue;
@@ -81,6 +98,11 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         events.push(ev);
       }
     }
+    this.historyPins.set(session, {
+      path: session.sourceLocation,
+      dev: stat.dev,
+      ino: stat.ino,
+    });
     return events;
   }
 
@@ -89,20 +111,43 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const historyPin = this.historyPins.get(session);
+    const matchingHistoryPin = historyPin?.path === session.sourceLocation ? historyPin : undefined;
+    const hasExplicitPin = session.pinnedDev !== undefined || session.pinnedIno !== undefined;
+    const pinnedDev = hasExplicitPin ? session.pinnedDev : matchingHistoryPin?.dev;
+    const pinnedIno = hasExplicitPin ? session.pinnedIno : matchingHistoryPin?.ino;
+    const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
     let seq = 0;
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
-      pinnedDev: session.pinnedDev,
-      pinnedIno: session.pinnedIno,
+      pinnedDev,
+      pinnedIno,
       startOffset: session.startOffset,
     });
-    return tailer.start((line) => {
-      seq += 1;
-      const ev = parseGenericEventLine(line, seq);
-      if (ev) {
-        onEvent(ev);
-      }
-    }, onError);
+    let starting = true;
+    let startupError: Error | undefined;
+    const stop = tailer.start(
+      (line) => {
+        seq += 1;
+        const ev = parseGenericEventLine(line, seq);
+        if (ev) {
+          onEvent(ev);
+        }
+      },
+      (err) => {
+        if (starting && strictPin) {
+          startupError = err;
+          return;
+        }
+        onError?.(err);
+      },
+    );
+    starting = false;
+    if (startupError) {
+      stop();
+      throw startupError;
+    }
+    return stop;
   }
 }

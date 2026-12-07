@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -311,13 +311,37 @@ describe("AntigravityTranscriptAdapter", () => {
     const adapter = new AntigravityTranscriptAdapter({ brainDir });
     expect(await new AntigravityTranscriptAdapter().discoverSessions()).toEqual([]);
     expect(await new AntigravityTranscriptAdapter({ brainDir: join(fixture, "missing") }).discoverSessions()).toEqual([]);
+    const nestedStat = statSync(nested);
+    const directStat = statSync(direct);
     const sessions = await adapter.discoverSessions();
     expect(sessions).toEqual([
-      { kind: "custom", sessionId: "conv-42", title: "Antigravity (conv-42)", sourceLocation: nested, updatedAt: 200_000 },
-      { kind: "custom", sessionId: "direct", title: "Antigravity (direct)", sourceLocation: direct, updatedAt: 100_000 },
+      {
+        kind: "custom",
+        sessionId: "conv-42",
+        title: "Antigravity (conv-42)",
+        sourceLocation: nested,
+        updatedAt: 200_000,
+        pinnedDev: nestedStat.dev,
+        pinnedIno: nestedStat.ino,
+      },
+      {
+        kind: "custom",
+        sessionId: "direct",
+        title: "Antigravity (direct)",
+        sourceLocation: direct,
+        updatedAt: 100_000,
+        pinnedDev: directStat.dev,
+        pinnedIno: directStat.ino,
+      },
     ]);
     expect(AntigravityTranscriptAdapter.descriptorForFile(nested, "Custom title"))
-      .toEqual({ ...sessions[0]!, title: "Custom title" });
+      .toEqual({
+        kind: "custom",
+        sessionId: "conv-42",
+        title: "Custom title",
+        sourceLocation: nested,
+        updatedAt: 200_000,
+      });
     expect(await adapter.readHistory(sessions[0]!)).toMatchObject([{ kind: "message", role: "user", text: "Nested" }]);
     for (const path of [escapeFile, join(escapeLogs, "transcript.jsonl"), dirname(nested)]) {
       const descriptor = AntigravityTranscriptAdapter.descriptorForFile(path);
