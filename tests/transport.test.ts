@@ -1860,14 +1860,18 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       "D:\\WinSys\\System32\\taskkill.exe",
     );
 
-    const prevSystemRoot = process.env.SystemRoot;
-    const prevSYSTEMROOT = process.env.SYSTEMROOT;
-    const prevWindir = process.env.WINDIR;
-    const prevLowerWindir = process.env.windir;
-    process.env.SystemRoot = "D:\\WinTest";
+    const savedWindowsEnvEntries = Object.entries(process.env).filter(([key]) =>
+      /^(?:systemroot|windir)$/i.test(key),
+    );
+    // Clear all case variants BEFORE setting SystemRoot (Windows process.env is case-insensitive).
+    for (const [key] of savedWindowsEnvEntries) {
+      delete process.env[key];
+    }
+    delete process.env.SystemRoot;
     delete process.env.SYSTEMROOT;
     delete process.env.WINDIR;
     delete process.env.windir;
+    process.env.SystemRoot = "D:\\WinTest";
 
     try {
       const spawnedCommands: Array<{ command: string; args: readonly string[] }> = [];
@@ -1922,14 +1926,15 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       expect(tkRes.code).toBe(0);
       expect(taskkillCalls).toEqual(["D:\\WinTest\\System32\\taskkill.exe"]);
     } finally {
-      if (prevSystemRoot === undefined) delete process.env.SystemRoot;
-      else process.env.SystemRoot = prevSystemRoot;
-      if (prevSYSTEMROOT === undefined) delete process.env.SYSTEMROOT;
-      else process.env.SYSTEMROOT = prevSYSTEMROOT;
-      if (prevWindir === undefined) delete process.env.WINDIR;
-      else process.env.WINDIR = prevWindir;
-      if (prevLowerWindir === undefined) delete process.env.windir;
-      else process.env.windir = prevLowerWindir;
+      delete process.env.SystemRoot;
+      delete process.env.SYSTEMROOT;
+      delete process.env.WINDIR;
+      delete process.env.windir;
+      for (const [key, value] of savedWindowsEnvEntries) {
+        if (value !== undefined) {
+          process.env[key] = value;
+        }
+      }
     }
   });
 });

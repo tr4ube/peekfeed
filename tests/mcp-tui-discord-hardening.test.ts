@@ -2218,6 +2218,39 @@ describe("formatDiscordShareMessage hardening", () => {
       '<meta property="og:url" content="https://proxy.example.test/u/team@west?route=(a)&amp;sig=a_b-c.d~e" />',
     );
 
+    // Trailing slashes in non-root signed share paths must be preserved verbatim in viewer,
+    // MCP, and OG URLs, while deriveDefaultContextUrl still joins `/context.md` without `//`.
+    const signedTrailingSlashUrl = "https://proxy.example.test/p@th(a)/?sig=a@(b)";
+    expect(deriveDefaultContextUrl(signedTrailingSlashUrl)).toBe(
+      "https://proxy.example.test/p@th(a)/context.md?sig=a@(b)",
+    );
+    const trailingSlashAutoMsg = formatDiscordShareMessage({
+      shareUrl: signedTrailingSlashUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(trailingSlashAutoMsg).toContain(`閲覧: <${signedTrailingSlashUrl}>`);
+    expect(trailingSlashAutoMsg).toContain(
+      "`この共有セッションを読んで今の作業状況を教えて: https://proxy.example.test/p@th(a)/context.md?sig=a@(b)`",
+    );
+    const trailingSlashManualMsg = formatDiscordShareMessage({
+      shareUrl: signedTrailingSlashUrl,
+      admissionMode: "manual",
+      state: "active",
+    });
+    expect(trailingSlashManualMsg).toContain(`閲覧 / ノック: <${signedTrailingSlashUrl}>`);
+    expect(trailingSlashManualMsg).toContain(
+      `\`bun run src/cli.ts mcp '${signedTrailingSlashUrl}'\``,
+    );
+    const trailingSlashOg = renderOpenGraphMetaTags({
+      shareUrl: signedTrailingSlashUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(trailingSlashOg).toContain(
+      '<meta property="og:url" content="https://proxy.example.test/p@th(a)/?sig=a@(b)" />',
+    );
+
     // Mention/markdown payloads inside URLs cannot break <url> framing or inline code spans,
     // and URLs containing literal @everyone/@here are wrapped in inline code so they cannot ping.
     const mentionUrl =
@@ -6766,6 +6799,42 @@ describe("PR #28 Astra re-review regression tests", () => {
         input: "? password\n:\n- dummy marker\n- second secret\nsafe: visible\n",
         forbidden: ["dummy marker", "second secret"],
         visible: ["[REDACTED:SECRET]", "safe: visible"],
+      },
+      {
+        label: "direct buffer: explicit key header comment with brace-delimited credential",
+        input: "? password # api_key={DUMMY}\n: dummyvalue\nsafe: visible\n",
+        forbidden: ["{DUMMY}", "DUMMY", "dummyvalue"],
+        visible: ["# api_key=[REDACTED:SECRET]", ": [REDACTED:SECRET]", "safe: visible"],
+      },
+      {
+        label: "direct buffer: single-line comment with brace-delimited credential",
+        input: "# api_key={DUMMY}\nsafe: visible\n",
+        forbidden: ["{DUMMY}", "DUMMY"],
+        visible: ["# api_key=[REDACTED:SECRET]", "safe: visible"],
+      },
+      {
+        label: "direct buffer: secret sequence containing nested block scalar (token: |) keeps redacting subsequent items",
+        input: "password:\n- token: |\n    inner\n- DUMMY\nsafe: visible\n",
+        forbidden: ["inner", "DUMMY"],
+        visible: ["- [REDACTED:SECRET]", "safe: visible"],
+      },
+      {
+        label: "direct buffer: secret sequence with nested indented block scalar under dash item keeps redacting subsequent items",
+        input: "password:\n-\n  token: |\n    inner\n- DUMMY\nsafe: visible\n",
+        forbidden: ["inner", "DUMMY"],
+        visible: ["- [REDACTED:SECRET]", "safe: visible"],
+      },
+      {
+        label: "direct buffer: secret sequence with prior item and nested block scalar keeps redacting subsequent items",
+        input: "password:\n- first_secret\n- token: |\n    inner\n- DUMMY\nsafe: visible\n",
+        forbidden: ["first_secret", "inner", "DUMMY"],
+        visible: ["- [REDACTED:SECRET]", "safe: visible"],
+      },
+      {
+        label: "direct buffer: explicit secret sequence with nested block scalar keeps redacting subsequent items",
+        input: "? password\n:\n- token: |\n    inner\n- DUMMY\nsafe: visible\n",
+        forbidden: ["inner", "DUMMY"],
+        visible: ["- [REDACTED:SECRET]", "safe: visible"],
       },
     ];
     for (const dc of directDiagCases) {

@@ -591,6 +591,7 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
   let yamlSawSign = false;
   let yamlSawDigit = false;
   let sawListDash = false;
+  let isCommentLine = false;
   let explicitQIndent = 0;
   let sawExplicitSpace = false;
 
@@ -632,6 +633,11 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
       }
       inLeadingWs = false;
       keyIndent = leadingIndent;
+      if (ch === "#") {
+        isCommentLine = true;
+        lineStartStage = "failed";
+        return;
+      }
       if (ch === "?") {
         explicitQIndent = leadingIndent;
         sawExplicitSpace = false;
@@ -719,6 +725,7 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
       if (ch === " " || ch === "\t") {
         dashIndent = advanceIndent(dashIndent, ch);
         sawDashSpace = true;
+        sawListDash = true;
         return;
       }
       if (!sawDashSpace) {
@@ -972,6 +979,33 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
         initial.openQuotedSecretQuote === null &&
         next.yamlSecretBlockIndent === null
       ) {
+        if (next.pendingSecretSeqIndent !== null) {
+          if (inLeadingWs || isCommentLine) {
+            return next;
+          }
+          if (
+            leadingIndent > next.pendingSecretSeqIndent ||
+            (leadingIndent === next.pendingSecretSeqIndent && sawListDash)
+          ) {
+            return next;
+          }
+          next.pendingSecretSeqIndent = null;
+        }
+
+        if (
+          next.pendingSecretKeyIndent !== null &&
+          !next.pendingSecretKeyIsFlow &&
+          !inLeadingWs &&
+          !isCommentLine &&
+          leadingIndent >= next.pendingSecretKeyIndent &&
+          sawListDash
+        ) {
+          next.pendingSecretSeqIndent = leadingIndent;
+          next.pendingSecretKeyIndent = null;
+          next.pendingSecretKeyIsFlow = false;
+          return next;
+        }
+
         const isYamlBlock =
           lineStartStage === "yaml_block_header" ||
           lineStartStage === "yaml_block_trailing_ws" ||
@@ -1021,26 +1055,21 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
           next.pendingFoldedKey = null;
           next.pendingSecretSeqIndent = null;
         } else {
-          if (next.pendingSecretSeqIndent !== null && !inLeadingWs) {
-            if (leadingIndent < next.pendingSecretSeqIndent || (leadingIndent === next.pendingSecretSeqIndent && !sawListDash)) {
-              next.pendingSecretSeqIndent = null;
-            }
-          }
           if (next.pendingSecretKeyIndent !== null) {
-            if (!inLeadingWs && leadingIndent <= next.pendingSecretKeyIndent) {
+            if (!inLeadingWs && !isCommentLine && leadingIndent <= next.pendingSecretKeyIndent) {
               next.pendingSecretKeyIndent = null;
               next.pendingSecretKeyIsFlow = false;
             }
           }
-          if (next.pendingExplicitKeyIndent !== null && !inLeadingWs) {
+          if (next.pendingExplicitKeyIndent !== null && !inLeadingWs && !isCommentLine) {
             next.pendingExplicitKeyIndent = null;
             next.pendingExplicitKeyIsFlow = false;
           }
-          if (next.pendingExplicitQuestionIndent !== null && !inLeadingWs) {
+          if (next.pendingExplicitQuestionIndent !== null && !inLeadingWs && !isCommentLine) {
             next.pendingExplicitQuestionIndent = null;
             next.pendingExplicitQuestionIsFlow = false;
           }
-          if (next.pendingFoldedKey !== null && !inLeadingWs) {
+          if (next.pendingFoldedKey !== null && !inLeadingWs && !isCommentLine) {
             next.pendingFoldedKey = null;
           }
         }
@@ -1070,7 +1099,7 @@ export function createDiagnosticLogBuffer() {
   let pendingSecretSeqIndent: number | null = null;
   let yamlFlowDepth = 0;
 
-  const clearPendingYamlKeyStates = () => {
+  const clearPendingYamlKeyStates = (preserveSecretSeq = false) => {
     pendingSecretKeyIndent = null;
     pendingSecretKeyIsFlow = false;
     pendingExplicitKeyIndent = null;
@@ -1078,7 +1107,9 @@ export function createDiagnosticLogBuffer() {
     pendingExplicitQuestionIndent = null;
     pendingExplicitQuestionIsFlow = false;
     pendingFoldedKey = null;
-    pendingSecretSeqIndent = null;
+    if (!preserveSecretSeq) {
+      pendingSecretSeqIndent = null;
+    }
   };
 
   const pushSanitizedLine = (cleanLine: string) => {
@@ -1138,7 +1169,7 @@ export function createDiagnosticLogBuffer() {
         return null;
       }
       inPrivateKeyBlock = false;
-      clearPendingYamlKeyStates();
+      clearPendingYamlKeyStates(true);
       line = line.slice(endMatch.index + endMatch[0].length);
       if (!line) {
         return null;
@@ -1152,7 +1183,7 @@ export function createDiagnosticLogBuffer() {
       }
       const activeQuote = openQuotedSecretQuote;
       openQuotedSecretQuote = null;
-      clearPendingYamlKeyStates();
+      clearPendingYamlKeyStates(true);
       if (activeQuote === '"' && isJsonKeyStartAt(line, closeIdx)) {
         line = line.slice(closeIdx);
       } else {
@@ -1218,6 +1249,75 @@ export function createDiagnosticLogBuffer() {
           }
         }
         return sanitizeDiagnosticLine(line);
+      }
+    }
+
+    // Handle an enclosing secret sequence (or the first `- ` sequence item under a pending
+    // block secret key) BEFORE nested block-scalar / PEM checks so a deeper nested block
+    // scalar (e.g. `password:\n- token: |\n    inner\n- DUMMY`) never clears
+    // `pendingSecretSeqIndent` and leaks subsequent same-indent items.
+    if (pendingSecretSeqIndent !== null) {
+      if (BLANK_LINE_RE.test(line)) {
+        return "";
+      }
+      if (COMMENT_ONLY_LINE_RE.test(line)) {
+        return sanitizeDiagnosticLine(line);
+      }
+      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+      const lineIndent = measureIndent(leadingWs);
+      const trimmed = line.slice(leadingWs.length);
+      if (lineIndent === 0 && /^(?:---|\.\.\.)(?:[ \t]|$)/.test(trimmed)) {
+        pendingSecretSeqIndent = null;
+      } else if (lineIndent > pendingSecretSeqIndent) {
+        const nestedBegin = PRIVATE_KEY_BEGIN_RE.exec(line);
+        if (
+          nestedBegin &&
+          !PRIVATE_KEY_END_RE.test(line.slice(nestedBegin.index + nestedBegin[0].length))
+        ) {
+          inPrivateKeyBlock = true;
+        }
+        return null;
+      } else if (
+        lineIndent === pendingSecretSeqIndent &&
+        (trimmed === "-" || /^-[ \t]/.test(trimmed))
+      ) {
+        const itemBegin = PRIVATE_KEY_BEGIN_RE.exec(line);
+        if (
+          itemBegin &&
+          !PRIVATE_KEY_END_RE.test(line.slice(itemBegin.index + itemBegin[0].length))
+        ) {
+          inPrivateKeyBlock = true;
+        }
+        return `${leadingWs}- [REDACTED:SECRET]`;
+      } else {
+        pendingSecretSeqIndent = null;
+      }
+    }
+
+    if (
+      pendingSecretKeyIndent !== null &&
+      !pendingSecretKeyIsFlow &&
+      !BLANK_LINE_RE.test(line) &&
+      !COMMENT_ONLY_LINE_RE.test(line)
+    ) {
+      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+      const lineIndent = measureIndent(leadingWs);
+      const trimmed = line.slice(leadingWs.length);
+      if (
+        lineIndent >= pendingSecretKeyIndent &&
+        (trimmed === "-" || /^-[ \t]/.test(trimmed))
+      ) {
+        const itemBegin = PRIVATE_KEY_BEGIN_RE.exec(line);
+        if (
+          itemBegin &&
+          !PRIVATE_KEY_END_RE.test(line.slice(itemBegin.index + itemBegin[0].length))
+        ) {
+          inPrivateKeyBlock = true;
+        }
+        pendingSecretSeqIndent = lineIndent;
+        pendingSecretKeyIndent = null;
+        pendingSecretKeyIsFlow = false;
+        return `${leadingWs}- [REDACTED:SECRET]`;
       }
     }
 
@@ -1346,30 +1446,6 @@ export function createDiagnosticLogBuffer() {
       }
       pendingExplicitKeyIndent = null;
       pendingExplicitKeyIsFlow = false;
-    }
-
-    if (pendingSecretSeqIndent !== null) {
-      if (BLANK_LINE_RE.test(line)) {
-        return "";
-      }
-      if (COMMENT_ONLY_LINE_RE.test(line)) {
-        return sanitizeDiagnosticLine(line);
-      }
-      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-      const lineIndent = measureIndent(leadingWs);
-      const trimmed = line.slice(leadingWs.length);
-      if (lineIndent === 0 && /^(?:---|\.\.\.)(?:[ \t]|$)/.test(trimmed)) {
-        pendingSecretSeqIndent = null;
-      } else if (lineIndent > pendingSecretSeqIndent) {
-        return null;
-      } else if (
-        lineIndent === pendingSecretSeqIndent &&
-        (trimmed === "-" || /^-[ \t]/.test(trimmed))
-      ) {
-        return `${leadingWs}- [REDACTED:SECRET]`;
-      } else {
-        pendingSecretSeqIndent = null;
-      }
     }
 
     if (pendingSecretKeyIndent !== null) {

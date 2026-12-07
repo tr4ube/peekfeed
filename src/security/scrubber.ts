@@ -3089,6 +3089,24 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         }
       }
 
+      // Inside a YAML/shell `# ...` line comment (whether standalone or trailing on a header
+      // line scrubbed in isolation), delegate the rest of the comment line to
+      // `scrubYamlCommentKvSecrets` so brace-delimited values like `api_key={DUMMY}` are
+      // redacted consistently with whole-document header-comment scrubbing.
+      if (inLineComment) {
+        const commentEnd = getLineEndFrom(matchStart);
+        const commentScrub = scrubYamlCommentKvSecrets(input.slice(matchStart, commentEnd));
+        if (commentScrub.count > 0) {
+          out += input.slice(copyFrom, matchStart);
+          out += commentScrub.text;
+          copyFrom = commentEnd;
+          count += commentScrub.count;
+        }
+        advanceCursorsTo(commentEnd);
+        advanceScannerTo(commentEnd, true);
+        continue;
+      }
+
       const hasValidBlockPrefix = lineIsBlockPrefix && !pendingBlockIndicator;
       isYamlBlockMappingLine = sep === ":" && hasValidBlockPrefix;
       isYamlFlowMappingEntry =

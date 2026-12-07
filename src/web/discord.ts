@@ -86,18 +86,16 @@ function encodeUnsafeDiscordUrlChars(segment: string): string {
   );
 }
 
-function formatValidatedDiscordUrl(
-  raw: string,
-  options?: { stripTrailingSlash?: boolean },
-): string {
+function formatValidatedDiscordUrl(raw: string): string {
   const parsed = parseSafeHttpUrl(raw);
-  const rawPath = options?.stripTrailingSlash
-    ? parsed.pathname.replace(/\/+$/, "")
-    : parsed.pathname;
-  const pathname = encodeUnsafeDiscordUrlChars(rawPath);
+  const pathname = encodeUnsafeDiscordUrlChars(parsed.pathname);
   const search = encodeUnsafeDiscordUrlChars(parsed.search);
   const hash = encodeUnsafeDiscordUrlChars(parsed.hash);
-  const pathPart = pathname || (search || hash ? "/" : "");
+  // Keep root-only URLs without query/hash compact (`https://host`), while preserving
+  // every non-root pathname (including trailing slashes like `/p@th(a)/`) and any
+  // query/hash-bearing path verbatim so signed share URLs are never mutated.
+  const isBareRoot = !search && !hash && /^\/+$/.test(pathname);
+  const pathPart = isBareRoot ? "" : pathname;
   return `${parsed.origin}${pathPart}${search}${hash}`;
 }
 
@@ -203,7 +201,7 @@ function sanitizeInlineText(
  * context is not leaked before host knock approval.
  */
 export function formatDiscordShareMessage(options: DiscordShareMessageOptions): string {
-  const cleanShareUrl = formatValidatedDiscordUrl(options.shareUrl, { stripTrailingSlash: true });
+  const cleanShareUrl = formatValidatedDiscordUrl(options.shareUrl);
   const state = options.state ?? "active";
 
   if (state !== "active") {
@@ -245,7 +243,7 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
  * (`title`, `goal`) are strictly withheld and replaced with generic safe copy.
  */
 export function renderOpenGraphMetaTags(options: OpenGraphMetaOptions): string {
-  const cleanShareUrl = formatValidatedDiscordUrl(options.shareUrl, { stripTrailingSlash: true });
+  const cleanShareUrl = formatValidatedDiscordUrl(options.shareUrl);
 
   let ogTitle: string;
   let ogDescription: string;

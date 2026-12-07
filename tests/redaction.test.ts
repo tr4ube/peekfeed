@@ -1133,6 +1133,18 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
           "next_key: visible",
         ],
       },
+      {
+        label: "standalone header line with brace-delimited comment credential scrubbed in isolation",
+        input: "? password # api_key={DUMMY}",
+        forbidden: ["{DUMMY}", "DUMMY"],
+        preserve: ["? password # api_key=[REDACTED:SECRET]"],
+      },
+      {
+        label: "single-line comment with brace-delimited credential",
+        input: "# api_key={DUMMY} safe_after=1",
+        forbidden: ["{DUMMY}", "DUMMY"],
+        preserve: ["# api_key=[REDACTED:SECRET] safe_after=1"],
+      },
     ];
 
     for (const c of commentCases) {
@@ -1244,6 +1256,24 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
         label: "same-indent sequence containing block scalar item under explicit secret key",
         input: "? password\n:\n- dummy marker\n- |\n  block item secret\nnext_key: visible",
         forbidden: ["dummy marker", "block item secret"],
+        preserve: ["next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "secret sequence containing nested block scalar (token: |) followed by same-indent item",
+        input: "password:\n- token: |\n    inner\n- DUMMY\nnext_key: visible",
+        forbidden: ["inner", "DUMMY"],
+        preserve: ["next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "indented secret sequence containing nested block scalar followed by same-indent item",
+        input: "password:\n  - token: |\n      inner\n  - DUMMY\nnext_key: visible",
+        forbidden: ["inner", "DUMMY"],
+        preserve: ["next_key: visible", "[REDACTED:SECRET]"],
+      },
+      {
+        label: "explicit secret key sequence containing nested block scalar followed by same-indent item",
+        input: "? password\n:\n-\n  token: |\n    inner\n- DUMMY\nnext_key: visible",
+        forbidden: ["inner", "DUMMY"],
         preserve: ["next_key: visible", "[REDACTED:SECRET]"],
       },
     ];
