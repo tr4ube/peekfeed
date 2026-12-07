@@ -310,11 +310,35 @@ describe("bind.ts hardening", () => {
       }> = [
         {
           name: "exec_command",
-          validArgs: [{ cmd: `echo ${nonce}` }],
+          validArgs: [
+            { cmd: `echo ${nonce}` },
+            { cmd: `echo ${nonce}`, shell: "" },
+            { cmd: `echo ${nonce}`, shell: "sh" },
+            { cmd: `echo ${nonce}`, shell: "bash" },
+            { cmd: `echo ${nonce}`, shell: "zsh" },
+            { cmd: `echo ${nonce}`, shell: "dash" },
+            { cmd: `echo ${nonce}`, shell: "ksh" },
+            { cmd: `echo ${nonce}`, shell: "/bin/sh" },
+            { cmd: `echo ${nonce}`, shell: "/bin/bash" },
+            { cmd: `echo ${nonce}`, shell: "/usr/bin/bash" },
+            { cmd: `echo ${nonce}`, shell: "/usr/bin/zsh" },
+          ],
           invalidArgs: [
             { command: `echo ${nonce}` },
             { cmd: "ls", command: `echo ${nonce}` },
             { cmd: ["echo", nonce] },
+            { cmd: `echo ${nonce}`, shell: "/bin/false" },
+            { cmd: `echo ${nonce}`, shell: "python3" },
+            { cmd: `echo ${nonce}`, shell: "/usr/bin/python3" },
+            { cmd: `echo ${nonce}`, shell: "pwsh" },
+            { cmd: `echo ${nonce}`, shell: "/tmp/evil/bash" },
+            { cmd: `echo ${nonce}`, shell: "./bash" },
+            { cmd: `echo ${nonce}`, shell: "bash -n" },
+            { cmd: `echo ${nonce}`, shell: null },
+            { cmd: `echo ${nonce}`, shell: 123 },
+            { cmd: `echo ${nonce}`, shell: true },
+            { cmd: `echo ${nonce}`, shell: ["/bin/bash"] },
+            { cmd: `echo ${nonce}`, shell: {} },
           ],
         },
         {
@@ -403,7 +427,7 @@ describe("bind.ts hardening", () => {
         ),
       ).toBe(false);
 
-      // local_shell_call accepts action.command (exec only), rejects action.cmd and non-exec actions.
+      // local_shell_call accepts argv action.command (exec only), rejects scalar strings, action.cmd, and non-exec actions.
       expect(
         isStructuredBindExecutionLine(
           line({
@@ -414,6 +438,16 @@ describe("bind.ts hardening", () => {
           nonce,
         ),
       ).toBe(true);
+      expect(
+        isStructuredBindExecutionLine(
+          line({
+            type: "response_item",
+            payload: { type: "local_shell_call", action: { type: "exec", command: `echo ${nonce}` } },
+          }),
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
       expect(
         isStructuredBindExecutionLine(
           line({
@@ -435,7 +469,7 @@ describe("bind.ts hardening", () => {
         ),
       ).toBe(false);
 
-      // exec_command_begin accepts payload.command only, rejects payload.cmd.
+      // exec_command_begin accepts argv payload.command only, rejects scalar strings and payload.cmd.
       expect(
         isStructuredBindExecutionLine(
           line({
@@ -446,6 +480,16 @@ describe("bind.ts hardening", () => {
           nonce,
         ),
       ).toBe(true);
+      expect(
+        isStructuredBindExecutionLine(
+          line({
+            type: "event_msg",
+            payload: { type: "exec_command_begin", command: `echo ${nonce}` },
+          }),
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
       expect(
         isStructuredBindExecutionLine(
           line({
@@ -730,6 +774,118 @@ describe("bind.ts hardening", () => {
           nonce,
         ),
       ).toBe(true);
+
+      // exec_command with unrecognized or non-string `shell` override MUST NOT bind even with matching output.
+      for (const badShell of ["/bin/false", "python3", "/usr/bin/python3", "/tmp/evil/bash", "./sh", "bash -n", null, 123, ["/bin/bash"]]) {
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              line({
+                type: "response_item",
+                payload: {
+                  type: "function_call",
+                  name: "exec_command",
+                  call_id: "call-bad-shell",
+                  arguments: JSON.stringify({ cmd: `echo ${nonce}`, shell: badShell }),
+                },
+              }),
+              line({
+                type: "response_item",
+                payload: {
+                  type: "function_call_output",
+                  call_id: "call-bad-shell",
+                  output: JSON.stringify({ output: `${nonce}\n`, metadata: { exit_code: 0 } }),
+                },
+              }),
+            ],
+            "codex",
+            nonce,
+          ),
+        ).toBe(false);
+      }
+
+      // exec_command with trusted POSIX `shell` override (or empty string) still binds when execution succeeds.
+      for (const goodShell of ["", "sh", "/bin/bash", "/usr/bin/zsh"]) {
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              line({
+                type: "response_item",
+                payload: {
+                  type: "function_call",
+                  name: "exec_command",
+                  call_id: "call-good-shell",
+                  arguments: JSON.stringify({ cmd: `echo ${nonce}`, shell: goodShell }),
+                },
+              }),
+              line({
+                type: "response_item",
+                payload: {
+                  type: "function_call_output",
+                  call_id: "call-good-shell",
+                  output: JSON.stringify({ output: `${nonce}\n`, metadata: { exit_code: 0 } }),
+                },
+              }),
+            ],
+            "codex",
+            nonce,
+          ),
+        ).toBe(true);
+      }
+
+      // local_shell_call and exec_command_begin MUST reject scalar string commands in transcript correlation too.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            line({
+              type: "response_item",
+              payload: {
+                type: "local_shell_call",
+                call_id: "call-scalar-local",
+                action: { type: "exec", command: `echo ${nonce}` },
+              },
+            }),
+            line({
+              type: "response_item",
+              payload: {
+                type: "local_shell_call_output",
+                call_id: "call-scalar-local",
+                output: JSON.stringify({ output: `${nonce}\n`, metadata: { exit_code: 0 } }),
+              },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            line({
+              type: "event_msg",
+              payload: { type: "exec_command_begin", call_id: "call-scalar-begin", command: `echo ${nonce}` },
+            }),
+            line({
+              type: "event_msg",
+              payload: { type: "exec_command_end", call_id: "call-scalar-begin", exit_code: 0, stdout: `${nonce}\n` },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            line({
+              type: "event_msg",
+              payload: { type: "exec_command_begin", command: `echo ${nonce}` },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
     });
 
     test("findSessionByBindNonce and scanCandidatesForBindNonce ignore denied sessions and bind only executed sessions", async () => {
@@ -961,13 +1117,12 @@ describe("control-file.ts hardening", () => {
 
   test("stale dead-PID reclamation uses per-dead-inode lock without unlinking another reclaimer's lock (M11)", () => {
     const ctlDir = join(root, "reclaim-dir");
-    mkdirSync(ctlDir, { mode: 0o700 });
     const ctlPath = join(ctlDir, "launcher.json");
 
-    // Seed a dead-PID control file.
+    // Seed a dead-PID control file through the production writer so both POSIX mode bits (0600)
+    // and Windows private ACLs (protected SID-only DACL) are established before testing reclamation.
     const deadRecord = makeRecord({ pid: 2_000_000_000, port: 43211, localUrl: "http://127.0.0.1:43211" });
-    writeFileSync(ctlPath, `${JSON.stringify(deadRecord)}\n`, { mode: 0o600 });
-    chmodSync(ctlPath, 0o600);
+    writeLauncherControlFile(ctlPath, deadRecord);
     const deadStat = lstatSync(ctlPath);
 
     // Pre-create the per-dead-inode lock as if another reclaimer won the race.

@@ -29,11 +29,12 @@ const DEFAULT_MAX_CANDIDATES = 40;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 400;
 
-type CommandValueKind = "string" | "string-or-argv";
+type CommandValueKind = "string" | "argv" | "string-or-argv";
 
 interface ToolCommandSchema {
   readonly field: string;
   readonly valueKind: CommandValueKind;
+  readonly validateShellOverride?: boolean;
 }
 
 const CLAUDE_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
@@ -42,7 +43,7 @@ const CLAUDE_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
 };
 
 const CODEX_TOOL_SCHEMAS: Readonly<Record<string, ToolCommandSchema>> = {
-  exec_command: { field: "cmd", valueKind: "string" },
+  exec_command: { field: "cmd", valueKind: "string", validateShellOverride: true },
   shell_command: { field: "command", valueKind: "string" },
   shell: { field: "command", valueKind: "string-or-argv" },
   local_shell: { field: "command", valueKind: "string-or-argv" },
@@ -160,11 +161,24 @@ function commandText(value: unknown): BindCommand | undefined {
   return undefined;
 }
 
+function isTrustedShellOverride(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (typeof value !== "string") return false;
+  return value === "" || TRUSTED_SHELL_EXECUTABLE_PATTERN.test(value);
+}
+
 function commandFromSchema(obj: JsonObject | undefined, schema: ToolCommandSchema): BindCommand | undefined {
   if (!obj) return undefined;
+  if (schema.validateShellOverride) {
+    const shell = Object.prototype.hasOwnProperty.call(obj, "shell") ? obj.shell : undefined;
+    if (!isTrustedShellOverride(shell)) return undefined;
+  }
   const raw = obj[schema.field];
   if (schema.valueKind === "string") {
     return typeof raw === "string" ? { kind: "shell", text: raw } : undefined;
+  }
+  if (schema.valueKind === "argv") {
+    return Array.isArray(raw) ? commandText(raw) : undefined;
   }
   return commandText(raw);
 }
@@ -432,13 +446,13 @@ function executedCommands(record: JsonObject, agent: DiscoveredAgentKind): BindC
       if (payload.type === "local_shell_call") {
         const action = asObject(payload.action);
         if (!action || (action.type !== undefined && action.type !== "exec")) return [];
-        const cmd = commandFromSchema(action, { field: "command", valueKind: "string-or-argv" });
+        const cmd = commandFromSchema(action, { field: "command", valueKind: "argv" });
         return cmd !== undefined ? [cmd] : [];
       }
       return [];
     }
     if (record.type === "event_msg" && payload.type === "exec_command_begin") {
-      const cmd = commandFromSchema(payload, { field: "command", valueKind: "string-or-argv" });
+      const cmd = commandFromSchema(payload, { field: "command", valueKind: "argv" });
       return cmd !== undefined ? [cmd] : [];
     }
     return [];
@@ -615,7 +629,7 @@ export function transcriptLinesHaveBindExecution(
           }
           const action = asObject(payload.action);
           if (!action || (action.type !== undefined && action.type !== "exec")) continue;
-          const cmd = commandFromSchema(action, { field: "command", valueKind: "string-or-argv" });
+          const cmd = commandFromSchema(action, { field: "command", valueKind: "argv" });
           if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
             requestedBindCallIds.add(callId);
           }
@@ -642,7 +656,7 @@ export function transcriptLinesHaveBindExecution(
         if (payload.type === "exec_command_begin") {
           const callId = nonEmptyTrimmedString(payload.call_id);
           if (payload.command !== undefined) {
-            const cmd = commandFromSchema(payload, { field: "command", valueKind: "string-or-argv" });
+            const cmd = commandFromSchema(payload, { field: "command", valueKind: "argv" });
             if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
               if (callId) {
                 confirmedCallIds.add(callId);
