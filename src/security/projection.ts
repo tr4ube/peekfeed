@@ -139,6 +139,7 @@ export class RedactionPipeline {
     input: string,
     disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
     acc?: RedactionAccumulator,
+    options?: { standalonePath?: boolean },
   ): string {
     if (typeof input !== "string") {
       return "";
@@ -158,6 +159,7 @@ export class RedactionPipeline {
       redactPii: disclosure.redactPii,
       redactHighEntropy: this.redactHighEntropy,
       workspaceRoot: this.workspaceRoot,
+      standalonePath: options?.standalonePath,
     });
     if (scrubbed.count > 0) {
       acc?.merge(scrubbed.count, scrubbed.categories);
@@ -290,7 +292,7 @@ export class RedactionPipeline {
     const cleanRequired = (value: unknown, fallback = ""): string =>
       typeof value === "string" ? this.redactText(value, disclosure, acc) : fallback;
     const cleanPath = (filePath: string): string => {
-      return this.redactText(filePath, disclosure, acc);
+      return this.redactText(filePath, disclosure, acc, { standalonePath: true });
     };
 
     const eventTs = isValidDateTimestamp(rawEvent.ts) ? rawEvent.ts : Number.NaN;
