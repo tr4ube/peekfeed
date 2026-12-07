@@ -1499,16 +1499,13 @@ export class CodexSessionParser {
         }
       }
     }
-    // The emitted start carries all directories, file aliases, and additional observed command
-    // forms from THIS record (O(1) bounded); the completion carries the call's full observed set.
+    // Keep earlier starts' path provenance on every emitted start so retries cannot shed it.
     const eventContext = cloneContext(context);
-    if (resolvedFiles.length > 0) {
-      appendExtraPaths(
-        eventContext,
-        resolvedFiles,
-        absFile !== undefined ? [absFile] : [],
-      );
-    }
+    appendExtraPaths(
+      eventContext,
+      [...track.observedDirs, ...track.observedFiles],
+      absFile !== undefined ? [absFile] : [],
+    );
     const startExtraCommands = track.observedCommands.filter((observed) => observed !== effectiveCommand);
     if (startExtraCommands.length > 0) eventContext.extraCommands = startExtraCommands;
     if (track.overflowed || track.commandConflict) eventContext.observedPathsOverflowed = true;
@@ -2144,14 +2141,11 @@ export class CodexSessionParser {
           const storedSub = this.setPendingSubagent(callId, {
             title,
             parentEventId: id,
-            context: cloneContext(subContext),
+            context: subContext,
             explicitDir: call.explicitDir,
             observedDirs: startObservedDirs,
             overflowed: startOverflowed,
           });
-          if (storedSub.overflowed) {
-            subContext.observedPathsOverflowed = true;
-          }
           return [
             {
               id: `${id}:substart`,
@@ -2162,7 +2156,7 @@ export class CodexSessionParser {
               title,
               status: "running",
               rawToolLog: typeof args?.task === "string" ? args.task : undefined,
-              context: subContext,
+              context: cloneContext(storedSub.context),
             },
           ];
         }

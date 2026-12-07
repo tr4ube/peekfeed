@@ -342,7 +342,11 @@ describe("Codex adapter: completion preserves every observed directory and file"
       readCall("/ws/c.txt"),
       end(),
     );
-    expect(blocklist.checkEvent(split(fileEvents).completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    const { starts, completions } = split(fileEvents);
+    expect(starts).toHaveLength(4);
+    expect(starts[3]!.context?.extraPaths).toContain("/ws/.env");
+    expect(blocklist.checkEvent(starts[3]!)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(blocklist.checkEvent(completions[0]!)).toEqual({ blocked: true, reason: "blocked_path" });
   });
 
   test("emitted events never alias extraPaths", () => {
@@ -356,11 +360,10 @@ describe("Codex adapter: completion preserves every observed directory and file"
       end(),
     );
     const { starts, completions } = split(events);
-    // Intermediate starts carry only their own directory (O(1)); the completion carries them all.
     expect(starts[2]!.context!.repoPath).toBe("/outside/one");
-    expect(starts[2]!.context!.extraPaths).toBeUndefined();
+    expect(starts[2]!.context!.extraPaths).toEqual(["/ws", "/ws/sub"]);
     expect(starts[3]!.context!.repoPath).toBe("/outside/two");
-    expect(starts[3]!.context!.extraPaths).toBeUndefined();
+    expect(starts[3]!.context!.extraPaths).toEqual(["/ws", "/ws/sub", "/outside/one"]);
     expect(completions[0]!.context!.repoPath).toBe("/ws");
     expect(completions[0]!.context!.extraPaths).toEqual(["/ws/sub", "/outside/one", "/outside/two"]);
     expect(completions[0]!.context!.extraPaths).not.toBe(starts[3]!.context!.extraPaths);
@@ -696,11 +699,11 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
     expect(verifyEventWorkspaceContainment(completion, "/ws")).toMatchObject({ allowed: false, reason: "workspace_drift" });
     expect(evaluateScope(completion, scope("/ws"))).toEqual({ allowed: false, reason: "repo_mismatch" });
     expect(new PathSourceBlocklist().checkEvent(completion)).toEqual({ blocked: true, reason: "blocked_path" });
-    // Every start emitted after the overflow is flagged as well; early starts stay clean and O(1).
+    // Every start emitted after the overflow is flagged as well.
     const starts = events.filter((ev) => ev.kind === "tool_call" && !ev.summary.endsWith("(completed)"));
     expect(starts.at(-1)!.context!.observedPathsOverflowed).toBe(true);
     expect(starts[0]!.context!.observedPathsOverflowed).toBeUndefined();
-    for (const start of starts) expect(start.context!.extraPaths).toBeUndefined();
+    for (const start of starts) expect(start.context!.extraPaths?.length ?? 0).toBeLessThanOrEqual(64);
   });
 
   test("file paths count toward the per-call cap too", () => {
@@ -2558,6 +2561,45 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
         offendingPath: outsideReport,
       });
       assertNoLeakToGuests(fileEvents, fileSecret);
+
+      const envPath = join(repoDir, ".env");
+      const retryTitle = "Synthetic retry title";
+      const retryTask = "Synthetic retry task";
+      const envEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: repoDir } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-env",
+            arguments: JSON.stringify({ path: envPath }),
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: t2,
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "sub-dup-env",
+            arguments: JSON.stringify({ title: retryTitle, task: retryTask }),
+          },
+        },
+      );
+      const envStarts = subagentRunningOf(envEvents);
+      expect(envStarts).toHaveLength(2);
+      const retry = envStarts[1]!;
+      expect(retry).toMatchObject({ title: retryTitle, rawToolLog: retryTask });
+      expect(retry.context?.extraPaths).toContain(envPath);
+      const pipeline = new RedactionPipeline({ workspaceRoot: repoDir });
+      for (const disclosure of [DEFAULT_DISCLOSURE_CONFIG, subagentLogsDisclosure]) {
+        expect(pipeline.project(retry, 2, disclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+      }
+      assertNoLeakToGuests(envEvents, retryTitle);
+      assertNoLeakToGuests(envEvents, retryTask);
 
       // 3. Conflicting explicit primary directories on duplicate pending call_id fail closed on both start and completion.
       const conflictSecret = "SYNTHETIC_SUBAGENT_DUP_CONFLICT_SECRET";
