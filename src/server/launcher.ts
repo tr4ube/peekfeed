@@ -39,7 +39,7 @@ import {
   defaultLauncherControlFilePath,
   writeLauncherControlFile,
 } from "./control-file.ts";
-import { DEFAULT_HOST_FILE, publishHostMetadata } from "./host-meta.ts";
+import { DEFAULT_HOST_FILE, publishHostMetadataAsync } from "./host-meta.ts";
 import {
   handleHostControlRoute,
   isValidRawEvent,
@@ -197,7 +197,7 @@ interface RunningShare {
   canonicalWorkspaceRoot: string;
   transport?: TransportHandle;
   stopAdapter?: () => void | Promise<void>;
-  removeHostMetadata?: () => void;
+  removeHostMetadata?: () => Promise<void> | void;
   hostMetaPath?: string;
   paused: boolean;
   pauseReason: "workspace_drift" | "source_lost" | null;
@@ -530,11 +530,11 @@ async function disposeShare(
   share: RunningShare,
   opts: { removeHostMeta?: boolean; terminateReason?: string } = {},
 ): Promise<void> {
-  if (opts.removeHostMeta !== false) {
-    share.removeHostMetadata?.();
-  }
   share.sidecar.stopAndTerminate(opts.terminateReason ?? "stream_stopped");
   await Promise.allSettled([
+    opts.removeHostMeta !== false
+      ? Promise.resolve().then(() => share.removeHostMetadata?.())
+      : Promise.resolve(),
     Promise.resolve().then(() => share.stopAdapter?.()),
     Promise.resolve().then(() => share.transport?.close()),
     share.sidecar.close(),
@@ -1349,8 +1349,10 @@ export class PeekfeedLauncherServer {
         }
 
         // H7: Complete fallible metadata publication BEFORE stopping active share A.
+        // Use async lock acquisition so lock contention waits stay off the serving event loop,
+        // and re-check closing/revocation inside the lock immediately before atomic rename.
         const ingestUrl = `${this.localUrl}/api/host/ingest`;
-        prepared.removeHostMetadata = publishHostMetadata(
+        prepared.removeHostMetadata = await publishHostMetadataAsync(
           {
             localUrl: this.localUrl,
             hostToken,
@@ -1360,6 +1362,20 @@ export class PeekfeedLauncherServer {
             startedAt: now,
           },
           this.workspaceDir,
+          {
+            onBeforeMetadataPublish: () => {
+              if (this.closing) {
+                throw new HttpError(503, "Launcher is closing");
+              }
+              if (
+                inFlightMeta.cancelledByRevoke ||
+                (discovered?.agent === "antigravity" &&
+                  !this.isAntigravitySourceAuthorized(discovered.sourceLocation))
+              ) {
+                throw new HttpError(409, "consent_revoked", "consent_revoked");
+              }
+            },
+          },
         );
         prepared.hostMetaPath = DEFAULT_HOST_FILE;
 

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -15,6 +16,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,10 +26,15 @@ import { MAX_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
 import {
   getCurrentLockProcessIdentity,
   HOST_META_LOCK_FILE,
+  isSingleMemberUserPrivateGroupFromDb,
   parseProcStatStartTicks,
   publishHostMetadata,
+  publishHostMetadataAsync,
   type HostMetadata,
+  type LockProcessIdentity,
+  type PosixUserGroupDb,
 } from "../src/server/host-meta.ts";
+import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/launcher.ts";
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const HOST_META_MODULE_PATH = fileURLToPath(new URL("../src/server/host-meta.ts", import.meta.url));
@@ -46,6 +53,7 @@ function makeSyntheticLockPayload(
     token?: string;
     createdAt?: number;
     hostname?: string | undefined;
+    machineId?: string | undefined;
     pidNamespace?: string | undefined;
     bootId?: string | undefined;
     processStartTicks?: string | undefined;
@@ -61,6 +69,10 @@ function makeSyntheticLockPayload(
   if (hostname !== undefined) {
     payload.hostname = hostname;
   }
+  const machineId = "machineId" in overrides ? overrides.machineId : current.machineId;
+  if (machineId !== undefined) {
+    payload.machineId = machineId;
+  }
   const pidNamespace = "pidNamespace" in overrides ? overrides.pidNamespace : current.pidNamespace;
   if (pidNamespace !== undefined) {
     payload.pidNamespace = pidNamespace;
@@ -75,6 +87,88 @@ function makeSyntheticLockPayload(
     payload.processStartTicks = processStartTicks;
   }
   return `${JSON.stringify(payload)}\n`;
+}
+
+function createStdoutLineMonitor(
+  stdout: ReadableStream<Uint8Array>,
+  stderr: ReadableStream<Uint8Array>,
+) {
+  const decoder = new TextDecoder();
+  const reader = stdout.getReader();
+  let buffer = "";
+  let closed = false;
+  const waiters: Array<{
+    expected: string;
+    resolve: () => void;
+    reject: (err: Error) => void;
+  }> = [];
+
+  const flushWaiters = () => {
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      const waiter = waiters[i]!;
+      if (buffer.includes(`${waiter.expected}\n`)) {
+        waiters.splice(i, 1);
+        waiter.resolve();
+      }
+    }
+  };
+
+  const pump = (async () => {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        flushWaiters();
+      }
+      buffer += decoder.decode();
+      flushWaiters();
+    } catch {
+      // Stream cancelled during teardown.
+    } finally {
+      closed = true;
+      if (waiters.length > 0) {
+        let stderrText = "";
+        try {
+          stderrText = await new Response(stderr).text();
+        } catch {
+          // ignore
+        }
+        for (const waiter of waiters.splice(0)) {
+          waiter.reject(
+            new Error(
+              `Child exited before ${waiter.expected}. stdout=${buffer} stderr=${stderrText}`,
+            ),
+          );
+        }
+      }
+    }
+  })();
+
+  return {
+    getBuffer: () => buffer,
+    waitForLine: (expected: string) => {
+      if (buffer.includes(`${expected}\n`)) {
+        return Promise.resolve();
+      }
+      if (closed) {
+        return Promise.reject(new Error(`Child stdout closed before ${expected}. stdout=${buffer}`));
+      }
+      return new Promise<void>((resolvePromise, rejectPromise) => {
+        waiters.push({ expected, resolve: resolvePromise, reject: rejectPromise });
+      });
+    },
+    close: async () => {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+      await pump;
+    },
+  };
 }
 
 async function readFirstJsonLine(proc: Bun.Subprocess<"ignore", "pipe", "pipe">): Promise<any> {
@@ -1260,24 +1354,29 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         import { existsSync, readFileSync } from "node:fs";
         import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
         const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
-        let hooked = false;
+        let hookCalls = 0;
         publishHostMetadata(${JSON.stringify(metaCreator)}, ${JSON.stringify(dir)}, {
           staleLockMs: 25,
           lockTimeoutMs: 3000,
           onBeforeLockPublish: ({ lockPath, stagingPath }) => {
-            if (hooked) return;
-            hooked = true;
-            if (existsSync(lockPath)) {
-              throw new Error("Unexpected lockPath visible before publish");
-            }
-            const parsed = JSON.parse(readFileSync(stagingPath, "utf8"));
-            if (parsed.pid !== process.pid || typeof parsed.token !== "string") {
-              throw new Error("Staging lockfile missing populated payload");
-            }
-            process.stdout.write("STAGED\\n");
-            const deadline = Date.now() + 3000;
-            while (!existsSync(${JSON.stringify(proceedFlagPath)}) && Date.now() < deadline) {
-              Atomics.wait(sleepBuf, 0, 0, 5);
+            hookCalls += 1;
+            if (hookCalls === 1) {
+              if (existsSync(lockPath)) {
+                throw new Error("Unexpected lockPath visible before publish");
+              }
+              const parsed = JSON.parse(readFileSync(stagingPath, "utf8"));
+              if (parsed.pid !== process.pid || typeof parsed.token !== "string") {
+                throw new Error("Staging lockfile missing populated payload");
+              }
+              process.stdout.write("STAGED\\n");
+              const deadline = Date.now() + 3000;
+              while (!existsSync(${JSON.stringify(proceedFlagPath)}) && Date.now() < deadline) {
+                Atomics.wait(sleepBuf, 0, 0, 5);
+              }
+            } else if (hookCalls === 2) {
+              // Deterministic proof that Creator resumed, hit EEXIST on its first linkSync,
+              // respected Contender's live lock, backed off, and is actively retrying.
+              process.stdout.write("RETRYING\\n");
             }
           },
         });
@@ -1290,22 +1389,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         stdout: "pipe",
         stderr: "pipe",
       });
-      const decoder = new TextDecoder();
-      const stdoutReader = creatorProc.stdout.getReader();
-      let stdoutBuf = "";
-      const waitForChildLine = async (expected: string) => {
-        while (!stdoutBuf.includes(`${expected}\n`)) {
-          const { value, done } = await stdoutReader.read();
-          if (done) {
-            const stderrText = await new Response(creatorProc.stderr).text();
-            throw new Error(`Child exited before ${expected}. stdout=${stdoutBuf} stderr=${stderrText}`);
-          }
-          stdoutBuf += decoder.decode(value, { stream: true });
-        }
-      };
+      const creatorMonitor = createStdoutLineMonitor(creatorProc.stdout, creatorProc.stderr);
 
       try {
-        await waitForChildLine("STAGED");
+        await creatorMonitor.waitForLine("STAGED");
         // Wait past staleLockMs while Creator is paused before linkSync: no empty lockfile exists.
         await Bun.sleep(45);
         expect(existsSync(lockPath)).toBe(false);
@@ -1321,10 +1408,12 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
         // Unblock Creator so its linkSync hits EEXIST and retries while Contender still holds host.lock.
         writeFileSync(proceedFlagPath, "go\n");
-        await Bun.sleep(80);
+        await creatorMonitor.waitForLine("RETRYING");
+        await Bun.sleep(30);
 
-        // Creator must NOT enter the critical section concurrently with Contender or touch Contender's lock.
-        expect(stdoutBuf).not.toContain("PUBLISHED\n");
+        // Creator's stdout is continuously drained by creatorMonitor, so this live buffer check
+        // verifies Creator has NOT entered the critical section concurrently with Contender.
+        expect(creatorMonitor.getBuffer()).not.toContain("PUBLISHED\n");
         expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
           metaContender.hostToken,
         );
@@ -1335,7 +1424,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
         // Contender releases host.lock; Creator now retries, acquires lock, and publishes cleanly.
         unlinkSync(lockPath);
-        await waitForChildLine("PUBLISHED");
+        await creatorMonitor.waitForLine("PUBLISHED");
         const creatorStderr = await new Response(creatorProc.stderr).text();
         expect(await creatorProc.exited).toBe(0);
         expect(creatorStderr).toBe("");
@@ -1344,7 +1433,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         );
         expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
       } finally {
-        stdoutReader.releaseLock();
+        await creatorMonitor.close();
         creatorProc.kill();
         await creatorProc.exited;
       }
@@ -1468,6 +1557,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       // lock or enters concurrently, and only acquires after Creator finishes writing, publishing,
       // and releasing host.lock.
       const proceedFlag = resolve(dir, "fallback-proceed.flag");
+      const releaseCriticalFlag = resolve(dir, "fallback-release-critical.flag");
       const metaFallbackCreator = sampleMeta("dummy-token-mp-fallback-creator", 45108);
       const metaFallbackContender = sampleMeta("dummy-token-mp-fallback-contender", 45110);
       const fallbackCreatorScript = `
@@ -1487,7 +1577,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           },
           onBeforeMetadataPublish: () => {
             process.stdout.write("IN_CRITICAL_SECTION\\n");
-            Atomics.wait(sleepBuf, 0, 0, 60);
+            const deadline = Date.now() + 3000;
+            while (!existsSync(${JSON.stringify(releaseCriticalFlag)}) && Date.now() < deadline) {
+              Atomics.wait(sleepBuf, 0, 0, 5);
+            }
           },
         });
         process.stdout.write("CREATOR_DONE\\n");
@@ -1499,21 +1592,10 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         stdout: "pipe",
         stderr: "pipe",
       });
-      const fallbackDecoder = new TextDecoder();
-      const creatorStdoutReader = fallbackCreatorProc.stdout.getReader();
-      let creatorStdoutBuf = "";
-      const waitForCreatorLine = async (expected: string) => {
-        while (!creatorStdoutBuf.includes(`${expected}\n`)) {
-          const { value, done } = await creatorStdoutReader.read();
-          if (done) {
-            const stderrText = await new Response(fallbackCreatorProc.stderr).text();
-            throw new Error(
-              `Fallback creator exited before ${expected}. stdout=${creatorStdoutBuf} stderr=${stderrText}`,
-            );
-          }
-          creatorStdoutBuf += fallbackDecoder.decode(value, { stream: true });
-        }
-      };
+      const creatorMonitor = createStdoutLineMonitor(
+        fallbackCreatorProc.stdout,
+        fallbackCreatorProc.stderr,
+      );
 
       const contenderScript = `
         import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
@@ -1525,8 +1607,9 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         process.exit(0);
       `;
       let mpContenderProc: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+      let contenderMonitor: ReturnType<typeof createStdoutLineMonitor> | undefined;
       try {
-        await waitForCreatorLine("EMPTY_LOCK_CREATED");
+        await creatorMonitor.waitForLine("EMPTY_LOCK_CREATED");
         const createdEmptyStat = lstatSync(lockPath);
         expect(readFileSync(lockPath, "utf8")).toBe("");
         // Wait past staleLockMs so the empty lock is aged before the contender inspects it.
@@ -1538,6 +1621,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
           stdout: "pipe",
           stderr: "pipe",
         });
+        contenderMonitor = createStdoutLineMonitor(mpContenderProc.stdout, mpContenderProc.stderr);
 
         // Give contender time to inspect the aged empty lock; it must NOT unlink it or publish.
         await Bun.sleep(60);
@@ -1545,32 +1629,41 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         expect(stillSameEmptyStat.dev).toBe(createdEmptyStat.dev);
         expect(stillSameEmptyStat.ino).toBe(createdEmptyStat.ino);
         expect(existsSync(hostMetaPath)).toBe(false);
+        expect(contenderMonitor.getBuffer()).not.toContain("CONTENDER_DONE\n");
 
-        // Let Creator finish writing its payload and enter its critical section.
+        // Let Creator finish writing its payload and enter its critical section; Creator blocks
+        // deterministically until the parent writes releaseCriticalFlag after asserting.
         writeFileSync(proceedFlag, "go\n");
-        await waitForCreatorLine("IN_CRITICAL_SECTION");
+        await creatorMonitor.waitForLine("IN_CRITICAL_SECTION");
+        await Bun.sleep(40);
         // While Creator holds the now-populated lock, contender still must not have entered.
         expect(existsSync(hostMetaPath)).toBe(false);
+        expect(contenderMonitor.getBuffer()).not.toContain("CONTENDER_DONE\n");
 
-        await waitForCreatorLine("CREATOR_DONE");
+        // Explicitly acknowledge and release Creator from its critical section.
+        writeFileSync(releaseCriticalFlag, "go\n");
+        await creatorMonitor.waitForLine("CREATOR_DONE");
         expect(await fallbackCreatorProc.exited).toBe(0);
         expect(await new Response(fallbackCreatorProc.stderr).text()).toBe("");
 
         // Only after Creator released host.lock does contender acquire and publish.
-        const contenderStdout = await new Response(mpContenderProc.stdout).text();
+        await contenderMonitor.waitForLine("CONTENDER_DONE");
         const contenderStderr = await new Response(mpContenderProc.stderr).text();
         expect(await mpContenderProc.exited).toBe(0);
         expect(contenderStderr).toBe("");
-        expect(contenderStdout).toContain("CONTENDER_DONE\n");
+        expect(contenderMonitor.getBuffer()).toContain("CONTENDER_DONE\n");
         expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
           metaFallbackContender.hostToken,
         );
         expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
         unlinkSync(hostMetaPath);
       } finally {
-        creatorStdoutReader.releaseLock();
+        await creatorMonitor.close();
         fallbackCreatorProc.kill();
         await fallbackCreatorProc.exited;
+        if (contenderMonitor) {
+          await contenderMonitor.close();
+        }
         if (mpContenderProc) {
           mpContenderProc.kill();
           await mpContenderProc.exited;
@@ -1735,28 +1828,147 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         unlinkSync(lockPath);
       }
 
-      // 4. Mismatched bootId on the same hostname proves the host rebooted -> reclaimable even if
-      // the numeric PID happens to be live after reboot!
-      if (current.bootId !== undefined) {
-        const rebootedPayload = makeSyntheticLockPayload({
-          pid: process.pid,
-          token: "pre-reboot-owner",
-          bootId: "00000000-0000-0000-0000-000000000000",
-          createdAt: Date.now() - 10_000,
-        });
-        writeFileSync(lockPath, rebootedPayload, { mode: 0o600 });
-        const cleanupRebooted = publishHostMetadata(
-          sampleMeta("dummy-token-after-reboot", 45207),
-          dir,
-          { lockTimeoutMs: 200 },
-        );
-        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
-          "dummy-token-after-reboot",
-        );
-        expect(existsSync(lockPath)).toBe(false);
-        cleanupRebooted();
-        expect(existsSync(hostMetaPath)).toBe(false);
+      // 3b. On Linux, two missing pidNamespace identifiers (undefined === undefined) MUST fail
+      // closed rather than probing PID in a potentially different container namespace.
+      const syntheticMachineA = "a".repeat(64);
+      const syntheticMachineB = "b".repeat(64);
+      const syntheticBoot1 = "11111111-1111-1111-1111-111111111111";
+      const syntheticBoot2 = "22222222-2222-2222-2222-222222222222";
+      const bothMissingNsCurrent: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: "synthetic-shared-host",
+        machineId: syntheticMachineA,
+        bootId: syntheticBoot1,
+        pidNamespace: undefined,
+      };
+      const bothMissingNsPayload = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "both-missing-pidns",
+        hostname: "synthetic-shared-host",
+        machineId: syntheticMachineA,
+        bootId: syntheticBoot1,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, bothMissingNsPayload, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-both-missing-pidns", 45206), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "linux",
+          getLockProcessIdentity: () => bothMissingNsCurrent,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(bothMissingNsPayload);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 4. bootId mismatch requires a matching non-empty persistent machineId:
+      // 4a. Same hostname + differing bootId + differing machineId MUST fail closed (two distinct
+      // live machines with the same hostname sharing a mounted workspace).
+      if (current.machineId !== undefined) {
+        expect(current.machineId).toMatch(/^[0-9a-f]{64}$/);
       }
+      const currentMachineA: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: "synthetic-shared-host",
+        machineId: syntheticMachineA,
+        bootId: syntheticBoot2,
+        pidNamespace: "pid:[4026531836]",
+      };
+      const differingMachinePayload = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "other-machine-same-hostname",
+        hostname: "synthetic-shared-host",
+        machineId: syntheticMachineB,
+        bootId: syntheticBoot1,
+        pidNamespace: "pid:[4026539999]",
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, differingMachinePayload, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-diff-machine", 45207), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "linux",
+          getLockProcessIdentity: () => currentMachineA,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(differingMachinePayload);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 4b. Same hostname + differing bootId + missing machineId on lock MUST fail closed.
+      const missingLockMachinePayload = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "missing-lock-machine-id",
+        hostname: "synthetic-shared-host",
+        machineId: undefined,
+        bootId: syntheticBoot1,
+        pidNamespace: "pid:[4026531836]",
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, missingLockMachinePayload, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-missing-lock-machine", 45208), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "linux",
+          getLockProcessIdentity: () => currentMachineA,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(missingLockMachinePayload);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 4c. Same hostname + differing bootId + BOTH missing machineId MUST fail closed.
+      const currentNoMachine: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: "synthetic-shared-host",
+        machineId: undefined,
+        bootId: syntheticBoot2,
+        pidNamespace: "pid:[4026531836]",
+      };
+      writeFileSync(lockPath, missingLockMachinePayload, { mode: 0o600 });
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-both-missing-machine", 45210), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "linux",
+          getLockProcessIdentity: () => currentNoMachine,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(missingLockMachinePayload);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 4d. Mismatched bootId with matching hostname AND matching non-empty machineId proves the
+      // same machine rebooted -> reclaimable even if the numeric PID happens to be live after reboot!
+      const rebootedPayload = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "pre-reboot-owner",
+        hostname: "synthetic-shared-host",
+        machineId: syntheticMachineA,
+        bootId: syntheticBoot1,
+        pidNamespace: "pid:[4026539999]",
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, rebootedPayload, { mode: 0o600 });
+      const cleanupRebooted = publishHostMetadata(
+        sampleMeta("dummy-token-after-reboot", 45212),
+        dir,
+        {
+          lockTimeoutMs: 200,
+          platformOverride: "linux",
+          getLockProcessIdentity: () => currentMachineA,
+        },
+      );
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-after-reboot",
+      );
+      expect(existsSync(lockPath)).toBe(false);
+      cleanupRebooted();
+      expect(existsSync(hostMetaPath)).toBe(false);
 
       // 5. Reused PID with different processStartTicks proves the original owner died -> reclaimable!
       if (current.processStartTicks !== undefined) {
@@ -1801,10 +2013,84 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }
   });
 
-  test("enforces POSIX ancestor ownership, permission, and non-symlink verification unconditionally", () => {
-    if (process.platform === "win32" || typeof process.getuid !== "function") {
+  test("enforces POSIX ancestor ownership, permission, UPG verification, and non-symlink checks unconditionally", () => {
+    // Unit tests for POSIX single-member User Private Group verification.
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "root:x:0:\nalice:x:1000:\n",
+      }),
+    ).toBe(true);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "alice:x:1000:alice\n",
+      }),
+    ).toBe(true);
+    // Reject supplementary member in /etc/group.
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
+        group: "alice:x:1000:alice,bob\nbob:x:1001:\n",
+      }),
+    ).toBe(false);
+    // Reject split /etc/group line adding another member to the same gid.
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
+        group: "alice:x:1000:\nalice-extra:x:1000:bob\n",
+      }),
+    ).toBe(false);
+    // Reject another UID sharing targetGid as primary group in /etc/passwd.
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1000::/home/bob:/bin/bash\n",
+        group: "alice:x:1000:\n",
+      }),
+    ).toBe(false);
+    // Reject NIS/compat + lines, missing group entry, missing user entry, and unreadable DB fail-closed.
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n+::::::\n",
+        group: "alice:x:1000:\n",
+      }),
+    ).toBe(false);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "alice:x:1000:\n+:::\n",
+      }),
+    ).toBe(false);
+    expect(
+      isSingleMemberUserPrivateGroupFromDb(1000, 1000, {
+        passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n",
+        group: "other:x:1001:\n",
+      }),
+    ).toBe(false);
+    expect(isSingleMemberUserPrivateGroupFromDb(1000, 1000, null)).toBe(false);
+
+    if (
+      process.platform === "win32" ||
+      typeof process.getuid !== "function" ||
+      typeof process.getgid !== "function"
+    ) {
       return;
     }
+    const uid = process.getuid();
+    const gid = process.getgid();
+    const singleMemberUpgDb: PosixUserGroupDb = {
+      passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\n`,
+      group: `root:x:0:\nsynthuser:x:${gid}:\n`,
+    };
+    const multiMemberGroupDb: PosixUserGroupDb = {
+      passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\npeer:x:${uid + 1}:${gid + 1}::/tmp/peer:/bin/sh\n`,
+      group: `root:x:0:\nsynthuser:x:${gid}:synthuser,peer\n`,
+    };
+    const sharedPrimaryGidDb: PosixUserGroupDb = {
+      passwd: `root:x:0:0:root:/root:/bin/sh\nsynthuser:x:${uid}:${gid}::/tmp/synthuser:/bin/sh\npeer:x:${uid + 1}:${gid}::/tmp/peer:/bin/sh\n`,
+      group: `root:x:0:\nsynthuser:x:${gid}:\n`,
+    };
+
     // Explicitly construct both a workspace directly under tmpdir() and a private 0700 parent
     // without assuming os.tmpdir() is /tmp or has any particular permission bits.
     const privateParent = makeTempDir("host-meta-private-parent");
@@ -1814,62 +2100,124 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       chmodSync(privateParent, 0o700);
       expect(statSync(privateParent).mode & 0o777).toBe(0o700);
 
-      // 1. Directly under tmpdir(): world-writable workspace is rejected.
+      // 1. Directly under tmpdir(): world-writable workspace is rejected even with a single-member UPG.
       chmodSync(directWs, 0o777);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-world-ws", 46001), directWs),
+        publishHostMetadata(sampleMeta("dummy-token-world-ws", 46001), directWs, {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+        }),
       ).toThrow(/world-writable/);
       expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
 
       // 2. Non-root sticky world-writable directory (0o1777 owned by current user) is rejected
       // (sticky bit only exempts root-owned ancestors like /tmp).
-      if (process.getuid() !== 0) {
+      if (uid !== 0) {
         chmodSync(directWs, 0o1777);
         expect(() =>
-          publishHostMetadata(sampleMeta("dummy-token-user-sticky", 46003), directWs),
+          publishHostMetadata(sampleMeta("dummy-token-user-sticky", 46003), directWs, {
+            readPosixUserGroupDb: () => singleMemberUpgDb,
+          }),
         ).toThrow(/world-writable/);
         expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
       }
 
-      // 3. Directly under tmpdir(): group-writable workspace is rejected.
+      // 3. Verified single-member User Private Group 0775 workspace & 0775 .peekfeed succeed cleanly
+      // (standard Linux umask 0002 workflow where only currentUid belongs to currentGid).
+      chmodSync(directWs, 0o775);
+      const cleanupUpgWs = publishHostMetadata(sampleMeta("dummy-token-upg-775-ws", 46004), directWs, {
+        readPosixUserGroupDb: () => singleMemberUpgDb,
+      });
+      const directPeekfeed = resolve(directWs, ".peekfeed");
+      expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
+        "dummy-token-upg-775-ws",
+      );
+      cleanupUpgWs();
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+
+      chmodSync(directPeekfeed, 0o775);
+      const cleanupUpgPeekfeed = publishHostMetadata(
+        sampleMeta("dummy-token-upg-775-peekfeed", 46005),
+        directWs,
+        { readPosixUserGroupDb: () => singleMemberUpgDb },
+      );
+      expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
+        "dummy-token-upg-775-peekfeed",
+      );
+      cleanupUpgPeekfeed();
+      expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
+      rmSync(directPeekfeed, { recursive: true, force: true });
+
+      // 4. Multi-member group-writable (supplementary OR shared primary gid), foreign-group-writable,
+      // and unreadable group DB all reject 0775 fail-closed.
       chmodSync(directWs, 0o775);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-group-ws", 46005), directWs),
+        publishHostMetadata(sampleMeta("dummy-token-multimember-ws", 46006), directWs, {
+          readPosixUserGroupDb: () => multiMemberGroupDb,
+        }),
       ).toThrow(/group-writable/);
-      expect(existsSync(resolve(directWs, ".peekfeed"))).toBe(false);
+      expect(existsSync(directPeekfeed)).toBe(false);
 
-      // 4. Directly under tmpdir(): group-writable .peekfeed under a 0755 workspace is rejected.
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-shared-primary-gid", 46007), directWs, {
+          readPosixUserGroupDb: () => sharedPrimaryGidDb,
+        }),
+      ).toThrow(/group-writable/);
+      expect(existsSync(directPeekfeed)).toBe(false);
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-foreign-gid", 46008), directWs, {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+          posixIdentityOverride: { gid: gid + 1 },
+        }),
+      ).toThrow(/group-writable/);
+      expect(existsSync(directPeekfeed)).toBe(false);
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-unreadable-groupdb", 46009), directWs, {
+          readPosixUserGroupDb: () => null,
+        }),
+      ).toThrow(/group-writable/);
+      expect(existsSync(directPeekfeed)).toBe(false);
+
+      // 5. Directly under tmpdir(): multi-member group-writable .peekfeed under a 0755 workspace is rejected.
       chmodSync(directWs, 0o755);
-      const directPeekfeed = resolve(directWs, ".peekfeed");
       mkdirSync(directPeekfeed, { mode: 0o700 });
       chmodSync(directPeekfeed, 0o775);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-group-peekfeed", 46007), directWs),
+        publishHostMetadata(sampleMeta("dummy-token-group-peekfeed", 46010), directWs, {
+          readPosixUserGroupDb: () => multiMemberGroupDb,
+        }),
       ).toThrow(/group-writable/);
       expect(existsSync(resolve(directPeekfeed, "host.json"))).toBe(false);
 
-      // 5. Beneath an explicitly 0700 parent: world-writable workspace and world-writable .peekfeed are rejected.
+      // 6. Beneath an explicitly 0700 parent: world-writable workspace and world-writable .peekfeed are rejected.
       const nestedWorldWs = resolve(privateParent, "world-ws");
       mkdirSync(nestedWorldWs, { mode: 0o700 });
       chmodSync(nestedWorldWs, 0o777);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-nested-world", 46009), nestedWorldWs),
+        publishHostMetadata(sampleMeta("dummy-token-nested-world", 46011), nestedWorldWs, {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+        }),
       ).toThrow(/world-writable/);
 
       const nestedSafeWs = resolve(privateParent, "safe-ws");
       mkdirSync(resolve(nestedSafeWs, ".peekfeed"), { recursive: true, mode: 0o700 });
       chmodSync(resolve(nestedSafeWs, ".peekfeed"), 0o777);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-peekfeed-world", 46011), nestedSafeWs),
+        publishHostMetadata(sampleMeta("dummy-token-peekfeed-world", 46012), nestedSafeWs, {
+          readPosixUserGroupDb: () => singleMemberUpgDb,
+        }),
       ).toThrow(/world-writable/);
 
-      // 6. Beneath an explicitly 0700 parent: group-writable workspace AND group-writable .peekfeed
+      // 7. Beneath an explicitly 0700 parent: multi-member group-writable workspace AND .peekfeed
       // are BOTH rejected unconditionally (no 0700 private-ancestor exemption).
       const nestedGroupWs = resolve(privateParent, "group-ws");
       mkdirSync(nestedGroupWs, { mode: 0o755 });
       chmodSync(nestedGroupWs, 0o775);
       expect(() =>
-        publishHostMetadata(sampleMeta("dummy-token-nested-group-ws", 46017), nestedGroupWs),
+        publishHostMetadata(sampleMeta("dummy-token-nested-group-ws", 46017), nestedGroupWs, {
+          readPosixUserGroupDb: () => multiMemberGroupDb,
+        }),
       ).toThrow(/group-writable/);
       expect(existsSync(resolve(nestedGroupWs, ".peekfeed"))).toBe(false);
 
@@ -1883,11 +2231,12 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         publishHostMetadata(
           sampleMeta("dummy-token-nested-group-peekfeed", 46019),
           nestedGroupPeekfeedWs,
+          { readPosixUserGroupDb: () => multiMemberGroupDb },
         ),
       ).toThrow(/group-writable/);
       expect(existsSync(resolve(nestedGroupPeekfeed, "host.json"))).toBe(false);
 
-      // 7. Symlinked workspace ancestor is rejected fail-closed without touching the target.
+      // 8. Symlinked workspace ancestor is rejected fail-closed without touching the target.
       const symWs = resolve(privateParent, "ws-link");
       symlinkSync(linkTarget, symWs);
       expect(() =>
@@ -1895,12 +2244,13 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       ).toThrow(/non-directory or symlink/);
       expect(existsSync(resolve(linkTarget, ".peekfeed"))).toBe(false);
 
-      // 8. Legitimate 0755 workspace with 0700 .peekfeed succeeds both directly under tmpdir()
-      // and beneath the 0700 parent.
+      // 9. Legitimate 0755 workspace with 0700 .peekfeed succeeds both directly under tmpdir()
+      // and beneath the 0700 parent (even when group DB is unreadable).
       chmodSync(directPeekfeed, 0o700);
       const cleanupDirect = publishHostMetadata(
         sampleMeta("dummy-token-valid-direct-755", 46015),
         directWs,
+        { readPosixUserGroupDb: () => null },
       );
       expect(JSON.parse(readFileSync(resolve(directPeekfeed, "host.json"), "utf8")).hostToken).toBe(
         "dummy-token-valid-direct-755",
@@ -1912,6 +2262,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       const cleanupNestedValid = publishHostMetadata(
         sampleMeta("dummy-token-valid-nested-755", 46021),
         nestedGroupPeekfeedWs,
+        { readPosixUserGroupDb: () => null },
       );
       expect(
         JSON.parse(readFileSync(resolve(nestedGroupPeekfeed, "host.json"), "utf8")).hostToken,
@@ -2125,6 +2476,223 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       rmSync(dir, { recursive: true, force: true });
       rmSync(victimDir, { recursive: true, force: true });
       rmSync(movedRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("publishHostMetadataAsync and launcher share replacement keep timers and HTTP requests responsive during lock contention", async () => {
+    const dir = makeTempDir("host-meta-async-nonblocking");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+
+    // Part A: Direct publishHostMetadataAsync stays off the event loop while waiting on a contested lock.
+    const pingServer = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("pong");
+    });
+    await new Promise<void>((resolveListen) => pingServer.listen(0, "127.0.0.1", resolveListen));
+    const pingAddr = pingServer.address();
+    const pingPort = typeof pingAddr === "object" && pingAddr ? pingAddr.port : 0;
+
+    let launcher: PeekfeedLauncherServer | undefined;
+    try {
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+      const liveLock = makeSyntheticLockPayload({ pid: process.pid, token: "async-contender-a" });
+      writeFileSync(lockPath, liveLock, { mode: 0o600 });
+
+      let timerTicks = 0;
+      const timer = setInterval(() => {
+        timerTicks += 1;
+      }, 15);
+      let publishResolved = false;
+
+      const publishPromise = publishHostMetadataAsync(
+        sampleMeta("dummy-token-async-published", 46201),
+        dir,
+        { lockTimeoutMs: 2000 },
+      ).then((cleanup) => {
+        publishResolved = true;
+        return cleanup;
+      });
+
+      try {
+        // While publishHostMetadataAsync waits on host.lock, timers and HTTP requests must remain responsive.
+        const httpLatencies: number[] = [];
+        for (let i = 0; i < 3; i += 1) {
+          await Bun.sleep(35);
+          expect(publishResolved).toBe(false);
+          const startedAt = Date.now();
+          const res = await fetch(`http://127.0.0.1:${pingPort}/ping`, {
+            signal: AbortSignal.timeout(500),
+          });
+          expect(res.status).toBe(200);
+          expect(await res.text()).toBe("pong");
+          httpLatencies.push(Date.now() - startedAt);
+        }
+        expect(timerTicks).toBeGreaterThanOrEqual(4);
+        expect(Math.max(...httpLatencies)).toBeLessThan(250);
+        expect(publishResolved).toBe(false);
+
+        // Release lock; publishPromise completes and writes host.json cleanly.
+        unlinkSync(lockPath);
+        const cleanupAsync = await publishPromise;
+        expect(publishResolved).toBe(true);
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+          "dummy-token-async-published",
+        );
+
+        // Cleanup also stays off the event loop when contested.
+        writeFileSync(lockPath, liveLock, { mode: 0o600 });
+        const ticksBeforeCleanup = timerTicks;
+        let cleanupDone = false;
+        const cleanupPromise = cleanupAsync().then(() => {
+          cleanupDone = true;
+        });
+        await Bun.sleep(80);
+        expect(cleanupDone).toBe(false);
+        expect(timerTicks).toBeGreaterThanOrEqual(ticksBeforeCleanup + 2);
+        unlinkSync(lockPath);
+        await cleanupPromise;
+        expect(existsSync(hostMetaPath)).toBe(false);
+      } finally {
+        clearInterval(timer);
+        if (existsSync(lockPath)) {
+          unlinkSync(lockPath);
+        }
+      }
+
+      // Part B: Real PeekfeedLauncherServer share replacement keeps active Share A and launcher
+      // endpoints responsive while Share B waits on a contested host.lock.
+      const launcherWs = resolve(dir, "launcher-ws");
+      mkdirSync(launcherWs, { recursive: true, mode: 0o700 });
+      const launcherLockPath = resolve(launcherWs, HOST_META_LOCK_FILE);
+      const launcherHostMetaPath = resolve(launcherWs, ".peekfeed/host.json");
+
+      launcher = new PeekfeedLauncherServer({
+        workspaceDir: launcherWs,
+        discoverOptions: {
+          workspaceDir: launcherWs,
+          includeDefaultAgentDirs: false,
+        },
+        consentStorePath: resolve(dir, "consents.json"),
+        controlFilePath: resolve(dir, "launcher-control.json"),
+      });
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+      const getHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const postHeaders = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      // Start Share A cleanly.
+      const startARes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Share A" },
+          level: "activity_only",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(startARes.status).toBe(200);
+      const shareA = (await startARes.json()) as ActiveShareSummary;
+      expect(existsSync(launcherHostMetaPath)).toBe(true);
+
+      // Hold a live host.lock and begin replacing Share A with Share B.
+      writeFileSync(
+        launcherLockPath,
+        makeSyntheticLockPayload({ pid: process.pid, token: "launcher-replace-contender" }),
+        { mode: 0o600 },
+      );
+
+      let replaceSettled = false;
+      const replacePromise = fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Share B" },
+          level: "activity_only",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).then((response) => {
+        replaceSettled = true;
+        return response;
+      });
+
+      let launcherTimerTicks = 0;
+      const launcherTimer = setInterval(() => {
+        launcherTimerTicks += 1;
+      }, 15);
+
+      try {
+        await Bun.sleep(100);
+        expect(replaceSettled).toBe(false);
+        expect(launcherTimerTicks).toBeGreaterThanOrEqual(4);
+
+        // Both the launcher HTTP server (/api/launcher/sessions) and active Share A's guest
+        // sidecar (/api/info) must answer promptly while Share B is waiting on host.lock.
+        const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: getHeaders,
+          signal: AbortSignal.timeout(500),
+        });
+        expect(sessionsRes.status).toBe(200);
+
+        const shareAInfoRes = await fetch(`${shareA.localUrl}/api/info`, {
+          signal: AbortSignal.timeout(500),
+        });
+        expect(shareAInfoRes.status).toBe(200);
+        const shareAInfo = (await shareAInfoRes.json()) as {
+          streamId?: string;
+          state?: string;
+        };
+        expect(typeof shareAInfo.streamId).toBe("string");
+        expect(shareAInfo.state).toBe("active");
+        expect(replaceSettled).toBe(false);
+
+        // Release host.lock and verify Share B commits and replaces Share A cleanly.
+        unlinkSync(launcherLockPath);
+        const startBRes = await replacePromise;
+        expect(startBRes.status).toBe(200);
+        const shareB = (await startBRes.json()) as ActiveShareSummary;
+        expect(shareB.shareId).not.toBe(shareA.shareId);
+        const publishedAfterB = JSON.parse(readFileSync(launcherHostMetaPath, "utf8")) as {
+          shareUrl: string;
+        };
+        expect(publishedAfterB.shareUrl).toBe(shareB.shareUrl);
+      } finally {
+        clearInterval(launcherTimer);
+        if (existsSync(launcherLockPath)) {
+          unlinkSync(launcherLockPath);
+        }
+        await replacePromise.catch(() => undefined);
+      }
+    } finally {
+      await launcher?.close();
+      await new Promise<void>((resolveClose) => pingServer.close(() => resolveClose()));
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

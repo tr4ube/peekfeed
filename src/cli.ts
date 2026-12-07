@@ -34,7 +34,7 @@ import {
 } from "./server/control-file.ts";
 import {
   DEFAULT_HOST_FILE,
-  publishHostMetadata,
+  publishHostMetadataAsync,
 } from "./server/host-meta.ts";
 import {
   parseFlexibleDurationMs,
@@ -554,15 +554,18 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   let transportHandle: TransportHandle | undefined;
   const adapterStops: Array<() => Promise<void> | void> = [];
-  let removeHostMetadata: (() => void) | undefined;
+  let removeHostMetadata: (() => Promise<void> | void) | undefined;
 
   const cleanupResources = async () => {
-    removeHostMetadata?.();
     guestSidecar.stopAndTerminate("stream_stopped");
     hostServer.stopAndTerminate("stream_stopped");
-    await Promise.allSettled(adapterStops.map((stop) => Promise.resolve().then(() => stop())));
-    await transportHandle?.close();
-    await Promise.allSettled([guestSidecar.close(), hostServer.close()]);
+    await Promise.allSettled([
+      Promise.resolve().then(() => removeHostMetadata?.()),
+      ...adapterStops.map((stop) => Promise.resolve().then(() => stop())),
+      Promise.resolve().then(() => transportHandle?.close()),
+      guestSidecar.close(),
+      hostServer.close(),
+    ]);
   };
 
   try {
@@ -677,7 +680,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       );
       adapterStops.push(stopSensor);
     }
-    removeHostMetadata = publishHostMetadata(
+    removeHostMetadata = await publishHostMetadataAsync(
       {
         localUrl: hostStarted.localUrl,
         hostToken: hostServer.hostToken,

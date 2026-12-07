@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -88,11 +88,39 @@ export interface PublishHostMetadataOptions {
     stageDir: string;
     stageFile: string;
   }) => void;
+  /** @internal Test hook to override the current lock process identity (e.g. machineId, pidNamespace, bootId). */
+  getLockProcessIdentity?: () => LockProcessIdentity;
+  /** @internal Test hook to override platform checks (e.g. testing Linux pidNamespace fail-closed behavior). */
+  platformOverride?: NodeJS.Platform;
+  /** @internal Test hook to override `/etc/passwd` and `/etc/group` lookup for UPG verification. */
+  readPosixUserGroupDb?: () => PosixUserGroupDb | null;
+  /** @internal Test hook to override POSIX uid/gid identity for directory safety checks. */
+  posixIdentityOverride?: { uid?: number; gid?: number };
 }
+
+export interface PosixUserGroupDb {
+  passwd: string;
+  group: string;
+}
+
+type DirectoryValidationOptions = Pick<
+  PublishHostMetadataOptions,
+  "readPosixUserGroupDb" | "posixIdentityOverride"
+>;
+
+type LockIdentityOptions = Pick<
+  PublishHostMetadataOptions,
+  "getLockProcessIdentity" | "platformOverride"
+>;
 
 type LockCreationHooks = Pick<
   PublishHostMetadataOptions,
-  "onBeforeLockPublish" | "onAfterLockFileCreate" | "onBeforeLockVerify" | "simulateLinkErrorCode"
+  | "onBeforeLockPublish"
+  | "onAfterLockFileCreate"
+  | "onBeforeLockVerify"
+  | "simulateLinkErrorCode"
+  | "getLockProcessIdentity"
+  | "platformOverride"
 >;
 
 interface LockFilePayload {
@@ -100,6 +128,7 @@ interface LockFilePayload {
   token?: unknown;
   createdAt?: unknown;
   hostname?: unknown;
+  machineId?: unknown;
   pidNamespace?: unknown;
   bootId?: unknown;
   processStartTicks?: unknown;
@@ -110,6 +139,7 @@ interface ParsedLockFilePayload {
   token: string;
   createdAt: number;
   hostname: string;
+  machineId?: string;
   pidNamespace?: string;
   bootId?: string;
   processStartTicks?: string;
@@ -118,6 +148,7 @@ interface ParsedLockFilePayload {
 export interface LockProcessIdentity {
   pid: number;
   hostname: string;
+  machineId?: string;
   pidNamespace?: string;
   bootId?: string;
   processStartTicks?: string;
@@ -142,6 +173,13 @@ function sleepSync(ms: number): void {
       // Fallback if Atomics.wait is unavailable on this runtime.
     }
   }
+}
+
+function sleepAsync(ms: number): Promise<void> {
+  const duration = Math.max(1, Math.trunc(ms));
+  return new Promise((resolvePromise) => {
+    setTimeout(resolvePromise, duration);
+  });
 }
 
 /** @internal Exported for unit testing Linux `/proc/<pid>/stat` field-22 parsing. */
@@ -198,12 +236,39 @@ function readLinuxBootId(): string | undefined {
   }
 }
 
+function hashMachineId(rawMachineId: string): string {
+  return createHash("sha256")
+    .update(`peekfeed-host-meta-machine-id-v1:${rawMachineId}`)
+    .digest("hex");
+}
+
+function readLinuxMachineIdHash(): string | undefined {
+  if (process.platform !== "linux") {
+    return undefined;
+  }
+  for (const candidatePath of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
+    try {
+      const raw = readFileSync(candidatePath, "utf8").trim();
+      if (raw.length > 0 && !/^0+$/.test(raw)) {
+        return hashMachineId(raw);
+      }
+    } catch {
+      // Try next candidate path or fail closed with undefined.
+    }
+  }
+  return undefined;
+}
+
 /** @internal Exported for synthetic lock-identity fixtures in tests. */
 export function getCurrentLockProcessIdentity(): LockProcessIdentity {
   const identity: LockProcessIdentity = {
     pid: process.pid,
     hostname: osHostname(),
   };
+  const machineId = readLinuxMachineIdHash();
+  if (machineId !== undefined) {
+    identity.machineId = machineId;
+  }
   const pidNamespace = readLinuxPidNamespace();
   if (pidNamespace !== undefined) {
     identity.pidNamespace = pidNamespace;
@@ -219,6 +284,12 @@ export function getCurrentLockProcessIdentity(): LockProcessIdentity {
   return identity;
 }
 
+function getEffectiveLockProcessIdentity(options?: LockIdentityOptions): LockProcessIdentity {
+  return options?.getLockProcessIdentity
+    ? options.getLockProcessIdentity()
+    : getCurrentLockProcessIdentity();
+}
+
 function buildLockPayloadBuffer(lockToken: string, identity: LockProcessIdentity): Buffer {
   const payload: Record<string, unknown> = {
     pid: identity.pid,
@@ -226,6 +297,9 @@ function buildLockPayloadBuffer(lockToken: string, identity: LockProcessIdentity
     createdAt: Date.now(),
     hostname: identity.hostname,
   };
+  if (identity.machineId !== undefined) {
+    payload.machineId = identity.machineId;
+  }
   if (identity.pidNamespace !== undefined) {
     payload.pidNamespace = identity.pidNamespace;
   }
@@ -267,10 +341,11 @@ function parseCompleteLockPayload(raw: LockFilePayload | null): ParsedLockFilePa
   if (typeof hostname !== "string" || hostname.length === 0) {
     return null;
   }
+  const machineId = parseOptionalNonEmptyString(raw.machineId);
   const pidNamespace = parseOptionalNonEmptyString(raw.pidNamespace);
   const bootId = parseOptionalNonEmptyString(raw.bootId);
   const processStartTicks = parseOptionalNonEmptyString(raw.processStartTicks);
-  if (!pidNamespace.valid || !bootId.valid || !processStartTicks.valid) {
+  if (!machineId.valid || !pidNamespace.valid || !bootId.valid || !processStartTicks.valid) {
     return null;
   }
   if (processStartTicks.value !== undefined && !/^\d+$/.test(processStartTicks.value)) {
@@ -281,6 +356,7 @@ function parseCompleteLockPayload(raw: LockFilePayload | null): ParsedLockFilePa
     token,
     createdAt,
     hostname,
+    machineId: machineId.value,
     pidNamespace: pidNamespace.value,
     bootId: bootId.value,
     processStartTicks: processStartTicks.value,
@@ -300,6 +376,7 @@ function matchesOwnedLockPayload(
     parsed.pid === identity.pid &&
     tokensMatch(parsed.token, expectedToken) &&
     parsed.hostname === identity.hostname &&
+    parsed.machineId === identity.machineId &&
     parsed.pidNamespace === identity.pidNamespace &&
     parsed.bootId === identity.bootId &&
     parsed.processStartTicks === identity.processStartTicks
@@ -330,28 +407,54 @@ function probePidLiveness(pid: number): PidProbeResult {
 function isLockOwnerProvenDead(
   lock: ParsedLockFilePayload,
   current: LockProcessIdentity,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
   // Cannot prove owner death on a different host.
   if (!current.hostname || lock.hostname !== current.hostname) {
     return false;
   }
 
-  // If both record a Linux boot ID and they differ on the same host, the host rebooted
-  // and the previous process is proven dead. If only one has a boot ID, fail closed.
+  // If either side records a persistent machineId, both must record the exact same machineId.
+  if (lock.machineId !== current.machineId) {
+    return false;
+  }
+
+  // If both record a Linux boot ID and they differ, that proves a reboot ONLY when both
+  // sides also share a non-empty persistent machineId (so two distinct machines with the
+  // same hostname sharing a mounted workspace never treat each other's live lock as stale).
+  // If only one has a boot ID, fail closed.
   if (lock.bootId !== undefined && current.bootId !== undefined) {
     if (lock.bootId !== current.bootId) {
-      return true;
+      return (
+        typeof lock.machineId === "string" &&
+        lock.machineId.length > 0 &&
+        typeof current.machineId === "string" &&
+        current.machineId.length > 0 &&
+        lock.machineId === current.machineId
+      );
     }
   } else if (lock.bootId !== undefined || current.bootId !== undefined) {
     return false;
   }
 
-  // Cannot interpret a PID from a different (or missing/extra) PID namespace.
-  if (lock.pidNamespace !== current.pidNamespace) {
+  // On Linux, require both recorded and current pidNamespace to be non-empty strings AND equal
+  // before allowing PID-based reclamation; two missing pidNamespaces must fail closed so
+  // containers sharing a boot/hostname/workspace cannot probe a PID in the wrong namespace.
+  if (platform === "linux") {
+    if (
+      typeof lock.pidNamespace !== "string" ||
+      lock.pidNamespace.length === 0 ||
+      typeof current.pidNamespace !== "string" ||
+      current.pidNamespace.length === 0 ||
+      lock.pidNamespace !== current.pidNamespace
+    ) {
+      return false;
+    }
+  } else if (lock.pidNamespace !== current.pidNamespace) {
     return false;
   }
 
-  // Host, boot ID, and PID namespace match: check PID liveness and PID reuse.
+  // Host, machineId, bootId, and PID namespace match: check PID liveness and PID reuse.
   const pidState = probePidLiveness(lock.pid);
   if (pidState === "dead") {
     return true;
@@ -404,13 +507,174 @@ interface ValidatedPathIdentity {
 
 interface DirectoryIdentity extends ValidatedPathIdentity {
   ancestors: readonly ValidatedPathIdentity[];
+  validationOptions?: DirectoryValidationOptions;
 }
 
-function getCurrentUid(): number | undefined {
+function getCurrentUid(options?: DirectoryValidationOptions): number | undefined {
   if (process.platform === "win32") {
     return undefined;
   }
+  if (options?.posixIdentityOverride?.uid !== undefined) {
+    return options.posixIdentityOverride.uid;
+  }
   return typeof process.getuid === "function" ? process.getuid() : undefined;
+}
+
+function getCurrentGid(options?: DirectoryValidationOptions): number | undefined {
+  if (process.platform === "win32") {
+    return undefined;
+  }
+  if (options?.posixIdentityOverride?.gid !== undefined) {
+    return options.posixIdentityOverride.gid;
+  }
+  return typeof process.getgid === "function" ? process.getgid() : undefined;
+}
+
+function parseStrictNonNegativeInt(raw: string | undefined): number | undefined {
+  if (raw === undefined || !/^\d+$/.test(raw)) {
+    return undefined;
+  }
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
+function readSystemPosixUserGroupDb(): PosixUserGroupDb | null {
+  if (process.platform === "win32") {
+    return null;
+  }
+  try {
+    return {
+      passwd: readFileSync("/etc/passwd", "utf8"),
+      group: readFileSync("/etc/group", "utf8"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies from local `/etc/passwd` and `/etc/group` contents that `targetGid` is a
+ * single-member User Private Group containing ONLY `currentUid` (no other UID has
+ * `targetGid` as primary group, and no other username is listed as a supplementary
+ * member of `targetGid`). Fails closed on missing, unreadable, malformed, or NIS/compat
+ * (`+`/`-`) entries.
+ *
+ * @internal Exported for unit testing POSIX User Private Group verification.
+ */
+export function isSingleMemberUserPrivateGroupFromDb(
+  currentUid: number,
+  targetGid: number,
+  db: PosixUserGroupDb | null,
+): boolean {
+  if (
+    !db ||
+    !Number.isInteger(currentUid) ||
+    currentUid < 0 ||
+    !Number.isInteger(targetGid) ||
+    targetGid < 0
+  ) {
+    return false;
+  }
+
+  const ownUsernames = new Set<string>();
+  let foundSelfWithPrimaryGid = false;
+
+  for (const rawLine of db.passwd.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("#")) {
+      continue;
+    }
+    // Fail closed on NIS/compat directives (`+...` / `-...`) since external databases may add members.
+    if (line.startsWith("+") || line.startsWith("-")) {
+      return false;
+    }
+    const parts = line.split(":");
+    if (parts.length < 4) {
+      return false;
+    }
+    const username = parts[0]!;
+    const uid = parseStrictNonNegativeInt(parts[2]);
+    const gid = parseStrictNonNegativeInt(parts[3]);
+    if (!username || uid === undefined || gid === undefined) {
+      return false;
+    }
+    if (uid === currentUid) {
+      ownUsernames.add(username);
+      if (gid === targetGid) {
+        foundSelfWithPrimaryGid = true;
+      }
+    } else if (gid === targetGid) {
+      return false;
+    }
+  }
+
+  if (!foundSelfWithPrimaryGid || ownUsernames.size === 0) {
+    return false;
+  }
+
+  let foundGroupEntry = false;
+  for (const rawLine of db.group.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("#")) {
+      continue;
+    }
+    if (line.startsWith("+") || line.startsWith("-")) {
+      return false;
+    }
+    const parts = line.split(":");
+    if (parts.length < 4) {
+      return false;
+    }
+    const groupName = parts[0]!;
+    const gid = parseStrictNonNegativeInt(parts[2]);
+    if (!groupName || gid === undefined) {
+      return false;
+    }
+    if (gid !== targetGid) {
+      continue;
+    }
+    foundGroupEntry = true;
+    const membersRaw = parts[3] ?? "";
+    if (membersRaw.trim().length > 0) {
+      for (const member of membersRaw.split(",")) {
+        const trimmedMember = member.trim();
+        if (trimmedMember.length === 0) {
+          continue;
+        }
+        if (!ownUsernames.has(trimmedMember)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return foundGroupEntry;
+}
+
+function createSingleMemberUpgChecker(
+  options?: DirectoryValidationOptions,
+): (uid: number, gid: number) => boolean {
+  let cachedDb: PosixUserGroupDb | null | undefined;
+  const memo = new Map<string, boolean>();
+  return (uid: number, gid: number) => {
+    const key = `${uid}:${gid}`;
+    const existing = memo.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    if (cachedDb === undefined) {
+      try {
+        cachedDb = options?.readPosixUserGroupDb
+          ? options.readPosixUserGroupDb()
+          : readSystemPosixUserGroupDb();
+      } catch {
+        cachedDb = null;
+      }
+    }
+    const result = isSingleMemberUserPrivateGroupFromDb(uid, gid, cachedDb);
+    memo.set(key, result);
+    return result;
+  };
 }
 
 function splitPathHierarchy(absPath: string): string[] {
@@ -432,7 +696,11 @@ function assertSafeDirectoryStat(
   dirPath: string,
   st: Stats,
   currentUid: number | undefined,
-  ctx: { isTargetDir: boolean },
+  currentGid: number | undefined,
+  ctx: {
+    isTargetDir: boolean;
+    isSingleMemberUpg: (uid: number, gid: number) => boolean;
+  },
 ): void {
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`Refusing to write host metadata into non-directory or symlink: ${dirPath}`);
@@ -466,12 +734,24 @@ function assertSafeDirectoryStat(
   }
 
   if (isGroupWritable && !isRootStickyAncestor) {
-    throw new Error(`Refusing to use group-writable host metadata path: ${dirPath}`);
+    const isSafeUserPrivateGroup =
+      isOwnedByCurrentUser &&
+      currentGid !== undefined &&
+      st.gid === currentGid &&
+      ctx.isSingleMemberUpg(currentUid, st.gid);
+    if (!isSafeUserPrivateGroup) {
+      throw new Error(`Refusing to use group-writable host metadata path: ${dirPath}`);
+    }
   }
 }
 
-function ensureValidatedHostDirectory(targetDirectory: string): DirectoryIdentity {
-  const currentUid = getCurrentUid();
+function ensureValidatedHostDirectory(
+  targetDirectory: string,
+  validationOptions?: DirectoryValidationOptions,
+): DirectoryIdentity {
+  const currentUid = getCurrentUid(validationOptions);
+  const currentGid = getCurrentGid(validationOptions);
+  const isSingleMemberUpg = createSingleMemberUpgChecker(validationOptions);
   let currentTarget = resolve(targetDirectory);
 
   for (let hop = 0; hop <= MAX_ANCESTOR_SYMLINK_HOPS; hop += 1) {
@@ -536,7 +816,10 @@ function ensureValidatedHostDirectory(targetDirectory: string): DirectoryIdentit
         break;
       }
 
-      assertSafeDirectoryStat(entryPath, st, currentUid, { isTargetDir });
+      assertSafeDirectoryStat(entryPath, st, currentUid, currentGid, {
+        isTargetDir,
+        isSingleMemberUpg,
+      });
       parentStat = st;
 
       if (isTargetDir) {
@@ -545,6 +828,7 @@ function ensureValidatedHostDirectory(targetDirectory: string): DirectoryIdentit
           dev: st.dev,
           ino: st.ino,
           ancestors,
+          validationOptions,
         };
       }
       ancestors.push({ path: entryPath, dev: st.dev, ino: st.ino });
@@ -559,7 +843,9 @@ function ensureValidatedHostDirectory(targetDirectory: string): DirectoryIdentit
 }
 
 function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
-  const currentUid = getCurrentUid();
+  const currentUid = getCurrentUid(validatedDir.validationOptions);
+  const currentGid = getCurrentGid(validatedDir.validationOptions);
+  const isSingleMemberUpg = createSingleMemberUpgChecker(validatedDir.validationOptions);
 
   for (const ancestor of validatedDir.ancestors) {
     let st: Stats;
@@ -570,7 +856,10 @@ function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
         `Refusing host metadata operation: validated ancestor unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${ancestor.path}`,
       );
     }
-    assertSafeDirectoryStat(ancestor.path, st, currentUid, { isTargetDir: false });
+    assertSafeDirectoryStat(ancestor.path, st, currentUid, currentGid, {
+      isTargetDir: false,
+      isSingleMemberUpg,
+    });
     if (st.dev !== ancestor.dev || st.ino !== ancestor.ino) {
       throw new Error(
         `Refusing host metadata operation: validated ancestor was replaced: ${ancestor.path}`,
@@ -586,7 +875,10 @@ function assertValidatedDirectory(validatedDir: DirectoryIdentity): void {
       `Refusing host metadata operation: validated directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${validatedDir.path}`,
     );
   }
-  assertSafeDirectoryStat(validatedDir.path, dirStat, currentUid, { isTargetDir: true });
+  assertSafeDirectoryStat(validatedDir.path, dirStat, currentUid, currentGid, {
+    isTargetDir: true,
+    isSingleMemberUpg,
+  });
   if (dirStat.dev !== validatedDir.dev || dirStat.ino !== validatedDir.ino) {
     throw new Error(
       `Refusing host metadata operation: validated directory was replaced: ${validatedDir.path}`,
@@ -800,6 +1092,7 @@ function inspectLockFile(
   validatedDir: DirectoryIdentity,
   lockPath: string,
   expectedStat?: { dev: number; ino: number },
+  identityOptions?: LockIdentityOptions,
 ): InspectedLockFile | null {
   assertValidatedDirectory(validatedDir);
   let pathStat;
@@ -832,7 +1125,13 @@ function inspectLockFile(
     // Fail closed on empty, ownerless, partial, or unparseable lockfiles: only a complete
     // parsed payload whose owner is proven dead may ever be treated as stale.
     const parsed = parseCompleteLockPayload(readLockPayloadSync(fd));
-    const isStale = parsed !== null && isLockOwnerProvenDead(parsed, getCurrentLockProcessIdentity());
+    const isStale =
+      parsed !== null &&
+      isLockOwnerProvenDead(
+        parsed,
+        getEffectiveLockProcessIdentity(identityOptions),
+        identityOptions?.platformOverride,
+      );
     return {
       dev: fdStat.dev,
       ino: fdStat.ino,
@@ -961,7 +1260,7 @@ function tryCreateOwnedLockFileDirect(
 ): OwnedLockHandle | null {
   assertValidatedDirectory(validatedDir);
   const lockToken = randomBytes(16).toString("hex");
-  const identity = getCurrentLockProcessIdentity();
+  const identity = getEffectiveLockProcessIdentity(hooks);
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -1037,7 +1336,7 @@ function tryCreateOwnedLockFile(
 ): OwnedLockHandle | null {
   assertValidatedDirectory(validatedDir);
   const lockToken = randomBytes(16).toString("hex");
-  const identity = getCurrentLockProcessIdentity();
+  const identity = getEffectiveLockProcessIdentity(hooks);
   const stagingPath = `${lockPath}.tmp.${process.pid}.${lockToken}`;
   let fd: number | undefined;
   let stagingCreated = false;
@@ -1160,12 +1459,32 @@ function tryCreateOwnedLockFile(
   return tryCreateOwnedLockFileDirect(validatedDir, lockPath, hooks);
 }
 
+type ReclaimLockHooks = Pick<
+  LockCreationHooks,
+  "simulateLinkErrorCode" | "getLockProcessIdentity" | "platformOverride"
+>;
+
+function extractReclaimHooks(options?: PublishHostMetadataOptions): ReclaimLockHooks | undefined {
+  if (
+    !options?.simulateLinkErrorCode &&
+    !options?.getLockProcessIdentity &&
+    !options?.platformOverride
+  ) {
+    return undefined;
+  }
+  return {
+    simulateLinkErrorCode: options.simulateLinkErrorCode,
+    getLockProcessIdentity: options.getLockProcessIdentity,
+    platformOverride: options.platformOverride,
+  };
+}
+
 function tryReclaimStaleLockFile(
   validatedDir: DirectoryIdentity,
   baseLockPath: string,
   targetLockPath: string,
   stale: InspectedLockFile,
-  hooks?: Pick<LockCreationHooks, "simulateLinkErrorCode">,
+  hooks?: ReclaimLockHooks,
   depth = 0,
 ): boolean {
   assertValidatedDirectory(validatedDir);
@@ -1182,7 +1501,7 @@ function tryReclaimStaleLockFile(
   if (!reclaimHandle) {
     // Another reclaimer already holds the per-inode reclaim lock for (stale.dev, stale.ino).
     // Never unlink targetLockPath; only recover the reclaim lock itself if it is stale.
-    const existingReclaim = inspectLockFile(validatedDir, reclaimLockPath);
+    const existingReclaim = inspectLockFile(validatedDir, reclaimLockPath, undefined, hooks);
     if (existingReclaim?.isStale && depth < MAX_RECLAIM_DEPTH) {
       return tryReclaimStaleLockFile(
         validatedDir,
@@ -1198,10 +1517,15 @@ function tryReclaimStaleLockFile(
 
   try {
     assertValidatedDirectory(validatedDir);
-    const current = inspectLockFile(validatedDir, targetLockPath, {
-      dev: stale.dev,
-      ino: stale.ino,
-    });
+    const current = inspectLockFile(
+      validatedDir,
+      targetLockPath,
+      {
+        dev: stale.dev,
+        ino: stale.ino,
+      },
+      hooks,
+    );
     if (
       !current ||
       !current.isStale ||
@@ -1232,6 +1556,32 @@ function tryReclaimStaleLockFile(
   }
 }
 
+function tryAcquireHostMetadataLockStep(
+  validatedDir: DirectoryIdentity,
+  lockPath: string,
+  reclaimHooks: ReclaimLockHooks | undefined,
+  options?: PublishHostMetadataOptions,
+): { release: () => void } | { recoveredStale: boolean } {
+  const ownedLock = tryCreateOwnedLockFile(validatedDir, lockPath, options);
+  if (ownedLock) {
+    return { release: ownedLock.release };
+  }
+
+  const existing = inspectLockFile(validatedDir, lockPath, undefined, options);
+  let recoveredStale = existing === null;
+  if (existing?.isStale) {
+    options?.onBeforeStaleReclaim?.({ dev: existing.dev, ino: existing.ino });
+    recoveredStale = tryReclaimStaleLockFile(
+      validatedDir,
+      lockPath,
+      lockPath,
+      existing,
+      reclaimHooks,
+    );
+  }
+  return { recoveredStale };
+}
+
 function acquireHostMetadataLock(
   validatedDir: DirectoryIdentity,
   options?: PublishHostMetadataOptions,
@@ -1241,31 +1591,15 @@ function acquireHostMetadataLock(
   const deadline = Date.now() + timeoutMs;
   let backoffMs = 5;
   let staleRecoveries = 0;
-
-  const reclaimHooks = options?.simulateLinkErrorCode
-    ? { simulateLinkErrorCode: options.simulateLinkErrorCode }
-    : undefined;
+  const reclaimHooks = extractReclaimHooks(options);
 
   while (true) {
-    const ownedLock = tryCreateOwnedLockFile(validatedDir, lockPath, options);
-    if (ownedLock) {
-      return ownedLock.release;
+    const step = tryAcquireHostMetadataLockStep(validatedDir, lockPath, reclaimHooks, options);
+    if ("release" in step) {
+      return step.release;
     }
 
-    const existing = inspectLockFile(validatedDir, lockPath);
-    let recoveredStale = existing === null;
-    if (existing?.isStale) {
-      options?.onBeforeStaleReclaim?.({ dev: existing.dev, ino: existing.ino });
-      recoveredStale = tryReclaimStaleLockFile(
-        validatedDir,
-        lockPath,
-        lockPath,
-        existing,
-        reclaimHooks,
-      );
-    }
-
-    if (recoveredStale && staleRecoveries < MAX_IMMEDIATE_STALE_RECOVERIES) {
+    if (step.recoveredStale && staleRecoveries < MAX_IMMEDIATE_STALE_RECOVERIES) {
       staleRecoveries += 1;
       continue;
     }
@@ -1275,6 +1609,37 @@ function acquireHostMetadataLock(
       throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
     }
     sleepSync(Math.min(backoffMs, remainingMs));
+    backoffMs = Math.min(MAX_LOCK_BACKOFF_MS, backoffMs * 2);
+  }
+}
+
+async function acquireHostMetadataLockAsync(
+  validatedDir: DirectoryIdentity,
+  options?: PublishHostMetadataOptions,
+): Promise<() => void> {
+  const lockPath = resolve(validatedDir.path, "host.lock");
+  const timeoutMs = Math.max(1, options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  let backoffMs = 5;
+  let staleRecoveries = 0;
+  const reclaimHooks = extractReclaimHooks(options);
+
+  while (true) {
+    const step = tryAcquireHostMetadataLockStep(validatedDir, lockPath, reclaimHooks, options);
+    if ("release" in step) {
+      return step.release;
+    }
+
+    if (step.recoveredStale && staleRecoveries < MAX_IMMEDIATE_STALE_RECOVERIES) {
+      staleRecoveries += 1;
+      continue;
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
+    }
+    await sleepAsync(Math.min(backoffMs, remainingMs));
     backoffMs = Math.min(MAX_LOCK_BACKOFF_MS, backoffMs * 2);
   }
 }
@@ -1292,19 +1657,36 @@ function withHostMetadataLock<T>(
   }
 }
 
-/**
- * Atomically publishes local host connection metadata to `<baseDir>/.peekfeed/host.json`
- * with mode `0600`, serializing publication and cleanup under `<baseDir>/.peekfeed/host.lock`,
- * verifying ancestor ownership/permissions and pinned directory `(dev, ino)` identity across
- * staging, publication, and cleanup, and cleaning up only if device, inode, regular-file status,
- * and `hostToken` still belong to this share.
- */
-export function publishHostMetadata(
-  metadata: HostMetadata,
-  baseDir: string = process.cwd(),
+async function withHostMetadataLockAsync<T>(
+  validatedDir: DirectoryIdentity,
+  fn: () => T,
   options?: PublishHostMetadataOptions,
-): () => void {
-  const validatedDir = ensureValidatedHostDirectory(resolve(baseDir, ".peekfeed"));
+): Promise<T> {
+  const release = await acquireHostMetadataLockAsync(validatedDir, options);
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+
+interface StagedHostMetadata {
+  validatedDir: DirectoryIdentity;
+  directory: string;
+  hostMetaPath: string;
+  temporaryDirectory: string;
+  stageDirIdentity: { dev: number; ino: number };
+  temporaryFile: string;
+  stageFileIdentity: { dev: number; ino: number };
+  publishedDev: number;
+  publishedIno: number;
+}
+
+function stageHostMetadata(
+  validatedDir: DirectoryIdentity,
+  metadata: HostMetadata,
+  options?: PublishHostMetadataOptions,
+): StagedHostMetadata {
   const directory = validatedDir.path;
   const hostMetaPath = resolve(directory, "host.json");
 
@@ -1312,9 +1694,6 @@ export function publishHostMetadata(
   let stageDirIdentity: { dev: number; ino: number } | undefined;
   let temporaryFile: string | undefined;
   let stageFileIdentity: { dev: number; ino: number } | undefined;
-  let publishedDev: number | undefined;
-  let publishedIno: number | undefined;
-  let renamedToHostMeta = false;
 
   try {
     options?.onBeforeStage?.({ directory, dev: validatedDir.dev, ino: validatedDir.ino });
@@ -1343,6 +1722,8 @@ export function publishHostMetadata(
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
       0o600,
     );
+    let publishedDev: number;
+    let publishedIno: number;
     try {
       const st = fstatSync(fd);
       if (!st.isFile()) {
@@ -1367,31 +1748,18 @@ export function publishHostMetadata(
       closeSync(fd);
     }
 
-    const activeStageDir = temporaryDirectory;
-    const activeStageDirId = stageDirIdentity;
-    const activeStageFile = temporaryFile;
-    const activeStageFileId = stageFileIdentity;
-
-    withHostMetadataLock(
+    return {
       validatedDir,
-      () => {
-        options?.onBeforeMetadataPublish?.({
-          directory,
-          dev: validatedDir.dev,
-          ino: validatedDir.ino,
-          stageDir: activeStageDir,
-          stageFile: activeStageFile,
-          hostMetaPath,
-        });
-        assertValidatedDirectory(validatedDir);
-        assertStagingDirectoryMatches(activeStageDir, activeStageDirId);
-        assertStagingFileMatches(activeStageFile, activeStageFileId);
-        renameSync(activeStageFile, hostMetaPath);
-        renamedToHostMeta = true;
-      },
-      options,
-    );
-  } finally {
+      directory,
+      hostMetaPath,
+      temporaryDirectory,
+      stageDirIdentity,
+      temporaryFile,
+      stageFileIdentity,
+      publishedDev,
+      publishedIno,
+    };
+  } catch (err) {
     if (temporaryDirectory) {
       try {
         options?.onBeforeStageCleanup?.({
@@ -1408,16 +1776,150 @@ export function publishHostMetadata(
           stageDirIdentity,
           temporaryFile,
           stageFileIdentity,
-          renamedToHostMeta,
+          false,
         );
       }
     }
+    throw err;
+  }
+}
+
+function finalizeStagedHostMetadataCleanup(
+  staged: StagedHostMetadata,
+  renamedToHostMeta: boolean,
+  options?: PublishHostMetadataOptions,
+): void {
+  try {
+    options?.onBeforeStageCleanup?.({
+      directory: staged.directory,
+      dev: staged.validatedDir.dev,
+      ino: staged.validatedDir.ino,
+      stageDir: staged.temporaryDirectory,
+      stageFile: staged.temporaryFile,
+    });
+  } finally {
+    cleanupStagingDirectory(
+      staged.validatedDir,
+      staged.temporaryDirectory,
+      staged.stageDirIdentity,
+      staged.temporaryFile,
+      staged.stageFileIdentity,
+      renamedToHostMeta,
+    );
+  }
+}
+
+function commitStagedHostMetadataLocked(
+  staged: StagedHostMetadata,
+  options?: PublishHostMetadataOptions,
+): void {
+  options?.onBeforeMetadataPublish?.({
+    directory: staged.directory,
+    dev: staged.validatedDir.dev,
+    ino: staged.validatedDir.ino,
+    stageDir: staged.temporaryDirectory,
+    stageFile: staged.temporaryFile,
+    hostMetaPath: staged.hostMetaPath,
+  });
+  assertValidatedDirectory(staged.validatedDir);
+  assertStagingDirectoryMatches(staged.temporaryDirectory, staged.stageDirIdentity);
+  assertStagingFileMatches(staged.temporaryFile, staged.stageFileIdentity);
+  renameSync(staged.temporaryFile, staged.hostMetaPath);
+}
+
+function removePublishedHostMetadataLocked(
+  validatedDir: DirectoryIdentity,
+  hostMetaPath: string,
+  publishedDev: number,
+  publishedIno: number,
+  expectedHostToken: string,
+): void {
+  let fd: number | undefined;
+  try {
+    if (!isValidatedDirectoryUnchanged(validatedDir)) {
+      return;
+    }
+    fd = openSync(
+      hostMetaPath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== publishedDev || fdStat.ino !== publishedIno) {
+      return;
+    }
+    const current = JSON.parse(readFileSync(fd, "utf8")) as { hostToken?: unknown } | null;
+    if (!current || !tokensMatch(current.hostToken, expectedHostToken)) {
+      return;
+    }
+    if (!isValidatedDirectoryUnchanged(validatedDir)) {
+      return;
+    }
+    const pathStat = lstatSync(hostMetaPath);
+    if (
+      pathStat.isSymbolicLink() ||
+      !pathStat.isFile() ||
+      pathStat.dev !== publishedDev ||
+      pathStat.ino !== publishedIno
+    ) {
+      return;
+    }
+    unlinkSync(hostMetaPath);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function extractDirectoryValidationOptions(
+  options?: PublishHostMetadataOptions,
+): DirectoryValidationOptions | undefined {
+  if (!options?.readPosixUserGroupDb && !options?.posixIdentityOverride) {
+    return undefined;
+  }
+  return {
+    readPosixUserGroupDb: options.readPosixUserGroupDb,
+    posixIdentityOverride: options.posixIdentityOverride,
+  };
+}
+
+/**
+ * Atomically publishes local host connection metadata to `<baseDir>/.peekfeed/host.json`
+ * with mode `0600`, serializing publication and cleanup under `<baseDir>/.peekfeed/host.lock`,
+ * verifying ancestor ownership/permissions and pinned directory `(dev, ino)` identity across
+ * staging, publication, and cleanup, and cleaning up only if device, inode, regular-file status,
+ * and `hostToken` still belong to this share.
+ */
+export function publishHostMetadata(
+  metadata: HostMetadata,
+  baseDir: string = process.cwd(),
+  options?: PublishHostMetadataOptions,
+): () => void {
+  const validatedDir = ensureValidatedHostDirectory(
+    resolve(baseDir, ".peekfeed"),
+    extractDirectoryValidationOptions(options),
+  );
+  const staged = stageHostMetadata(validatedDir, metadata, options);
+  let renamedToHostMeta = false;
+
+  try {
+    withHostMetadataLock(
+      validatedDir,
+      () => {
+        commitStagedHostMetadataLocked(staged, options);
+        renamedToHostMeta = true;
+      },
+      options,
+    );
+  } finally {
+    finalizeStagedHostMetadataCleanup(staged, renamedToHostMeta, options);
   }
 
   return () => {
-    if (publishedDev === undefined || publishedIno === undefined) {
-      return;
-    }
     try {
       if (!isValidatedDirectoryUnchanged(validatedDir)) {
         return;
@@ -1425,45 +1927,67 @@ export function publishHostMetadata(
       withHostMetadataLock(
         validatedDir,
         () => {
-          let fd: number | undefined;
-          try {
-            if (!isValidatedDirectoryUnchanged(validatedDir)) {
-              return;
-            }
-            fd = openSync(
-              hostMetaPath,
-              constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
-            );
-            const fdStat = fstatSync(fd);
-            if (!fdStat.isFile() || fdStat.dev !== publishedDev || fdStat.ino !== publishedIno) {
-              return;
-            }
-            const current = JSON.parse(readFileSync(fd, "utf8")) as { hostToken?: unknown } | null;
-            if (!current || !tokensMatch(current.hostToken, metadata.hostToken)) {
-              return;
-            }
-            if (!isValidatedDirectoryUnchanged(validatedDir)) {
-              return;
-            }
-            const pathStat = lstatSync(hostMetaPath);
-            if (
-              pathStat.isSymbolicLink() ||
-              !pathStat.isFile() ||
-              pathStat.dev !== publishedDev ||
-              pathStat.ino !== publishedIno
-            ) {
-              return;
-            }
-            unlinkSync(hostMetaPath);
-          } finally {
-            if (fd !== undefined) {
-              try {
-                closeSync(fd);
-              } catch {
-                // Ignore close errors.
-              }
-            }
-          }
+          removePublishedHostMetadataLocked(
+            validatedDir,
+            staged.hostMetaPath,
+            staged.publishedDev,
+            staged.publishedIno,
+            metadata.hostToken,
+          );
+        },
+        options,
+      );
+    } catch {
+      // A removed, replaced, symlinked, locked, or unreadable file is no longer managed by this share.
+    }
+  };
+}
+
+/**
+ * Async variant of {@link publishHostMetadata} that keeps lock-contention backoff waits off
+ * the serving event loop (`setTimeout` instead of synchronous `Atomics.wait`) during both
+ * publication and the returned cleanup handler.
+ */
+export async function publishHostMetadataAsync(
+  metadata: HostMetadata,
+  baseDir: string = process.cwd(),
+  options?: PublishHostMetadataOptions,
+): Promise<() => Promise<void>> {
+  const validatedDir = ensureValidatedHostDirectory(
+    resolve(baseDir, ".peekfeed"),
+    extractDirectoryValidationOptions(options),
+  );
+  const staged = stageHostMetadata(validatedDir, metadata, options);
+  let renamedToHostMeta = false;
+
+  try {
+    await withHostMetadataLockAsync(
+      validatedDir,
+      () => {
+        commitStagedHostMetadataLocked(staged, options);
+        renamedToHostMeta = true;
+      },
+      options,
+    );
+  } finally {
+    finalizeStagedHostMetadataCleanup(staged, renamedToHostMeta, options);
+  }
+
+  return async () => {
+    try {
+      if (!isValidatedDirectoryUnchanged(validatedDir)) {
+        return;
+      }
+      await withHostMetadataLockAsync(
+        validatedDir,
+        () => {
+          removePublishedHostMetadataLocked(
+            validatedDir,
+            staged.hostMetaPath,
+            staged.publishedDev,
+            staged.publishedIno,
+            metadata.hostToken,
+          );
         },
         options,
       );
