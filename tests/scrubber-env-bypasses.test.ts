@@ -96,6 +96,11 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
         expected: "[REDACTED:HOME]/repo/b.ts",
         leaks: ["Mary", "O'Brien", "Brien"],
       },
+      {
+        input: "C:/Users/Mary O'Brien/repo/b.ts",
+        expected: "[REDACTED:HOME]/repo/b.ts",
+        leaks: ["Mary", "O'Brien", "Brien"],
+      },
     ];
 
     for (const { input, expected, leaks } of cases) {
@@ -132,6 +137,31 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
     expect(unquotedMultiWord.text).not.toContain("Carol");
     expect(unquotedMultiWord.text).not.toContain("Smith");
     expect(unquotedMultiWord.count).toBe(1);
+
+    const forwardSlashMultiWord = scrubSecretsAndPii(
+      "C:/Users/Carol Smith/repo/file.ts",
+      { redactPii: false, redactHighEntropy: false },
+    );
+    expect(forwardSlashMultiWord.text).toBe("[REDACTED:HOME]/repo/file.ts");
+    expect(forwardSlashMultiWord.text).not.toContain("Carol");
+    expect(forwardSlashMultiWord.text).not.toContain("Smith");
+    expect(forwardSlashMultiWord.count).toBe(1);
+
+    const forwardSlashInProse = scrubSecretsAndPii(
+      "Read C:/Users/Carol Smith/repo/file.ts now",
+      { redactPii: false, redactHighEntropy: false },
+    );
+    expect(forwardSlashInProse.text).toBe("Read [REDACTED:HOME]/repo/file.ts now");
+    expect(forwardSlashInProse.text).not.toContain("Carol");
+    expect(forwardSlashInProse.text).not.toContain("Smith");
+    expect(forwardSlashInProse.count).toBe(1);
+
+    const bareForwardSlashInProse = scrubSecretsAndPii(
+      "Home dir is C:/Users/alice and exited with code 0",
+      { redactPii: false, redactHighEntropy: false },
+    );
+    expect(bareForwardSlashInProse.text).toBe("Home dir is [REDACTED:HOME] and exited with code 0");
+    expect(bareForwardSlashInProse.count).toBe(1);
 
     const twoSingleQuoted = scrubSecretsAndPii(
       String.raw`Compare 'C:\Users\alice\' and 'C:\Users\bob'`,
@@ -183,14 +213,40 @@ describe("Scrubber regression: high-entropy webhook URL segments and Base64 toke
     expect(res2.text).toBe("blob=[REDACTED:HIGH_ENTROPY]");
     expect(res2.text).not.toContain(b64WithPlus);
     expect(res2.count).toBe(1);
+
+    // Unpadded Base64 secrets with >= 2 slashes, NO `+`, NO `=`, and every segment < 28 chars.
+    const unpaddedSlashSecrets = [
+      "aB3cD5eF7gH9/jK1lM3nO5pQ7/rS9tU1vW2xY4z6",
+      "8xK2mP9qR4/vW7yZ1nB5c/D0fG3hJ6kL8m",
+    ];
+    for (const secret of unpaddedSlashSecrets) {
+      expect(secret.includes("+")).toBe(false);
+      expect(secret.includes("=")).toBe(false);
+      expect(secret.split("/").length).toBeGreaterThanOrEqual(3);
+      for (const seg of secret.split("/")) {
+        expect(seg.length).toBeLessThan(28);
+      }
+
+      const res = scrubSecretsAndPii(`blob=${secret}`, { redactPii: false });
+      expect(res.text).toBe("blob=[REDACTED:HIGH_ENTROPY]");
+      expect(res.text).not.toContain(secret);
+      for (const seg of secret.split("/")) {
+        expect(res.text).not.toContain(seg);
+      }
+      expect(res.categories).toEqual(["high_entropy"]);
+      expect(res.count).toBe(1);
+    }
   });
 
   test("does not false-positive normal source file paths or benign URLs", () => {
     const safeInputs = [
+      "src/security/scrubber.ts",
       "src/components/SomethingLong/index.ts",
       "src/c++/v2/MyComponent123/index.ts",
       "packages/web/src/components/DashboardHeaderPanel/index.tsx",
+      "app/v2/Users/ProfileView123/Overview",
       "https://example.com/api/v2/projects/my-project/settings.json",
+      "https://example.com/api/v2/MyProject123/DashboardPanel",
     ];
     for (const safe of safeInputs) {
       const res = scrubSecretsAndPii(safe, { redactPii: false });
@@ -349,5 +405,46 @@ describe("Env masker regression: escaped double quotes, continuation worklist, a
     const metaRes = metaMasker.mask("val=s$cr(e)t+[a-z]*? ok");
     expect(metaRes.text).toBe("val=[REDACTED:ENV] ok");
     expect(metaRes.count).toBe(1);
+  });
+
+  test("EnvLiteralMasker.mask merges overlapping literals starting at different positions without leaking suffixes", () => {
+    const overlapMasker = new EnvLiteralMasker(["ABCD", "CDdummyCredential"]);
+
+    const direct = overlapMasker.mask("ABCDdummyCredential");
+    expect(direct.text).toBe("[REDACTED:ENV]");
+    expect(direct.count).toBe(1);
+    expect(direct.text).not.toContain("ABCD");
+    expect(direct.text).not.toContain("CDdummyCredential");
+    expect(direct.text).not.toContain("dummyCredential");
+
+    const embedded = overlapMasker.mask("auth=ABCDdummyCredential ok");
+    expect(embedded.text).toBe("auth=[REDACTED:ENV] ok");
+    expect(embedded.count).toBe(1);
+    expect(embedded.text).not.toContain("dummyCredential");
+
+    // Chained overlaps across three literals merge into one covered span
+    const chainMasker = new EnvLiteralMasker(["ABCD", "CDEF", "EFGH"]);
+    const chain = chainMasker.mask("val=ABCDEFGH!");
+    expect(chain.text).toBe("val=[REDACTED:ENV]!");
+    expect(chain.count).toBe(1);
+
+    // Enclosing super-match merges multiple earlier non-overlapping spans
+    const enclosingMasker = new EnvLiteralMasker(["ABCD", "EFGH", "BCDEFGHI"]);
+    const enclosing = enclosingMasker.mask("ABCDEFGHI");
+    expect(enclosing.text).toBe("[REDACTED:ENV]");
+    expect(enclosing.count).toBe(1);
+
+    // Self-overlapping literal does not leave a trailing fragment exposed
+    const selfOverlap = new EnvLiteralMasker(["ABAB"]);
+    const selfRes = selfOverlap.mask("ABABAB");
+    expect(selfRes.text).toBe("[REDACTED:ENV]");
+    expect(selfRes.count).toBe(1);
+    expect(selfRes.text).not.toContain("AB");
+
+    // Adjacent non-overlapping occurrences count independently and leave nothing exposed
+    const adjacent = new EnvLiteralMasker(["ABCD"]);
+    const adjRes = adjacent.mask("ABCDABCD");
+    expect(adjRes.text).toBe("[REDACTED:ENV][REDACTED:ENV]");
+    expect(adjRes.count).toBe(2);
   });
 });

@@ -83,7 +83,7 @@ const PATH_SEPARATOR = String.raw`[/\\]+`;
 const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\x60<>()\[\]{},;:|]`;
 const PATH_TAIL = String.raw`[^\s'"\x60<>()\[\]{},;:|]*`;
 const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|(?<=\p{L})\\?'(?=\p{L}))+`;
-const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=\\)|${USER_SEGMENT}`;
+const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=[/\\])|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
   `${PATH_START}(?:[a-z]:${PATH_SEPARATOR}Users${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:home|Users)${PATH_SEPARATOR}${USER_SEGMENT})` +
     `(${PATH_SEPARATOR}${PATH_TAIL})?`,
@@ -190,20 +190,141 @@ const BASE64_TOKEN_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const TRAILING_FILE_EXT_RE =
   /^\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|txt|ya?ml|toml|html|css|scss|py|go|rs|java|rb|php|sh|sql|xml|csv|svg|png|jpe?g|gif|webp|pdf|lock|map|c|cc|cpp|h|hpp)(?![A-Za-z0-9_-])/i;
 
-function isLikelySecretHighEntropy(token: string, trailingText = ""): boolean {
+const KNOWN_PATH_ROOTS = new Set([
+  "src",
+  "lib",
+  "app",
+  "apps",
+  "api",
+  "pkg",
+  "pkgs",
+  "packages",
+  "package",
+  "test",
+  "tests",
+  "spec",
+  "specs",
+  "docs",
+  "doc",
+  "dist",
+  "build",
+  "out",
+  "public",
+  "static",
+  "assets",
+  "components",
+  "pages",
+  "routes",
+  "views",
+  "models",
+  "controllers",
+  "services",
+  "utils",
+  "helpers",
+  "config",
+  "configs",
+  "scripts",
+  "bin",
+  "cmd",
+  "internal",
+  "vendor",
+  "modules",
+  "plugins",
+  "themes",
+  "templates",
+  "fixtures",
+  "examples",
+  "demo",
+  "demos",
+  "tools",
+  "infra",
+  "deploy",
+  "migrations",
+  "schemas",
+  "types",
+  "hooks",
+  "store",
+  "styles",
+  "usr",
+  "var",
+  "etc",
+  "opt",
+  "tmp",
+  "srv",
+  "mnt",
+  "dev",
+  "proc",
+  "sys",
+  "root",
+  "home",
+  "Users",
+  "Library",
+  "System",
+  "Windows",
+  "Applications",
+  "Volumes",
+  "com",
+  "org",
+  "net",
+  "io",
+  "gov",
+  "edu",
+]);
+
+const PATH_LIKE_SEGMENT_RE = /^(?:[a-z]{3,}|v\d+(?:(?:alpha|beta|rc)\d*)?|\d{2,})$/;
+const WORD_LIKE_SEGMENT_RE = /^(?:[a-z]{2,}|[A-Z][a-z]+(?:[A-Z][a-z]+|\d+)*|v\d+(?:(?:alpha|beta|rc)\d*)?|\d{2,})$/;
+
+function isLikelyPathWithSlashes(token: string, trailingText: string, precededByDot: boolean): boolean {
+  // Standard Base64 uses only [A-Za-z0-9+/] (with optional trailing `=`); tokens with `-` or `_`
+  // alongside multiple `/` are paths or URLs rather than Base64 secrets.
+  if (!BASE64_TOKEN_RE.test(token)) {
+    return true;
+  }
+  if (TRAILING_FILE_EXT_RE.test(trailingText)) {
+    return true;
+  }
+  // Explicit Base64 padding without a trailing file extension is a strong non-path signal.
+  if (token.endsWith("=")) {
+    return false;
+  }
+
+  const segments = token.split("/").filter(Boolean);
+  if (segments.length === 0) {
+    return true;
+  }
+  const firstSegment = segments[0]!;
+  // URL paths immediately after a hostname dot (e.g. `example.com/api/...`, `app.internal/...`).
+  if (precededByDot && /^[a-z]{2,12}$/.test(firstSegment)) {
+    return true;
+  }
+  if (KNOWN_PATH_ROOTS.has(firstSegment)) {
+    return true;
+  }
+
+  let pathLikeCount = 0;
+  let allWordLike = true;
+  for (const segment of segments) {
+    if (PATH_LIKE_SEGMENT_RE.test(segment)) {
+      pathLikeCount += 1;
+    }
+    if (!WORD_LIKE_SEGMENT_RE.test(segment)) {
+      allWordLike = false;
+    }
+  }
+  return pathLikeCount >= 2 || allWordLike;
+}
+
+function isLikelySecretHighEntropy(token: string, trailingText = "", precededByDot = false): boolean {
   if (token.length < 28) {
     return false;
   }
   if (UUID_RE.test(token) || PURE_HEX_RE.test(token)) {
     return false;
   }
-  // Avoid flagging file paths (e.g. src/components/SomethingLong/index.ts),
-  // while still catching standard Base64 secrets that contain `/` alongside `+` or trailing `=`.
-  if ((token.match(/\//g)?.length ?? 0) >= 2) {
-    const hasBase64Marker = token.includes("+") || token.endsWith("=");
-    if (!hasBase64Marker || !BASE64_TOKEN_RE.test(token) || TRAILING_FILE_EXT_RE.test(trailingText)) {
-      return false;
-    }
+  // Avoid flagging genuine file/URL paths (e.g. src/components/SomethingLong/index.ts),
+  // while still catching standard Base64 secrets containing >= 2 slashes even without `+` or `=`.
+  if ((token.match(/\//g)?.length ?? 0) >= 2 && isLikelyPathWithSlashes(token, trailingText, precededByDot)) {
+    return false;
   }
   // Avoid camelCase / snake_case identifiers with no digits
   const hasLower = /[a-z]/.test(token);
@@ -349,16 +470,17 @@ export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): S
         return null;
       };
 
+      const precededByDot = offset > 0 && source[offset - 1] === ".";
       // When immediately preceded by `.` (e.g. `discord.com/api/webhooks/...`), prefer redacting
       // individual secret path segments so the URL structure remains readable.
-      if (offset > 0 && source[offset - 1] === ".") {
+      if (precededByDot) {
         const segmentResult = redactSegments();
         if (segmentResult !== null) {
           return segmentResult;
         }
       }
 
-      if (isLikelySecretHighEntropy(token, trailingText)) {
+      if (isLikelySecretHighEntropy(token, trailingText, precededByDot)) {
         record("high_entropy");
         return "[REDACTED:HIGH_ENTROPY]";
       }

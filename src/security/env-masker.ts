@@ -64,10 +64,6 @@ function addDoubleQuotedVariants(values: Set<string>, raw: string): void {
   values.add(raw.replace(/\\(["\\n])/g, (_match, ch: string) => (ch === "n" ? "\n" : ch)));
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function nextLineOffset(src: string, from: number): number {
   const nl = src.indexOf("\n", from);
   return nl === -1 ? src.length : nl + 1;
@@ -269,7 +265,12 @@ export function loadEnvLiteralsFromDirectory(workspaceDir: string): string[] {
 
 export class EnvLiteralMasker {
   private readonly literals: string[];
-  private readonly pattern: RegExp | null;
+  // Aho-Corasick automaton over UTF-16 code units: finds the longest literal ending at every
+  // index in O(input.length) time so overlapping literals starting at different positions
+  // (e.g. `ABCD` + `CDdummyCredential` on `ABCDdummyCredential`) are merged without leaking tails.
+  private readonly children: Array<Map<number, number>>;
+  private readonly fail: number[];
+  private readonly maxLen: number[];
 
   constructor(literals: readonly string[] = []) {
     const unique = new Set<string>();
@@ -279,10 +280,48 @@ export class EnvLiteralMasker {
       }
     }
     this.literals = Array.from(unique).sort((a, b) => b.length - a.length);
-    this.pattern =
-      this.literals.length > 0
-        ? new RegExp(this.literals.map(escapeRegExp).join("|"), "g")
-        : null;
+    this.children = [new Map<number, number>()];
+    this.fail = [0];
+    this.maxLen = [0];
+
+    for (const literal of this.literals) {
+      let node = 0;
+      for (let i = 0; i < literal.length; i += 1) {
+        const code = literal.charCodeAt(i);
+        let next = this.children[node]!.get(code);
+        if (next === undefined) {
+          next = this.children.length;
+          this.children[node]!.set(code, next);
+          this.children.push(new Map<number, number>());
+          this.fail.push(0);
+          this.maxLen.push(0);
+        }
+        node = next;
+      }
+      if (literal.length > this.maxLen[node]!) {
+        this.maxLen[node] = literal.length;
+      }
+    }
+
+    const queue: number[] = [];
+    for (const next of this.children[0]!.values()) {
+      queue.push(next);
+    }
+    for (let head = 0; head < queue.length; head += 1) {
+      const u = queue[head]!;
+      for (const [code, v] of this.children[u]!) {
+        let f = this.fail[u]!;
+        while (f !== 0 && !this.children[f]!.has(code)) {
+          f = this.fail[f]!;
+        }
+        const failNode = this.children[f]!.get(code) ?? 0;
+        this.fail[v] = failNode;
+        if (this.maxLen[failNode]! > this.maxLen[v]!) {
+          this.maxLen[v] = this.maxLen[failNode]!;
+        }
+        queue.push(v);
+      }
+    }
   }
 
   get size(): number {
@@ -290,16 +329,69 @@ export class EnvLiteralMasker {
   }
 
   mask(input: string): EnvMaskResult {
-    if (!input || !this.pattern) {
+    if (!input || this.literals.length === 0) {
       return { text: input, count: 0 };
     }
 
-    let count = 0;
-    const text = input.replace(this.pattern, () => {
-      count += 1;
-      return "[REDACTED:ENV]";
-    });
+    const root = this.children[0]!;
+    const children = this.children;
+    const fail = this.fail;
+    const maxLen = this.maxLen;
 
-    return { text, count };
+    // Monotonic stack of non-overlapping covered spans [start, end). Because `end = i + 1`
+    // strictly increases, popping spans with `start < stackEnds[top]` merges all overlapping
+    // matches (including enclosing super-matches) in O(input.length) total time without sorting.
+    const stackStarts: number[] = [];
+    const stackEnds: number[] = [];
+    let top = -1;
+    let state = 0;
+
+    for (let i = 0; i < input.length; i += 1) {
+      const code = input.charCodeAt(i);
+      if (state === 0) {
+        state = root.get(code) ?? 0;
+      } else {
+        while (state !== 0 && !children[state]!.has(code)) {
+          state = fail[state]!;
+        }
+        state = children[state]!.get(code) ?? 0;
+      }
+
+      const matchLen = maxLen[state]!;
+      if (matchLen > 0) {
+        let start = i + 1 - matchLen;
+        const end = i + 1;
+        while (top >= 0 && start < stackEnds[top]!) {
+          if (stackStarts[top]! < start) {
+            start = stackStarts[top]!;
+          }
+          top -= 1;
+        }
+        top += 1;
+        stackStarts[top] = start;
+        stackEnds[top] = end;
+      }
+    }
+
+    if (top === -1) {
+      return { text: input, count: 0 };
+    }
+
+    const parts: string[] = [];
+    let cursor = 0;
+    for (let k = 0; k <= top; k += 1) {
+      const start = stackStarts[k]!;
+      const end = stackEnds[k]!;
+      if (start > cursor) {
+        parts.push(input.slice(cursor, start));
+      }
+      parts.push("[REDACTED:ENV]");
+      cursor = end;
+    }
+    if (cursor < input.length) {
+      parts.push(input.slice(cursor));
+    }
+
+    return { text: parts.join(""), count: top + 1 };
   }
 }
