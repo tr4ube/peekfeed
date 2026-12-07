@@ -1440,11 +1440,13 @@ export class PeekfeedSidecarServer {
           }
 
           const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
-          const { level } = this.session.getStream().disclosure;
+          const disclosure = this.session.getStream().disclosure;
+          const { level } = disclosure;
           sendJson(res, 200, {
             events,
             nextCursor,
             disclosureLevel: level,
+            disclosure,
             disclosureRevision: this.session.getDisclosureRevision(),
             allowedGuestViews: allowedGuestViewsForDisclosure(level),
           });

@@ -84,6 +84,15 @@ describe("renderSafeMarkdown — Markdown features", () => {
     expect(html).toContain("<h4>Detail <del>four</del></h4>");
   });
 
+  test("treats headings containing Unicode line separators (U+2028/U+2029) as paragraphs matching base regex behavior", () => {
+    for (const input of ["# first\u2028second", "# first\u2029second"]) {
+      const html = renderSafeMarkdown(input);
+      assertOnlySafeHtmlTags(html);
+      expect(html).toBe(`<div class="md-body"><p>${input}</p></div>`);
+      expect(html).not.toContain("<h1>");
+    }
+  });
+
   test("renders paragraphs and single line breaks", () => {
     const md = "First line\nSecond line\n\nSecond paragraph";
     const html = renderSafeMarkdown(md);

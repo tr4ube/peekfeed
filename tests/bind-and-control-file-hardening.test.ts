@@ -32,6 +32,7 @@ import {
   generateBindNonce,
   isStructuredBindExecutionLine,
   scanCandidatesForBindNonce,
+  scanCandidatesForBindNonceReport,
   transcriptLinesHaveBindExecution,
   waitForBindNonce,
 } from "../src/adapters/bind.ts";
@@ -3259,14 +3260,25 @@ describe("bind.ts hardening", () => {
           ]),
         ).toThrow(AmbiguousBindNonceError);
 
-        // 5. If NO candidate matches and one is unreadable, bind still returns undefined.
+        // 5. If NO candidate matches and one is unreadable, default scan returns undefined,
+        //    while scanCandidatesForBindNonceReport reports unreadableCandidates=1 and
+        //    failOnUnreadable: true fails closed with IncompleteBindScanError (cached-match revalidation).
         const unmatchedNonce = generateBindNonce();
-        expect(
-          scanCandidatesForBindNonce(unmatchedNonce, [
-            { sourceLocation: sessionA, agent: "claude", dev: statA.dev, ino: statA.ino },
-            { sourceLocation: missingPath, agent: "claude" },
-          ]),
-        ).toBeUndefined();
+        const unmatchedCandidates = [
+          { sourceLocation: sessionA, agent: "claude" as const, dev: statA.dev, ino: statA.ino },
+          { sourceLocation: missingPath, agent: "claude" as const },
+        ];
+        expect(scanCandidatesForBindNonce(unmatchedNonce, unmatchedCandidates)).toBeUndefined();
+        expect(scanCandidatesForBindNonceReport(unmatchedNonce, unmatchedCandidates)).toEqual({
+          match: undefined,
+          scannedCandidates: 2,
+          unreadableCandidates: 1,
+        });
+        expect(() =>
+          scanCandidatesForBindNonce(unmatchedNonce, unmatchedCandidates, undefined, undefined, {
+            failOnUnreadable: true,
+          }),
+        ).toThrow(IncompleteBindScanError);
       } finally {
         rmSync(bindRoot, { recursive: true, force: true });
       }
