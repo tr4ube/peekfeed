@@ -3187,6 +3187,10 @@ ${SHARED_VIEWER_JS}
     let activePollAbortController = null;
     let approvalPollTimer = null;
     let approvalPollGeneration = 0;
+    let activeApprovalPoll = null;
+    let scheduledApprovalPoll = null;
+    let approvalPollSuspendedByPagehide = null;
+    let approvalPollStoppedByBeforeunload = null;
     let activeApprovalPollAbortController = null;
     const activeTerminalInfoAbortControllers = new Set();
     let pollRearmTimer = null;
@@ -3281,11 +3285,49 @@ ${SHARED_VIEWER_JS}
         clearTimeout(approvalPollTimer);
         approvalPollTimer = null;
       }
+      scheduledApprovalPoll = null;
+    }
+
+    function clearSuspendedApprovalPoll() {
+      approvalPollSuspendedByPagehide = null;
+      approvalPollStoppedByBeforeunload = null;
+    }
+
+    function hasActiveApprovalPollFor(targetGuestId, targetGuestToken) {
+      if (!targetGuestId || !targetGuestToken) return false;
+      if (
+        activeApprovalPoll &&
+        activeApprovalPoll.guestId === targetGuestId &&
+        activeApprovalPoll.guestToken === targetGuestToken
+      ) {
+        return true;
+      }
+      if (
+        approvalPollTimer !== null &&
+        scheduledApprovalPoll &&
+        scheduledApprovalPoll.guestId === targetGuestId &&
+        scheduledApprovalPoll.guestToken === targetGuestToken
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    function isApprovalPollSuspendedFor(targetGuestId, targetGuestToken) {
+      return Boolean(
+        targetGuestId &&
+        targetGuestToken &&
+        approvalPollSuspendedByPagehide &&
+        approvalPollSuspendedByPagehide.guestId === targetGuestId &&
+        approvalPollSuspendedByPagehide.guestToken === targetGuestToken,
+      );
     }
 
     function cancelApprovalPoll() {
       approvalPollGeneration += 1;
       clearApprovalPollTimer();
+      activeApprovalPoll = null;
+      clearSuspendedApprovalPoll();
       if (activeApprovalPollAbortController) {
         const ctrl = activeApprovalPollAbortController;
         activeApprovalPollAbortController = null;
@@ -3713,11 +3755,57 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    window.addEventListener("pagehide", () => { stopLiveBackgroundTasks(); });
-    window.addEventListener("beforeunload", () => { stopLiveBackgroundTasks(); });
+    window.addEventListener("pagehide", (event) => {
+      const isExplicitNonPersisted = Boolean(event && event.persisted === false);
+      const isExplicitPersisted = Boolean(event && event.persisted === true);
+      let suspendedAuth = null;
+      if (!isExplicitNonPersisted && !liveStarted && streamState === "active" && guestId && guestToken) {
+        if (
+          hasActiveApprovalPollFor(guestId, guestToken) ||
+          isApprovalPollSuspendedFor(guestId, guestToken) ||
+          (
+            isExplicitPersisted &&
+            approvalPollStoppedByBeforeunload &&
+            approvalPollStoppedByBeforeunload.guestId === guestId &&
+            approvalPollStoppedByBeforeunload.guestToken === guestToken
+          )
+        ) {
+          suspendedAuth = { guestId, guestToken };
+        }
+      }
+      stopLiveBackgroundTasks();
+      approvalPollSuspendedByPagehide = suspendedAuth;
+    });
+    window.addEventListener("beforeunload", () => {
+      const stoppedAuth =
+        !liveStarted &&
+        streamState === "active" &&
+        guestId &&
+        guestToken &&
+        hasActiveApprovalPollFor(guestId, guestToken)
+          ? { guestId, guestToken }
+          : null;
+      stopLiveBackgroundTasks();
+      approvalPollStoppedByBeforeunload = stoppedAuth;
+    });
     window.addEventListener("pageshow", (event) => {
       const isPersisted = Boolean(event && event.persisted);
-      if (!liveStarted || streamState !== "active" || !guestToken) return;
+      if (!liveStarted) {
+        if (
+          isPersisted &&
+          streamState === "active" &&
+          guestId &&
+          guestToken &&
+          isApprovalPollSuspendedFor(guestId, guestToken)
+        ) {
+          clearSuspendedApprovalPoll();
+          void pollApproval();
+        } else if (isPersisted) {
+          clearSuspendedApprovalPoll();
+        }
+        return;
+      }
+      if (streamState !== "active" || !guestToken) return;
       if (!isPersisted && activeEventSource) return;
       const nextEpoch = ++syncEpoch;
       pruneClientStateForDisclosure(disclosureLevel, { failClosedRevocable: true });
@@ -6614,6 +6702,7 @@ ${SHARED_VIEWER_JS}
       const knockView = document.getElementById("knock-view");
       if (btn && btn.disabled) return false;
       if (btn) btn.disabled = true;
+      clearSuspendedApprovalPoll();
       try {
         const res = await fetch("/api/knock", {
           method: "POST",
@@ -6662,8 +6751,10 @@ ${SHARED_VIEWER_JS}
         return;
       }
       clearApprovalPollTimer();
+      scheduledApprovalPoll = { guestId: expectedGuestId, guestToken: expectedGuestToken };
       approvalPollTimer = setTimeout(() => {
         approvalPollTimer = null;
+        scheduledApprovalPoll = null;
         if (
           liveStarted ||
           streamState !== "active" ||
@@ -6683,6 +6774,8 @@ ${SHARED_VIEWER_JS}
       const pollGuestToken = guestToken;
       cancelApprovalPoll();
       const pollGen = approvalPollGeneration;
+      const pollState = { gen: pollGen, guestId: pollGuestId, guestToken: pollGuestToken };
+      activeApprovalPoll = pollState;
       const pollController = typeof AbortController === "function" ? new AbortController() : null;
       activeApprovalPollAbortController = pollController;
       const pollTimeout = createFetchTimeout(
@@ -6697,6 +6790,9 @@ ${SHARED_VIEWER_JS}
         guestToken === pollGuestToken;
       const releaseApprovalPoll = () => {
         pollTimeout.cleanup();
+        if (activeApprovalPoll === pollState) {
+          activeApprovalPoll = null;
+        }
         if (activeApprovalPollAbortController === pollController) {
           activeApprovalPollAbortController = null;
         }

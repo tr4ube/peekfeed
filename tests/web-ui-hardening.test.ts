@@ -2202,6 +2202,311 @@ describe("Web UI Hardening regressions", () => {
     expect(hCancel.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
   });
 
+  test("Bug 6E: approval polling resumes cleanly after bfcache pageshow without spurious or duplicate polls", async () => {
+    // Case 1: Guest knocks -> pagehide cancels in-flight poll -> host approves while away ->
+    // pageshow ({ persisted: true }) resumes a single poll -> guest enters live!
+    let statusCalls1 = 0;
+    let firstPollSignal: AbortSignal | undefined;
+    let hostApproved1 = false;
+    const h1 = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/knock") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ guestId: "g_bf1", guestToken: "t_bf1", state: "pending" }),
+          };
+        }
+        if (url === "/api/knock/g_bf1/status") {
+          statusCalls1 += 1;
+          if (statusCalls1 === 1) {
+            firstPollSignal = init?.signal ?? undefined;
+            return await new Promise<never>(() => {});
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: hostApproved1 ? "approved" : "pending",
+              streamState: "active",
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+      },
+    });
+
+    const entered1 = await h1.api.sendKnock("GuestBF1");
+    expect(entered1).toBe(false);
+    expect(h1.getEl("btn-knock").disabled).toBe(true);
+    expect(statusCalls1).toBe(1);
+    expect(firstPollSignal?.aborted).toBe(false);
+    expect(h1.api.getState().liveStarted).toBe(false);
+
+    // pagehide cancels active poll and clears timers
+    h1.dispatchWinEvent("pagehide", { persisted: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstPollSignal?.aborted).toBe(true);
+    expect(h1.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
+
+    // Host approves while guest page is in bfcache
+    hostApproved1 = true;
+
+    // pageshow ({ persisted: true }) resumes a single poll and enters live
+    h1.dispatchWinEvent("pageshow", { persisted: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(statusCalls1).toBe(2);
+    expect(h1.api.getState().liveStarted).toBe(true);
+    expect(h1.getEl("knock-view").classList.contains("hidden")).toBe(true);
+    expect(h1.getEl("live-view").classList.contains("hidden")).toBe(false);
+
+    // Subsequent pageshow ({ persisted: true }) while live must NOT trigger spurious approval status polls
+    h1.dispatchWinEvent("pageshow", { persisted: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(statusCalls1).toBe(2);
+
+    // Case 2: Repeated pagehide -> pageshow cycles (starting while waiting on retry timer,
+    // plus duplicate pageshow without intervening pagehide) spawn no duplicate polls and recover cleanly
+    let statusCalls2 = 0;
+    let hostApproved2 = false;
+    const h2 = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/knock") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ guestId: "g_bf2", guestToken: "t_bf2", state: "pending" }),
+          };
+        }
+        if (url === "/api/knock/g_bf2/status") {
+          statusCalls2 += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: hostApproved2 ? "approved" : "pending",
+              streamState: "active",
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+      },
+    });
+
+    await h2.api.sendKnock("GuestBF2");
+    await new Promise((r) => setTimeout(r, 20));
+    // Initial poll returned pending and armed the 1000ms retry timer
+    expect(statusCalls2).toBe(1);
+    expect(h2.scheduledTimeouts.filter((t) => !t.cleared && t.ms === 1000)).toHaveLength(1);
+
+    // Cycle 1: pagehide (without persisted field) cancels retry timer; duplicate pagehide preserves suspension
+    h2.dispatchWinEvent("pagehide");
+    h2.dispatchWinEvent("pagehide");
+    expect(h2.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
+
+    // pageshow ({ persisted: false }) does NOT resume
+    h2.dispatchWinEvent("pageshow", { persisted: false });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(statusCalls2).toBe(1);
+
+    // pageshow ({ persisted: true }) resumes exactly one poll (still pending), duplicate pageshow is a no-op
+    h2.dispatchWinEvent("pageshow", { persisted: true });
+    h2.dispatchWinEvent("pageshow", { persisted: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(statusCalls2).toBe(2);
+    expect(h2.api.getState().liveStarted).toBe(false);
+    expect(h2.scheduledTimeouts.filter((t) => !t.cleared && t.ms === 1000)).toHaveLength(1);
+
+    // Cycle 2: pagehide -> host approves -> pageshow ({ persisted: true }) -> enters live
+    h2.dispatchWinEvent("pagehide", { persisted: true });
+    expect(h2.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
+    hostApproved2 = true;
+    h2.dispatchWinEvent("pageshow", { persisted: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(statusCalls2).toBe(3);
+    expect(h2.api.getState().liveStarted).toBe(true);
+
+    // Case 3: Real-browser beforeunload -> pagehide ({ persisted: true }) -> pageshow ({ persisted: true }) resumes
+    let statusCalls3 = 0;
+    let hostApproved3 = false;
+    let sig3: AbortSignal | undefined;
+    const h3 = createGuestHarness({
+      fetchImpl: async (url, init) => {
+        if (url === "/api/knock") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ guestId: "g_bf3", guestToken: "t_bf3", state: "pending" }),
+          };
+        }
+        if (url === "/api/knock/g_bf3/status") {
+          statusCalls3 += 1;
+          if (statusCalls3 === 1) {
+            sig3 = init?.signal ?? undefined;
+            return await new Promise<never>(() => {});
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ state: hostApproved3 ? "approved" : "pending", streamState: "active" }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+      },
+    });
+    await h3.api.sendKnock("GuestBF3");
+    expect(statusCalls3).toBe(1);
+    h3.dispatchWinEvent("beforeunload");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sig3?.aborted).toBe(true);
+    expect(h3.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
+    h3.dispatchWinEvent("pagehide", { persisted: true });
+    hostApproved3 = true;
+    h3.dispatchWinEvent("pageshow", { persisted: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(statusCalls3).toBe(2);
+    expect(h3.api.getState().liveStarted).toBe(true);
+
+    // Case 4: Non-persisted teardown (beforeunload alone, or pagehide { persisted: false }) stops cleanly
+    // and does NOT resume on a subsequent pageshow ({ persisted: true })
+    for (const teardown of ["beforeunload", "pagehide_non_persisted"] as const) {
+      let statusCallsTd = 0;
+      let sigTd: AbortSignal | undefined;
+      const hTd = createGuestHarness({
+        fetchImpl: async (url, init) => {
+          if (url === "/api/knock") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ guestId: "g_td", guestToken: "t_td", state: "pending" }),
+            };
+          }
+          if (url === "/api/knock/g_td/status") {
+            statusCallsTd += 1;
+            sigTd = init?.signal ?? undefined;
+            return await new Promise<never>(() => {});
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+        },
+      });
+      await hTd.api.sendKnock("GuestTD");
+      expect(statusCallsTd).toBe(1);
+      if (teardown === "beforeunload") {
+        hTd.dispatchWinEvent("beforeunload");
+      } else {
+        hTd.dispatchWinEvent("pagehide", { persisted: false });
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sigTd?.aborted).toBe(true);
+      expect(hTd.scheduledTimeouts.filter((t) => !t.cleared)).toHaveLength(0);
+
+      hTd.dispatchWinEvent("pageshow", { persisted: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(statusCallsTd).toBe(1);
+      expect(hTd.api.getState().liveStarted).toBe(false);
+    }
+
+    // Case 5: pageshow ({ persisted: true }) when NO approval was pending (never knocked, denied, 403, or guestId changed)
+    // does NOT trigger spurious polls
+    {
+      // 5A: Never knocked
+      let calls = 0;
+      const hNoKnock = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url.includes("/api/knock/")) calls += 1;
+          return { ok: true, status: 200, json: async () => ({ state: "pending", streamState: "active" }) };
+        },
+      });
+      hNoKnock.dispatchWinEvent("pagehide", { persisted: true });
+      hNoKnock.dispatchWinEvent("pageshow", { persisted: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(calls).toBe(0);
+
+      // 5B: Approval denied before pagehide
+      let deniedCalls = 0;
+      const hDenied = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/knock") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ guestId: "g_den", guestToken: "t_den", state: "pending" }),
+            };
+          }
+          if (url === "/api/knock/g_den/status") {
+            deniedCalls += 1;
+            return { ok: true, status: 200, json: async () => ({ state: "denied", streamState: "active" }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+        },
+      });
+      await hDenied.api.sendKnock("GuestDenied");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(deniedCalls).toBe(1);
+      hDenied.dispatchWinEvent("pagehide", { persisted: true });
+      hDenied.dispatchWinEvent("pageshow", { persisted: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(deniedCalls).toBe(1);
+      expect(hDenied.api.getState().liveStarted).toBe(false);
+
+      // 5C: Terminal 403 before pagehide
+      let forbiddenCalls = 0;
+      const h403 = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/knock") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ guestId: "g_403", guestToken: "t_403", state: "pending" }),
+            };
+          }
+          if (url === "/api/knock/g_403/status") {
+            forbiddenCalls += 1;
+            return { ok: false, status: 403, json: async () => ({ error: "forbidden" }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+        },
+      });
+      await h403.api.sendKnock("Guest403");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(forbiddenCalls).toBe(1);
+      expect(h403.getEl("btn-knock").disabled).toBe(false);
+      h403.dispatchWinEvent("pagehide", { persisted: true });
+      h403.dispatchWinEvent("pageshow", { persisted: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(forbiddenCalls).toBe(1);
+
+      // 5D: guestId changes between pagehide and pageshow
+      let changedCalls = 0;
+      const hChanged = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/knock") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ guestId: "g_orig", guestToken: "t_orig", state: "pending" }),
+            };
+          }
+          if (url.includes("/api/knock/")) {
+            changedCalls += 1;
+            return await new Promise<never>(() => {});
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "active", events: [], nextCursor: 0 }) };
+        },
+      });
+      await hChanged.api.sendKnock("GuestChanged");
+      expect(changedCalls).toBe(1);
+      hChanged.dispatchWinEvent("pagehide", { persisted: true });
+      hChanged.api.setGuestAuth("g_other", "t_other");
+      hChanged.dispatchWinEvent("pageshow", { persisted: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(changedCalls).toBe(1);
+    }
+  });
+
   test("Bug 7: markdown isFenceClose and matchHeading run in linear O(n) time without ReDoS on 100KB adversarial inputs", () => {
     const headingAdversarial = "# a" + " ".repeat(99990) + "b";
     const headingTrailingHashAdversarial = "# a" + " ".repeat(99990) + "###";
