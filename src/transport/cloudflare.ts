@@ -1,15 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
   existsSync,
+  fchmodSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   renameSync,
+  rmSync,
   statSync,
-  unlinkSync,
   writeSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -125,8 +125,8 @@ export async function ensureCloudflaredBinary(options: {
   }
 
   const dest = getLocalCloudflaredPath(options.workspaceDir);
-  mkdirSync(dirname(dest), { recursive: true });
-  const tmpDest = `${dest}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  const destDir = dirname(dest);
+  mkdirSync(destDir, { recursive: true });
 
   options.onLog?.(`[peekfeed] Downloading cloudflared to ${dest}...`);
   const res = await fetch(url, { redirect: "follow" });
@@ -135,14 +135,18 @@ export async function ensureCloudflaredBinary(options: {
   }
 
   const bytes = new Uint8Array(await res.arrayBuffer());
+  // Stage inside a private 0o700 directory under destDir and chmod via fd before closing
+  // to avoid pathname/symlink replacement races before atomic renameSync.
+  const stageDir = mkdtempSync(join(destDir, ".cloudflared-stage-"));
+  const tmpDest = join(stageDir, "cloudflared");
   const flags =
     constants.O_WRONLY |
     constants.O_CREAT |
     constants.O_EXCL |
     (constants.O_NOFOLLOW ?? 0);
-  const fd = openSync(tmpDest, flags, 0o755);
-  let fdClosed = false;
+  let fd: number | undefined;
   try {
+    fd = openSync(tmpDest, flags, 0o700);
     let offset = 0;
     while (offset < bytes.byteLength) {
       const written = writeSync(fd, bytes, offset, bytes.byteLength - offset);
@@ -151,12 +155,12 @@ export async function ensureCloudflaredBinary(options: {
       }
       offset += written;
     }
+    fchmodSync(fd, 0o755);
     closeSync(fd);
-    fdClosed = true;
-    chmodSync(tmpDest, 0o755);
+    fd = undefined;
     renameSync(tmpDest, dest);
-  } catch (err) {
-    if (!fdClosed) {
+  } finally {
+    if (fd !== undefined) {
       try {
         closeSync(fd);
       } catch {
@@ -164,11 +168,10 @@ export async function ensureCloudflaredBinary(options: {
       }
     }
     try {
-      unlinkSync(tmpDest);
+      rmSync(stageDir, { recursive: true, force: true });
     } catch {
       // ignore cleanup error
     }
-    throw err;
   }
   options.onLog?.(`[peekfeed] cloudflared ready at ${dest}`);
   return dest;
@@ -206,8 +209,9 @@ export function terminateChild(
 
   const termGraceMs = options.termGraceMs ?? TERM_GRACE_MS;
   const killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+  const spawned = child.pid !== undefined;
 
-  const promise = new Promise<void>((resolveDone) => {
+  const promise = new Promise<void>((resolveDone, rejectDone) => {
     if (hasChildExited(child)) {
       resolveDone();
       return;
@@ -217,17 +221,55 @@ export function terminateChild(
     let forceTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const settle = () => {
+    const cleanup = () => {
+      if (forceTimer !== undefined) {
+        clearTimeout(forceTimer);
+        forceTimer = undefined;
+      }
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      child.removeListener?.("exit", onExit);
+    };
+
+    const resolveClean = () => {
       if (settled) return;
       settled = true;
-      if (forceTimer !== undefined) clearTimeout(forceTimer);
-      if (killTimer !== undefined) clearTimeout(killTimer);
-      child.removeListener?.("exit", onExit);
+      cleanup();
       resolveDone();
     };
 
+    const rejectFailure = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectDone(err);
+    };
+
     const onExit = () => {
-      settle();
+      resolveClean();
+    };
+
+    const handleSignalFailure = (signal: NodeJS.Signals, err?: unknown) => {
+      if (hasChildExited(child)) {
+        resolveClean();
+        return;
+      }
+      if (!spawned) {
+        // Child never spawned (pid === undefined, e.g. ENOENT spawn error): no OS process to kill.
+        resolveClean();
+        return;
+      }
+      const detail =
+        err instanceof Error
+          ? err.message
+          : err !== undefined
+            ? String(err)
+            : "kill returned false";
+      rejectFailure(
+        new Error(`Failed to send ${signal} to cloudflared process (pid=${child.pid}): ${detail}`),
+      );
     };
 
     child.once("exit", onExit);
@@ -235,41 +277,71 @@ export function terminateChild(
     forceTimer = setTimeout(() => {
       forceTimer = undefined;
       if (hasChildExited(child)) {
-        settle();
+        resolveClean();
         return;
       }
       let killSignaled: boolean | undefined;
       try {
         killSignaled = child.kill("SIGKILL");
-      } catch {
-        settle();
+      } catch (err) {
+        handleSignalFailure("SIGKILL", err);
         return;
       }
-      if (killSignaled === false || hasChildExited(child)) {
-        settle();
+      if (hasChildExited(child)) {
+        resolveClean();
         return;
       }
-      killTimer = setTimeout(settle, killGraceMs);
-      killTimer.unref?.();
+      if (killSignaled === false) {
+        handleSignalFailure("SIGKILL");
+        return;
+      }
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        if (hasChildExited(child)) {
+          resolveClean();
+          return;
+        }
+        rejectFailure(
+          new Error(
+            `Failed to confirm cloudflared process termination after SIGKILL${child.pid !== undefined ? ` (pid=${child.pid})` : ""}`,
+          ),
+        );
+      }, killGraceMs);
     }, termGraceMs);
 
     let termSignaled: boolean | undefined;
     try {
       termSignaled = child.kill("SIGTERM");
-    } catch {
-      settle();
+    } catch (err) {
+      handleSignalFailure("SIGTERM", err);
       return;
     }
 
-    if (termSignaled === false || hasChildExited(child)) {
-      settle();
+    if (hasChildExited(child)) {
+      resolveClean();
+      return;
     }
-  }).finally(() => {
-    destroyStdio(child);
+    if (termSignaled === false) {
+      handleSignalFailure("SIGTERM");
+    }
   });
 
-  terminatingChildren.set(child, promise);
-  return promise;
+  const wrapped = promise.then(
+    () => {
+      destroyStdio(child);
+    },
+    (err) => {
+      destroyStdio(child);
+      // Clear cached promise on failure so callers can retry close()/terminateChild().
+      if (terminatingChildren.get(child) === wrapped) {
+        terminatingChildren.delete(child);
+      }
+      throw err;
+    },
+  );
+
+  terminatingChildren.set(child, wrapped);
+  return wrapped;
 }
 
 /**
@@ -355,8 +427,9 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       const onChunk = (chunk: Buffer | string) => {
         if (settled) return;
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        capturedLogs = (capturedLogs + text).slice(-4000);
-        const found = extractTryCloudflareUrl(text) ?? extractTryCloudflareUrl(capturedLogs);
+        const searchText = capturedLogs + text;
+        capturedLogs = searchText.slice(-4000);
+        const found = extractTryCloudflareUrl(searchText);
         if (found) {
           finish(null, found);
         }
@@ -388,11 +461,10 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       child.once("exit", onExit);
     });
 
-    let closePromise: Promise<void> | undefined;
     return {
       mode: "local_tunnel",
       publicUrl,
-      close: () => (closePromise ??= terminateChild(child)),
+      close: () => terminateChild(child),
     };
   }
 }

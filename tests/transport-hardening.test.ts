@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
@@ -35,8 +35,10 @@ interface ControlledFakeChild {
 }
 
 function createControlledFakeChild(options: {
+  pid?: number;
   exitOnTermDelayMs?: number | null;
   exitOnKillDelayMs?: number | null;
+  onKill?: (signal: NodeJS.Signals) => boolean;
 } = {}): ControlledFakeChild {
   const proc = new EventEmitter() as ChildProcess;
   const stdout = new PassThrough();
@@ -54,6 +56,7 @@ function createControlledFakeChild(options: {
     proc.emit("exit", code, signal);
   };
 
+  Object.defineProperty(proc, "pid", { value: options.pid });
   Object.defineProperty(proc, "stdout", { value: stdout });
   Object.defineProperty(proc, "stderr", { value: stderr });
   Object.defineProperty(proc, "stdin", { value: stdin });
@@ -64,6 +67,13 @@ function createControlledFakeChild(options: {
   proc.kill = ((signal?: NodeJS.Signals | number) => {
     const sig = (typeof signal === "string" ? signal : "SIGTERM") as NodeJS.Signals;
     signals.push(sig);
+    if (options.onKill) {
+      const ok = options.onKill(sig);
+      if (ok) {
+        killed = true;
+      }
+      return ok;
+    }
     killed = true;
     if (sig === "SIGTERM" && options.exitOnTermDelayMs !== null) {
       const delay = options.exitOnTermDelayMs ?? 0;
@@ -126,21 +136,86 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
     expect(fake.stdin.destroyed).toBe(true);
   });
 
-  test("terminateChild waits bounded grace after SIGKILL when exit never arrives and still destroys stdio", async () => {
+  test("terminateChild rejects when exit never arrives after SIGKILL and clears cache for retry", async () => {
+    let allowExitOnKill = false;
     const fake = createControlledFakeChild({
-      exitOnTermDelayMs: null,
-      exitOnKillDelayMs: null,
+      pid: 4242,
+      onKill: (sig) => {
+        if (allowExitOnKill && sig === "SIGKILL") {
+          setTimeout(() => fake.emitExit(null, "SIGKILL"), 5);
+        }
+        return true;
+      },
     });
 
-    const start = Date.now();
-    await terminateChild(fake.proc, { termGraceMs: 25, killGraceMs: 50 });
-    const elapsed = Date.now() - start;
+    await expect(
+      terminateChild(fake.proc, { termGraceMs: 20, killGraceMs: 30 }),
+    ).rejects.toThrow(/Failed to confirm cloudflared process termination after SIGKILL/);
 
     expect(fake.signals).toEqual(["SIGTERM", "SIGKILL"]);
-    expect(elapsed).toBeGreaterThanOrEqual(60);
+    expect(fake.hasExited()).toBe(false);
     expect(fake.stdout.destroyed).toBe(true);
     expect(fake.stderr.destroyed).toBe(true);
     expect(fake.stdin.destroyed).toBe(true);
+
+    // Failed teardown promise must not stay cached: retrying after the child becomes responsive succeeds.
+    allowExitOnKill = true;
+    const retryPromise = terminateChild(fake.proc, { termGraceMs: 20, killGraceMs: 100 });
+    await retryPromise;
+    expect(fake.signals).toEqual(["SIGTERM", "SIGKILL", "SIGTERM", "SIGKILL"]);
+    expect(fake.hasExited()).toBe(true);
+    expect(fake.proc.signalCode).toBe("SIGKILL");
+
+    // Once succeeded, subsequent calls reuse the cached resolved promise.
+    expect(terminateChild(fake.proc)).toBe(retryPromise);
+  });
+
+  test("terminateChild and handle.close() reject on signal failure for a live spawned child and allow retry", async () => {
+    let attempt = 0;
+    const fake = createControlledFakeChild({
+      pid: 5151,
+      onKill: (sig) => {
+        attempt += 1;
+        if (attempt === 1) {
+          return false;
+        }
+        if (attempt === 2) {
+          throw new Error("EPERM");
+        }
+        if (sig === "SIGTERM") {
+          queueMicrotask(() => fake.emitExit(0, null));
+        }
+        return true;
+      },
+    });
+    const spawnStub = (() => {
+      queueMicrotask(() => {
+        fake.stderr.write("https://retry-close-1.trycloudflare.com\n");
+      });
+      return fake.proc;
+    }) as unknown as typeof spawn;
+
+    const adapter = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 2000,
+      spawnImpl: spawnStub,
+    });
+
+    const handle = await adapter.start({ localPort: 4173, streamId: "s-cf-retry" });
+
+    // First close(): kill() returns false on live spawned child -> must reject and clear cache.
+    await expect(handle.close()).rejects.toThrow(/Failed to send SIGTERM.*kill returned false/);
+    expect(fake.hasExited()).toBe(false);
+
+    // Second close(): kill() throws EPERM -> must reject and clear cache again.
+    await expect(handle.close()).rejects.toThrow(/Failed to send SIGTERM.*EPERM/);
+    expect(fake.hasExited()).toBe(false);
+
+    // Third close(): child now accepts SIGTERM and exits -> resolves cleanly and caches success.
+    const okClose = handle.close();
+    await okClose;
+    expect(fake.hasExited()).toBe(true);
+    expect(handle.close()).toBe(okClose);
   });
 
   test("concurrent terminateChild and handle.close() calls share one teardown promise", async () => {
@@ -241,20 +316,48 @@ describe("CloudflareTunnelAdapter & terminateChild hardening", () => {
     },
   );
 
-  test("CloudflareTunnelAdapter.start settles promptly on spawn error when kill returns false", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "peekfeed-cf-spawn-err-"));
+  test("CloudflareTunnelAdapter.start and terminateChild settle immediately without waiting on timers for unspawned or exited children", async () => {
+    jest.useFakeTimers();
     try {
-      const adapter = new CloudflareTunnelAdapter({
-        binaryPath: join(dir, "does-not-exist-cloudflared"),
-        startupTimeoutMs: 5000,
+      // Case A: spawn error on never-spawned child (pid === undefined, kill() returns false).
+      const failedSpawn = createControlledFakeChild({
+        pid: undefined,
+        onKill: () => false,
       });
-      const started = Date.now();
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/synthetic/missing-cloudflared",
+        startupTimeoutMs: 60_000,
+        spawnImpl: (() => {
+          queueMicrotask(() => {
+            failedSpawn.proc.emit("error", new Error("ENOENT: synthetic spawn failure"));
+          });
+          return failedSpawn.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      // With fake timers frozen (never advanced), settlement proves zero timer waits occurred.
       await expect(adapter.start({ localPort: 4173, streamId: "s-cf-enoent" })).rejects.toThrow(
-        /Failed to launch cloudflared/,
+        /Failed to launch cloudflared: ENOENT: synthetic spawn failure/,
       );
-      expect(Date.now() - started).toBeLessThan(500);
+      expect(failedSpawn.signals).toEqual(["SIGTERM"]);
+      expect(failedSpawn.stdout.destroyed).toBe(true);
+      expect(failedSpawn.stderr.destroyed).toBe(true);
+
+      // Case B: direct terminateChild on never-spawned child resolves immediately with huge grace timers frozen.
+      const unspawned = createControlledFakeChild({
+        pid: undefined,
+        onKill: () => false,
+      });
+      await terminateChild(unspawned.proc, { termGraceMs: 60_000, killGraceMs: 60_000 });
+      expect(unspawned.signals).toEqual(["SIGTERM"]);
+
+      // Case C: direct terminateChild on already-exited child resolves immediately without signalling.
+      const alreadyExited = createControlledFakeChild({ pid: 6262 });
+      alreadyExited.emitExit(0, null);
+      await terminateChild(alreadyExited.proc, { termGraceMs: 60_000, killGraceMs: 60_000 });
+      expect(alreadyExited.signals).toEqual([]);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      jest.useRealTimers();
     }
   });
 
@@ -430,20 +533,89 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
     await handle.close();
   });
 
-  test("resolves single-chunk URL without trailing newline via settle timer or stream end", async () => {
-    // Case A: stream remains open with no trailing newline -> settle timer resolves.
-    const fakeOpen = createControlledFakeChild({ exitOnTermDelayMs: 5 });
-    const adapterOpen = new CommandTunnelAdapter({
+  test("does not publish truncated prefix when URL continuation pauses >50ms on an open stream", async () => {
+    // Case A: delayed continuation (>50ms) terminated by newline.
+    const fakeDelim = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    let resolvedDelim = false;
+    let wasResolvedBeforeContinuation = false;
+    const adapterDelim = new CommandTunnelAdapter({
       commandTemplate: "synthetic-tunnel --port {port}",
       startupTimeoutMs: 2000,
       spawnImpl: (() => {
-        setTimeout(() => fakeOpen.stdout.write("https://no-newline.example.test"), 5);
+        setTimeout(() => fakeDelim.stdout.write("Forwarding https://demo.ng"), 5);
+        setTimeout(() => {
+          wasResolvedBeforeContinuation = resolvedDelim;
+          fakeDelim.stdout.write("rok-free.app/live\n");
+        }, 110);
+        return fakeDelim.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleDelimPromise = adapterDelim.start({ localPort: 4173, streamId: "s-delay-delim" });
+    void handleDelimPromise.then(() => {
+      resolvedDelim = true;
+    });
+    const handleDelim = await handleDelimPromise;
+    expect(wasResolvedBeforeContinuation).toBe(false);
+    expect(handleDelim.publicUrl).toBe("https://demo.ngrok-free.app/live");
+    await handleDelim.close();
+
+    // Case B: delayed continuation (>50ms) terminated by stream end without newline.
+    const fakeEnd = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    let resolvedEnd = false;
+    let wasResolvedBeforeEndContinuation = false;
+    const adapterEnd = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeEnd.stdout.write("https://delayed.ex"), 5);
+        setTimeout(() => {
+          wasResolvedBeforeEndContinuation = resolvedEnd;
+          fakeEnd.stdout.write("ample.test/room");
+          fakeEnd.stdout.end();
+        }, 110);
+        return fakeEnd.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleEndPromise = adapterEnd.start({ localPort: 4173, streamId: "s-delay-end" });
+    void handleEndPromise.then(() => {
+      resolvedEnd = true;
+    });
+    const handleEnd = await handleEndPromise;
+    expect(wasResolvedBeforeEndContinuation).toBe(false);
+    expect(handleEnd.publicUrl).toBe("https://delayed.example.test/room");
+    await handleEnd.close();
+  });
+
+  test("does not publish unterminated URL on open stream without delimiter or stream close", async () => {
+    const fakeOpen = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterOpen = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 120,
+      spawnImpl: (() => {
+        setTimeout(() => fakeOpen.stdout.write("https://unterminated.example.test"), 5);
         return fakeOpen.proc;
       }) as unknown as typeof spawn,
     });
-    const handleOpen = await adapterOpen.start({ localPort: 4173, streamId: "s-no-nl" });
-    expect(handleOpen.publicUrl).toBe("https://no-newline.example.test");
-    await handleOpen.close();
+    await expect(
+      adapterOpen.start({ localPort: 4173, streamId: "s-unterminated" }),
+    ).rejects.toThrow(/Timed out/);
+    expect(fakeOpen.hasExited()).toBe(true);
+  });
+
+  test("resolves URL delimited by closing punctuation or stream end, and waits across hostname-continuation chars", async () => {
+    // Case A: closing quote delimits URL immediately without trailing newline.
+    const fakeQuoted = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterQuoted = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeQuoted.stdout.write('{"url":"https://quoted.example.test"}'), 5);
+        return fakeQuoted.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleQuoted = await adapterQuoted.start({ localPort: 4173, streamId: "s-quoted" });
+    expect(handleQuoted.publicUrl).toBe("https://quoted.example.test");
+    await handleQuoted.close();
 
     // Case B: stream closes right after writing URL without newline -> end resolves promptly.
     const fakeEnd = createControlledFakeChild({ exitOnTermDelayMs: 5 });
@@ -461,6 +633,61 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
     const handleEnd = await adapterEnd.start({ localPort: 4173, streamId: "s-stream-end" });
     expect(handleEnd.publicUrl).toBe("https://stream-end.example.test");
     await handleEnd.close();
+
+    // Case C: trailing digit or dot that can still continue a hostname does not prematurely publish.
+    const fakeHostCont = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterHostCont = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeHostCont.stdout.write("https://demo.ng1"), 5);
+        setTimeout(() => fakeHostCont.stdout.write(".example.co."), 20);
+        setTimeout(() => fakeHostCont.stdout.write("uk\n"), 35);
+        return fakeHostCont.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleHostCont = await adapterHostCont.start({
+      localPort: 4173,
+      streamId: "s-host-cont",
+    });
+    expect(handleHostCont.publicUrl).toBe("https://demo.ng1.example.co.uk");
+    await handleHostCont.close();
+  });
+
+  test("extracts complete newline-delimited URL at start of a >5,000-char chunk without truncating it away", async () => {
+    const fakeSingle = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSingle = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeSingle.stdout.write(
+            `https://early-big-chunk.example.test/live\n${"D".repeat(5500)}`,
+          );
+        }, 5);
+        return fakeSingle.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSingle = await adapterSingle.start({ localPort: 4173, streamId: "s-big-chunk" });
+    expect(handleSingle.publicUrl).toBe("https://early-big-chunk.example.test/live");
+    await handleSingle.close();
+
+    // Also works when URL starts at end of chunk 1 and finishes at start of a >5,000-char chunk 2.
+    const fakeSplit = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSplit = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeSplit.stdout.write("https://split-big"), 5);
+        setTimeout(() => {
+          fakeSplit.stdout.write(`.example.test/room\n${"E".repeat(5500)}`);
+        }, 20);
+        return fakeSplit.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSplit = await adapterSplit.start({ localPort: 4173, streamId: "s-split-big" });
+    expect(handleSplit.publicUrl).toBe("https://split-big.example.test/room");
+    await handleSplit.close();
   });
 
   test("supports custom global /g urlPattern without losing match index metadata", async () => {

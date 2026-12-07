@@ -3,7 +3,13 @@ import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>]*)?/i;
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
-const URL_SETTLE_MS = 50;
+const MAX_LOG_CHARS = 4000;
+/**
+ * Characters that cleanly delimit the end of a URL match in CLI output:
+ * whitespace/newline, closing/framing punctuation, ANSI escape start,
+ * or a sentence-ending period followed by one of those delimiters.
+ */
+const URL_DELIMITER_RE = /^(?:[\s"'`<>)\]}|,;!\x1b]|\.(?=[\s"'`<>)\]}|,;!\x1b]))/;
 
 function assertValidLocalPort(port: number): void {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -231,10 +237,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       .replaceAll("{port}", String(params.localPort))
       .replaceAll("{streamId}", params.streamId);
     const rawPattern = this.options.urlPattern ?? GENERIC_HTTPS_URL_RE;
-    const urlPattern =
-      rawPattern.global || rawPattern.sticky
-        ? new RegExp(rawPattern.source, rawPattern.flags.replace(/[gy]/g, ""))
-        : rawPattern;
+    const baseFlags = rawPattern.flags.replace(/[gy]/g, "");
+    const searchPattern = new RegExp(rawPattern.source, `${baseFlags}g`);
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
     const spawnFn = this.options.spawnImpl ?? spawn;
 
@@ -291,43 +295,37 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         if (!stream) return;
         let streamLogs = "";
         let pendingUrl: string | undefined;
-        let settleTimer: ReturnType<typeof setTimeout> | undefined;
-
-        const clearSettleTimer = () => {
-          if (settleTimer !== undefined) {
-            clearTimeout(settleTimer);
-            settleTimer = undefined;
-          }
-        };
 
         const onData = (chunk: Buffer | string) => {
           if (settled) return;
           const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-          logs = (logs + text).slice(-4000);
-          streamLogs = (streamLogs + text).slice(-4000);
-          clearSettleTimer();
+          logs = (logs + text).slice(-MAX_LOG_CHARS);
+          // Search the retained tail plus the full incoming chunk before truncating so a
+          // complete URL followed by >MAX_LOG_CHARS of diagnostics in one chunk is not lost.
+          const searchText = streamLogs + text;
+          streamLogs = searchText.slice(-MAX_LOG_CHARS);
 
-          const m = streamLogs.match(urlPattern);
-          if (m?.[0] && m.index !== undefined) {
+          searchPattern.lastIndex = 0;
+          let endOfStreamCandidate: string | undefined;
+          for (const m of searchText.matchAll(searchPattern)) {
+            if (!m[0] || m.index === undefined) continue;
             const candidate = m[0].replace(/\/+$/, "");
-            if (m.index + m[0].length < streamLogs.length) {
+            const matchEnd = m.index + m[0].length;
+            const trailing = searchText.slice(matchEnd);
+            if (URL_DELIMITER_RE.test(trailing)) {
               finish(null, candidate);
-            } else {
-              pendingUrl = candidate;
-              settleTimer = setTimeout(() => {
-                settleTimer = undefined;
-                finish(null, candidate);
-              }, URL_SETTLE_MS);
+              return;
             }
-          } else {
-            pendingUrl = undefined;
+            if (matchEnd === searchText.length || trailing === ".") {
+              endOfStreamCandidate = candidate;
+            }
           }
+          pendingUrl = endOfStreamCandidate;
         };
 
         const onStreamEnd = () => {
           if (settled) return;
           if (pendingUrl) {
-            clearSettleTimer();
             finish(null, pendingUrl);
           }
         };
@@ -338,7 +336,6 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         stream.once("close", onStreamEnd);
 
         streamCleanups.push(() => {
-          clearSettleTimer();
           stream.off("data", onData);
           stream.off("end", onStreamEnd);
           stream.off("close", onStreamEnd);
