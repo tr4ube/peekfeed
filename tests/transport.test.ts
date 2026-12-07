@@ -223,35 +223,28 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
     }
   });
 
-  posixTest("early wrapper exit with surviving grandchild fails closed instead of signaling unverified PGID", async () => {
+  posixTest("early wrapper exit with surviving grandchild keeps PGID owned and terminates grandchild on failure", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
     const childPidFile = join(dir, "child.pid");
     let childPid = 0;
     try {
       const adapter = new CommandTunnelAdapter({
         commandTemplate: `sleep 30 & echo $! > '${childPidFile}'; exit 3`,
-        startupTimeoutMs: 5000,
+        startupTimeoutMs: 400,
       });
-      let caught: unknown;
-      try {
-        await adapter.start({ localPort: 4173, streamId: "s-pg3" });
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(TunnelTerminationError);
-      expect((caught as Error).message).toMatch(/exited early/);
-      expect((caught as Error).message).toMatch(/ownership can no longer be verified/i);
+      await expect(adapter.start({ localPort: 4173, streamId: "s-pg3" })).rejects.toThrow(
+        /Timed out/,
+      );
       childPid = readPid(childPidFile);
-      // Leader already exited while grandchild kept the PGID alive, so the adapter refused
-      // to send SIGTERM/SIGKILL to a potentially recycled PGID.
-      expect(pidAlive(childPid)).toBe(true);
+      // POSIX supervisor pinned PGID ownership after wrapper exit so teardown terminated the grandchild.
+      expect(pidAlive(childPid)).toBe(false);
     } finally {
       if (childPid && pidAlive(childPid)) process.kill(childPid, "SIGKILL");
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  posixTest("close() fails closed after wrapper exits with surviving worker without signaling unverified PGID", async () => {
+  posixTest("close() terminates surviving background worker after wrapper shell exits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-"));
     const wrapperPidFile = join(dir, "wrapper.pid");
     const childPidFile = join(dir, "child.pid");
@@ -266,8 +259,8 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
 
       const wrapperPid = readPid(wrapperPidFile);
       childPid = readPid(childPidFile);
-      // Wait until the shell leader is actually reaped (ESRCH, not merely an unreaped zombie)
-      // so the child exit callback has run and PGID ownership is no longer pinned by the leader.
+      // Wait until the wrapper shell has actually exited and been reaped (ESRCH)
+      // while its background worker remains alive in the supervised process group.
       expect(
         await waitFor(() => {
           try {
@@ -281,15 +274,12 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
       await new Promise((r) => setTimeout(r, 25));
       expect(pidAlive(childPid)).toBe(true);
 
-      // Wrapper leader exited while worker survived: close() must refuse to signal an unverified PGID.
-      // (Successful post-exit retry once kill(-pid, 0) returns ESRCH is covered deterministically in
-      // the injected-probe suite below so it does not depend on container PID 1 reaping orphans.)
-      await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-      expect(pidAlive(childPid)).toBe(true);
+      // POSIX supervisor keeps the process group owned after wrapper exit, so close() terminates the worker cleanly.
+      await expect(handle.close()).resolves.toBeUndefined();
+      expect(pidAlive(childPid)).toBe(false);
 
-      // Retrying while the worker is still alive continues to fail closed without signaling the PGID.
-      await expect(handle.close()).rejects.toBeInstanceOf(TunnelTerminationError);
-      expect(pidAlive(childPid)).toBe(true);
+      // Subsequent idempotent close() resolves without touching a retired PGID.
+      await expect(handle.close()).resolves.toBeUndefined();
     } finally {
       if (childPid && pidAlive(childPid)) {
         try {
@@ -301,6 +291,77 @@ describe("CommandTunnelAdapter process-group cleanup (synthetic)", () => {
       }
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  posixTest("close() escalates SIGTERM to SIGKILL for a SIGTERM-ignoring worker after wrapper exits (before or during teardown)", async () => {
+    const runStubbornWorkerCase = async (
+      commandTemplate: (wrapperPidFile: string, childPidFile: string) => string,
+      waitWrapperExitBeforeClose: boolean,
+      streamId: string,
+    ) => {
+      const dir = mkdtempSync(join(tmpdir(), "peekfeed-pg-stubborn-"));
+      const wrapperPidFile = join(dir, "wrapper.pid");
+      const childPidFile = join(dir, "child.pid");
+      let childPid = 0;
+      try {
+        const adapter = new CommandTunnelAdapter({
+          commandTemplate: commandTemplate(wrapperPidFile, childPidFile),
+          startupTimeoutMs: 5000,
+          termGraceMs: 120,
+          killWaitMs: 1000,
+        });
+        const handle = await adapter.start({ localPort: 4173, streamId });
+        expect(handle.publicUrl).toBe("https://synthetic-stubborn.example.test");
+
+        const wrapperPid = readPid(wrapperPidFile);
+        childPid = readPid(childPidFile);
+        if (waitWrapperExitBeforeClose) {
+          expect(
+            await waitFor(() => {
+              try {
+                process.kill(wrapperPid, 0);
+                return false;
+              } catch (err) {
+                return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+              }
+            }, 3000),
+          ).toBe(true);
+        }
+        expect(pidAlive(childPid)).toBe(true);
+
+        // Even though the wrapper exits and the worker ignores SIGTERM, the POSIX supervisor stays
+        // alive in the PGID so close() safely escalates SIGTERM -> SIGKILL without PGID reuse risk.
+        await expect(handle.close()).resolves.toBeUndefined();
+        expect(pidAlive(wrapperPid)).toBe(false);
+        expect(pidAlive(childPid)).toBe(false);
+      } finally {
+        if (childPid && pidAlive(childPid)) {
+          try {
+            process.kill(childPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+          await waitFor(() => !pidAlive(childPid), 3000);
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    // Case A: wrapper exits immediately before close() while worker ignores SIGTERM.
+    await runStubbornWorkerCase(
+      (wrapperPidFile, childPidFile) =>
+        `(trap '' TERM; exec sleep 30) & echo $! > '${childPidFile}'; echo $$ > '${wrapperPidFile}'; echo https://synthetic-stubborn.example.test`,
+      true,
+      "s-pg-stubborn-preexit",
+    );
+
+    // Case B: wrapper exits upon SIGTERM while worker ignores SIGTERM and survives termGraceMs.
+    await runStubbornWorkerCase(
+      (wrapperPidFile, childPidFile) =>
+        `trap 'exit 0' TERM; (trap '' TERM; exec sleep 30) & echo $! > '${childPidFile}'; echo $$ > '${wrapperPidFile}'; echo https://synthetic-stubborn.example.test; wait`,
+      false,
+      "s-pg-stubborn-sigterm-exit",
+    );
   });
 
   posixTest("concurrent close() calls share one teardown promise and none resolves early", async () => {
@@ -855,8 +916,9 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
           spawnImpl: ((_exe: string, _args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
             realToken = opts.env?.PEEKFEED_JOB_TOKEN ?? "";
             setTimeout(() => {
-              // Emit URL on stderr WITHOUT any trailing newline and keep running!
-              rawStderr.write("Forwarding https://unterminated-stderr.example.test");
+              // Emit a delimited URL on stderr WITHOUT any trailing newline and keep running!
+              // The Windows stderr framer must forward the unterminated line immediately (no \n wait).
+              rawStderr.write("Forwarding https://unterminated-stderr.example.test (ready)");
             }, 10);
             return proc;
           }) as unknown as typeof spawn,
@@ -1248,11 +1310,12 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
     }
   });
 
-  test("Windows stderr URL detection coalesces split hostnames, split paths, and still resolves unterminated URLs promptly", async () => {
+  test("CommandTunnelAdapter URL scanner waits for explicit delimiter or EOF across delayed chunks and handles large writes", async () => {
     const runChunkedUrlCase = async (
-      chunks: Array<{ delayMs: number; text: string }>,
+      chunks: Array<{ delayMs: number; text?: string; target?: "stdout" | "stderr"; end?: boolean }>,
       expectedUrl: string,
       streamId: string,
+      extraOptions?: { urlPattern?: RegExp; startupTimeoutMs?: number },
     ) => {
       let realToken = "";
       const stdin = new PassThrough();
@@ -1279,7 +1342,8 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
 
       const adapter = new CommandTunnelAdapter({
         commandTemplate: "synthetic-chunked-tunnel --port {port}",
-        startupTimeoutMs: 1_000,
+        startupTimeoutMs: extraOptions?.startupTimeoutMs ?? 1_500,
+        urlPattern: extraOptions?.urlPattern,
         isWindows: true,
         windowsJobSpawnImpl: (command) =>
           spawnWindowsJobCommand(command, {
@@ -1289,7 +1353,13 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
               realToken = opts.env?.PEEKFEED_JOB_TOKEN ?? "";
               for (const entry of chunks) {
                 setTimeout(() => {
-                  rawStderr.write(entry.text);
+                  const stream = entry.target === "stdout" ? stdout : rawStderr;
+                  if (entry.text !== undefined) {
+                    stream.write(entry.text);
+                  }
+                  if (entry.end) {
+                    stream.end();
+                  }
                 }, entry.delayMs);
               }
               return proc;
@@ -1302,14 +1372,15 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
       await expect(handle.close()).resolves.toBeUndefined();
     };
 
-    // 1. Split inside a valid-looking hostname (.co + m/path\n) must resolve the FULL URL.
+    // 1. Finding 1 regression: delayed split inside a valid-looking hostname (.co + 180ms + m/demo\n)
+    // must NOT prematurely commit https://relay.example.co on silence; it must resolve https://relay.example.com/demo.
     await runChunkedUrlCase(
       [
         { delayMs: 5, text: "Tunnel ready: https://relay.example.co" },
-        { delayMs: 20, text: "m/path\n" },
+        { delayMs: 185, text: "m/demo\n" },
       ],
-      "https://relay.example.com/path",
-      "win-split-hostname",
+      "https://relay.example.com/demo",
+      "win-delayed-split-hostname",
     );
 
     // 2. Split inside a path (/tok + en-123\n) must resolve the FULL URL.
@@ -1332,14 +1403,57 @@ describe("terminate() & CommandTunnelAdapter Windows Job Object teardown (zero n
       "win-split-dot-tld",
     );
 
-    // 4. Unterminated URL with NO trailing newline while process stays open resolves promptly via settle timer.
-    const startedAt = Date.now();
+    // 4. Explicit closing punctuation delimiter `)` / `]` without trailing newline resolves immediately.
     await runChunkedUrlCase(
-      [{ delayMs: 5, text: "Tunnel ready: https://unterminated-settle.example.test/live" }],
-      "https://unterminated-settle.example.test/live",
-      "win-unterminated-settle",
+      [{ delayMs: 5, text: "Tunnel ready: (https://delimited.example.test/demo)" }],
+      "https://delimited.example.test/demo",
+      "win-delimited-paren",
     );
-    expect(Date.now() - startedAt).toBeLessThan(500);
+
+    // 5. Unterminated URL with NO trailing delimiter resolves cleanly on stream EOF/close.
+    await runChunkedUrlCase(
+      [
+        {
+          delayMs: 5,
+          target: "stdout",
+          text: "Tunnel ready: https://unterminated-eof.example.test/live",
+          end: true,
+        },
+      ],
+      "https://unterminated-eof.example.test/live",
+      "win-unterminated-eof",
+    );
+
+    // 6. Configured complete urlPattern resolves without requiring a trailing delimiter or EOF.
+    await runChunkedUrlCase(
+      [{ delayMs: 5, text: "Tunnel ready: https://fixed-pattern.example.test/ready" }],
+      "https://fixed-pattern.example.test/ready",
+      "win-configured-pattern",
+      { urlPattern: /https:\/\/[a-z0-9-]+\.example\.test\/ready/i },
+    );
+
+    // 7. Finding 2 regression: complete delimited URL at the start of a large (>4000 char) write
+    // must be matched before trimming the retained tail buffer.
+    await runChunkedUrlCase(
+      [
+        {
+          delayMs: 5,
+          text: `https://relay.example.com/large-chunk ${"x".repeat(4250)}`,
+        },
+      ],
+      "https://relay.example.com/large-chunk",
+      "win-large-single-chunk",
+    );
+
+    // 8. Split URL across chunk boundary followed by space and >4000 padding chars in chunk 2.
+    await runChunkedUrlCase(
+      [
+        { delayMs: 5, text: "Forwarding https://relay.example.co" },
+        { delayMs: 20, text: `m/boundary-large ${"y".repeat(4250)}` },
+      ],
+      "https://relay.example.com/boundary-large",
+      "win-boundary-large-chunk",
+    );
   });
 });
 

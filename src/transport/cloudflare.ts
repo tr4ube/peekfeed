@@ -298,7 +298,6 @@ function buildRawAbsolutePathCandidate(
   dir: string,
   binName: string,
   platform: NodeJS.Platform,
-  cwd: string = process.cwd(),
 ): string | undefined {
   if (!dir) {
     return undefined;
@@ -307,38 +306,23 @@ function buildRawAbsolutePathCandidate(
     if (/^[a-zA-Z]:[\\/]/.test(dir) || /^\\\\[^\\/]+\\[^\\/]/.test(dir)) {
       return dir.endsWith("\\") || dir.endsWith("/") ? `${dir}${binName}` : `${dir}\\${binName}`;
     }
-    if (dir.startsWith("\\") || dir.startsWith("/")) {
-      const driveMatch = cwd.match(/^([a-zA-Z]:)/);
-      if (driveMatch) {
-        const joined = `${driveMatch[1]}${dir}`;
-        return joined.endsWith("\\") || joined.endsWith("/")
-          ? `${joined}${binName}`
-          : `${joined}\\${binName}`;
-      }
-      // Synthetic `platformOverride: "win32"` on a POSIX host uses POSIX absolute paths.
-      if (dir.startsWith("/") && !dir.startsWith("//")) {
-        return dir.endsWith("/") ? `${dir}${binName}` : `${dir}/${binName}`;
-      }
-      return undefined;
+    // Synthetic `platformOverride: "win32"` tests on a POSIX host use POSIX absolute paths.
+    // On real Windows hosts, rooted drive-relative paths (`\foo`, `/foo`) depend on cwd's drive
+    // and are skipped just like other relative PATH entries.
+    if (process.platform !== "win32" && dir.startsWith("/") && !dir.startsWith("//")) {
+      return dir.endsWith("/") ? `${dir}${binName}` : `${dir}/${binName}`;
     }
-    if (/^[a-zA-Z]:/.test(dir)) {
-      // Drive-relative paths like `C:foo` are ambiguous.
-      return undefined;
-    }
-    const baseSep = cwd.startsWith("/") ? "/" : "\\";
-    const base = cwd.endsWith("\\") || cwd.endsWith("/") ? cwd : `${cwd}${baseSep}`;
-    const joined = `${base}${dir}`;
-    return joined.endsWith("\\") || joined.endsWith("/")
-      ? `${joined}${binName}`
-      : `${joined}${baseSep}${binName}`;
+    // Skip relative, drive-relative (`C:foo`, `\foo`), and ambiguous Windows PATH entries so
+    // automatic binary discovery never resolves untrusted executables relative to process.cwd().
+    return undefined;
   }
 
-  if (dir.startsWith("/")) {
+  if (dir.startsWith("/") && !dir.startsWith("//")) {
     return dir.endsWith("/") ? `${dir}${binName}` : `${dir}/${binName}`;
   }
-  const base = cwd.endsWith("/") ? cwd : `${cwd}/`;
-  const joined = `${base}${dir}`;
-  return joined.endsWith("/") ? `${joined}${binName}` : `${joined}/${binName}`;
+  // Skip relative POSIX PATH entries (e.g. `.`, `./node_modules/.bin`, `node_modules/.bin`)
+  // during automatic discovery; reserve workspace-relative selection for explicit `--tunnel-bin`.
+  return undefined;
 }
 
 interface WalkPathResult {

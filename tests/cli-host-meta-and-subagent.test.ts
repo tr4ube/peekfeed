@@ -6903,7 +6903,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }
   });
 
-  test("resolveCloudflaredBinary resolves relative/dot PATH entries to absolute paths and rejects symlink chains traversing a rejected workspace symlink", () => {
+  test("resolveCloudflaredBinary skips relative/dot PATH entries and rejects symlink chains traversing a rejected workspace symlink", () => {
     if (process.platform === "win32") {
       return;
     }
@@ -6928,28 +6928,26 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       const wsBin = resolve(wsBinDir, binName);
       symlinkSync(goodBin, wsBin);
 
-      // 1. Accepted "." PATH entry MUST return an absolute path (never bare "cloudflared"),
-      //    even when the rejected workspace bin dir appears earlier on PATH.
+      // 1. Relative and "." PATH entries MUST be skipped during automatic discovery so cwd-anchored
+      //    entries can never execute an untrusted workspace binary.
       process.chdir(goodBinDir);
       process.env.PATH = `${wsBinDir}:.`;
-      const resolvedFromDot = resolveCloudflaredBinary({ workspaceDir: wsSym });
-      expect(resolvedFromDot).toBe(goodBin);
-      expect(resolvedFromDot).toBeDefined();
-      expect(isAbsolute(resolvedFromDot!)).toBe(true);
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSym })).toBeUndefined();
 
-      // Relative "./good-bin" from parent dir also resolves to an absolute path.
+      // Relative "./good-bin" from parent dir is also skipped during automatic discovery.
       process.chdir(dir);
       process.env.PATH = `${wsBinDir}:./good-bin`;
-      const resolvedFromRelative = resolveCloudflaredBinary({ workspaceDir: wsSym });
-      expect(resolvedFromRelative).toBe(goodBin);
-      expect(isAbsolute(resolvedFromRelative!)).toBe(true);
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSym })).toBeUndefined();
 
-      // When cwd IS the rejected workspace bin dir, "." on PATH must be skipped.
+      // When cwd IS the rejected workspace bin dir, "." on PATH is skipped and falls through to
+      // an independent absolute PATH entry.
       process.chdir(wsBinDir);
       process.env.PATH = ".";
       expect(resolveCloudflaredBinary({ workspaceDir: wsSym })).toBeUndefined();
       process.env.PATH = `.:${goodBinDir}`;
-      expect(resolveCloudflaredBinary({ workspaceDir: wsSym })).toBe(goodBin);
+      const resolvedAfterDot = resolveCloudflaredBinary({ workspaceDir: wsSym });
+      expect(resolvedAfterDot).toBe(goodBin);
+      expect(isAbsolute(resolvedAfterDot!)).toBe(true);
       process.chdir(savedCwd);
 
       // 2. PATH symlink chaining through the rejected workspace symlink (`pathBin -> wsBin -> goodBin`
@@ -9449,12 +9447,12 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       });
       expect(ensuredAbs).toBe(binB);
 
-      // 2. Relative PATH entry `a/link/..` from parent dir must ALSO select `/b/cloudflared`.
+      // 2. Relative PATH entry `a/link/..` from parent dir MUST be ignored during automatic discovery
+      //    so relative PATH entries never anchor lookups to an untrusted working directory.
       process.chdir(dir);
       process.env.PATH = "a/link/..";
       const resolvedRel = resolveCloudflaredBinary({ workspaceDir: emptyWs });
-      expect(resolvedRel).toBe(binB);
-      expect(resolvedRel).not.toBe(binA);
+      expect(resolvedRel).toBeUndefined();
       process.chdir(savedCwd);
 
       // 3. When `/a/link -> <ws>/.peekfeed/bin/subdir` (rejected world-writable workspace binary),
@@ -9479,6 +9477,124 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       expect(resolveCloudflaredBinary({ workspaceDir: unsafeWs })).toBeUndefined();
       process.env.PATH = `${decoyDir}/link/..:${dirA}/link/..`;
       expect(resolveCloudflaredBinary({ workspaceDir: unsafeWs })).toBe(binB);
+    } finally {
+      process.chdir(savedCwd);
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra PR #21 Finding 4: automatic tunnel discovery ignores relative/empty PATH entries in cwd while explicit --tunnel-bin still works", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const dir = makeTempDir("cloudflared-relative-path-ignore");
+    const savedPath = process.env.PATH;
+    const savedCwd = process.cwd();
+    try {
+      const trustedRoot = resolve(dir, "trusted-install-root");
+      const untrustedCwd = resolve(dir, "untrusted-workspace");
+      const relNodeBin = resolve(untrustedCwd, "node_modules", ".bin");
+      const absGoodBinDir = resolve(dir, "abs-system-bin");
+      mkdirSync(trustedRoot, { recursive: true, mode: 0o700 });
+      mkdirSync(relNodeBin, { recursive: true, mode: 0o755 });
+      mkdirSync(absGoodBinDir, { recursive: true, mode: 0o755 });
+
+      const markerFile = resolve(dir, "untrusted-executed.marker");
+      const fakeRelBin = resolve(relNodeBin, "cloudflared");
+      const fakeDotBin = resolve(untrustedCwd, "cloudflared");
+      const absGoodBin = resolve(absGoodBinDir, "cloudflared");
+
+      const fakeScript = [
+        "#!/bin/sh",
+        `echo executed >> ${JSON.stringify(markerFile)}`,
+        "echo 'INF | https://explicit-rel-bin.trycloudflare.com |' >&2",
+        "exec sleep 30",
+      ].join("\n");
+      writeFileSync(fakeRelBin, `${fakeScript}\n`, { mode: 0o755 });
+      chmodSync(fakeRelBin, 0o755);
+      writeFileSync(fakeDotBin, `${fakeScript}\n`, { mode: 0o755 });
+      chmodSync(fakeDotBin, 0o755);
+      writeFileSync(absGoodBin, "#!/bin/sh\necho good\n", { mode: 0o755 });
+      chmodSync(absGoodBin, 0o755);
+
+      process.chdir(untrustedCwd);
+
+      // 1. Relative and empty PATH entries (node_modules/.bin, ., ./node_modules/.bin, "") must all be ignored.
+      process.env.PATH = "node_modules/.bin:.:./node_modules/.bin:";
+      expect(resolveCloudflaredBinary({ workspaceDir: trustedRoot })).toBeUndefined();
+
+      // 2. When a legitimate absolute PATH directory follows relative entries, automatic discovery skips
+      //    the relative entries and selects only the absolute binary.
+      process.env.PATH = `node_modules/.bin:.:${absGoodBinDir}`;
+      expect(resolveCloudflaredBinary({ workspaceDir: trustedRoot })).toBe(absGoodBin);
+
+      // 3. Synthetic Windows relative / drive-relative PATH entries are also skipped.
+      process.env.PATH = "node_modules\\.bin;.;.\\node_modules\\.bin;C:relative;\\drive-relative";
+      expect(
+        resolveCloudflaredBinary({ workspaceDir: trustedRoot, platformOverride: "win32" }),
+      ).toBeUndefined();
+
+      // 4. End-to-end CLI runShare from untrusted cwd with relative PATH entries and NO --tunnel-bin:
+      //    must fail with "cloudflared not found" and MUST NOT execute the workspace fake binary.
+      process.env.PATH = "node_modules/.bin:.:./node_modules/.bin";
+      await expect(
+        runShare(
+          {
+            demo: true,
+            workspace: untrustedCwd,
+            tunnel: "cloudflare",
+            json: true,
+          },
+          { tunnelWorkspaceDir: trustedRoot },
+        ),
+      ).rejects.toThrow(/cloudflared not found/i);
+      expect(existsSync(markerFile)).toBe(false);
+
+      // 5. Explicit --tunnel-bin pointing to the workspace-relative binary MUST still work intentionally.
+      const explicitShareScript = `
+        import { runShare } from ${JSON.stringify(CLI_PATH)};
+        await runShare(
+          {
+            demo: true,
+            workspace: ${JSON.stringify(untrustedCwd)},
+            tunnel: "cloudflare",
+            "tunnel-bin": "./node_modules/.bin/cloudflared",
+            json: true,
+          },
+          { tunnelWorkspaceDir: ${JSON.stringify(trustedRoot)} },
+        );
+      `;
+      const explicitProc = Bun.spawn([process.execPath, "-e", explicitShareScript], {
+        cwd: untrustedCwd,
+        env: {
+          ...process.env,
+          PATH: "node_modules/.bin:.:/usr/bin:/bin",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        const deadline = Date.now() + 5000;
+        let sawMarker = false;
+        while (Date.now() < deadline) {
+          if (existsSync(markerFile)) {
+            sawMarker = true;
+            break;
+          }
+          await Bun.sleep(25);
+        }
+        expect(sawMarker).toBe(true);
+        explicitProc.kill("SIGTERM");
+        expect(await explicitProc.exited).toBe(0);
+      } finally {
+        explicitProc.kill("SIGKILL");
+        await explicitProc.exited;
+      }
     } finally {
       process.chdir(savedCwd);
       if (savedPath === undefined) {

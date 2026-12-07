@@ -10,7 +10,7 @@ import {
 
 export { TunnelTerminationError };
 
-const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>]*)?/i;
+const GENERIC_HTTPS_URL_RE = /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s"'<>)\]]*)?/i;
 
 export interface WindowsJobTerminationResult {
   terminated: boolean;
@@ -75,6 +75,148 @@ const POLL_MS = 25;
 const WINDOWS_JOB_CMD_ENV_VAR = "PEEKFEED_TUNNEL_COMMAND";
 const WINDOWS_JOB_CMD_EXE_ENV_VAR = "PEEKFEED_TUNNEL_CMD_EXE";
 const WINDOWS_JOB_TOKEN_ENV_VAR = "PEEKFEED_JOB_TOKEN";
+const POSIX_SUPERVISOR_CMD_ENV_VAR = "PEEKFEED_POSIX_TUNNEL_COMMAND";
+
+const POSIX_SUPERVISOR_SCRIPT = [
+  "const { spawn, spawnSync } = require('node:child_process');",
+  "const fs = require('node:fs');",
+  `const cmd = process.env.${POSIX_SUPERVISOR_CMD_ENV_VAR} ?? '';`,
+  `delete process.env.${POSIX_SUPERVISOR_CMD_ENV_VAR};`,
+  "const pgid = process.pid;",
+  "const shellPath = process.platform === 'android' ? '/system/bin/sh' : '/bin/sh';",
+  "const psPath = fs.existsSync('/bin/ps') ? '/bin/ps' : 'ps';",
+  "let shuttingDown = false;",
+  "let parentGone = false;",
+  "let childExited = false;",
+  "let childExitCode = 0;",
+  "let pollTimer = null;",
+  "let pollIntervalMs = 0;",
+  "function hasOtherGroupMembers() {",
+  "  try {",
+  "    if (fs.existsSync('/proc/self/stat')) {",
+  "      for (const entry of fs.readdirSync('/proc')) {",
+  "        if (!/^\\d+$/.test(entry)) continue;",
+  "        const pid = Number(entry);",
+  "        if (pid === pgid) continue;",
+  "        try {",
+  "          const stat = fs.readFileSync('/proc/' + entry + '/stat', 'utf8');",
+  "          const rp = stat.lastIndexOf(')');",
+  "          if (rp < 0) continue;",
+  "          const fields = stat.slice(rp + 2).split(' ');",
+  "          if (Number(fields[2]) === pgid && fields[0] !== 'X') return true;",
+  "        } catch {}",
+  "      }",
+  "      return false;",
+  "    }",
+  "  } catch {}",
+  "  try {",
+  "    const res = spawnSync(psPath, ['-o', 'pid=,pgid=,stat=', '-ax'], {",
+  "      encoding: 'utf8',",
+  "      stdio: ['ignore', 'pipe', 'ignore'],",
+  "    });",
+  "    if (res.error || res.status !== 0 || typeof res.stdout !== 'string') return true;",
+  "    const psPid = res.pid;",
+  "    for (const rawLine of res.stdout.split(/\\r?\\n/)) {",
+  "      const line = rawLine.trim();",
+  "      if (!line) continue;",
+  "      const parts = line.split(/\\s+/);",
+  "      if (parts.length < 3) continue;",
+  "      const pid = Number(parts[0]);",
+  "      const pgrp = Number(parts[1]);",
+  "      if (pgrp === pgid && pid !== pgid && pid !== psPid) return true;",
+  "    }",
+  "    return false;",
+  "  } catch {",
+  "    return true;",
+  "  }",
+  "}",
+  "function schedulePoll() {",
+  "  const desired = shuttingDown ? 20 : 100;",
+  "  if (pollTimer && pollIntervalMs === desired) return;",
+  "  if (pollTimer) clearInterval(pollTimer);",
+  "  pollIntervalMs = desired;",
+  "  pollTimer = setInterval(checkDone, desired);",
+  "}",
+  "function checkDone() {",
+  "  if (!childExited) return;",
+  "  if (!hasOtherGroupMembers()) {",
+  "    if (pollTimer) clearInterval(pollTimer);",
+  "    process.exit(shuttingDown ? 0 : childExitCode);",
+  "  }",
+  "  schedulePoll();",
+  "}",
+  "// Catch SIGTERM (not SIG_IGN, so exec resets SIGTERM to SIG_DFL in the tunnel shell and workers).",
+  "// Keeping the supervisor alive while any descendant survives preserves PGID ownership so the",
+  "// parent can safely escalate SIGTERM -> SIGKILL against -pgid without PID/PGID recycling risk.",
+  "process.on('SIGTERM', () => {",
+  "  shuttingDown = true;",
+  "  checkDone();",
+  "});",
+  "function onParentGone() {",
+  "  if (parentGone) return;",
+  "  parentGone = true;",
+  "  shuttingDown = true;",
+  "  try { process.kill(-pgid, 'SIGTERM'); } catch {}",
+  "  setTimeout(() => {",
+  "    if (!childExited || hasOtherGroupMembers()) {",
+  "      try { process.kill(-pgid, 'SIGKILL'); } catch {}",
+  "    }",
+  "    process.exit(1);",
+  "  }, 1500).unref();",
+  "  checkDone();",
+  "}",
+  "process.stdin.resume();",
+  "process.stdin.on('end', onParentGone);",
+  "process.stdin.on('close', onParentGone);",
+  "if (shuttingDown || parentGone) process.exit(0);",
+  "const childProc = spawn(shellPath, ['-c', cmd], { stdio: ['ignore', 'inherit', 'inherit'] });",
+  "childProc.once('error', () => {",
+  "  childExited = true;",
+  "  childExitCode = 127;",
+  "  checkDone();",
+  "});",
+  "childProc.once('exit', (code, signal) => {",
+  "  childExited = true;",
+  "  childExitCode = code !== null ? code : (signal ? 128 : 0);",
+  "  checkDone();",
+  "});",
+  "if (shuttingDown || parentGone) {",
+  "  try { process.kill(-pgid, 'SIGTERM'); } catch {}",
+  "}",
+].join("\n");
+
+/**
+ * Spawns a POSIX tunnel shell command under a lightweight detached process-group supervisor.
+ * Because the supervisor remains alive as the process-group leader (`pid === pgid`) until both
+ * the wrapper shell and every descendant in the process group have exited, the OS cannot recycle
+ * the PGID while a background worker survives, allowing `close()` to safely escalate
+ * `SIGTERM` -> `SIGKILL` against `-pgid`.
+ */
+export function spawnPosixSupervisedCommand(
+  command: string,
+  options: { spawnImpl?: typeof spawn; env?: NodeJS.ProcessEnv } = {},
+): ChildProcess {
+  if (command.includes("\0")) {
+    throw new Error("Tunnel command must not contain NUL bytes");
+  }
+  const spawnFn = options.spawnImpl ?? spawn;
+  const env = options.env ?? process.env;
+  const supervisor = spawnFn(process.execPath, ["-e", POSIX_SUPERVISOR_SCRIPT], {
+    detached: true,
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...env,
+      [POSIX_SUPERVISOR_CMD_ENV_VAR]: command,
+    },
+  });
+  if (supervisor.stdin && typeof supervisor.stdin.on === "function") {
+    supervisor.stdin.on("error", () => {
+      // Ignore EPIPE when supervisor exits before stdin is destroyed.
+    });
+  }
+  return supervisor;
+}
 
 const WINDOWS_JOB_SUPERVISOR_PS_SCRIPT = [
   "$ErrorActionPreference = 'Stop';",
@@ -1000,9 +1142,13 @@ export async function terminate(
       child.off("exit", onExit);
       child.off("close", onClose);
     }
-    // Preserve the Windows Job Object supervisor's control pipe while teardown is still pending
-    // so subsequent retry attempts can signal the same retained Job Object handle.
-    if (!isWindows || !opts.windowsJob || isGroupRetired() || windowsConfirmedTrees.has(child)) {
+    // Preserve the supervisor control/liveness pipe while teardown is still pending
+    // so subsequent retry attempts can signal the same owned Job Object or process group.
+    const keepControlPipeForRetry =
+      !isGroupRetired() &&
+      ((isWindows && Boolean(opts.windowsJob) && !windowsConfirmedTrees.has(child)) ||
+        (!isWindows && canSignalPid && !hasChildExited()));
+    if (!keepControlPipeForRetry) {
       destroyStdio(child, opts.extraStreams);
     }
   }
@@ -1086,6 +1232,10 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       if (childStderr && childStderr !== child.stderr) {
         extraStreams.push(childStderr);
       }
+    } else if (!isWindows && !this.options.spawnImpl) {
+      child = spawnPosixSupervisedCommand(command);
+      childStdout = child.stdout;
+      childStderr = child.stderr;
     } else {
       child = spawnFn(command, {
         shell: true,
@@ -1150,7 +1300,8 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       urlPattern.global || urlPattern.sticky
         ? new RegExp(urlPattern.source, urlPattern.flags.replace(/[gy]/g, ""))
         : urlPattern;
-    const urlSettleMs = Math.min(50, Math.max(10, Math.floor(timeoutMs / 4)));
+    const isCustomUrlPattern = this.options.urlPattern !== undefined;
+    const URL_SCAN_TAIL_CHARS = 4000;
     const URL_TERMINATOR_RE = /[\s"'<>)\]]/;
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
@@ -1167,52 +1318,40 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
       const createStreamScanner = (): StreamScanner => {
         const decoder = new StringDecoder("utf8");
-        let streamBuf = "";
-        let settleTimer: ReturnType<typeof setTimeout> | undefined;
-        let pendingUrl: string | undefined;
+        let streamTail = "";
 
-        const clearSettleTimer = () => {
-          if (settleTimer !== undefined) {
-            clearTimeout(settleTimer);
-            settleTimer = undefined;
-          }
-        };
-
-        const inspectBuffer = (streamEnded: boolean) => {
-          if (settled) return;
-          clearSettleTimer();
-          const m = streamBuf.match(matchPattern);
+        const inspectWindow = (scanWindow: string, streamEnded: boolean): boolean => {
+          if (settled) return true;
+          const m = scanWindow.match(matchPattern);
           if (!m?.[0] || m.index === undefined) {
-            pendingUrl = undefined;
-            return;
+            return false;
           }
           const matchedUrl = m[0].replace(/\/+$/, "");
           const matchEnd = m.index + m[0].length;
-          const trailing = streamBuf.slice(matchEnd);
-          if (streamEnded || (trailing.length > 0 && URL_TERMINATOR_RE.test(trailing))) {
-            pendingUrl = undefined;
+          const trailing = scanWindow.slice(matchEnd);
+          const hasExplicitDelimiter = trailing.length > 0 && URL_TERMINATOR_RE.test(trailing);
+          if (isCustomUrlPattern || streamEnded || hasExplicitDelimiter) {
             finish(null, matchedUrl);
-            return;
+            return true;
           }
-          pendingUrl = matchedUrl;
-          settleTimer = setTimeout(() => {
-            settleTimer = undefined;
-            if (!settled && pendingUrl) {
-              const resolved = pendingUrl;
-              pendingUrl = undefined;
-              finish(null, resolved);
-            }
-          }, urlSettleMs);
+          return false;
         };
 
         const appendText = (text: string, streamEnded: boolean) => {
           if (settled) return;
           if (text.length === 0 && !streamEnded) return;
           if (text.length > 0) {
-            logs = (logs + text).slice(-4000);
-            streamBuf = (streamBuf + text).slice(-4000);
+            logs = (logs + text).slice(-URL_SCAN_TAIL_CHARS);
           }
-          inspectBuffer(streamEnded);
+          // Scan the full incoming chunk concatenated with the retained boundary suffix
+          // BEFORE trimming the retained tail buffer for the next chunk, so a complete URL
+          // at the start of a large write is never discarded.
+          const scanWindow = text.length > 0 ? streamTail + text : streamTail;
+          if (inspectWindow(scanWindow, streamEnded)) {
+            streamTail = "";
+            return;
+          }
+          streamTail = scanWindow.slice(-URL_SCAN_TAIL_CHARS);
         };
 
         const scanner: StreamScanner = {
@@ -1225,8 +1364,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             appendText(tail, true);
           },
           clear() {
-            clearSettleTimer();
-            pendingUrl = undefined;
+            streamTail = "";
           },
         };
         scanners.push(scanner);
