@@ -2056,14 +2056,139 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         leaks: ["dummy", "secret", "words"],
       },
       {
+        input: "&a !<tag:example.org,2020:k> password: dummy secret words\nnext: ok",
+        expected: "&a !<tag:example.org,2020:k> password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "!<tag:example.org,2020:k> &a password: dummy secret words\nnext: ok",
+        expected: "!<tag:example.org,2020:k> &a password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "!<tag:example.org,2020:k>&a password: dummy secret words\nnext: ok",
+        expected: "!<tag:example.org,2020:k>&a password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "&a !!str password: dummy secret words\nnext: ok",
+        expected: "&a !!str password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "!!str &a password: dummy secret words\nnext: ok",
+        expected: "!!str &a password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "&a ! password: dummy secret words\nnext: ok",
+        expected: "&a ! password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "! &a password: dummy secret words\nnext: ok",
+        expected: "! &a password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "&a password: dummy secret words\nnext: ok",
+        expected: "&a password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "!!str password: dummy secret words\nnext: ok",
+        expected: "!!str password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "! password: dummy secret words\nnext: ok",
+        expected: "! password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "  &a !<tag:example.org,2020:k> password: dummy secret words\n    continued line\n  next: ok",
+        expected: "  &a !<tag:example.org,2020:k> password: [REDACTED:SECRET]\n  next: ok",
+        leaks: ["dummy", "secret", "words", "continued", "line"],
+      },
+      {
+        input: "  !<tag:example.org,2020:k> &a password: dummy secret words\n    continued line\n  next: ok",
+        expected: "  !<tag:example.org,2020:k> &a password: [REDACTED:SECRET]\n  next: ok",
+        leaks: ["dummy", "secret", "words", "continued", "line"],
+      },
+      {
+        input: "items:\n  - &a !<tag:example.org,2020:k> password: dummy secret words\n      seq continued\n    other: ok",
+        expected: "items:\n  - &a !<tag:example.org,2020:k> password: [REDACTED:SECRET]\n    other: ok",
+        leaks: ["dummy", "secret", "words", "seq continued"],
+      },
+      {
+        input: "items:\n  - !<tag:example.org,2020:k> &a password: dummy secret words\n      seq continued\n    other: ok",
+        expected: "items:\n  - !<tag:example.org,2020:k> &a password: [REDACTED:SECRET]\n    other: ok",
+        leaks: ["dummy", "secret", "words", "seq continued"],
+      },
+      {
+        input: "{&a !<tag:example.org,2020:k> password: dummy secret words}",
+        expected: "{&a !<tag:example.org,2020:k> password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{!<tag:example.org,2020:k> &a password: dummy secret words}",
+        expected: "{!<tag:example.org,2020:k> &a password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
         input: "!<tag:example.org,2020:k> password: |-\n  dummy secret words\nnext: ok",
         expected: "!<tag:example.org,2020:k> password: |-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "&a !<tag:example.org,2020:k> password: |-\n  dummy secret words\nnext: ok",
+        expected: "&a !<tag:example.org,2020:k> password: |-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "!<tag:example.org,2020:k> &a password: |-\n  dummy secret words\nnext: ok",
+        expected: "!<tag:example.org,2020:k> &a password: |-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "&a !!str password: |-\n  dummy secret words\nnext: ok",
+        expected: "&a !!str password: |-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "!!str &a password: |-\n  dummy secret words\nnext: ok",
+        expected: "!!str &a password: |-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "&a ! password: |-\n  dummy secret words\nnext: ok",
+        expected: "&a ! password: |-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "! &a password: |-\n  dummy secret words\nnext: ok",
+        expected: "! &a password: |-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "&a !<tag:example.org,2020:k> password:\n  |-\n    dummy secret words\nnext: ok",
+        expected: "&a !<tag:example.org,2020:k> password:\n  |-\n    [REDACTED:SECRET]\nnext: ok",
         leaks: ["dummy", "secret", "words"],
       },
       {
         input: "password: !<tag:example.org,2020:x>|-\n  dummy secret words\nnext: ok",
         expected: "password: !<tag:example.org,2020:x>|-\n  [REDACTED:SECRET]\nnext: ok",
         leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "&a hello password: dummy1 expires today",
+        expected: "&a hello password: [REDACTED:SECRET] expires today",
+        leaks: ["dummy1"],
+      },
+      {
+        input: "!<unclosed password: dummy1 expires today",
+        expected: "!<unclosed password: [REDACTED:SECRET] expires today",
+        leaks: ["dummy1"],
       },
       // Non-verbatim tags (`!=`, bare `!`), `<` in plain scalars, empty `!<>`, and unclosed `!<...`
       {
@@ -2340,6 +2465,120 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
     );
     expect(multiFlowPlain.count).toBe(2);
     expect(multiFlowPlain.categories).toEqual(["secret_field"]);
+
+    // Credential `=` query/param values inside YAML verbatim tag URIs remain redacted while the
+    // tag stays opaque to YAML delimiter/flow-depth/quote tracking for following entries
+    const verbatimUriCases: Array<{
+      input: string;
+      expected: string;
+      count: number;
+      leaks: string[];
+    }> = [
+      {
+        input: "!<https://example.org/x?password=dummysecret&ok=1>",
+        expected: "!<https://example.org/x?password=[REDACTED:SECRET]&ok=1>",
+        count: 1,
+        leaks: ["dummysecret"],
+      },
+      {
+        input: "!<https://example.org/a,b?password=dummysecret>",
+        expected: "!<https://example.org/a,b?password=[REDACTED:SECRET]>",
+        count: 1,
+        leaks: ["dummysecret"],
+      },
+      {
+        input: "!<https://example.org/x?password=dummysecret;ok=1>",
+        expected: "!<https://example.org/x?password=[REDACTED:SECRET];ok=1>",
+        count: 1,
+        leaks: ["dummysecret"],
+      },
+      {
+        input: "!<https://example.org/x?password=dummysecret#frag>",
+        expected: "!<https://example.org/x?password=[REDACTED:SECRET]#frag>",
+        count: 1,
+        leaks: ["dummysecret"],
+      },
+      {
+        input: "!<https://example.org/x?password=dummy1&api_key=dummy2&ok=1>",
+        expected: "!<https://example.org/x?password=[REDACTED:SECRET]&api_key=[REDACTED:SECRET]&ok=1>",
+        count: 2,
+        leaks: ["dummy1", "dummy2"],
+      },
+      {
+        input:
+          "{label: !<https://example.org/a,b?password=dummysecret> 'a } b', token: dummy secret words}",
+        expected:
+          "{label: !<https://example.org/a,b?password=[REDACTED:SECRET]> 'a } b', token: [REDACTED:SECRET]}",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input:
+          "{label: !<https://example.org/a,b?password=dummysecret&ok=1> 'a } b', token: dummy secret words}",
+        expected:
+          "{label: !<https://example.org/a,b?password=[REDACTED:SECRET]&ok=1> 'a } b', token: [REDACTED:SECRET]}",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input:
+          "{label: !<tag:example.org,2020:password:v1?api_key=dummysecret&ok=1> 'a } b', token: dummy secret words}",
+        expected:
+          "{label: !<tag:example.org,2020:password:v1?api_key=[REDACTED:SECRET]&ok=1> 'a } b', token: [REDACTED:SECRET]}",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input:
+          "!<https://example.org/x?password=dummysecret&ok=1> &a token: dummy secret words\nnext: ok",
+        expected:
+          "!<https://example.org/x?password=[REDACTED:SECRET]&ok=1> &a token: [REDACTED:SECRET]\nnext: ok",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input:
+          "&a !<https://example.org/x?password=dummysecret&ok=1> token: dummy secret words\nnext: ok",
+        expected:
+          "&a !<https://example.org/x?password=[REDACTED:SECRET]&ok=1> token: [REDACTED:SECRET]\nnext: ok",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input: "token: !<https://example.org/x?password=dummysecret&ok=1> dummy secret words\nnext: ok",
+        expected: "token: !<https://example.org/x?password=[REDACTED:SECRET]&ok=1> [REDACTED:SECRET]\nnext: ok",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "words"],
+      },
+      {
+        input: "token: !<https://example.org/x?password=dummysecret&ok=1>",
+        expected: "token: !<https://example.org/x?password=[REDACTED:SECRET]&ok=1>",
+        count: 1,
+        leaks: ["dummysecret"],
+      },
+      {
+        input:
+          "token: !<https://example.org/x?password=dummysecret&ok=1> |-\n  dummy secret body\nnext: ok",
+        expected:
+          "token: !<https://example.org/x?password=[REDACTED:SECRET]&ok=1> |-\n  [REDACTED:SECRET]\nnext: ok",
+        count: 2,
+        leaks: ["dummysecret", "dummy", "secret", "body"],
+      },
+    ];
+
+    for (const { input, expected, count, leaks } of verbatimUriCases) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(count);
+      expect(res.categories).toEqual(["secret_field"]);
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+      // Idempotent on second pass
+      const again = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
   });
 
   test("redacts untagged inline YAML block-mapping plain scalars and indented continuations while keeping sibling keys and prose safe", () => {
@@ -2568,6 +2807,16 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
           expect(text).not.toContain("dummy");
           expect(text).not.toContain("secret");
           expect(text).not.toContain("words");
+        },
+      },
+      {
+        name: "compact flow secret entries starting with unclosed YAML verbatim tags",
+        build: (n) => `{${Array.from({ length: n }, () => "password:!<a").join(",")}}`,
+        expectedCount: (n) => n,
+        verify: (text) => {
+          expect(text.startsWith("{password:[REDACTED:SECRET],")).toBe(true);
+          expect(text.endsWith(",password:[REDACTED:SECRET]}")).toBe(true);
+          expect(text).not.toContain("!<a");
         },
       },
       {

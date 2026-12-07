@@ -562,8 +562,9 @@ const YAML_NEXT_LINE_PROPERTY_ONLY_RE = new RegExp(
 const YAML_BLOCK_SCALAR_REST_RE = new RegExp(
   `^${YAML_NODE_PROPERTIES_PREFIX}${YAML_BLOCK_SCALAR_INDICATOR}(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*$`,
 );
-const YAML_NODE_PROPERTY_AT_RE = new RegExp(YAML_NODE_PROPERTY, "y");
+const YAML_NON_VERBATIM_PROPERTY_AT_RE = new RegExp(YAML_NON_VERBATIM_PROPERTY, "y");
 const KV_SECRET_KEY_SEP_RE = new RegExp(`(${KV_SECRET_KEY_PATTERN})([ \\t]*([:=])[ \\t]*)`, "gi");
+const VERBATIM_TAG_EQ_SECRET_RE = new RegExp(`(${KV_SECRET_KEY_PATTERN})(=)`, "gi");
 
 interface TextLine {
   content: string;
@@ -650,6 +651,50 @@ function isVerbatimTagWhitespaceCode(input: string, pos: number): boolean {
     return /\s/.test(input[pos]!);
   }
   return false;
+}
+
+function isVerbatimTagParamStopCode(code: number): boolean {
+  // Stop credential query/param values inside `!<...>` cleanly at `&`, `;`, `#`, `>`, or whitespace/control.
+  return code === 38 || code === 59 || code === 35 || code === 62 || isControlOrWhitespace(code);
+}
+
+function scrubVerbatimTagUriBody(tagBody: string): { text: string; count: number } {
+  if (!tagBody.includes("=")) {
+    return { text: tagBody, count: 0 };
+  }
+
+  VERBATIM_TAG_EQ_SECRET_RE.lastIndex = 0;
+  let out = "";
+  let copyFrom = 0;
+  let count = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = VERBATIM_TAG_EQ_SECRET_RE.exec(tagBody)) !== null) {
+    const valueStart = match.index + match[0].length;
+    let valueEnd = valueStart;
+    while (valueEnd < tagBody.length && !isVerbatimTagParamStopCode(tagBody.charCodeAt(valueEnd))) {
+      valueEnd += 1;
+    }
+
+    const rawValue = tagBody.slice(valueStart, valueEnd);
+    if (!rawValue || ALREADY_REDACTED_EXACT_RE.test(rawValue)) {
+      VERBATIM_TAG_EQ_SECRET_RE.lastIndex = valueEnd;
+      continue;
+    }
+
+    out += tagBody.slice(copyFrom, valueStart);
+    out += "[REDACTED:SECRET]";
+    copyFrom = valueEnd;
+    count += 1;
+    VERBATIM_TAG_EQ_SECRET_RE.lastIndex = valueEnd;
+  }
+
+  if (count === 0) {
+    return { text: tagBody, count: 0 };
+  }
+
+  out += tagBody.slice(copyFrom);
+  return { text: out, count };
 }
 
 function isBareKvStopChar(ch: string): boolean {
@@ -1318,20 +1363,62 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   // `,`, `? `, or node properties attached to that key), so tagged/anchored flow secret keys
   // like `{!<tag:example.org,2020:k> password: secret}` stay recognized as YAML flow entries.
   let flowAtEntryStart = false;
-  // Top-level (outside flow collections) property state so a verbatim tag, shorthand tag, or
-  // anchor before a top-level flow collection (`config: !<tag:...> {password: ...}`) or block
-  // key (`!<tag:...> password: ...`) preserves context without leaking delimiters inside `!<...>`.
-  // 0 = none, 1 = inside shorthand property, 2 = immediately after closed verbatim `>`,
+  // Top-level (outside flow collections) property state so a verbatim tag, shorthand tag,
+  // non-specific `!`, or anchor before a top-level flow collection (`config: !<tag:...> {...}`)
+  // or block key (`&a !<tag:...> password: ...` / `!<tag:...> &a password: ...`) preserves
+  // block-prefix indentation and flow context without leaking delimiters inside `!<...>`.
+  // 0 = none, 1 = inside shorthand tag or anchor, 2 = immediately after closed verbatim `>`,
   // 3 = after whitespace following a top-level property (ready for `{`/`[` or next property).
   let topLevelPropertyState: 0 | 1 | 2 | 3 = 0;
+  let topLevelPropKind: "none" | "tag" | "anchor" = "none";
+  let topLevelPropHasBody = false;
+  let topLevelPropAtBlockPrefix = false;
+  let topLevelPropBlockIndent = -1;
   let blockPropertyKeyIndent = -1;
-  // Monotonic watermark for strictly O(n) verbatim-tag lookahead: if an unclosed `!<...` hits
-  // whitespace/EOL/EOF at `noVerbatimCloseBefore` without seeing `>`, no `!<` before that index
-  // can close before the same boundary.
-  let noVerbatimCloseBefore = -1;
+  let blockPrefixPropCount = 0;
+  // Interval cache for strictly O(n) verbatim-tag lookahead: if an unclosed `!<...` starting at
+  // `noVerbatimCloseStart` hits whitespace/EOL/EOF at `noVerbatimCloseEnd` without seeing `>`,
+  // no `!<` in `[noVerbatimCloseStart, noVerbatimCloseEnd)` can close before the same boundary.
+  let noVerbatimCloseStart = -1;
+  let noVerbatimCloseEnd = -1;
   let verbatimTagEnd = -1;
   let verbatimTagAtBlockPrefix = false;
   let verbatimTagBlockIndent = -1;
+
+  const resetTopLevelPropertyState = () => {
+    topLevelPropertyState = 0;
+    topLevelPropKind = "none";
+    topLevelPropHasBody = false;
+    topLevelPropAtBlockPrefix = false;
+    topLevelPropBlockIndent = -1;
+    verbatimTagAtBlockPrefix = false;
+    verbatimTagBlockIndent = -1;
+    blockPropertyKeyIndent = -1;
+    blockPrefixPropCount = 0;
+  };
+
+  const finishVerbatimTag = () => {
+    verbatimTagEnd = -1;
+    prevNonWsCode = 62;
+    prevNonWsWasDashSpace = false;
+    if (yamlFlowStack.length > 0) {
+      flowTokenState = "after_verbatim_tag";
+    } else {
+      topLevelPropertyState = 2;
+      topLevelPropKind = "none";
+      topLevelPropHasBody = false;
+      if (verbatimTagAtBlockPrefix) {
+        lineIsBlockPrefix = true;
+        blockPropertyKeyIndent = verbatimTagBlockIndent;
+        blockPrefixPropCount += 1;
+        verbatimTagAtBlockPrefix = false;
+        verbatimTagBlockIndent = -1;
+      } else {
+        blockPropertyKeyIndent = -1;
+        blockPrefixPropCount = 0;
+      }
+    }
+  };
 
   const findVerbatimTagEnd = (startPos: number): number => {
     if (
@@ -1341,7 +1428,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     ) {
       return -1;
     }
-    if (startPos < noVerbatimCloseBefore) {
+    if (startPos >= noVerbatimCloseStart && startPos < noVerbatimCloseEnd) {
       return -1;
     }
     let i = startPos + 2;
@@ -1352,12 +1439,14 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         return i > startPos + 2 ? i + 1 : -1;
       }
       if (isVerbatimTagWhitespaceCode(input, i)) {
-        noVerbatimCloseBefore = i;
+        noVerbatimCloseStart = startPos;
+        noVerbatimCloseEnd = i;
         return -1;
       }
       i += 1;
     }
-    noVerbatimCloseBefore = i;
+    noVerbatimCloseStart = startPos;
+    noVerbatimCloseEnd = i;
     return -1;
   };
 
@@ -1376,30 +1465,14 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
 
   const advanceScannerTo = (targetPos: number, trackFlowBraces: boolean) => {
     if (!trackFlowBraces && scannedPos < targetPos) {
-      topLevelPropertyState = 0;
-      verbatimTagAtBlockPrefix = false;
-      verbatimTagBlockIndent = -1;
-      blockPropertyKeyIndent = -1;
+      resetTopLevelPropertyState();
     }
     while (scannedPos < targetPos) {
       if (trackFlowBraces && verbatimTagEnd !== -1) {
         const stopAt = targetPos < verbatimTagEnd ? targetPos : verbatimTagEnd;
         scannedPos = stopAt;
         if (scannedPos === verbatimTagEnd) {
-          verbatimTagEnd = -1;
-          prevNonWsCode = 62;
-          prevNonWsWasDashSpace = false;
-          if (yamlFlowStack.length > 0) {
-            flowTokenState = "after_verbatim_tag";
-          } else {
-            topLevelPropertyState = 2;
-            if (verbatimTagAtBlockPrefix) {
-              lineIsBlockPrefix = true;
-              blockPropertyKeyIndent = verbatimTagBlockIndent;
-              verbatimTagAtBlockPrefix = false;
-              verbatimTagBlockIndent = -1;
-            }
-          }
+          finishVerbatimTag();
         }
         continue;
       }
@@ -1422,10 +1495,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         if (trackFlowBraces) {
           flowQuoteEscape = false;
           pendingSingleQuoteEscape = false;
-          topLevelPropertyState = 0;
-          verbatimTagAtBlockPrefix = false;
-          verbatimTagBlockIndent = -1;
-          blockPropertyKeyIndent = -1;
+          resetTopLevelPropertyState();
           if (
             flowQuote === 0 &&
             (yamlFlowStack.length === 0 ||
@@ -1456,7 +1526,27 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               if (flowTokenState === "in_property" || flowTokenState === "after_verbatim_tag") {
                 flowTokenState = "expect_node";
               }
-            } else if (topLevelPropertyState === 1 || topLevelPropertyState === 2) {
+            } else if (topLevelPropertyState === 1) {
+              const validProp =
+                topLevelPropKind === "tag" ||
+                (topLevelPropKind === "anchor" && topLevelPropHasBody);
+              if (validProp) {
+                topLevelPropertyState = 3;
+                if (topLevelPropAtBlockPrefix) {
+                  lineIsBlockPrefix = true;
+                  blockPropertyKeyIndent = topLevelPropBlockIndent;
+                  blockPrefixPropCount += 1;
+                }
+              } else {
+                topLevelPropertyState = 0;
+                blockPropertyKeyIndent = -1;
+                blockPrefixPropCount = 0;
+              }
+              topLevelPropKind = "none";
+              topLevelPropHasBody = false;
+              topLevelPropAtBlockPrefix = false;
+              topLevelPropBlockIndent = -1;
+            } else if (topLevelPropertyState === 2) {
               topLevelPropertyState = 3;
             }
           }
@@ -1473,7 +1563,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         if (pendingBlockDash) {
           lineIsBlockPrefix = false;
           pendingBlockDash = false;
-        } else if (code === 45) {
+        } else if (code === 45 && blockPropertyKeyIndent === -1) {
           pendingBlockDash = true;
         } else {
           lineIsBlockPrefix = false;
@@ -1492,11 +1582,8 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           pendingSingleQuoteEscape = false;
           flowTokenState = "expect_node";
           flowAtEntryStart = false;
-          topLevelPropertyState = 0;
           verbatimTagEnd = -1;
-          verbatimTagAtBlockPrefix = false;
-          verbatimTagBlockIndent = -1;
-          blockPropertyKeyIndent = -1;
+          resetTopLevelPropertyState();
         } else if (flowQuote === 34) {
           if (flowQuoteEscape) {
             flowQuoteEscape = false;
@@ -1550,36 +1637,29 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
                 isHorizontalSpaceCode(input.charCodeAt(scannedPos - 1))))
           ) {
             inLineComment = true;
-            topLevelPropertyState = 0;
+            if (yamlFlowStack.length === 0) {
+              resetTopLevelPropertyState();
+            }
           } else if (canStartVerbatimTag) {
             const vEnd = findVerbatimTagEnd(scannedPos);
             if (vEnd !== -1) {
               verbatimTagEnd = vEnd;
               if (yamlFlowStack.length === 0) {
-                verbatimTagAtBlockPrefix = wasValidBlockPrefix;
+                verbatimTagAtBlockPrefix = wasValidBlockPrefix && blockPrefixPropCount < 2;
                 verbatimTagBlockIndent =
                   blockPropertyKeyIndent !== -1
                     ? blockPropertyKeyIndent
                     : scannedPos - currentLineStart;
                 topLevelPropertyState = 0;
+                topLevelPropKind = "none";
+                topLevelPropHasBody = false;
+                topLevelPropAtBlockPrefix = false;
+                topLevelPropBlockIndent = -1;
               }
               const stopAt = targetPos < vEnd ? targetPos : vEnd;
               scannedPos = stopAt;
               if (scannedPos === vEnd) {
-                verbatimTagEnd = -1;
-                prevNonWsCode = 62;
-                prevNonWsWasDashSpace = false;
-                if (yamlFlowStack.length > 0) {
-                  flowTokenState = "after_verbatim_tag";
-                } else {
-                  topLevelPropertyState = 2;
-                  if (verbatimTagAtBlockPrefix) {
-                    lineIsBlockPrefix = true;
-                    blockPropertyKeyIndent = verbatimTagBlockIndent;
-                    verbatimTagAtBlockPrefix = false;
-                    verbatimTagBlockIndent = -1;
-                  }
-                }
+                finishVerbatimTag();
               }
               continue;
             }
@@ -1587,6 +1667,17 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               flowTokenState = "in_property";
             } else {
               topLevelPropertyState = 1;
+              topLevelPropKind = "tag";
+              topLevelPropHasBody = false;
+              topLevelPropAtBlockPrefix = wasValidBlockPrefix && blockPrefixPropCount < 2;
+              topLevelPropBlockIndent =
+                blockPropertyKeyIndent !== -1
+                  ? blockPropertyKeyIndent
+                  : scannedPos - currentLineStart;
+              if (!topLevelPropAtBlockPrefix) {
+                blockPropertyKeyIndent = -1;
+                blockPrefixPropCount = 0;
+              }
             }
           } else if (flowCanStartNode && (code === 34 || code === 39)) {
             flowQuote = code as 34 | 39;
@@ -1615,15 +1706,12 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               }
               flowTokenState = "expect_node";
               flowAtEntryStart = true;
-              topLevelPropertyState = 0;
-              verbatimTagAtBlockPrefix = false;
-              verbatimTagBlockIndent = -1;
-              blockPropertyKeyIndent = -1;
+              resetTopLevelPropertyState();
             } else if (yamlFlowStack.length > 0) {
               flowTokenState = "in_plain";
               flowAtEntryStart = false;
             } else {
-              topLevelPropertyState = 0;
+              resetTopLevelPropertyState();
             }
           } else if (code === 125 || code === 93) {
             const expectedOpen = code === 125 ? 123 : 91;
@@ -1635,7 +1723,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
               flowTokenState = yamlFlowStack.length > 0 ? "after_json_node" : "expect_node";
               flowAtEntryStart = false;
             } else if (yamlFlowStack.length === 0) {
-              topLevelPropertyState = 0;
+              resetTopLevelPropertyState();
             }
           } else if (yamlFlowStack.length > 0) {
             if (code === 44) {
@@ -1678,11 +1766,36 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           } else {
             if (canStartTopLevelProperty && code === 38) {
               topLevelPropertyState = 1;
-            } else if (topLevelPropertyState === 2 || topLevelPropertyState === 3) {
-              topLevelPropertyState = 0;
-            }
-            if (!wasValidBlockPrefix) {
-              blockPropertyKeyIndent = -1;
+              topLevelPropKind = "anchor";
+              topLevelPropHasBody = false;
+              topLevelPropAtBlockPrefix = wasValidBlockPrefix && blockPrefixPropCount < 2;
+              topLevelPropBlockIndent =
+                blockPropertyKeyIndent !== -1
+                  ? blockPropertyKeyIndent
+                  : scannedPos - currentLineStart;
+              if (!topLevelPropAtBlockPrefix) {
+                blockPropertyKeyIndent = -1;
+                blockPrefixPropCount = 0;
+              }
+            } else if (topLevelPropertyState === 1) {
+              const validBodyChar =
+                topLevelPropKind === "anchor"
+                  ? code !== 44 && code !== 91 && code !== 93 && code !== 123 && code !== 125
+                  : topLevelPropKind === "tag" &&
+                    code !== 44 &&
+                    code !== 91 &&
+                    code !== 93 &&
+                    code !== 123 &&
+                    code !== 125 &&
+                    code !== 60 &&
+                    code !== 62;
+              if (validBodyChar) {
+                topLevelPropHasBody = true;
+              } else {
+                resetTopLevelPropertyState();
+              }
+            } else {
+              resetTopLevelPropertyState();
             }
           }
         }
@@ -1702,11 +1815,27 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
 
     advanceScannerTo(matchStart, true);
 
-    // Never treat a `key:` substring inside a valid closed YAML verbatim tag URI (`!<...>`)
-    // as a KV secret assignment; skip past the closing `>` so the tag and flow state stay intact.
+    // Inside a valid closed YAML verbatim tag URI (`!<...>`), keep the tag opaque to YAML
+    // delimiter/flow-depth/quote tracking and ignore `:` URI segments (`!<tag:...:password:v1>`),
+    // while still redacting recognized credential `=` query/param values within tag URI bounds.
     if (verbatimTagEnd > scannedPos) {
-      KV_SECRET_KEY_SEP_RE.lastIndex = verbatimTagEnd;
-      advanceScannerTo(verbatimTagEnd, true);
+      if (sep !== "=") {
+        continue;
+      }
+      const tagContentEnd = verbatimTagEnd - 1;
+      let valueEnd = afterSep;
+      while (valueEnd < tagContentEnd && !isVerbatimTagParamStopCode(input.charCodeAt(valueEnd))) {
+        valueEnd += 1;
+      }
+      const rawValue = input.slice(afterSep, valueEnd);
+      if (rawValue && !ALREADY_REDACTED_EXACT_RE.test(rawValue)) {
+        out += input.slice(copyFrom, afterSep);
+        out += "[REDACTED:SECRET]";
+        copyFrom = valueEnd;
+        count += 1;
+      }
+      KV_SECRET_KEY_SEP_RE.lastIndex = valueEnd;
+      advanceScannerTo(valueEnd, true);
       continue;
     }
 
@@ -1813,14 +1942,20 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
       let propEndPos = valueStart;
 
       for (let p = 0; p < 2 && propPos < input.length; p += 1) {
-        YAML_NODE_PROPERTY_AT_RE.lastIndex = propPos;
-        const propMatch = YAML_NODE_PROPERTY_AT_RE.exec(input);
-        if (!propMatch) {
-          break;
+        let isVerbatimTagProp = false;
+        let propEnd = -1;
+        const verbatimEnd = findVerbatimTagEnd(propPos);
+        if (verbatimEnd !== -1) {
+          isVerbatimTagProp = true;
+          propEnd = verbatimEnd;
+        } else {
+          YAML_NON_VERBATIM_PROPERTY_AT_RE.lastIndex = propPos;
+          const propMatch = YAML_NON_VERBATIM_PROPERTY_AT_RE.exec(input);
+          if (!propMatch) {
+            break;
+          }
+          propEnd = propMatch.index + propMatch[0].length;
         }
-        const propText = propMatch[0];
-        const isVerbatimTagProp = propText.startsWith("!<") && propText.endsWith(">");
-        const propEnd = propMatch.index + propText.length;
         if (propEnd < input.length) {
           const afterPropCode = input.charCodeAt(propEnd);
           const isFlowEnd =
@@ -1833,6 +1968,16 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
             !isFlowEnd
           ) {
             break;
+          }
+        }
+
+        if (isVerbatimTagProp) {
+          const tagScrub = scrubVerbatimTagUriBody(input.slice(propPos + 2, propEnd - 1));
+          if (tagScrub.count > 0) {
+            out += input.slice(copyFrom, propPos + 2);
+            out += tagScrub.text;
+            copyFrom = propEnd - 1;
+            count += tagScrub.count;
           }
         }
 
