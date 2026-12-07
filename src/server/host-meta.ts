@@ -107,6 +107,21 @@ export interface PublishHostMetadataOptions {
   ) => Promise<ExtendedAclStatus> | ExtendedAclStatus;
   /** @internal Side-effect-free guard checked synchronously right before atomic rename in async publication. */
   assertCanPublishMetadata?: () => void;
+  /**
+   * Synchronous post-rename commit hook invoked in the exact same turn immediately after
+   * `renameSync` publishes `host.json` (before any post-rename `await`, lock release, or
+   * staging cleanup). Callers such as the launcher use this to switch in-memory active share
+   * state atomically with the visible `host.json` token.
+   */
+  onPublished?: (publication: {
+    directory: string;
+    dev: number;
+    ino: number;
+    hostMetaPath: string;
+    publishedDev: number;
+    publishedIno: number;
+    removeHostMetadata: () => Promise<void> | void;
+  }) => void;
 }
 
 export type ExtendedAclStatus = "none" | "present" | "unknown";
@@ -174,7 +189,22 @@ function tokensMatch(actual: unknown, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+function resolveLockTimeoutMs(lockTimeoutMs: number | undefined): number {
+  if (lockTimeoutMs === undefined) {
+    return DEFAULT_LOCK_TIMEOUT_MS;
+  }
+  if (typeof lockTimeoutMs !== "number" || !Number.isFinite(lockTimeoutMs) || lockTimeoutMs < 0) {
+    throw new RangeError(
+      `Invalid lockTimeoutMs: expected a finite non-negative number (got ${String(lockTimeoutMs)})`,
+    );
+  }
+  return lockTimeoutMs;
+}
+
 function sleepSync(ms: number): void {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return;
+  }
   const duration = Math.max(1, Math.trunc(ms));
   try {
     Atomics.wait(SLEEP_BUFFER, 0, 0, duration);
@@ -187,6 +217,9 @@ function sleepSync(ms: number): void {
 }
 
 function sleepAsync(ms: number): Promise<void> {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return Promise.resolve();
+  }
   const duration = Math.max(1, Math.trunc(ms));
   return new Promise((resolvePromise) => {
     setTimeout(resolvePromise, duration);
@@ -3127,8 +3160,8 @@ function acquireHostMetadataLock(
   aclPass?: DirectoryAclCheckPass,
 ): () => void {
   const lockPath = resolve(validatedDir.path, "host.lock");
-  const timeoutMs = Math.max(1, options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
-  const deadline = Date.now() + timeoutMs;
+  const timeoutMs = resolveLockTimeoutMs(options?.lockTimeoutMs);
+  const startedAt = Date.now();
   let backoffMs = 5;
   let staleRecoveries = 0;
   const reclaimHooks = extractReclaimHooks(options);
@@ -3151,7 +3184,7 @@ function acquireHostMetadataLock(
       continue;
     }
 
-    const remainingMs = deadline - Date.now();
+    const remainingMs = timeoutMs - (Date.now() - startedAt);
     if (remainingMs <= 0) {
       throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
     }
@@ -3167,8 +3200,8 @@ async function acquireHostMetadataLockAsync(
   aclPass?: DirectoryAclCheckPass,
 ): Promise<() => Promise<void>> {
   const lockPath = resolve(validatedDir.path, "host.lock");
-  const timeoutMs = Math.max(1, options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
-  const deadline = Date.now() + timeoutMs;
+  const timeoutMs = resolveLockTimeoutMs(options?.lockTimeoutMs);
+  const startedAt = Date.now();
   let backoffMs = 5;
   let staleRecoveries = 0;
   const reclaimHooks = extractReclaimHooks(options);
@@ -3191,7 +3224,7 @@ async function acquireHostMetadataLockAsync(
       continue;
     }
 
-    const remainingMs = deadline - Date.now();
+    const remainingMs = timeoutMs - (Date.now() - startedAt);
     if (remainingMs <= 0) {
       throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
     }
@@ -3526,6 +3559,8 @@ async function finalizeStagedHostMetadataCleanupAsync(
 
 function commitStagedHostMetadataLocked(
   staged: StagedHostMetadata,
+  onRenamed: () => void,
+  removeHostMetadata: () => void,
   options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): void {
@@ -3544,10 +3579,22 @@ function commitStagedHostMetadataLocked(
   assertStagingFileMatches(staged.temporaryFile, staged.stageFileIdentity);
   options?.assertCanPublishMetadata?.();
   renameSync(staged.temporaryFile, staged.hostMetaPath);
+  onRenamed();
+  options?.onPublished?.({
+    directory: staged.directory,
+    dev: staged.validatedDir.dev,
+    ino: staged.validatedDir.ino,
+    hostMetaPath: staged.hostMetaPath,
+    publishedDev: staged.publishedDev,
+    publishedIno: staged.publishedIno,
+    removeHostMetadata,
+  });
 }
 
 async function commitStagedHostMetadataLockedAsync(
   staged: StagedHostMetadata,
+  onRenamed: () => void,
+  removeHostMetadata: () => Promise<void>,
   options?: PublishHostMetadataOptions,
   aclPass?: DirectoryAclCheckPass,
 ): Promise<void> {
@@ -3562,12 +3609,22 @@ async function commitStagedHostMetadataLockedAsync(
   // Always perform a fresh full directory + ACL check right before atomic rename.
   aclPass?.invalidate();
   await assertValidatedDirectoryAsync(staged.validatedDir, aclPass);
-  // Zero awaits between final synchronous identity/guard checks and atomic renameSync.
+  // Zero awaits between final synchronous identity/guard checks, atomic renameSync, and onPublished.
   assertValidatedDirectoryStatOnly(staged.validatedDir);
   assertStagingDirectoryMatches(staged.temporaryDirectory, staged.stageDirIdentity);
   assertStagingFileMatches(staged.temporaryFile, staged.stageFileIdentity);
   options?.assertCanPublishMetadata?.();
   renameSync(staged.temporaryFile, staged.hostMetaPath);
+  onRenamed();
+  options?.onPublished?.({
+    directory: staged.directory,
+    dev: staged.validatedDir.dev,
+    ino: staged.validatedDir.ino,
+    hostMetaPath: staged.hostMetaPath,
+    publishedDev: staged.publishedDev,
+    publishedIno: staged.publishedIno,
+    removeHostMetadata,
+  });
 }
 
 function removePublishedHostMetadataLocked(
@@ -3704,6 +3761,7 @@ export function publishHostMetadata(
   baseDir: string = process.cwd(),
   options?: PublishHostMetadataOptions,
 ): () => void {
+  resolveLockTimeoutMs(options?.lockTimeoutMs);
   const publishAclPass = new DirectoryAclCheckPass();
   const validatedDir = ensureValidatedHostDirectory(
     resolve(baseDir, ".peekfeed"),
@@ -3711,23 +3769,7 @@ export function publishHostMetadata(
     publishAclPass,
   );
   const staged = stageHostMetadata(validatedDir, metadata, options, publishAclPass);
-  let renamedToHostMeta = false;
-
-  try {
-    withHostMetadataLock(
-      validatedDir,
-      () => {
-        commitStagedHostMetadataLocked(staged, options, publishAclPass);
-        renamedToHostMeta = true;
-      },
-      options,
-      publishAclPass,
-    );
-  } finally {
-    finalizeStagedHostMetadataCleanup(staged, renamedToHostMeta, options, publishAclPass);
-  }
-
-  return () => {
+  const removeHostMetadata = () => {
     const cleanupAclPass = new DirectoryAclCheckPass();
     try {
       if (!isValidatedDirectoryUnchanged(validatedDir, cleanupAclPass)) {
@@ -3752,6 +3794,30 @@ export function publishHostMetadata(
       // A removed, replaced, symlinked, locked, or unreadable file is no longer managed by this share.
     }
   };
+  let renamedToHostMeta = false;
+
+  try {
+    withHostMetadataLock(
+      validatedDir,
+      () => {
+        commitStagedHostMetadataLocked(
+          staged,
+          () => {
+            renamedToHostMeta = true;
+          },
+          removeHostMetadata,
+          options,
+          publishAclPass,
+        );
+      },
+      options,
+      publishAclPass,
+    );
+  } finally {
+    finalizeStagedHostMetadataCleanup(staged, renamedToHostMeta, options, publishAclPass);
+  }
+
+  return removeHostMetadata;
 }
 
 /**
@@ -3765,6 +3831,7 @@ export async function publishHostMetadataAsync(
   baseDir: string = process.cwd(),
   options?: PublishHostMetadataOptions,
 ): Promise<() => Promise<void>> {
+  resolveLockTimeoutMs(options?.lockTimeoutMs);
   const publishAclPass = new DirectoryAclCheckPass();
   const validatedDir = await ensureValidatedHostDirectoryAsync(
     resolve(baseDir, ".peekfeed"),
@@ -3772,28 +3839,7 @@ export async function publishHostMetadataAsync(
     publishAclPass,
   );
   const staged = await stageHostMetadataAsync(validatedDir, metadata, options, publishAclPass);
-  let renamedToHostMeta = false;
-
-  try {
-    await withHostMetadataLockAsync(
-      validatedDir,
-      async () => {
-        await commitStagedHostMetadataLockedAsync(staged, options, publishAclPass);
-        renamedToHostMeta = true;
-      },
-      options,
-      publishAclPass,
-    );
-  } finally {
-    await finalizeStagedHostMetadataCleanupAsync(
-      staged,
-      renamedToHostMeta,
-      options,
-      publishAclPass,
-    );
-  }
-
-  return async () => {
+  const removeHostMetadata = async () => {
     const cleanupAclPass = new DirectoryAclCheckPass();
     try {
       if (!(await isValidatedDirectoryUnchangedAsync(validatedDir, cleanupAclPass))) {
@@ -3818,4 +3864,33 @@ export async function publishHostMetadataAsync(
       // A removed, replaced, symlinked, locked, or unreadable file is no longer managed by this share.
     }
   };
+  let renamedToHostMeta = false;
+
+  try {
+    await withHostMetadataLockAsync(
+      validatedDir,
+      async () => {
+        await commitStagedHostMetadataLockedAsync(
+          staged,
+          () => {
+            renamedToHostMeta = true;
+          },
+          removeHostMetadata,
+          options,
+          publishAclPass,
+        );
+      },
+      options,
+      publishAclPass,
+    );
+  } finally {
+    await finalizeStagedHostMetadataCleanupAsync(
+      staged,
+      renamedToHostMeta,
+      options,
+      publishAclPass,
+    );
+  }
+
+  return removeHostMetadata;
 }

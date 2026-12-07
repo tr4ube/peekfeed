@@ -752,9 +752,11 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
+  let createdByUs = false;
   if (!stat) {
     try {
       fsMkdir(abs, { mode: 0o700 });
+      createdByUs = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
     }
@@ -842,10 +844,13 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
     if (fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) {
       throw new Error(`Control directory changed during verification: ${abs}`);
     }
-    if ((fdStat.mode & 0o777) !== 0o700) {
+    // Strip inherited special bits (e.g., parent setgid) on directories we newly created
+    // so subsequent strict 0700 checks succeed, while leaving pre-existing 02700 dirs intact.
+    const modeMask = createdByUs ? 0o7777 : 0o777;
+    if ((fdStat.mode & modeMask) !== 0o700) {
       fsFchmod(fd, 0o700);
       fdStat = fsFstat(fd);
-      if (!fdStat.isDirectory() || (fdStat.mode & 0o777) !== 0o700) {
+      if (!fdStat.isDirectory() || (fdStat.mode & modeMask) !== 0o700) {
         throw new Error(`Control directory requires mode 0700: ${abs}`);
       }
     }
@@ -856,7 +861,7 @@ export function ensurePrivateDirNoSymlink(dirPath: string, ops?: PrivateDirFsOps
       !postStat.isDirectory() ||
       postStat.dev !== fdStat.dev ||
       postStat.ino !== fdStat.ino ||
-      (postStat.mode & 0o777) !== 0o700
+      (postStat.mode & modeMask) !== 0o700
     ) {
       throw new Error(`Control directory changed during verification: ${abs}`);
     }

@@ -36,6 +36,7 @@ import {
   type HostMetadata,
   type LockProcessIdentity,
 } from "../src/server/host-meta.ts";
+import { writeLauncherControlFile } from "../src/server/control-file.ts";
 import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/launcher.ts";
 import {
   ensureCloudflaredBinary,
@@ -3896,6 +3897,432 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       } else {
         process.env.PATH = savedPath;
       }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("launcher switches active share atomically on host.json rename so publishers immediately posting with the new token get HTTP 200 during delayed post-rename ACL cleanup", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("host-meta-atomic-on-published");
+    const syncWs = resolve(dir, "sync-ws");
+    const launcherWs = resolve(dir, "launcher-ws");
+    mkdirSync(syncWs, { mode: 0o700 });
+    mkdirSync(launcherWs, { mode: 0o700 });
+    const launcherHostMetaPath = resolve(launcherWs, ".peekfeed", "host.json");
+
+    let launcher: PeekfeedLauncherServer | undefined;
+    let releasePostRenameGate: (() => void) | undefined;
+    try {
+      // Part A: Sync publishHostMetadata invokes onPublished synchronously right after renameSync
+      // (with host.json already visible on disk) and before onBeforeStageCleanup runs.
+      const order: string[] = [];
+      const syncHostMetaPath = resolve(syncWs, ".peekfeed", "host.json");
+      const cleanupSync = publishHostMetadata(
+        sampleMeta("dummy-token-sync-on-published", 46401),
+        syncWs,
+        {
+          onPublished: (pub) => {
+            order.push("onPublished");
+            expect(pub.hostMetaPath).toBe(syncHostMetaPath);
+            expect(existsSync(syncHostMetaPath)).toBe(true);
+            expect(JSON.parse(readFileSync(syncHostMetaPath, "utf8")).hostToken).toBe(
+              "dummy-token-sync-on-published",
+            );
+          },
+          onBeforeStageCleanup: () => {
+            order.push("onBeforeStageCleanup");
+          },
+        },
+      );
+      expect(order).toEqual(["onPublished", "onBeforeStageCleanup"]);
+      cleanupSync();
+
+      // Part B: During launcher share replacement, a delayed post-rename ACL check runs while
+      // publishHostMetadataAsync awaits lock release / staging cleanup. A publisher reading the
+      // newly visible host.json token and posting to /api/host/ingest MUST immediately get HTTP 200
+      // (not 403) while Share A's old token is immediately rejected with HTTP 403.
+      let armPostRenameDelay = false;
+      let postRenamePublished = false;
+      let postRenamePausedOnce = false;
+      let notifyPostRenameEntered: (() => void) | undefined;
+      const postRenameEntered = new Promise<void>((resolveEntered) => {
+        notifyPostRenameEntered = resolveEntered;
+      });
+      const postRenameGate = new Promise<void>((resolveGate) => {
+        releasePostRenameGate = resolveGate;
+      });
+
+      launcher = new PeekfeedLauncherServer({
+        workspaceDir: launcherWs,
+        discoverOptions: {
+          workspaceDir: launcherWs,
+          includeDefaultAgentDirs: false,
+        },
+        renderHtml: () => "<!doctype html><html><body>picker</body></html>",
+        consentConfigDir: resolve(dir, "consents"),
+        controlFilePath: resolve(dir, "control.json"),
+        hostMetaOptions: {
+          platformOverride: "darwin",
+          onPublished: (pub) => {
+            if (armPostRenameDelay) {
+              expect(existsSync(pub.hostMetaPath)).toBe(true);
+              postRenamePublished = true;
+            }
+          },
+          // Ensure post-rename staging cleanup invalidates the ACL cache even on coarse-ctime FSes.
+          onBeforeStageCleanup: () => {},
+          checkDirectoryExtendedAclAsync: async () => {
+            if (armPostRenameDelay && postRenamePublished && !postRenamePausedOnce) {
+              postRenamePausedOnce = true;
+              notifyPostRenameEntered?.();
+              await postRenameGate;
+            }
+            return "none";
+          },
+        },
+      });
+
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+      const postHeaders = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionBearer}`,
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      // Start Share A and verify ingest works with Share A's token.
+      const startARes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Atomic Share A" },
+          level: "activity_plus_chat",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(startARes.status).toBe(200);
+      const shareA = (await startARes.json()) as ActiveShareSummary;
+      const metaA = JSON.parse(readFileSync(launcherHostMetaPath, "utf8")) as HostMetadata;
+
+      const ingestARes = await fetch(metaA.ingestUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${metaA.hostToken}`,
+        },
+        body: JSON.stringify({
+          id: "evt-share-a-1",
+          ts: Date.now(),
+          kind: "message",
+          role: "assistant",
+          text: "Synthetic Share A event",
+        }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(ingestARes.status).toBe(200);
+
+      // Arm the post-rename cleanup/ACL delay and start Share B replacement.
+      armPostRenameDelay = true;
+      let startBSettled = false;
+      const startBPromise = fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Atomic Share B" },
+          level: "activity_plus_chat",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).then((res) => {
+        startBSettled = true;
+        return res;
+      });
+
+      try {
+        // Wait until renameSync has succeeded and post-rename cleanup/ACL check is paused.
+        await postRenameEntered;
+        expect(postRenamePublished).toBe(true);
+        expect(startBSettled).toBe(false);
+
+        // Read the newly published host.json token while post-rename cleanup is still in flight.
+        const metaB = JSON.parse(readFileSync(launcherHostMetaPath, "utf8")) as HostMetadata;
+        expect(metaB.hostToken).not.toBe(metaA.hostToken);
+
+        // Immediate ingest with the new Share B token MUST return HTTP 200 (not 403).
+        const ingestBRes = await fetch(metaB.ingestUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${metaB.hostToken}`,
+          },
+          body: JSON.stringify({
+            id: "evt-share-b-post-rename",
+            ts: Date.now(),
+            kind: "message",
+            role: "assistant",
+            text: "Immediate post-rename ingest while cleanup awaits",
+          }),
+          signal: AbortSignal.timeout(2000),
+        });
+        expect(ingestBRes.status).toBe(200);
+        const ingestBBody = (await ingestBRes.json()) as { status?: string };
+        expect(ingestBBody.status).toBe("emitted");
+
+        // Share A's old token MUST already be rejected with HTTP 403.
+        const staleIngestRes = await fetch(metaA.ingestUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${metaA.hostToken}`,
+          },
+          body: JSON.stringify({
+            id: "evt-share-a-stale",
+            ts: Date.now(),
+            kind: "message",
+            role: "assistant",
+            text: "Stale Share A event",
+          }),
+          signal: AbortSignal.timeout(2000),
+        });
+        expect(staleIngestRes.status).toBe(403);
+        expect(startBSettled).toBe(false);
+
+        releasePostRenameGate?.();
+        const startBRes = await startBPromise;
+        expect(startBRes.status).toBe(200);
+        const shareB = (await startBRes.json()) as ActiveShareSummary;
+        expect(shareB.shareId).not.toBe(shareA.shareId);
+        expect(JSON.parse(readFileSync(launcherHostMetaPath, "utf8")).hostToken).toBe(
+          metaB.hostToken,
+        );
+      } finally {
+        releasePostRenameGate?.();
+        await startBPromise.catch(() => undefined);
+      }
+    } finally {
+      releasePostRenameGate?.();
+      await launcher?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("picker launcher startup and share publication succeed in a fresh Linux 02755 setgid workspace when XDG_RUNTIME_DIR is unset", async () => {
+    if (process.platform !== "linux" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("host-meta-picker-setgid-no-xdg");
+    const ws = resolve(dir, "fresh-setgid-workspace");
+    const peekfeedDir = resolve(ws, ".peekfeed");
+    const controlFilePath = resolve(peekfeedDir, "launcher.json");
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+    const savedXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+    const savedUmask = process.umask(0o022);
+    let launcher: PeekfeedLauncherServer | undefined;
+    try {
+      mkdirSync(ws, { mode: 0o755 });
+      chmodSync(ws, 0o2755);
+      expect(lstatSync(ws).mode & 0o7777).toBe(0o2755);
+
+      // Confirm Linux kernel setgid inheritance is active in this fresh workspace.
+      const probeDir = resolve(ws, "setgid-probe");
+      mkdirSync(probeDir, { mode: 0o700 });
+      expect(lstatSync(probeDir).mode & 0o7777).toBe(0o2700);
+      rmSync(probeDir, { recursive: true, force: true });
+
+      // Unset XDG_RUNTIME_DIR so the launcher falls back to <workspace>/.peekfeed/launcher.json.
+      delete process.env.XDG_RUNTIME_DIR;
+
+      launcher = new PeekfeedLauncherServer({
+        workspaceDir: ws,
+        discoverOptions: {
+          workspaceDir: ws,
+          includeDefaultAgentDirs: false,
+        },
+        renderHtml: () => "<!doctype html><html><body>picker</body></html>",
+        consentConfigDir: resolve(dir, "consents"),
+      });
+
+      const started = await launcher.start();
+      expect(started.controlFilePath).toBe(controlFilePath);
+      expect(existsSync(controlFilePath)).toBe(true);
+      expect(lstatSync(controlFilePath).mode & 0o777).toBe(0o600);
+      // Control-file writer must normalize newly created .peekfeed to strict 0700 (stripping setgid).
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o700);
+
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sessionBearer}`,
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "demo", title: "Synthetic Setgid Picker Share" },
+          level: "activity_only",
+          admissionMode: "auto",
+          online: false,
+        }),
+        signal: AbortSignal.timeout(2000),
+      });
+      expect(startRes.status).toBe(200);
+      const summary = (await startRes.json()) as ActiveShareSummary;
+      expect(existsSync(hostMetaPath)).toBe(true);
+      expect(lstatSync(hostMetaPath).mode & 0o777).toBe(0o600);
+      expect(lstatSync(peekfeedDir).mode & 0o7777).toBe(0o700);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).shareUrl).toBe(summary.shareUrl);
+
+      await launcher.close();
+      launcher = undefined;
+      expect(existsSync(hostMetaPath)).toBe(false);
+      expect(existsSync(controlFilePath)).toBe(false);
+
+      // Pre-existing 02700 .peekfeed NOT created by control-file writer must not have setgid stripped.
+      const preexistingWs = resolve(dir, "preexisting-setgid-ws");
+      const preexistingPeekfeed = resolve(preexistingWs, ".peekfeed");
+      mkdirSync(preexistingWs, { mode: 0o755 });
+      chmodSync(preexistingWs, 0o2755);
+      mkdirSync(preexistingPeekfeed, { mode: 0o700 });
+      expect(lstatSync(preexistingPeekfeed).mode & 0o7777).toBe(0o2700);
+      const removeCtl = writeLauncherControlFile(resolve(preexistingPeekfeed, "launcher.json"), {
+        pid: process.pid,
+        port: 46410,
+        localUrl: "http://127.0.0.1:46410",
+        controlSecret: "synthetic-control-secret-0123456789abcdef",
+        workspaceDir: preexistingWs,
+        startedAt: Date.now(),
+      });
+      try {
+        expect(lstatSync(preexistingPeekfeed).mode & 0o7777).toBe(0o2700);
+      } finally {
+        removeCtl();
+      }
+    } finally {
+      await launcher?.close();
+      process.umask(savedUmask);
+      if (savedXdgRuntimeDir === undefined) {
+        delete process.env.XDG_RUNTIME_DIR;
+      } else {
+        process.env.XDG_RUNTIME_DIR = savedXdgRuntimeDir;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("publishHostMetadata and publishHostMetadataAsync reject invalid non-finite or negative lockTimeoutMs immediately even under lock contention", async () => {
+    const dir = makeTempDir("host-meta-invalid-lock-timeout");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+    try {
+      mkdirSync(peekfeedDir, { mode: 0o700 });
+      // Hold an active lock owned by the current live process so any unvalidated lock loop would contend.
+      writeFileSync(lockPath, makeSyntheticLockPayload({ token: "held-live-lock-token" }), {
+        mode: 0o600,
+      });
+
+      const invalidTimeouts = [
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        -1,
+        -0.5,
+      ];
+      for (const badTimeout of invalidTimeouts) {
+        const syncStartedAt = Date.now();
+        expect(() =>
+          publishHostMetadata(sampleMeta("dummy-token-bad-timeout-sync", 46420), dir, {
+            lockTimeoutMs: badTimeout,
+          }),
+        ).toThrow(RangeError);
+        expect(Date.now() - syncStartedAt).toBeLessThan(500);
+        expect(existsSync(hostMetaPath)).toBe(false);
+
+        const asyncStartedAt = Date.now();
+        await expect(
+          publishHostMetadataAsync(sampleMeta("dummy-token-bad-timeout-async", 46421), dir, {
+            lockTimeoutMs: badTimeout,
+          }),
+        ).rejects.toThrow(RangeError);
+        expect(Date.now() - asyncStartedAt).toBeLessThan(500);
+        expect(existsSync(hostMetaPath)).toBe(false);
+      }
+
+      // Finite 0ms timeout fails immediately under contention without sleeping or hanging.
+      const zeroSyncStart = Date.now();
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-zero-timeout-sync", 46422), dir, {
+          lockTimeoutMs: 0,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(Date.now() - zeroSyncStart).toBeLessThan(500);
+
+      const zeroAsyncStart = Date.now();
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-zero-timeout-async", 46423), dir, {
+          lockTimeoutMs: 0,
+        }),
+      ).rejects.toThrow(/Timed out waiting for host metadata lock/);
+      expect(Date.now() - zeroAsyncStart).toBeLessThan(500);
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      // Once the held lock is released, finite 0ms timeout succeeds cleanly in both sync and async modes.
+      unlinkSync(lockPath);
+      const cleanupZeroSync = publishHostMetadata(
+        sampleMeta("dummy-token-zero-uncontested-sync", 46424),
+        dir,
+        { lockTimeoutMs: 0 },
+      );
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-zero-uncontested-sync",
+      );
+      cleanupZeroSync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      const cleanupZeroAsync = await publishHostMetadataAsync(
+        sampleMeta("dummy-token-zero-uncontested-async", 46425),
+        dir,
+        { lockTimeoutMs: 0 },
+      );
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-zero-uncontested-async",
+      );
+      await cleanupZeroAsync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

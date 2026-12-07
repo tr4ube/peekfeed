@@ -1370,38 +1370,26 @@ export class PeekfeedLauncherServer {
             throw new HttpError(409, "consent_revoked", "consent_revoked");
           }
         };
-        const extraHostMetaOptions = this.options.hostMetaOptions;
-        prepared.removeHostMetadata = await publishHostMetadataAsync(
-          {
-            localUrl: this.localUrl,
-            hostToken,
-            ingestUrl,
-            t3IngestUrl: `${ingestUrl}/t3`,
-            shareUrl: sidecar.shareUrl,
-            startedAt: now,
-          },
-          this.workspaceDir,
-          {
-            ...extraHostMetaOptions,
-            onBeforeMetadataPublish: (publication) => {
-              extraHostMetaOptions?.onBeforeMetadataPublish?.(publication);
-              assertCanPublish();
-            },
-            assertCanPublishMetadata: assertCanPublish,
-          },
-        );
-        prepared.hostMetaPath = DEFAULT_HOST_FILE;
-
-        // Now zero fallible steps remain: synchronously terminate A and commit B.
-        const previous = this.active;
-        if (previous) {
-          previous.sidecar.stopAndTerminate("share_replaced");
-        }
-        this.active = prepared;
-        const summary = summarizeShare(prepared, this.localUrl);
-
-        if (previous) {
-          void disposeShare(previous, {
+        let committed = false;
+        let previous: RunningShare | undefined;
+        let disposedPrevious = false;
+        let summary: ActiveShareSummary | undefined;
+        const commitActiveShare = () => {
+          if (committed) return;
+          committed = true;
+          prepared.hostMetaPath = DEFAULT_HOST_FILE;
+          previous = this.active;
+          if (previous) {
+            previous.sidecar.stopAndTerminate("share_replaced");
+          }
+          this.active = prepared;
+          summary = summarizeShare(prepared, this.localUrl);
+        };
+        const disposePreviousShare = () => {
+          if (!previous || disposedPrevious) return;
+          disposedPrevious = true;
+          const replaced = previous;
+          void disposeShare(replaced, {
             removeHostMeta: false,
             terminateReason: "share_replaced",
           }).finally(() => {
@@ -1411,18 +1399,61 @@ export class PeekfeedLauncherServer {
               // ignore
             }
           });
+        };
+
+        const extraHostMetaOptions = this.options.hostMetaOptions;
+        try {
+          prepared.removeHostMetadata = await publishHostMetadataAsync(
+            {
+              localUrl: this.localUrl,
+              hostToken,
+              ingestUrl,
+              t3IngestUrl: `${ingestUrl}/t3`,
+              shareUrl: sidecar.shareUrl,
+              startedAt: now,
+            },
+            this.workspaceDir,
+            {
+              ...extraHostMetaOptions,
+              onBeforeMetadataPublish: (publication) => {
+                extraHostMetaOptions?.onBeforeMetadataPublish?.(publication);
+                assertCanPublish();
+              },
+              assertCanPublishMetadata: assertCanPublish,
+              onPublished: (publication) => {
+                // Switch this.active synchronously in the exact same turn as renameSync so
+                // publishers reading the newly visible host.json token never hit 403 while
+                // post-rename lock release or staging cleanup awaits async Darwin ACL checks.
+                prepared.removeHostMetadata = publication.removeHostMetadata;
+                commitActiveShare();
+                extraHostMetaOptions?.onPublished?.(publication);
+              },
+            },
+          );
+          commitActiveShare();
+        } catch (err) {
+          disposePreviousShare();
+          if (this.active === prepared) {
+            this.active = undefined;
+          }
+          throw err;
         }
 
+        disposePreviousShare();
+
         try {
-          this.options.onShareStarted?.(summary);
+          this.options.onShareStarted?.(summary!);
         } catch {
           // Listener cannot invalidate a committed share.
         }
-        return summary;
+        return summary!;
       });
     } catch (error) {
       closeOpenFd();
-      await disposeShare(prepared, { removeHostMeta: false });
+      if (this.active === prepared) {
+        this.active = undefined;
+      }
+      await disposeShare(prepared, { removeHostMeta: prepared.removeHostMetadata !== undefined });
       throw error;
     }
   }
