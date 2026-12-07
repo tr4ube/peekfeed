@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, type Stats,
+  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, type BigIntStats,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -10,6 +10,7 @@ import { CodexCliAdapter } from "./codex.ts";
 import type { DirectoryConsentStore } from "./consents.ts";
 import { canonicalizePath, isWithin } from "./drift-guard.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
+import { statSizeToSafeNumber, type FileIdentityId } from "./jsonl-tailer.ts";
 import type { SessionDescriptor } from "./types.ts";
 
 export type DiscoveredAgentKind = "claude" | "codex" | "antigravity" | "generic";
@@ -26,10 +27,10 @@ export interface DiscoveredSession {
   /** Canonical workspace root verified from session metadata (never sent to guests). */
   resolvedWorkspaceDir?: string;
   resolvable?: boolean;
-  dev?: number;
-  ino?: number;
-  wsDev?: number;
-  wsIno?: number;
+  dev?: FileIdentityId;
+  ino?: FileIdentityId;
+  wsDev?: FileIdentityId;
+  wsIno?: FileIdentityId;
   sourceLocation: string;
 }
 
@@ -58,7 +59,7 @@ const ANTIGRAVITY_METADATA_BYTES = 1024 * 1024;
 
 interface VerifiedPath {
   path: string;
-  stat: Stats;
+  stat: BigIntStats;
 }
 
 function withVerifiedSource<T>(
@@ -66,13 +67,13 @@ function withVerifiedSource<T>(
   useSource: (source: VerifiedPath, fd: number) => T,
   suppliedPath = path,
 ): T {
-  const stat = lstatSync(suppliedPath);
+  const stat = lstatSync(suppliedPath, { bigint: true });
   if (stat.isSymbolicLink()) throw new Error("Source path must not be a symlink");
   if (!stat.isFile()) throw new Error("Source path must be a regular file");
   if (realpathSync.native(suppliedPath) !== path) throw new Error("Source path must not pass through a symlink");
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
-    const opened = fstatSync(fd);
+    const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino ||
         realpathSync.native(path) !== path) {
       throw new Error("Source file changed during verification");
@@ -115,7 +116,7 @@ function metadataForFile(
 function canonicalDirectory(path: string): VerifiedPath | undefined {
   try {
     const canonical = realpathSync.native(path);
-    const stat = lstatSync(canonical);
+    const stat = lstatSync(canonical, { bigint: true });
     if (stat.isDirectory()) return { path: canonical, stat };
   } catch {
     // Directories can disappear during discovery.
@@ -224,7 +225,7 @@ function describeSession(
     agent,
     sessionId: descriptor.sessionId,
     title: descriptor.title ?? descriptor.sessionId,
-    updatedAt: source.stat.mtimeMs,
+    updatedAt: Number(source.stat.mtimeMs),
     matchesWorkspace,
     branch,
     workspaceHint,
@@ -265,7 +266,7 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
       if (!isWithin(root.path, descriptor.sourceLocation)) continue;
       try {
         add(withVerifiedSource(descriptor.sourceLocation, (source, fd) => {
-          const { cwd, branch } = metadataForFile(fd, source.stat.size, agent);
+          const { cwd, branch } = metadataForFile(fd, statSizeToSafeNumber(source.stat), agent);
           const realCwd = cwd ? canonicalDirectory(cwd) : undefined;
           const matchesWorkspace = Boolean(realWorkspace && realCwd && isWithin(realWorkspace.path, realCwd.path));
           const workspaceHint = realCwd ? basename(realCwd.path) : cwd ? basename(cwd) : undefined;
@@ -286,7 +287,7 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
       if (options.consentStore && !options.consentStore.hasValidConsent("antigravity", root.path)) return;
       try {
         add(withVerifiedSource(descriptor.sourceLocation, (source, fd) => {
-          const { root: project, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, realWorkspace);
+          const { root: project, allPathsInWorkspace } = metadataForAntigravity(fd, statSizeToSafeNumber(source.stat), realWorkspace);
           const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
           return describeSession(descriptor, "antigravity", source, matchesWorkspace, project);
         }));
@@ -382,7 +383,7 @@ export async function resolveExplicitSourcePath(
   }
   return withVerifiedSource(path, (source, fd) => {
     if (consent) {
-      const { root, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, workspace);
+      const { root, allPathsInWorkspace } = metadataForAntigravity(fd, statSizeToSafeNumber(source.stat), workspace);
       if (!matchesAntigravityWorkspace(workspace, root, allPathsInWorkspace)) {
         throw new Error("Cannot verify Antigravity source belongs to this workspace");
       }

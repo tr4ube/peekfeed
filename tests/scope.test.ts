@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ClaudeSessionParser } from "../src/adapters/claude.ts";
-import { evaluateScope, isPathWithin, resolvePathForMatch } from "../src/core/scope.ts";
+import { evaluateScope, isPathWithin, resolvePathForMatch, sliceEventsForScope } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import type { RawAgentEvent, RawAttachment, StreamScope } from "../src/core/model.ts";
 
@@ -970,6 +970,95 @@ describe("scope & cutoff evaluation", () => {
         expect(session.getAttachmentForGuest(guest.guestId, "att-pub-on-priv")).toBeUndefined();
       } finally {
         session.stop();
+      }
+    });
+  });
+
+  describe("invalid cutoff bounds fail closed", () => {
+    const batch: RawAgentEvent[] = [
+      { id: "h-1", ts: 1_000, kind: "message", role: "user", text: "Historical 1" },
+      { id: "h-2", ts: 2_000, kind: "message", role: "assistant", text: "Historical 2" },
+      { id: "h-3", ts: 3_000, kind: "message", role: "assistant", text: "Historical 3" },
+    ];
+
+    test("from_now rejects NaN, Infinity, -Infinity, and out-of-range sinceTs", () => {
+      for (const badSince of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 9e15, -9e15]) {
+        const scope: StreamScope = { kind: "session", cutoff: { mode: "from_now", sinceTs: badSince } };
+        for (const ev of batch) {
+          expect(evaluateScope(ev, scope)).toEqual({ allowed: false, reason: "before_cutoff" });
+        }
+        expect(sliceEventsForScope(batch, scope)).toEqual([]);
+
+        const session = new SharedStreamSession({
+          publisher: { kind: "custom", sessionId: "invalid-from-now" },
+          scope,
+        });
+        try {
+          const guest = session.knock({ guestName: "Guest" });
+          session.approveGuest(guest.guestId);
+          expect(session.ingestBatch(batch)).toEqual([]);
+          expect(session.ingest(batch[2]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+          expect(session.getRecentEventsForGuest(guest.guestId)).toEqual([]);
+        } finally {
+          session.stop();
+        }
+      }
+    });
+
+    test("last_n rejects NaN, Infinity, -Infinity, negative, and non-integer counts", () => {
+      for (const badCount of [
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        -1,
+        -100,
+        1.5,
+        Number.MAX_SAFE_INTEGER + 1,
+      ]) {
+        const scope: StreamScope = { kind: "session", cutoff: { mode: "last_n", count: badCount } };
+        for (const ev of batch) {
+          expect(evaluateScope(ev, scope)).toEqual({ allowed: false, reason: "before_cutoff" });
+        }
+        expect(sliceEventsForScope(batch, scope)).toEqual([]);
+
+        const session = new SharedStreamSession({
+          publisher: { kind: "custom", sessionId: "invalid-last-n" },
+          scope,
+        });
+        try {
+          const guest = session.knock({ guestName: "Guest" });
+          session.approveGuest(guest.guestId);
+          expect(session.ingestBatch(batch)).toEqual([]);
+          expect(session.ingest(batch[2]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+          expect(session.getRecentEventsForGuest(guest.guestId)).toEqual([]);
+        } finally {
+          session.stop();
+        }
+      }
+
+      // Valid non-negative integer counts continue to behave as expected.
+      expect(sliceEventsForScope(batch, { kind: "session", cutoff: { mode: "last_n", count: 0 } })).toEqual([]);
+      expect(
+        sliceEventsForScope(batch, { kind: "session", cutoff: { mode: "last_n", count: 2 } }).map((e) => e.id),
+      ).toEqual(["h-2", "h-3"]);
+    });
+
+    test("time_window rejects non-finite sinceTs and untilTs", () => {
+      for (const badSince of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const scope: StreamScope = {
+          kind: "session",
+          cutoff: { mode: "time_window", sinceTs: badSince, untilTs: 5_000 },
+        };
+        expect(evaluateScope(batch[1]!, scope)).toEqual({ allowed: false, reason: "before_cutoff" });
+        expect(sliceEventsForScope(batch, scope)).toEqual([]);
+      }
+      for (const badUntil of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const scope: StreamScope = {
+          kind: "session",
+          cutoff: { mode: "time_window", sinceTs: 0, untilTs: badUntil },
+        };
+        expect(evaluateScope(batch[1]!, scope)).toEqual({ allowed: false, reason: "after_cutoff" });
+        expect(sliceEventsForScope(batch, scope)).toEqual([]);
       }
     });
   });

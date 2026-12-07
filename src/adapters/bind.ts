@@ -6,6 +6,13 @@ import {
   type DiscoveredSession,
   type DiscoverSessionsOptions,
 } from "./discover.ts";
+import {
+  fileIdentityEqual,
+  isUnlinkedStat,
+  normalizeFileIdentityId,
+  statSizeToSafeNumber,
+  type FileIdentityId,
+} from "./jsonl-tailer.ts";
 
 /**
  * Zero-Patch Nonce Bind.
@@ -1832,13 +1839,13 @@ function scanFileTailForBindExecution(
   agent: DiscoveredAgentKind,
   nonce: string,
   maxScanBytes: number,
-  expectedIdentity?: { dev?: number; ino?: number },
+  expectedIdentity?: { dev?: FileIdentityId; ino?: FileIdentityId },
   fsOps?: BindScanFsOps,
 ): TailBindScanResult {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
-  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
+  const fsLstatSync = fsOps?.lstatSync ?? ((p: string) => lstatSync(p, { bigint: true }));
   const fsOpenSync = fsOps?.openSync ?? openSync;
-  const fsFstatSync = fsOps?.fstatSync ?? fstatSync;
+  const fsFstatSync = fsOps?.fstatSync ?? ((fd: number) => fstatSync(fd, { bigint: true }));
   const fsReadSync = fsOps?.readSync ?? readSync;
   const fsCloseSync = fsOps?.closeSync ?? closeSync;
   let fd: number | undefined;
@@ -1847,26 +1854,29 @@ function scanFileTailForBindExecution(
     if (fsRealpathSync(sourceLocation) !== sourceLocation) return "unreadable";
     fd = fsOpenSync(sourceLocation, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     const stat = fsFstatSync(fd);
-    if (!stat.isFile() || stat.nlink === 0 || !Number.isFinite(stat.size) || stat.size < 0) return "unreadable";
-    if (expectedIdentity?.dev !== undefined && stat.dev !== expectedIdentity.dev) return "unreadable";
-    if (expectedIdentity?.ino !== undefined && stat.ino !== expectedIdentity.ino) return "unreadable";
+    const statDev = normalizeFileIdentityId(stat.dev);
+    const statIno = normalizeFileIdentityId(stat.ino);
+    if (!stat.isFile() || isUnlinkedStat(stat) || statDev === null || statIno === null) return "unreadable";
+    const statSize = statSizeToSafeNumber(stat);
+    if (expectedIdentity?.dev !== undefined && !fileIdentityEqual(statDev, expectedIdentity.dev)) return "unreadable";
+    if (expectedIdentity?.ino !== undefined && !fileIdentityEqual(statIno, expectedIdentity.ino)) return "unreadable";
 
     const verifyPostReadPathIdentity = (): boolean => {
       const pathStat = fsLstatSync(sourceLocation);
-      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0) return false;
-      if (pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) return false;
-      if (expectedIdentity?.dev !== undefined && pathStat.dev !== expectedIdentity.dev) return false;
-      if (expectedIdentity?.ino !== undefined && pathStat.ino !== expectedIdentity.ino) return false;
+      if (pathStat.isSymbolicLink() || !pathStat.isFile() || isUnlinkedStat(pathStat)) return false;
+      if (!fileIdentityEqual(pathStat.dev, statDev) || !fileIdentityEqual(pathStat.ino, statIno)) return false;
+      if (expectedIdentity?.dev !== undefined && !fileIdentityEqual(pathStat.dev, expectedIdentity.dev)) return false;
+      if (expectedIdentity?.ino !== undefined && !fileIdentityEqual(pathStat.ino, expectedIdentity.ino)) return false;
       if (fsRealpathSync(sourceLocation) !== sourceLocation) return false;
       return true;
     };
 
-    if (stat.size === 0) {
+    if (statSize === 0) {
       return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
     }
 
-    const length = Math.min(stat.size, maxScanBytes);
-    const start = stat.size - length;
+    const length = Math.min(statSize, maxScanBytes);
+    const start = statSize - length;
     const hasPrecedingByte = start > 0;
     const readStart = hasPrecedingByte ? start - 1 : 0;
     const readLength = length + (hasPrecedingByte ? 1 : 0);
@@ -1916,7 +1926,7 @@ function scanFileTailForBindExecution(
  * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate.
  */
 export function scanCandidatesForBindNonce<
-  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: FileIdentityId; ino?: FileIdentityId },
 >(
   nonce: string,
   candidates: readonly T[],

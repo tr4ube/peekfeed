@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, statSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
@@ -6,7 +6,12 @@ import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import {
   JsonlFileTailer,
   SourceLostError,
+  fileIdentityEqual,
+  isUnlinkedStat,
+  normalizeFileIdentityId,
+  statSizeToSafeNumber,
   streamCompleteJsonlLinesFromFd,
+  type FileStatLike,
   type StreamJsonlOptions,
 } from "./jsonl-tailer.ts";
 
@@ -18,8 +23,8 @@ export interface CodexAdapterOptions {
   sessionsDir?: string;
   pollIntervalMs?: number;
   historyReadChunk?: StreamJsonlOptions["readChunk"];
-  historyLstatSync?: (path: string) => Stats;
-  historyFstatSync?: (fd: number) => Stats;
+  historyLstatSync?: (path: string) => FileStatLike;
+  historyFstatSync?: (fd: number) => FileStatLike;
 }
 
 interface CodexRolloutLine {
@@ -1825,8 +1830,8 @@ interface CodexHistoryHandoff {
   offset: number;
   minObservedSize: number;
   prefixSha256: string;
-  dev: number;
-  ino: number;
+  dev: bigint;
+  ino: bigint;
   parser: CodexSessionParser;
 }
 
@@ -1835,16 +1840,16 @@ export class CodexCliAdapter implements PublisherAdapter {
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
   private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
-  private readonly historyLstatFn: (path: string) => Stats;
-  private readonly historyFstatFn: (fd: number) => Stats;
+  private readonly historyLstatFn: (path: string) => FileStatLike;
+  private readonly historyFstatFn: (fd: number) => FileStatLike;
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, CodexHistoryHandoff>();
 
   constructor(options: CodexAdapterOptions = {}) {
     this.sessionsDir = options.sessionsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
     this.historyReadChunk = options.historyReadChunk;
-    this.historyLstatFn = options.historyLstatSync ?? ((path) => lstatSync(path));
-    this.historyFstatFn = options.historyFstatSync ?? ((fd) => fstatSync(fd));
+    this.historyLstatFn = options.historyLstatSync ?? ((path) => lstatSync(path, { bigint: true }));
+    this.historyFstatFn = options.historyFstatSync ?? ((fd) => fstatSync(fd, { bigint: true }));
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -1894,37 +1899,45 @@ export class CodexCliAdapter implements PublisherAdapter {
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError(`Codex session source is a symlink or non-file: ${session.sourceLocation}`);
     }
+    const pathDev = normalizeFileIdentityId(pathStat.dev);
+    const pathIno = normalizeFileIdentityId(pathStat.ino);
+    if (pathDev === null || pathIno === null) {
+      throw new SourceLostError(`Codex session source identity is invalid or lossy: ${session.sourceLocation}`);
+    }
+    const pathSize = statSizeToSafeNumber(pathStat);
     const fd = openSync(
       session.sourceLocation,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
     );
     const parser = new CodexSessionParser();
     const events: RawAgentEvent[] = [];
-    let dev: number;
-    let ino: number;
+    let dev: bigint;
+    let ino: bigint;
     let consumedOffset = 0;
     let consumedSha256 = "";
     let minObservedSize = 0;
     try {
       const st = this.historyFstatFn(fd);
-      if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
+      const stDev = normalizeFileIdentityId(st.dev);
+      const stIno = normalizeFileIdentityId(st.ino);
+      if (!st.isFile() || stDev === null || stIno === null || stDev !== pathDev || stIno !== pathIno) {
         throw new SourceLostError(`Codex session source identity changed during open: ${session.sourceLocation}`);
       }
-      if (st.nlink === 0) {
+      if (isUnlinkedStat(st)) {
         throw new SourceLostError("Codex session source has been unlinked");
       }
-      if (session.pinnedDev !== undefined && st.dev !== session.pinnedDev) {
+      if (session.pinnedDev !== undefined && !fileIdentityEqual(stDev, session.pinnedDev)) {
         throw new SourceLostError("Codex session source device does not match pin");
       }
-      if (session.pinnedIno !== undefined && st.ino !== session.pinnedIno) {
+      if (session.pinnedIno !== undefined && !fileIdentityEqual(stIno, session.pinnedIno)) {
         throw new SourceLostError("Codex session source inode does not match pin");
       }
-      if (st.size < pathStat.size) {
+      const targetSize = statSizeToSafeNumber(st);
+      if (targetSize < pathSize) {
         throw new SourceLostError(`Codex session source shrunk during open: ${session.sourceLocation}`);
       }
-      dev = st.dev;
-      ino = st.ino;
-      const targetSize = st.size;
+      dev = stDev;
+      ino = stIno;
       const result = streamCompleteJsonlLinesFromFd(
         fd,
         (trimmed) => {
@@ -1937,7 +1950,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
       consumedOffset = result.consumedOffset;
       consumedSha256 = result.consumedSha256;
-      minObservedSize = Math.max(targetSize, pathStat.size, result.bytesRead);
+      minObservedSize = Math.max(targetSize, pathSize, result.bytesRead);
     } finally {
       try {
         closeSync(fd);
@@ -1973,8 +1986,8 @@ export class CodexCliAdapter implements PublisherAdapter {
           this.historyHandoffs.delete(session);
         } else {
           if (
-            (session.pinnedDev !== undefined && session.pinnedDev !== candidate.dev) ||
-            (session.pinnedIno !== undefined && session.pinnedIno !== candidate.ino)
+            (session.pinnedDev !== undefined && !fileIdentityEqual(session.pinnedDev, candidate.dev)) ||
+            (session.pinnedIno !== undefined && !fileIdentityEqual(session.pinnedIno, candidate.ino))
           ) {
             throw new SourceLostError("Source file identity does not match history handoff");
           }

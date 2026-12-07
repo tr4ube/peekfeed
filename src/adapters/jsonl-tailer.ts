@@ -1,5 +1,52 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, watch, type FSWatcher, type Stats } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  watch,
+  type BigIntStats,
+  type FSWatcher,
+  type Stats,
+} from "node:fs";
+
+export type FileIdentityId = bigint | number;
+export type FileStatLike = Stats | BigIntStats;
+
+export function normalizeFileIdentityId(value: FileIdentityId): bigint | null {
+  if (typeof value === "bigint") {
+    return value >= 0n ? value : null;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+  return null;
+}
+
+export function fileIdentityEqual(a: FileIdentityId, b: FileIdentityId): boolean {
+  const normA = normalizeFileIdentityId(a);
+  const normB = normalizeFileIdentityId(b);
+  return normA !== null && normB !== null && normA === normB;
+}
+
+export function isUnlinkedStat(stat: FileStatLike): boolean {
+  return stat.nlink === 0 || stat.nlink === 0n;
+}
+
+export function statSizeToSafeNumber(stat: FileStatLike): number {
+  if (typeof stat.size === "bigint") {
+    if (stat.size < 0n || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new SourceLostError("Source file size out of safe integer range");
+    }
+    return Number(stat.size);
+  }
+  if (!Number.isSafeInteger(stat.size) || stat.size < 0) {
+    throw new SourceLostError("Source file size out of safe integer range");
+  }
+  return stat.size;
+}
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
@@ -53,8 +100,12 @@ export interface StreamJsonlResult {
   consumedOffset: number;
   /** Hex-encoded SHA-256 digest of the exact consumed prefix bytes `[0, consumedOffset)`. */
   consumedSha256: string;
+  /** Hex-encoded SHA-256 digest of all read bytes `[0, bytesRead)` (including any incomplete trailing line). */
+  bytesReadSha256: string;
   /** True when unconsumed trailing bytes remain after the last consumed line (an incomplete trailing record). */
   hasTrailingIncomplete: boolean;
+  /** Copy of unconsumed trailing bytes `[consumedOffset, bytesRead)` when `hasTrailingIncomplete` is true. */
+  trailingPendingBytes?: Buffer;
   /** True when `readSync` reached EOF before `maxBytes` (file shrunk during read). */
   eofEarly: boolean;
 }
@@ -72,12 +123,15 @@ export function streamCompleteJsonlLinesFromFd(
   options: StreamJsonlOptions,
 ): StreamJsonlResult {
   const consumedHash = createHash("sha256");
+  const fullHash = createHash("sha256");
   const maxBytes = Math.max(0, options.maxBytes);
   if (maxBytes === 0) {
+    const emptyDigest = consumedHash.digest("hex");
     return {
       bytesRead: 0,
       consumedOffset: 0,
-      consumedSha256: consumedHash.digest("hex"),
+      consumedSha256: emptyDigest,
+      bytesReadSha256: emptyDigest,
       hasTrailingIncomplete: false,
       eofEarly: false,
     };
@@ -103,6 +157,7 @@ export function streamCompleteJsonlLinesFromFd(
     const chunkStartOffset = bytesRead;
     bytesRead += n;
     const incoming = readBuf.subarray(0, n);
+    fullHash.update(incoming);
 
     let cursor = 0;
     let nlIdx = incoming.indexOf(0x0a, cursor);
@@ -188,11 +243,20 @@ export function streamCompleteJsonlLinesFromFd(
     }
   }
 
+  const trailingPendingBytes =
+    pendingBytes > 0
+      ? pendingChunks.length === 1
+        ? Buffer.from(pendingChunks[0]!)
+        : Buffer.concat(pendingChunks, pendingBytes)
+      : undefined;
+
   return {
     bytesRead,
     consumedOffset,
     consumedSha256: consumedHash.digest("hex"),
+    bytesReadSha256: fullHash.digest("hex"),
     hasTrailingIncomplete: pendingBytes > 0,
+    trailingPendingBytes,
     eofEarly,
   };
 }
@@ -216,10 +280,10 @@ export interface JsonlTailerOptions {
   chunkSize?: number;
   /** Maximum retained/decoded bytes for a single live line before stopping with JsonlLineTooLongError (default: 16 MiB). */
   maxLineBytes?: number;
-  /** Expected device ID for strict open-fd pinning. */
-  pinnedDev?: number;
-  /** Expected inode for strict open-fd pinning. */
-  pinnedIno?: number;
+  /** Expected device ID for strict open-fd pinning (lossless bigint preferred). */
+  pinnedDev?: FileIdentityId;
+  /** Expected inode for strict open-fd pinning (lossless bigint preferred). */
+  pinnedIno?: FileIdentityId;
   /** Explicit starting byte offset (overrides startFrom when provided). */
   startOffset?: number;
   /**
@@ -246,10 +310,10 @@ export interface JsonlTailerOptions {
   initialPendingBytes?: Buffer;
   /** Stop with SourceLostError if file shrinks below current offset (default: true). */
   failOnShrink?: boolean;
-  /** Optional custom `fstatSync` hook (defaults to `fs.fstatSync`). */
-  fstatSync?: (fd: number) => Stats;
-  /** Optional custom `lstatSync` hook (defaults to `fs.lstatSync`). */
-  lstatSync?: (path: string) => Stats;
+  /** Optional custom `fstatSync` hook (defaults to `fs.fstatSync(fd, { bigint: true })`). */
+  fstatSync?: (fd: number) => FileStatLike;
+  /** Optional custom `lstatSync` hook (defaults to `fs.lstatSync(path, { bigint: true })`). */
+  lstatSync?: (path: string) => FileStatLike;
   /** Optional custom `readSync` hook (defaults to `fs.readSync`). */
   readSync?: (fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => number;
 }
@@ -270,8 +334,8 @@ export class JsonlFileTailer {
   private readonly expectedPrefixBytes?: number;
   private readonly failOnShrink: boolean;
   private readonly strictPin: boolean;
-  private readonly fstatFn: (fd: number) => Stats;
-  private readonly lstatFn: (path: string) => Stats;
+  private readonly fstatFn: (fd: number) => FileStatLike;
+  private readonly lstatFn: (path: string) => FileStatLike;
   private readonly readFn: (
     fd: number,
     buffer: Buffer,
@@ -285,8 +349,8 @@ export class JsonlFileTailer {
   private pendingBytes = 0;
   private pendingLineStartOffset?: number;
   private fd?: number;
-  private pinnedDev?: number;
-  private pinnedIno?: number;
+  private pinnedDev?: bigint;
+  private pinnedIno?: bigint;
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
@@ -336,14 +400,26 @@ export class JsonlFileTailer {
       throw new SourceLostError("Invalid expected prefix digest");
     }
     this.failOnShrink = options.failOnShrink ?? true;
-    this.pinnedDev = options.pinnedDev;
-    this.pinnedIno = options.pinnedIno;
+    if (options.pinnedDev !== undefined) {
+      const normalizedDev = normalizeFileIdentityId(options.pinnedDev);
+      if (normalizedDev === null) {
+        throw new SourceLostError("Invalid or lossy pinned device ID");
+      }
+      this.pinnedDev = normalizedDev;
+    }
+    if (options.pinnedIno !== undefined) {
+      const normalizedIno = normalizeFileIdentityId(options.pinnedIno);
+      if (normalizedIno === null) {
+        throw new SourceLostError("Invalid or lossy pinned inode");
+      }
+      this.pinnedIno = normalizedIno;
+    }
     this.strictPin =
       options.pinnedDev !== undefined ||
       options.pinnedIno !== undefined ||
       options.expectedPrefixSha256 !== undefined;
-    this.fstatFn = options.fstatSync ?? ((fd) => fstatSync(fd));
-    this.lstatFn = options.lstatSync ?? ((path) => lstatSync(path));
+    this.fstatFn = options.fstatSync ?? ((fd) => fstatSync(fd, { bigint: true }));
+    this.lstatFn = options.lstatSync ?? ((path) => lstatSync(path, { bigint: true }));
     this.readFn = options.readSync ?? ((fd, buf, off, len, pos) => readSync(fd, buf, off, len, pos));
 
     try {
@@ -365,7 +441,7 @@ export class JsonlFileTailer {
   }
 
   private openPinnedFd(): void {
-    let pathStat: Stats;
+    let pathStat: FileStatLike;
     try {
       pathStat = this.lstatFn(this.filePath);
     } catch (err) {
@@ -378,6 +454,12 @@ export class JsonlFileTailer {
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError("Source file is a symlink or non-file");
     }
+    const pathDev = normalizeFileIdentityId(pathStat.dev);
+    const pathIno = normalizeFileIdentityId(pathStat.ino);
+    if (pathDev === null || pathIno === null) {
+      throw new SourceLostError("Source file identity is invalid or lossy");
+    }
+    const pathSize = statSizeToSafeNumber(pathStat);
     let fd: number;
     try {
       fd = openSync(
@@ -396,36 +478,45 @@ export class JsonlFileTailer {
     }
     try {
       const fdStat = this.fstatFn(fd);
-      if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+      const fdDev = normalizeFileIdentityId(fdStat.dev);
+      const fdIno = normalizeFileIdentityId(fdStat.ino);
+      if (
+        !fdStat.isFile() ||
+        fdDev === null ||
+        fdIno === null ||
+        fdDev !== pathDev ||
+        fdIno !== pathIno
+      ) {
         throw new SourceLostError("Source file identity changed during open");
       }
-      if (this.pinnedDev !== undefined && fdStat.dev !== this.pinnedDev) {
+      if (this.pinnedDev !== undefined && fdDev !== this.pinnedDev) {
         throw new SourceLostError("Source file device does not match pin");
       }
-      if (this.pinnedIno !== undefined && fdStat.ino !== this.pinnedIno) {
+      if (this.pinnedIno !== undefined && fdIno !== this.pinnedIno) {
         throw new SourceLostError("Source file inode does not match pin");
       }
-      if (fdStat.nlink === 0) {
+      if (isUnlinkedStat(fdStat)) {
         throw new SourceLostError("Source file has been unlinked");
       }
+      const fdSize = statSizeToSafeNumber(fdStat);
       const minRequiredSize = Math.max(0, this.explicitStartOffset ?? 0, this.minObservedSize);
       if (
         (this.explicitStartOffset !== undefined || this.minObservedSize > 0) &&
-        (pathStat.size < minRequiredSize || fdStat.size < minRequiredSize)
+        (pathSize < minRequiredSize || fdSize < minRequiredSize)
       ) {
         throw new SourceLostError("Source file shrunk before live tailing started");
       }
-      if (this.failOnShrink && fdStat.size < pathStat.size) {
+      if (this.failOnShrink && fdSize < pathSize) {
         throw new SourceLostError("Source file shrunk before live tailing started");
       }
-      let maxObservedSize = Math.max(minRequiredSize, pathStat.size, fdStat.size);
+      let maxObservedSize = Math.max(minRequiredSize, pathSize, fdSize);
       if (this.expectedPrefixSha256 !== undefined) {
         const prefixBytes = this.expectedPrefixBytes ?? this.explicitStartOffset ?? 0;
         if (
           !Number.isSafeInteger(prefixBytes) ||
           prefixBytes < 0 ||
-          pathStat.size < prefixBytes ||
-          fdStat.size < prefixBytes
+          pathSize < prefixBytes ||
+          fdSize < prefixBytes
         ) {
           throw new SourceLostError("Source file prefix length mismatch before live tailing started");
         }
@@ -449,32 +540,33 @@ export class JsonlFileTailer {
             verifiedPos += n;
           }
           const postVerifyStat = this.fstatFn(fd);
+          const postVerifySize = statSizeToSafeNumber(postVerifyStat);
           const requiredPostVerifySize = this.failOnShrink
             ? maxObservedSize
             : Math.max(minRequiredSize, prefixBytes);
           if (
             !postVerifyStat.isFile() ||
-            postVerifyStat.nlink === 0 ||
-            postVerifyStat.dev !== fdStat.dev ||
-            postVerifyStat.ino !== fdStat.ino ||
-            postVerifyStat.size < requiredPostVerifySize
+            isUnlinkedStat(postVerifyStat) ||
+            !fileIdentityEqual(postVerifyStat.dev, fdDev) ||
+            !fileIdentityEqual(postVerifyStat.ino, fdIno) ||
+            postVerifySize < requiredPostVerifySize
           ) {
             throw new SourceLostError("Source file changed while verifying handoff prefix");
           }
-          maxObservedSize = Math.max(maxObservedSize, postVerifyStat.size);
+          maxObservedSize = Math.max(maxObservedSize, postVerifySize);
         }
         const actualDigest = hash.digest("hex");
         if (!sha256HexEqual(actualDigest, this.expectedPrefixSha256)) {
           throw new SourceLostError("Source file prefix digest mismatch before live tailing started");
         }
       }
-      this.pinnedDev = fdStat.dev;
-      this.pinnedIno = fdStat.ino;
+      this.pinnedDev = fdDev;
+      this.pinnedIno = fdIno;
       this.fd = fd;
       if (this.explicitStartOffset !== undefined) {
         this.offset = Math.max(0, this.explicitStartOffset);
       } else {
-        this.offset = this.startFrom === "start" ? 0 : fdStat.size;
+        this.offset = this.startFrom === "start" ? 0 : fdSize;
       }
       this.minObservedSize = Math.max(this.minObservedSize, this.offset, maxObservedSize);
       this.pendingLineStartOffset =
@@ -523,16 +615,21 @@ export class JsonlFileTailer {
         }
 
         const fdStat = this.fstatFn(this.fd!);
-        if (!fdStat.isFile() || fdStat.nlink === 0) {
+        if (!fdStat.isFile() || isUnlinkedStat(fdStat)) {
           failLost("Source file was unlinked during live tailing");
           return;
         }
-        if (fdStat.ino !== this.pinnedIno || fdStat.dev !== this.pinnedDev) {
+        if (
+          this.pinnedIno === undefined ||
+          this.pinnedDev === undefined ||
+          !fileIdentityEqual(fdStat.ino, this.pinnedIno) ||
+          !fileIdentityEqual(fdStat.dev, this.pinnedDev)
+        ) {
           failLost("Source file descriptor identity mismatch during live tailing");
           return;
         }
 
-        let pathStat;
+        let pathStat: FileStatLike;
         try {
           pathStat = this.lstatFn(this.filePath);
         } catch (err) {
@@ -547,38 +644,43 @@ export class JsonlFileTailer {
           failLost("Source file became a symlink or non-file; stopped tailing");
           return;
         }
-        if (pathStat.ino !== this.pinnedIno || pathStat.dev !== this.pinnedDev) {
+        if (
+          !fileIdentityEqual(pathStat.ino, this.pinnedIno) ||
+          !fileIdentityEqual(pathStat.dev, this.pinnedDev)
+        ) {
           failLost("Source file identity changed during live tailing; stopped for safety");
           return;
         }
 
+        const fdSize = statSizeToSafeNumber(fdStat);
+        const pathSize = statSizeToSafeNumber(pathStat);
         const shrinkFloor = Math.max(this.offset, this.minObservedSize);
-        if (fdStat.size < shrinkFloor) {
+        if (fdSize < shrinkFloor) {
           if (this.failOnShrink) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
           }
           this.offset = 0;
-          this.minObservedSize = fdStat.size;
+          this.minObservedSize = fdSize;
           this.pendingChunks = [];
           this.pendingBytes = 0;
           this.pendingLineStartOffset = undefined;
         }
-        this.minObservedSize = Math.max(this.minObservedSize, fdStat.size);
-        if (pathStat.size < Math.max(this.offset, this.minObservedSize)) {
+        this.minObservedSize = Math.max(this.minObservedSize, fdSize);
+        if (pathSize < Math.max(this.offset, this.minObservedSize)) {
           if (this.failOnShrink) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
           }
           this.offset = 0;
-          this.minObservedSize = pathStat.size;
+          this.minObservedSize = pathSize;
           this.pendingChunks = [];
           this.pendingBytes = 0;
           this.pendingLineStartOffset = undefined;
           return;
         }
-        this.minObservedSize = Math.max(this.minObservedSize, pathStat.size);
-        const targetSize = fdStat.size;
+        this.minObservedSize = Math.max(this.minObservedSize, pathSize);
+        const targetSize = fdSize;
         if (targetSize <= this.offset) {
           return;
         }
@@ -590,19 +692,23 @@ export class JsonlFileTailer {
           const bytesRead = this.readFn(this.fd, readBuf, 0, toRead, readStartOffset);
           if (bytesRead < toRead && this.failOnShrink) {
             const postReadStat = this.fstatFn(this.fd);
-            if (!postReadStat.isFile() || postReadStat.nlink === 0) {
+            if (!postReadStat.isFile() || isUnlinkedStat(postReadStat)) {
               failLost("Source file was unlinked during live tailing");
               return;
             }
-            if (postReadStat.ino !== this.pinnedIno || postReadStat.dev !== this.pinnedDev) {
+            if (
+              !fileIdentityEqual(postReadStat.ino, this.pinnedIno) ||
+              !fileIdentityEqual(postReadStat.dev, this.pinnedDev)
+            ) {
               failLost("Source file descriptor identity mismatch during live tailing");
               return;
             }
-            if (postReadStat.size < Math.max(this.offset, this.minObservedSize)) {
+            const postReadSize = statSizeToSafeNumber(postReadStat);
+            if (postReadSize < Math.max(this.offset, this.minObservedSize)) {
               failLost("Source file shrunk or rotated during live tailing");
               return;
             }
-            this.minObservedSize = Math.max(this.minObservedSize, postReadStat.size);
+            this.minObservedSize = Math.max(this.minObservedSize, postReadSize);
           }
           if (bytesRead <= 0) {
             break;

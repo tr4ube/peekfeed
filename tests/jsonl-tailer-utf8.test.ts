@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import {
   appendFileSync,
   closeSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -11,10 +12,11 @@ import {
   truncateSync,
   writeFileSync,
   writeSync,
+  type BigIntStats,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JsonlFileTailer, JsonlLineTooLongError } from "../src/adapters/jsonl-tailer.ts";
+import { JsonlFileTailer, JsonlLineTooLongError, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 
 interface LineCollector {
   readonly lines: string[];
@@ -659,6 +661,118 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
             pollIntervalMs: 10,
           }),
       ).toThrow(JsonlLineTooLongError);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("compares 64-bit dev/ino losslessly and rejects distinct inodes that round to the same JS number", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-bigint-ino-"));
+    try {
+      const filePath = join(tempDir, "large-inode.jsonl");
+      const line1 = JSON.stringify({ step: 1, msg: "initial" }) + "\n";
+      const line2 = JSON.stringify({ step: 2, msg: "after-replacement" }) + "\n";
+      writeFileSync(filePath, line1, "utf8");
+
+      const inoA = 9007199254740992n; // 2^53
+      const inoB = 9007199254740993n; // 2^53 + 1
+      const devA = 9007199254740994n;
+      const devB = 9007199254740995n;
+      // Sanity check: both inodes collapse to the identical IEEE-754 number.
+      expect(Number(inoA)).toBe(Number(inoB));
+      expect(inoA).not.toBe(inoB);
+
+      const withIdentity = (base: BigIntStats, dev: bigint, ino: bigint): BigIntStats =>
+        Object.assign(Object.create(Object.getPrototypeOf(base)), base, { dev, ino });
+
+      // 1. Open-time pin check must reject 9007199254740993n when pinned to 9007199254740992n.
+      expect(
+        () =>
+          new JsonlFileTailer(filePath, {
+            startFrom: "start",
+            pinnedDev: devA,
+            pinnedIno: inoA,
+            lstatSync: (p) => withIdentity(lstatSync(p, { bigint: true }), devA, inoB),
+            fstatSync: (fd) => withIdentity(fstatSync(fd, { bigint: true }), devA, inoB),
+          }),
+      ).toThrow(SourceLostError);
+
+      // 2. Open-time device mismatch on large 64-bit dev values must also fail closed.
+      expect(
+        () =>
+          new JsonlFileTailer(filePath, {
+            startFrom: "start",
+            pinnedDev: devA,
+            pinnedIno: inoA,
+            lstatSync: (p) => withIdentity(lstatSync(p, { bigint: true }), devB, inoA),
+            fstatSync: (fd) => withIdentity(fstatSync(fd, { bigint: true }), devB, inoA),
+          }),
+      ).toThrow(SourceLostError);
+
+      // 3. Lossy JS number > Number.MAX_SAFE_INTEGER fails closed rather than silently comparing.
+      expect(
+        () =>
+          new JsonlFileTailer(filePath, {
+            startFrom: "start",
+            pinnedDev: 1,
+            pinnedIno: Number(inoA),
+          }),
+      ).toThrow(SourceLostError);
+
+      // 4. Live replacement swapping path inode from 9007199254740992n to 9007199254740993n during
+      //    drain must fail closed with SourceLostError and emit zero lines from the replacement.
+      let replacedOnDisk = false;
+      const tailerSwap = new JsonlFileTailer(filePath, {
+        startFrom: "end",
+        pollIntervalMs: 10,
+        pinnedDev: devA,
+        pinnedIno: inoA,
+        lstatSync: (p) => withIdentity(lstatSync(p, { bigint: true }), devA, replacedOnDisk ? inoB : inoA),
+        fstatSync: (fd) => withIdentity(fstatSync(fd, { bigint: true }), devA, inoA),
+      });
+      const swapLines: string[] = [];
+      const swapErrors: Error[] = [];
+      const stopSwap = tailerSwap.start(
+        (line) => swapLines.push(line),
+        (err) => swapErrors.push(err),
+      );
+      try {
+        replacedOnDisk = true;
+        appendFileSync(filePath, line2, "utf8");
+        const deadline = Date.now() + 2000;
+        while (swapErrors.length < 1 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        expect(swapErrors).toHaveLength(1);
+        expect(swapErrors[0]).toBeInstanceOf(SourceLostError);
+        expect(swapLines).toEqual([]);
+      } finally {
+        stopSwap();
+      }
+
+      // 5. Positive control: matching 64-bit bigint dev/ino succeeds and delivers lines cleanly.
+      const tailerOk = new JsonlFileTailer(filePath, {
+        startFrom: "start",
+        pollIntervalMs: 10,
+        pinnedDev: devA,
+        pinnedIno: inoB,
+        lstatSync: (p) => withIdentity(lstatSync(p, { bigint: true }), devA, inoB),
+        fstatSync: (fd) => withIdentity(fstatSync(fd, { bigint: true }), devA, inoB),
+      });
+      const okLines: string[] = [];
+      const okErrors: Error[] = [];
+      const stopOk = tailerOk.start(
+        (line) => okLines.push(line),
+        (err) => okErrors.push(err),
+      );
+      try {
+        expect(okErrors).toEqual([]);
+        expect(okLines).toHaveLength(2);
+        expect(JSON.parse(okLines[0]!)).toEqual({ step: 1, msg: "initial" });
+        expect(JSON.parse(okLines[1]!)).toEqual({ step: 2, msg: "after-replacement" });
+      } finally {
+        stopOk();
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

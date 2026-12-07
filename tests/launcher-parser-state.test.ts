@@ -5572,11 +5572,16 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     ).toBe(true);
   });
 
-  test("Re-review Finding 1: shareAll seeds verified trailing partial bytes into tailer so same-length in-place rewrite during handoff cannot alter the completed record", async () => {
+  test("Re-review Finding 1: shareAll verifies full previewed byte range including trailing partial record and fails closed on in-place partial rewrite", async () => {
     const now = Date.now();
+    const otherWorkspaceDir = join(root, "repo-delta");
+    mkdirSync(join(otherWorkspaceDir, ".git"), { recursive: true });
+    expect(Buffer.byteLength(otherWorkspaceDir, "utf8")).toBe(Buffer.byteLength(workspaceDir, "utf8"));
 
-    // Case A: Same-length in-place overwrite of trailing partial prefix right after preview hash
-    // verification (before tailer open/drain), with newline suffix arriving after start() returns.
+    // Case A: Same-length in-place overwrite of trailing partial prefix (including workspace `cwd`
+    // change) right after preview hash verification (before tailer open/drain), without suffix yet.
+    // Must fail closed with HTTP 409 `source_lost` so the launcher never stitches an old cached
+    // prefix to a later disk suffix.
     const transcriptA = join(claudeDir, "proj-handoff-rewrite-a", "claude-handoff-rewrite-a.jsonl");
     mkdirSync(dirname(transcriptA), { recursive: true });
     const completeLineA =
@@ -5595,7 +5600,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       ',"message":{"role":"assistant","content":"VERIFIED_PREFIX_A_12345';
     const tamperedPrefixA =
       '{"type":"assistant","uuid":"handoff-a-2","cwd":' +
-      JSON.stringify(workspaceDir) +
+      JSON.stringify(otherWorkspaceDir) +
       ',"timestamp":' +
       String(now + 200) +
       ',"message":{"role":"assistant","content":"TAMPERED_PREFIX_A_99999';
@@ -5652,27 +5657,17 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       }),
     });
     expect(rewroteA).toBe(true);
-    expect(startResA.status).toBe(200);
-    const shareA = (await startResA.json()) as ActiveShareSummary;
-    const guestA = await knockGuest(shareA.localUrl);
-
-    // Append completing suffix + newline AFTER the disk prefix was overwritten in-place
-    appendFileSync(transcriptA, suffixA, "utf8");
-
-    let eventsA: ProjectedStreamEvent[] = [];
-    await waitFor(async () => {
-      eventsA = await fetchGuestEvents(shareA.localUrl, guestA);
-      return eventsA.some(
-        (e) => e.kind === "chat" && e.payload.text === "VERIFIED_PREFIX_A_12345_COMPLETED_SUFFIX_A",
-      );
-    });
-    const serializedA = JSON.stringify(eventsA);
-    expect(serializedA).toContain("VERIFIED_PREFIX_A_12345_COMPLETED_SUFFIX_A");
-    expect(serializedA).not.toContain("TAMPERED_PREFIX_A_99999");
+    expect(startResA.status).toBe(409);
+    expect(await startResA.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+    const activeA = (await (
+      await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getA })
+    ).json()) as { active: boolean };
+    expect(activeA.active).toBe(false);
     await closeLauncher(launcher);
 
-    // Case B: Same-length overwrite AND completing suffix + newline BOTH arrive during the handoff
-    // window before JsonlFileTailer opens (so the record completes during the synchronous initial drain).
+    // Case B: Same-length overwrite of trailing partial record AND completing suffix + newline BOTH
+    // arrive during the handoff window before JsonlFileTailer opens. Must ALSO fail closed with
+    // HTTP 409 `source_lost` instead of publishing a stitched record that never existed on disk.
     const transcriptB = join(claudeDir, "proj-handoff-rewrite-b", "claude-handoff-rewrite-b.jsonl");
     mkdirSync(dirname(transcriptB), { recursive: true });
     const completeLineB =
@@ -5691,7 +5686,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       ',"message":{"role":"assistant","content":"VERIFIED_PREFIX_B_ABCDE';
     const tamperedPrefixB =
       '{"type":"assistant","uuid":"handoff-b-2","cwd":' +
-      JSON.stringify(workspaceDir) +
+      JSON.stringify(otherWorkspaceDir) +
       ',"timestamp":' +
       String(now + 300) +
       ',"message":{"role":"assistant","content":"TAMPERED_PREFIX_B_ZZZZZ';
@@ -5749,14 +5744,122 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       }),
     });
     expect(rewroteB).toBe(true);
-    expect(startResB.status).toBe(200);
-    const shareB = (await startResB.json()) as ActiveShareSummary;
-    const guestB = await knockGuest(shareB.localUrl);
+    expect(startResB.status).toBe(409);
+    expect(await startResB.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+    const activeB = (await (
+      await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getB })
+    ).json()) as { active: boolean };
+    expect(activeB.active).toBe(false);
+    await closeLauncher(launcher);
 
-    const eventsB = await fetchGuestEvents(shareB.localUrl, guestB);
-    const serializedB = JSON.stringify(eventsB);
-    expect(serializedB).toContain("VERIFIED_PREFIX_B_ABCDE_SYNC_DRAIN_SUFFIX_B");
-    expect(serializedB).not.toContain("TAMPERED_PREFIX_B_ZZZZZ");
+    // Case C: Unchanged trailing partial record — completing suffix arrives AFTER start() returns.
+    // Must succeed with HTTP 200 and deliver both history and completed record cleanly.
+    const transcriptC = join(claudeDir, "proj-handoff-unchanged-c", "claude-handoff-unchanged-c.jsonl");
+    mkdirSync(dirname(transcriptC), { recursive: true });
+    writeFileSync(transcriptC, completeLineA + verifiedPrefixA, "utf8");
+    utimesSync(transcriptC, now / 1000, now / 1000);
+
+    const startedC = await createLauncher().start();
+    const { getHeaders: getC, postHeaders: postC } = await bootstrapLauncher(startedC);
+    const { sessions: sessionsC } = (await (
+      await fetch(`${startedC.localUrl}/api/launcher/sessions`, { headers: getC })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessC = sessionsC.find((s) => s.title.includes("claude-handoff-unchanged-c"));
+    expect(sessC).toBeDefined();
+
+    const previewResC = await fetch(`${startedC.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postC,
+      body: JSON.stringify({ pin: sessC!.pin, disclosure: "activity_plus_chat" }),
+    });
+    expect(previewResC.status).toBe(200);
+    const { previewId: previewIdC } = (await previewResC.json()) as { previewId: string };
+
+    const startResC = await fetch(`${startedC.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postC,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessC!.pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: previewIdC,
+      }),
+    });
+    expect(startResC.status).toBe(200);
+    const shareC = (await startResC.json()) as ActiveShareSummary;
+    const guestC = await knockGuest(shareC.localUrl);
+
+    appendFileSync(transcriptC, suffixA, "utf8");
+    let eventsC: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      eventsC = await fetchGuestEvents(shareC.localUrl, guestC);
+      return eventsC.some(
+        (e) => e.kind === "chat" && e.payload.text === "VERIFIED_PREFIX_A_12345_COMPLETED_SUFFIX_A",
+      );
+    });
+    expect(
+      eventsC.filter(
+        (e) => e.kind === "chat" && e.payload.text === "VERIFIED_PREFIX_A_12345_COMPLETED_SUFFIX_A",
+      ),
+    ).toHaveLength(1);
+    await closeLauncher(launcher);
+
+    // Case D: Unchanged trailing partial record — completing suffix arrives during the handoff
+    // window BEFORE JsonlFileTailer opens (so the record completes during the synchronous drain).
+    const transcriptD = join(claudeDir, "proj-handoff-unchanged-d", "claude-handoff-unchanged-d.jsonl");
+    mkdirSync(dirname(transcriptD), { recursive: true });
+    writeFileSync(transcriptD, completeLineB + verifiedPrefixB, "utf8");
+    utimesSync(transcriptD, now / 1000, now / 1000);
+
+    let appendedD = false;
+    const startedD = await createLauncher({
+      previewReadChunk: (fd, buffer, offset, length, position) => {
+        const n = readSync(fd, buffer, offset, length, position);
+        if (!appendedD && position + n >= previewBytesB) {
+          appendedD = true;
+          appendFileSync(transcriptD, suffixB, "utf8");
+        }
+        return n;
+      },
+    }).start();
+    const { getHeaders: getD, postHeaders: postD } = await bootstrapLauncher(startedD);
+    const { sessions: sessionsD } = (await (
+      await fetch(`${startedD.localUrl}/api/launcher/sessions`, { headers: getD })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessD = sessionsD.find((s) => s.title.includes("claude-handoff-unchanged-d"));
+    expect(sessD).toBeDefined();
+
+    const previewResD = await fetch(`${startedD.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postD,
+      body: JSON.stringify({ pin: sessD!.pin, disclosure: "activity_plus_chat" }),
+    });
+    expect(previewResD.status).toBe(200);
+    const { previewId: previewIdD } = (await previewResD.json()) as { previewId: string };
+
+    const startResD = await fetch(`${startedD.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postD,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessD!.pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: previewIdD,
+      }),
+    });
+    expect(appendedD).toBe(true);
+    expect(startResD.status).toBe(200);
+    const shareD = (await startResD.json()) as ActiveShareSummary;
+    const guestD = await knockGuest(shareD.localUrl);
+
+    const eventsD = await fetchGuestEvents(shareD.localUrl, guestD);
+    expect(
+      eventsD.filter(
+        (e) => e.kind === "chat" && e.payload.text === "VERIFIED_PREFIX_B_ABCDE_SYNC_DRAIN_SUFFIX_B",
+      ),
+    ).toHaveLength(1);
   });
 
   test("Re-review Finding 3: Claude same-kind ID reuse clears only that kind so live completions preserve metadata while opposite-kind pre-cutoff entries stay sanitized", async () => {

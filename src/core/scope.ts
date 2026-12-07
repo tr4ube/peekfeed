@@ -307,29 +307,55 @@ function collectExplicitTargets(event: RawAgentEvent): ExplicitTargetsResult {
 
 const MAX_VALID_SCOPE_DATE_MS = 8_640_000_000_000_000;
 
+function isValidCutoffTimestamp(ts: unknown): ts is number {
+  return typeof ts === "number" && Number.isFinite(ts) && Math.abs(ts) <= MAX_VALID_SCOPE_DATE_MS;
+}
+
+function isValidLastNCount(count: unknown): count is number {
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+}
+
 function hasUnusableCutoffTimestamp(event: RawAgentEvent): boolean {
-  return (
-    event.timestampOmitted === true ||
-    typeof event.ts !== "number" ||
-    !Number.isFinite(event.ts) ||
-    Math.abs(event.ts) > MAX_VALID_SCOPE_DATE_MS
-  );
+  return event.timestampOmitted === true || !isValidCutoffTimestamp(event.ts);
 }
 
 export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEvaluation {
-  if (scope.cutoff.mode === "from_now") {
-    if (hasUnusableCutoffTimestamp(event) || event.ts < scope.cutoff.sinceTs) {
-      return { allowed: false, reason: "before_cutoff" };
-    }
+  const cutoff = scope?.cutoff;
+  if (!cutoff || typeof cutoff !== "object") {
+    return { allowed: false, reason: "before_cutoff" };
   }
 
-  if (scope.cutoff.mode === "time_window") {
-    if (hasUnusableCutoffTimestamp(event) || event.ts < scope.cutoff.sinceTs) {
+  if (cutoff.mode === "from_now") {
+    if (
+      !isValidCutoffTimestamp(cutoff.sinceTs) ||
+      hasUnusableCutoffTimestamp(event) ||
+      event.ts < cutoff.sinceTs
+    ) {
       return { allowed: false, reason: "before_cutoff" };
     }
-    if (scope.cutoff.untilTs !== undefined && event.ts > scope.cutoff.untilTs) {
-      return { allowed: false, reason: "after_cutoff" };
+  } else if (cutoff.mode === "time_window") {
+    if (
+      !isValidCutoffTimestamp(cutoff.sinceTs) ||
+      hasUnusableCutoffTimestamp(event) ||
+      event.ts < cutoff.sinceTs
+    ) {
+      return { allowed: false, reason: "before_cutoff" };
     }
+    if (cutoff.untilTs !== undefined) {
+      if (!isValidCutoffTimestamp(cutoff.untilTs) || event.ts > cutoff.untilTs) {
+        return { allowed: false, reason: "after_cutoff" };
+      }
+    }
+  } else if (cutoff.mode === "last_n") {
+    if (!isValidLastNCount(cutoff.count)) {
+      return { allowed: false, reason: "before_cutoff" };
+    }
+  } else if (cutoff.mode === "since_event") {
+    if (typeof cutoff.eventId !== "string" || cutoff.eventId.length === 0) {
+      return { allowed: false, reason: "before_cutoff" };
+    }
+  } else if (cutoff.mode !== "all") {
+    return { allowed: false, reason: "before_cutoff" };
   }
 
   // Malformed context or an incomplete observed-path list can never be verified, so fail closed.
@@ -450,10 +476,17 @@ export function sliceEventsForScope(
   events: readonly RawAgentEvent[],
   scope: StreamScope,
 ): RawAgentEvent[] {
-  const cutoff = scope.cutoff;
+  const cutoff = scope?.cutoff;
+  if (!cutoff || typeof cutoff !== "object") {
+    return [];
+  }
+
   let candidates: RawAgentEvent[];
 
   if (cutoff.mode === "since_event") {
+    if (typeof cutoff.eventId !== "string" || cutoff.eventId.length === 0) {
+      return [];
+    }
     const startIdx = events.findIndex((e) => e.id === cutoff.eventId);
     candidates = startIdx === -1 ? [] : events.slice(startIdx);
   } else {
@@ -463,8 +496,10 @@ export function sliceEventsForScope(
   const filtered = candidates.filter((ev) => evaluateScope(ev, scope).allowed);
 
   if (cutoff.mode === "last_n") {
-    const count = Math.max(0, Math.floor(cutoff.count));
-    return count === 0 ? [] : filtered.slice(-count);
+    if (!isValidLastNCount(cutoff.count) || cutoff.count === 0) {
+      return [];
+    }
+    return filtered.slice(-cutoff.count);
   }
 
   return filtered;

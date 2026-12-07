@@ -688,8 +688,8 @@ describe("Antigravity discovery", () => {
     expect(await discoverSessions({ ...options, antigravityBrainDir: brain })).toEqual([]);
     const grant = consentStore.grant("antigravity", brain);
     const sessions = await discoverSessions(options);
-    const workspaceStat = lstatSync(workspaceDir);
-    const fileStat = lstatSync(source);
+    const workspaceStat = lstatSync(workspaceDir, { bigint: true });
+    const fileStat = lstatSync(source, { bigint: true });
     expect(sessions).toHaveLength(3);
     expect(sessions[0]).toMatchObject({
       sourceLocation: source, resolvable: true, matchesWorkspace: true, resolvedWorkspaceDir: workspaceDir,
@@ -773,7 +773,7 @@ describe("discovery analysis and pasted sources", () => {
     expect(await resolveExplicitSourcePath(basename(source), options)).toMatchObject({
       agent: "generic", matchesWorkspace: true, resolvable: true,
       sourceLocation: source, resolvedWorkspaceDir: workspaceDir,
-      dev: lstatSync(source).dev, ino: lstatSync(source).ino,
+      dev: lstatSync(source, { bigint: true }).dev, ino: lstatSync(source, { bigint: true }).ino,
     });
     await expect(resolveExplicitSourcePath(link, options)).rejects.toThrow(/symlink/i);
     await expect(resolveExplicitSourcePath(outside, options)).rejects.toThrow(/outside/i);

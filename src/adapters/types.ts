@@ -1,4 +1,5 @@
 import type { PublisherKind, RawAgentEvent } from "../core/model.ts";
+import type { FileIdentityId } from "./jsonl-tailer.ts";
 
 export interface SessionDescriptor {
   kind: PublisherKind;
@@ -9,8 +10,8 @@ export interface SessionDescriptor {
   updatedAt?: number;
   sourceLocation: string;
   /** Optional pinned device/inode identity verified via fstat on the open fd. */
-  pinnedDev?: number;
-  pinnedIno?: number;
+  pinnedDev?: FileIdentityId;
+  pinnedIno?: FileIdentityId;
   /** Optional starting byte offset when resuming right after a bounded history read. */
   startOffset?: number;
 }

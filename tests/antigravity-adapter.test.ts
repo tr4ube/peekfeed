@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, symlinkSync, utimesSync,
+  writeFileSync, writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -10,6 +11,7 @@ import {
 } from "../src/adapters/antigravity.ts";
 import { findSessionByBindNonce, isStructuredBindExecutionLine } from "../src/adapters/bind.ts";
 import { discoverSessions } from "../src/adapters/discover.ts";
+import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
@@ -528,5 +530,128 @@ describe("AntigravityTranscriptAdapter", () => {
     expect(events[0]).toMatchObject({ kind: "tool_call", filePath: "docs/design/ui.md", summary: "Read docs/design/ui.md" });
     expect(events[1]).toMatchObject({ kind: "subagent_event", title: "Phone Input Auditor" });
     expect(events[2]).toMatchObject({ kind: "goal_update", goal: "Verify audio" });
+  });
+
+  test("readHistory to watch handoff delivers records appended in the gap and completing trailing partial records exactly once", async () => {
+    const fixture = createFixture();
+    const path = join(fixture, "handoff.jsonl");
+
+    const histIndexed = jsonl({
+      type: "USER_INPUT",
+      step_index: 1,
+      created_at: 1000,
+      content: "<USER_REQUEST>History indexed</USER_REQUEST>",
+    });
+    const histUnindexed = jsonl({
+      type: "PLANNER_RESPONSE",
+      created_at: 1001,
+      content: "History unindexed",
+    });
+    const partialPrefix =
+      '{"type":"PLANNER_RESPONSE","step_index":2,"created_at":1002,"content":"Partial_Prefix_';
+    const partialSuffix = 'Completed_In_Gap"}\n';
+    const gapComplete = jsonl({
+      type: "USER_INPUT",
+      step_index: 3,
+      created_at: 1003,
+      content: "<USER_REQUEST>Appended complete in gap</USER_REQUEST>",
+    });
+    const gapUnindexed = jsonl({
+      type: "PLANNER_RESPONSE",
+      created_at: 1004,
+      content: "Unindexed in gap",
+    });
+    const liveAfterWatch = jsonl({
+      type: "PLANNER_RESPONSE",
+      step_index: 4,
+      created_at: 1005,
+      content: "Live after watch",
+    });
+
+    writeFileSync(path, histIndexed + histUnindexed + partialPrefix, "utf8");
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: 10 });
+    const descriptor = AntigravityTranscriptAdapter.descriptorForFile(path);
+
+    const historyEvents = await adapter.readHistory(descriptor);
+    expect(historyEvents).toHaveLength(2);
+    expect(historyEvents[0]).toMatchObject({ id: "agy-1-user", kind: "message", text: "History indexed" });
+    expect(historyEvents[1]).toMatchObject({ kind: "message", text: "History unindexed" });
+
+    // Append BOTH the completing suffix for the trailing partial record AND complete new records
+    // during the gap between readHistory() and watch().
+    appendFileSync(path, partialSuffix + gapComplete + gapUnindexed, "utf8");
+
+    const watchedEvents: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const liveArrived = Promise.withResolvers<void>();
+    const stop = await adapter.watch(
+      descriptor,
+      (ev) => {
+        watchedEvents.push(ev);
+        if (ev.id === "agy-4-assistant") liveArrived.resolve();
+      },
+      (err) => {
+        errors.push(err);
+        liveArrived.reject(err);
+      },
+    );
+
+    try {
+      // Gap records (completed partial + complete records) are delivered immediately on handoff.
+      expect(watchedEvents.map((e) => (e.kind === "message" ? e.text : e.id))).toEqual([
+        "Partial_Prefix_Completed_In_Gap",
+        "Appended complete in gap",
+        "Unindexed in gap",
+      ]);
+
+      // Parser state (unindexedPrefix & sequence) carried continuously across readHistory -> watch.
+      const histUnindexedId = historyEvents[1]!.id;
+      const gapUnindexedId = watchedEvents[2]!.id;
+      expect(histUnindexedId).toMatch(/^agy-unindexed-[0-9a-f-]+-1-assistant$/);
+      expect(gapUnindexedId).toBe(histUnindexedId.replace(/-1-assistant$/, "-2-assistant"));
+
+      // Subsequent live appends also deliver exactly once.
+      appendFileSync(path, liveAfterWatch, "utf8");
+      await within(liveArrived.promise, 1000);
+      expect(errors).toEqual([]);
+
+      const allEvents = [...historyEvents, ...watchedEvents];
+      expect(allEvents.map((e) => (e.kind === "message" ? e.text : e.id))).toEqual([
+        "History indexed",
+        "History unindexed",
+        "Partial_Prefix_Completed_In_Gap",
+        "Appended complete in gap",
+        "Unindexed in gap",
+        "Live after watch",
+      ]);
+      // Zero duplicate IDs across the entire stream.
+      expect(new Set(allEvents.map((e) => e.id)).size).toBe(allEvents.length);
+    } finally {
+      stop();
+    }
+
+    // Fail-closed check: rewriting the trailing partial record in-place between readHistory()
+    // and watch() must throw SourceLostError instead of stitching old prefix + new suffix.
+    const tamperPath = join(fixture, "handoff-tampered.jsonl");
+    const tamperedPrefix =
+      '{"type":"PLANNER_RESPONSE","step_index":2,"created_at":1002,"content":"TAMPERED_PREFIX';
+    expect(Buffer.byteLength(tamperedPrefix, "utf8")).toBe(Buffer.byteLength(partialPrefix, "utf8"));
+    writeFileSync(tamperPath, histIndexed + partialPrefix, "utf8");
+
+    const tamperDesc = AntigravityTranscriptAdapter.descriptorForFile(tamperPath);
+    const tamperHist = await adapter.readHistory(tamperDesc);
+    expect(tamperHist).toHaveLength(1);
+
+    const rwFd = openSync(tamperPath, "r+");
+    try {
+      const buf = Buffer.from(tamperedPrefix, "utf8");
+      writeSync(rwFd, buf, 0, buf.length, Buffer.byteLength(histIndexed, "utf8"));
+    } finally {
+      closeSync(rwFd);
+    }
+    appendFileSync(tamperPath, partialSuffix, "utf8");
+
+    await expect(adapter.watch(tamperDesc, () => {})).rejects.toThrow(SourceLostError);
   });
 });

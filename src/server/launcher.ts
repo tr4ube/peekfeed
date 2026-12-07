@@ -28,6 +28,9 @@ import {
   JsonlFileTailer,
   JsonlLineTooLongError,
   SourceLostError,
+  fileIdentityEqual,
+  isUnlinkedStat,
+  statSizeToSafeNumber,
   streamCompleteJsonlLinesFromFd,
   type StreamJsonlOptions,
   type StreamJsonlResult,
@@ -2101,8 +2104,8 @@ export class PeekfeedLauncherServer {
   private openVerifiedPinnedCandidate(candidate: PinnedCandidate): {
     fd: number;
     size: number;
-    dev: number;
-    ino: number;
+    dev: bigint;
+    ino: bigint;
     canonicalWorkspaceRoot: string;
   } {
     const { session } = candidate;
@@ -2138,32 +2141,32 @@ export class PeekfeedLauncherServer {
     }
 
     try {
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.nlink === 0) {
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isFile() || isUnlinkedStat(st)) {
         throw new HttpError(409, "stale_selection", "source_invalid");
       }
-      if (session.dev !== undefined && st.dev !== session.dev) {
+      if (session.dev !== undefined && !fileIdentityEqual(st.dev, session.dev)) {
         throw new HttpError(409, "stale_selection", "source_changed");
       }
-      if (session.ino !== undefined && st.ino !== session.ino) {
+      if (session.ino !== undefined && !fileIdentityEqual(st.ino, session.ino)) {
         throw new HttpError(409, "stale_selection", "source_changed");
       }
 
       const wsReal = realpathSync.native(session.resolvedWorkspaceDir);
-      const wsStat = statSync(wsReal);
+      const wsStat = statSync(wsReal, { bigint: true });
       if (!wsStat.isDirectory()) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsDev !== undefined && wsStat.dev !== session.wsDev) {
+      if (session.wsDev !== undefined && !fileIdentityEqual(wsStat.dev, session.wsDev)) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
-      if (session.wsIno !== undefined && wsStat.ino !== session.wsIno) {
+      if (session.wsIno !== undefined && !fileIdentityEqual(wsStat.ino, session.wsIno)) {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
 
       return {
         fd,
-        size: st.size,
+        size: statSizeToSafeNumber(st),
         dev: st.dev,
         ino: st.ino,
         canonicalWorkspaceRoot: wsReal,
@@ -2235,7 +2238,7 @@ export class PeekfeedLauncherServer {
 
     let pinnedCandidate: PinnedCandidate | undefined;
     let verifiedInfo:
-      | { size: number; dev: number; ino: number; canonicalWorkspaceRoot: string }
+      | { size: number; dev: bigint; ino: bigint; canonicalWorkspaceRoot: string }
       | undefined;
     let openFd: number | undefined;
     const closeOpenFd = () => {
@@ -2410,19 +2413,17 @@ export class PeekfeedLauncherServer {
             }
             const { lines: historyLines, consumedOffset } = extractCompleteJsonlLinesFromBuffer(buffer);
             // Seed the tailer with the exact already-verified trailing partial bytes and advance
-            // initialOffset to `boundPreview.maxByteOffset` so the tailer never re-reads those
-            // verified trailing bytes from disk, while cryptographically verifying the consumed
-            // complete-record prefix `[0, consumedOffset)` on live reopen (preventing same-length
-            // in-place rewrites of consumed context records like `session_meta` during handoff).
+            // initialOffset to `boundPreview.maxByteOffset`, while cryptographically verifying the
+            // ENTIRE previewed byte range `[0, buffer.length)` (both complete records and the
+            // seeded trailing partial record) on live reopen so any in-place rewrite fails closed
+            // with `SourceLostError` / HTTP 409 `source_lost` instead of stitching an old prefix
+            // to a rewritten suffix.
             initialOffset = boundPreview.maxByteOffset;
             if (consumedOffset < buffer.length) {
               initialPendingBytes = Buffer.from(buffer.subarray(consumedOffset));
             }
-            expectedPrefixBytes = consumedOffset;
-            expectedPrefixSha256 =
-              consumedOffset === buffer.length
-                ? sha256
-                : createHash("sha256").update(buffer.subarray(0, consumedOffset)).digest("hex");
+            expectedPrefixBytes = buffer.length;
+            expectedPrefixSha256 = sha256;
             minObservedSize = Math.max(verifiedInfo.size, bytesRead);
             let ingested = 0;
             for (const trimmed of historyLines) {
