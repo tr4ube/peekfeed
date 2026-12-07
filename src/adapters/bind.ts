@@ -1884,7 +1884,6 @@ function scanFileTailForBindExecution(
       if (bytesRead <= 0 || bytesRead > remaining) return "unreadable";
       totalRead += bytesRead;
     }
-
     // Recheck candidate pathname identity while fd is still open so an unlinked, symlink-swapped,
     // or replaced transcript mid-read is never accepted as either `"match"` or `"no_match"`.
     if (!verifyPostReadPathIdentity()) return "unreadable";

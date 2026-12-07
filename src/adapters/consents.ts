@@ -45,6 +45,8 @@ export type ExtendedAclChecker = (dirPath: string) => boolean;
 export interface ProcessNamespaceIdentity {
   bootId: string;
   pidNs: string;
+  /** Stable per-host identifier across reboots (e.g. hashed machine-id / hardware UUID). */
+  hostId?: string;
 }
 
 export type ProcessNamespaceProvider = () => ProcessNamespaceIdentity | undefined;
@@ -85,6 +87,7 @@ interface LockMetadata {
   createdAt: number;
   bootId?: string;
   pidNs?: string;
+  hostId?: string;
 }
 
 interface AcquiredLock {
@@ -94,6 +97,7 @@ interface AcquiredLock {
   token: string;
   bootId?: string;
   pidNs?: string;
+  hostId?: string;
   fd?: number;
   ownershipLost: boolean;
 }
@@ -401,7 +405,64 @@ function normalizeProcessNamespace(
   const bootId = typeof ns.bootId === "string" ? ns.bootId.trim() : "";
   const pidNs = typeof ns.pidNs === "string" ? ns.pidNs.trim() : "";
   if (!bootId || !pidNs) return undefined;
-  return { bootId, pidNs };
+  const hostId = typeof ns.hostId === "string" ? ns.hostId.trim() : "";
+  return hostId ? { bootId, pidNs, hostId } : { bootId, pidNs };
+}
+
+export function parseLinuxMachineId(raw: string): string | undefined {
+  const normalized = raw.trim().toLowerCase();
+  // systemd machine-id(5): 32 lowercase hex chars; reject empty, "uninitialized", or all zeros.
+  if (!/^[0-9a-f]{32}$/.test(normalized) || /^0{32}$/.test(normalized)) {
+    return undefined;
+  }
+  const digest = createHash("sha256").update(`peekfeed-linux-host-v1:${normalized}`).digest("hex").slice(0, 32);
+  return `linux:${digest}`;
+}
+
+export function parseDarwinPlatformUuid(stdout: string): string | undefined {
+  const match = /"IOPlatformUUID"\s*=\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"/.exec(
+    stdout,
+  );
+  if (!match) return undefined;
+  const uuid = match[1]!.toLowerCase();
+  if (uuid === "00000000-0000-0000-0000-000000000000") return undefined;
+  const digest = createHash("sha256").update(`peekfeed-darwin-host-v1:${uuid}`).digest("hex").slice(0, 32);
+  return `darwin:${digest}`;
+}
+
+function readLinuxHostId(): string | undefined {
+  for (const candidate of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(candidate, constants.O_RDONLY);
+      const stat = fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.size > 256n) continue;
+      const parsed = parseLinuxMachineId(readBoundedUtf8(fd, 256));
+      if (parsed) return parsed;
+    } catch {
+      // Try next location; omitting hostId fails closed.
+    } finally {
+      closeQuietly(fd);
+    }
+  }
+  return undefined;
+}
+
+function readDarwinHostId(): string | undefined {
+  try {
+    const result = spawnSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
+      encoding: "utf8",
+      timeout: 2_000,
+      maxBuffer: 64 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (result.error || result.status !== 0 || typeof result.stdout !== "string") {
+      return undefined;
+    }
+    return parseDarwinPlatformUuid(result.stdout);
+  } catch {
+    return undefined;
+  }
 }
 
 export function getCurrentProcessNamespaceIdentity(): ProcessNamespaceIdentity | undefined {
@@ -414,7 +475,8 @@ export function getCurrentProcessNamespaceIdentity(): ProcessNamespaceIdentity |
       closeSync(fd);
       fd = undefined;
       const pidNs = readlinkSync("/proc/self/ns/pid").trim();
-      const normalized = normalizeProcessNamespace({ bootId, pidNs });
+      const hostId = readLinuxHostId();
+      const normalized = normalizeProcessNamespace({ bootId, pidNs, hostId });
       if (normalized) {
         cachedProcessNamespace = normalized;
       }
@@ -434,9 +496,11 @@ export function getCurrentProcessNamespaceIdentity(): ProcessNamespaceIdentity |
       if (result.error || result.status !== 0 || typeof result.stdout !== "string") {
         return undefined;
       }
+      const hostId = readDarwinHostId();
       const normalized = normalizeProcessNamespace({
         bootId: result.stdout.trim(),
         pidNs: "darwin-host",
+        hostId,
       });
       if (normalized) {
         cachedProcessNamespace = normalized;
@@ -453,12 +517,35 @@ function isSameProcessNamespace(
   localNs: ProcessNamespaceIdentity | undefined,
   meta: LockMetadata,
 ): boolean {
+  if (
+    !localNs ||
+    localNs.bootId.length === 0 ||
+    localNs.pidNs.length === 0 ||
+    meta.bootId !== localNs.bootId ||
+    meta.pidNs !== localNs.pidNs
+  ) {
+    return false;
+  }
+  if (localNs.hostId !== undefined && meta.hostId !== undefined && meta.hostId !== localNs.hostId) {
+    return false;
+  }
+  return true;
+}
+
+function isVerifiedPriorBootOfSameHost(
+  localNs: ProcessNamespaceIdentity | undefined,
+  meta: LockMetadata,
+): boolean {
   return Boolean(
     localNs &&
+    localNs.hostId !== undefined &&
+    localNs.hostId.length > 0 &&
     localNs.bootId.length > 0 &&
-    localNs.pidNs.length > 0 &&
-    meta.bootId === localNs.bootId &&
-    meta.pidNs === localNs.pidNs,
+    meta.hostId !== undefined &&
+    meta.hostId === localNs.hostId &&
+    meta.bootId !== undefined &&
+    meta.bootId.length > 0 &&
+    meta.bootId !== localNs.bootId,
   );
 }
 
@@ -785,6 +872,7 @@ function parseLockMetadata(raw: string): LockMetadata | undefined {
     ) {
       let bootId: string | undefined;
       let pidNs: string | undefined;
+      let hostId: string | undefined;
       if (parsed.bootId !== undefined) {
         if (typeof parsed.bootId !== "string" || parsed.bootId.trim().length === 0) return undefined;
         bootId = parsed.bootId.trim();
@@ -793,12 +881,17 @@ function parseLockMetadata(raw: string): LockMetadata | undefined {
         if (typeof parsed.pidNs !== "string" || parsed.pidNs.trim().length === 0) return undefined;
         pidNs = parsed.pidNs.trim();
       }
+      if (parsed.hostId !== undefined) {
+        if (typeof parsed.hostId !== "string" || parsed.hostId.trim().length === 0) return undefined;
+        hostId = parsed.hostId.trim();
+      }
       return {
         pid: parsed.pid,
         token: parsed.token,
         createdAt: parsed.createdAt,
         ...(bootId !== undefined ? { bootId } : {}),
         ...(pidNs !== undefined ? { pidNs } : {}),
+        ...(hostId !== undefined ? { hostId } : {}),
       };
     }
   } catch {
@@ -833,7 +926,8 @@ function sameStaleLockIdentity(expected: LockInspection, current: LockInspection
       current.meta.pid === expected.meta.pid &&
       current.meta.token === expected.meta.token &&
       current.meta.bootId === expected.meta.bootId &&
-      current.meta.pidNs === expected.meta.pidNs
+      current.meta.pidNs === expected.meta.pidNs &&
+      current.meta.hostId === expected.meta.hostId
     );
   }
   return current.meta === undefined;
@@ -931,11 +1025,21 @@ function inspectLockFile(
       const meta = parseLockMetadata(raw);
       if (meta) {
         // Scope PID liveness checks strictly to a verified common host boot and PID namespace.
-        // If common namespace cannot be proven (e.g. separate container PID namespace, different host,
-        // or missing namespace metadata), fail closed and never steal the lock via ESRCH.
+        // If the lock belongs to a verified prior boot of the SAME host (matching stable hostId
+        // with a different kernel bootId), every process from that prior boot is guaranteed dead
+        // and the crashed lock can be recovered cleanly after reboot. Locks from a different host
+        // sharing the directory, a different container PID namespace on the same boot, or locks
+        // missing verified host/namespace metadata still fail closed as live.
         if (isSameProcessNamespace(localNs, meta)) {
           return {
             status: isProcessConfirmedDead(meta.pid) ? "stale" : "live",
+            stat: opened,
+            meta,
+          };
+        }
+        if (isVerifiedPriorBootOfSameHost(localNs, meta)) {
+          return {
+            status: "stale",
             stat: opened,
             meta,
           };
@@ -1288,7 +1392,7 @@ export class DirectoryConsentStore {
       pid: process.pid,
       token: randomUUID(),
       createdAt: Date.now(),
-      ...(ns ? { bootId: ns.bootId, pidNs: ns.pidNs } : {}),
+      ...(ns ? { bootId: ns.bootId, pidNs: ns.pidNs, ...(ns.hostId !== undefined ? { hostId: ns.hostId } : {}) } : {}),
     };
     const stagingPath = join(this.configDir, `.consents-lock-${process.pid}-${randomUUID()}.tmp`);
     const fd = openSync(
@@ -1393,7 +1497,8 @@ export class DirectoryConsentStore {
         meta.pid !== lock.pid ||
         meta.token !== lock.token ||
         meta.bootId !== lock.bootId ||
-        meta.pidNs !== lock.pidNs
+        meta.pidNs !== lock.pidNs ||
+        meta.hostId !== lock.hostId
       ) {
         this.failLockOwnership(lock);
       }
@@ -1458,7 +1563,8 @@ export class DirectoryConsentStore {
               meta.pid !== lock.pid ||
               meta.token !== lock.token ||
               meta.bootId !== lock.bootId ||
-              meta.pidNs !== lock.pidNs
+              meta.pidNs !== lock.pidNs ||
+              meta.hostId !== lock.hostId
             ) {
               return;
             }
@@ -1536,6 +1642,7 @@ export class DirectoryConsentStore {
             token: staged.meta.token,
             bootId: staged.meta.bootId,
             pidNs: staged.meta.pidNs,
+            hostId: staged.meta.hostId,
             fd: staged.fd,
             ownershipLost: false,
           };
@@ -1710,6 +1817,7 @@ export class DirectoryConsentStore {
           token: staged.meta.token,
           bootId: staged.meta.bootId,
           pidNs: staged.meta.pidNs,
+          hostId: staged.meta.hostId,
           fd: staged.fd,
           ownershipLost: false,
         };

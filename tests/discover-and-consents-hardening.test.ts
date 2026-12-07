@@ -14,8 +14,8 @@ import {
   scanCandidatesForBindNonce, waitForBindNonce,
 } from "../src/adapters/bind.ts";
 import {
-  DirectoryConsentStore, getCurrentProcessNamespaceIdentity, parseGetfaclMinimalOnly,
-  parseNsswitchLocalOnly, parsePosixGroupMembers,
+  DirectoryConsentStore, getCurrentProcessNamespaceIdentity, parseDarwinPlatformUuid,
+  parseGetfaclMinimalOnly, parseLinuxMachineId, parseNsswitchLocalOnly, parsePosixGroupMembers,
   type ConsentStoreOptions, type DirectoryConsent,
 } from "../src/adapters/consents.ts";
 import {
@@ -4286,5 +4286,346 @@ describe("consents.ts hardening", () => {
     expect(existsSync(lockPath)).toBe(true);
     expect(readFileSync(lockPath, "utf8")).toBe(foreignPayload);
     realUnlinkSync(lockPath);
+  });
+
+  test("marks discovery truncated and refuses to auto-select Claude when a configured Codex root fails canonicalDirectory with EACCES", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const claudeDir = join(root, "claude-projects");
+    const codexDir = join(root, "codex-sessions");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+
+    const now = Date.now();
+    const nonce = generateBindNonce();
+    const claudeFile = writeJsonl(join(claudeDir, "proj", "claude-only.jsonl"), now, {
+      type: "assistant",
+      cwd: workspaceDir,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+    writeJsonl(join(codexDir, "2026", "01", "01", "codex-hidden.jsonl"), now - 500, {
+      type: "session_meta",
+      payload: { cwd: workspaceDir, git: { branch: "main" } },
+    });
+
+    const realRealpathNative = fs.realpathSync.native;
+    const realpathSpy = spyOn(fs.realpathSync, "native").mockImplementation((target, ...rest) => {
+      if (String(target) === codexDir) {
+        const err = new Error("Synthetic EACCES resolving Codex root") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      }
+      return realRealpathNative(target, ...(rest as [fs.EncodingOption?]));
+    });
+
+    try {
+      const meta = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: codexDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(meta.truncated).toBe(true);
+      expect(meta.sessions).toHaveLength(1);
+      expect(meta.sessions[0]?.sourceLocation).toBe(claudeFile);
+
+      const discovered = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: codexDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(discovered).toHaveLength(1);
+      expect(isDiscoveryTruncated(discovered)).toBe(true);
+      expect(pickBestWorkspaceSession(discovered)).toBeUndefined();
+      const analysis = analyzeDiscoveredSessions(discovered);
+      expect(analysis.truncated).toBe(true);
+      expect(analysis.focusId).toBeNull();
+      await expect(
+        resolveAutoDetectedShareSession({
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          codexSessionsDir: codexDir,
+          includeDefaultAgentDirs: false,
+        }),
+      ).rejects.toThrow(/truncated.*automatic session selection was skipped/i);
+
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          codexSessionsDir: codexDir,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+    } finally {
+      realpathSpy.mockRestore();
+    }
+  });
+
+  test("keeps a complete JSONL bind record starting at the exact nonzero tail scan boundary while still dropping mid-line fragments", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const claudeDir = join(root, "claude-projects");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+    const now = Date.now();
+    const nonce = generateBindNonce();
+    const bindRecord = JSON.stringify({
+      type: "assistant",
+      cwd: workspaceDir,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+    const paddingRecord = JSON.stringify({
+      type: "user",
+      cwd: workspaceDir,
+      message: { role: "user", content: "x".repeat(400) },
+    });
+
+    // Candidate 1: short file (start === 0) with the same bind nonce.
+    const cand1 = join(claudeDir, "proj", "cand-short.jsonl");
+    writeFileSync(cand1, `${bindRecord}\n`);
+    utimesSync(cand1, now / 1000, now / 1000);
+
+    // Candidate 2: nonzero tail offset lands at the EXACT start of `bindRecord` (immediately after LF 0x0a).
+    const tailChunk = `${bindRecord}\n`;
+    const exactBoundaryScanBytes = Buffer.byteLength(tailChunk, "utf8");
+    const cand2 = join(claudeDir, "proj", "cand-exact-boundary.jsonl");
+    writeFileSync(cand2, `${paddingRecord}\n${tailChunk}`);
+    utimesSync(cand2, (now - 1000) / 1000, (now - 1000) / 1000);
+    expect(lstatSync(cand2).size).toBeGreaterThan(exactBoundaryScanBytes);
+
+    // Direct candidate scan must see cand2 at the exact boundary and detect ambiguity with cand1.
+    expect(
+      scanCandidatesForBindNonce(nonce, [{ sourceLocation: cand2, agent: "claude" }], exactBoundaryScanBytes)?.sourceLocation,
+    ).toBe(cand2);
+    expect(() =>
+      scanCandidatesForBindNonce(
+        nonce,
+        [
+          { sourceLocation: cand1, agent: "claude" },
+          { sourceLocation: cand2, agent: "claude" },
+        ],
+        exactBoundaryScanBytes,
+      ),
+    ).toThrow(AmbiguousBindNonceError);
+
+    // End-to-end discovery + bind scan must also fail closed as ambiguous rather than uniquely binding cand1.
+    await expect(
+      findSessionByBindNonce(nonce, {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+        maxScanBytes: exactBoundaryScanBytes,
+      }),
+    ).rejects.toThrow(AmbiguousBindNonceError);
+
+    // CRLF boundary cases: preceding `\r\n` (byte at start-1 is 0x0a) AND boundary splitting `\r` | `\n`.
+    const candCrlf = join(root, "cand-crlf.jsonl");
+    writeFileSync(candCrlf, `${paddingRecord}\r\n${bindRecord}\r\n`);
+    const crlfTailBytes = Buffer.byteLength(`${bindRecord}\r\n`, "utf8");
+    expect(
+      scanCandidatesForBindNonce(nonce, [{ sourceLocation: candCrlf, agent: "claude" }], crlfTailBytes)?.sourceLocation,
+    ).toBe(candCrlf);
+    expect(
+      scanCandidatesForBindNonce(nonce, [{ sourceLocation: candCrlf, agent: "claude" }], crlfTailBytes + 1)?.sourceLocation,
+    ).toBe(candCrlf);
+
+    // Negative security case: preceding byte is NOT LF (mid-line fragment resembling a valid JSON bind record).
+    // Must discard the partial first line so a mid-line fragment cannot forge a match or trigger false ambiguity.
+    const candMidLine = join(root, "cand-midline-fragment.jsonl");
+    writeFileSync(candMidLine, `{"type":"user","junk":"${"a".repeat(300)}${bindRecord}\n`);
+    expect(
+      scanCandidatesForBindNonce(nonce, [{ sourceLocation: candMidLine, agent: "claude" }], exactBoundaryScanBytes),
+    ).toBeUndefined();
+    expect(
+      scanCandidatesForBindNonce(
+        nonce,
+        [
+          { sourceLocation: cand1, agent: "claude" },
+          { sourceLocation: candMidLine, agent: "claude" },
+        ],
+        exactBoundaryScanBytes,
+      )?.sourceLocation,
+    ).toBe(cand1);
+  });
+
+  test("recovers crashed consent locks from a verified prior boot of the same host while keeping cross-host locks protected", () => {
+    const root = fixture();
+    const configDir = join(root, "reboot-recovery", "peekfeed");
+    const brainA = join(root, "reboot-brain-a");
+    const brainB = join(root, "reboot-brain-b");
+    const brainC = join(root, "reboot-brain-c");
+    mkdirSync(brainA);
+    mkdirSync(brainB);
+    mkdirSync(brainC);
+
+    const hostABoot1 = { hostId: "linux:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bootId: "boot-alpha-1", pidNs: "pid:[4026531001]" };
+    const hostABoot1OtherNs = { hostId: "linux:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bootId: "boot-alpha-1", pidNs: "pid:[4026532002]" };
+    const hostABoot2 = { hostId: "linux:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bootId: "boot-alpha-2", pidNs: "pid:[4026531001]" };
+    const hostABoot2NewNs = { hostId: "linux:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bootId: "boot-alpha-2", pidNs: "pid:[4026539999]" };
+    const hostBBoot1 = { hostId: "linux:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", bootId: "boot-beta-1", pidNs: "pid:[4026531001]" };
+    const noHostIdBoot2 = { bootId: "boot-alpha-2", pidNs: "pid:[4026531001]" };
+
+    const storeHostABoot1 = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => hostABoot1,
+    });
+    const storeHostABoot1OtherNs = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => hostABoot1OtherNs,
+    });
+    const storeHostABoot2 = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => hostABoot2,
+    });
+    const storeHostABoot2NewNs = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => hostABoot2NewNs,
+    });
+    const storeHostB = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => hostBBoot1,
+    });
+    const storeNoHostIdBoot2 = createConsentStore({
+      configDir,
+      lockTimeoutMs: 120,
+      getProcessNamespace: () => noHostIdBoot2,
+    });
+
+    const grantA = storeHostABoot1.grant("antigravity", brainA);
+    const lockPath = join(configDir, ".consents.lock");
+
+    // 1. Simulate a crash during Host A boot-1 leaving a valid lock on disk whose PID happens to be
+    //    recycled by the current live process after reboot (and with fresh createdAt / mtime).
+    const crashedBoot1Payload = JSON.stringify({
+      pid: process.pid,
+      token: "crashed-boot-1-token",
+      createdAt: Date.now(),
+      ...hostABoot1,
+    }) + "\n";
+    writeFileSync(lockPath, crashedBoot1Payload, { mode: 0o600 });
+    const boot1LockStat = lstatSync(lockPath, { bigint: true });
+
+    // 1a. A DIFFERENT host sharing the directory (Host B) MUST still fail closed and never steal Host A's lock,
+    //     even if mtime is aged and kill(pid, 0) would return ESRCH on Host B.
+    const agedSec = (Date.now() - 60_000) / 1000;
+    utimesSync(lockPath, agedSec, agedSec);
+    const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"], { env: isolatedChildEnv() });
+    expect(deadChild.status).toBe(0);
+    const deadPid = deadChild.pid;
+
+    let killCalls = 0;
+    const killSpy = spyOn(process, "kill").mockImplementation(() => {
+      killCalls++;
+      const err = new Error("Synthetic ESRCH") as NodeJS.ErrnoException;
+      err.code = "ESRCH";
+      throw err;
+    });
+    try {
+      expect(() => storeHostB.grant("antigravity", brainB)).toThrow(/timed out acquiring consent store lock/i);
+      expect(() => storeHostB.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
+      // Same host, same boot, different PID namespace MUST also stay protected.
+      expect(() => storeHostABoot1OtherNs.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
+      // Local process without hostId MUST also fail closed across bootId change.
+      expect(() => storeNoHostIdBoot2.revoke(grantA.id)).toThrow(/timed out acquiring consent store lock/i);
+    } finally {
+      killSpy.mockRestore();
+    }
+    expect(killCalls).toBe(0);
+    expect(existsSync(lockPath)).toBe(true);
+    const untouchedStat = lstatSync(lockPath, { bigint: true });
+    expect(untouchedStat.dev).toBe(boot1LockStat.dev);
+    expect(untouchedStat.ino).toBe(boot1LockStat.ino);
+    expect(readFileSync(lockPath, "utf8")).toBe(crashedBoot1Payload);
+
+    // 1b. Same host AFTER REBOOT (matching hostId, different bootId) MUST recover immediately and allow
+    //     revoking an existing consent even though meta.pid === process.pid (recycled PID) and without calling kill().
+    let rebootKillCalls = 0;
+    const rebootKillSpy = spyOn(process, "kill").mockImplementation(() => {
+      rebootKillCalls++;
+      return true;
+    });
+    try {
+      expect(storeHostABoot2.revoke(grantA.id)).toEqual(grantA);
+    } finally {
+      rebootKillSpy.mockRestore();
+    }
+    expect(rebootKillCalls).toBe(0);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(storeHostABoot2.list()).toEqual([]);
+
+    // 2. Same-host reboot recovery also works when a crashed reclaim generation-0 lock was left from boot-1
+    //    and when the container PID namespace changed across the host reboot.
+    const crashedMainToken = "crashed-boot-1-with-reclaim";
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, token: crashedMainToken, createdAt: Date.now(), ...hostABoot1 }) + "\n",
+      { mode: 0o600 },
+    );
+    const crashedMainStat = lstatSync(lockPath, { bigint: true });
+    const staleKey = createHash("sha256")
+      .update(`${crashedMainStat.dev}:${crashedMainStat.ino}:${process.pid}:${crashedMainToken}`)
+      .digest("hex")
+      .slice(0, 24);
+    const gen0Path = join(configDir, `.consents.lock.reclaim.${staleKey}.0`);
+    writeFileSync(
+      gen0Path,
+      JSON.stringify({ pid: process.pid, token: "crashed-boot-1-reclaim-0", createdAt: Date.now(), ...hostABoot1 }) + "\n",
+      { mode: 0o600 },
+    );
+
+    const grantB = storeHostABoot2NewNs.grant("antigravity", brainB);
+    expect(storeHostABoot2NewNs.list()).toEqual([grantB]);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(existsSync(gen0Path)).toBe(false);
+
+    // 3. A lock missing hostId fails closed across bootId changes (cannot prove same host).
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadPid, token: "legacy-no-hostid", createdAt: Date.now() - 60_000, bootId: "boot-alpha-1", pidNs: "pid:[4026531001]" }) + "\n",
+      { mode: 0o600 },
+    );
+    expect(() => storeHostABoot2.grant("antigravity", brainC)).toThrow(/timed out acquiring consent store lock/i);
+    expect(existsSync(lockPath)).toBe(true);
+    unlinkSync(lockPath);
+
+    // 4. Synthetic parser validation for Linux machine-id and macOS IOPlatformUUID (hashed, never raw).
+    const syntheticMachineId = "0123456789abcdef0123456789abcdef";
+    const linuxHostId = parseLinuxMachineId(`  ${syntheticMachineId.toUpperCase()}\n`);
+    expect(linuxHostId).toMatch(/^linux:[0-9a-f]{32}$/);
+    expect(linuxHostId).not.toContain(syntheticMachineId);
+    expect(parseLinuxMachineId(syntheticMachineId)).toBe(linuxHostId);
+    expect(parseLinuxMachineId("")).toBeUndefined();
+    expect(parseLinuxMachineId("uninitialized\n")).toBeUndefined();
+    expect(parseLinuxMachineId("0".repeat(32))).toBeUndefined();
+    expect(parseLinuxMachineId("not-a-valid-hex-id")).toBeUndefined();
+
+    const syntheticUuid = "12345678-9ABC-DEF0-1234-56789ABCDEF0";
+    const darwinHostId = parseDarwinPlatformUuid(`  "IOPlatformUUID" = "${syntheticUuid}"\n`);
+    expect(darwinHostId).toMatch(/^darwin:[0-9a-f]{32}$/);
+    expect(darwinHostId).not.toContain(syntheticUuid.toLowerCase());
+    expect(parseDarwinPlatformUuid(`"IOPlatformUUID" = "${syntheticUuid.toLowerCase()}"`)).toBe(darwinHostId);
+    expect(parseDarwinPlatformUuid(`"IOPlatformUUID" = "00000000-0000-0000-0000-000000000000"`)).toBeUndefined();
+    expect(parseDarwinPlatformUuid("no platform uuid here")).toBeUndefined();
   });
 });
