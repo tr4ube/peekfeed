@@ -431,8 +431,6 @@ function parseStartBody(body: Record<string, unknown>): StartRequest {
   };
 }
 
-const CLAUDE_SUBAGENT_TOOLS = new Set(["Task", "Agent", "dispatch_agent", "invoke_subagent"]);
-
 function pickNonEmptyString(...values: unknown[]): string | undefined {
   for (const value of values) {
     if (typeof value === "string" && value.trim() !== "") return value;
@@ -452,14 +450,29 @@ class PreCutoffPendingTracker {
   private readonly pendingToolIds = new Set<string>();
   private readonly pendingSubagentIds = new Set<string>();
   private readonly blocklist = new PathSourceBlocklist();
-  private claudeLineSeq = 0;
 
   constructor(agent: DiscoveredAgentKind) {
     this.agent = agent;
   }
 
-  observePreCutoffLine(rawLine: string): void {
+  observePreCutoffRecord(rawLine: string, events: readonly RawAgentEvent[]): void {
     if (this.agent !== "codex" && this.agent !== "claude") return;
+
+    // Observe the actual RawAgentEvent objects emitted by the parser so parser-generated
+    // fallback IDs (e.g. Codex `codex-<seq>` or Claude `<baseId>:tool:<blockIdx>`) are tracked
+    // identically to the parser's internal pending maps.
+    for (const ev of events) {
+      if (ev.kind === "subagent_event") {
+        if (ev.status === "running") {
+          if (!ev.id.endsWith(":sidechain")) {
+            this.pendingSubagentIds.add(ev.childId);
+          }
+        } else if (ev.status === "done" || ev.status === "failed") {
+          this.pendingSubagentIds.delete(ev.childId);
+        }
+      }
+    }
+
     let record: Record<string, unknown> | undefined;
     try {
       record = asRecord(JSON.parse(rawLine));
@@ -472,30 +485,35 @@ class PreCutoffPendingTracker {
       const payload = asRecord(record.payload);
       if (!payload) return;
       const payloadType = typeof payload.type === "string" ? payload.type : "";
+      const fallbackCallId = events
+        .find((ev): ev is RawToolCallEvent => ev.kind === "tool_call" && ev.id.endsWith(":call"))
+        ?.id.slice(0, -":call".length);
+
       if (record.type === "response_item") {
         if (payloadType === "function_call" || payloadType === "custom_tool_call") {
-          if (typeof payload.call_id !== "string") return;
           const name = typeof payload.name === "string" ? payload.name : "tool";
-          if (name === "spawn_agent" || name === "subagent") {
-            this.pendingSubagentIds.add(payload.call_id);
-          } else if (name !== "apply_patch") {
-            this.pendingToolIds.add(payload.call_id);
+          if (name !== "spawn_agent" && name !== "subagent" && name !== "apply_patch") {
+            const callId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
+            if (callId !== undefined) {
+              this.pendingToolIds.add(callId);
+            }
           }
         } else if (payloadType === "local_shell_call") {
-          const callId = pickNonEmptyString(payload.call_id, payload.id);
+          const callId = pickNonEmptyString(payload.call_id, payload.id) ?? fallbackCallId;
           if (callId !== undefined) {
             this.pendingToolIds.add(callId);
           }
         } else if (payloadType === "function_call_output" || payloadType === "custom_tool_call_output") {
-          if (typeof payload.call_id === "string") {
-            this.pendingToolIds.delete(payload.call_id);
-            this.pendingSubagentIds.delete(payload.call_id);
+          const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+          if (!events.some((ev) => ev.kind === "subagent_event")) {
+            this.pendingToolIds.delete(callId);
           }
         }
       } else if (record.type === "event_msg") {
         if (payloadType === "exec_command_begin") {
-          if (typeof payload.call_id === "string") {
-            this.pendingToolIds.add(payload.call_id);
+          const callId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
+          if (callId !== undefined) {
+            this.pendingToolIds.add(callId);
           }
         } else if (payloadType === "exec_command_end") {
           if (typeof payload.call_id === "string") {
@@ -507,25 +525,19 @@ class PreCutoffPendingTracker {
     }
 
     // Claude
-    this.claudeLineSeq += 1;
     if (record.isSidechain) return;
     const message = asRecord(record.message);
     if (!Array.isArray(message?.content)) return;
-    const baseId = typeof record.uuid === "string" ? record.uuid : `claude-${this.claudeLineSeq}`;
 
     if (record.type === "assistant") {
-      let blockIdx = 0;
-      for (const block of message.content) {
-        blockIdx += 1;
-        const rec = asRecord(block);
-        if (rec?.type === "tool_use" && typeof rec.name === "string") {
-          const toolUseId = typeof rec.id === "string" ? rec.id : `${baseId}:tool:${blockIdx}`;
-          if (CLAUDE_SUBAGENT_TOOLS.has(rec.name)) {
-            this.pendingSubagentIds.add(toolUseId);
-          } else {
-            this.pendingToolIds.add(toolUseId);
-          }
-        }
+      for (const ev of events) {
+        if (ev.kind !== "tool_call") continue;
+        const match = /:tool:(\d+)$/.exec(ev.id);
+        if (!match) continue;
+        const blockIdx = Number.parseInt(match[1]!, 10);
+        const rec = asRecord(message.content[blockIdx - 1]);
+        const toolUseId = typeof rec?.id === "string" ? rec.id : ev.id;
+        this.pendingToolIds.add(toolUseId);
       }
     } else if (record.type === "user") {
       for (const block of message.content) {
@@ -595,27 +607,25 @@ class PreCutoffPendingTracker {
         record.type === "response_item" &&
         (payloadType === "function_call_output" || payloadType === "custom_tool_call_output")
       ) {
-        const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
-        if (callId !== undefined) {
-          if (this.pendingSubagentIds.has(callId)) {
-            this.pendingSubagentIds.delete(callId);
-            return events.map((ev) =>
-              ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
-            );
-          }
-          if (this.pendingToolIds.has(callId)) {
-            this.pendingToolIds.delete(callId);
-            const out: RawAgentEvent[] = [];
-            for (const ev of events) {
-              if (ev.kind === "tool_call") {
-                const clean = this.sanitizePreCutoffToolEvent(ev, "completed");
-                if (clean) out.push(clean);
-              } else {
-                out.push(ev);
-              }
+        const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+        if (this.pendingSubagentIds.has(callId)) {
+          this.pendingSubagentIds.delete(callId);
+          return events.map((ev) =>
+            ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
+          );
+        }
+        if (this.pendingToolIds.has(callId)) {
+          this.pendingToolIds.delete(callId);
+          const out: RawAgentEvent[] = [];
+          for (const ev of events) {
+            if (ev.kind === "tool_call") {
+              const clean = this.sanitizePreCutoffToolEvent(ev, "completed");
+              if (clean) out.push(clean);
+            } else {
+              out.push(ev);
             }
-            return out;
           }
+          return out;
         }
         return [...events];
       }
@@ -1527,6 +1537,7 @@ export class PeekfeedLauncherServer {
     try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
+        let crossingCutoffOffset: number | undefined;
         const recordParser = createRecordParser(discovered.agent);
         let preCutoffTracker: PreCutoffPendingTracker | undefined;
         try {
@@ -1576,8 +1587,8 @@ export class PeekfeedLauncherServer {
                 const primed = streamCompleteJsonlLinesFromFd(
                   openFd,
                   (trimmed) => {
-                    recordParser(trimmed);
-                    preCutoffTracker!.observePreCutoffLine(trimmed);
+                    const primedEvents = recordParser(trimmed);
+                    preCutoffTracker!.observePreCutoffRecord(trimmed, primedEvents);
                   },
                   {
                     maxBytes: verifiedInfo.size,
@@ -1590,6 +1601,9 @@ export class PeekfeedLauncherServer {
                   prepared.pauseReason = "source_lost";
                 } else {
                   initialOffset = primed.consumedOffset;
+                  if (primed.consumedOffset < verifiedInfo.size) {
+                    crossingCutoffOffset = verifiedInfo.size;
+                  }
                 }
               } catch {
                 prepared.paused = true;
@@ -1611,9 +1625,25 @@ export class PeekfeedLauncherServer {
             startOffset: initialOffset,
           });
           const stopTailer = tailer.start(
-            (line) => {
+            (line, meta) => {
               if (prepared.paused) return;
               const recordEvents = recordParser(line);
+              if (crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset) {
+                // A record that began before the `from_now` snapshot completed live after startup.
+                // Keep parser state, drift containment, and pre-cutoff call tracking accurate,
+                // while suppressing publication of its pre-cutoff events to guests.
+                if (recordEvents.length > 0) {
+                  const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
+                  if (!batchCheck.allowed) {
+                    prepared.paused = true;
+                    prepared.pauseReason = "workspace_drift";
+                    tailer.stop();
+                    return;
+                  }
+                }
+                preCutoffTracker?.observePreCutoffRecord(line, recordEvents);
+                return;
+              }
               if (recordEvents.length === 0) return;
               // Validate ALL events from the complete record BEFORE emitting its first event (H3).
               const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);

@@ -16,6 +16,8 @@ export interface StreamJsonlOptions {
   chunkSize?: number;
   /** Optional safety cap on a single line in bytes; throws if exceeded. */
   maxLineBytes?: number;
+  /** Optional custom fd chunk reader (defaults to `fs.readSync`). */
+  readChunk?: (fd: number, buffer: Buffer, offset: number, length: number, position: number) => number;
 }
 
 export interface StreamJsonlResult {
@@ -47,6 +49,7 @@ export function streamCompleteJsonlLinesFromFd(
   }
   const chunkSize = Math.max(1, options.chunkSize ?? 64 * 1024);
   const maxLineBytes = options.maxLineBytes;
+  const readChunk = options.readChunk ?? readSync;
   const readBuf = Buffer.allocUnsafe(Math.min(chunkSize, maxBytes));
 
   let bytesRead = 0;
@@ -57,7 +60,7 @@ export function streamCompleteJsonlLinesFromFd(
 
   while (bytesRead < maxBytes) {
     const toRead = Math.min(readBuf.length, maxBytes - bytesRead);
-    const n = readSync(fd, readBuf, 0, toRead, bytesRead);
+    const n = readChunk(fd, readBuf, 0, toRead, bytesRead);
     if (n <= 0) {
       eofEarly = bytesRead < maxBytes;
       break;
@@ -125,6 +128,13 @@ export function streamCompleteJsonlLinesFromFd(
   };
 }
 
+export interface JsonlLineMeta {
+  /** Byte offset in the pinned file where this line began. */
+  startOffset: number;
+  /** Byte offset immediately after this line's terminating `0x0a`. */
+  endOffset: number;
+}
+
 export interface JsonlTailerOptions {
   /** Start reading from byte 0 ("start") or current EOF ("end"). Defaults to "end". */
   startFrom?: "start" | "end";
@@ -155,6 +165,7 @@ export class JsonlFileTailer {
   private offset = 0;
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
+  private pendingLineStartOffset?: number;
   private fd?: number;
   private pinnedDev?: number;
   private pinnedIno?: number;
@@ -227,6 +238,7 @@ export class JsonlFileTailer {
       } else {
         this.offset = this.startFrom === "start" ? 0 : fdStat.size;
       }
+      this.pendingLineStartOffset = undefined;
     } catch (err) {
       try {
         closeSync(fd);
@@ -237,7 +249,7 @@ export class JsonlFileTailer {
     }
   }
 
-  start(onLine: (line: string) => void, onError?: (err: Error) => void): () => void {
+  start(onLine: (line: string, meta: JsonlLineMeta) => void, onError?: (err: Error) => void): () => void {
     this.stopped = false;
 
     const failLost = (reason: string) => {
@@ -302,26 +314,30 @@ export class JsonlFileTailer {
           this.offset = 0;
           this.pendingChunks = [];
           this.pendingBytes = 0;
+          this.pendingLineStartOffset = undefined;
         }
         if (fdStat.size === this.offset) {
           return;
         }
 
-        const bytesToRead = fdStat.size - this.offset;
+        const readStartOffset = this.offset;
+        const bytesToRead = fdStat.size - readStartOffset;
         const buffer = Buffer.alloc(bytesToRead);
-        const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, this.offset);
+        const bytesRead = readSync(this.fd!, buffer, 0, bytesToRead, readStartOffset);
         if (bytesRead <= 0) {
           return;
         }
-        this.offset += bytesRead;
+        this.offset = readStartOffset + bytesRead;
 
         const incoming = buffer.subarray(0, bytesRead);
-        const lines: string[] = [];
+        const lines: Array<{ text: string; startOffset: number; endOffset: number }> = [];
         let cursor = 0;
         let nlIdx = incoming.indexOf(0x0a, cursor);
         while (nlIdx !== -1) {
           let lineBuf: Buffer;
+          let lineStartOffset: number;
           if (this.pendingChunks.length > 0) {
+            lineStartOffset = this.pendingLineStartOffset ?? readStartOffset;
             const segment = incoming.subarray(cursor, nlIdx);
             if (segment.length > 0) {
               this.pendingChunks.push(segment);
@@ -333,7 +349,9 @@ export class JsonlFileTailer {
                 : Buffer.concat(this.pendingChunks, this.pendingBytes);
             this.pendingChunks = [];
             this.pendingBytes = 0;
+            this.pendingLineStartOffset = undefined;
           } else {
+            lineStartOffset = readStartOffset + cursor;
             lineBuf = incoming.subarray(cursor, nlIdx);
           }
 
@@ -341,25 +359,32 @@ export class JsonlFileTailer {
           if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
             lineEnd -= 1;
           }
-          lines.push(lineBuf.subarray(0, lineEnd).toString("utf8"));
+          lines.push({
+            text: lineBuf.subarray(0, lineEnd).toString("utf8"),
+            startOffset: lineStartOffset,
+            endOffset: readStartOffset + nlIdx + 1,
+          });
 
           cursor = nlIdx + 1;
           nlIdx = incoming.indexOf(0x0a, cursor);
         }
 
         if (cursor < incoming.length) {
+          if (this.pendingChunks.length === 0) {
+            this.pendingLineStartOffset = readStartOffset + cursor;
+          }
           const tail = Buffer.from(incoming.subarray(cursor));
           this.pendingChunks.push(tail);
           this.pendingBytes += tail.length;
         }
 
-        for (const rawLine of lines) {
+        for (const entry of lines) {
           if (this.stopped) {
             break;
           }
-          const trimmed = rawLine.trim();
+          const trimmed = entry.text.trim();
           if (trimmed) {
-            onLine(trimmed);
+            onLine(trimmed, { startOffset: entry.startOffset, endOffset: entry.endOffset });
           }
         }
       } catch (err) {
@@ -398,6 +423,7 @@ export class JsonlFileTailer {
     this.stopped = true;
     this.pendingChunks = [];
     this.pendingBytes = 0;
+    this.pendingLineStartOffset = undefined;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;

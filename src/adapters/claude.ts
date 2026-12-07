@@ -6,6 +6,7 @@ import {
   JsonlFileTailer,
   SourceLostError,
   streamCompleteJsonlLinesFromFd,
+  type StreamJsonlOptions,
 } from "./jsonl-tailer.ts";
 
 export interface ClaudeAdapterOptions {
@@ -17,6 +18,8 @@ export interface ClaudeAdapterOptions {
   projectsDir?: string;
   /** Poll interval for JSONL tailer fallback (ms). */
   pollIntervalMs?: number;
+  /** Optional custom fd chunk reader for `readHistory()` (defaults to `fs.readSync`). */
+  historyReadChunk?: StreamJsonlOptions["readChunk"];
 }
 
 interface ClaudeContentBlock {
@@ -575,6 +578,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   readonly kind = "claude" as const;
   private readonly projectsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
   private lastHistoryState?: {
     sourceLocation: string;
     offset: number;
@@ -586,6 +590,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.historyReadChunk = options.historyReadChunk;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -668,8 +673,11 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
         (trimmed) => {
           events.push(...parser.parseLine(trimmed));
         },
-        { maxBytes: targetSize },
+        { maxBytes: targetSize, readChunk: this.historyReadChunk },
       );
+      if (result.eofEarly) {
+        throw new SourceLostError(`Session source truncated during read: ${session.sourceLocation}`);
+      }
       consumedOffset = result.consumedOffset;
     } finally {
       try {

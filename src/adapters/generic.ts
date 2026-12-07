@@ -6,6 +6,7 @@ import {
   JsonlFileTailer,
   SourceLostError,
   streamCompleteJsonlLinesFromFd,
+  type StreamJsonlOptions,
 } from "./jsonl-tailer.ts";
 
 const VALID_KINDS = new Set([
@@ -40,6 +41,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
+  private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
   private lastHistoryState?: {
     sourceLocation: string;
     offset: number;
@@ -48,9 +50,16 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     seq: number;
   };
 
-  constructor(options: { filePath?: string; pollIntervalMs?: number } = {}) {
+  constructor(
+    options: {
+      filePath?: string;
+      pollIntervalMs?: number;
+      historyReadChunk?: StreamJsonlOptions["readChunk"];
+    } = {},
+  ) {
     this.filePath = options.filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.historyReadChunk = options.historyReadChunk;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -118,8 +127,11 @@ export class GenericJsonlAdapter implements PublisherAdapter {
             events.push(ev);
           }
         },
-        { maxBytes: targetSize },
+        { maxBytes: targetSize, readChunk: this.historyReadChunk },
       );
+      if (result.eofEarly) {
+        throw new SourceLostError(`Session source truncated during read: ${session.sourceLocation}`);
+      }
       consumedOffset = result.consumedOffset;
     } finally {
       try {

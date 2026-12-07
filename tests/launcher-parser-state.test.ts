@@ -9,9 +9,11 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -867,6 +869,410 @@ describe("launcher shared history + live parser state", () => {
     await new Promise((r) => setTimeout(r, 180));
     expect(await fetchGuestEvents(cappedShare.localUrl, cappedGuest)).toHaveLength(0);
   });
+
+  test("from_now suppresses a crossing incomplete trailing record while preserving parser state, tracking, and drift containment", async () => {
+    // Part 1: Timestamp-less Generic JSONL record written WITHOUT trailing '\n' before from_now start.
+    const genericPath = join(workspaceDir, ".peekfeed", "crossing-generic.jsonl");
+    mkdirSync(dirname(genericPath), { recursive: true });
+    const preCutoffGenericMarker = "PRE_CUTOFF_CROSSING_GENERIC_6142";
+    const liveGenericMarker = "LIVE_AFTER_CROSSING_GENERIC_6143";
+    // Write WITHOUT '\n' so consumedOffset (0) < snapshotSize
+    writeFileSync(
+      genericPath,
+      JSON.stringify({
+        kind: "message",
+        role: "assistant",
+        text: preCutoffGenericMarker,
+        context: { repoPath: workspaceDir },
+      }),
+      "utf8",
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const genericSess = sessions.find((s) => s.agent === "generic");
+    expect(genericSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: genericSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    expect(share.paused).toBe(false);
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Complete the crossing pre-cutoff record with '\n' AND append a second live record (also timestamp-less)
+    appendFileSync(
+      genericPath,
+      "\n" +
+        JSON.stringify({
+          kind: "message",
+          role: "assistant",
+          text: liveGenericMarker,
+          context: { repoPath: workspaceDir },
+        }) +
+        "\n",
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "chat" && e.payload.text === liveGenericMarker);
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    events = await fetchGuestEvents(share.localUrl, guestToken);
+
+    // Guest MUST receive ONLY the second live record — never the crossing pre-cutoff record!
+    expect(events).toHaveLength(1);
+    expect(events[0]!.kind).toBe("chat");
+    expect(events[0]!.kind === "chat" && events[0]!.payload.text).toBe(liveGenericMarker);
+    // Parser seq advanced across the suppressed crossing record (generic-1 -> generic-2)
+    expect(events[0]!.id).toBe("generic-2");
+    expect(JSON.stringify(events)).not.toContain(preCutoffGenericMarker);
+
+    await launcher!.close();
+    launcher = undefined;
+
+    // Part 2: Codex crossing incomplete trailing function_call (timestamp-less, no '\n')
+    // Must stay suppressed on completion of '\n', preserve parser state + PreCutoffPendingTracker
+    // so its later live output is emitted sanitized, and still detect drift if out-of-workspace.
+    const crossingCodexDir = join(root, "codex-crossing");
+    const crossingRollout = join(crossingCodexDir, "2026", "12", "06", "rollout-crossing.jsonl");
+    mkdirSync(dirname(crossingRollout), { recursive: true });
+    const crossingCmdMarker = "PRE_CUTOFF_CROSSING_CMD_7290";
+    const metaLine =
+      JSON.stringify({
+        timestamp: Date.now() - 10_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "feat/crossing" } },
+      }) + "\n";
+    // Incomplete trailing function_call WITHOUT timestamp and WITHOUT '\n'
+    const crossingCallPrefix = JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        call_id: "call-crossing-1",
+        name: "shell",
+        arguments: JSON.stringify({ command: `echo ${crossingCmdMarker}` }),
+      },
+    });
+    writeFileSync(crossingRollout, metaLine + crossingCallPrefix, "utf8");
+
+    const codexStarted = await createLauncher({
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty-cross"),
+        codexSessionsDir: crossingCodexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    }).start();
+    const codexAuth = await bootstrapLauncher(codexStarted);
+    const codexSessions = (await (
+      await fetch(`${codexStarted.localUrl}/api/launcher/sessions`, { headers: codexAuth.getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = codexSessions.sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const codexStartRes = await fetch(`${codexStarted.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: codexAuth.postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(codexStartRes.status).toBe(200);
+    const codexShare = (await codexStartRes.json()) as ActiveShareSummary;
+    expect(codexShare.paused).toBe(false);
+    const codexGuest = await knockGuest(codexShare.localUrl);
+
+    // Finish the crossing call with '\n', then append its live completion + a live assistant message
+    appendFileSync(
+      crossingRollout,
+      "\n" +
+        [
+          {
+            timestamp: Date.now() + 100,
+            type: "response_item",
+            payload: { type: "function_call_output", call_id: "call-crossing-1", output: "ok" },
+          },
+          {
+            timestamp: Date.now() + 200,
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "Post-crossing live message" }],
+            },
+          },
+        ]
+          .map((r) => JSON.stringify(r) + "\n")
+          .join(""),
+      "utf8",
+    );
+
+    let codexEvents: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      codexEvents = await fetchGuestEvents(codexShare.localUrl, codexGuest);
+      return codexEvents.some((e) => e.kind === "chat" && e.payload.text === "Post-crossing live message");
+    });
+
+    // The crossing call start itself must NOT have been published, while its live completion
+    // IS emitted (parser state preserved) with its pre-cutoff command sanitized (tracker updated).
+    const shellEvents = codexEvents.filter((e) => e.kind === "activity" && e.payload.toolName === "shell");
+    expect(shellEvents).toHaveLength(1);
+    expect(shellEvents[0]!.payload.summary).toBe("shell (completed)");
+    expect(shellEvents[0]!.payload.command).toBeUndefined();
+    expect(JSON.stringify(codexEvents)).not.toContain(crossingCmdMarker);
+
+    await launcher!.close();
+    launcher = undefined;
+
+    // Part 3: A crossing incomplete trailing record referencing an out-of-workspace path
+    // MUST still trip workspace_drift when its '\n' arrives, without publishing to guests.
+    const driftCrossCodexDir = join(root, "codex-crossing-drift");
+    const driftCrossRollout = join(driftCrossCodexDir, "2026", "12", "06", "rollout-crossing-drift.jsonl");
+    mkdirSync(dirname(driftCrossRollout), { recursive: true });
+    writeFileSync(
+      driftCrossRollout,
+      JSON.stringify({
+        timestamp: Date.now() - 10_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      }) +
+        "\n" +
+        // Incomplete crossing call (no '\n') pointing at otherWorkspaceDir
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-crossing-drift",
+            name: "shell",
+            arguments: JSON.stringify({ command: "ls", workdir: otherWorkspaceDir }),
+          },
+        }),
+      "utf8",
+    );
+
+    const driftCrossStarted = await createLauncher({
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty-cross-drift"),
+        codexSessionsDir: driftCrossCodexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    }).start();
+    const driftCrossAuth = await bootstrapLauncher(driftCrossStarted);
+    const driftCrossSessions = (await (
+      await fetch(`${driftCrossStarted.localUrl}/api/launcher/sessions`, { headers: driftCrossAuth.getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const driftCrossStartRes = await fetch(`${driftCrossStarted.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: driftCrossAuth.postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: driftCrossSessions.sessions[0]!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(driftCrossStartRes.status).toBe(200);
+    const driftCrossShare = (await driftCrossStartRes.json()) as ActiveShareSummary;
+    expect(driftCrossShare.paused).toBe(false);
+    const driftCrossGuest = await knockGuest(driftCrossShare.localUrl);
+
+    // Complete the out-of-workspace crossing record -> must pause with workspace_drift!
+    appendFileSync(driftCrossRollout, "\n", "utf8");
+
+    let driftCrossActive: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    await waitFor(async () => {
+      driftCrossActive = (await (
+        await fetch(`${driftCrossStarted.localUrl}/api/launcher/active`, { headers: driftCrossAuth.getHeaders })
+      ).json()) as { active: boolean; share?: ActiveShareSummary };
+      return driftCrossActive.share?.paused === true;
+    });
+    expect(driftCrossActive.share?.pauseReason).toBe("workspace_drift");
+    expect(await fetchGuestEvents(driftCrossShare.localUrl, driftCrossGuest)).toHaveLength(0);
+  });
+
+  test("Codex shareAll=false (from_now) sanitizes live completions referencing parser-generated fallback call IDs", async () => {
+    const now = Date.now();
+    const fallbackCmdMarker = "FALLBACK_PRE_CUTOFF_CMD_9911";
+    const fallbackSubMarker = "FALLBACK_PRE_CUTOFF_SUB_8822";
+    const fallbackDoneBeforeCutoffMarker = "FALLBACK_ALREADY_DONE_7700";
+
+    const fallbackCodexDir = join(root, "codex-fallback-ids");
+    const rolloutPath = writeJsonl(
+      join(fallbackCodexDir, "2026", "12", "06", "rollout-fallback-ids.jsonl"),
+      now,
+      // seq 1: session_meta
+      {
+        timestamp: now - 30_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "feat/fallback-ids" } },
+      },
+      // seq 2: function_call WITHOUT call_id -> fallback callId = "codex-2" (completed BEFORE cutoff)
+      {
+        timestamp: now - 25_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "shell",
+          arguments: JSON.stringify({ command: `echo ${fallbackDoneBeforeCutoffMarker}` }),
+        },
+      },
+      // seq 3: completes "codex-2" before cutoff
+      {
+        timestamp: now - 24_000,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "codex-2",
+          output: "done pre-cutoff",
+        },
+      },
+      // seq 4: function_call WITHOUT call_id -> fallback callId = "codex-4" (still pending at cutoff!)
+      {
+        timestamp: now - 20_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "shell",
+          arguments: JSON.stringify({ command: `echo ${fallbackCmdMarker}` }),
+        },
+      },
+      // seq 5: spawn_agent function_call WITHOUT call_id -> fallback callId = "codex-5" (pending at cutoff!)
+      {
+        timestamp: now - 19_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "spawn_agent",
+          arguments: JSON.stringify({ role: fallbackSubMarker, task: "Pre-cutoff hidden task" }),
+        },
+      },
+      // seq 6: exec_command_begin WITHOUT call_id -> fallback callId = "codex-6" with blocked `.env` command
+      {
+        timestamp: now - 18_000,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          command: "cat .env",
+        },
+      },
+    );
+
+    const started = await createLauncher({
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: join(root, "claude-empty-fallback"),
+        codexSessionsDir: fallbackCodexDir,
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    }).start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    expect(share.paused).toBe(false);
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Append live completions referencing the parser-generated fallback IDs + a live post-cutoff call
+    appendFileSync(
+      rolloutPath,
+      [
+        {
+          timestamp: Date.now() + 100,
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "codex-4", output: "fallback tool ok" },
+        },
+        {
+          timestamp: Date.now() + 150,
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "codex-5", output: "fallback subagent ok" },
+        },
+        {
+          timestamp: Date.now() + 200,
+          type: "event_msg",
+          payload: { type: "exec_command_end", call_id: "codex-6", stdout: "SYNTHETIC_SECRET=1" },
+        },
+        {
+          timestamp: Date.now() + 250,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-live-after-fallback",
+            name: "read_file",
+            arguments: JSON.stringify({ file_path: "sub/after.ts" }),
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "activity" && e.payload.toolName === "read_file");
+    });
+
+    const serialized = JSON.stringify(events);
+    // Neither pre-cutoff fallback command nor pre-cutoff fallback subagent title may leak
+    expect(serialized).not.toContain(fallbackCmdMarker);
+    expect(serialized).not.toContain(fallbackSubMarker);
+    expect(serialized).not.toContain(fallbackDoneBeforeCutoffMarker);
+
+    // Live completion of fallback call codex-4 is sanitized to generic summary with no command
+    const shellCompletions = events.filter((e) => e.kind === "activity" && e.payload.toolName === "shell");
+    expect(shellCompletions).toHaveLength(1);
+    expect(shellCompletions[0]!.payload.summary).toBe("shell (completed)");
+    expect(shellCompletions[0]!.payload.command).toBeUndefined();
+
+    // Live completion of fallback subagent codex-5 is sanitized to generic "Subagent" title
+    const subEvents = events.filter((e) => e.kind === "subagent_summary" && e.payload.childId === "codex-5");
+    expect(subEvents).toHaveLength(1);
+    expect(subEvents[0]!.kind === "subagent_summary" && subEvents[0]!.payload.title).toBe("Subagent");
+
+    // Live completion of fallback exec_command codex-6 (`cat .env`) is still blocked by PathSourceBlocklist
+    expect(events.filter((e) => e.kind === "activity" && e.payload.toolName === "exec_command")).toHaveLength(0);
+
+    // Live post-cutoff call still publishes normally with session_meta context intact
+    const liveRead = events.find((e) => e.kind === "activity" && e.payload.toolName === "read_file");
+    expect(liveRead?.kind === "activity" && liveRead.payload.filePath).toBe("sub/after.ts");
+  });
 });
 
 describe("adapter readHistory() -> watch() handoff", () => {
@@ -1342,6 +1748,134 @@ describe("adapter readHistory() -> watch() handoff", () => {
     expect(history).toHaveLength(2);
     expect(history[0]!.kind === "message" && history[0]!.text).toBe(`${prefixPad}🚀日本語`);
     expect(history[1]!.kind === "message" && history[1]!.text).toBe("Beyond snapshot");
+  });
+
+  test("ClaudeCodeAdapter.readHistory() throws SourceLostError and caches no handoff state on mid-read truncation", async () => {
+    const sessPath = join(root, "claude-mid-read-trunc.jsonl");
+    const line1 =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-trunc-1",
+        timestamp: 1000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-trunc-secret",
+              name: "Bash",
+              input: { command: "echo TRUNCATED_CLAUDE_SECRET" },
+            },
+          ],
+        },
+      }) + "\n";
+    // Second line pushes total size past 64 KiB so readHistory spans multiple chunks
+    const line2 =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-trunc-2",
+        timestamp: 1001,
+        message: { role: "assistant", content: "x".repeat(70_000) },
+      }) + "\n";
+    writeFileSync(sessPath, line1 + line2, "utf8");
+    const line1Bytes = Buffer.byteLength(line1, "utf8");
+
+    let chunkReads = 0;
+    const adapter = new ClaudeCodeAdapter({
+      pollIntervalMs: 25,
+      historyReadChunk: (fd, buf, offset, length, position) => {
+        chunkReads += 1;
+        const n = readSync(fd, buf, offset, length, position);
+        if (chunkReads === 1) {
+          // Deterministically truncate the file after chunk 1 so chunk 2 hits early EOF
+          truncateSync(sessPath, line1Bytes);
+        }
+        return n;
+      },
+    });
+    const desc = ClaudeCodeAdapter.descriptorForFile(sessPath);
+    await expect(adapter.readHistory(desc)).rejects.toThrow(SourceLostError);
+    expect(chunkReads).toBeGreaterThanOrEqual(2);
+
+    // No handoff state may have been cached from the aborted partial read:
+    // watch() must start fresh at current EOF with a brand-new parser (no tu-trunc-secret, fresh lineSeq).
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc, (ev) => live.push(ev));
+    try {
+      appendFileSync(
+        sessPath,
+        [
+          {
+            type: "user",
+            uuid: "u-after-trunc",
+            timestamp: 2000,
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "tu-trunc-secret", content: "ignored" }],
+            },
+          },
+          { type: "assistant", timestamp: 2001, message: { role: "assistant", content: "Fresh post-trunc msg" } },
+        ]
+          .map((r) => JSON.stringify(r) + "\n")
+          .join(""),
+        "utf8",
+      );
+      await waitFor(() => live.some((e) => e.kind === "message" && e.text === "Fresh post-trunc msg"));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(live).toHaveLength(1);
+      // Fresh parser: line 1 was u-after-trunc (ignored), line 2 is this UUID-less message -> claude-2:asst
+      expect(live[0]!.id).toBe("claude-2:asst");
+      expect(JSON.stringify(live)).not.toContain("TRUNCATED_CLAUDE_SECRET");
+    } finally {
+      await stop();
+    }
+  });
+
+  test("GenericJsonlAdapter.readHistory() throws SourceLostError and caches no handoff state on mid-read truncation", async () => {
+    const logPath = join(root, "generic-mid-read-trunc.jsonl");
+    const line1 = JSON.stringify({ ts: 1000, kind: "goal_update", goal: "Chunk 1 goal" }) + "\n";
+    // Second line pushes total size past 64 KiB so readHistory spans multiple chunks
+    const line2 =
+      JSON.stringify({ ts: 1001, kind: "message", role: "assistant", text: "y".repeat(70_000) }) + "\n";
+    writeFileSync(logPath, line1 + line2, "utf8");
+    const line1Bytes = Buffer.byteLength(line1, "utf8");
+
+    let chunkReads = 0;
+    const adapter = new GenericJsonlAdapter({
+      filePath: logPath,
+      pollIntervalMs: 25,
+      historyReadChunk: (fd, buf, offset, length, position) => {
+        chunkReads += 1;
+        const n = readSync(fd, buf, offset, length, position);
+        if (chunkReads === 1) {
+          // Deterministically truncate the file after chunk 1 so chunk 2 hits early EOF
+          truncateSync(logPath, line1Bytes);
+        }
+        return n;
+      },
+    });
+    const desc = GenericJsonlAdapter.descriptorForFile(logPath);
+    await expect(adapter.readHistory(desc)).rejects.toThrow(SourceLostError);
+    expect(chunkReads).toBeGreaterThanOrEqual(2);
+
+    // No handoff state may have been cached from the aborted partial read:
+    // watch() must start fresh at current EOF with seq=0 (generic-1, not generic-2).
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc, (ev) => live.push(ev));
+    try {
+      appendFileSync(
+        logPath,
+        JSON.stringify({ ts: 2000, kind: "message", role: "assistant", text: "Fresh generic post-trunc" }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => live.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(live).toHaveLength(1);
+      expect(live[0]!.id).toBe("generic-1");
+      expect(live[0]!.kind === "message" && live[0]!.text).toBe("Fresh generic post-trunc");
+    } finally {
+      await stop();
+    }
   });
 });
 
