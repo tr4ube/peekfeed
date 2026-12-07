@@ -36,12 +36,43 @@ const LOCKFILES = new Set([
 const PRE_EXISTING_DIRTY_SUMMARY = "modified (pre-existing dirty file; patch omitted)";
 const MAX_DIRTY_HASH_BYTES = 256 * 1024;
 
+const MAX_TIMER_MS = 2_147_483_647;
+
 const execGit = promisify(execFile);
 const GIT_OPTIONS = [
   "--no-pager", "--no-optional-locks",
   "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
   "-c", "diff.external=", "-c", "core.autocrlf=false",
+  "-c", "log.showSignature=false",
 ];
+
+function sanitizeNonNegativeInt(
+  value: number | undefined,
+  fallback: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return fallback;
+  return Math.min(max, Math.floor(value));
+}
+
+function clampNonNegativeInt(
+  value: number | undefined,
+  fallback: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(0, Math.floor(value)));
+}
+
+function sanitizePositiveInt(
+  value: number | undefined,
+  fallback: number,
+  min = 1,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
 
 type ChangeType = Exclude<RawFileChangeEvent["changeType"], "rename">;
 type Changes = Map<string, ChangeType>;
@@ -153,7 +184,8 @@ function safeGitConfig(path: string): boolean {
     const key = variable[1]!.toLowerCase();
     if ((section === "filter" && ["clean", "process", "smudge"].includes(key)) ||
         (section === "core" && key === "fsmonitor") ||
-        (section === "diff" && ["command", "textconv"].includes(key)) ||
+        (section === "diff" && ["command", "textconv", "external"].includes(key)) ||
+        (section === "gpg" && key === "program") ||
         (section === "extensions" && key === "partialclone") ||
         (section === "remote" && key === "promisor")) {
       return false;
@@ -178,15 +210,14 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
   constructor(options: WorkspaceSensorOptions) {
     this.root = canonicalDirectory(options.workspaceDir);
     this.blocklist = new PathSourceBlocklist(options.blocklist);
-    this.debounceMs = options.debounceMs ?? 250;
-    this.reconcileIntervalMs = options.reconcileIntervalMs ?? 2500;
+    this.debounceMs = sanitizeNonNegativeInt(options.debounceMs, 250, MAX_TIMER_MS);
+    this.reconcileIntervalMs = sanitizePositiveInt(options.reconcileIntervalMs, 2500, 10, MAX_TIMER_MS);
     this.includePaths = options.includePaths ?? true;
     this.includeDiffs = this.includePaths && (options.includeDiffs ?? true);
-    this.maxDiffLines = options.maxDiffLines ?? 80;
-    this.maxDiffBytes = options.maxDiffBytes ?? 4096;
-    const diffLimit = options.maxDiffsPerBatch ?? 8;
-    this.maxDiffsPerBatch = Number.isFinite(diffLimit) ? Math.max(0, Math.floor(diffLimit)) : 8;
-    this.maxTrackedFiles = options.maxTrackedFiles ?? 5000;
+    this.maxDiffLines = clampNonNegativeInt(options.maxDiffLines, 80);
+    this.maxDiffBytes = clampNonNegativeInt(options.maxDiffBytes, 4096);
+    this.maxDiffsPerBatch = clampNonNegativeInt(options.maxDiffsPerBatch, 8);
+    this.maxTrackedFiles = sanitizePositiveInt(options.maxTrackedFiles, 5000, 1);
   }
 
   static descriptorForWorkspace(workspaceDir: string, title?: string): SessionDescriptor {
@@ -394,8 +425,12 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
     repo: GitRepository, oid: string, signal: AbortSignal,
   ): Promise<Set<string> | undefined> {
     const outputs = [
-      await this.git(repo, ["stash", "show", "--include-untracked", "--name-only", "-z", "--no-relative", oid], signal),
-      await this.git(repo, ["diff", "--no-ext-diff", "--no-relative", "--name-only", "-z", `${oid}^1`, `${oid}^2`], signal),
+      await this.git(repo, [
+        "stash", "show", "--include-untracked", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--no-relative", oid,
+      ], signal),
+      await this.git(repo, [
+        "diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--name-only", "-z", `${oid}^1`, `${oid}^2`,
+      ], signal),
     ];
     const paths = new Set<string>();
     for (const output of outputs) {
@@ -595,7 +630,9 @@ export class WorkspaceSensorAdapter implements PublisherAdapter {
         if (git.branch && nextGit.branch && git.branch !== nextGit.branch) {
           milestone = `Switched branch to ${nextGit.branch}`;
         } else if (sameRepo && nextGit.head && git.head !== nextGit.head) {
-          const subject = (await this.git(sameRepo, ["log", "-1", "--format=%s", nextGit.head, "--"], signal))?.trim();
+          const subject = (await this.git(sameRepo, [
+            "log", "-1", "--format=%s", "--no-show-signature", "--no-notes", nextGit.head, "--",
+          ], signal))?.trim();
           if (stopped) return;
           milestone = `Commit ${nextGit.head}${subject ? `: ${subject}` : ""}`;
         }
