@@ -123,12 +123,15 @@ function extractMaskerLiterals(
     return null;
   }
   const raw = masker.getLiterals();
-  if (!raw || raw.length === 0) {
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  if (raw.length === 0) {
     return [];
   }
   const out = new Set<string>();
   for (const lit of raw) {
-    if (!lit) continue;
+    if (typeof lit !== "string" || !lit) continue;
     const normalized = lit.replace(/\r\n?/g, "\n");
     out.add(normalized);
     const sanitized = normalized

@@ -15492,6 +15492,25 @@ describe("Astra PR #26 seventh re-review regression tests (cached cloudflared tr
     });
     fnLog.createStreamCollector().push(`prefix ${urlLiteral} suffix\n`);
     expect(fnLog.format()).toBe("prefix [REDACTED:ENV] suffix");
+
+    // 4. EnvLiteralMasker.getLiterals() exposes both trie-indexed and direct-scanned literals,
+    // and TunnelDiagnosticLog falls back to opaque pre-masking if a custom getLiterals() returns non-array.
+    const longLiteral = "dummy_long_" + "x".repeat(5_000);
+    const mixedMasker = new EnvLiteralMasker([urlLiteral, longLiteral]);
+    const exposedLiterals = mixedMasker.getLiterals();
+    expect(Object.isFrozen(exposedLiterals)).toBe(true);
+    expect(exposedLiterals.length).toBe(mixedMasker.size);
+    expect(exposedLiterals[0]).toBe(longLiteral);
+    expect(exposedLiterals[1]).toBe(urlLiteral);
+
+    const brokenGetLiteralsLog = new TunnelDiagnosticLog({
+      literalSecretMasker: {
+        mask: (s) => s.split(urlLiteral).join("[REDACTED:ENV]"),
+        getLiterals: () => undefined as unknown as readonly string[],
+      },
+    });
+    brokenGetLiteralsLog.createStreamCollector().push(`prefix ${urlLiteral} suffix\n`);
+    expect(brokenGetLiteralsLog.format()).toBe("prefix [REDACTED:ENV] suffix");
   });
 
   test("Finding 4: YAML comments at any indentation preserve equal-indent and nested sensitive sequence masking", () => {
