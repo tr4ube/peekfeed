@@ -165,6 +165,95 @@ const VERIFIED_POWERSHELL_PRE_FLAGS = new Set([
   "-noninteractive",
 ]);
 
+function parseExplicitStructuredCommand(
+  value: unknown,
+): { command?: StructuredCommand; invalid: boolean } {
+  if (typeof value === "string") {
+    return value.trim() !== ""
+      ? { command: { kind: "string", raw: value, text: value }, invalid: false }
+      : { invalid: true };
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0 || !value.every((part) => typeof part === "string")) {
+      return { invalid: true };
+    }
+    const argv = value as string[];
+    const text = argv.join(" ");
+    return text.trim() !== ""
+      ? { command: { kind: "argv", argv: [...argv], text }, invalid: false }
+      : { invalid: true };
+  }
+  return { invalid: true };
+}
+
+interface CompletionProvenance {
+  dirs: string[];
+  commands: StructuredCommand[];
+  files: string[];
+  touchedFiles: string[];
+  invalid: boolean;
+}
+
+function extractCompletionProvenance(payload?: Record<string, unknown>): CompletionProvenance {
+  const dirs: string[] = [];
+  const commands: StructuredCommand[] = [];
+  const files: string[] = [];
+  const touchedFiles: string[] = [];
+  let invalid = false;
+
+  if (!payload) {
+    return { dirs, commands, files, touchedFiles, invalid };
+  }
+
+  for (const key of ["workdir", "cwd", "working_directory"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+    const value = payload[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      dirs.push(value);
+    } else {
+      invalid = true;
+    }
+  }
+
+  for (const key of ["command", "cmd"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+    const parsed = parseExplicitStructuredCommand(payload[key]);
+    if (parsed.invalid || !parsed.command) {
+      invalid = true;
+    } else {
+      commands.push(parsed.command);
+    }
+  }
+
+  for (const key of ["path", "file_path", "filePath"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+    const value = payload[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      files.push(value);
+    } else {
+      invalid = true;
+    }
+  }
+
+  for (const key of ["touchedFiles", "touched_files"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+    const value = payload[key];
+    if (!Array.isArray(value)) {
+      invalid = true;
+      continue;
+    }
+    for (const item of value) {
+      if (typeof item === "string" && item.trim() !== "") {
+        touchedFiles.push(item);
+      } else {
+        invalid = true;
+      }
+    }
+  }
+
+  return { dirs, commands, files, touchedFiles, invalid };
+}
+
 function parseStructuredCommand(value: unknown): StructuredCommand | undefined {
   if (typeof value === "string") {
     return value.trim() !== "" ? { kind: "string", raw: value, text: value } : undefined;
@@ -797,38 +886,92 @@ export class CodexSessionParser {
     ];
   }
 
-  private finishToolCall(id: string, ts: number, callId: string, output: string): RawAgentEvent[] {
+  private finishToolCall(
+    id: string,
+    ts: number,
+    callId: string,
+    output: string,
+    payload?: Record<string, unknown>,
+  ): RawAgentEvent[] {
     const call = this.pendingCalls.get(callId);
     if (!call) return [];
     this.pendingCalls.delete(callId);
     const context = cloneContext(call.context);
     const { track } = call;
-    // The completion is attributed to the first explicit directory any start named (else the first
-    // start's own directory). Every other observed directory and every file beyond the primary one
-    // goes into `extraPaths`, so scope, drift and blocklist checks see ALL of them, and `sourcePath`
-    // keeps its transcript-path meaning. Built once per call, so it is O(K) in the capped set.
+
+    const endProv = extractCompletionProvenance(payload);
+    if (endProv.invalid) {
+      track.overflowed = true;
+    }
+
+    let firstEndDir: string | undefined;
+    for (const rawDir of endProv.dirs) {
+      if (!isAbsolute(rawDir) && (!this.context.repoPath || !isAbsolute(this.context.repoPath))) {
+        track.overflowed = true;
+      }
+      const resolvedDir = resolveCallDir(rawDir, this.context.repoPath) ?? rawDir;
+      firstEndDir ??= resolvedDir;
+      recordObserved(track, track.observedDirs, resolvedDir);
+      if (track.firstExplicitDir === undefined) {
+        track.firstExplicitDir = resolvedDir;
+      } else if (track.firstExplicitDir !== resolvedDir) {
+        track.overflowed = true;
+      }
+    }
+
+    for (const structuredCommand of endProv.commands) {
+      recordObservedCommand(track, structuredCommand.text);
+      if (track.primaryCommand === undefined) {
+        track.primaryCommand = structuredCommand;
+      } else if (!commandsMatch(track.primaryCommand, structuredCommand)) {
+        track.commandConflict = true;
+      }
+    }
+
+    const endFileBase = firstEndDir ?? track.firstExplicitDir ?? this.context.repoPath;
+    for (const rawFile of endProv.files) {
+      const absFile = resolveCallDir(rawFile, endFileBase) ?? rawFile;
+      recordObserved(track, track.observedFiles, absFile);
+      if (track.primaryFile === undefined) {
+        track.primaryFile = absFile;
+      }
+    }
+    for (const rawTouched of endProv.touchedFiles) {
+      const absTouched = resolveCallDir(rawTouched, endFileBase) ?? rawTouched;
+      recordObserved(track, track.observedFiles, absTouched);
+    }
+
+    // The completion is attributed to the first explicit directory any start or completion named
+    // (else the first start's own directory). Every other observed directory and every file beyond
+    // the primary one goes into `extraPaths`, so scope, drift and blocklist checks see ALL of them,
+    // and `sourcePath` keeps its transcript-path meaning. Built once per call, so it is O(K) in
+    // the capped set.
     const dirs = new Set<string>(track.observedDirs);
     if (track.primaryDir !== undefined) dirs.add(track.primaryDir);
     const repoPath = track.firstExplicitDir ?? track.primaryDir;
     if (repoPath !== undefined) context.repoPath = repoPath;
-    // The primary file was anchored to its own start's directory when that start was parsed.
+    // The primary file was anchored to its own record's directory when that record was parsed.
     const filePath = call.filePath ?? track.primaryFile;
     const extraPaths = [
       ...[...dirs].filter((observed) => observed !== repoPath),
-      ...track.observedFiles.filter((observed) => observed !== track.primaryFile),
+      ...track.observedFiles.filter((observed) => observed !== filePath),
     ];
     if (extraPaths.length > 0) context.extraPaths = extraPaths;
     const command = track.commandConflict ? undefined : call.command ?? track.primaryCommand?.text;
     const extraCommands = track.observedCommands.filter((observed) => observed !== command);
     if (extraCommands.length > 0) context.extraCommands = extraCommands;
     if (track.overflowed || track.commandConflict) context.observedPathsOverflowed = true;
+    const summaryBase =
+      !track.commandConflict && !call.command && command !== undefined
+        ? buildCodexToolSummary(call.name, command, filePath)
+        : call.summary;
     return [
       {
         id: `${id}:out`,
         ts,
         kind: "tool_call",
         toolName: call.name,
-        summary: `${call.summary} (completed)`,
+        summary: `${summaryBase} (completed)`,
         filePath,
         command,
         rawStdout: output || undefined,
@@ -857,7 +1000,7 @@ export class CodexSessionParser {
     const parsedTs = parseRecordTimestamp(record.timestamp, effectiveOptions);
     const events = this.parseRecord(record, parsedTs);
     const filtered = this.requireKnownCwd
-      ? events.filter((ev) => typeof ev.context?.repoPath === "string" && ev.context.repoPath.length > 0)
+      ? events.filter((ev) => typeof ev.context?.repoPath === "string" && ev.context.repoPath.trim().length > 0)
       : events;
     return stampParsedTimestamp(filtered, parsedTs);
   }
@@ -880,16 +1023,32 @@ export class CodexSessionParser {
     if (!mirrorNeutral) this.pendingMirror = undefined;
 
     if (record.type === "session_meta" || record.type === "turn_context") {
-      const cwd = pickString(payload.cwd);
+      const payloadIsMalformed =
+        record.payload !== undefined &&
+        (record.payload === null || typeof record.payload !== "object" || Array.isArray(record.payload));
+      if (payloadIsMalformed) {
+        this.context = {
+          ...this.context,
+          repoPath: undefined,
+        };
+        return [];
+      }
+      const hasExplicitCwd =
+        Object.prototype.hasOwnProperty.call(payload, "cwd") && payload.cwd !== undefined;
+      const nextRepoPath = hasExplicitCwd ? pickString(payload.cwd) : this.context.repoPath;
       const git =
-        payload.git && typeof payload.git === "object"
+        payload.git && typeof payload.git === "object" && !Array.isArray(payload.git)
           ? (payload.git as Record<string, unknown>)
           : undefined;
-      const branch = typeof git?.branch === "string" ? git.branch : undefined;
+      const hasExplicitBranch =
+        git !== undefined &&
+        Object.prototype.hasOwnProperty.call(git, "branch") &&
+        git.branch !== undefined;
+      const nextBranch = hasExplicitBranch ? pickString(git.branch) : this.context.branch;
       this.context = {
         ...this.context,
-        repoPath: cwd ?? this.context.repoPath,
-        branch: branch ?? this.context.branch,
+        repoPath: nextRepoPath,
+        branch: nextBranch,
       };
       return [];
     }
@@ -923,7 +1082,7 @@ export class CodexSessionParser {
       }
       if (msgType === "exec_command_end" && typeof payload.call_id === "string") {
         const output = pickString(payload.aggregated_output, payload.formatted_output, payload.stdout) ?? "";
-        return this.finishToolCall(id, ts, payload.call_id, output);
+        return this.finishToolCall(id, ts, payload.call_id, output, payload);
       }
       return [];
     }
@@ -1061,7 +1220,7 @@ export class CodexSessionParser {
           ];
         }
 
-        return this.finishToolCall(id, ts, callId, output);
+        return this.finishToolCall(id, ts, callId, output, payload);
       }
     }
 

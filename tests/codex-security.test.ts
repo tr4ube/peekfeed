@@ -1211,4 +1211,362 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
       expect(serialized).toContain("Visible padded assistant chat");
     }
   });
+
+  test("exec_command_end merges end-only, conflicting, and invalid provenance before emitting raw stdout", () => {
+    const rawDisclosure = {
+      ...DEFAULT_DISCLOSURE_CONFIG,
+      includeRawStdout: true,
+    };
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: "/fixture" });
+    const pipeline = new RedactionPipeline({ workspaceRoot: "/fixture" });
+    const t1 = "2026-12-07T10:30:01.000Z";
+    const t2 = "2026-12-07T10:30:02.000Z";
+
+    // 1. End-only provenance: empty function_call in /fixture, exec_command_end supplies foreign cwd and blocked command.
+    const endOnlyEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: { type: "function_call", name: "shell", call_id: "end-only-1", arguments: JSON.stringify({}) },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-only-1",
+          cwd: "/other",
+          command: ["cat", "denied.key"],
+          stdout: "SYNTHETIC_END_ONLY_KEY_SECRET",
+        },
+      },
+    );
+    const endOnlyComp = completionsOf(endOnlyEvents)[0]!;
+    expect(endOnlyComp.kind === "tool_call" && endOnlyComp.command).toBe("cat denied.key");
+    expect(endOnlyComp.context?.repoPath).toBe("/other");
+    expect(endOnlyComp.context?.extraPaths).toContain("/fixture");
+    expect(verifyEventWorkspaceContainment(endOnlyComp, "/fixture")).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "/other",
+    });
+    expect(evaluateScope(endOnlyComp, scope("/fixture"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+    expect(blocklist.checkEvent(endOnlyComp)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(endOnlyComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    const endOnlySession = new SharedStreamSession({
+      publisher: { kind: "codex", sessionId: "end-only-session" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: rawDisclosure,
+      workspaceRoot: "/fixture",
+    });
+    endOnlySession.ingestBatch(endOnlyEvents);
+    expect(JSON.stringify(endOnlySession.getHostPreviewEvents())).not.toContain("SYNTHETIC_END_ONLY_KEY_SECRET");
+
+    // 2. Conflicting explicit cwd between start and exec_command_end fails closed across all guards.
+    const conflictCwdEvents = feed(
+      new CodexSessionParser({ timestampPolicy: "history" }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      {
+        type: "response_item",
+        timestamp: t1,
+        payload: {
+          type: "function_call",
+          name: "shell",
+          call_id: "end-conflict-cwd",
+          arguments: JSON.stringify({ cmd: "echo ok", workdir: "/fixture" }),
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: t2,
+        payload: {
+          type: "exec_command_end",
+          call_id: "end-conflict-cwd",
+          cwd: "/other",
+          command: ["echo", "ok"],
+          stdout: "SYNTHETIC_CONFLICT_CWD_STDOUT",
+        },
+      },
+    );
+    const conflictCwdComp = completionsOf(conflictCwdEvents)[0]!;
+    expect(conflictCwdComp.context?.extraPaths).toContain("/other");
+    expect(conflictCwdComp.context?.observedPathsOverflowed).toBe(true);
+    expect(verifyEventWorkspaceContainment(conflictCwdComp, "/fixture")).toMatchObject({
+      allowed: false,
+      reason: "workspace_drift",
+    });
+    expect(evaluateScope(conflictCwdComp, { cutoff: { mode: "all" } })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+    expect(blocklist.checkEvent(conflictCwdComp)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(conflictCwdComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // 3. Conflicting command between start and exec_command_end fails closed across all guards.
+    for (const [endCmd, secretOut] of [
+      [["cat", "denied.key"], "SYNTHETIC_END_CONFLICT_KEY"],
+      [["echo", "other"], "SYNTHETIC_END_CONFLICT_BENIGN"],
+    ] as const) {
+      const conflictCmdEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "end-conflict-cmd",
+            arguments: JSON.stringify({ cmd: "echo safe", workdir: "/fixture" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-conflict-cmd",
+            cwd: "/fixture",
+            command: endCmd,
+            stdout: secretOut,
+          },
+        },
+      );
+      const conflictCmdComp = completionsOf(conflictCmdEvents)[0]!;
+      expect(conflictCmdComp.kind === "tool_call" && conflictCmdComp.command).toBeUndefined();
+      expect(conflictCmdComp.context?.observedPathsOverflowed).toBe(true);
+      expect(conflictCmdComp.context?.extraCommands).toEqual(["echo safe", endCmd.join(" ")]);
+      expect(verifyEventWorkspaceContainment(conflictCmdComp, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(conflictCmdComp, { cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(conflictCmdComp)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(conflictCmdComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // 4. Explicitly invalid cwd, command, or touchedFiles on exec_command_end fails closed.
+    const invalidEndPayloads: Array<Record<string, unknown>> = [
+      { cwd: null },
+      { cwd: "" },
+      { cwd: "   " },
+      { cwd: 123 },
+      { command: null },
+      { command: "" },
+      { command: [] },
+      { command: ["cat", null] },
+      { command: 123 },
+      { touchedFiles: "denied.key" },
+      { touchedFiles: [123] },
+    ];
+    for (const extraFields of invalidEndPayloads) {
+      const invalidEvents = feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "end-invalid",
+            arguments: JSON.stringify({ cmd: "echo ok", workdir: "/fixture" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-invalid",
+            stdout: "SYNTHETIC_INVALID_END_STDOUT",
+            ...extraFields,
+          },
+        },
+      );
+      const invalidComp = completionsOf(invalidEvents)[0]!;
+      expect(invalidComp.context?.observedPathsOverflowed).toBe(true);
+      expect(verifyEventWorkspaceContainment(invalidComp, "/fixture")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+      expect(evaluateScope(invalidComp, { cutoff: { mode: "all" } })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+      expect(blocklist.checkEvent(invalidComp)).toEqual({ blocked: true, reason: "blocked_path" });
+      expect(pipeline.project(invalidComp, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // 5. End-record touchedFiles naming out-of-scope or blocked paths are checked before emitting output.
+    const touchedOutside = completionsOf(
+      feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "end-touched-out", arguments: JSON.stringify({}) },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-touched-out",
+            touchedFiles: ["/other/secret.txt"],
+            stdout: "SYNTHETIC_TOUCHED_OUTSIDE",
+          },
+        },
+      ),
+    )[0]!;
+    expect(touchedOutside.context?.extraPaths).toContain("/other/secret.txt");
+    expect(verifyEventWorkspaceContainment(touchedOutside, "/fixture")).toMatchObject({
+      allowed: false,
+      offendingPath: "/other/secret.txt",
+    });
+
+    const touchedDenied = completionsOf(
+      feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: { type: "function_call", name: "shell", call_id: "end-touched-key", arguments: JSON.stringify({}) },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-touched-key",
+            touchedFiles: ["denied.key"],
+            stdout: "SYNTHETIC_TOUCHED_DENIED_KEY",
+          },
+        },
+      ),
+    )[0]!;
+    expect(touchedDenied.context?.extraPaths).toContain("/fixture/denied.key");
+    expect(blocklist.checkEvent(touchedDenied)).toEqual({ blocked: true, reason: "blocked_path" });
+    expect(pipeline.project(touchedDenied, 1, rawDisclosure)).toEqual({ status: "dropped", reason: "blocked_path" });
+
+    // 6. Positive control: matching explicit cwd and verified shell-wrapped command on exec_command_end pass cleanly.
+    const benignComp = completionsOf(
+      feed(
+        new CodexSessionParser({ timestampPolicy: "history" }),
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        {
+          type: "response_item",
+          timestamp: t1,
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "end-ok",
+            arguments: JSON.stringify({ cmd: "echo ok", workdir: "/fixture" }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "exec_command_end",
+            call_id: "end-ok",
+            cwd: "/fixture",
+            command: ["bash", "-lc", "echo ok"],
+            stdout: "ok",
+          },
+        },
+      ),
+    )[0]!;
+    expect(benignComp.context?.observedPathsOverflowed).toBeUndefined();
+    expect(benignComp.context?.repoPath).toBe("/fixture");
+    expect(benignComp.kind === "tool_call" && benignComp.command).toBe("echo ok");
+    expect(benignComp.context?.extraCommands).toEqual(["bash -lc echo ok"]);
+    expect(verifyEventWorkspaceContainment(benignComp, "/fixture")).toEqual({ allowed: true });
+    expect(evaluateScope(benignComp, scope("/fixture"))).toEqual({ allowed: true });
+    const projectedOk = pipeline.project(benignComp, 1, rawDisclosure);
+    expect(projectedOk.status).toBe("emitted");
+    if (projectedOk.status === "emitted" && projectedOk.event.kind === "activity") {
+      expect(projectedOk.event.payload.rawStdout).toBe("ok");
+    }
+  });
+
+  test("explicitly malformed cwd clears trusted directory under requireKnownCwd until a valid context restores it", () => {
+    const t1 = "2026-12-07T10:40:01.000Z";
+    const t2 = "2026-12-07T10:40:02.000Z";
+    const t3 = "2026-12-07T10:40:03.000Z";
+    const t4 = "2026-12-07T10:40:04.000Z";
+
+    // Explicit invalid cwd values on turn_context must clear /fixture and withhold subsequent messages.
+    for (const badCwd of [null, "", "   ", 123, {}, []] as const) {
+      const parser = new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: true });
+      const beforeBad = feed(
+        parser,
+        { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+        { type: "event_msg", timestamp: t1, payload: { type: "agent_message", message: "Initial in-scope message" } },
+      );
+      expect(parser.currentCwd).toBe("/fixture");
+      expect(messages(beforeBad)).toEqual([{ role: "assistant", text: "Initial in-scope message" }]);
+
+      const afterBad = feed(
+        parser,
+        { type: "turn_context", timestamp: t2, payload: { cwd: badCwd } },
+        { type: "event_msg", timestamp: t3, payload: { type: "agent_message", message: "Must not inherit /fixture" } },
+      );
+      expect(parser.currentCwd).toBeUndefined();
+      expect(afterBad).toEqual([]);
+
+      // Recovery: a subsequent valid turn_context restores /fixture and resumes emission.
+      const recovered = feed(
+        parser,
+        { type: "turn_context", timestamp: t3, payload: { cwd: "/fixture" } },
+        { type: "event_msg", timestamp: t4, payload: { type: "agent_message", message: "Recovered in-scope message" } },
+      );
+      expect(parser.currentCwd).toBe("/fixture");
+      expect(messages(recovered)).toEqual([{ role: "assistant", text: "Recovered in-scope message" }]);
+      expect(recovered[0]?.context?.repoPath).toBe("/fixture");
+    }
+
+    // session_meta with explicitly invalid cwd also clears a previously trusted cwd.
+    const metaParser = new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: true });
+    feed(metaParser, { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } });
+    expect(metaParser.currentCwd).toBe("/fixture");
+    const afterBadMeta = feed(
+      metaParser,
+      { type: "session_meta", timestamp: t2, payload: { cwd: null } },
+      { type: "event_msg", timestamp: t3, payload: { type: "agent_message", message: "Withheld after bad session_meta" } },
+    );
+    expect(metaParser.currentCwd).toBeUndefined();
+    expect(afterBadMeta).toEqual([]);
+
+    // Absent cwd property on turn_context preserves the previously known cwd.
+    const absentParser = new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: true });
+    const afterAbsent = feed(
+      absentParser,
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      { type: "turn_context", timestamp: t2, payload: { git: { branch: "feat" } } },
+      { type: "event_msg", timestamp: t3, payload: { type: "agent_message", message: "Preserved across absent cwd" } },
+    );
+    expect(absentParser.currentCwd).toBe("/fixture");
+    expect(messages(afterAbsent)).toEqual([{ role: "assistant", text: "Preserved across absent cwd" }]);
+    expect(afterAbsent[0]?.context).toEqual({ repoPath: "/fixture", branch: "feat" });
+
+    // Even when requireKnownCwd is false, malformed cwd must not inherit /fixture on emitted events.
+    const nonStrict = feed(
+      new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: false }),
+      { type: "session_meta", timestamp: t1, payload: { cwd: "/fixture" } },
+      { type: "turn_context", timestamp: t2, payload: { cwd: null } },
+      { type: "event_msg", timestamp: t3, payload: { type: "agent_message", message: "Unknown cwd message" } },
+    );
+    expect(nonStrict).toHaveLength(1);
+    expect(nonStrict[0]?.context?.repoPath).toBeUndefined();
+    expect(evaluateScope(nonStrict[0]!, scope("/fixture"))).toEqual({ allowed: false, reason: "repo_mismatch" });
+  });
 });
