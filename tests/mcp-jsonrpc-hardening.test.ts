@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { PeekfeedPublisherMcpServer, servePublisherMcpOverStdio } from "../src/mcp/publisher-server.ts";
-import { handleMcpJsonRpcRequest, serveMcpOverStdio, type ReadOnlyStreamClient } from "../src/mcp/server.ts";
+import {
+  handleMcpJsonRpcRequest,
+  MAX_MCP_STDIO_REQUEST_BYTES,
+  serveMcpOverStdio,
+  type ReadOnlyStreamClient,
+} from "../src/mcp/server.ts";
 
 const client: ReadOnlyStreamClient = {
   getStatus: () => {
@@ -112,4 +117,133 @@ describe("MCP JSON-RPC hardening: stdio survives non-object input", () => {
     // Either the handler converts the failure itself, or the stdio guard returns -32603; never a crash.
     expect(first.error?.code === -32603 || first.result !== undefined).toBe(true);
   });
+});
+
+describe("MCP JSON-RPC hardening: bounded chunked stdio frame limits", () => {
+  async function runChunkedStdio(
+    serve: (input: PassThrough, output: PassThrough) => { close: () => void },
+    chunks: Array<string | Buffer>,
+  ): Promise<Record<string, unknown>[]> {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let buf = "";
+    output.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+    });
+    const handle = serve(input, output);
+    try {
+      for (const chunk of chunks) {
+        input.write(chunk);
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await new Promise((r) => setTimeout(r, 60));
+    } finally {
+      handle.close();
+    }
+    return buf
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+  }
+
+  for (const [label, serve] of [
+    ["serveMcpOverStdio", (i: PassThrough, o: PassThrough) => serveMcpOverStdio(client, i, o)],
+    ["servePublisherMcpOverStdio", (i: PassThrough, o: PassThrough) => servePublisherMcpOverStdio({}, i, o)],
+  ] as const) {
+    test(`${label} rejects oversized frame split across multiple chunks before newline and recovers on next frame`, async () => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let buf = "";
+      output.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+      });
+      const handle = serve(input, output);
+      try {
+        // Send > MAX_MCP_STDIO_REQUEST_BYTES across multiple 64 KiB chunks WITHOUT any newline.
+        const chunkSize = 64 * 1024;
+        const prefix = '{"jsonrpc":"2.0","id":99,"method":"ping","params":{"pad":"';
+        input.write(prefix);
+        const chunksNeeded = Math.ceil((MAX_MCP_STDIO_REQUEST_BYTES + chunkSize) / chunkSize);
+        for (let i = 0; i < chunksNeeded; i += 1) {
+          input.write(Buffer.alloc(chunkSize, 0x61));
+        }
+        await new Promise((r) => setTimeout(r, 30));
+
+        // Even before '\n' arrives, the server must reject the oversized frame once without waiting for EOF/newline.
+        const midResponses = buf
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+        expect(midResponses).toHaveLength(1);
+        expect(midResponses[0]).toEqual({
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: `Request frame exceeded ${MAX_MCP_STDIO_REQUEST_BYTES} byte limit`,
+          },
+        });
+
+        // Additional oversized chunks for the same unterminated line are discarded silently (no duplicate error).
+        input.write(Buffer.alloc(chunkSize, 0x62));
+        input.write(Buffer.alloc(chunkSize, 0x63));
+        await new Promise((r) => setTimeout(r, 20));
+        expect(buf.split("\n").filter(Boolean)).toHaveLength(1);
+
+        // Terminate the discarded oversized frame and send a valid ping on the next line.
+        input.write('"}}\n{"jsonrpc":"2.0","id":7,"method":"ping"}\n');
+        await new Promise((r) => setTimeout(r, 60));
+
+        const allResponses = buf
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+        expect(allResponses).toHaveLength(2);
+        expect(allResponses[1]).toEqual({ jsonrpc: "2.0", id: 7, result: {} });
+      } finally {
+        handle.close();
+      }
+    });
+
+    test(`${label} handles exact-limit frames, +1 byte chunked overflow, and split multi-byte UTF-8`, async () => {
+      // 1. Frame of exact MAX_MCP_STDIO_REQUEST_BYTES bytes (with spaces padding) succeeds.
+      const pingJson = '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+      const exactPad = " ".repeat(MAX_MCP_STDIO_REQUEST_BYTES - Buffer.byteLength(pingJson, "utf8"));
+      const exactFrame = `${pingJson}${exactPad}\n`;
+      const half = Math.floor(exactFrame.length / 2);
+
+      // 2. Frame of MAX_MCP_STDIO_REQUEST_BYTES + 1 bytes split across two chunks fails with -32600.
+      const overChunk1 = Buffer.alloc(Math.floor(MAX_MCP_STDIO_REQUEST_BYTES / 2), 0x78);
+      const overChunk2 = Buffer.concat([
+        Buffer.alloc(MAX_MCP_STDIO_REQUEST_BYTES - overChunk1.length + 1, 0x79),
+        Buffer.from("\n", "utf8"),
+      ]);
+
+      // 3. Valid JSON frame containing a 3-byte UTF-8 character split mid-sequence across two chunks.
+      const utf8Frame = Buffer.from('{"jsonrpc":"2.0","id":"テスト","method":"ping"}\n', "utf8");
+      const splitPoint = utf8Frame.indexOf(0xe3) + 1;
+
+      const responses = await runChunkedStdio(serve, [
+        exactFrame.slice(0, half),
+        exactFrame.slice(half),
+        overChunk1,
+        overChunk2,
+        utf8Frame.subarray(0, splitPoint),
+        utf8Frame.subarray(splitPoint),
+      ]);
+
+      expect(responses).toEqual([
+        { jsonrpc: "2.0", id: 1, result: {} },
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: `Request frame exceeded ${MAX_MCP_STDIO_REQUEST_BYTES} byte limit`,
+          },
+        },
+        { jsonrpc: "2.0", id: "テスト", result: {} },
+      ]);
+    });
+  }
 });

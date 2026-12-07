@@ -9668,6 +9668,175 @@ describe("PR #28 Astra re-review: status-only host state & server-side search li
       }
     }
   });
+
+  test("rejects unknown knock/status states and stopped/expired streams even when guest state is approved", async () => {
+    const guestId = "g-state-hardening";
+    const guestToken = "DUMMY_STATE_HARDENING_TOKEN_001";
+    let initialState: string = "pending";
+    let pollState: string = "pending";
+    let pollStreamState: string = "active";
+    let pollCalls = 0;
+
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "POST" && parsed.pathname === "/api/knock") {
+        res.end(
+          JSON.stringify({
+            guestId,
+            guestToken,
+            state: initialState,
+          }),
+        );
+        return;
+      }
+      if (req.method === "GET" && parsed.pathname === `/api/knock/${guestId}/status`) {
+        pollCalls += 1;
+        res.end(
+          JSON.stringify({
+            guestId,
+            state: pollState,
+            streamState: pollStreamState,
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      // 1. Unknown guest state on active stream must fail immediately (never poll forever).
+      initialState = "pending";
+      pollState = "mystery_state";
+      pollStreamState = "active";
+      pollCalls = 0;
+      await expect(
+        knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/Invalid JSON response from peekfeed host/i);
+      expect(pollCalls).toBe(1);
+
+      // 2. Unknown streamState on pending guest must fail immediately (never poll forever).
+      initialState = "pending";
+      pollState = "pending";
+      pollStreamState = "draining";
+      pollCalls = 0;
+      await expect(
+        knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/Invalid JSON response from peekfeed host/i);
+      expect(pollCalls).toBe(1);
+
+      // 3. Approved guest on a stopped or expired stream must fail with lifecycle error, never return credentials.
+      for (const endedState of ["stopped", "expired"] as const) {
+        initialState = "pending";
+        pollState = "approved";
+        pollStreamState = endedState;
+        pollCalls = 0;
+        await expect(
+          knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+            pollIntervalMs: 10,
+            timeoutMs: 5_000,
+          }),
+        ).rejects.toThrow(new RegExp(`Stream is ${endedState}`, "i"));
+        expect(pollCalls).toBe(1);
+      }
+
+      // 4. Unknown initial state from POST /api/knock fails immediately without entering the poll loop.
+      initialState = "bogus";
+      pollCalls = 0;
+      await expect(
+        knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/Invalid JSON response from peekfeed host/i);
+      expect(pollCalls).toBe(0);
+
+      // 5. Denied initial state from POST /api/knock fails immediately without polling.
+      initialState = "denied";
+      pollCalls = 0;
+      await expect(
+        knockAndWaitForApproval(baseUrl, "Guest", "Agent", () => {}, {
+          pollIntervalMs: 10,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/Access denied/i);
+      expect(pollCalls).toBe(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("unifies publicBaseUrl and Discord/OG hostname validation so accepted URLs render guest pages cleanly", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Unified Hostname Policy",
+      admissionMode: "auto",
+    });
+
+    const invalidHostnameUrls = [
+      "http://peekfeed_demo:4321",
+      "https://bad_host.example/share",
+      "https://bad`host.example/share",
+      "https://bad*host.example/share",
+      "https://bad~host.example/share",
+    ];
+    for (const badUrl of invalidHostnameUrls) {
+      expect(
+        () => new PeekfeedSidecarServer({ session, port: 0, publicBaseUrl: badUrl }),
+      ).toThrow(/valid hostname/i);
+      expect(() =>
+        renderOpenGraphMetaTags({
+          shareUrl: badUrl,
+          admissionMode: "auto",
+          state: "active",
+        }),
+      ).toThrow(/valid hostname/i);
+    }
+
+    const configuredUrl = "https://peekfeed-demo.example.test/share/?route=eu1";
+    const sidecar = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      publicBaseUrl: configuredUrl,
+    });
+    const started = await sidecar.start();
+    try {
+      // Actual guest-page HTTP requests succeed with OG tags referencing the configured share URL.
+      for (const path of ["/", "/guest"]) {
+        const res = await fetch(`${started.localUrl}${path}`, {
+          headers: { Accept: "text/html" },
+        });
+        expect(res.status).toBe(200);
+        const html = await res.text();
+        expect(html).toContain(
+          `<meta property="og:url" content="https://peekfeed-demo.example.test/share/?route=eu1" />`,
+        );
+      }
+
+      // Attempting to switch to an unsafe underscore hostname is rejected up front,
+      // preserving the valid publicBaseUrl and keeping guest-page rendering healthy.
+      expect(() => sidecar.setPublicBaseUrl("http://peekfeed_demo:4321")).toThrow(/valid hostname/i);
+      expect(sidecar.shareUrl).toBe(configuredUrl);
+
+      const afterRes = await fetch(`${started.localUrl}/guest`, {
+        headers: { Accept: "text/html" },
+      });
+      expect(afterRes.status).toBe(200);
+      const afterHtml = await afterRes.text();
+      expect(afterHtml).toContain(
+        `<meta property="og:url" content="https://peekfeed-demo.example.test/share/?route=eu1" />`,
+      );
+    } finally {
+      await sidecar.close();
+    }
+  });
 });
 
 describe("PR #28 Astra re-review round 2: launcher host state, picker retryable shutdown, compact status, peek_search limit, and PowerShell 5.1 quote safety", () => {

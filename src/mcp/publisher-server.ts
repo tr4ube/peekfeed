@@ -1,5 +1,4 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { dirname, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import type {
@@ -10,7 +9,9 @@ import type {
 } from "../core/model.ts";
 import { DEFAULT_HOST_FILE } from "../server/host-meta.ts";
 import {
+  attachBoundedStdioLineReader,
   isValidJsonRpcParamsEnvelope,
+  MAX_MCP_STDIO_REQUEST_BYTES,
   MAX_MCP_TOOL_OUTPUT_BYTES,
   MAX_REMOTE_RESPONSE_BYTES,
   readBoundedResponseText,
@@ -688,51 +689,62 @@ export function servePublisherMcpOverStdio(
   output: NodeJS.WritableStream = process.stdout,
 ): { close: () => void } {
   const server = new PeekfeedPublisherMcpServer(options);
-  const rl = createInterface({ input, crlfDelay: Infinity });
 
-  rl.on("line", async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return;
-    }
-    let req: JsonRpcRequest | undefined;
-    try {
-      try {
-        req = JSON.parse(trimmed) as JsonRpcRequest;
-      } catch {
-        output.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
-        );
-        return;
-      }
-      const resp = await server.handle(req);
-      if (resp) {
-        output.write(`${serializeBoundedCompactJson(resp, MAX_PUBLISHER_STDIO_FRAME_BYTES)}\n`);
-      }
-    } catch {
-      const isValidNotification =
-        req !== undefined &&
-        isPlainObject(req) &&
-        req.jsonrpc === "2.0" &&
-        typeof req.method === "string" &&
-        (!("id" in req) || req.id === undefined);
-      if (isValidNotification) {
-        return;
-      }
-      // Never let a malformed or unexpected request become an unhandled rejection.
+  return attachBoundedStdioLineReader(input, {
+    maxLineBytes: MAX_MCP_STDIO_REQUEST_BYTES,
+    onOversizedLine: (limit) => {
       try {
         output.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } })}\n`,
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: `Request frame exceeded ${limit} byte limit` },
+          })}\n`,
         );
       } catch {
         // Output stream is gone; nothing more to do.
       }
-    }
-  });
-
-  return {
-    close: () => {
-      rl.close();
     },
-  };
+    onLine: (line) => {
+      void (async () => {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          return;
+        }
+        let req: JsonRpcRequest | undefined;
+        try {
+          try {
+            req = JSON.parse(trimmed) as JsonRpcRequest;
+          } catch {
+            output.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
+            );
+            return;
+          }
+          const resp = await server.handle(req);
+          if (resp) {
+            output.write(`${serializeBoundedCompactJson(resp, MAX_PUBLISHER_STDIO_FRAME_BYTES)}\n`);
+          }
+        } catch {
+          const isValidNotification =
+            req !== undefined &&
+            isPlainObject(req) &&
+            req.jsonrpc === "2.0" &&
+            typeof req.method === "string" &&
+            (!("id" in req) || req.id === undefined);
+          if (isValidNotification) {
+            return;
+          }
+          // Never let a malformed or unexpected request become an unhandled rejection.
+          try {
+            output.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } })}\n`,
+            );
+          } catch {
+            // Output stream is gone; nothing more to do.
+          }
+        }
+      })();
+    },
+  });
 }

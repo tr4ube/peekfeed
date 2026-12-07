@@ -124,6 +124,11 @@ describe("Pluggable online tunnel transports & remote host-admin lockdown", () =
 
     const invalidStreamIds: unknown[] = [
       "",
+      "-",
+      "--",
+      "-v",
+      "--option",
+      "--config=/tmp/evil",
       "foo; echo pwn",
       "$(id)",
       "a`whoami`b",
@@ -168,6 +173,27 @@ describe("Pluggable online tunnel transports & remote host-admin lockdown", () =
     expect(seenCommand).toBe("my-tunnel --port 4173 --stream valid-stream_1.0");
     expect(handle.publicUrl).toBe("https://demo-valid.example.dev");
     await handle.close();
+  });
+
+  test("CommandTunnelAdapter rejects leading-hyphen streamIds before spawning positional command templates", async () => {
+    let spawnCalls = 0;
+    const spawnStub = (() => {
+      spawnCalls += 1;
+      throw new Error("spawn must not be invoked for option-like streamId");
+    }) as unknown as typeof spawn;
+
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "my-tunnel {port} {streamId}",
+      startupTimeoutMs: 2000,
+      spawnImpl: spawnStub,
+    });
+
+    for (const optionLikeId of ["-", "--", "-p", "--exec", "--config=synthetic"]) {
+      await expect(
+        adapter.start({ localPort: 4173, streamId: optionLikeId }),
+      ).rejects.toThrow(/Invalid streamId/i);
+    }
+    expect(spawnCalls).toBe(0);
   });
 
   test("CommandTunnelAdapter shares an in-flight failed close() attempt and retries cleanly on a subsequent close()", async () => {

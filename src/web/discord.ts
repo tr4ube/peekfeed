@@ -45,7 +45,7 @@ const DISCORD_URL_UNSAFE_ENCODE_RE = /[<>`\s]/g;
 const VALID_DNS_HOSTNAME_RE =
   /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?$/;
 
-function isSafeDiscordHostname(hostname: string): boolean {
+export function isSafeDiscordHostname(hostname: string): boolean {
   if (!hostname) {
     return false;
   }

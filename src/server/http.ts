@@ -26,6 +26,7 @@ import {
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
   isCrossShellSafeArg,
+  isSafeDiscordHostname,
   renderOpenGraphMetaTags,
   shellQuoteCmd,
   shellQuotePosix,
@@ -569,6 +570,9 @@ function normalizePublicBaseUrl(rawUrl: string): string {
   }
   if (parsed.hash || rawUrl.includes("#")) {
     throw new Error("Public base URL must not contain a fragment");
+  }
+  if (!isSafeDiscordHostname(parsed.hostname)) {
+    throw new Error("Public base URL must have a valid hostname");
   }
   // Preserve the published pathname (including signed trailing slashes like `/room/` and `//`),
   // only omitting the implicit single `/` on a bare root origin with no query string.

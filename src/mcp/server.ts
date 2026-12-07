@@ -1,4 +1,3 @@
-import { createInterface } from "node:readline";
 import type {
   AdmissionMode,
   AttachmentPolicy,
@@ -107,6 +106,7 @@ const MAX_SUBAGENT_TREE_NODES = 50_000;
 export const MAX_REMOTE_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const MAX_REMOTE_ERROR_BYTES = 64 * 1024;
 export const MAX_MCP_TOOL_OUTPUT_BYTES = 2 * 1024 * 1024;
+export const MAX_MCP_STDIO_REQUEST_BYTES = 256 * 1024;
 const MAX_MCP_STDIO_FRAME_BYTES = MAX_MCP_TOOL_OUTPUT_BYTES * 3 + 64 * 1024;
 const MAX_RECENT_EVENTS_LIMIT = 200;
 const MAX_SEARCH_EVENTS = 200;
@@ -1390,6 +1390,133 @@ export async function handleMcpJsonRpcRequest(
   });
 }
 
+export interface BoundedStdioLineReaderOptions {
+  maxLineBytes?: number;
+  onLine: (line: string) => void;
+  onOversizedLine: (maxLineBytes: number) => void;
+}
+
+/**
+ * Reads newline-delimited UTF-8 frames from a ReadableStream while strictly bounding
+ * in-memory buffering per line. If a frame exceeds `maxLineBytes` (even before any newline
+ * arrives), buffered chunks are immediately discarded, `onOversizedLine` is invoked once,
+ * and remaining bytes until the next `\n` are ignored in O(1) memory.
+ */
+export function attachBoundedStdioLineReader(
+  input: NodeJS.ReadableStream,
+  options: BoundedStdioLineReaderOptions,
+): { close: () => void } {
+  const maxLineBytes =
+    typeof options.maxLineBytes === "number" &&
+    Number.isSafeInteger(options.maxLineBytes) &&
+    options.maxLineBytes > 0
+      ? options.maxLineBytes
+      : MAX_MCP_STDIO_REQUEST_BYTES;
+  const chunks: Buffer[] = [];
+  let bufferedBytes = 0;
+  let discarding = false;
+  let closed = false;
+
+  const emitLine = (lineBuf: Buffer) => {
+    const stripped =
+      lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+        ? lineBuf.subarray(0, lineBuf.length - 1)
+        : lineBuf;
+    options.onLine(stripped.toString("utf8"));
+  };
+
+  const onData = (chunk: Buffer | Uint8Array | string) => {
+    if (closed) {
+      return;
+    }
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === "string"
+        ? Buffer.from(chunk, "utf8")
+        : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+
+    let offset = 0;
+    while (offset < buf.length && !closed) {
+      const nlIdx = buf.indexOf(0x0a, offset);
+      if (nlIdx === -1) {
+        const remaining = buf.length - offset;
+        if (!discarding) {
+          if (bufferedBytes + remaining > maxLineBytes) {
+            chunks.length = 0;
+            bufferedBytes = 0;
+            discarding = true;
+            options.onOversizedLine(maxLineBytes);
+          } else if (remaining > 0) {
+            // Copy slice so a small tail cannot retain a much larger backing chunk buffer.
+            chunks.push(Buffer.from(buf.subarray(offset)));
+            bufferedBytes += remaining;
+          }
+        }
+        break;
+      }
+
+      const segmentLen = nlIdx - offset;
+      if (discarding) {
+        discarding = false;
+      } else if (bufferedBytes + segmentLen > maxLineBytes) {
+        chunks.length = 0;
+        bufferedBytes = 0;
+        options.onOversizedLine(maxLineBytes);
+      } else {
+        let lineBuf: Buffer;
+        if (chunks.length === 0) {
+          lineBuf = buf.subarray(offset, nlIdx);
+        } else {
+          if (segmentLen > 0) {
+            chunks.push(buf.subarray(offset, nlIdx));
+          }
+          lineBuf = Buffer.concat(chunks, bufferedBytes + segmentLen);
+        }
+        chunks.length = 0;
+        bufferedBytes = 0;
+        emitLine(lineBuf);
+      }
+      offset = nlIdx + 1;
+    }
+  };
+
+  const onEnd = () => {
+    if (closed) {
+      return;
+    }
+    if (!discarding && bufferedBytes > 0) {
+      const lineBuf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bufferedBytes);
+      chunks.length = 0;
+      bufferedBytes = 0;
+      emitLine(lineBuf);
+    } else {
+      chunks.length = 0;
+      bufferedBytes = 0;
+      discarding = false;
+    }
+  };
+
+  input.on("data", onData);
+  input.on("end", onEnd);
+
+  return {
+    close: () => {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      chunks.length = 0;
+      bufferedBytes = 0;
+      discarding = false;
+      input.off("data", onData);
+      input.off("end", onEnd);
+      if (typeof input.pause === "function" && input.listenerCount("data") === 0) {
+        input.pause();
+      }
+    },
+  };
+}
+
 /**
  * Runs a standard read-only MCP server over newline-delimited JSON-RPC on stdin/stdout,
  * compatible with Claude Code, Codex CLI, Cursor, Gemini CLI, OpenCode, and any MCP host.
@@ -1399,58 +1526,70 @@ export function serveMcpOverStdio(
   input: NodeJS.ReadableStream = process.stdin,
   output: NodeJS.WritableStream = process.stdout,
 ): { close: () => void } {
-  const rl = createInterface({ input, crlfDelay: Infinity });
-
-  rl.on("line", async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return;
-    }
-    let req: JsonRpcRequest | undefined;
-    try {
-      try {
-        req = JSON.parse(trimmed) as JsonRpcRequest;
-      } catch {
-        const errResp: JsonRpcResponse = {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: "Parse error" },
-        };
-        output.write(`${JSON.stringify(errResp)}\n`);
-        return;
-      }
-
-      const resp = await handleMcpJsonRpcRequest(req, client);
-      if (resp) {
-        output.write(`${serializeBoundedCompactJson(resp, MAX_MCP_STDIO_FRAME_BYTES)}\n`);
-      }
-    } catch {
-      const isValidNotification =
-        req !== undefined &&
-        isPlainObject(req) &&
-        req.jsonrpc === "2.0" &&
-        typeof req.method === "string" &&
-        (!("id" in req) || req.id === undefined);
-      if (isValidNotification) {
-        return;
-      }
-      // Never let a malformed or unexpected request become an unhandled rejection.
+  return attachBoundedStdioLineReader(input, {
+    maxLineBytes: MAX_MCP_STDIO_REQUEST_BYTES,
+    onOversizedLine: (limit) => {
       try {
         const errResp: JsonRpcResponse = {
           jsonrpc: "2.0",
           id: null,
-          error: { code: -32603, message: "Internal error" },
+          error: {
+            code: -32600,
+            message: `Request frame exceeded ${limit} byte limit`,
+          },
         };
         output.write(`${JSON.stringify(errResp)}\n`);
       } catch {
         // Output stream is gone; nothing more to do.
       }
-    }
-  });
-
-  return {
-    close: () => {
-      rl.close();
     },
-  };
+    onLine: (line) => {
+      void (async () => {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          return;
+        }
+        let req: JsonRpcRequest | undefined;
+        try {
+          try {
+            req = JSON.parse(trimmed) as JsonRpcRequest;
+          } catch {
+            const errResp: JsonRpcResponse = {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32700, message: "Parse error" },
+            };
+            output.write(`${JSON.stringify(errResp)}\n`);
+            return;
+          }
+
+          const resp = await handleMcpJsonRpcRequest(req, client);
+          if (resp) {
+            output.write(`${serializeBoundedCompactJson(resp, MAX_MCP_STDIO_FRAME_BYTES)}\n`);
+          }
+        } catch {
+          const isValidNotification =
+            req !== undefined &&
+            isPlainObject(req) &&
+            req.jsonrpc === "2.0" &&
+            typeof req.method === "string" &&
+            (!("id" in req) || req.id === undefined);
+          if (isValidNotification) {
+            return;
+          }
+          // Never let a malformed or unexpected request become an unhandled rejection.
+          try {
+            const errResp: JsonRpcResponse = {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32603, message: "Internal error" },
+            };
+            output.write(`${JSON.stringify(errResp)}\n`);
+          } catch {
+            // Output stream is gone; nothing more to do.
+          }
+        }
+      })();
+    },
+  });
 }

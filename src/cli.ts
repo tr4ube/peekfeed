@@ -14,6 +14,7 @@ import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
 import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
+import type { GuestAdmissionState } from "./core/admission.ts";
 import {
   DEFAULT_TTL_MS,
   type AdmissionMode,
@@ -21,6 +22,7 @@ import {
   type ProjectedStreamEvent,
   type RawAgentEvent,
   type StreamFreshness,
+  type StreamLifecycleState,
 } from "./core/model.ts";
 import { SharedStreamSession } from "./core/stream.ts";
 import {
@@ -379,6 +381,9 @@ Commands:
 `);
 }
 
+const GUEST_ADMISSION_STATES = new Set<string>(["pending", "approved", "denied", "revoked"]);
+const STREAM_LIFECYCLE_STATES = new Set<string>(["active", "expired", "stopped"]);
+
 export async function knockAndWaitForApproval(
   baseUrl: string,
   guestName: string,
@@ -442,20 +447,27 @@ export async function knockAndWaitForApproval(
     !(knockBody as { guestId: string }).guestId ||
     typeof (knockBody as { guestToken?: unknown }).guestToken !== "string" ||
     !(knockBody as { guestToken: string }).guestToken ||
-    typeof (knockBody as { state?: unknown }).state !== "string"
+    typeof (knockBody as { state?: unknown }).state !== "string" ||
+    !GUEST_ADMISSION_STATES.has((knockBody as { state: string }).state)
   ) {
     throw new Error("Invalid JSON response from peekfeed host");
   }
-  const { guestId, guestToken, state } = knockBody as {
+  const { guestId, guestToken, state, reason: initialReason } = knockBody as {
     guestId: string;
     guestToken: string;
-    state: string;
+    state: GuestAdmissionState;
+    reason?: unknown;
   };
   const sanitizeAndScrub = (value: string) => sanitizeAndScrubToken(value, guestToken);
 
   if (state === "approved") {
     log(`[peekfeed] Auto-approved! Connected as "${sanitizeTerminalText(guestName)}".`);
     return { guestId, guestToken };
+  }
+  if (state === "denied" || state === "revoked") {
+    const safeReason =
+      typeof initialReason === "string" && initialReason ? sanitizeAndScrub(initialReason) : "";
+    throw new Error(`Access ${sanitizeAndScrub(state)}${safeReason ? `: ${safeReason}` : ""}`);
   }
   log(
     `[peekfeed] Knocked as "${sanitizeTerminalText(guestName)}" (${sanitizeTerminalText(agentName)}). Waiting for host approval...`,
@@ -513,15 +525,20 @@ export async function knockAndWaitForApproval(
       typeof statusBody !== "object" ||
       Array.isArray(statusBody) ||
       typeof (statusBody as { state?: unknown }).state !== "string" ||
-      typeof (statusBody as { streamState?: unknown }).streamState !== "string"
+      !GUEST_ADMISSION_STATES.has((statusBody as { state: string }).state) ||
+      typeof (statusBody as { streamState?: unknown }).streamState !== "string" ||
+      !STREAM_LIFECYCLE_STATES.has((statusBody as { streamState: string }).streamState)
     ) {
       throw new Error("Invalid JSON response from peekfeed host");
     }
     const status = statusBody as {
-      state: string;
-      streamState: string;
+      state: GuestAdmissionState;
+      streamState: StreamLifecycleState;
       reason?: unknown;
     };
+    if (status.streamState !== "active") {
+      throw new Error(`Stream is ${sanitizeAndScrub(status.streamState)}`);
+    }
     if (status.state === "approved") {
       log(`[peekfeed] Approved by host!`);
       return { guestId, guestToken };
@@ -535,8 +552,8 @@ export async function knockAndWaitForApproval(
         `Access ${sanitizeAndScrub(status.state)}${safeReason ? `: ${safeReason}` : ""}`,
       );
     }
-    if (status.streamState !== "active") {
-      throw new Error(`Stream is ${sanitizeAndScrub(status.streamState)}`);
+    if (status.state !== "pending") {
+      throw new Error("Invalid JSON response from peekfeed host");
     }
     await new Promise((r) => setTimeout(r, pollIntervalMs));
   }

@@ -55,7 +55,7 @@ const SINGLE_QUOTE_PREFIX_BOUNDARY_RE = /[=:(\[{,]$/;
 const MAX_PENDING_TOKEN_CHARS = 8_192;
 const MAX_DIAGNOSTIC_LOG_CHARS = 4_000;
 const MAX_PENDING_LOG_LINE_CHARS = 16_384;
-const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
 const MAX_STREAM_ID_LENGTH = 128;
 const WRAPPING_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["(", ")"],
@@ -2613,7 +2613,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       !SAFE_STREAM_ID_RE.test(params.streamId)
     ) {
       throw new Error(
-        `Invalid streamId for command tunnel: must be 1..${MAX_STREAM_ID_LENGTH} characters matching /^[A-Za-z0-9._-]+$/`,
+        `Invalid streamId for command tunnel: must be 1..${MAX_STREAM_ID_LENGTH} characters matching /^[A-Za-z0-9._][A-Za-z0-9._-]*$/ (cannot start with '-')`,
       );
     }
     if (params.signal?.aborted) {

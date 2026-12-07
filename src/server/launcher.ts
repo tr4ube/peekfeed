@@ -1560,7 +1560,12 @@ export class PeekfeedLauncherServer {
         if (!verified) {
           throw new HttpError(502, "tunnel_unverified", "tunnel_unverified");
         }
-        sidecar.setPublicBaseUrl(prepared.transport.publicUrl);
+        try {
+          sidecar.setPublicBaseUrl(prepared.transport.publicUrl);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Invalid public share URL";
+          throw new HttpError(502, message, "invalid_public_url");
+        }
       }
 
       // Synchronous atomic commit inside runExclusive (Spec §6 step 3 + H4 + H7).
