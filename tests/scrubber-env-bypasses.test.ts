@@ -278,6 +278,37 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
         leaks: ["dummy|value", "dummy", "value"],
       },
       {
+        input: "https://demo:123|value@host/db",
+        expected: "https://[REDACTED:CREDENTIALS]@host/db",
+        leaks: ["123|value", "value"],
+      },
+      {
+        input: "https://demo:123|value@example.invalid",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid",
+        leaks: ["123|value", "value"],
+      },
+      {
+        input: "https://alice.smith:443|secret@db.example/app",
+        expected: "https://[REDACTED:CREDENTIALS]@db.example/app",
+        leaks: ["443|secret", "secret"],
+      },
+      {
+        input: "https://alice.smith:443|secret@db.example:5432",
+        expected: "https://[REDACTED:CREDENTIALS]@db.example:5432",
+        leaks: ["443|secret", "secret"],
+      },
+      {
+        input: "https://u1:DummyPass1@example.invalid:443|ops@example.invalid",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid:443|ops@example.invalid",
+        leaks: ["DummyPass1"],
+      },
+      {
+        input: "https://example.invalid:443|ops@example.invalid|https://u2:DummyPass2@b.example/y",
+        expected:
+          "https://example.invalid:443|ops@example.invalid|https://[REDACTED:CREDENTIALS]@b.example/y",
+        leaks: ["DummyPass2"],
+      },
+      {
         input: "https://demo:dummy^val|more@host/db",
         expected: "https://[REDACTED:CREDENTIALS]@host/db",
         leaks: ["dummy^val|more", "dummy", "more"],
@@ -373,9 +404,92 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
       "https://a.example/x|https://b.example/y contact@example.invalid",
       "url=https://example.com:8443|'alice@example.com'",
       "'https://example.com:8443'|'alice@example.com'",
+      "https://example.invalid:443|ops@example.invalid",
+      "https://localhost:8443|ops@example.invalid",
+      "https://127.0.0.1:8443|ops@example.invalid",
+      "https://[::1]:8443|ops@example.invalid",
+      "https://example.invalid:443|ops@example.invalid|extra/path",
     ];
 
     for (const safe of nonCredentialPipeCases) {
+      const res = scrubSecretsAndPii(safe, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(safe);
+      expect(res.count).toBe(0);
+      expect(res.categories).toEqual([]);
+    }
+
+    // With PII enabled, pipe-separated public host:port + email redacts only the email
+    const pipeEmailWithPii = scrubSecretsAndPii("https://example.invalid:443|ops@example.invalid", {
+      redactPii: true,
+      redactHighEntropy: false,
+    });
+    expect(pipeEmailWithPii.text).toBe("https://example.invalid:443|[REDACTED:EMAIL]");
+    expect(pipeEmailWithPii.count).toBe(1);
+    expect(pipeEmailWithPii.categories).toEqual(["pii_email"]);
+  });
+
+  test("redacts URL credentials containing { or } while preserving surrounding brace structures", () => {
+    const braceCredCases = [
+      {
+        input: "https://demo:dummy{value}@example.invalid/db",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid/db",
+        leaks: ["dummy{value}", "dummy", "value"],
+      },
+      {
+        input: "https://demo:dummy}value@example.invalid/db",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid/db",
+        leaks: ["dummy}value", "dummy", "value"],
+      },
+      {
+        input: "https://demo:dummy{value@example.invalid/db",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid/db",
+        leaks: ["dummy{value", "dummy", "value"],
+      },
+      {
+        input: "https://u{1}:p}2@example.invalid/db",
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid/db",
+        leaks: ["u{1}", "p}2"],
+      },
+      {
+        input: "postgres://demo:dummy{a:b}@localhost:5432/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost:5432/db",
+        leaks: ["dummy{a:b}"],
+      },
+      {
+        input: "{url: https://demo:dummy{value}@example.invalid}",
+        expected: "{url: https://[REDACTED:CREDENTIALS]@example.invalid}",
+        leaks: ["dummy{value}"],
+      },
+      {
+        input: "{url:https://demo:dummy{value}@example.invalid},email:ops@b.example",
+        expected: "{url:https://[REDACTED:CREDENTIALS]@example.invalid},email:ops@b.example",
+        leaks: ["dummy{value}"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of braceCredCases) {
+      const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["connection_string"]);
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+      const again = scrubSecretsAndPii(res.text, { redactPii: false, redactHighEntropy: false });
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
+
+    const nonCredentialBraceCases = [
+      "{url: https://a.example}",
+      '{"url":"https://a.example"}',
+      "{url: https://a.example, email: ops@b.example}",
+      "{https://a.example} ops@b.example",
+      "{url:https://a.example},email:ops@b.example",
+      "{https://a.example:443}{email:ops@b.example}",
+    ];
+
+    for (const safe of nonCredentialBraceCases) {
       const res = scrubSecretsAndPii(safe, { redactPii: false, redactHighEntropy: false });
       expect(res.text).toBe(safe);
       expect(res.count).toBe(0);
@@ -1458,6 +1572,37 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         expected: "{password: !!str [REDACTED:SECRET], other: safe}",
         leaks: ["demo", "phrase"],
       },
+      // Untagged YAML flow-mapping plain scalars (single-tail, mid-mapping, commented, multiline)
+      {
+        input: '{note: "ok", password: dummy phrase}',
+        expected: '{note: "ok", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "phrase"],
+      },
+      {
+        input: '{note: "ok", password: dummy phrase, host: app.example}',
+        expected: '{note: "ok", password: [REDACTED:SECRET], host: app.example}',
+        leaks: ["dummy", "phrase"],
+      },
+      {
+        input: '{note: "ok", password: dummy phrase # trailing note\n}',
+        expected: '{note: "ok", password: [REDACTED:SECRET] # trailing note\n}',
+        leaks: ["dummy", "phrase"],
+      },
+      {
+        input: '{note: "ok", password: dummy first\n  dummy second, host: app.example}',
+        expected: '{note: "ok", password: [REDACTED:SECRET], host: app.example}',
+        leaks: ["dummy", "first", "second"],
+      },
+      {
+        input: 'config: {note: "ok", password: dummy phrase, host: app.example}',
+        expected: 'config: {note: "ok", password: [REDACTED:SECRET], host: app.example}',
+        leaks: ["dummy", "phrase"],
+      },
+      {
+        input: "{password: {api_key: dummy phrase}, host: app.example}",
+        expected: "{password: {api_key: [REDACTED:SECRET]}, host: app.example}",
+        leaks: ["dummy", "phrase"],
+      },
       // Finding 4: multiline quoted scalars in YAML flow mappings
       {
         input: "{password: 'dummy first\n  dummy second'}",
@@ -1568,6 +1713,17 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
     });
     expect(unterminatedFlow.text).toBe("{password: '[REDACTED:SECRET]\nnext_key: safe");
     expect(unterminatedFlow.count).toBe(1);
+
+    // Multiple untagged plain-scalar secret entries in one YAML flow mapping
+    const multiFlowPlain = scrubSecretsAndPii(
+      '{note: "ok", password: dummy phrase, api_key: second secret phrase, host: app.example}',
+      { redactHighEntropy: false },
+    );
+    expect(multiFlowPlain.text).toBe(
+      '{note: "ok", password: [REDACTED:SECRET], api_key: [REDACTED:SECRET], host: app.example}',
+    );
+    expect(multiFlowPlain.count).toBe(2);
+    expect(multiFlowPlain.categories).toEqual(["secret_field"]);
   });
 
   test("scales linearly O(n) across tagged YAML headers, property-only headers, and single-line bare assignments", () => {

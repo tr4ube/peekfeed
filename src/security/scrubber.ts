@@ -102,15 +102,171 @@ function isClosingSingleQuoteAfterSep(input: string, quoteIdx: number): boolean 
   return input[quoteIdx + 1] === ",";
 }
 
+const HOST_WITH_PORT_PREFIX_RE =
+  /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):[1-9]\d{0,4}(?:$|[^A-Za-z0-9])/;
+
+function isValidPortNumber(str: string): boolean {
+  if (str.length === 0 || str.length > 5 || str.charCodeAt(0) === 48) {
+    return false;
+  }
+  let value = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 48 || code > 57) {
+      return false;
+    }
+    value = value * 10 + (code - 48);
+  }
+  return value >= 1 && value <= 65535;
+}
+
+function isValidIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) {
+    return false;
+  }
+  for (const part of parts) {
+    if (part.length === 0 || part.length > 3) {
+      return false;
+    }
+    if (part.length > 1 && part.charCodeAt(0) === 48) {
+      return false;
+    }
+    let val = 0;
+    for (let i = 0; i < part.length; i += 1) {
+      const code = part.charCodeAt(i);
+      if (code < 48 || code > 57) {
+        return false;
+      }
+      val = val * 10 + (code - 48);
+    }
+    if (val > 255) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidBracketedIpv6(host: string): boolean {
+  if (host.length < 4 || !host.startsWith("[") || !host.endsWith("]")) {
+    return false;
+  }
+  const inner = host.slice(1, -1);
+  if (!inner.includes(":")) {
+    return false;
+  }
+  for (let i = 0; i < inner.length; i += 1) {
+    const c = inner.charCodeAt(i);
+    const isHex =
+      (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 70) ||
+      (c >= 97 && c <= 102) ||
+      c === 58 ||
+      c === 46;
+    if (!isHex) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isCompletedHostname(host: string): boolean {
+  if (host.length === 0) {
+    return false;
+  }
+  if (host.toLowerCase() === "localhost") {
+    return true;
+  }
+  if (isValidBracketedIpv6(host) || isValidIpv4(host)) {
+    return true;
+  }
+  if (!host.includes(".")) {
+    return false;
+  }
+  const labels = host.split(".");
+  if (labels.length < 2) {
+    return false;
+  }
+  for (let l = 0; l < labels.length; l += 1) {
+    const label = labels[l]!;
+    if (label.length === 0 || label.length > 63) {
+      return false;
+    }
+    if (label.startsWith("-") || label.endsWith("-")) {
+      return false;
+    }
+    for (let i = 0; i < label.length; i += 1) {
+      const c = label.charCodeAt(i);
+      const isValid =
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 45;
+      if (!isValid) {
+        return false;
+      }
+    }
+  }
+  const tld = labels[labels.length - 1]!;
+  if (tld.length < 2) {
+    return false;
+  }
+  if (tld.toLowerCase().startsWith("xn--")) {
+    return tld.length >= 6;
+  }
+  for (let i = 0; i < tld.length; i += 1) {
+    const c = tld.charCodeAt(i);
+    const isLetter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    if (!isLetter) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isCompletedHostPort(segment: string): boolean {
+  const colonIdx = segment.lastIndexOf(":");
+  if (colonIdx <= 0 || colonIdx === segment.length - 1) {
+    return false;
+  }
+  const host = segment.slice(0, colonIdx);
+  const port = segment.slice(colonIdx + 1);
+  return isValidPortNumber(port) && isCompletedHostname(host);
+}
+
+function isCompletedHostOrHostPort(segment: string): boolean {
+  return isCompletedHostPort(segment) || isCompletedHostname(segment);
+}
+
+function isBraceCloseBoundary(ch: string | undefined): boolean {
+  if (ch === undefined) {
+    return true;
+  }
+  if (isControlOrWhitespace(ch.charCodeAt(0))) {
+    return true;
+  }
+  return (
+    ch === "," ||
+    ch === ";" ||
+    ch === "|" ||
+    ch === "{" ||
+    ch === "}" ||
+    ch === "]" ||
+    ch === ")" ||
+    ch === ":"
+  );
+}
+
 /**
  * Authority-bounded connection-string credential scrubber:
  * locates `<scheme>://`, scans strictly within the URI authority (never crossing `/`, `?`, `#`,
  * whitespace, control chars, or a matching outer closing quote), finds the last `@` inside that
- * authority (ignoring any closed single-quoted token after a separator when unquoted), verifies
- * `user:pass` (allowing userinfo characters accepted by standard URL parsers including `'`, `,`,
- * `;`, `^`, and `|`, while `/` in any following `<scheme>://` still bounds pipe-separated URLs),
- * and replaces `userinfo@` with `[REDACTED:CREDENTIALS]@` while preserving outer quotes, host,
- * port, path, query, and fragment.
+ * authority (ignoring any closed single-quoted token after a separator when unquoted, unmatched
+ * closing `}` after a completed `host[:port]` at a structural boundary, and pipe-separated
+ * `host:port|non-url-token` boundaries), verifies `user:pass` (allowing userinfo characters
+ * accepted by standard URL parsers including `'`, `,`, `;`, `^`, `|`, `{`, and `}`), and replaces
+ * `userinfo@` with `[REDACTED:CREDENTIALS]@` while preserving outer quotes, host, port, path,
+ * query, and fragment.
  */
 function scrubConnectionStrings(input: string): { text: string; count: number } {
   if (!input.includes("://") || !input.includes("@")) {
@@ -130,6 +286,9 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
     const outerQuote = isQuoteChar(prevCh) ? prevCh : undefined;
 
     let authorityEnd = authorityStart;
+    let openBracesInAuthority = 0;
+    let lastAtInScan = -1;
+    let lastBraceFailPos = -1;
     let pendingSepQuoteStart = -1;
     let sawCandidateOuterCloseSep = false;
     let sepQuoteSpans: Array<[number, number]> | undefined;
@@ -138,8 +297,7 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
       const ch = input[authorityEnd]!;
       const code = ch.charCodeAt(0);
       // Hard authority terminators: path, query, fragment, whitespace/control, and non-URI delimiters.
-      // Allow `^` and `|` in userinfo before `@` (accepted by standard URL parsers); pipe-separated
-      // URLs remain bounded because the following `<scheme>://` terminates on `/`.
+      // Allow `^`, `|`, `{`, and `}` in userinfo before `@` (accepted by standard URL parsers).
       if (
         ch === "/" ||
         ch === "?" ||
@@ -148,11 +306,31 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
         ch === '"' ||
         ch === "`" ||
         ch === "<" ||
-        ch === ">" ||
-        ch === "{" ||
-        ch === "}"
+        ch === ">"
       ) {
         break;
+      }
+      if (ch === "@") {
+        lastAtInScan = authorityEnd;
+      } else if (ch === "{") {
+        openBracesInAuthority += 1;
+      } else if (ch === "}") {
+        if (openBracesInAuthority > 0) {
+          openBracesInAuthority -= 1;
+        } else {
+          const hostStart = lastAtInScan === -1 ? authorityStart : lastAtInScan + 1;
+          const hostLen = authorityEnd - hostStart;
+          if (
+            lastBraceFailPos < hostStart &&
+            hostLen > 0 &&
+            hostLen <= 260 &&
+            isBraceCloseBoundary(input[authorityEnd + 1]) &&
+            isCompletedHostOrHostPort(input.slice(hostStart, authorityEnd))
+          ) {
+            break;
+          }
+          lastBraceFailPos = authorityEnd;
+        }
       }
       if (ch === "'") {
         // Count preceding backslashes to distinguish escaped `\'` from an unescaped quote.
@@ -214,6 +392,58 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
           authority = input.slice(authorityStart, authorityEnd);
           lastAt = authority.lastIndexOf("@");
         }
+      }
+    }
+
+    // Pipe-separated text such as `https://example.invalid:443|ops@example.invalid` (or
+    // `https://u1:p1@example.invalid:443|ops@example.invalid`) already has a completed `host:port`
+    // immediately before `|`, while the trailing `@` belongs to a separate non-URL column (no
+    // `:port` after `@`, and not immediately followed by `/`, `?`, or `#`). Preserve credentials
+    // whose password legitimately contains `|` (e.g. `https://demo:dummy|value@host/db` and
+    // `https://demo:123|value@host/db`).
+    if (lastAt !== -1) {
+      let scanIdx = 0;
+      let lastAtBeforePipe = -1;
+      let nextAt = authority.indexOf("@");
+      let cachedLooksLikeUrlTarget: boolean | undefined;
+      while (scanIdx < lastAt) {
+        const pipeIdx = authority.indexOf("|", scanIdx);
+        if (pipeIdx === -1 || pipeIdx >= lastAt) {
+          break;
+        }
+        while (nextAt !== -1 && nextAt < pipeIdx) {
+          lastAtBeforePipe = nextAt;
+          nextAt = authority.indexOf("@", nextAt + 1);
+        }
+        const hostStart = lastAtBeforePipe + 1;
+        let hostEnd = pipeIdx;
+        if (outerQuote === "'" && hostEnd > hostStart && authority[hostEnd - 1] === "'") {
+          hostEnd -= 1;
+        }
+        if (hostEnd > hostStart && hostEnd - hostStart <= 260) {
+          const hostCandidate = authority.slice(hostStart, hostEnd);
+          if (isCompletedHostPort(hostCandidate)) {
+            if (cachedLooksLikeUrlTarget === undefined) {
+              const afterLastAt = authority.slice(lastAt + 1);
+              const nextPipeAfterAt = afterLastAt.indexOf("|");
+              const postAtToken =
+                nextPipeAfterAt === -1 ? afterLastAt : afterLastAt.slice(0, nextPipeAfterAt);
+              const terminatorAfterPostAt = nextPipeAfterAt === -1 ? input[authorityEnd] : "|";
+              cachedLooksLikeUrlTarget =
+                HOST_WITH_PORT_PREFIX_RE.test(postAtToken) ||
+                terminatorAfterPostAt === "/" ||
+                terminatorAfterPostAt === "?" ||
+                terminatorAfterPostAt === "#";
+            }
+            if (!cachedLooksLikeUrlTarget) {
+              authorityEnd = authorityStart + pipeIdx;
+              authority = input.slice(authorityStart, authorityEnd);
+              lastAt = authority.lastIndexOf("@");
+              break;
+            }
+          }
+        }
+        scanIdx = pipeIdx + 1;
       }
     }
 
@@ -1303,7 +1533,7 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         }
       }
 
-      if (isYamlContext && (hasYamlNodeProperty || isNextLineIndented)) {
+      if (isYamlContext && (hasYamlNodeProperty || isNextLineIndented || isYamlFlowMappingEntry)) {
         const scalarEnd = scanYamlPlainScalarEnd(
           input,
           valueStart,
