@@ -2186,14 +2186,35 @@ export async function captureBindBaseline(options: BindSearchOptions = {}): Prom
     maxScanBytes,
     maxBaselinePrefixBytes,
   };
+  const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
+  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
   let consentSnapshot: DirectoryConsentSnapshot | undefined;
+  const isWithinExplicitAntigravityRoot = (sourceLocation: string): boolean => {
+    if (
+      discoverOptions.antigravityBrainDir === undefined ||
+      discoverOptions.antigravityBrainDir.trim() === ""
+    ) {
+      return false;
+    }
+    try {
+      const canonicalRoot = fsRealpathSync(resolve(discoverOptions.antigravityBrainDir));
+      const rootStat = fsLstatSync(canonicalRoot, { bigint: true });
+      if (!rootStat.isDirectory()) return false;
+      return isWithin(canonicalRoot, sourceLocation) && fsRealpathSync(sourceLocation) === sourceLocation;
+    } catch {
+      return false;
+    }
+  };
   const isAntigravityAuthorized = (sourceLocation: string): boolean => {
-    if (!discoverOptions.consentStore) return false;
+    if (!discoverOptions.consentStore) {
+      return isWithinExplicitAntigravityRoot(sourceLocation);
+    }
     const checked = checkAntigravityCandidateConsent(
       discoverOptions.consentStore,
       consentSnapshot,
       sourceLocation,
       discoverOptions.antigravityBrainDir,
+      fsRealpathSync,
     );
     consentSnapshot = checked.snapshot;
     return checked.status === "valid";
@@ -2514,6 +2535,7 @@ function checkAntigravityCandidateConsent(
   currentSnapshot: DirectoryConsentSnapshot | undefined,
   sourceLocation: string,
   explicitBrainDir: string | undefined,
+  fsRealpathSync: typeof realpathSync = realpathSync,
 ): { snapshot: DirectoryConsentSnapshot | undefined; status: ConsentCheckStatus } {
   let snapshot: DirectoryConsentSnapshot;
   try {
@@ -2530,9 +2552,15 @@ function checkAntigravityCandidateConsent(
     if (status !== "valid") {
       return { snapshot, status };
     }
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = fsRealpathSync(resolve(explicitBrainDir));
+    } catch {
+      return { snapshot, status: "invalid" };
+    }
     return {
       snapshot,
-      status: isWithin(resolve(explicitBrainDir), sourceLocation) ? "valid" : "invalid",
+      status: isWithin(canonicalRoot, sourceLocation) ? "valid" : "invalid",
     };
   }
 
@@ -2602,6 +2630,7 @@ function scanCandidateListForBindNonce<
       consentSnapshot,
       sourceLocation,
       antigravityBrainDir,
+      fsOps?.realpathSync ?? realpathSync,
     );
     consentSnapshot = checked.snapshot;
     if (checked.status === "io_error") {

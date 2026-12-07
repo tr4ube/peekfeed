@@ -161,12 +161,15 @@ export function scrubCodexMessageText(text: string, role: string): string {
   return cleanWhitespace(stripSystemReminders(out));
 }
 
-/** Resolve a call-specific working directory against the current session cwd (if absolute). */
+/**
+ * Resolve a relative directory or file path against a base directory (absolute or
+ * workspace-relative), preserving dot segments and intermediate symlinks for the drift guard.
+ */
 function resolveCallDir(dir: string | undefined, base: string | undefined): string | undefined {
   if (dir === undefined || dir.trim() === "") return undefined;
-  if (isAbsolute(dir) || !base || !isAbsolute(base)) return dir;
+  if (isAbsolute(dir) || !base || base.trim() === "") return dir;
   // Keep dot segments and intermediate symlinks intact for the drift guard's canonicalization.
-  return `${base}${base.endsWith(sep) ? "" : sep}${dir}`;
+  return `${base}${base.endsWith(sep) || base.endsWith("/") ? "" : sep}${dir}`;
 }
 
 const CODEX_DIR_KEYS = ["workdir", "cwd", "working_directory", "dir", "directory"] as const;
@@ -498,11 +501,7 @@ function parseApplyPatch(
     if (!isAbsolute(rawPath) && baseDirs.length > 0) {
       for (const baseDir of baseDirs) {
         const resolved = resolveCallDir(rawPath, baseDir);
-        const cwdResolved =
-          resolved && resolved !== rawPath
-            ? resolved
-            : `${baseDir}${baseDir.endsWith(sep) ? "" : sep}${rawPath}`;
-        add(cwdResolved);
+        if (resolved !== undefined) add(resolved);
       }
     }
   };
@@ -772,15 +771,24 @@ export class CodexSessionParser {
   ): RawAgentEvent[] {
     const { context, explicitDir, observedDirs, overflowed: dirOverflowed } = call;
     const dir = context.repoPath;
-    // Anchor every relative file path against every directory observed on THIS start (keeping dot
-    // segments and symlinks for the drift guard) before retaining it next to other starts' paths.
-    // Without an absolute directory it stays relative and fails closed downstream.
+    // Anchor every relative file path against every directory observed on THIS start (absolute or
+    // workspace-relative, keeping dot segments and symlinks for the drift guard) before retaining
+    // it next to other starts' paths. For `event.filePath`, only pre-anchor when `context.repoPath`
+    // is absolute so downstream drift checks don't double-anchor a relative `filePath` against a
+    // relative `repoPath`; the composed workspace-relative path(s) remain in `context.extraPaths`.
     const { files: resolvedFiles, overflowed: filesOverflowed } = resolveCallFilePaths(
       rawFilePaths,
       observedDirs,
     );
-    const absFile = resolvedFiles[0];
     const primaryRawFile = rawFilePaths[0];
+    const absFile =
+      primaryRawFile === undefined
+        ? undefined
+        : isAbsolute(primaryRawFile)
+          ? primaryRawFile
+          : dir !== undefined && isAbsolute(dir)
+            ? (resolveCallDir(primaryRawFile, dir) ?? primaryRawFile)
+            : primaryRawFile;
     const pending = this.pendingCalls.get(callId);
     const prior = pending?.track ?? this.startedCalls.get(callId);
     const track: CallTrack = prior ?? {
@@ -836,10 +844,10 @@ export class CodexSessionParser {
     // The emitted start carries all directories and file aliases from THIS record (O(1) bounded);
     // the completion carries the call's full observed set across all starts, built once from track.
     const eventContext = cloneContext(context);
-    if (resolvedFiles.length > 1) {
+    if (resolvedFiles.length > 0) {
       appendExtraPaths(
         eventContext,
-        resolvedFiles.slice(1),
+        resolvedFiles,
         absFile !== undefined ? [absFile] : [],
       );
     }

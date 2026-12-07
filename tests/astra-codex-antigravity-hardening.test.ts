@@ -19,6 +19,7 @@ import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
   OVERFLOW_OFFENDING_PATH,
   verifyEventWorkspaceContainment,
+  verifyPathsWorkspaceContainment,
   WorkspaceDriftError,
 } from "../src/adapters/drift-guard.ts";
 import { attachTranscriptShareSource } from "../src/cli.ts";
@@ -1141,6 +1142,226 @@ describe("Astra PR #32 Finding 2 follow-up: Codex resolves relative tool paths a
       expect(((await prevRes.json()) as { code?: string }).code).toBe("workspace_drift");
     } finally {
       await launcher.close();
+    }
+  });
+
+  test("two-record session_meta with workspace-relative alternate session directory rejects outward-pointing symlink under it in parser, raw evidence, history, and live watch", async () => {
+    const root = createTempDir("peekfeed-codex-rel-alt-dir-");
+    const ws = join(root, "ws");
+    const dirA = join(ws, "dir-a");
+    const dirBRel = "dir-b";
+    const dirBAbs = join(ws, dirBRel);
+    const outside = join(root, "outside");
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirBAbs, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    // Place a legitimate `target.txt` at BOTH workspace root and primary dir-a so dropping the
+    // relative base `"dir-b"` would falsely check `ws/target.txt` and accept the record!
+    writeFileSync(join(ws, "target.txt"), "root-safe-contents", "utf8");
+    writeFileSync(join(dirA, "target.txt"), "dir-a-safe-contents", "utf8");
+    writeFileSync(join(dirA, "safe.txt"), "safe-a", "utf8");
+    writeFileSync(join(dirBAbs, "safe.txt"), "safe-b", "utf8");
+    // Place a regular file at `ws/dir-a/dir-a` to verify relative primary `cwd: "dir-a"` never
+    // double-anchors `safe.txt` into `dir-a/dir-a/safe.txt`.
+    writeFileSync(join(dirA, "dir-a"), "not-a-directory", "utf8");
+
+    // Outward-pointing symlinks ONLY under the workspace-relative alternate directory `dir-b`.
+    writeFileSync(join(outside, "secret.txt"), "SYNTHETIC_OUTSIDE_SECRET", "utf8");
+    symlinkSync(join(outside, "secret.txt"), join(dirBAbs, "target.txt"));
+    symlinkSync(outside, join(dirBAbs, "link-dir"));
+
+    const sessionMeta = {
+      type: "session_meta",
+      payload: {
+        cwd: dirA,
+        workdir: dirBRel,
+      },
+    };
+    const relativeToolCall = {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "read_file",
+        call_id: "c-rel-alt-1",
+        arguments: JSON.stringify({ path: "target.txt" }),
+      },
+    };
+    const relativeToolOutput = {
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "c-rel-alt-1",
+        output: "leaked-output",
+      },
+    };
+    const relativeWorkdirCall = {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "shell",
+        call_id: "c-rel-alt-wd",
+        arguments: JSON.stringify({ command: ["cat", "secret.txt"], workdir: "link-dir" }),
+      },
+    };
+    const relativePatchCall = {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "apply_patch",
+        call_id: "c-rel-alt-patch",
+        arguments: JSON.stringify({
+          patch: "*** Begin Patch\n*** Update File: target.txt\n@@\n+leak\n*** End Patch",
+        }),
+      },
+    };
+    const safeToolCall = {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "read_file",
+        call_id: "c-rel-alt-safe",
+        arguments: JSON.stringify({ path: "safe.txt" }),
+      },
+    };
+    const safeToolOutput = {
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "c-rel-alt-safe",
+        output: "safe-output",
+      },
+    };
+
+    const expectedRelAltPath = `${dirBRel}/target.txt`;
+
+    // 1. Parser state & raw-line evidence both preserve the composed workspace-relative path.
+    const parser = new CodexSessionParser();
+    const events = feedCodex(parser, sessionMeta, relativeToolCall, relativeToolOutput);
+    expect(parser.activeSessionDirs).toEqual([dirA, dirBRel]);
+    expect(events).toHaveLength(2);
+    for (const ev of events) {
+      expect(ev.context?.extraPaths).toContain(dirBRel);
+      expect(ev.context?.extraPaths).toContain(expectedRelAltPath);
+      expect(verifyEventWorkspaceContainment(ev, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: expectedRelAltPath,
+      });
+    }
+
+    const rawEvidence = extractCodexRawLinePathEvidence(
+      JSON.stringify(relativeToolCall),
+      parser.activeSessionDirs,
+    );
+    expect(rawEvidence.overflowed).toBe(false);
+    expect(rawEvidence.paths).toContain(join(dirA, "target.txt"));
+    expect(rawEvidence.paths).toContain(expectedRelAltPath);
+    expect(rawEvidence.paths).not.toContain("target.txt");
+    expect(verifyPathsWorkspaceContainment(rawEvidence.paths, ws)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: expectedRelAltPath,
+    });
+
+    // Relative workdir and apply_patch also compose with the relative alternate session dir.
+    const [wdEvent] = feedCodex(new CodexSessionParser(), sessionMeta, relativeWorkdirCall);
+    expect(wdEvent?.context?.extraPaths).toContain(`${dirBRel}/link-dir`);
+    expect(verifyEventWorkspaceContainment(wdEvent!, ws).allowed).toBe(false);
+
+    const [patchEvent] = feedCodex(new CodexSessionParser(), sessionMeta, relativePatchCall);
+    expect(patchEvent?.context?.extraPaths).toContain(expectedRelAltPath);
+    expect(verifyEventWorkspaceContainment(patchEvent!, ws).allowed).toBe(false);
+
+    // Relative primary session directory (`cwd: "dir-a"`) also works without double-anchoring.
+    const relPrimaryMeta = { type: "session_meta", payload: { cwd: "dir-a", workdir: dirBRel } };
+    const relPrimarySafeEvents = feedCodex(new CodexSessionParser(), relPrimaryMeta, safeToolCall, safeToolOutput);
+    expect(relPrimarySafeEvents).toHaveLength(2);
+    for (const ev of relPrimarySafeEvents) {
+      expect(verifyEventWorkspaceContainment(ev, ws)).toEqual({ allowed: true });
+    }
+    const relPrimaryBadEvents = feedCodex(new CodexSessionParser(), relPrimaryMeta, relativeToolCall);
+    expect(relPrimaryBadEvents).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(relPrimaryBadEvents[0]!, ws)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: expectedRelAltPath,
+    });
+
+    // 2. History mode (CodexCliAdapter.readHistory): rejects the two-record transcript.
+    const sessionsDir = join(root, "codex-sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    const adapter = new CodexCliAdapter({ sessionsDir, pollIntervalMs: 15 });
+
+    const histPath = join(sessionsDir, "rollout-rel-alt-hist.jsonl");
+    writeFileSync(
+      histPath,
+      `${JSON.stringify(sessionMeta)}\n${JSON.stringify(relativeToolCall)}\n`,
+      "utf8",
+    );
+    let histErr: unknown;
+    try {
+      await adapter.readHistory({ ...CodexCliAdapter.descriptorForFile(histPath), workspaceRoot: ws });
+    } catch (err) {
+      histErr = err;
+    }
+    expect(histErr).toBeInstanceOf(WorkspaceDriftError);
+    expect((histErr as WorkspaceDriftError).offendingPath).toBe(expectedRelAltPath);
+
+    // 3. Live mode (CodexCliAdapter.watch): rejects when the second record arrives live.
+    const livePath = join(sessionsDir, "rollout-rel-alt-live.jsonl");
+    writeFileSync(livePath, `${JSON.stringify(sessionMeta)}\n`, "utf8");
+    const liveEvents: RawAgentEvent[] = [];
+    const liveErrors: Error[] = [];
+    const stopLive = await adapter.watch(
+      { ...CodexCliAdapter.descriptorForFile(livePath), workspaceRoot: ws },
+      (ev) => liveEvents.push(ev),
+      (err) => liveErrors.push(err),
+    );
+    try {
+      appendFileSync(
+        livePath,
+        `${JSON.stringify(relativeToolCall)}\n${JSON.stringify(relativeToolOutput)}\n`,
+        "utf8",
+      );
+      await waitFor(() => liveErrors.length > 0);
+      expect(liveErrors[0]).toBeInstanceOf(WorkspaceDriftError);
+      expect((liveErrors[0] as WorkspaceDriftError).offendingPath).toBe(expectedRelAltPath);
+      expect(liveEvents).toEqual([]);
+    } finally {
+      stopLive();
+    }
+
+    // 4. Positive control: safe relative file under both dirA and relative dirB passes history and live.
+    const safeHistPath = join(sessionsDir, "rollout-rel-alt-safe-hist.jsonl");
+    writeFileSync(
+      safeHistPath,
+      `${JSON.stringify(sessionMeta)}\n${JSON.stringify(safeToolCall)}\n${JSON.stringify(safeToolOutput)}\n`,
+      "utf8",
+    );
+    const safeHist = await adapter.readHistory({ ...CodexCliAdapter.descriptorForFile(safeHistPath), workspaceRoot: ws });
+    expect(safeHist).toHaveLength(2);
+
+    const safeLivePath = join(sessionsDir, "rollout-rel-alt-safe-live.jsonl");
+    writeFileSync(safeLivePath, `${JSON.stringify(sessionMeta)}\n`, "utf8");
+    const safeLiveEvents: RawAgentEvent[] = [];
+    const safeLiveErrors: Error[] = [];
+    const stopSafeLive = await adapter.watch(
+      { ...CodexCliAdapter.descriptorForFile(safeLivePath), workspaceRoot: ws },
+      (ev) => safeLiveEvents.push(ev),
+      (err) => safeLiveErrors.push(err),
+    );
+    try {
+      appendFileSync(
+        safeLivePath,
+        `${JSON.stringify(safeToolCall)}\n${JSON.stringify(safeToolOutput)}\n`,
+        "utf8",
+      );
+      await waitFor(() => safeLiveEvents.length >= 2);
+      expect(safeLiveErrors).toEqual([]);
+      expect(safeLiveEvents).toHaveLength(2);
+    } finally {
+      stopSafeLive();
     }
   });
 });

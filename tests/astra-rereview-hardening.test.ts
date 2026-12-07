@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import {
   appendFileSync,
@@ -2845,6 +2845,251 @@ describe("Astra PR #32 follow-up hardening regressions (round 6): healthy multi-
       expect(serialized).toContain("RETAINED_SUB_OUTPUT");
     } finally {
       await stopFlood();
+    }
+  });
+});
+
+describe("Astra PR #32 follow-up hardening regressions (round 6): mid-chunk same-inode rewrite verification", () => {
+  test("JsonlFileTailer sync drain and async tailer both fail closed without emitting stale chunk bytes when a same-inode rewrite mutates the current chunk while keeping the preceding prefix intact", async () => {
+    const root = createTempDir("peekfeed-tailer-midchunk-rewrite-");
+    const prefixLine = JSON.stringify({ seq: 0, msg: "intact-prefix-record-alpha" }) + "\n";
+    const staleChunkLine = JSON.stringify({ seq: 1, msg: "STALE-CHUNK-MUST-NEVER-EMIT-1" }) + "\n";
+    const rewrittenChunkLine = JSON.stringify({ seq: 1, msg: "REWRITTEN-IN-PLACE-CHUNK-0001" }) + "\n";
+    expect(Buffer.byteLength(staleChunkLine, "utf8")).toBe(Buffer.byteLength(rewrittenChunkLine, "utf8"));
+    const prefixLen = Buffer.byteLength(prefixLine, "utf8");
+    const prefixSha256 = createHash("sha256").update(prefixLine, "utf8").digest("hex");
+
+    const realReadSync = fs.readSync;
+    const overwriteInPlaceAndBumpMtime = (targetPath: string, writeOffset: number, content: string) => {
+      const wfd = openSync(targetPath, "r+");
+      try {
+        writeSync(wfd, content, writeOffset, "utf8");
+      } finally {
+        closeSync(wfd);
+      }
+      const bumped = Math.floor(Date.now() / 1000) + 10;
+      fs.utimesSync(targetPath, bumped, bumped);
+    };
+
+    // 1. Sync drain with non-empty intact prefix: in-place rewrite inside the current chunk during readSync.
+    {
+      const syncPath = join(root, "sync-midchunk-with-prefix.jsonl");
+      writeFileSync(syncPath, prefixLine + staleChunkLine, "utf8");
+      const st = statSync(syncPath, { bigint: true });
+      const tailer = new JsonlFileTailer(syncPath, {
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        startOffset: prefixLen,
+        expectedPrefixSha256: prefixSha256,
+        verifyPrefixContinuity: true,
+        pollIntervalMs: 15,
+      });
+
+      let rewrote = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        const n = realReadSync(fd, buffer, offset, length, position);
+        if (!rewrote && position === prefixLen) {
+          const fdSt = fs.fstatSync(fd, { bigint: true });
+          if (fdSt.ino === st.ino && fdSt.dev === st.dev) {
+            rewrote = true;
+            overwriteInPlaceAndBumpMtime(syncPath, prefixLen, rewrittenChunkLine);
+          }
+        }
+        return n;
+      });
+
+      const emitted: string[] = [];
+      let startErr: unknown;
+      try {
+        tailer.start((line) => emitted.push(line));
+      } catch (err) {
+        startErr = err;
+      } finally {
+        readSpy.mockRestore();
+        tailer.stop();
+      }
+      expect(rewrote).toBe(true);
+      expect(startErr).toBeInstanceOf(SourceLostError);
+      expect((startErr as Error).message).toMatch(/checkpoint digest mismatch/i);
+      expect(emitted).toEqual([]);
+    }
+
+    // 2. Sync drain with empty prefix (startFrom: "start", offset === 0): in-place rewrite during first chunk read.
+    {
+      const syncZeroPath = join(root, "sync-midchunk-zero-prefix.jsonl");
+      writeFileSync(syncZeroPath, staleChunkLine, "utf8");
+      const st = statSync(syncZeroPath, { bigint: true });
+      const tailer = new JsonlFileTailer(syncZeroPath, {
+        startFrom: "start",
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        verifyPrefixContinuity: true,
+        pollIntervalMs: 15,
+      });
+
+      let rewrote = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        const n = realReadSync(fd, buffer, offset, length, position);
+        if (!rewrote && position === 0) {
+          const fdSt = fs.fstatSync(fd, { bigint: true });
+          if (fdSt.ino === st.ino && fdSt.dev === st.dev) {
+            rewrote = true;
+            overwriteInPlaceAndBumpMtime(syncZeroPath, 0, rewrittenChunkLine);
+          }
+        }
+        return n;
+      });
+
+      const emitted: string[] = [];
+      let startErr: unknown;
+      try {
+        tailer.start((line) => emitted.push(line));
+      } catch (err) {
+        startErr = err;
+      } finally {
+        readSpy.mockRestore();
+        tailer.stop();
+      }
+      expect(rewrote).toBe(true);
+      expect(startErr).toBeInstanceOf(SourceLostError);
+      expect((startErr as Error).message).toMatch(/checkpoint digest mismatch/i);
+      expect(emitted).toEqual([]);
+    }
+
+    // 3. Async tailer with non-empty intact prefix: in-place rewrite inside the appended chunk during readSync.
+    {
+      const asyncPath = join(root, "async-midchunk-with-prefix.jsonl");
+      writeFileSync(asyncPath, prefixLine, "utf8");
+      const st = statSync(asyncPath, { bigint: true });
+      const tailer = new JsonlFileTailer(asyncPath, {
+        startFrom: "end",
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        verifyPrefixContinuity: true,
+        pollIntervalMs: 15,
+      });
+
+      const emitted: string[] = [];
+      const errors: Error[] = [];
+      let rewrote = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        const n = realReadSync(fd, buffer, offset, length, position);
+        if (!rewrote && position === prefixLen) {
+          const fdSt = fs.fstatSync(fd, { bigint: true });
+          if (fdSt.ino === st.ino && fdSt.dev === st.dev) {
+            rewrote = true;
+            overwriteInPlaceAndBumpMtime(asyncPath, prefixLen, rewrittenChunkLine);
+          }
+        }
+        return n;
+      });
+
+      const stop = tailer.start(
+        (line) => emitted.push(line),
+        (err) => errors.push(err),
+      );
+      try {
+        appendFileSync(asyncPath, staleChunkLine, "utf8");
+        await waitFor(() => errors.length > 0);
+        expect(rewrote).toBe(true);
+        expect(errors[0]).toBeInstanceOf(SourceLostError);
+        expect(errors[0]!.message).toMatch(/checkpoint digest mismatch/i);
+        expect(emitted).toEqual([]);
+      } finally {
+        readSpy.mockRestore();
+        stop();
+      }
+    }
+
+    // 4. Async tailer with empty prefix (initially empty file): in-place rewrite inside first appended chunk.
+    {
+      const asyncZeroPath = join(root, "async-midchunk-zero-prefix.jsonl");
+      writeFileSync(asyncZeroPath, "", "utf8");
+      const st = statSync(asyncZeroPath, { bigint: true });
+      const tailer = new JsonlFileTailer(asyncZeroPath, {
+        startFrom: "start",
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        verifyPrefixContinuity: true,
+        pollIntervalMs: 15,
+      });
+
+      const emitted: string[] = [];
+      const errors: Error[] = [];
+      let rewrote = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        const n = realReadSync(fd, buffer, offset, length, position);
+        if (!rewrote && position === 0) {
+          const fdSt = fs.fstatSync(fd, { bigint: true });
+          if (fdSt.ino === st.ino && fdSt.dev === st.dev) {
+            rewrote = true;
+            overwriteInPlaceAndBumpMtime(asyncZeroPath, 0, rewrittenChunkLine);
+          }
+        }
+        return n;
+      });
+
+      const stop = tailer.start(
+        (line) => emitted.push(line),
+        (err) => errors.push(err),
+      );
+      try {
+        appendFileSync(asyncZeroPath, staleChunkLine, "utf8");
+        await waitFor(() => errors.length > 0);
+        expect(rewrote).toBe(true);
+        expect(errors[0]).toBeInstanceOf(SourceLostError);
+        expect(errors[0]!.message).toMatch(/checkpoint digest mismatch/i);
+        expect(emitted).toEqual([]);
+      } finally {
+        readSpy.mockRestore();
+        stop();
+      }
+    }
+
+    // 5. Positive control: legitimate concurrent append PAST the current chunk during readSync succeeds cleanly.
+    {
+      const appendOkPath = join(root, "async-midchunk-concurrent-append.jsonl");
+      writeFileSync(appendOkPath, prefixLine, "utf8");
+      const st = statSync(appendOkPath, { bigint: true });
+      const firstAppend = JSON.stringify({ seq: 1, msg: "legit-chunk-one" }) + "\n";
+      const secondAppend = JSON.stringify({ seq: 2, msg: "legit-concurrent-append-two" }) + "\n";
+      const tailer = new JsonlFileTailer(appendOkPath, {
+        startFrom: "end",
+        pinnedDev: st.dev,
+        pinnedIno: st.ino,
+        verifyPrefixContinuity: true,
+        pollIntervalMs: 15,
+      });
+
+      const emitted: string[] = [];
+      const errors: Error[] = [];
+      let appendedDuringRead = false;
+      const readSpy = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        const n = realReadSync(fd, buffer, offset, length, position);
+        if (!appendedDuringRead && position === prefixLen) {
+          const fdSt = fs.fstatSync(fd, { bigint: true });
+          if (fdSt.ino === st.ino && fdSt.dev === st.dev) {
+            appendedDuringRead = true;
+            appendFileSync(appendOkPath, secondAppend, "utf8");
+          }
+        }
+        return n;
+      });
+
+      const stop = tailer.start(
+        (line) => emitted.push(line),
+        (err) => errors.push(err),
+      );
+      try {
+        appendFileSync(appendOkPath, firstAppend, "utf8");
+        await waitFor(() => emitted.length >= 2);
+        expect(appendedDuringRead).toBe(true);
+        expect(errors).toEqual([]);
+        expect(emitted).toEqual([firstAppend.trim(), secondAppend.trim()]);
+      } finally {
+        readSpy.mockRestore();
+        stop();
+      }
     }
   });
 });

@@ -23,7 +23,7 @@ import {
   pickBestWorkspaceSession, resolveExplicitSourcePath, type DiscoveredSession,
 } from "../src/adapters/discover.ts";
 import { JsonlFileTailer } from "../src/adapters/jsonl-tailer.ts";
-import { resolveAutoDetectedShareSession } from "../src/cli.ts";
+import { resolveAutoDetectedShareSession, runShare } from "../src/cli.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 
 const fixtures: string[] = [];
@@ -7892,5 +7892,190 @@ describe("consents.ts hardening", () => {
     } finally {
       await launcher.close();
     }
+  });
+
+  test("share --bind --antigravity-dir captures baseline for unchanged >256 KiB Antigravity transcript without consent store while still enforcing consent store when supplied", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-explicit-ag-bind");
+    const brainDir = join(root, "ag-explicit-brain");
+    const claudeDir = join(root, "claude-projects");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(join(claudeDir, "proj-1"), { recursive: true });
+
+    const now = Date.now();
+    // Create an unchanged Antigravity transcript strictly larger than the 256 KiB bind tail window.
+    const agPath = join(brainDir, "conv-large-unchanged", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(agPath), { recursive: true });
+    const agRecords: string[] = [
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-init",
+            name: "run_command",
+            args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify("pwd") },
+          },
+        ],
+      }),
+    ];
+    const padding = "x".repeat(4096);
+    for (let i = 0; i < 80; i++) {
+      agRecords.push(
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: i + 2,
+          thought: `synthetic-padding-${i}-${padding}`,
+        }),
+      );
+    }
+    const agContent = agRecords.join("\n") + "\n";
+    expect(Buffer.byteLength(agContent, "utf8")).toBeGreaterThan(256 * 1024);
+    writeFileSync(agPath, agContent, "utf8");
+    utimesSync(agPath, (now - 5_000) / 1000, (now - 5_000) / 1000);
+    const agReal = realpathSync(agPath);
+
+    // Create a matching Claude session in the same workspace.
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-1", "target-claude.jsonl"),
+      now,
+      {
+        type: "user",
+        cwd: workspaceDir,
+        timestamp: "2026-12-08T00:00:00.000Z",
+        message: { content: "starting session" },
+      },
+    );
+    const claudeReal = realpathSync(claudePath);
+
+    // 1. Direct captureBindBaseline + findSessionByBindNonce with explicit antigravityBrainDir (no consentStore):
+    //    baseline MUST include the >256 KiB Antigravity transcript so it doesn't block a unique match!
+    const explicitBaseline = await captureBindBaseline({
+      workspaceDir,
+      homeDir: root,
+      antigravityBrainDir: brainDir,
+      claudeProjectsDir: claudeDir,
+      includeDefaultAgentDirs: false,
+    });
+    expect(explicitBaseline.has(agReal)).toBe(true);
+    expect(explicitBaseline.get(agReal)!.offset).toBeGreaterThan(256 * 1024);
+    expect(explicitBaseline.get(agReal)!.prefixSha256).toBeDefined();
+    expect(explicitBaseline.has(claudeReal)).toBe(true);
+
+    const nonce1 = generateBindNonce();
+    appendFileSync(
+      claudePath,
+      [
+        JSON.stringify({
+          type: "assistant",
+          cwd: workspaceDir,
+          timestamp: "2026-12-08T00:00:01.000Z",
+          message: {
+            content: [{ type: "tool_use", id: "bind-u1", name: "Bash", input: { command: `echo ${nonce1}` } }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          cwd: workspaceDir,
+          timestamp: "2026-12-08T00:00:02.000Z",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: "bind-u1", is_error: false, content: `${nonce1}\n` }],
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const matched = await findSessionByBindNonce(nonce1, {
+      workspaceDir,
+      homeDir: root,
+      antigravityBrainDir: brainDir,
+      claudeProjectsDir: claudeDir,
+      includeDefaultAgentDirs: false,
+      baseline: explicitBaseline,
+    });
+    expect(matched?.sourceLocation).toBe(claudeReal);
+
+    // 2. When a consentStore IS supplied alongside antigravityBrainDir, per-candidate consent store
+    //    revalidation is still enforced (unconsented brainDir is skipped; consented brainDir is captured).
+    const store = createConsentStore({ configDir });
+    const unconsentedBaseline = await captureBindBaseline({
+      workspaceDir,
+      homeDir: root,
+      antigravityBrainDir: brainDir,
+      claudeProjectsDir: claudeDir,
+      consentStore: store,
+      includeDefaultAgentDirs: false,
+    });
+    expect(unconsentedBaseline.has(agReal)).toBe(false);
+    expect(unconsentedBaseline.has(claudeReal)).toBe(true);
+
+    store.grant("antigravity", brainDir);
+    const consentedBaseline = await captureBindBaseline({
+      workspaceDir,
+      homeDir: root,
+      antigravityBrainDir: brainDir,
+      claudeProjectsDir: claudeDir,
+      consentStore: store,
+      includeDefaultAgentDirs: false,
+    });
+    expect(consentedBaseline.has(agReal)).toBe(true);
+
+    // 3. End-to-end `share --bind --antigravity-dir <dir>` via runShare succeeds with the unchanged
+    //    >256 KiB Antigravity transcript present alongside the matching Claude session.
+    let selectedByCli: DiscoveredSession | undefined;
+    await runShare(
+      {
+        workspace: workspaceDir,
+        bind: true,
+        "antigravity-dir": brainDir,
+        "bind-timeout": "5s",
+        "no-tui": true,
+        "no-default-dirs": true,
+        port: "0",
+      },
+      {
+        discoverOptions: {
+          homeDir: root,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+        },
+        bindPollIntervalMs: 20,
+        hostMetaBaseDir: root,
+        onBindNonceGenerated: (nonce) => {
+          appendFileSync(
+            claudePath,
+            [
+              JSON.stringify({
+                type: "assistant",
+                cwd: workspaceDir,
+                timestamp: "2026-12-08T00:00:05.000Z",
+                message: {
+                  content: [{ type: "tool_use", id: "bind-cli-1", name: "Bash", input: { command: `echo ${nonce}` } }],
+                },
+              }),
+              JSON.stringify({
+                type: "user",
+                cwd: workspaceDir,
+                timestamp: "2026-12-08T00:00:06.000Z",
+                message: {
+                  content: [{ type: "tool_result", tool_use_id: "bind-cli-1", is_error: false, content: `${nonce}\n` }],
+                },
+              }),
+            ].join("\n") + "\n",
+            "utf8",
+          );
+        },
+        onSessionSelected: (sess) => {
+          selectedByCli = sess;
+        },
+        onShareReady: async ({ cleanup }) => {
+          await cleanup();
+        },
+      },
+    );
+    expect(selectedByCli?.sourceLocation).toBe(claudeReal);
   });
 });

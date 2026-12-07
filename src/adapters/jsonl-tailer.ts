@@ -1060,6 +1060,8 @@ function yieldToEventLoop(): Promise<void> {
   });
 }
 
+const MAX_CHUNK_METADATA_VERIFY_RETRIES = 8;
+
 /**
  * Tails a newline-delimited JSON file incrementally from a single pinned open file descriptor.
  * Opens with O_RDONLY | O_NOFOLLOW | O_NONBLOCK, verifies exact 64-bit fstat dev/ino against pin,
@@ -1801,8 +1803,32 @@ export class JsonlFileTailer {
               initialDeferredDelayMs = throttleDelayMs;
               return;
             }
-            this.lastStatMtimeNs = fdStat.mtimeNs;
-            this.lastStatCtimeNs = fdStat.ctimeNs;
+            const postVerifyFdStat = fstatSync(fd, { bigint: true });
+            const postVerifySize = parseExactStatSize(postVerifyFdStat.size);
+            if (
+              !postVerifyFdStat.isFile() ||
+              postVerifyFdStat.nlink === 0n ||
+              postVerifyFdStat.dev !== this.pinnedDev ||
+              postVerifyFdStat.ino !== this.pinnedIno ||
+              postVerifySize === undefined ||
+              (this.failOnShrink && postVerifySize < this.offset)
+            ) {
+              failLost("Source file changed during live tailing");
+              return;
+            }
+            if (!this.statPinnedPathOrFail(failLost)) {
+              return;
+            }
+            if (
+              postVerifyFdStat.mtimeNs === fdStat.mtimeNs &&
+              postVerifyFdStat.ctimeNs === fdStat.ctimeNs &&
+              postVerifySize === fileSize
+            ) {
+              this.lastStatMtimeNs = postVerifyFdStat.mtimeNs;
+              this.lastStatCtimeNs = postVerifyFdStat.ctimeNs;
+            } else {
+              initialDeferredDelayMs = Math.min(initialDeferredDelayMs ?? 1, 1);
+            }
           }
           return;
         }
@@ -1823,8 +1849,31 @@ export class JsonlFileTailer {
             initialDeferredDelayMs = throttleDelayMs;
             return;
           }
+          const postVerifyFdStat = fstatSync(fd, { bigint: true });
+          const postVerifySize = parseExactStatSize(postVerifyFdStat.size);
+          if (
+            !postVerifyFdStat.isFile() ||
+            postVerifyFdStat.nlink === 0n ||
+            postVerifyFdStat.dev !== this.pinnedDev ||
+            postVerifyFdStat.ino !== this.pinnedIno ||
+            postVerifySize === undefined
+          ) {
+            failLost("Source file changed during live tailing");
+            return;
+          }
+          if (this.failOnShrink && postVerifySize < fileSize) {
+            failLost("Source file shrunk during live tailing");
+            return;
+          }
+          if (!this.statPinnedPathOrFail(failLost)) {
+            return;
+          }
+          if (postVerifySize > fileSize) {
+            initialDeferredDelayMs = Math.min(initialDeferredDelayMs ?? 1, 1);
+          }
         }
 
+        let observedSize = fileSize;
         let observedMtimeNs = fdStat.mtimeNs;
         let observedCtimeNs = fdStat.ctimeNs;
         const readBuf = Buffer.allocUnsafe(
@@ -1865,32 +1914,87 @@ export class JsonlFileTailer {
             failLost("Source file shrunk during live tailing");
             return;
           }
-          const chunkVerifyLen = this.offset - this.verifyStartOffset;
+          const chunk = readBuf.subarray(0, bytesRead);
+          const metadataChanged =
+            postSize !== observedSize ||
+            postFdStat.mtimeNs !== observedMtimeNs ||
+            postFdStat.ctimeNs !== observedCtimeNs;
           if (
             this.verifyPrefixContinuity &&
-            chunkVerifyLen > 0 &&
             this.consumedPrefixHash !== undefined &&
-            (postFdStat.mtimeNs !== observedMtimeNs || postFdStat.ctimeNs !== observedCtimeNs)
+            metadataChanged
           ) {
-            const throttleDelayMs = this.verifyPrefixSync(
-              fd,
-              this.verifyStartOffset,
-              chunkVerifyLen,
-              this.consumedPrefixHash.copy().digest(),
-            );
-            if (throttleDelayMs > 0) {
-              initialDeferredDelayMs = throttleDelayMs;
+            const verifyWithChunkLen = this.offset - this.verifyStartOffset + bytesRead;
+            const expectedWithChunkDigest = this.consumedPrefixHash.copy().update(chunk).digest();
+            let verifySize = postSize;
+            let verifyMtimeNs = postFdStat.mtimeNs;
+            let verifyCtimeNs = postFdStat.ctimeNs;
+            let stabilized = false;
+            for (let attempt = 0; attempt < MAX_CHUNK_METADATA_VERIFY_RETRIES; attempt += 1) {
+              const throttleDelayMs = this.verifyPrefixSync(
+                fd,
+                this.verifyStartOffset,
+                verifyWithChunkLen,
+                expectedWithChunkDigest,
+              );
+              if (throttleDelayMs > 0) {
+                initialDeferredDelayMs = throttleDelayMs;
+                return;
+              }
+              const recheckFdStat = fstatSync(fd, { bigint: true });
+              const recheckSize = parseExactStatSize(recheckFdStat.size);
+              if (
+                !recheckFdStat.isFile() ||
+                recheckFdStat.nlink === 0n ||
+                recheckFdStat.dev !== this.pinnedDev ||
+                recheckFdStat.ino !== this.pinnedIno ||
+                recheckSize === undefined
+              ) {
+                failLost("Source file changed during live tailing");
+                return;
+              }
+              if (this.failOnShrink && recheckSize < fileSize) {
+                failLost("Source file shrunk during live tailing");
+                return;
+              }
+              if (!this.statPinnedPathOrFail(failLost)) {
+                return;
+              }
+              if (
+                recheckSize === verifySize &&
+                recheckFdStat.mtimeNs === verifyMtimeNs &&
+                recheckFdStat.ctimeNs === verifyCtimeNs
+              ) {
+                observedSize = recheckSize;
+                observedMtimeNs = recheckFdStat.mtimeNs;
+                observedCtimeNs = recheckFdStat.ctimeNs;
+                this.lastStatMtimeNs = recheckFdStat.mtimeNs;
+                this.lastStatCtimeNs = recheckFdStat.ctimeNs;
+                if (recheckSize > fileSize) {
+                  initialDeferredDelayMs = Math.min(initialDeferredDelayMs ?? 1, 1);
+                }
+                stabilized = true;
+                break;
+              }
+              verifySize = recheckSize;
+              verifyMtimeNs = recheckFdStat.mtimeNs;
+              verifyCtimeNs = recheckFdStat.ctimeNs;
+            }
+            if (!stabilized) {
+              initialDeferredDelayMs = Math.min(initialDeferredDelayMs ?? 1, 1);
               return;
             }
+          } else {
+            observedSize = postSize;
+            observedMtimeNs = postFdStat.mtimeNs;
+            observedCtimeNs = postFdStat.ctimeNs;
+            this.lastStatMtimeNs = postFdStat.mtimeNs;
+            this.lastStatCtimeNs = postFdStat.ctimeNs;
           }
-          observedMtimeNs = postFdStat.mtimeNs;
-          observedCtimeNs = postFdStat.ctimeNs;
-          this.lastStatMtimeNs = postFdStat.mtimeNs;
-          this.lastStatCtimeNs = postFdStat.ctimeNs;
 
           if (
             !this.processIncomingChunk(
-              readBuf.subarray(0, bytesRead),
+              chunk,
               onLine,
               failLost,
               isCurrentRun,
@@ -2069,6 +2173,7 @@ export class JsonlFileTailer {
           }
         }
 
+        let observedSize = fileSize;
         let observedMtimeNs = fdStat.mtimeNs;
         let observedCtimeNs = fdStat.ctimeNs;
         const readBuf = Buffer.allocUnsafe(
@@ -2109,22 +2214,29 @@ export class JsonlFileTailer {
             failLost("Source file shrunk during live tailing");
             return;
           }
-          const chunkVerifyLen = this.offset - this.verifyStartOffset;
+          const chunk = readBuf.subarray(0, bytesRead);
+          const metadataChanged =
+            postSize !== observedSize ||
+            postFdStat.mtimeNs !== observedMtimeNs ||
+            postFdStat.ctimeNs !== observedCtimeNs;
           if (
             this.verifyPrefixContinuity &&
-            chunkVerifyLen > 0 &&
             this.consumedPrefixHash !== undefined &&
-            (postFdStat.mtimeNs !== observedMtimeNs || postFdStat.ctimeNs !== observedCtimeNs)
+            metadataChanged
           ) {
+            const verifyWithChunkLen = this.offset - this.verifyStartOffset + bytesRead;
+            const expectedWithChunkDigest = this.consumedPrefixHash.copy().update(chunk).digest();
+            let verifySize = postSize;
             let verifyMtimeNs = postFdStat.mtimeNs;
             let verifyCtimeNs = postFdStat.ctimeNs;
-            while (true) {
+            let stabilized = false;
+            for (let attempt = 0; attempt < MAX_CHUNK_METADATA_VERIFY_RETRIES; attempt += 1) {
               const verifyResult = await this.verifyPrefixAsync(
                 handle,
                 runGen,
                 this.verifyStartOffset,
-                chunkVerifyLen,
-                this.consumedPrefixHash.copy().digest(),
+                verifyWithChunkLen,
+                expectedWithChunkDigest,
               );
               if (verifyResult.status === "throttled") {
                 drainPending = false;
@@ -2153,17 +2265,33 @@ export class JsonlFileTailer {
               if (!this.statPinnedPathOrFail(failLost)) {
                 return;
               }
-              if (recheckFdStat.mtimeNs === verifyMtimeNs && recheckFdStat.ctimeNs === verifyCtimeNs) {
+              if (
+                recheckSize === verifySize &&
+                recheckFdStat.mtimeNs === verifyMtimeNs &&
+                recheckFdStat.ctimeNs === verifyCtimeNs
+              ) {
+                observedSize = recheckSize;
                 observedMtimeNs = recheckFdStat.mtimeNs;
                 observedCtimeNs = recheckFdStat.ctimeNs;
                 this.lastStatMtimeNs = recheckFdStat.mtimeNs;
                 this.lastStatCtimeNs = recheckFdStat.ctimeNs;
+                if (recheckSize > fileSize) {
+                  drainPending = true;
+                }
+                stabilized = true;
                 break;
               }
+              verifySize = recheckSize;
               verifyMtimeNs = recheckFdStat.mtimeNs;
               verifyCtimeNs = recheckFdStat.ctimeNs;
             }
+            if (!stabilized) {
+              drainPending = false;
+              scheduleDeferredDrain(Math.max(1, Math.min(this.pollIntervalMs, 25)));
+              return;
+            }
           } else {
+            observedSize = postSize;
             observedMtimeNs = postFdStat.mtimeNs;
             observedCtimeNs = postFdStat.ctimeNs;
             this.lastStatMtimeNs = postFdStat.mtimeNs;
@@ -2172,7 +2300,7 @@ export class JsonlFileTailer {
 
           if (
             !this.processIncomingChunk(
-              readBuf.subarray(0, bytesRead),
+              chunk,
               onLine,
               failLost,
               isCurrentRun,
