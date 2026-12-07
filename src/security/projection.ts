@@ -296,6 +296,12 @@ export class RedactionPipeline {
     return normalized;
   }
 
+  checkBlocklist(
+    rawEvent: RawAgentEvent,
+  ): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+    return this.blocklist.checkEvent(rawEvent, { workspaceRoot: this.workspaceRoot });
+  }
+
   project(
     rawEvent: RawAgentEvent,
     seq: number,
@@ -303,7 +309,7 @@ export class RedactionPipeline {
     ctx: ProjectionContext = {},
   ): ProjectionResult {
     // Stage 1: Path & Source Blocklist (checks supplied paths + resolved symlink/realpaths)
-    const blockCheck = this.blocklist.checkEvent(rawEvent, { workspaceRoot: this.workspaceRoot });
+    const blockCheck = this.checkBlocklist(rawEvent);
     if (blockCheck.blocked) {
       return { status: "dropped", reason: blockCheck.reason! };
     }

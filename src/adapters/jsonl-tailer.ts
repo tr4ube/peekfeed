@@ -270,6 +270,8 @@ export interface JsonlLineMeta {
 
 export const DEFAULT_TAIL_CHUNK_BYTES = 64 * 1024;
 export const DEFAULT_MAX_LIVE_LINE_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_MAX_LINES_PER_DRAIN = 256;
+export const DEFAULT_MAX_BYTES_PER_DRAIN = 256 * 1024;
 
 export interface JsonlTailerOptions {
   /** Start reading from byte 0 ("start") or current EOF ("end"). Defaults to "end". */
@@ -280,6 +282,10 @@ export interface JsonlTailerOptions {
   chunkSize?: number;
   /** Maximum retained/decoded bytes for a single live line before stopping with JsonlLineTooLongError (default: 16 MiB). */
   maxLineBytes?: number;
+  /** Maximum newline-delimited records processed in a single synchronous drain turn before yielding (default: 256). */
+  maxLinesPerDrain?: number;
+  /** Maximum bytes read in a single synchronous drain turn before yielding (default: 256 KiB). */
+  maxBytesPerDrain?: number;
   /** Expected device ID for strict open-fd pinning (lossless bigint preferred). */
   pinnedDev?: FileIdentityId;
   /** Expected inode for strict open-fd pinning (lossless bigint preferred). */
@@ -328,6 +334,8 @@ export class JsonlFileTailer {
   private readonly pollIntervalMs: number;
   private readonly chunkSize: number;
   private readonly maxLineBytes: number;
+  private readonly maxLinesPerDrain: number;
+  private readonly maxBytesPerDrain: number;
   private readonly startFrom: "start" | "end";
   private readonly explicitStartOffset?: number;
   private readonly expectedPrefixSha256?: string;
@@ -353,6 +361,8 @@ export class JsonlFileTailer {
   private pinnedIno?: bigint;
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setInterval>;
+  private resumeTimer?: ReturnType<typeof setTimeout>;
+  private draining = false;
   private stopped = false;
 
   constructor(filePath: string, options: JsonlTailerOptions = {}) {
@@ -368,6 +378,16 @@ export class JsonlFileTailer {
       Number.isFinite(rawMaxLineBytes) && rawMaxLineBytes >= 1
         ? Math.floor(rawMaxLineBytes)
         : DEFAULT_MAX_LIVE_LINE_BYTES;
+    const rawMaxLinesPerDrain = options.maxLinesPerDrain ?? DEFAULT_MAX_LINES_PER_DRAIN;
+    this.maxLinesPerDrain =
+      Number.isFinite(rawMaxLinesPerDrain) && rawMaxLinesPerDrain >= 1
+        ? Math.floor(rawMaxLinesPerDrain)
+        : DEFAULT_MAX_LINES_PER_DRAIN;
+    const rawMaxBytesPerDrain = options.maxBytesPerDrain ?? DEFAULT_MAX_BYTES_PER_DRAIN;
+    this.maxBytesPerDrain =
+      Number.isFinite(rawMaxBytesPerDrain) && rawMaxBytesPerDrain >= 1
+        ? Math.floor(rawMaxBytesPerDrain)
+        : DEFAULT_MAX_BYTES_PER_DRAIN;
     this.startFrom = options.startFrom ?? "end";
     this.explicitStartOffset = options.startOffset;
     const initialMinObserved =
@@ -594,10 +614,22 @@ export class JsonlFileTailer {
       onError?.(new JsonlLineTooLongError(this.maxLineBytes));
     };
 
-    const drain = () => {
-      if (this.stopped) {
+    const scheduleResume = () => {
+      if (this.stopped || this.resumeTimer !== undefined) {
         return;
       }
+      this.resumeTimer = setTimeout(() => {
+        this.resumeTimer = undefined;
+        drain();
+      }, 0);
+      this.resumeTimer.unref?.();
+    };
+
+    const drain = () => {
+      if (this.stopped || this.draining) {
+        return;
+      }
+      this.draining = true;
       try {
         if (this.fd === undefined) {
           try {
@@ -685,10 +717,21 @@ export class JsonlFileTailer {
           return;
         }
 
-        const readBuf = Buffer.allocUnsafe(Math.min(this.chunkSize, targetSize - this.offset));
+        const readBuf = Buffer.allocUnsafe(
+          Math.min(this.chunkSize, this.maxBytesPerDrain, targetSize - this.offset),
+        );
+        let bytesInTurn = 0;
+        let linesInTurn = 0;
+        let yielded = false;
+
         while (!this.stopped && this.fd !== undefined && this.offset < targetSize) {
+          const remainingByteBudget = this.maxBytesPerDrain - bytesInTurn;
+          if (remainingByteBudget <= 0 || linesInTurn >= this.maxLinesPerDrain) {
+            yielded = true;
+            break;
+          }
           const readStartOffset = this.offset;
-          const toRead = Math.min(readBuf.length, targetSize - readStartOffset);
+          const toRead = Math.min(readBuf.length, remainingByteBudget, targetSize - readStartOffset);
           const bytesRead = this.readFn(this.fd, readBuf, 0, toRead, readStartOffset);
           if (bytesRead < toRead && this.failOnShrink) {
             const postReadStat = this.fstatFn(this.fd);
@@ -713,6 +756,7 @@ export class JsonlFileTailer {
           if (bytesRead <= 0) {
             break;
           }
+          bytesInTurn += bytesRead;
 
           const incoming = readBuf.subarray(0, bytesRead);
           let cursor = 0;
@@ -756,6 +800,7 @@ export class JsonlFileTailer {
             const trimmed = lineBuf.subarray(0, lineEnd).toString("utf8").trim();
             this.offset = lineEndOffset;
             this.minObservedSize = Math.max(this.minObservedSize, this.offset);
+            linesInTurn += 1;
             if (trimmed) {
               onLine(trimmed, { startOffset: lineStartOffset, endOffset: lineEndOffset });
               if (this.stopped) {
@@ -764,11 +809,20 @@ export class JsonlFileTailer {
             }
 
             cursor = nlIdx + 1;
+            if (linesInTurn >= this.maxLinesPerDrain) {
+              // Yield at this exact newline boundary without advancing `this.offset` past `cursor`
+              // or staging unread bytes from `incoming` into `pendingChunks`.
+              yielded = this.offset < targetSize;
+              break;
+            }
             nlIdx = incoming.indexOf(0x0a, cursor);
           }
 
           if (this.stopped) {
             return;
+          }
+          if (yielded || linesInTurn >= this.maxLinesPerDrain) {
+            break;
           }
 
           if (cursor < incoming.length) {
@@ -790,12 +844,23 @@ export class JsonlFileTailer {
 
           this.offset = readStartOffset + bytesRead;
           this.minObservedSize = Math.max(this.minObservedSize, this.offset);
+
+          if (bytesInTurn >= this.maxBytesPerDrain && this.offset < targetSize) {
+            yielded = true;
+            break;
+          }
+        }
+
+        if (yielded && !this.stopped && this.fd !== undefined && this.offset < targetSize) {
+          scheduleResume();
         }
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
           onError?.(error);
         }
+      } finally {
+        this.draining = false;
       }
     };
 
@@ -805,7 +870,9 @@ export class JsonlFileTailer {
     if (!this.stopped) {
       try {
         this.watcher = watch(this.filePath, () => {
-          drain();
+          if (this.resumeTimer === undefined) {
+            drain();
+          }
         });
         this.watcher.on("error", (err) => {
           onError?.(err instanceof Error ? err : new Error(String(err)));
@@ -814,7 +881,11 @@ export class JsonlFileTailer {
         // Fallback to polling only if fs.watch cannot attach
       }
 
-      this.timer = setInterval(drain, this.pollIntervalMs);
+      this.timer = setInterval(() => {
+        if (this.resumeTimer === undefined) {
+          drain();
+        }
+      }, this.pollIntervalMs);
       this.timer.unref?.();
     }
 
@@ -828,6 +899,10 @@ export class JsonlFileTailer {
     this.pendingChunks = [];
     this.pendingBytes = 0;
     this.pendingLineStartOffset = undefined;
+    if (this.resumeTimer) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = undefined;
+    }
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;

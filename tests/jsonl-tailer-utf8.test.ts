@@ -777,4 +777,113 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  test("yields to the event loop between batches on large short-record bursts while preserving offsets, ordering, and stop semantics", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-jsonl-burst-yield-"));
+    try {
+      const totalRecords = 1500;
+      const lines: string[] = [];
+      const expectedOffsets: Array<{ startOffset: number; endOffset: number }> = [];
+      let cursor = 0;
+      for (let i = 0; i < totalRecords; i += 1) {
+        const line = JSON.stringify({ seq: i, tag: i % 17 === 0 ? "日本語🚀" : "ok" });
+        const len = Buffer.byteLength(`${line}\n`, "utf8");
+        lines.push(line);
+        expectedOffsets.push({ startOffset: cursor, endOffset: cursor + len });
+        cursor += len;
+      }
+      const burstFile = join(tempDir, "short-burst.jsonl");
+      writeFileSync(burstFile, `${lines.join("\n")}\n`, "utf8");
+
+      // 1) Full burst drain yields so an interleaved timer runs strictly mid-burst,
+      //    and all records still arrive in exact order with exact offsets.
+      const received: Array<{ line: string; startOffset: number; endOffset: number }> = [];
+      const errors: Error[] = [];
+      let deliveredAtTimer = -1;
+      const tailer = new JsonlFileTailer(burstFile, {
+        startFrom: "start",
+        pollIntervalMs: 50,
+        chunkSize: 64 * 1024,
+        maxLinesPerDrain: 128,
+        maxBytesPerDrain: 256 * 1024,
+      });
+
+      const timerDone = new Promise<void>((resolveTimer) => {
+        setTimeout(() => {
+          deliveredAtTimer = received.length;
+          resolveTimer();
+        }, 0);
+      });
+
+      const stop = tailer.start(
+        (line, meta) => received.push({ line, startOffset: meta.startOffset, endOffset: meta.endOffset }),
+        (err) => errors.push(err),
+      );
+
+      try {
+        // Initial synchronous drain MUST NOT monopolize the event loop to drain the entire burst.
+        expect(received.length).toBe(128);
+        expect(tailer.byteOffset).toBe(expectedOffsets[127]!.endOffset);
+
+        await timerDone;
+        // Interleaved timer MUST have executed before the entire burst drained.
+        expect(deliveredAtTimer).toBeGreaterThan(0);
+        expect(deliveredAtTimer).toBeLessThan(totalRecords);
+
+        const deadline = Date.now() + 5000;
+        while (received.length < totalRecords && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        expect(errors).toEqual([]);
+        expect(received).toHaveLength(totalRecords);
+        expect(tailer.byteOffset).toBe(cursor);
+        expect(tailer.pendingByteLength).toBe(0);
+        for (let i = 0; i < totalRecords; i += 1) {
+          expect(received[i]!.line).toBe(lines[i]);
+          expect(received[i]!.startOffset).toBe(expectedOffsets[i]!.startOffset);
+          expect(received[i]!.endOffset).toBe(expectedOffsets[i]!.endOffset);
+        }
+      } finally {
+        stop();
+      }
+
+      // 2) An interleaved timer calling stop() mid-burst halts draining cleanly without further callbacks.
+      const stopReceived: Array<{ line: string; startOffset: number; endOffset: number }> = [];
+      const stopErrors: Error[] = [];
+      const stopTailer = new JsonlFileTailer(burstFile, {
+        startFrom: "start",
+        pollIntervalMs: 10,
+        chunkSize: 64 * 1024,
+        maxLinesPerDrain: 100,
+      });
+      let stopHandle: (() => void) | undefined;
+      let countAtStop = -1;
+      const stoppedMidBurst = new Promise<void>((resolveStop) => {
+        setTimeout(() => {
+          countAtStop = stopReceived.length;
+          stopHandle?.();
+          resolveStop();
+        }, 0);
+      });
+      stopHandle = stopTailer.start(
+        (line, meta) => stopReceived.push({ line, startOffset: meta.startOffset, endOffset: meta.endOffset }),
+        (err) => stopErrors.push(err),
+      );
+      try {
+        await stoppedMidBurst;
+        await new Promise((r) => setTimeout(r, 50));
+        expect(stopErrors).toEqual([]);
+        expect(countAtStop).toBeGreaterThan(0);
+        expect(countAtStop).toBeLessThan(totalRecords);
+        expect(stopReceived.length).toBe(countAtStop);
+        expect(stopTailer.byteOffset).toBe(stopReceived.at(-1)!.endOffset);
+        expect(stopTailer.pendingByteLength).toBe(0);
+      } finally {
+        stopHandle();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

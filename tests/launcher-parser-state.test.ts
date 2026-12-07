@@ -15431,4 +15431,433 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       stopOk();
     }
   });
+
+  test("Astra PR #23 Finding 1: delayed pre-cutoff Codex mirror mutating a live pending call's command marks it pre-cutoff even when zero events are emitted", async () => {
+    const now = Date.now();
+    const secretMirrorCmdA = "SYNTHETIC_DELAYED_MIRROR_CMD_A_4812";
+    const secretMirrorCmdB = "SYNTHETIC_DELAYED_MIRROR_CMD_B_4813";
+    const rolloutPath = writeJsonl(
+      join(codexDir, "2026", "12", "08", "rollout-delayed-mirror-f1.jsonl"),
+      now,
+      {
+        timestamp: now - 30_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    // Start in from_now mode with default includeRawStdout: false.
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Order A: live function_call without command -> delayed pre-cutoff exec_command_begin adding command
+    //          (same dir -> 0 events emitted!) -> live exec_command_end.
+    // Order B: live exec_command_begin without command -> delayed pre-cutoff function_call adding command
+    //          (same dir -> 0 events emitted!) -> live function_call_output.
+    appendFileSync(
+      rolloutPath,
+      [
+        {
+          timestamp: Date.now() + 100,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-delayed-a",
+            name: "exec_command",
+            arguments: JSON.stringify({ workdir: workspaceDir }),
+          },
+        },
+        {
+          timestamp: now - 10_000,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-delayed-a",
+            command: ["echo", secretMirrorCmdA],
+            cwd: workspaceDir,
+          },
+        },
+        {
+          timestamp: Date.now() + 200,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-delayed-a",
+            stdout: "done-a",
+          },
+        },
+        {
+          timestamp: Date.now() + 300,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-delayed-b",
+            cwd: workspaceDir,
+          },
+        },
+        {
+          timestamp: now - 9_000,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-delayed-b",
+            name: "custom_delayed_tool",
+            arguments: JSON.stringify({ command: `echo ${secretMirrorCmdB}`, workdir: workspaceDir }),
+          },
+        },
+        {
+          timestamp: Date.now() + 400,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-delayed-b",
+            output: "done-b",
+          },
+        },
+        {
+          timestamp: Date.now() + 500,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "FINDING_1_SENTINEL" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "chat" && e.payload.text === "FINDING_1_SENTINEL");
+    });
+
+    const completions = events.filter(
+      (e) => e.kind === "activity" && e.payload.summary.includes("(completed)"),
+    );
+    expect(completions).toHaveLength(2);
+    for (const completion of completions) {
+      expect(completion.kind === "activity" && completion.payload.command).toBeUndefined();
+      expect(completion.kind === "activity" && completion.payload.summary).toBe("exec_command (completed)");
+    }
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(secretMirrorCmdA);
+    expect(serialized).not.toContain(secretMirrorCmdB);
+    expect(serialized).not.toContain("custom_delayed_tool");
+  });
+
+  test("Astra PR #23 Finding 2: completing a historical Codex call keeps cutoff protection across later changed-directory mirrors", async () => {
+    const now = Date.now();
+    const secretLiveCompleteCmd = "SYNTHETIC_COMPLETED_LIVE_HIST_CMD_5501";
+    const secretPrimedCompleteCmd = "SYNTHETIC_COMPLETED_PRIMED_HIST_CMD_5502";
+    const subDir = join(workspaceDir, "sub");
+    const subDir2 = join(workspaceDir, "sub2");
+    mkdirSync(subDir2, { recursive: true });
+
+    // Direct parser unit check: a late mirror arriving after completion without its own command
+    // must never inherit `track.command` from `startedCalls`.
+    const unitParser = new CodexSessionParser();
+    unitParser.parseLine(JSON.stringify({ timestamp: 1, type: "session_meta", payload: { cwd: workspaceDir } }));
+    unitParser.parseLine(
+      JSON.stringify({
+        timestamp: 2,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "unit-completed-1",
+          name: "shell",
+          arguments: JSON.stringify({ command: "echo UNIT_HIST_CMD", workdir: workspaceDir }),
+        },
+      }),
+    );
+    unitParser.parseLine(
+      JSON.stringify({
+        timestamp: 3,
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "unit-completed-1", output: "ok" },
+      }),
+    );
+    const lateUnitEvents = unitParser.parseLine(
+      JSON.stringify({
+        timestamp: 4,
+        type: "event_msg",
+        payload: { type: "exec_command_begin", call_id: "unit-completed-1", cwd: subDir },
+      }),
+    );
+    expect(lateUnitEvents).toHaveLength(1);
+    expect(lateUnitEvents[0]!.kind).toBe("tool_call");
+    if (lateUnitEvents[0]!.kind === "tool_call") {
+      expect(lateUnitEvents[0]!.command).toBeUndefined();
+      expect(lateUnitEvents[0]!.summary).not.toContain("UNIT_HIST_CMD");
+    }
+
+    // End-to-end launcher check covering BOTH:
+    // (a) pre-cutoff start + live sanitized completion + later live changed-directory mirrors (without and with command),
+    // (b) pre-cutoff start + pre-cutoff completion (primed) + later live changed-directory mirror.
+    const rolloutPath = writeJsonl(
+      join(codexDir, "2026", "12", "08", "rollout-completed-mirror-f2.jsonl"),
+      now,
+      {
+        timestamp: now - 30_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+      {
+        timestamp: now - 20_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-hist-live-done",
+          name: "custom_hist_tool_a",
+          arguments: JSON.stringify({ command: `echo ${secretLiveCompleteCmd}`, workdir: workspaceDir }),
+        },
+      },
+      {
+        timestamp: now - 19_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-hist-primed-done",
+          name: "custom_hist_tool_b",
+          arguments: JSON.stringify({ command: `echo ${secretPrimedCompleteCmd}`, workdir: workspaceDir }),
+        },
+      },
+      {
+        timestamp: now - 18_000,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-hist-primed-done",
+          output: "primed-out",
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      rolloutPath,
+      [
+        // Complete `call-hist-live-done` live (sanitized).
+        {
+          timestamp: Date.now() + 100,
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-hist-live-done", output: "ok" },
+        },
+        // Late changed-directory mirror WITHOUT command.
+        {
+          timestamp: Date.now() + 200,
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: "call-hist-live-done", cwd: subDir },
+        },
+        // Late changed-directory mirror WITH historical command and custom tool name.
+        {
+          timestamp: Date.now() + 250,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-hist-live-done",
+            name: "custom_hist_tool_a",
+            arguments: JSON.stringify({ command: `echo ${secretLiveCompleteCmd}`, workdir: subDir2 }),
+          },
+        },
+        // Late changed-directory mirror for already-primed completed call.
+        {
+          timestamp: Date.now() + 300,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-hist-primed-done",
+            name: "custom_hist_tool_b",
+            arguments: JSON.stringify({ command: `echo ${secretPrimedCompleteCmd}`, workdir: subDir }),
+          },
+        },
+        {
+          timestamp: Date.now() + 400,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "FINDING_2_SENTINEL" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "chat" && e.payload.text === "FINDING_2_SENTINEL");
+    });
+
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(secretLiveCompleteCmd);
+    expect(serialized).not.toContain(secretPrimedCompleteCmd);
+    expect(serialized).not.toContain("custom_hist_tool_a");
+    expect(serialized).not.toContain("custom_hist_tool_b");
+    const activities = events.filter((e) => e.kind === "activity");
+    expect(activities.length).toBeGreaterThanOrEqual(3);
+    for (const act of activities) {
+      expect(act.kind === "activity" && act.payload.command).toBeUndefined();
+    }
+  });
+
+  test("Astra PR #23 Finding 3: pre-cutoff sanitization enforces full session blocklist with working-directory context before stripping command (blocks relative `cat config` under `.kube` with raw stdout enabled)", async () => {
+    const now = Date.now();
+    const kubeDir = join(workspaceDir, ".kube");
+    mkdirSync(kubeDir, { recursive: true });
+    writeFileSync(join(kubeDir, "config"), "apiVersion: v1\nkind: Config\n", "utf8");
+    const syntheticKubeSecret = "SYNTHETIC_KUBE_CONFIG_STDOUT_7741";
+    const syntheticSafeStdout = "SYNTHETIC_SAFE_SUBDIR_STDOUT_7742";
+
+    const rolloutPath = writeJsonl(
+      join(codexDir, "2026", "12", "08", "rollout-kube-relative-f3.jsonl"),
+      now,
+      {
+        timestamp: now - 30_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+      // Pre-cutoff call running `cat config` inside in-workspace `.kube` directory (matches **/.kube/config).
+      {
+        timestamp: now - 20_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-pre-kube-rel",
+          name: "shell",
+          arguments: JSON.stringify({ command: "cat config", workdir: kubeDir }),
+        },
+      },
+      // Positive control: pre-cutoff safe call running `cat config` in safe `sub` directory.
+      {
+        timestamp: now - 19_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-pre-safe-rel",
+          name: "shell",
+          arguments: JSON.stringify({ command: "cat config", workdir: join(workspaceDir, "sub") }),
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const codexSess = sessions.find((s) => s.agent === "codex");
+    expect(codexSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+
+    // Enable raw stdout disclosure via host control endpoint.
+    const discRes = await fetch(`${started.localUrl}/api/host/shares/${share.shareId}/disclosure`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({ includeRawStdout: true }),
+    });
+    expect(discRes.status).toBe(200);
+
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      rolloutPath,
+      [
+        {
+          timestamp: Date.now() + 100,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-pre-kube-rel",
+            output: syntheticKubeSecret,
+          },
+        },
+        {
+          timestamp: Date.now() + 200,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-pre-safe-rel",
+            output: syntheticSafeStdout,
+          },
+        },
+        {
+          timestamp: Date.now() + 300,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "FINDING_3_SENTINEL" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "chat" && e.payload.text === "FINDING_3_SENTINEL");
+    });
+
+    const serialized = JSON.stringify(events);
+    // Blocked `.kube/config` pre-cutoff call and its raw stdout MUST be dropped completely.
+    expect(serialized).not.toContain(syntheticKubeSecret);
+    // Safe positive control completion MUST still be delivered (sanitized, with its synthetic stdout).
+    expect(serialized).toContain(syntheticSafeStdout);
+    const completions = events.filter(
+      (e) => e.kind === "activity" && e.payload.summary.includes("(completed)"),
+    );
+    expect(completions).toHaveLength(1);
+    expect(completions[0]!.kind === "activity" && completions[0]!.payload.summary).toBe("shell (completed)");
+    expect(completions[0]!.kind === "activity" && completions[0]!.payload.command).toBeUndefined();
+  });
 });

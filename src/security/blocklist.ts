@@ -661,8 +661,49 @@ export class PathSourceBlocklist {
       }
       const rawCommand: unknown = event.command;
       if (rawCommand !== undefined) {
-        if (typeof rawCommand !== "string" || this.containsBlockedPathReference(rawCommand, eventRepoPath)) {
+        if (typeof rawCommand !== "string") {
           return { blocked: true, reason: "blocked_path" };
+        }
+        const commandBasePaths: string[] = [];
+        const addCommandBase = (candidate: string | undefined): void => {
+          if (candidate && !commandBasePaths.includes(candidate)) {
+            commandBasePaths.push(candidate);
+          }
+        };
+        const primaryCommandBase =
+          eventRepoPath ?? (isValidPathString(options.workspaceRoot) ? options.workspaceRoot : undefined);
+        addCommandBase(primaryCommandBase);
+        if (primaryCommandBase && isAbsolute(primaryCommandBase)) {
+          try {
+            addCommandBase(realpathSync.native(primaryCommandBase));
+          } catch {
+            // Ignore unresolvable cwd; lexical base path is still checked.
+          }
+        }
+        if (Array.isArray(rawExtraPaths)) {
+          for (const extra of rawExtraPaths) {
+            if (isValidPathString(extra)) {
+              addCommandBase(extra);
+              if (isAbsolute(extra)) {
+                try {
+                  addCommandBase(realpathSync.native(extra));
+                } catch {
+                  // Ignore unresolvable extra path.
+                }
+              }
+            }
+          }
+        }
+        if (commandBasePaths.length === 0) {
+          if (this.containsBlockedPathReference(rawCommand)) {
+            return { blocked: true, reason: "blocked_path" };
+          }
+        } else {
+          for (const cmdBase of commandBasePaths) {
+            if (this.containsBlockedPathReference(rawCommand, cmdBase)) {
+              return { blocked: true, reason: "blocked_path" };
+            }
+          }
         }
       }
       return { blocked: false };

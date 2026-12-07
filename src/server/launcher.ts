@@ -572,6 +572,9 @@ export interface PreCutoffTrackerOptions {
   maxPreCutoffPendingIds?: number;
   maxPreCutoffAliasEntries?: number;
   maxLiveSubagentIds?: number;
+  workspaceRoot?: string;
+  blocklist?: PathSourceBlocklist;
+  checkBlocklist?: (event: RawAgentEvent) => { blocked: boolean; reason?: "blocked_path" | "blocked_source" };
 }
 
 export interface PreCutoffTrackerStats {
@@ -618,6 +621,7 @@ export class PreCutoffPendingTracker {
   private readonly maxPreCutoffAliasEntries: number;
   private readonly maxLiveSubagentIds: number;
   private readonly pendingToolIds = new Set<string>();
+  private readonly completedCodexToolIds = new Set<string>();
   private readonly pendingSubagentIds = new Set<string>();
   private readonly liveSubagentIds = new Set<string>();
   private readonly preCutoffClaudeRecordIds = new Set<string>();
@@ -629,10 +633,17 @@ export class PreCutoffPendingTracker {
   private nextPreCutoffParentSeq = 0;
   private nextPreCutoffChildSeq = 0;
   private hasMalformedPreCutoffClaudeId = false;
-  private readonly blocklist = new PathSourceBlocklist();
+  private readonly workspaceRoot?: string;
+  private readonly blocklist: PathSourceBlocklist;
+  private readonly checkBlocklistFn?: (
+    event: RawAgentEvent,
+  ) => { blocked: boolean; reason?: "blocked_path" | "blocked_source" };
 
   constructor(agent: DiscoveredAgentKind, options: PreCutoffTrackerOptions = {}) {
     this.agent = agent;
+    this.workspaceRoot = options.workspaceRoot;
+    this.blocklist = options.blocklist ?? new PathSourceBlocklist();
+    this.checkBlocklistFn = options.checkBlocklist;
     this.maxPreCutoffClaudeRecordIds = normalizeBoundedCap(
       options.maxPreCutoffClaudeRecordIds,
       MAX_PRE_CUTOFF_TRACKER_IDS,
@@ -703,6 +714,24 @@ export class PreCutoffPendingTracker {
       this.pendingToolIdsOverflowed = true;
     }
     this.pendingToolIds.add(id);
+  }
+
+  private recordCompletedCodexToolId(id: string): void {
+    if (this.completedCodexToolIds.has(id)) {
+      this.completedCodexToolIds.delete(id);
+      this.completedCodexToolIds.add(id);
+      return;
+    }
+    if (this.maxPreCutoffPendingIds === 0) {
+      return;
+    }
+    if (this.completedCodexToolIds.size >= this.maxPreCutoffPendingIds) {
+      const oldest = this.completedCodexToolIds.values().next().value;
+      if (oldest !== undefined) {
+        this.completedCodexToolIds.delete(oldest);
+      }
+    }
+    this.completedCodexToolIds.add(id);
   }
 
   private recordLiveSubagentId(id: string): void {
@@ -789,29 +818,43 @@ export class PreCutoffPendingTracker {
           if (name !== "spawn_agent" && name !== "subagent" && name !== "apply_patch") {
             const callId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
             if (callId !== undefined) {
-              this.recordPendingToolId(callId);
+              if (this.completedCodexToolIds.has(callId)) {
+                this.recordCompletedCodexToolId(callId);
+              } else {
+                this.recordPendingToolId(callId);
+              }
             }
           }
         } else if (payloadType === "local_shell_call") {
           const callId = pickNonEmptyString(payload.call_id, payload.id) ?? fallbackCallId;
           if (callId !== undefined) {
-            this.recordPendingToolId(callId);
+            if (this.completedCodexToolIds.has(callId)) {
+              this.recordCompletedCodexToolId(callId);
+            } else {
+              this.recordPendingToolId(callId);
+            }
           }
         } else if (payloadType === "function_call_output" || payloadType === "custom_tool_call_output") {
           const callId = typeof payload.call_id === "string" ? payload.call_id : "";
           if (events.some((ev) => ev.kind === "tool_call")) {
             this.pendingToolIds.delete(callId);
+            this.recordCompletedCodexToolId(callId);
           }
         }
       } else if (record.type === "event_msg") {
         if (payloadType === "exec_command_begin") {
           const callId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
           if (callId !== undefined) {
-            this.recordPendingToolId(callId);
+            if (this.completedCodexToolIds.has(callId)) {
+              this.recordCompletedCodexToolId(callId);
+            } else {
+              this.recordPendingToolId(callId);
+            }
           }
         } else if (payloadType === "exec_command_end") {
           if (typeof payload.call_id === "string" && events.some((ev) => ev.kind === "tool_call")) {
             this.pendingToolIds.delete(payload.call_id);
+            this.recordCompletedCodexToolId(payload.call_id);
           }
         }
       }
@@ -915,8 +958,12 @@ export class PreCutoffPendingTracker {
     ev: RawToolCallEvent,
     kind: "completed" | "error" | "call",
   ): RawToolCallEvent | null {
-    // Preserve blocklist enforcement on the original pre-cutoff command before stripping it.
-    if (ev.command && this.blocklist.containsBlockedPathReference(ev.command)) {
+    // Enforce the session's full path/command blocklist on the original pre-cutoff event
+    // (including its workspace root, repo/working directory, and extraPaths) before stripping display fields.
+    const blockCheck = this.checkBlocklistFn
+      ? this.checkBlocklistFn(ev)
+      : this.blocklist.checkEvent(ev, { workspaceRoot: this.workspaceRoot });
+    if (blockCheck.blocked) {
       return null;
     }
     // Preserve all internal-only extraPaths (e.g. start workspace cwd) and keep pre-cutoff
@@ -1081,6 +1128,7 @@ export class PreCutoffPendingTracker {
     if (
       !hasSubagentEvent &&
       this.pendingToolIds.size === 0 &&
+      this.completedCodexToolIds.size === 0 &&
       this.pendingSubagentIds.size === 0 &&
       this.preCutoffClaudeRecordIds.size === 0 &&
       !this.preCutoffClaudeRecordIdsOverflowed &&
@@ -1135,6 +1183,7 @@ export class PreCutoffPendingTracker {
           (this.pendingToolIds.has(callId) || this.pendingToolIdsOverflowed)
         ) {
           this.pendingToolIds.delete(callId);
+          this.recordCompletedCodexToolId(callId);
           const out: RawAgentEvent[] = [];
           for (const ev of events) {
             if (ev.kind === "tool_call") {
@@ -1159,6 +1208,7 @@ export class PreCutoffPendingTracker {
           (this.pendingToolIds.has(callId) || this.pendingToolIdsOverflowed)
         ) {
           this.pendingToolIds.delete(callId);
+          this.recordCompletedCodexToolId(callId);
           const out: RawAgentEvent[] = [];
           for (const ev of events) {
             if (ev.kind === "tool_call") {
@@ -1213,9 +1263,16 @@ export class PreCutoffPendingTracker {
       } else if (record.type === "event_msg" && payloadType === "exec_command_begin") {
         mirroredCallId = typeof payload.call_id === "string" ? payload.call_id : fallbackCallId;
       }
+      const isCompletedHistorical =
+        mirroredCallId !== undefined && this.completedCodexToolIds.has(mirroredCallId);
+      if (isCompletedHistorical) {
+        this.recordCompletedCodexToolId(mirroredCallId!);
+      }
       if (
         mirroredCallId !== undefined &&
-        (this.pendingToolIds.has(mirroredCallId) || this.pendingToolIdsOverflowed)
+        (this.pendingToolIds.has(mirroredCallId) ||
+          isCompletedHistorical ||
+          this.pendingToolIdsOverflowed)
       ) {
         const out: RawAgentEvent[] = [];
         for (const ev of events) {
@@ -2459,6 +2516,8 @@ export class PeekfeedLauncherServer {
               maxPreCutoffClaudeRecordIds: this.maxPreCutoffTrackerIds,
               maxPreCutoffPendingIds: this.maxPreCutoffTrackerIds,
               maxPreCutoffAliasEntries: this.maxPreCutoffTrackerIds,
+              workspaceRoot: redactionWorkspace,
+              checkBlocklist: (ev) => session.checkEventBlocklist(ev),
             });
             prepared.preCutoffTracker = preCutoffTracker;
             if (verifiedInfo.size > 0) {
@@ -2571,7 +2630,7 @@ export class PeekfeedLauncherServer {
                 if (
                   preCutoffTracker &&
                   cutoffSinceTs !== undefined &&
-                  discovered.agent === "claude" &&
+                  (discovered.agent === "claude" || discovered.agent === "codex") &&
                   isRawRecordTimestampExcluded(line, cutoffSinceTs)
                 ) {
                   preCutoffTracker.observePreCutoffRecord(line, recordEvents);

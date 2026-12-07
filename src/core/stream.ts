@@ -280,6 +280,12 @@ export class SharedStreamSession {
     return this.stream.id;
   }
 
+  checkEventBlocklist(
+    rawEvent: RawAgentEvent,
+  ): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+    return this.pipeline.checkBlocklist(rawEvent);
+  }
+
   getStream(): SharedStream {
     this.syncLifecycle();
     return {

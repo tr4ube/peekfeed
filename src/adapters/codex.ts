@@ -542,8 +542,21 @@ function areCommandsEquivalent(a: ParsedCommand, b: ParsedCommand): boolean {
   return false;
 }
 
-function normalizeDirForCompare(dir: string): string {
-  const trimmed = dir.replace(/[\\/]+$/, "");
+function isWindowsPathForCompare(dir: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === "win32") return true;
+  return /^[A-Za-z]:[\\/]/.test(dir) || dir.startsWith("\\\\");
+}
+
+export function normalizeDirForCompare(dir: string, platform: NodeJS.Platform = process.platform): string {
+  if (isWindowsPathForCompare(dir, platform)) {
+    const trimmed = dir.replace(/[\\/]+$/, "");
+    if (/^[A-Za-z]:$/.test(trimmed)) {
+      return `${trimmed}/`;
+    }
+    return trimmed === "" ? dir.slice(0, 1) : trimmed;
+  }
+  // On POSIX, only `/` is a path separator; a trailing `\` is a literal filename character.
+  const trimmed = dir.replace(/\/+$/, "");
   return trimmed === "" ? dir.slice(0, 1) : trimmed;
 }
 
@@ -1259,7 +1272,11 @@ export class CodexSessionParser {
     if (prior && dirSeen && fileSeen) return [];
 
     const effectiveName = pending?.name ?? normalizedName;
-    const effectiveCommand = command?.raw ?? track.command?.raw ?? pending?.command;
+    // Never inherit an earlier command onto a late mirror emitted after the call already completed
+    // (conflict checking against `track.command` already ran above).
+    const effectiveCommand = track.completed
+      ? command?.raw
+      : (command?.raw ?? track.command?.raw ?? pending?.command);
     const summary = formatToolCallSummary(effectiveName, effectiveCommand, filePath);
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
@@ -1317,6 +1334,7 @@ export class CodexSessionParser {
     metadata?: {
       command?: ParsedCommand;
       explicitDir?: string;
+      explicitDirs?: string[];
       hasInternalConflict?: boolean;
     },
   ): RawAgentEvent[] {
@@ -1377,18 +1395,24 @@ export class CodexSessionParser {
         this.compromiseCall(callId, call.track);
         return [];
       }
-      if (matchedObserved === undefined) {
-        recordObserved(call.track, call.track.observedDirs, metadata.explicitDir);
+      // Always retain the exact end directory spelling(s) (never substitute an earlier spelling)
+      // so drift/blocklist containment inspects the exact path(s) named by the end record.
+      const incomingDirs =
+        metadata.explicitDirs && metadata.explicitDirs.length > 0
+          ? metadata.explicitDirs
+          : [metadata.explicitDir];
+      for (const incomingDir of incomingDirs) {
+        recordObserved(call.track, call.track.observedDirs, incomingDir);
       }
-      const canonicalDir = matchedObserved ?? metadata.explicitDir;
+      const exactDir = metadata.explicitDir;
       if (call.track.primaryDir === undefined) {
-        call.track.primaryDir = canonicalDir;
+        call.track.primaryDir = exactDir;
       }
       if (call.track.firstExplicitDir === undefined) {
-        call.track.firstExplicitDir = canonicalDir;
+        call.track.firstExplicitDir = exactDir;
       }
       if (call.context.repoPath === undefined) {
-        call.context.repoPath = canonicalDir;
+        call.context.repoPath = exactDir;
       }
     }
 
@@ -1599,6 +1623,7 @@ export class CodexSessionParser {
           this.finishToolCall(id, ts, payload.call_id, output, {
             command: commandParsed ?? cmdParsed,
             explicitDir: endDirs[0],
+            explicitDirs: endDirs,
             hasInternalConflict,
           }),
         );

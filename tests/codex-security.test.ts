@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CodexSessionParser, scrubCodexMessageText } from "../src/adapters/codex.ts";
+import { CodexSessionParser, normalizeDirForCompare, scrubCodexMessageText } from "../src/adapters/codex.ts";
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 import { evaluateScope } from "../src/core/scope.ts";
@@ -1045,6 +1045,122 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
           reason: "repo_mismatch",
         });
       }
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POSIX completion directory matching preserves literal trailing backslashes and retains exact end path for containment", () => {
+    // Platform-appropriate separator rules: POSIX never strips literal trailing `\`, while
+    // Windows (`win32`) and explicit Windows drive/UNC paths still normalize trailing `\` and `/`.
+    expect(normalizeDirForCompare("/ws/dir", "linux")).toBe("/ws/dir");
+    expect(normalizeDirForCompare("/ws/dir/", "linux")).toBe("/ws/dir");
+    expect(normalizeDirForCompare("/ws/dir\\", "linux")).toBe("/ws/dir\\");
+    expect(normalizeDirForCompare("/ws/dir\\/", "linux")).toBe("/ws/dir\\");
+    expect(normalizeDirForCompare("/ws/dir", "linux")).not.toBe(normalizeDirForCompare("/ws/dir\\", "linux"));
+    expect(normalizeDirForCompare("C:\\ws\\dir\\", "linux")).toBe("C:\\ws\\dir");
+    expect(normalizeDirForCompare("C:\\ws\\dir/", "linux")).toBe("C:\\ws\\dir");
+    expect(normalizeDirForCompare("\\\\server\\share\\", "linux")).toBe("\\\\server\\share");
+    expect(normalizeDirForCompare("C:\\ws\\dir\\", "win32")).toBe("C:\\ws\\dir");
+
+    if (process.platform === "win32") {
+      return;
+    }
+
+    const rootDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-posix-bs-"));
+    try {
+      const workspaceDir = join(rootDir, "ws");
+      const outsideDir = join(rootDir, "outside");
+      const safeSubdir = join(workspaceDir, "dir");
+      const backslashSubdir = join(workspaceDir, "dir\\");
+      mkdirSync(safeSubdir, { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+      // On POSIX, `dir\` is a distinct directory entry; point it outside workspace to verify drift detection.
+      symlinkSync(outsideDir, backslashSubdir);
+
+      // 1) Explicit start in `dir` + exec_command_end naming `dir\` -> distinct POSIX dirs conflict -> fail closed.
+      const explicitConflictEvents = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: workspaceDir } },
+        {
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "bs-conflict-1",
+            command: ["echo", "ok"],
+            workdir: safeSubdir,
+          },
+        },
+        {
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "bs-conflict-1",
+            workdir: backslashSubdir,
+            stdout: "SYNTHETIC_POSIX_BACKSLASH_CONFLICT_SECRET",
+          },
+        },
+      );
+      expect(explicitConflictEvents.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"))).toHaveLength(0);
+
+      // 2) Implicit start under session cwd `dir` + exec_command_end naming `dir\` ->
+      //    parser MUST retain the exact end path `dir\` (not substitute `dir`) so drift guard blocks it!
+      const implicitEndEvents = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: safeSubdir } },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "bs-implicit-1",
+            name: "shell",
+            arguments: JSON.stringify({ command: "echo hi" }),
+          },
+        },
+        {
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "bs-implicit-1",
+            workdir: backslashSubdir,
+            stdout: "SYNTHETIC_POSIX_BACKSLASH_DRIFT_SECRET",
+          },
+        },
+      );
+      const completion = implicitEndEvents.find((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"));
+      expect(completion).toBeDefined();
+      expect(completion!.context?.repoPath).toBe(backslashSubdir);
+      expect(completion!.context?.extraPaths).toContain(safeSubdir);
+      expect(verifyEventWorkspaceContainment(completion!, workspaceDir)).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+      });
+
+      // 3) Dual end-record keys (`workdir: dir`, `cwd: dir\`) conflict on POSIX and fail closed.
+      const dualEndEvents = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: safeSubdir } },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "bs-dual-end-1",
+            name: "shell",
+            arguments: JSON.stringify({ command: "echo hi" }),
+          },
+        },
+        {
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "bs-dual-end-1",
+            workdir: safeSubdir,
+            cwd: backslashSubdir,
+            stdout: "SYNTHETIC_POSIX_DUAL_END_SECRET",
+          },
+        },
+      );
+      expect(dualEndEvents.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"))).toHaveLength(0);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
     }
