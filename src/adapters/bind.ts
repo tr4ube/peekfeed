@@ -1,11 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import type { ConsentCheckStatus, DirectoryConsentSnapshot, DirectoryConsentStore } from "./consents.ts";
 import {
   discoverSessionsWithMeta,
   type DiscoveredAgentKind,
   type DiscoveredSession,
   type DiscoverSessionsOptions,
 } from "./discover.ts";
+import { isWithin } from "./drift-guard.ts";
 
 /**
  * Zero-Patch Nonce Bind.
@@ -1962,6 +1965,62 @@ export function scanCandidatesForBindNonce<
   return match;
 }
 
+function checkSnapshotConsent(
+  snapshot: DirectoryConsentSnapshot,
+  agent: "antigravity",
+  dir: string,
+): ConsentCheckStatus {
+  try {
+    if (typeof snapshot.checkConsentStatus === "function") {
+      return snapshot.checkConsentStatus(agent, dir);
+    }
+    return snapshot.hasValidConsent(agent, dir) ? "valid" : "invalid";
+  } catch {
+    return "io_error";
+  }
+}
+
+function checkAntigravityCandidateConsent(
+  store: DirectoryConsentStore,
+  currentSnapshot: DirectoryConsentSnapshot | undefined,
+  sourceLocation: string,
+  explicitBrainDir: string | undefined,
+): { snapshot: DirectoryConsentSnapshot | undefined; status: ConsentCheckStatus } {
+  let snapshot: DirectoryConsentSnapshot;
+  try {
+    snapshot =
+      typeof store.refreshSnapshot === "function"
+        ? store.refreshSnapshot(currentSnapshot)
+        : store.snapshot();
+  } catch {
+    return { snapshot: undefined, status: "io_error" };
+  }
+
+  if (explicitBrainDir !== undefined) {
+    const status = checkSnapshotConsent(snapshot, "antigravity", explicitBrainDir);
+    if (status !== "valid") {
+      return { snapshot, status };
+    }
+    return {
+      snapshot,
+      status: isWithin(resolve(explicitBrainDir), sourceLocation) ? "valid" : "invalid",
+    };
+  }
+
+  let sawIoError = false;
+  for (const grant of snapshot.grants) {
+    if (grant.agent !== "antigravity" || !isWithin(grant.realpath, sourceLocation)) continue;
+    const status = checkSnapshotConsent(snapshot, "antigravity", grant.realpath);
+    if (status === "valid") {
+      return { snapshot, status: "valid" };
+    }
+    if (status === "io_error") {
+      sawIoError = true;
+    }
+  }
+  return { snapshot, status: sawIoError ? "io_error" : "invalid" };
+}
+
 /**
  * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did,
  * throws {@link AmbiguousBindNonceError} when several did, and throws
@@ -2021,7 +2080,25 @@ export async function findSessionByBindNonce(
   // Scan every candidate (no early return) so a second match or unreadable candidate is detected and binding fails closed.
   const matches = new Map<string, DiscoveredSession>();
   let unreadableCandidates = 0;
+  let consentSnapshot: DirectoryConsentSnapshot | undefined;
+  let consentSnapshotErrored = false;
   for (const session of candidates) {
+    if (session.agent === "antigravity" && discoverOptions.consentStore) {
+      const checked = checkAntigravityCandidateConsent(
+        discoverOptions.consentStore,
+        consentSnapshot,
+        session.sourceLocation,
+        discoverOptions.antigravityBrainDir,
+      );
+      consentSnapshot = checked.snapshot;
+      if (checked.status === "io_error") {
+        consentSnapshotErrored = true;
+        continue;
+      }
+      if (checked.status !== "valid") {
+        continue;
+      }
+    }
     const outcome = scanFileTailForBindExecution(
       session.sourceLocation,
       session.agent,
@@ -2034,13 +2111,29 @@ export async function findSessionByBindNonce(
       fsOps,
     );
     if (outcome === "match") {
+      if (session.agent === "antigravity" && discoverOptions.consentStore) {
+        const rechecked = checkAntigravityCandidateConsent(
+          discoverOptions.consentStore,
+          consentSnapshot,
+          session.sourceLocation,
+          discoverOptions.antigravityBrainDir,
+        );
+        consentSnapshot = rechecked.snapshot;
+        if (rechecked.status === "io_error") {
+          consentSnapshotErrored = true;
+          continue;
+        }
+        if (rechecked.status !== "valid") {
+          continue;
+        }
+      }
       matches.set(session.sourceLocation, session);
     } else if (outcome === "unreadable") {
       unreadableCandidates += 1;
     }
   }
   if (matches.size > 1) throw new AmbiguousBindNonceError();
-  const discoveryTruncated = truncated || limitTruncated;
+  const discoveryTruncated = truncated || limitTruncated || consentSnapshotErrored;
   if (
     discoveryTruncated ||
     (matches.size === 1 && (omittedCandidates > 0 || unreadableCandidates > 0))

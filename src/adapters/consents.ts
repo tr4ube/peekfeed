@@ -1216,9 +1216,14 @@ export class DirectoryConsentStore {
       throw new Error("Consent homeDir must be a non-empty path");
     }
     this.homeDir = options.homeDir !== undefined ? resolve(options.homeDir) : undefined;
-    const resolvedHome = this.homeDir ?? homedir();
-    const xdg = process.env.XDG_CONFIG_HOME;
-    this.configDir = resolve(options.configDir ?? join(xdg && isAbsolute(xdg) ? xdg : join(resolvedHome, ".config"), "peekfeed"));
+    if (options.configDir !== undefined) {
+      this.configDir = resolve(options.configDir);
+    } else {
+      const xdg = process.env.XDG_CONFIG_HOME;
+      this.configDir = resolve(
+        join(xdg && isAbsolute(xdg) ? xdg : join(this.homeDir ?? homedir(), ".config"), "peekfeed"),
+      );
+    }
     this.filePath = join(this.configDir, "consents.json");
     this.lockPath = join(this.configDir, LOCK_FILENAME);
     this.lockTimeoutMs =
@@ -1231,7 +1236,6 @@ export class DirectoryConsentStore {
     this.lookupGroupMembers = options.lookupGroupMembers ?? lookupPosixGroupMembers;
     this.checkNoExtendedAcl = options.checkNoExtendedAcl ?? checkPosixNoExtendedAcl;
     this.getProcessNamespace = options.getProcessNamespace ?? getCurrentProcessNamespaceIdentity;
-    this.assertSafeConfigLocation();
   }
 
   private assertSafeConfigLocation(): void {

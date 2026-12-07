@@ -6186,4 +6186,253 @@ describe("consents.ts hardening", () => {
       }),
     ).rejects.toThrow(/truncated/i);
   });
+
+  test("revoking Antigravity directory consent during onCandidatesDiscovered blocks waitForBindNonce from reading or matching the revoked transcript", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-bind-ag-revoke");
+    const brainDir = join(root, "ag-brain-revoke");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const nonce = generateBindNonce();
+    const now = Date.now();
+    const transcriptPath = writeJsonl(
+      join(brainDir, "conv-revoke", ".system_generated", "logs", "transcript.jsonl"),
+      now,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-revoke-1",
+            name: "run_command",
+            args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(`echo ${nonce}`) },
+          },
+        ],
+      },
+      {
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-revoke-1",
+        name: "run_command",
+        output: `${nonce}\n`,
+      },
+    );
+
+    const storeA = createConsentStore({ configDir });
+    const storeB = createConsentStore({ configDir });
+    const grant1 = storeA.grant("antigravity", brainDir);
+
+    // Positive control before revocation: waitForBindNonce finds the Antigravity session.
+    const preRevokeMatch = await waitForBindNonce(nonce, {
+      workspaceDir,
+      consentStore: storeA,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+      timeoutMs: 100,
+      pollIntervalMs: 20,
+    });
+    expect(preRevokeMatch?.agent).toBe("antigravity");
+    expect(preRevokeMatch?.sourceLocation).toBe(transcriptPath);
+
+    // Case 1 (grant-driven discovery): revoking consent inside onCandidatesDiscovered must prevent opening/reading/matching.
+    const openedDuringGrantScan: string[] = [];
+    let discoveredCountGrantScan = 0;
+    const afterGrantRevoke = await waitForBindNonce(nonce, {
+      workspaceDir,
+      consentStore: storeA,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+      timeoutMs: 80,
+      pollIntervalMs: 20,
+      onCandidatesDiscovered: (candidates) => {
+        if (candidates.length > 0) {
+          discoveredCountGrantScan += candidates.length;
+          expect(storeB.revoke(grant1.id)?.id).toBe(grant1.id);
+        }
+      },
+      fsOps: {
+        openSync: ((path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+          openedDuringGrantScan.push(String(path));
+          return fs.openSync(path, flags as fs.OpenMode, mode);
+        }) as typeof fs.openSync,
+      },
+    });
+    expect(discoveredCountGrantScan).toBe(1);
+    expect(afterGrantRevoke).toBeUndefined();
+    expect(openedDuringGrantScan).toEqual([]);
+
+    // Case 2 (explicit antigravityBrainDir + consentStore): revoking inside onCandidatesDiscovered also blocks reading/matching.
+    const grant2 = storeA.grant("antigravity", brainDir);
+    const openedDuringExplicitScan: string[] = [];
+    let discoveredCountExplicitScan = 0;
+    const afterExplicitRevoke = await waitForBindNonce(nonce, {
+      workspaceDir,
+      antigravityBrainDir: brainDir,
+      consentStore: storeA,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+      timeoutMs: 80,
+      pollIntervalMs: 20,
+      onCandidatesDiscovered: (candidates) => {
+        if (candidates.length > 0) {
+          discoveredCountExplicitScan += candidates.length;
+          expect(storeB.revoke(grant2.id)?.id).toBe(grant2.id);
+        }
+      },
+      fsOps: {
+        openSync: ((path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+          openedDuringExplicitScan.push(String(path));
+          return fs.openSync(path, flags as fs.OpenMode, mode);
+        }) as typeof fs.openSync,
+      },
+    });
+    expect(discoveredCountExplicitScan).toBe(1);
+    expect(afterExplicitRevoke).toBeUndefined();
+    expect(openedDuringExplicitScan).toEqual([]);
+
+    // Case 3: failing consent snapshot revalidation inside onCandidatesDiscovered fails closed with IncompleteBindScanError without reading.
+    const grant3 = storeA.grant("antigravity", brainDir);
+    const consentsFile = join(configDir, "consents.json");
+    const openedDuringSnapshotFailure: string[] = [];
+    try {
+      await expect(
+        waitForBindNonce(nonce, {
+          workspaceDir,
+          consentStore: storeA,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+          timeoutMs: 80,
+          pollIntervalMs: 20,
+          onCandidatesDiscovered: (candidates) => {
+            expect(candidates).toHaveLength(1);
+            // Break permissions on consents.json so revalidation throws instead of silently reading.
+            chmodSync(consentsFile, 0o644);
+          },
+          fsOps: {
+            openSync: ((path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+              openedDuringSnapshotFailure.push(String(path));
+              return fs.openSync(path, flags as fs.OpenMode, mode);
+            }) as typeof fs.openSync,
+          },
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+      expect(openedDuringSnapshotFailure).toEqual([]);
+    } finally {
+      chmodSync(consentsFile, 0o600);
+    }
+
+    // Case 4: revoking consent mid-read (after open, during readSync) discards the match via post-read revalidation.
+    let revokedMidRead = false;
+    const afterMidReadRevoke = await findSessionByBindNonce(nonce, {
+      workspaceDir,
+      consentStore: storeA,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+      fsOps: {
+        readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+          if (!revokedMidRead) {
+            revokedMidRead = true;
+            expect(storeB.revoke(grant3.id)?.id).toBe(grant3.id);
+          }
+          return fs.readSync(fd, buffer, offset, length, position);
+        }) as typeof fs.readSync,
+      },
+    });
+    expect(revokedMidRead).toBe(true);
+    expect(afterMidReadRevoke).toBeUndefined();
+  });
+
+  test("constructing DirectoryConsentStore or PeekfeedLauncherServer with a temp configDir and omitted homeDir does not probe homedir() agent directories", () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-lazy-consent-ctor");
+    const configDir = join(root, "temp-consents-config", "peekfeed");
+    mkdirSync(workspaceDir, { recursive: true });
+
+    const processHome = homedir();
+    const agentNames = [".claude", ".codex", ".gemini", ".antigravity", ".t3"];
+    const probedPaths: string[] = [];
+
+    const realLstat = fs.lstatSync;
+    const realRealpathNative = fs.realpathSync.native;
+    const realRealpath = fs.realpathSync;
+    const realReadlink = fs.readlinkSync;
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation((path, ...rest) => {
+      probedPaths.push(String(path));
+      return realLstat(path, ...(rest as [fs.StatSyncOptions?]));
+    });
+    const realpathNativeSpy = spyOn(fs.realpathSync, "native").mockImplementation((path, ...rest) => {
+      probedPaths.push(String(path));
+      return realRealpathNative(path, ...(rest as [fs.EncodingOption?]));
+    });
+    const realpathSpy = spyOn(fs, "realpathSync").mockImplementation((path, ...rest) => {
+      probedPaths.push(String(path));
+      return realRealpath(path, ...(rest as [fs.EncodingOption?]));
+    });
+    const readlinkSpy = spyOn(fs, "readlinkSync").mockImplementation((path, ...rest) => {
+      probedPaths.push(String(path));
+      return realReadlink(path, ...(rest as [fs.EncodingOption?]));
+    });
+
+    try {
+      // Constructing DirectoryConsentStore without explicit homeDir must not touch the filesystem at all.
+      const store = new DirectoryConsentStore({ configDir });
+      expect(store).toBeInstanceOf(DirectoryConsentStore);
+      expect(probedPaths).toEqual([]);
+
+      // Constructing PeekfeedLauncherServer with temp consentConfigDir and disabled default discovery
+      // must not probe protected agent directories under homedir().
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir,
+        port: 0,
+        consentConfigDir: configDir,
+        disableControlFile: true,
+        discoverOptions: {
+          workspaceDir,
+          includeDefaultAgentDirs: false,
+        },
+        renderHtml: () => "<html><body>ok</body></html>",
+      });
+      expect(launcher).toBeInstanceOf(PeekfeedLauncherServer);
+    } finally {
+      lstatSpy.mockRestore();
+      realpathNativeSpy.mockRestore();
+      realpathSpy.mockRestore();
+      readlinkSpy.mockRestore();
+    }
+
+    for (const name of agentNames) {
+      expect(probedPaths).not.toContain(join(processHome, name));
+    }
+    expect(probedPaths.filter((p) => agentNames.some((name) => p.includes(`/${name}`)))).toEqual([]);
+
+    // Lazy validation must still reject protected agent directories once an actual store operation runs
+    // (both with explicit homeDir and with inherited process HOME in a child process).
+    const protectedStore = new DirectoryConsentStore({
+      configDir: join(syntheticTestHome, ".claude", "peekfeed"),
+      homeDir: syntheticTestHome,
+    });
+    expect(() => protectedStore.list()).toThrow(/agent config/i);
+
+    const consentsModule = fileURLToPath(new URL("../src/adapters/consents.ts", import.meta.url));
+    const childScript = [
+      `import { DirectoryConsentStore } from ${JSON.stringify(consentsModule)};`,
+      `const store = new DirectoryConsentStore({ configDir: process.env.TEST_CONFIG_DIR });`,
+      `let listErr = null;`,
+      `try { store.list(); } catch (e) { listErr = e instanceof Error ? e.message : String(e); }`,
+      `console.log(JSON.stringify({ constructed: true, listErr }));`,
+    ].join("\n");
+    const childRes = spawnSync(process.execPath, ["-e", childScript], {
+      env: isolatedChildEnv({
+        TEST_CONFIG_DIR: join(syntheticTestHome, ".claude", "peekfeed"),
+      }),
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(childRes.status).toBe(0);
+    const parsedChild = JSON.parse(childRes.stdout.trim()) as { constructed: boolean; listErr: string | null };
+    expect(parsedChild.constructed).toBe(true);
+    expect(parsedChild.listErr).toMatch(/agent config/i);
+  });
 });

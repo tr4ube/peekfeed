@@ -610,7 +610,11 @@ export class PeekfeedLauncherServer {
     this.workspaceDir = resolve(options.workspaceDir);
     this.canonicalWorkspaceDir = canonicalDir(this.workspaceDir);
     this.consentStore =
-      options.consentStore ?? new DirectoryConsentStore({ configDir: options.consentConfigDir });
+      options.consentStore ??
+      new DirectoryConsentStore({
+        configDir: options.consentConfigDir,
+        homeDir: options.discoverOptions?.homeDir,
+      });
     this.controlSecret = randomBytes(32).toString("hex");
     this.pinSecret = randomBytes(32);
     this.bootstrapTtlMs = options.bootstrapTtlMs ?? BOOTSTRAP_TTL_MS;
