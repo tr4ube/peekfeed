@@ -3,7 +3,7 @@ import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent } from "../core/model.ts";
 import { stripSystemReminders } from "./claude.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
-import { JsonlFileTailer } from "./jsonl-tailer.ts";
+import { JsonlFileTailer, SourceLostError } from "./jsonl-tailer.ts";
 
 export interface CodexAdapterOptions {
   /**
@@ -787,6 +787,9 @@ export class CodexCliAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
+    if (this.lastHistoryHandoff?.sourceLocation === session.sourceLocation) {
+      this.lastHistoryHandoff = undefined;
+    }
     const fd = openSync(
       session.sourceLocation,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
@@ -797,7 +800,16 @@ export class CodexCliAdapter implements PublisherAdapter {
     try {
       st = fstatSync(fd);
       if (!st.isFile()) {
-        throw new Error("Codex session source is not a regular file");
+        throw new SourceLostError("Codex session source is not a regular file");
+      }
+      if (session.pinnedDev !== undefined && st.dev !== session.pinnedDev) {
+        throw new SourceLostError("Codex session source device does not match pin");
+      }
+      if (session.pinnedIno !== undefined && st.ino !== session.pinnedIno) {
+        throw new SourceLostError("Codex session source inode does not match pin");
+      }
+      if (st.nlink === 0) {
+        throw new SourceLostError("Codex session source has been unlinked");
       }
       const chunkSize = 65536;
       while (bytesRead < st.size) {

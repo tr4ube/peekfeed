@@ -253,6 +253,19 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
         "*** End Patch",
       ].join("\n");
 
+      const [sessionMetaEv] = feed(
+        new CodexSessionParser(),
+        { type: "session_meta", payload: { cwd: sub } },
+        customApplyPatch(symlinkUpdatePatch),
+      );
+      expect(sessionMetaEv!.context?.repoPath).toBe(sub);
+      expect(sessionMetaEv!.context?.extraPaths).toContain(join(sub, "link.ts"));
+      expect(verifyEventWorkspaceContainment(sessionMetaEv!, ws)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: join(sub, "link.ts"),
+      });
+
       const [updateEv] = feed(
         new CodexSessionParser(),
         { type: "session_meta", payload: { cwd: ws } },
@@ -569,6 +582,65 @@ describe("CodexCliAdapter readHistory() -> watch() parser & byte-offset handoff"
       }
       expect(swapErr).toBeInstanceOf(SourceLostError);
       expect((swapErr as Error).message).toMatch(/inode|device/i);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects readHistory before reading when file is replaced under pinned dev/ino", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-codex-pin-history-"));
+    const rolloutFile = join(tempDir, "rollout-pinned.jsonl");
+    const replacementFile = join(tempDir, "rollout-replacement.jsonl");
+
+    try {
+      const originalLine = JSON.stringify({
+        timestamp: "2026-12-06T03:20:00.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Original pinned history" },
+      });
+      const replacementLine = JSON.stringify({
+        timestamp: "2026-12-06T03:20:01.000Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: "Untrusted replacement history" },
+      });
+      writeFileSync(rolloutFile, `${originalLine}\n`, "utf8");
+
+      const origStat = statSync(rolloutFile);
+      const adapter = new CodexCliAdapter({ pollIntervalMs: 25 });
+      const pinnedDesc = {
+        ...CodexCliAdapter.descriptorForFile(rolloutFile),
+        pinnedDev: origStat.dev,
+        pinnedIno: origStat.ino,
+      };
+
+      const initialHistory = await adapter.readHistory(pinnedDesc);
+      expect(initialHistory).toHaveLength(1);
+      expect(initialHistory[0]).toMatchObject({
+        kind: "message",
+        text: "Original pinned history",
+      });
+
+      // Mismatched pinnedDev fails closed before reading history.
+      await expect(
+        adapter.readHistory({ ...pinnedDesc, pinnedDev: origStat.dev + 1 }),
+      ).rejects.toThrow(SourceLostError);
+
+      // Atomically replace the rollout file with a distinct inode before readHistory().
+      writeFileSync(replacementFile, `${replacementLine}\n`, "utf8");
+      const replacementStat = statSync(replacementFile);
+      expect(
+        replacementStat.dev === origStat.dev && replacementStat.ino === origStat.ino,
+      ).toBe(false);
+      renameSync(replacementFile, rolloutFile);
+
+      let replaceErr: unknown;
+      try {
+        await adapter.readHistory(pinnedDesc);
+      } catch (err) {
+        replaceErr = err;
+      }
+      expect(replaceErr).toBeInstanceOf(SourceLostError);
+      expect((replaceErr as Error).message).toMatch(/inode|device/i);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
