@@ -391,11 +391,13 @@ export class RedactionPipeline {
 
       case "subagent_event": {
         const safeTouchedFiles: string[] = [];
-        for (const filePath of rawEvent.touchedFiles ?? []) {
-          if (this.blocklist.isBlockedPath(filePath)) {
-            acc.add("blocked_path");
-          } else {
-            safeTouchedFiles.push(cleanPath(filePath));
+        if (Array.isArray(rawEvent.touchedFiles)) {
+          for (const filePath of rawEvent.touchedFiles) {
+            if (typeof filePath !== "string" || this.blocklist.isBlockedPath(filePath)) {
+              acc.add("blocked_path");
+            } else {
+              safeTouchedFiles.push(cleanPath(filePath));
+            }
           }
         }
 

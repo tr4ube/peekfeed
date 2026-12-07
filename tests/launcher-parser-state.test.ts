@@ -203,6 +203,18 @@ function createLauncher(overrides: Partial<LauncherServerOptions> = {}): Peekfee
   return launcher;
 }
 
+async function closeLauncher(instance: PeekfeedLauncherServer | undefined): Promise<void> {
+  if (!instance) return;
+  const idx = launchers.indexOf(instance);
+  if (idx !== -1) {
+    launchers.splice(idx, 1);
+  }
+  if (launcher === instance) {
+    launcher = undefined;
+  }
+  await instance.close();
+}
+
 describe("launcher shared history + live parser state", () => {
   test("Claude shareAll=true carries pendingTools, pendingSubagents, and lineSeq into live tailing", async () => {
     const now = Date.now();
@@ -4688,6 +4700,8 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(codexSerialized).not.toContain("SYNTHETIC_PRE_CUTOFF_CODEX_SECRET_CMD");
     expect(codexSerialized).not.toContain("codex-pre-cutoff-secret-file.txt");
 
+    await closeLauncher(launcher);
+
     // 2. Claude end-to-end: test BOTH separate-message completion AND same-message dual tool_result
     // when a live subagent reuses a pre-cutoff tool_use.id.
     const claudePreFileA = join(workspaceDir, "claude-pre-cutoff-secret-a.txt");
@@ -5589,6 +5603,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const serializedA = JSON.stringify(eventsA);
     expect(serializedA).toContain("VERIFIED_PREFIX_A_12345_COMPLETED_SUFFIX_A");
     expect(serializedA).not.toContain("TAMPERED_PREFIX_A_99999");
+    await closeLauncher(launcher);
 
     // Case B: Same-length overwrite AND completing suffix + newline BOTH arrive during the handoff
     // window before JsonlFileTailer opens (so the record completes during the synchronous initial drain).
@@ -8099,52 +8114,57 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
         "utf8",
       );
 
-      const started = await createLauncher().start();
-      const { getHeaders, postHeaders } = await bootstrapLauncher(started);
-      const { sessions } = (await (
-        await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
-      ).json()) as { sessions: Array<{ pin: string; agent: string }> };
-      const genericSess = sessions.find((s) => s.agent === "generic");
-      expect(genericSess).toBeDefined();
+      const currentLauncher = createLauncher();
+      try {
+        const started = await currentLauncher.start();
+        const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+        const { sessions } = (await (
+          await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+        ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+        const genericSess = sessions.find((s) => s.agent === "generic");
+        expect(genericSess).toBeDefined();
 
-      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
-        method: "POST",
-        headers: postHeaders,
-        body: JSON.stringify({
-          clientRequestId: randomUUID(),
-          target: { kind: "discovered", pin: genericSess!.pin },
-          admissionMode: "auto",
-          shareAll: false,
-        }),
-      });
-      expect(startRes.status).toBe(200);
-      const share = (await startRes.json()) as ActiveShareSummary;
-      const guestToken = await knockGuest(share.localUrl);
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: genericSess!.pin },
+            admissionMode: "auto",
+            shareAll: false,
+          }),
+        });
+        expect(startRes.status).toBe(200);
+        const share = (await startRes.json()) as ActiveShareSummary;
+        const guestToken = await knockGuest(share.localUrl);
 
-      // Append a malformed generic event with non-array context.extraPaths
-      appendFileSync(
-        genericPath,
-        JSON.stringify({
-          id: `malformed-${label}`,
-          ts: Date.now() + 100,
-          kind: "message",
-          role: "assistant",
-          text: `SHOULD_NOT_PUBLISH_${label}`,
-          context: { repoPath: workspaceDir, extraPaths },
-        }) + "\n",
-        "utf8",
-      );
+        // Append a malformed generic event with non-array context.extraPaths
+        appendFileSync(
+          genericPath,
+          JSON.stringify({
+            id: `malformed-${label}`,
+            ts: Date.now() + 100,
+            kind: "message",
+            role: "assistant",
+            text: `SHOULD_NOT_PUBLISH_${label}`,
+            context: { repoPath: workspaceDir, extraPaths },
+          }) + "\n",
+          "utf8",
+        );
 
-      let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
-      await waitFor(async () => {
-        const res = await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders });
-        activeState = (await res.json()) as { active: boolean; share?: ActiveShareSummary };
-        return activeState.share?.paused === true;
-      });
+        let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+        await waitFor(async () => {
+          const res = await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders });
+          activeState = (await res.json()) as { active: boolean; share?: ActiveShareSummary };
+          return activeState.share?.paused === true;
+        });
 
-      expect(activeState.share?.pauseReason).toBe("workspace_drift");
-      const events = await fetchGuestEvents(share.localUrl, guestToken);
-      expect(JSON.stringify(events)).not.toContain(`SHOULD_NOT_PUBLISH_${label}`);
+        expect(activeState.share?.pauseReason).toBe("workspace_drift");
+        const events = await fetchGuestEvents(share.localUrl, guestToken);
+        expect(JSON.stringify(events)).not.toContain(`SHOULD_NOT_PUBLISH_${label}`);
+      } finally {
+        await closeLauncher(currentLauncher);
+      }
     }
   });
 
@@ -8826,5 +8846,409 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(liveSideExpanded?.payload.childId).toBe("live:pre-cutoff-child-1");
     expect(liveSideExpanded?.payload.logsHidden).toBe(false);
     expect(liveSideExpanded?.payload.transcript).toBe(liveSidechainTranscriptExpanded);
+  });
+
+  test("Claude delayed pre-cutoff tool/subagent starts written after snapshot (non-empty and empty initial files) never disclose metadata on live completion", async () => {
+    for (const mode of ["non-empty", "empty"] as const) {
+      const now = Date.now();
+      const sessPath = writeJsonl(
+        join(claudeDir, `proj-delayed-${mode}`, `claude-delayed-${mode}.jsonl`),
+        now,
+        {
+          type: "user",
+          uuid: `init-${mode}`,
+          cwd: workspaceDir,
+          timestamp: now - 20_000,
+          message: { role: "user", content: "Initial seed for discovery" },
+        },
+      );
+
+      const currentLauncher = createLauncher();
+      try {
+        const started = await currentLauncher.start();
+        const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+        const { sessions } = (await (
+          await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+        ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+        const claudeSess = sessions.find((s) => s.title.includes(`claude-delayed-${mode}`));
+        expect(claudeSess).toBeDefined();
+
+        if (mode === "empty") {
+          // Preserve dev/ino while making verifiedInfo.size === 0 at start time.
+          truncateSync(sessPath, 0);
+        }
+
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: claudeSess!.pin },
+            admissionMode: "auto",
+            shareAll: false,
+          }),
+        });
+        expect(startRes.status).toBe(200);
+        const share = (await startRes.json()) as ActiveShareSummary;
+        const guestToken = await knockGuest(share.localUrl);
+
+        const secretCmd = `echo SYNTHETIC_DELAYED_CLAUDE_CMD_${mode}`;
+        const secretCustomTool = `mcp_private_delayed_tool_${mode}`;
+        const secretPath = join(workspaceDir, `delayed-pre-cutoff-secret-${mode}.txt`);
+        const secretSubTitle = `SYNTHETIC_DELAYED_CLAUDE_SUBTITLE_${mode}`;
+        const delayedParentUuid = `delayed-claude-parent-uuid-${mode}`;
+        const delayedSubId = `delayed-claude-sub-id-${mode}`;
+        const delayedSideAgent = `delayed-claude-sidechain-agent-${mode}`;
+
+        // Append delayed records whose timestamps are strictly older than sinceTs (now),
+        // followed by live completions whose timestamps are >= sinceTs.
+        appendFileSync(
+          sessPath,
+          [
+            {
+              type: "assistant",
+              uuid: delayedParentUuid,
+              cwd: workspaceDir,
+              timestamp: now - 5_000,
+              message: {
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: `delayed-bash-${mode}`,
+                    name: "Bash",
+                    input: { command: secretCmd },
+                  },
+                  {
+                    type: "tool_use",
+                    id: `delayed-custom-${mode}`,
+                    name: secretCustomTool,
+                    input: { file_path: secretPath },
+                  },
+                  {
+                    type: "tool_use",
+                    id: delayedSubId,
+                    name: "Task",
+                    input: { description: secretSubTitle, prompt: "Synthetic delayed task" },
+                  },
+                ],
+              },
+            },
+            {
+              type: "assistant",
+              uuid: `delayed-side-rec-${mode}`,
+              parentUuid: delayedParentUuid,
+              isSidechain: true,
+              agentId: delayedSideAgent,
+              cwd: workspaceDir,
+              timestamp: now - 4_000,
+              message: { role: "assistant", content: "Delayed pre-cutoff sidechain text" },
+            },
+            {
+              type: "user",
+              uuid: `live-results-${mode}`,
+              cwd: workspaceDir,
+              timestamp: Date.now() + 200,
+              message: {
+                role: "user",
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: `delayed-bash-${mode}`,
+                    content: "ok",
+                  },
+                  {
+                    type: "tool_result",
+                    tool_use_id: `delayed-custom-${mode}`,
+                    content: "ok",
+                  },
+                  {
+                    type: "tool_result",
+                    tool_use_id: delayedSubId,
+                    content: "Delayed subagent finished",
+                  },
+                ],
+              },
+            },
+            {
+              type: "assistant",
+              uuid: `live-side-follow-${mode}`,
+              parentUuid: delayedParentUuid,
+              isSidechain: true,
+              agentId: delayedSideAgent,
+              cwd: workspaceDir,
+              timestamp: Date.now() + 250,
+              message: { role: "assistant", content: "Live sidechain update" },
+            },
+            {
+              type: "assistant",
+              uuid: `live-delayed-sentinel-${mode}`,
+              cwd: workspaceDir,
+              timestamp: Date.now() + 300,
+              message: { role: "assistant", content: `DELAYED_CLAUDE_SENTINEL_${mode}` },
+            },
+          ]
+            .map((r) => JSON.stringify(r) + "\n")
+            .join(""),
+          "utf8",
+        );
+
+        await waitFor(async () => {
+          const evs = await fetchGuestEvents(share.localUrl, guestToken);
+          return evs.some((e) => e.id === `live-delayed-sentinel-${mode}:asst`);
+        });
+
+        const events = await fetchGuestEvents(share.localUrl, guestToken);
+        const status = await fetchGuestStatus(share.localUrl, guestToken);
+        const serialized = JSON.stringify({ events, status });
+
+        expect(serialized).not.toContain(secretCmd);
+        expect(serialized).not.toContain(secretCustomTool);
+        expect(serialized).not.toContain(`delayed-pre-cutoff-secret-${mode}.txt`);
+        expect(serialized).not.toContain(secretSubTitle);
+        expect(serialized).not.toContain(delayedParentUuid);
+        expect(serialized).not.toContain(delayedSubId);
+        expect(serialized).not.toContain(delayedSideAgent);
+
+        const bashDone = events.find((e) => e.id === `live-results-${mode}:res:1`);
+        const customDone = events.find((e) => e.id === `live-results-${mode}:res:2`);
+        const subDone = events.find((e) => e.id === `live-results-${mode}:subdone:3`);
+        expect(bashDone?.kind).toBe("activity");
+        if (bashDone?.kind === "activity") {
+          expect(bashDone.payload.toolName).toBe("Bash");
+          expect(bashDone.payload.summary).toBe("Bash (completed)");
+          expect(bashDone.payload.command).toBeUndefined();
+        }
+        expect(customDone?.kind).toBe("activity");
+        if (customDone?.kind === "activity") {
+          expect(customDone.payload.toolName).toBe("tool");
+          expect(customDone.payload.summary).toBe("tool (completed)");
+          expect(customDone.payload.filePath).toBeUndefined();
+        }
+        expect(subDone?.kind).toBe("subagent_summary");
+        if (subDone?.kind === "subagent_summary") {
+          expect(subDone.payload.title).toBe("Subagent");
+          expect(subDone.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+          expect(subDone.payload.parentEventId).toMatch(/^pre-cutoff-parent-\d+$/);
+        }
+      } finally {
+        await closeLauncher(currentLauncher);
+      }
+    }
+  });
+
+  test("Codex delayed pre-cutoff tool/subagent starts written after snapshot (non-empty and empty initial files) never disclose metadata on live completion", async () => {
+    for (const mode of ["non-empty", "empty"] as const) {
+      const now = Date.now();
+      const codexPath = writeJsonl(
+        join(codexDir, "2026", "12", "07", `rollout-delayed-${mode}.jsonl`),
+        now,
+        {
+          timestamp: new Date(now - 20_000).toISOString(),
+          type: "session_meta",
+          payload: { id: `codex-delayed-${mode}`, cwd: workspaceDir },
+        },
+        {
+          timestamp: new Date(now - 15_000).toISOString(),
+          type: "turn_context",
+          payload: { cwd: workspaceDir },
+        },
+      );
+
+      const currentLauncher = createLauncher();
+      try {
+        const started = await currentLauncher.start();
+        const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+        const { sessions } = (await (
+          await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+        ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+        const codexSess = sessions.find((s) => s.title.includes(`rollout-delayed-${mode}`));
+        expect(codexSess).toBeDefined();
+
+        if (mode === "empty") {
+          // Preserve dev/ino while making verifiedInfo.size === 0 at start time.
+          truncateSync(codexPath, 0);
+        }
+
+        const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({
+            clientRequestId: randomUUID(),
+            target: { kind: "discovered", pin: codexSess!.pin },
+            admissionMode: "auto",
+            shareAll: false,
+          }),
+        });
+        expect(startRes.status).toBe(200);
+        const share = (await startRes.json()) as ActiveShareSummary;
+        const guestToken = await knockGuest(share.localUrl);
+
+        const secretFnCmd = `echo SYNTHETIC_DELAYED_CODEX_FN_CMD_${mode}`;
+        const secretExecCmd = `echo SYNTHETIC_DELAYED_CODEX_EXEC_CMD_${mode}`;
+        const secretSubTitle = `SYNTHETIC_DELAYED_CODEX_SUBTITLE_${mode}`;
+        const delayedSubCallId = `codex-delayed-sub-id-${mode}`;
+
+        // Append delayed records with timestamp < sinceTs, then live completions with timestamp >= sinceTs.
+        appendFileSync(
+          codexPath,
+          [
+            {
+              timestamp: new Date(now - 5_000).toISOString(),
+              type: "response_item",
+              payload: {
+                type: "function_call",
+                call_id: `codex-delayed-fn-${mode}`,
+                name: "exec_command",
+                arguments: JSON.stringify({ cmd: secretFnCmd, workdir: workspaceDir }),
+              },
+            },
+            {
+              timestamp: new Date(now - 4_500).toISOString(),
+              type: "event_msg",
+              payload: {
+                type: "exec_command_begin",
+                call_id: `codex-delayed-exec-${mode}`,
+                command: secretExecCmd,
+                workdir: workspaceDir,
+              },
+            },
+            {
+              timestamp: new Date(now - 4_000).toISOString(),
+              type: "response_item",
+              payload: {
+                type: "function_call",
+                call_id: delayedSubCallId,
+                name: "spawn_agent",
+                arguments: JSON.stringify({ title: secretSubTitle, workdir: workspaceDir }),
+              },
+            },
+            {
+              timestamp: new Date(Date.now() + 150).toISOString(),
+              type: "response_item",
+              payload: {
+                type: "function_call_output",
+                call_id: `codex-delayed-fn-${mode}`,
+                output: "done-fn",
+              },
+            },
+            {
+              timestamp: new Date(Date.now() + 200).toISOString(),
+              type: "event_msg",
+              payload: {
+                type: "exec_command_end",
+                call_id: `codex-delayed-exec-${mode}`,
+                stdout: "done-exec",
+              },
+            },
+            {
+              timestamp: new Date(Date.now() + 250).toISOString(),
+              type: "response_item",
+              payload: {
+                type: "function_call_output",
+                call_id: delayedSubCallId,
+                output: "subagent done",
+              },
+            },
+            {
+              timestamp: new Date(Date.now() + 300).toISOString(),
+              type: "event_msg",
+              payload: {
+                type: "agent_message",
+                message: `DELAYED_CODEX_SENTINEL_${mode}`,
+              },
+            },
+          ]
+            .map((r) => JSON.stringify(r) + "\n")
+            .join(""),
+          "utf8",
+        );
+
+        await waitFor(async () => {
+          const evs = await fetchGuestEvents(share.localUrl, guestToken);
+          return evs.some(
+            (e) => e.kind === "chat" && e.payload.text === `DELAYED_CODEX_SENTINEL_${mode}`,
+          );
+        });
+
+        const events = await fetchGuestEvents(share.localUrl, guestToken);
+        const status = await fetchGuestStatus(share.localUrl, guestToken);
+        const serialized = JSON.stringify({ events, status });
+
+        expect(serialized).not.toContain(secretFnCmd);
+        expect(serialized).not.toContain(secretExecCmd);
+        expect(serialized).not.toContain(secretSubTitle);
+        expect(serialized).not.toContain(delayedSubCallId);
+
+        const activities = events.filter(
+          (e): e is Extract<ProjectedStreamEvent, { kind: "activity" }> => e.kind === "activity",
+        );
+        expect(activities.length).toBe(2);
+        for (const act of activities) {
+          expect(act.payload.toolName).toBe("exec_command");
+          expect(act.payload.summary).toBe("exec_command (completed)");
+          expect(act.payload.command).toBeUndefined();
+        }
+        const subDone = events.find(
+          (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> =>
+            e.kind === "subagent_summary",
+        );
+        expect(subDone).toBeDefined();
+        expect(subDone?.payload.title).toBe("Subagent");
+        expect(subDone?.payload.childId).toMatch(/^pre-cutoff-child-\d+$/);
+      } finally {
+        await closeLauncher(currentLauncher);
+      }
+    }
+  });
+
+  test("evaluateScope and SharedStreamSession reject malformed subagent_event touchedFiles instead of falling back to repoPath or iterating strings", () => {
+    const repoScope = {
+      kind: "project" as const,
+      cutoff: { mode: "all" as const },
+      filter: { repoPath: workspaceDir },
+    };
+    const malformedCases: unknown[] = [
+      "/outside/secret.txt",
+      "abc",
+      [123],
+      [""],
+      [workspaceDir + "/ok.ts", 42],
+      { path: "/outside/secret.txt" },
+      (() => {
+        const sparse: unknown[] = [];
+        sparse[1] = join(workspaceDir, "ok.ts");
+        return sparse;
+      })(),
+    ];
+
+    for (let i = 0; i < malformedCases.length; i += 1) {
+      const event = {
+        id: `malformed-touched-${i}`,
+        ts: Date.now(),
+        kind: "subagent_event",
+        parentEventId: "parent-1",
+        childId: `child-${i}`,
+        title: "Worker",
+        status: "done",
+        summary: "SHOULD_NOT_EMIT",
+        touchedFiles: malformedCases[i],
+        context: { repoPath: workspaceDir },
+      } as unknown as RawAgentEvent;
+
+      expect(evaluateScope(event, repoScope)).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+
+      // Even without a repoPath filter (e.g., direct CLI/session consumer), malformed touchedFiles
+      // must fail closed in blocklist/projection rather than iterating a string char-by-char.
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        scope: { kind: "session", cutoff: { mode: "all" } },
+      });
+      const result = session.ingest(event);
+      expect(result.status).toBe("dropped");
+    }
   });
 });

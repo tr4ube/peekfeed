@@ -202,6 +202,13 @@ export class PathSourceBlocklist {
   }
 
   checkEvent(event: RawAgentEvent): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
+    const rawContext: unknown = event.context;
+    if (
+      rawContext !== undefined &&
+      (rawContext === null || typeof rawContext !== "object" || Array.isArray(rawContext))
+    ) {
+      return { blocked: true, reason: "blocked_path" };
+    }
     if (event.context?.observedPathsOverflowed) {
       return { blocked: true, reason: "blocked_path" };
     }
@@ -213,11 +220,14 @@ export class PathSourceBlocklist {
     }
     const rawExtraPaths: unknown = event.context?.extraPaths;
     if (rawExtraPaths !== undefined) {
-      if (
-        !Array.isArray(rawExtraPaths) ||
-        rawExtraPaths.some((path) => typeof path !== "string" || this.isBlockedPath(path))
-      ) {
+      if (!Array.isArray(rawExtraPaths)) {
         return { blocked: true, reason: "blocked_path" };
+      }
+      for (let i = 0; i < rawExtraPaths.length; i += 1) {
+        const path: unknown = rawExtraPaths[i];
+        if (typeof path !== "string" || path.length === 0 || this.isBlockedPath(path)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
       }
     }
 
@@ -241,6 +251,22 @@ export class PathSourceBlocklist {
       }
       if (event.command && this.containsBlockedPathReference(event.command)) {
         return { blocked: true, reason: "blocked_path" };
+      }
+      return { blocked: false };
+    }
+
+    if (event.kind === "subagent_event") {
+      const rawTouchedFiles: unknown = event.touchedFiles;
+      if (rawTouchedFiles !== undefined) {
+        if (!Array.isArray(rawTouchedFiles)) {
+          return { blocked: true, reason: "blocked_path" };
+        }
+        for (let i = 0; i < rawTouchedFiles.length; i += 1) {
+          const entry: unknown = rawTouchedFiles[i];
+          if (typeof entry !== "string" || entry.length === 0) {
+            return { blocked: true, reason: "blocked_path" };
+          }
+        }
       }
       return { blocked: false };
     }

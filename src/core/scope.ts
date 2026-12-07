@@ -218,21 +218,50 @@ export function isPathWithin(targetPath: string, baseDir: string, relativeTo?: s
   return base.segments.every((segment, idx) => target.segments[idx] === segment);
 }
 
+type ExplicitTargetsResult = { valid: true; targets: string[] } | { valid: false };
+
 /**
  * Paths the event explicitly publishes content for (tool target, changed file, files a
- * subagent touched). When any are present, EVERY one must be inside the scope.
+ * subagent touched). When any are present, EVERY one must be inside the scope; malformed
+ * path fields fail closed instead of falling back to session context paths.
  */
-function collectExplicitTargets(event: RawAgentEvent): string[] {
-  if (event.kind === "tool_call" && event.filePath) {
-    return [event.filePath];
+function collectExplicitTargets(event: RawAgentEvent): ExplicitTargetsResult {
+  if (event.kind === "tool_call") {
+    const rawFilePath: unknown = event.filePath;
+    if (rawFilePath === undefined) {
+      return { valid: true, targets: [] };
+    }
+    if (typeof rawFilePath !== "string" || rawFilePath.length === 0) {
+      return { valid: false };
+    }
+    return { valid: true, targets: [rawFilePath] };
   }
   if (event.kind === "file_change") {
-    return [event.filePath];
+    const rawFilePath: unknown = event.filePath;
+    if (typeof rawFilePath !== "string" || rawFilePath.length === 0) {
+      return { valid: false };
+    }
+    return { valid: true, targets: [rawFilePath] };
   }
-  if (event.kind === "subagent_event" && Array.isArray(event.touchedFiles) && event.touchedFiles.length > 0) {
-    return [...event.touchedFiles];
+  if (event.kind === "subagent_event") {
+    const rawTouchedFiles: unknown = event.touchedFiles;
+    if (rawTouchedFiles === undefined) {
+      return { valid: true, targets: [] };
+    }
+    if (!Array.isArray(rawTouchedFiles)) {
+      return { valid: false };
+    }
+    const targets: string[] = [];
+    for (let i = 0; i < rawTouchedFiles.length; i += 1) {
+      const entry: unknown = rawTouchedFiles[i];
+      if (typeof entry !== "string" || entry.length === 0) {
+        return { valid: false };
+      }
+      targets.push(entry);
+    }
+    return { valid: true, targets };
   }
-  return [];
+  return { valid: true, targets: [] };
 }
 
 /** Session-level context paths, used only for events without explicit file targets. */
@@ -261,7 +290,11 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     }
   }
 
-  // An incomplete observed-path list can never be verified, so it fails closed under ANY scope.
+  // Malformed context or an incomplete observed-path list can never be verified, so fail closed.
+  const rawContext: unknown = event.context;
+  if (rawContext !== undefined && (rawContext === null || typeof rawContext !== "object" || Array.isArray(rawContext))) {
+    return { allowed: false, reason: "repo_mismatch" };
+  }
   if (event.context?.observedPathsOverflowed) {
     return { allowed: false, reason: "repo_mismatch" };
   }
@@ -275,22 +308,42 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     const repoFilter = filter.repoPath;
     // Explicit file targets decide on their own: an in-scope session must never publish an
     // out-of-scope file, so ALL targets must be contained (relative ones are resolved against
-    // the event's own repo root, failing closed without one). Session context paths are only
-    // a fallback for events that name no file.
-    const explicitTargets = collectExplicitTargets(event);
-    const eventRoot = event.context?.repoPath;
+    // the event's own repo root, failing closed without one). Malformed explicit targets fail
+    // closed immediately instead of falling back to session context paths.
+    const explicitResult = collectExplicitTargets(event);
+    if (!explicitResult.valid) {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
+    const rawEventRoot: unknown = event.context?.repoPath;
+    if (rawEventRoot !== undefined && (typeof rawEventRoot !== "string" || rawEventRoot.length === 0)) {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
+    const rawSourcePath: unknown = event.context?.sourcePath;
+    if (rawSourcePath !== undefined && (typeof rawSourcePath !== "string" || rawSourcePath.length === 0)) {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
+    const eventRoot = rawEventRoot;
     // Every additional observed path (extra directories/files from a multi-start call) must be
-    // contained as well, (overflow is rejected above).
+    // contained as well (overflow is rejected above).
     const rawExtraPaths: unknown = event.context?.extraPaths;
-    const extrasContained =
-      rawExtraPaths === undefined
-        ? true
-        : Array.isArray(rawExtraPaths) &&
-          rawExtraPaths.every((p) => typeof p === "string" && isPathWithin(p, repoFilter, eventRoot));
+    let extrasContained = true;
+    if (rawExtraPaths !== undefined) {
+      if (!Array.isArray(rawExtraPaths)) {
+        extrasContained = false;
+      } else {
+        for (let i = 0; i < rawExtraPaths.length; i += 1) {
+          const entry: unknown = rawExtraPaths[i];
+          if (typeof entry !== "string" || entry.length === 0 || !isPathWithin(entry, repoFilter, eventRoot)) {
+            extrasContained = false;
+            break;
+          }
+        }
+      }
+    }
     const matched =
       extrasContained &&
-      (explicitTargets.length > 0
-        ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot))
+      (explicitResult.targets.length > 0
+        ? explicitResult.targets.every((p) => isPathWithin(p, repoFilter, eventRoot))
         : collectContextPaths(event).some((p) => isPathWithin(p, repoFilter)));
     if (!matched) {
       return { allowed: false, reason: "repo_mismatch" };

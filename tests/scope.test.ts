@@ -421,5 +421,99 @@ describe("scope & cutoff evaluation", () => {
       expect(evaluateScope(mk("sub\\..\\..\\outside\\x"), scope).allowed).toBe(false);
       expect(evaluateScope(mk("sub\\inside\\ok.ts"), scope)).toEqual({ allowed: true });
     });
+
+    test("fails closed on malformed touchedFiles, filePath, extraPaths, and context instead of falling back to repoPath", () => {
+      const scope: StreamScope = {
+        kind: "project",
+        cutoff: { mode: "all" },
+        filter: { repoPath: "/repo" },
+      };
+      const deny = { allowed: false, reason: "repo_mismatch" };
+      const inScopeCtx = { repoPath: "/repo" };
+
+      const sparseTouched: unknown[] = [];
+      sparseTouched[1] = "/repo/src/ok.ts";
+
+      const badSubagents = [
+        "/outside/secret.txt",
+        "abc",
+        "",
+        123,
+        null,
+        { path: "/outside/secret.txt" },
+        [123],
+        [""],
+        ["/repo/src/ok.ts", 456],
+        sparseTouched,
+      ].map(
+        (touchedFiles, i) =>
+          ({
+            id: `bad-sub-${i}`,
+            ts: 1,
+            kind: "subagent_event",
+            parentEventId: "p1",
+            childId: `c-${i}`,
+            title: "Worker",
+            status: "done",
+            touchedFiles,
+            context: inScopeCtx,
+          }) as unknown as RawAgentEvent,
+      );
+
+      const badToolCalls = ["", 123, null, {}].map(
+        (filePath, i) =>
+          ({
+            id: `bad-tool-${i}`,
+            ts: 1,
+            kind: "tool_call",
+            toolName: "Read",
+            summary: "Read",
+            filePath,
+            context: inScopeCtx,
+          }) as unknown as RawAgentEvent,
+      );
+
+      const badFileChanges = ["", 123, null, undefined].map(
+        (filePath, i) =>
+          ({
+            id: `bad-fc-${i}`,
+            ts: 1,
+            kind: "file_change",
+            filePath,
+            changeType: "modify",
+            context: inScopeCtx,
+          }) as unknown as RawAgentEvent,
+      );
+
+      const sparseExtra: unknown[] = [];
+      sparseExtra[1] = "/repo/src/ok.ts";
+      const badExtras = ["/outside/secret.txt", "abc", [123], [""], sparseExtra].map(
+        (extraPaths, i) =>
+          ({
+            id: `bad-extra-${i}`,
+            ts: 1,
+            kind: "message",
+            role: "assistant",
+            text: "hi",
+            context: { repoPath: "/repo", extraPaths },
+          }) as unknown as RawAgentEvent,
+      );
+
+      const badContexts = [null, "str", 42, ["/repo"]].map(
+        (context, i) =>
+          ({
+            id: `bad-ctx-${i}`,
+            ts: 1,
+            kind: "message",
+            role: "assistant",
+            text: "hi",
+            context,
+          }) as unknown as RawAgentEvent,
+      );
+
+      for (const ev of [...badSubagents, ...badToolCalls, ...badFileChanges, ...badExtras, ...badContexts]) {
+        expect(evaluateScope(ev, scope)).toEqual(deny);
+      }
+    });
   });
 });

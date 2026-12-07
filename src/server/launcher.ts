@@ -42,7 +42,7 @@ import type {
   RawToolCallEvent,
   StreamFreshness,
 } from "../core/model.ts";
-import { SharedStreamSession } from "../core/stream.ts";
+import { isValidTimestampMs, SharedStreamSession } from "../core/stream.ts";
 import { PathSourceBlocklist } from "../security/blocklist.ts";
 import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
@@ -446,6 +446,27 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
     if (typeof value === "string" && value.trim() !== "") return value;
   }
   return undefined;
+}
+
+function isRawRecordTimestampExcluded(rawLine: string, sinceTs: number): boolean {
+  let record: Record<string, unknown> | undefined;
+  try {
+    record = asRecord(JSON.parse(rawLine));
+  } catch {
+    return false;
+  }
+  if (!record || record.timestamp === undefined) return false;
+  let ts: number;
+  if (typeof record.timestamp === "number" && Number.isFinite(record.timestamp)) {
+    ts = record.timestamp;
+  } else if (typeof record.timestamp === "string") {
+    const parsed = Date.parse(record.timestamp);
+    if (!Number.isFinite(parsed)) return false;
+    ts = parsed;
+  } else {
+    return false;
+  }
+  return !isValidTimestampMs(ts) || ts < sinceTs;
 }
 
 function parseClaudeBlockSuffix(id: string, marker: string): number | undefined {
@@ -2090,6 +2111,7 @@ export class PeekfeedLauncherServer {
         let initialPendingBytes: Buffer | undefined;
         let crossingCutoffOffset: number | undefined;
         const recordParser = createRecordParser(discovered.agent);
+        const cutoffSinceTs = shareAll ? undefined : now;
         let preCutoffTracker: PreCutoffPendingTracker | undefined;
         try {
           if (shareAll && boundPreview) {
@@ -2134,11 +2156,7 @@ export class PeekfeedLauncherServer {
               // Continue scanning all remaining records in the bounded history buffer
               // so a drift record after maxEventCount can NEVER be skipped into live tailing (H3).
             }
-          } else if (verifiedInfo.size > 0) {
-            // Stream complete records through the verified snapshot cutoff to prime parser state
-            // (session_meta, turn_context, pending calls/subagents, seq counters) without buffering
-            // the full file in memory. Reject cleanly before commit if priming exceeds size limits
-            // or fails to reach the verified cutoff so any existing healthy share stays live.
+          } else {
             if (verifiedInfo.size > this.maxPrimeBytes) {
               throw new HttpError(
                 413,
@@ -2146,44 +2164,53 @@ export class PeekfeedLauncherServer {
                 "transcript_too_large",
               );
             }
+            // Always initialize preCutoffTracker in `from_now` mode (even when verifiedInfo.size === 0)
+            // so delayed/buffered records with `ts < sinceTs` written after snapshot startup are
+            // tracked and cannot disclose pre-cutoff tool/subagent metadata on later completions.
             preCutoffTracker = new PreCutoffPendingTracker(discovered.agent);
             prepared.preCutoffTracker = preCutoffTracker;
-            let primed: StreamJsonlResult;
-            try {
-              primed = streamCompleteJsonlLinesFromFd(
-                openFd,
-                (trimmed) => {
-                  const primedEvents = recordParser(trimmed);
-                  preCutoffTracker!.observePreCutoffRecord(trimmed, primedEvents);
-                },
-                {
-                  maxBytes: verifiedInfo.size,
-                  chunkSize: 64 * 1024,
-                  maxLineBytes: this.maxPrimeLineBytes,
-                  parseCompleteFinalLine: false,
-                  readChunk: this.options.primeReadChunk,
-                },
-              );
-            } catch (err) {
-              if (err instanceof HttpError) {
-                throw err;
-              }
-              if (err instanceof JsonlLineTooLongError) {
-                throw new HttpError(
-                  413,
-                  "Transcript line exceeds live priming size limit",
-                  "transcript_too_large",
+            if (verifiedInfo.size > 0) {
+              // Stream complete records through the verified snapshot cutoff to prime parser state
+              // (session_meta, turn_context, pending calls/subagents, seq counters) without buffering
+              // the full file in memory. Reject cleanly before commit if priming exceeds size limits
+              // or fails to reach the verified cutoff so any existing healthy share stays live.
+              let primed: StreamJsonlResult;
+              try {
+                primed = streamCompleteJsonlLinesFromFd(
+                  openFd,
+                  (trimmed) => {
+                    const primedEvents = recordParser(trimmed);
+                    preCutoffTracker!.observePreCutoffRecord(trimmed, primedEvents);
+                  },
+                  {
+                    maxBytes: verifiedInfo.size,
+                    chunkSize: 64 * 1024,
+                    maxLineBytes: this.maxPrimeLineBytes,
+                    parseCompleteFinalLine: false,
+                    readChunk: this.options.primeReadChunk,
+                  },
                 );
+              } catch (err) {
+                if (err instanceof HttpError) {
+                  throw err;
+                }
+                if (err instanceof JsonlLineTooLongError) {
+                  throw new HttpError(
+                    413,
+                    "Transcript line exceeds live priming size limit",
+                    "transcript_too_large",
+                  );
+                }
+                throw new HttpError(409, "stale_selection", "source_unreadable");
               }
-              throw new HttpError(409, "stale_selection", "source_unreadable");
-            }
-            if (primed.eofEarly) {
-              throw new HttpError(409, "stale_selection", "source_shrunk");
-            }
-            initialOffset = primed.consumedOffset;
-            minObservedSize = Math.max(verifiedInfo.size, primed.bytesRead);
-            if (primed.consumedOffset < verifiedInfo.size) {
-              crossingCutoffOffset = verifiedInfo.size;
+              if (primed.eofEarly) {
+                throw new HttpError(409, "stale_selection", "source_shrunk");
+              }
+              initialOffset = primed.consumedOffset;
+              minObservedSize = Math.max(verifiedInfo.size, primed.bytesRead);
+              if (primed.consumedOffset < verifiedInfo.size) {
+                crossingCutoffOffset = verifiedInfo.size;
+              }
             }
           }
         } finally {
@@ -2244,7 +2271,17 @@ export class PeekfeedLauncherServer {
                 preCutoffTracker?.observePreCutoffRecord(line, recordEvents);
                 return;
               }
-              if (recordEvents.length === 0) return;
+              if (recordEvents.length === 0) {
+                if (
+                  preCutoffTracker &&
+                  cutoffSinceTs !== undefined &&
+                  discovered.agent === "claude" &&
+                  isRawRecordTimestampExcluded(line, cutoffSinceTs)
+                ) {
+                  preCutoffTracker.observePreCutoffRecord(line, recordEvents);
+                }
+                return;
+              }
               // Validate ALL events from the complete record BEFORE emitting its first event (H3).
               const batchCheck = checkRecordBatchContainment(recordEvents, redactionWorkspace);
               if (!batchCheck.allowed) {
@@ -2253,9 +2290,28 @@ export class PeekfeedLauncherServer {
                 activeTailer.stop();
                 return;
               }
+              let liveEvents: readonly RawAgentEvent[] = recordEvents;
+              if (preCutoffTracker && cutoffSinceTs !== undefined) {
+                const excludedEvents: RawAgentEvent[] = [];
+                const includedEvents: RawAgentEvent[] = [];
+                for (const ev of recordEvents) {
+                  if (!isValidTimestampMs(ev.ts) || ev.ts < cutoffSinceTs) {
+                    excludedEvents.push(ev);
+                  } else {
+                    includedEvents.push(ev);
+                  }
+                }
+                if (excludedEvents.length > 0) {
+                  preCutoffTracker.observePreCutoffRecord(line, excludedEvents);
+                }
+                if (includedEvents.length === 0) {
+                  return;
+                }
+                liveEvents = includedEvents;
+              }
               const eventsToIngest = preCutoffTracker
-                ? preCutoffTracker.sanitizeLiveEvents(line, recordEvents)
-                : recordEvents;
+                ? preCutoffTracker.sanitizeLiveEvents(line, liveEvents)
+                : liveEvents;
               for (const ev of eventsToIngest) {
                 if (prepared.paused) break;
                 session.ingest(ev);
