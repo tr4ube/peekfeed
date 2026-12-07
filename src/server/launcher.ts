@@ -121,6 +121,8 @@ export interface LauncherServerOptions {
   maxPrimeLineBytes?: number;
   /** Optional custom fd chunk reader for from_now priming (defaults to `fs.readSync`). */
   primeReadChunk?: StreamJsonlOptions["readChunk"];
+  /** Optional custom fd chunk reader for shareAll preview-verified reads (defaults to `fs.readSync`). */
+  previewReadChunk?: StreamJsonlOptions["readChunk"];
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -445,6 +447,21 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function parseClaudeBlockSuffix(id: string, marker: string): number | undefined {
+  const idx = id.lastIndexOf(marker);
+  if (idx === -1) return undefined;
+  const start = idx + marker.length;
+  if (start >= id.length) return undefined;
+  let value = 0;
+  for (let i = start; i < id.length; i += 1) {
+    const code = id.charCodeAt(i);
+    if (code < 48 || code > 57) return undefined;
+    value = value * 10 + (code - 48);
+    if (!Number.isSafeInteger(value)) return undefined;
+  }
+  return value;
+}
+
 function indexClaudeResultBlocks(events: readonly RawAgentEvent[]): {
   subdoneBlocks: Set<number>;
   toolResBlocks: Set<number>;
@@ -453,11 +470,11 @@ function indexClaudeResultBlocks(events: readonly RawAgentEvent[]): {
   const toolResBlocks = new Set<number>();
   for (const ev of events) {
     if (ev.kind === "subagent_event") {
-      const match = /:subdone:(\d+)$/.exec(ev.id);
-      if (match) subdoneBlocks.add(Number.parseInt(match[1]!, 10));
+      const blockIdx = parseClaudeBlockSuffix(ev.id, ":subdone:");
+      if (blockIdx !== undefined) subdoneBlocks.add(blockIdx);
     } else if (ev.kind === "tool_call") {
-      const match = /:res:(\d+)$/.exec(ev.id);
-      if (match) toolResBlocks.add(Number.parseInt(match[1]!, 10));
+      const blockIdx = parseClaudeBlockSuffix(ev.id, ":res:");
+      if (blockIdx !== undefined) toolResBlocks.add(blockIdx);
     }
   }
   return { subdoneBlocks, toolResBlocks };
@@ -560,9 +577,8 @@ class PreCutoffPendingTracker {
     if (record.type === "assistant") {
       for (const ev of events) {
         if (ev.kind === "tool_call") {
-          const match = /:tool:(\d+)$/.exec(ev.id);
-          if (!match) continue;
-          const blockIdx = Number.parseInt(match[1]!, 10);
+          const blockIdx = parseClaudeBlockSuffix(ev.id, ":tool:");
+          if (blockIdx === undefined) continue;
           const rec = asRecord(message.content[blockIdx - 1]);
           const toolUseId = pickNonEmptyString(rec?.id);
           if (toolUseId !== undefined) {
@@ -571,9 +587,8 @@ class PreCutoffPendingTracker {
             this.hasMalformedPreCutoffClaudeId = true;
           }
         } else if (ev.kind === "subagent_event" && ev.status === "running" && !ev.id.endsWith(":sidechain")) {
-          const match = /:substart:(\d+)$/.exec(ev.id);
-          if (!match) continue;
-          const blockIdx = Number.parseInt(match[1]!, 10);
+          const blockIdx = parseClaudeBlockSuffix(ev.id, ":substart:");
+          if (blockIdx === undefined) continue;
           const rec = asRecord(message.content[blockIdx - 1]);
           const toolUseId = pickNonEmptyString(rec?.id);
           if (toolUseId !== undefined) {
@@ -755,70 +770,88 @@ class PreCutoffPendingTracker {
       return [...events];
     }
 
-    if (this.agent === "claude" && record.type === "user" && !record.isSidechain) {
+    if (this.agent === "claude" && !record.isSidechain) {
       const message = asRecord(record.message);
       if (!Array.isArray(message?.content)) return [...events];
-      const { subdoneBlocks, toolResBlocks } = indexClaudeResultBlocks(events);
-      const toolSuffixes = new Map<string, "completed" | "error">();
-      const subagentSuffixes = new Set<string>();
-      let blockIdx = 0;
-      for (const block of message.content) {
-        blockIdx += 1;
-        const rec = asRecord(block);
-        if (rec?.type === "tool_result") {
-          const toolUseId = pickNonEmptyString(rec.tool_use_id);
-          if (toolUseId === undefined) {
-            // Defense in depth: never expose unvalidated command/path/title metadata for
-            // malformed non-string or empty tool_use_id completions.
-            subagentSuffixes.add(`:subdone:${blockIdx}`);
-            toolSuffixes.set(`:res:${blockIdx}`, rec.is_error ? "error" : "completed");
-          } else if (subdoneBlocks.has(blockIdx)) {
-            if (this.pendingSubagentIds.has(toolUseId)) {
-              this.pendingSubagentIds.delete(toolUseId);
-              subagentSuffixes.add(`:subdone:${blockIdx}`);
-            }
-          } else if (toolResBlocks.has(blockIdx)) {
-            if (this.pendingToolIds.has(toolUseId)) {
+
+      if (record.type === "assistant") {
+        // When a live Claude start reuses an ID of the same kind, ClaudeSessionParser overwrites
+        // that kind's pending entry; clear ONLY the matching tracker set so the live completion
+        // keeps its legitimate metadata while any cross-kind pre-cutoff entry stays protected.
+        for (const ev of events) {
+          if (ev.kind === "tool_call") {
+            const blockIdx = parseClaudeBlockSuffix(ev.id, ":tool:");
+            if (blockIdx === undefined) continue;
+            const rec = asRecord(message.content[blockIdx - 1]);
+            const toolUseId = pickNonEmptyString(rec?.id);
+            if (toolUseId !== undefined) {
               this.pendingToolIds.delete(toolUseId);
-              toolSuffixes.set(`:res:${blockIdx}`, rec.is_error ? "error" : "completed");
+            }
+          } else if (ev.kind === "subagent_event" && ev.status === "running" && !ev.id.endsWith(":sidechain")) {
+            const blockIdx = parseClaudeBlockSuffix(ev.id, ":substart:");
+            if (blockIdx === undefined) continue;
+            const rec = asRecord(message.content[blockIdx - 1]);
+            const toolUseId = pickNonEmptyString(rec?.id);
+            if (toolUseId !== undefined) {
+              this.pendingSubagentIds.delete(toolUseId);
             }
           }
         }
-      }
-      if (toolSuffixes.size === 0 && subagentSuffixes.size === 0) {
         return [...events];
       }
-      const out: RawAgentEvent[] = [];
-      for (const ev of events) {
-        if (ev.kind === "tool_call") {
-          let matchedStatus: "completed" | "error" | undefined;
-          for (const [suffix, status] of toolSuffixes) {
-            if (ev.id.endsWith(suffix)) {
-              matchedStatus = status;
-              break;
+
+      if (record.type === "user") {
+        const { subdoneBlocks, toolResBlocks } = indexClaudeResultBlocks(events);
+        const toolBlocks = new Map<number, "completed" | "error">();
+        const subagentBlocks = new Set<number>();
+        let blockIdx = 0;
+        for (const block of message.content) {
+          blockIdx += 1;
+          const rec = asRecord(block);
+          if (rec?.type === "tool_result") {
+            const toolUseId = pickNonEmptyString(rec.tool_use_id);
+            if (toolUseId === undefined) {
+              // Defense in depth: never expose unvalidated command/path/title metadata for
+              // malformed non-string or empty tool_use_id completions.
+              subagentBlocks.add(blockIdx);
+              toolBlocks.set(blockIdx, rec.is_error ? "error" : "completed");
+            } else if (subdoneBlocks.has(blockIdx)) {
+              if (this.pendingSubagentIds.has(toolUseId)) {
+                this.pendingSubagentIds.delete(toolUseId);
+                subagentBlocks.add(blockIdx);
+              }
+            } else if (toolResBlocks.has(blockIdx)) {
+              if (this.pendingToolIds.has(toolUseId)) {
+                this.pendingToolIds.delete(toolUseId);
+                toolBlocks.set(blockIdx, rec.is_error ? "error" : "completed");
+              }
             }
-          }
-          if (matchedStatus) {
-            const clean = this.sanitizePreCutoffToolEvent(ev, matchedStatus);
-            if (clean) out.push(clean);
-            continue;
-          }
-        } else if (ev.kind === "subagent_event") {
-          let matched = false;
-          for (const suffix of subagentSuffixes) {
-            if (ev.id.endsWith(suffix)) {
-              matched = true;
-              break;
-            }
-          }
-          if (matched) {
-            out.push(this.sanitizePreCutoffSubagentEvent(ev));
-            continue;
           }
         }
-        out.push(ev);
+        if (toolBlocks.size === 0 && subagentBlocks.size === 0) {
+          return [...events];
+        }
+        const out: RawAgentEvent[] = [];
+        for (const ev of events) {
+          if (ev.kind === "tool_call") {
+            const resIdx = parseClaudeBlockSuffix(ev.id, ":res:");
+            const matchedStatus = resIdx !== undefined ? toolBlocks.get(resIdx) : undefined;
+            if (matchedStatus) {
+              const clean = this.sanitizePreCutoffToolEvent(ev, matchedStatus);
+              if (clean) out.push(clean);
+              continue;
+            }
+          } else if (ev.kind === "subagent_event") {
+            const subIdx = parseClaudeBlockSuffix(ev.id, ":subdone:");
+            if (subIdx !== undefined && subagentBlocks.has(subIdx)) {
+              out.push(this.sanitizePreCutoffSubagentEvent(ev));
+              continue;
+            }
+          }
+          out.push(ev);
+        }
+        return out;
       }
-      return out;
     }
 
     return [...events];
@@ -862,6 +895,7 @@ function checkRecordBatchContainment(
 function readBoundedFromOpenFd(
   fd: number,
   maxBytes: number,
+  readChunk: StreamJsonlOptions["readChunk"] = readSync,
 ): { buffer: Buffer; bytesRead: number; sha256: string } {
   if (maxBytes <= 0) {
     return {
@@ -876,7 +910,7 @@ function readBoundedFromOpenFd(
   while (total < maxBytes) {
     const toRead = Math.min(chunkSize, maxBytes - total);
     const buf = Buffer.alloc(toRead);
-    const n = readSync(fd, buf, 0, toRead, total);
+    const n = readChunk(fd, buf, 0, toRead, total);
     if (n <= 0) break;
     chunks.push(n === toRead ? buf : buf.subarray(0, n));
     total += n;
@@ -1704,6 +1738,7 @@ export class PeekfeedLauncherServer {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
         let minObservedSize = verifiedInfo.size;
+        let initialPendingBytes: Buffer | undefined;
         let crossingCutoffOffset: number | undefined;
         const recordParser = createRecordParser(discovered.agent);
         let preCutoffTracker: PreCutoffPendingTracker | undefined;
@@ -1712,17 +1747,24 @@ export class PeekfeedLauncherServer {
             if (verifiedInfo.size < boundPreview.maxByteOffset) {
               throw new HttpError(409, "stale_selection", "source_shrunk");
             }
-            const { buffer, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
+            const { buffer, bytesRead, sha256 } = readBoundedFromOpenFd(
+              openFd,
+              boundPreview.maxByteOffset,
+              this.options.previewReadChunk,
+            );
             // Bind to previewed CONTENT, not just offset/inode: same-length in-place rewrites must fail
             // BEFORE any event is ingested.
             if (bytesRead !== boundPreview.maxByteOffset || !sha256HexEqual(sha256, boundPreview.contentSha256)) {
               throw new HttpError(409, "preview_mismatch", "preview_mismatch");
             }
             const { lines: historyLines, consumedOffset } = extractCompleteJsonlLinesFromBuffer(buffer);
-            // Start live tailing at the last complete-record boundary (NOT raw bytesRead past a
-            // partial trailing line) so a record split at the preview boundary is reassembled,
-            // parsed once, and containment-checked when completed.
-            initialOffset = consumedOffset;
+            // Seed the tailer with the exact already-verified trailing partial bytes and advance
+            // initialOffset to `boundPreview.maxByteOffset` so the tailer never re-reads those
+            // verified prefix bytes from disk (preventing same-length in-place rewrites during handoff).
+            initialOffset = boundPreview.maxByteOffset;
+            if (consumedOffset < buffer.length) {
+              initialPendingBytes = Buffer.from(buffer.subarray(consumedOffset));
+            }
             minObservedSize = Math.max(verifiedInfo.size, bytesRead);
             let ingested = 0;
             for (const trimmed of historyLines) {
@@ -1809,6 +1851,7 @@ export class PeekfeedLauncherServer {
               pinnedIno: verifiedInfo.ino,
               startOffset: initialOffset,
               minObservedSize,
+              initialPendingBytes,
             });
           } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;

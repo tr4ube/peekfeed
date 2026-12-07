@@ -196,6 +196,13 @@ export interface JsonlTailerOptions {
    * a partial trailing record). Used monotonically alongside `offset` for shrink detection.
    */
   minObservedSize?: number;
+  /**
+   * Already-verified trailing partial-line bytes ending at `startOffset`.
+   * Seeded directly into the pending line buffer so live tailing continues reading from
+   * `startOffset` without re-reading those verified prefix bytes from disk.
+   * Must not contain `0x0a` (newline).
+   */
+  initialPendingBytes?: Buffer;
   /** Stop with SourceLostError if file shrinks below current offset (default: true). */
   failOnShrink?: boolean;
   /** Optional custom `fstatSync` hook (defaults to `fs.fstatSync`). */
@@ -252,7 +259,15 @@ export class JsonlFileTailer {
       options.startOffset !== undefined && Number.isFinite(options.startOffset)
         ? Math.max(0, options.startOffset)
         : 0;
-    this.minObservedSize = Math.max(initialMinObserved, initialStart);
+    if (options.initialPendingBytes && options.initialPendingBytes.length > 0) {
+      if (options.initialPendingBytes.includes(0x0a)) {
+        throw new RangeError("initialPendingBytes must not contain newline bytes");
+      }
+      const seed = Buffer.from(options.initialPendingBytes);
+      this.pendingChunks.push(seed);
+      this.pendingBytes = seed.length;
+    }
+    this.minObservedSize = Math.max(initialMinObserved, initialStart, this.pendingBytes);
     this.failOnShrink = options.failOnShrink ?? true;
     this.pinnedDev = options.pinnedDev;
     this.pinnedIno = options.pinnedIno;
@@ -264,13 +279,10 @@ export class JsonlFileTailer {
     try {
       this.openPinnedFd();
     } catch (err) {
-      if (this.strictPin) {
+      if (this.strictPin || (err as NodeJS.ErrnoException)?.code !== "ENOENT") {
         throw err;
       }
-      // Allow deferred open when tailing a not-yet-created file without an explicit pin.
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        // Leave fd undefined so start() reports on first drain.
-      }
+      // Allow deferred open ONLY for ENOENT when tailing a not-yet-created file without an explicit pin.
     }
   }
 
@@ -345,7 +357,8 @@ export class JsonlFileTailer {
         this.offset = this.startFrom === "start" ? 0 : fdStat.size;
       }
       this.minObservedSize = Math.max(this.minObservedSize, this.offset, fdStat.size, pathStat.size);
-      this.pendingLineStartOffset = undefined;
+      this.pendingLineStartOffset =
+        this.pendingBytes > 0 ? Math.max(0, this.offset - this.pendingBytes) : undefined;
     } catch (err) {
       try {
         closeSync(fd);

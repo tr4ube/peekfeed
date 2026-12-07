@@ -19,6 +19,7 @@ import {
   unlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
@@ -5232,6 +5233,64 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     const genericDesc = GenericJsonlAdapter.descriptorForFile(genericShrinkPath);
     await expect(genericAdapter.readHistory(genericDesc)).rejects.toThrow(SourceLostError);
     expect(genericShrankDuringOpen).toBe(true);
+
+    // 4. Unpinned JsonlFileTailer (NO pinnedDev or pinnedIno): shrink during open (between lstat
+    // and fstat), shrink below startOffset/minObservedSize, and symlink/ELOOP MUST propagate
+    // SourceLostError from the constructor rather than silently swallowing and retrying on start().
+    const unpinnedShrinkPath = join(root, "unpinned-open-shrink.jsonl");
+    const unpinnedBaseline =
+      JSON.stringify({ id: "u-1", text: "first unpinned line before open-time truncation" }) +
+      "\n" +
+      JSON.stringify({ id: "u-2", text: "second unpinned line truncated between lstat and fstat" }) +
+      "\n";
+    writeFileSync(unpinnedShrinkPath, unpinnedBaseline, "utf8");
+    const unpinnedSize = lstatSync(unpinnedShrinkPath).size;
+    let unpinnedShrankBetweenStats = false;
+
+    expect(
+      () =>
+        new JsonlFileTailer(unpinnedShrinkPath, {
+          startFrom: "end",
+          fstatSync: (fd) => {
+            if (!unpinnedShrankBetweenStats) {
+              unpinnedShrankBetweenStats = true;
+              truncateSync(unpinnedShrinkPath, Math.floor(unpinnedSize / 2));
+            }
+            return fstatSync(fd);
+          },
+        }),
+    ).toThrow(SourceLostError);
+    expect(unpinnedShrankBetweenStats).toBe(true);
+
+    // Unpinned JsonlFileTailer with explicit startOffset/minObservedSize greater than current size
+    expect(
+      () =>
+        new JsonlFileTailer(unpinnedShrinkPath, {
+          startOffset: unpinnedSize,
+          minObservedSize: unpinnedSize,
+        }),
+    ).toThrow(SourceLostError);
+
+    // Unpinned JsonlFileTailer encountering symlink swap (ELOOP) between lstat and openSync
+    const unpinnedSwapTarget = join(root, "unpinned-swap-target.jsonl");
+    const unpinnedSwapPath = join(root, "unpinned-swap-source.jsonl");
+    writeFileSync(unpinnedSwapTarget, '{"target":1}\n', "utf8");
+    writeFileSync(unpinnedSwapPath, '{"orig":1}\n', "utf8");
+    expect(
+      () =>
+        new JsonlFileTailer(unpinnedSwapPath, {
+          startFrom: "start",
+          lstatSync: (p) => {
+            const st = lstatSync(p);
+            unlinkSync(p);
+            symlinkSync(unpinnedSwapTarget, p);
+            return st;
+          },
+        }),
+    ).toThrow(SourceLostError);
+
+    // Unpinned JsonlFileTailer pointed directly at an existing symlink
+    expect(() => new JsonlFileTailer(unpinnedSwapPath, { startFrom: "start" })).toThrow(SourceLostError);
   });
 
   test("Finding 4: source disappearance during pinned tailer construction maps ENOENT/ENOTDIR/ELOOP to SourceLostError and returns HTTP 409 source_lost without disturbing active share", async () => {
@@ -5420,5 +5479,631 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(
       eventsA.some((e) => e.kind === "chat" && e.payload.text === "Share A still live after replacement ENOENT 409"),
     ).toBe(true);
+  });
+
+  test("Re-review Finding 1: shareAll seeds verified trailing partial bytes into tailer so same-length in-place rewrite during handoff cannot alter the completed record", async () => {
+    const now = Date.now();
+
+    // Case A: Same-length in-place overwrite of trailing partial prefix right after preview hash
+    // verification (before tailer open/drain), with newline suffix arriving after start() returns.
+    const transcriptA = join(claudeDir, "proj-handoff-rewrite-a", "claude-handoff-rewrite-a.jsonl");
+    mkdirSync(dirname(transcriptA), { recursive: true });
+    const completeLineA =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "handoff-a-1",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "Complete verified history line A" },
+      }) + "\n";
+    const verifiedPrefixA =
+      '{"type":"assistant","uuid":"handoff-a-2","cwd":' +
+      JSON.stringify(workspaceDir) +
+      ',"timestamp":' +
+      String(now + 200) +
+      ',"message":{"role":"assistant","content":"VERIFIED_PREFIX_A_12345';
+    const tamperedPrefixA =
+      '{"type":"assistant","uuid":"handoff-a-2","cwd":' +
+      JSON.stringify(workspaceDir) +
+      ',"timestamp":' +
+      String(now + 200) +
+      ',"message":{"role":"assistant","content":"TAMPERED_PREFIX_A_99999';
+    expect(Buffer.byteLength(tamperedPrefixA, "utf8")).toBe(Buffer.byteLength(verifiedPrefixA, "utf8"));
+    const suffixA = '_COMPLETED_SUFFIX_A"}}\n';
+
+    const completeLenA = Buffer.byteLength(completeLineA, "utf8");
+    const previewBytesA = Buffer.byteLength(completeLineA + verifiedPrefixA, "utf8");
+    writeFileSync(transcriptA, completeLineA + verifiedPrefixA, "utf8");
+    utimesSync(transcriptA, now / 1000, now / 1000);
+
+    let rewroteA = false;
+    const startedA = await createLauncher({
+      previewReadChunk: (fd, buffer, offset, length, position) => {
+        const n = readSync(fd, buffer, offset, length, position);
+        if (!rewroteA && position + n >= previewBytesA) {
+          rewroteA = true;
+          const rwFd = openSync(transcriptA, "r+");
+          try {
+            const tamperedBuf = Buffer.from(tamperedPrefixA, "utf8");
+            writeSync(rwFd, tamperedBuf, 0, tamperedBuf.length, completeLenA);
+          } finally {
+            closeSync(rwFd);
+          }
+        }
+        return n;
+      },
+    }).start();
+
+    const { getHeaders: getA, postHeaders: postA } = await bootstrapLauncher(startedA);
+    const { sessions: sessionsA } = (await (
+      await fetch(`${startedA.localUrl}/api/launcher/sessions`, { headers: getA })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessA = sessionsA.find((s) => s.title.includes("claude-handoff-rewrite-a"));
+    expect(sessA).toBeDefined();
+
+    const previewResA = await fetch(`${startedA.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postA,
+      body: JSON.stringify({ pin: sessA!.pin, disclosure: "activity_plus_chat" }),
+    });
+    expect(previewResA.status).toBe(200);
+    const { previewId: previewIdA } = (await previewResA.json()) as { previewId: string };
+
+    const startResA = await fetch(`${startedA.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postA,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessA!.pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: previewIdA,
+      }),
+    });
+    expect(rewroteA).toBe(true);
+    expect(startResA.status).toBe(200);
+    const shareA = (await startResA.json()) as ActiveShareSummary;
+    const guestA = await knockGuest(shareA.localUrl);
+
+    // Append completing suffix + newline AFTER the disk prefix was overwritten in-place
+    appendFileSync(transcriptA, suffixA, "utf8");
+
+    let eventsA: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      eventsA = await fetchGuestEvents(shareA.localUrl, guestA);
+      return eventsA.some(
+        (e) => e.kind === "chat" && e.payload.text === "VERIFIED_PREFIX_A_12345_COMPLETED_SUFFIX_A",
+      );
+    });
+    const serializedA = JSON.stringify(eventsA);
+    expect(serializedA).toContain("VERIFIED_PREFIX_A_12345_COMPLETED_SUFFIX_A");
+    expect(serializedA).not.toContain("TAMPERED_PREFIX_A_99999");
+
+    // Case B: Same-length overwrite AND completing suffix + newline BOTH arrive during the handoff
+    // window before JsonlFileTailer opens (so the record completes during the synchronous initial drain).
+    const transcriptB = join(claudeDir, "proj-handoff-rewrite-b", "claude-handoff-rewrite-b.jsonl");
+    mkdirSync(dirname(transcriptB), { recursive: true });
+    const completeLineB =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "handoff-b-1",
+        cwd: workspaceDir,
+        timestamp: now - 4_000,
+        message: { role: "assistant", content: "Complete verified history line B" },
+      }) + "\n";
+    const verifiedPrefixB =
+      '{"type":"assistant","uuid":"handoff-b-2","cwd":' +
+      JSON.stringify(workspaceDir) +
+      ',"timestamp":' +
+      String(now + 300) +
+      ',"message":{"role":"assistant","content":"VERIFIED_PREFIX_B_ABCDE';
+    const tamperedPrefixB =
+      '{"type":"assistant","uuid":"handoff-b-2","cwd":' +
+      JSON.stringify(workspaceDir) +
+      ',"timestamp":' +
+      String(now + 300) +
+      ',"message":{"role":"assistant","content":"TAMPERED_PREFIX_B_ZZZZZ';
+    expect(Buffer.byteLength(tamperedPrefixB, "utf8")).toBe(Buffer.byteLength(verifiedPrefixB, "utf8"));
+    const suffixB = '_SYNC_DRAIN_SUFFIX_B"}}\n';
+
+    const completeLenB = Buffer.byteLength(completeLineB, "utf8");
+    const previewBytesB = Buffer.byteLength(completeLineB + verifiedPrefixB, "utf8");
+    writeFileSync(transcriptB, completeLineB + verifiedPrefixB, "utf8");
+    utimesSync(transcriptB, now / 1000, now / 1000);
+
+    let rewroteB = false;
+    const startedB = await createLauncher({
+      previewReadChunk: (fd, buffer, offset, length, position) => {
+        const n = readSync(fd, buffer, offset, length, position);
+        if (!rewroteB && position + n >= previewBytesB) {
+          rewroteB = true;
+          const rwFd = openSync(transcriptB, "r+");
+          try {
+            const tamperedBuf = Buffer.from(tamperedPrefixB, "utf8");
+            writeSync(rwFd, tamperedBuf, 0, tamperedBuf.length, completeLenB);
+          } finally {
+            closeSync(rwFd);
+          }
+          appendFileSync(transcriptB, suffixB, "utf8");
+        }
+        return n;
+      },
+    }).start();
+
+    const { getHeaders: getB, postHeaders: postB } = await bootstrapLauncher(startedB);
+    const { sessions: sessionsB } = (await (
+      await fetch(`${startedB.localUrl}/api/launcher/sessions`, { headers: getB })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessB = sessionsB.find((s) => s.title.includes("claude-handoff-rewrite-b"));
+    expect(sessB).toBeDefined();
+
+    const previewResB = await fetch(`${startedB.localUrl}/api/launcher/preview`, {
+      method: "POST",
+      headers: postB,
+      body: JSON.stringify({ pin: sessB!.pin, disclosure: "activity_plus_chat" }),
+    });
+    expect(previewResB.status).toBe(200);
+    const { previewId: previewIdB } = (await previewResB.json()) as { previewId: string };
+
+    const startResB = await fetch(`${startedB.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postB,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessB!.pin },
+        admissionMode: "auto",
+        shareAll: true,
+        previewId: previewIdB,
+      }),
+    });
+    expect(rewroteB).toBe(true);
+    expect(startResB.status).toBe(200);
+    const shareB = (await startResB.json()) as ActiveShareSummary;
+    const guestB = await knockGuest(shareB.localUrl);
+
+    const eventsB = await fetchGuestEvents(shareB.localUrl, guestB);
+    const serializedB = JSON.stringify(eventsB);
+    expect(serializedB).toContain("VERIFIED_PREFIX_B_ABCDE_SYNC_DRAIN_SUFFIX_B");
+    expect(serializedB).not.toContain("TAMPERED_PREFIX_B_ZZZZZ");
+  });
+
+  test("Re-review Finding 3: Claude same-kind ID reuse clears only that kind so live completions preserve metadata while opposite-kind pre-cutoff entries stay sanitized", async () => {
+    const now = Date.now();
+    const preToolSecretFile = join(workspaceDir, "pre-same-kind-secret-tool.txt");
+    const liveToolVisibleFile = join(workspaceDir, "live-same-kind-visible-tool.txt");
+    const preDualToolSecretFile = join(workspaceDir, "pre-dual-secret-tool.txt");
+    const liveDualToolVisibleFile = join(workspaceDir, "live-dual-visible-tool.txt");
+    const preDualSubSecretFile = join(workspaceDir, "pre-dual-sub-secret-tool.txt");
+
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-same-kind-reuse", "claude-same-kind-reuse.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "sk-pre-1",
+        cwd: workspaceDir,
+        timestamp: now - 10_000,
+        message: {
+          role: "assistant",
+          content: [
+            // 1. Pre-cutoff tool whose ID will be reused by a live tool
+            {
+              type: "tool_use",
+              id: "id-same-tool",
+              name: "Bash",
+              input: {
+                command: "echo PRE_CUTOFF_TOOL_SECRET_1",
+                file_path: preToolSecretFile,
+              },
+            },
+            // 2. Pre-cutoff subagent whose ID will be reused by a live subagent
+            {
+              type: "tool_use",
+              id: "id-same-sub",
+              name: "Task",
+              input: { description: "PRE_CUTOFF_SUBAGENT_SECRET_TITLE_2" },
+            },
+            // 3. BOTH a pre-cutoff tool AND a pre-cutoff subagent sharing "id-dual-tool-reused":
+            //    live will reuse "id-dual-tool-reused" for a NEW tool only (must preserve pendingSubagentIds!)
+            {
+              type: "tool_use",
+              id: "id-dual-tool-reused",
+              name: "Bash",
+              input: {
+                command: "echo PRE_CUTOFF_DUAL_TOOL_SECRET_3",
+                file_path: preDualToolSecretFile,
+              },
+            },
+            {
+              type: "tool_use",
+              id: "id-dual-tool-reused",
+              name: "Task",
+              input: { description: "PRE_CUTOFF_DUAL_SUBAGENT_SECRET_3" },
+            },
+            // 4. BOTH a pre-cutoff tool AND a pre-cutoff subagent sharing "id-dual-sub-reused":
+            //    live will reuse "id-dual-sub-reused" for a NEW subagent only (must preserve pendingToolIds!)
+            {
+              type: "tool_use",
+              id: "id-dual-sub-reused",
+              name: "Bash",
+              input: {
+                command: "echo PRE_CUTOFF_DUAL_TOOL_SECRET_4",
+                file_path: preDualSubSecretFile,
+              },
+            },
+            {
+              type: "tool_use",
+              id: "id-dual-sub-reused",
+              name: "Task",
+              input: { description: "PRE_CUTOFF_DUAL_SUBAGENT_SECRET_4" },
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sess = sessions.find((s) => s.title.includes("claude-same-kind-reuse"));
+    expect(sess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      claudePath,
+      [
+        // Live starts reusing each ID for the specified kind
+        {
+          type: "assistant",
+          uuid: "sk-live-starts",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 500,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "id-same-tool",
+                name: "Bash",
+                input: {
+                  command: "echo LIVE_REPLACED_TOOL_CMD_1",
+                  file_path: liveToolVisibleFile,
+                },
+              },
+              {
+                type: "tool_use",
+                id: "id-same-sub",
+                name: "Task",
+                input: { description: "LIVE_REPLACED_SUBAGENT_TITLE_2" },
+              },
+              {
+                type: "tool_use",
+                id: "id-dual-tool-reused",
+                name: "Bash",
+                input: {
+                  command: "echo LIVE_DUAL_REPLACED_TOOL_CMD_3",
+                  file_path: liveDualToolVisibleFile,
+                },
+              },
+              {
+                type: "tool_use",
+                id: "id-dual-sub-reused",
+                name: "Task",
+                input: { description: "LIVE_DUAL_REPLACED_SUBAGENT_TITLE_4" },
+              },
+            ],
+          },
+        },
+        // Live completions for all 6 pending entries:
+        // - id-same-tool -> completes live Bash tool (keeps real command/path/summary)
+        // - id-same-sub -> completes live Task subagent (keeps real title)
+        // - id-dual-tool-reused (1st) -> completes PRE-CUTOFF Task subagent (MUST scrub title to "Subagent")
+        // - id-dual-tool-reused (2nd) -> completes LIVE Bash tool (keeps real command/path/summary)
+        // - id-dual-sub-reused (1st) -> completes LIVE Task subagent (keeps real title)
+        // - id-dual-sub-reused (2nd) -> completes PRE-CUTOFF Bash tool (MUST scrub command/path/summary)
+        {
+          type: "user",
+          uuid: "sk-live-results",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 700,
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "id-same-tool", content: "live tool 1 ok" },
+              { type: "tool_result", tool_use_id: "id-same-sub", content: "live subagent 2 ok" },
+              { type: "tool_result", tool_use_id: "id-dual-tool-reused", content: "pre subagent 3 ok" },
+              { type: "tool_result", tool_use_id: "id-dual-tool-reused", content: "live tool 3 ok" },
+              { type: "tool_result", tool_use_id: "id-dual-sub-reused", content: "live subagent 4 ok" },
+              { type: "tool_result", tool_use_id: "id-dual-sub-reused", content: "pre tool 4 ok" },
+            ],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      const doneSubs = events.filter((e) => e.kind === "subagent_summary" && e.payload.status === "done");
+      const completedTools = events.filter(
+        (e) => e.kind === "activity" && e.payload.summary.endsWith("(completed)"),
+      );
+      return doneSubs.length >= 3 && completedTools.length >= 3;
+    });
+
+    const completedTools = events.filter(
+      (e): e is Extract<ProjectedStreamEvent, { kind: "activity" }> =>
+        e.kind === "activity" && e.payload.summary.endsWith("(completed)"),
+    );
+    const doneSubs = events.filter(
+      (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> =>
+        e.kind === "subagent_summary" && e.payload.status === "done",
+    );
+
+    // 1. Live same-kind tool replacement keeps its legitimate filePath and summary
+    expect(
+      completedTools.some(
+        (e) =>
+          e.payload.filePath?.endsWith("live-same-kind-visible-tool.txt") &&
+          e.payload.summary.includes("live-same-kind-visible-tool.txt") &&
+          e.payload.summary.endsWith("(completed)"),
+      ),
+    ).toBe(true);
+    // 2. Live same-kind subagent replacement keeps its real title on completion
+    expect(doneSubs.some((e) => e.payload.title === "LIVE_REPLACED_SUBAGENT_TITLE_2")).toBe(true);
+    // 3. Dual ID replaced by live tool: pre-cutoff subagent completion is scrubbed, live tool completion keeps metadata
+    expect(doneSubs.some((e) => e.payload.title === "Subagent" && e.payload.summary === "pre subagent 3 ok")).toBe(true);
+    expect(
+      completedTools.some(
+        (e) =>
+          e.payload.filePath?.endsWith("live-dual-visible-tool.txt") &&
+          e.payload.summary.includes("live-dual-visible-tool.txt") &&
+          e.payload.summary.endsWith("(completed)"),
+      ),
+    ).toBe(true);
+    // 4. Dual ID replaced by live subagent: live subagent completion keeps title, pre-cutoff tool completion is scrubbed
+    expect(doneSubs.some((e) => e.payload.title === "LIVE_DUAL_REPLACED_SUBAGENT_TITLE_4")).toBe(true);
+    expect(
+      completedTools.some((e) => e.payload.summary === "Bash (completed)" && e.payload.filePath === undefined),
+    ).toBe(true);
+
+    // Zero pre-cutoff secrets leaked anywhere
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain("PRE_CUTOFF_TOOL_SECRET_1");
+    expect(serialized).not.toContain("pre-same-kind-secret-tool.txt");
+    expect(serialized).not.toContain("PRE_CUTOFF_SUBAGENT_SECRET_TITLE_2");
+    expect(serialized).not.toContain("PRE_CUTOFF_DUAL_TOOL_SECRET_3");
+    expect(serialized).not.toContain("pre-dual-secret-tool.txt");
+    expect(serialized).not.toContain("PRE_CUTOFF_DUAL_SUBAGENT_SECRET_3");
+    expect(serialized).not.toContain("PRE_CUTOFF_DUAL_TOOL_SECRET_4");
+    expect(serialized).not.toContain("pre-dual-sub-secret-tool.txt");
+    expect(serialized).not.toContain("PRE_CUTOFF_DUAL_SUBAGENT_SECRET_4");
+  });
+
+  test("Re-review Finding 4: sanitizing a large batched Claude tool_result runs in linear time with exact metadata scrubbing", async () => {
+    const now = Date.now();
+    const preToolOkCount = 700;
+    const preToolErrCount = 50;
+    const preSubCount = 700;
+    const liveToolCount = 25;
+    const liveSubCount = 25;
+    const totalBatchResults = preToolOkCount + preToolErrCount + preSubCount + liveToolCount + liveSubCount;
+
+    const preStartBlocks: unknown[] = [];
+    for (let i = 0; i < preToolOkCount; i += 1) {
+      preStartBlocks.push({
+        type: "tool_use",
+        id: `batch-pre-tool-ok-${i}`,
+        name: "Bash",
+        input: {
+          command: `echo PRE_BATCH_SECRET_CMD_OK_${i}`,
+          file_path: join(workspaceDir, `pre-batch-secret-ok-${i}.txt`),
+        },
+      });
+    }
+    for (let i = 0; i < preToolErrCount; i += 1) {
+      preStartBlocks.push({
+        type: "tool_use",
+        id: `batch-pre-tool-err-${i}`,
+        name: "Bash",
+        input: {
+          command: `echo PRE_BATCH_SECRET_CMD_ERR_${i}`,
+          file_path: join(workspaceDir, `pre-batch-secret-err-${i}.txt`),
+        },
+      });
+    }
+    for (let i = 0; i < preSubCount; i += 1) {
+      preStartBlocks.push({
+        type: "tool_use",
+        id: `batch-pre-sub-${i}`,
+        name: "Task",
+        input: { description: `PRE_BATCH_SECRET_SUB_TITLE_${i}` },
+      });
+    }
+
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-large-batch", "claude-large-batch.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "batch-pre-head",
+        cwd: workspaceDir,
+        timestamp: now - 11_000,
+        message: { role: "assistant", content: "Pre-cutoff workspace anchor line" },
+      },
+      {
+        type: "assistant",
+        uuid: "batch-pre-starts",
+        cwd: workspaceDir,
+        timestamp: now - 10_000,
+        message: { role: "assistant", content: preStartBlocks },
+      },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sess = sessions.find((s) => s.title.includes("claude-large-batch"));
+    expect(sess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    const liveStartBlocks: unknown[] = [];
+    for (let i = 0; i < liveToolCount; i += 1) {
+      liveStartBlocks.push({
+        type: "tool_use",
+        id: `batch-live-tool-${i}`,
+        name: "Bash",
+        input: {
+          command: `echo LIVE_BATCH_TOOL_CMD_${i}`,
+          file_path: join(workspaceDir, `live-batch-tool-${i}.txt`),
+        },
+      });
+    }
+    for (let i = 0; i < liveSubCount; i += 1) {
+      liveStartBlocks.push({
+        type: "tool_use",
+        id: `batch-live-sub-${i}`,
+        name: "Task",
+        input: { description: `LIVE_BATCH_SUB_TITLE_${i}` },
+      });
+    }
+
+    const batchResultBlocks: unknown[] = [];
+    for (let i = 0; i < preToolOkCount; i += 1) {
+      batchResultBlocks.push({ type: "tool_result", tool_use_id: `batch-pre-tool-ok-${i}`, content: `ok-${i}` });
+    }
+    for (let i = 0; i < preToolErrCount; i += 1) {
+      batchResultBlocks.push({
+        type: "tool_result",
+        tool_use_id: `batch-pre-tool-err-${i}`,
+        is_error: true,
+        content: `err-${i}`,
+      });
+    }
+    for (let i = 0; i < preSubCount; i += 1) {
+      batchResultBlocks.push({ type: "tool_result", tool_use_id: `batch-pre-sub-${i}`, content: `sub-${i}` });
+    }
+    for (let i = 0; i < liveToolCount; i += 1) {
+      batchResultBlocks.push({ type: "tool_result", tool_use_id: `batch-live-tool-${i}`, content: `live-t-${i}` });
+    }
+    for (let i = 0; i < liveSubCount; i += 1) {
+      batchResultBlocks.push({ type: "tool_result", tool_use_id: `batch-live-sub-${i}`, content: `live-s-${i}` });
+    }
+    expect(batchResultBlocks).toHaveLength(totalBatchResults);
+
+    const expectedTotalEvents = liveToolCount + liveSubCount + totalBatchResults;
+    const t0 = performance.now();
+    appendFileSync(
+      claudePath,
+      [
+        {
+          type: "assistant",
+          uuid: "batch-live-starts",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 500,
+          message: { role: "assistant", content: liveStartBlocks },
+        },
+        {
+          type: "user",
+          uuid: "batch-live-results",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 700,
+          message: { role: "user", content: batchResultBlocks },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const status = await fetchGuestStatus(share.localUrl, guestToken);
+      return status.latestSeq >= expectedTotalEvents;
+    }, 5000);
+    const elapsedMs = performance.now() - t0;
+    // Linear-time O(N) sanitization for 1,500 batched results completes well under 2 seconds
+    expect(elapsedMs).toBeLessThan(2000);
+
+    // Fetch all emitted events via forward pagination and verify exact counts & metadata scrubbing
+    const allEvents: ProjectedStreamEvent[] = [];
+    let afterSeq = 0;
+    while (allEvents.length < expectedTotalEvents) {
+      const res = await fetch(`${share.localUrl}/api/stream/events?afterSeq=${afterSeq}&limit=500`, {
+        headers: { Authorization: `Bearer ${guestToken}` },
+      });
+      expect(res.status).toBe(200);
+      const page = ((await res.json()) as { events: ProjectedStreamEvent[] }).events;
+      if (page.length === 0) break;
+      allEvents.push(...page);
+      afterSeq = page[page.length - 1]!.seq;
+    }
+    expect(allEvents).toHaveLength(expectedTotalEvents);
+
+    const scrubbedOkTools = allEvents.filter(
+      (e) => e.kind === "activity" && e.payload.summary === "Bash (completed)" && e.payload.filePath === undefined,
+    );
+    const scrubbedErrTools = allEvents.filter(
+      (e) => e.kind === "activity" && e.payload.summary === "Bash (error)" && e.payload.filePath === undefined,
+    );
+    const scrubbedSubs = allEvents.filter(
+      (e) => e.kind === "subagent_summary" && e.payload.status === "done" && e.payload.title === "Subagent",
+    );
+    const liveCompletedTools = allEvents.filter(
+      (e) =>
+        e.kind === "activity" &&
+        e.payload.summary.includes("live-batch-tool-") &&
+        e.payload.summary.endsWith("(completed)") &&
+        e.payload.filePath?.includes("live-batch-tool-"),
+    );
+    const liveDoneSubs = allEvents.filter(
+      (e) =>
+        e.kind === "subagent_summary" &&
+        e.payload.status === "done" &&
+        e.payload.title.startsWith("LIVE_BATCH_SUB_TITLE_"),
+    );
+
+    expect(scrubbedOkTools).toHaveLength(preToolOkCount);
+    expect(scrubbedErrTools).toHaveLength(preToolErrCount);
+    expect(scrubbedSubs).toHaveLength(preSubCount);
+    expect(liveCompletedTools).toHaveLength(liveToolCount);
+    expect(liveDoneSubs).toHaveLength(liveSubCount);
+
+    const serialized = JSON.stringify(allEvents);
+    expect(serialized).not.toContain("PRE_BATCH_SECRET_CMD_");
+    expect(serialized).not.toContain("pre-batch-secret-");
+    expect(serialized).not.toContain("PRE_BATCH_SECRET_SUB_TITLE_");
   });
 });

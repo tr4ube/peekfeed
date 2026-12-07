@@ -1,5 +1,15 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { appendFileSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JsonlFileTailer } from "../src/adapters/jsonl-tailer.ts";
@@ -368,6 +378,81 @@ describe("JsonlFileTailer UTF-8 raw Buffer line splitting", () => {
       await collector.waitForCount(1);
       expect(collector.lines[0]).toBe(freshLine);
       expect(collector.lines[0]).not.toContain("\uFFFD");
+      expect(tailer.pendingByteLength).toBe(0);
+      expect(errors).toHaveLength(0);
+    } finally {
+      stop();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("seeds initialPendingBytes at startOffset without re-reading overwritten disk prefix bytes", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-jsonl-initial-pending-"));
+    const filePath = join(tempDir, "seeded.jsonl");
+
+    const line1 = JSON.stringify({ id: "line-1", text: "verified history line" }) + "\n";
+    const verifiedLine2 = JSON.stringify({ id: "line-2", text: "VERIFIED_PREFIX_日本語🚀_SUFFIX" });
+    const line2Bytes = Buffer.from(`${verifiedLine2}\n`, "utf8");
+    const emojiOffset = line2Bytes.indexOf(Buffer.from("🚀", "utf8"));
+    expect(emojiOffset).toBeGreaterThan(0);
+    const splitAt = emojiOffset + 2; // Split right in middle of 4-byte emoji
+    const verifiedPrefix = line2Bytes.subarray(0, splitAt);
+    const remainingSuffix = line2Bytes.subarray(splitAt);
+
+    const line1Bytes = Buffer.from(line1, "utf8");
+    const initialBuffer = Buffer.concat([line1Bytes, verifiedPrefix]);
+    writeFileSync(filePath, initialBuffer);
+    const st = lstatSync(filePath);
+
+    // Reject newline-containing initialPendingBytes
+    expect(
+      () =>
+        new JsonlFileTailer(filePath, {
+          pinnedDev: st.dev,
+          pinnedIno: st.ino,
+          startOffset: initialBuffer.length,
+          initialPendingBytes: Buffer.from('{"a":1}\n', "utf8"),
+        }),
+    ).toThrow(RangeError);
+
+    // Mutate the on-disk partial prefix in-place (same inode, exact same byte length)
+    const replacementPrefix = Buffer.alloc(verifiedPrefix.length, 0x58); // "XXXX..."
+    const rwFd = openSync(filePath, "r+");
+    try {
+      writeSync(rwFd, replacementPrefix, 0, replacementPrefix.length, line1Bytes.length);
+    } finally {
+      closeSync(rwFd);
+    }
+
+    const received: Array<{ line: string; startOffset: number; endOffset: number }> = [];
+    const errors: Error[] = [];
+    const tailer = new JsonlFileTailer(filePath, {
+      pinnedDev: st.dev,
+      pinnedIno: st.ino,
+      startOffset: initialBuffer.length,
+      minObservedSize: initialBuffer.length,
+      initialPendingBytes: verifiedPrefix,
+      pollIntervalMs: 10,
+    });
+    expect(tailer.pendingByteLength).toBe(verifiedPrefix.length);
+    expect(tailer.byteOffset).toBe(initialBuffer.length);
+
+    const stop = tailer.start(
+      (line, meta) => received.push({ line, startOffset: meta.startOffset, endOffset: meta.endOffset }),
+      (err) => errors.push(err),
+    );
+    try {
+      appendFileSync(filePath, remainingSuffix);
+      const deadline = Date.now() + 2000;
+      while (received.length < 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(received).toHaveLength(1);
+      expect(received[0]!.line).toBe(verifiedLine2);
+      expect(received[0]!.line).not.toContain("XXXX");
+      expect(received[0]!.line).not.toContain("\uFFFD");
+      expect(received[0]!.startOffset).toBe(line1Bytes.length);
+      expect(received[0]!.endOffset).toBe(line1Bytes.length + line2Bytes.length);
       expect(tailer.pendingByteLength).toBe(0);
       expect(errors).toHaveLength(0);
     } finally {
