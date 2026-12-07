@@ -84,9 +84,22 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
         childId: "sub-typecheck",
         title: "Verify TypeScript API types",
         status: "done",
-        touchedFiles: ["src/types/api.ts", ".env"],
+        touchedFiles: ["src/types/api.ts"],
         summary: "All consumer types match nextSeq cursor",
         rawTranscript: "PRIVATE SUBAGENT TRANSCRIPT",
+      },
+      // Subagent touching blocked .env file -> must be dropped fail-closed
+      {
+        id: "sub-blocked",
+        ts: now + 45,
+        kind: "subagent_event",
+        parentEventId: "tool-1",
+        childId: "sub-env-blocked",
+        title: "Inspect env secrets",
+        status: "done",
+        touchedFiles: ["src/types/api.ts", ".env"],
+        summary: "Read .env values",
+        rawToolLog: "BLOCKED SUBAGENT RAW TOOL LOG",
       },
       // Assistant message with JSON password field
       {
@@ -137,6 +150,8 @@ describe("SharedStreamSession end-to-end vertical slice", () => {
     expect(serialized).not.toContain("RAW STDOUT LEAK");
     expect(serialized).not.toContain("full file contents hidden by default");
     expect(serialized).not.toContain("PRIVATE SUBAGENT TRANSCRIPT");
+    expect(serialized).not.toContain("BLOCKED SUBAGENT RAW TOOL LOG");
+    expect(serialized).not.toContain("sub-env-blocked");
     expect(serialized).not.toContain("Earlier private discussion");
     expect(serialized).not.toContain("Top secret system instructions");
 

@@ -16332,4 +16332,140 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       `echo ${allowedControlCmd}`,
     );
   });
+
+  test("Codex from_now launcher preserves dated post-cutoff mirrors after primed/pre-cutoff/bad-ts copies and drops mixed-case developer/unrecognized roles", async () => {
+    const now = Date.now();
+    const rolloutPath = writeJsonl(
+      join(codexDir, "2026", "12", "06", "rollout-mirror-role-e2e.jsonl"),
+      now,
+      { timestamp: now - 10_000, type: "session_meta", payload: { cwd: workspaceDir, git: { branch: "main" } } },
+      // Primed pre-cutoff event_msg whose dated response_item mirror arrives live post-cutoff.
+      { timestamp: now - 5_000, type: "event_msg", payload: { type: "agent_message", message: "SYNTHETIC_PRIMED_THEN_LIVE" } },
+    );
+
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const listed = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ agent: string; pin: string }> };
+    const codexPin = listed.sessions.find((s) => s.agent === "codex")!.pin;
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexPin },
+        admissionMode: "auto",
+        shareAll: false,
+        disclosure: "activity_plus_chat",
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    const liveBase = Date.now() + 1_000;
+    appendFileSync(
+      rolloutPath,
+      [
+        // 1. Live dated mirror of primed pre-cutoff message MUST be delivered.
+        {
+          timestamp: liveBase,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "SYNTHETIC_PRIMED_THEN_LIVE" }],
+          },
+        },
+        // 2. Live invalid-timestamp event_msg + valid dated response_item mirror -> valid copy MUST be delivered.
+        {
+          timestamp: "bad",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "SYNTHETIC_BAD_TS_THEN_VALID" },
+        },
+        {
+          timestamp: liveBase + 100,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "SYNTHETIC_BAD_TS_THEN_VALID" }],
+          },
+        },
+        // 3. Live delayed pre-cutoff response_item + post-cutoff event_msg mirror -> post-cutoff copy MUST be delivered.
+        {
+          timestamp: now - 2_000,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "SYNTHETIC_DELAYED_PRE_THEN_POST" }],
+          },
+        },
+        {
+          timestamp: liveBase + 200,
+          type: "event_msg",
+          payload: { type: "user_message", message: "SYNTHETIC_DELAYED_PRE_THEN_POST" },
+        },
+        // 4. Padded mixed-case developer/system and unrecognized explicit roles MUST NOT reach guests.
+        {
+          timestamp: liveBase + 300,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: " Developer ",
+            content: [{ type: "output_text", text: "SYNTHETIC_DEV_HIDDEN" }],
+          },
+        },
+        {
+          timestamp: liveBase + 310,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "SYSTEM",
+            content: [{ type: "output_text", text: "SYNTHETIC_SYS_HIDDEN" }],
+          },
+        },
+        {
+          timestamp: liveBase + 320,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: " tool ",
+            content: [{ type: "output_text", text: "SYNTHETIC_TOOL_ROLE_HIDDEN" }],
+          },
+        },
+        {
+          timestamp: liveBase + 400,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "SYNTHETIC_E2E_SENTINEL" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let events: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      events = await fetchGuestEvents(share.localUrl, guestToken);
+      return events.some((e) => e.kind === "chat" && e.payload.text === "SYNTHETIC_E2E_SENTINEL");
+    });
+
+    const chatTexts = events
+      .filter((e): e is Extract<ProjectedStreamEvent, { kind: "chat" }> => e.kind === "chat")
+      .map((e) => `${e.payload.role}:${e.payload.text}`);
+    expect(chatTexts).toEqual([
+      "assistant:SYNTHETIC_PRIMED_THEN_LIVE",
+      "assistant:SYNTHETIC_BAD_TS_THEN_VALID",
+      "user:SYNTHETIC_DELAYED_PRE_THEN_POST",
+      "assistant:SYNTHETIC_E2E_SENTINEL",
+    ]);
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain("SYNTHETIC_DEV_HIDDEN");
+    expect(serialized).not.toContain("SYNTHETIC_SYS_HIDDEN");
+    expect(serialized).not.toContain("SYNTHETIC_TOOL_ROLE_HIDDEN");
+  });
 });

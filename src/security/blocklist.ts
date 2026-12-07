@@ -712,7 +712,9 @@ export class PathSourceBlocklist {
     }
 
     if (event.kind === "message") {
-      if (event.role === "system" || event.role === "developer" || event.isMemory) {
+      const normalizedRole =
+        typeof event.role === "string" ? event.role.trim().toLowerCase() : "";
+      if (normalizedRole === "system" || normalizedRole === "developer" || event.isMemory) {
         return { blocked: true, reason: "blocked_source" };
       }
       return { blocked: false };
@@ -834,7 +836,10 @@ export class PathSourceBlocklist {
         }
         for (let i = 0; i < rawTouchedFiles.length; i += 1) {
           const entry: unknown = rawTouchedFiles[i];
-          if (!isValidPathString(entry)) {
+          if (
+            !isValidPathString(entry) ||
+            this.isBlockedResolvedPath(entry, { basePath: eventRepoPath, baseDirs })
+          ) {
             return { blocked: true, reason: "blocked_path" };
           }
         }

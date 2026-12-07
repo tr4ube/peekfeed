@@ -340,6 +340,7 @@ export function createTranscriptAdapter(
   agent: string,
   sessionPath: string,
   pinnedIdentity?: { pinnedDev?: FileIdentityId; pinnedIno?: FileIdentityId },
+  options?: { sinceTs?: number },
 ): { adapter: PublisherAdapter; descriptor: SessionDescriptor } {
   let adapter: PublisherAdapter;
   let descriptor: SessionDescriptor;
@@ -347,7 +348,7 @@ export function createTranscriptAdapter(
     adapter = new ClaudeCodeAdapter();
     descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
   } else if (agent === "codex") {
-    adapter = new CodexCliAdapter();
+    adapter = new CodexCliAdapter({ sinceTs: options?.sinceTs });
     descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
   } else if (agent === "antigravity") {
     adapter = new AntigravityTranscriptAdapter();
@@ -681,7 +682,9 @@ export async function runShare(
         adapterStops.push(stopT3);
       }
     } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
-      const { adapter, descriptor } = createTranscriptAdapter(agent, sessionPath, pinnedIdentity);
+      const { adapter, descriptor } = createTranscriptAdapter(agent, sessionPath, pinnedIdentity, {
+        sinceTs: shareAll ? undefined : now,
+      });
 
       if (shareAll) {
         const history = await adapter.readHistory(descriptor);

@@ -1567,7 +1567,7 @@ export class PreCutoffPendingTracker {
 }
 
 interface RecordParserHandle {
-  parseLine: (line: string) => RawAgentEvent[];
+  parseLine: (line: string, options?: { suppressedByCutoff?: boolean }) => RawAgentEvent[];
   getStats: () => RecordParserStats;
   getLastTouchedCallId?: () => string | undefined;
   markCallHistorical?: (callId: string) => void;
@@ -1576,7 +1576,7 @@ interface RecordParserHandle {
 
 function createRecordParser(
   agent: DiscoveredAgentKind,
-  options: { maxPendingEntries?: number } = {},
+  options: { maxPendingEntries?: number; sinceTs?: number } = {},
 ): RecordParserHandle {
   const maxPendingEntries = options.maxPendingEntries;
   if (agent === "claude") {
@@ -1594,9 +1594,11 @@ function createRecordParser(
       maxPendingCalls: maxPendingEntries,
       maxPendingSubagents: maxPendingEntries,
       maxTrackedCallIds: maxPendingEntries,
+      sinceTs: options.sinceTs,
     });
     return {
-      parseLine: (line: string) => parser.parseLine(line),
+      parseLine: (line: string, parseOptions?: { suppressedByCutoff?: boolean }) =>
+        parser.parseLine(line, Date.now(), parseOptions),
       getStats: () => {
         const stats = parser.getStats();
         return {
@@ -2511,12 +2513,13 @@ export class PeekfeedLauncherServer {
         let expectedPrefixSha256: string | undefined;
         let expectedPrefixBytes: number | undefined;
         let crossingCutoffOffset: number | undefined;
+        const cutoffSinceTs = shareAll ? undefined : now;
         const recordParserHandle = createRecordParser(discovered.agent, {
           maxPendingEntries: this.maxParserPendingEntries,
+          sinceTs: cutoffSinceTs,
         });
         const recordParser = recordParserHandle.parseLine;
         prepared.getParserStats = recordParserHandle.getStats;
-        const cutoffSinceTs = shareAll ? undefined : now;
         let preCutoffTracker: PreCutoffPendingTracker | undefined;
         try {
           if (shareAll && boundPreview) {
@@ -2596,7 +2599,7 @@ export class PeekfeedLauncherServer {
                 primed = streamCompleteJsonlLinesFromFd(
                   openFd,
                   (trimmed) => {
-                    const primedEvents = recordParser(trimmed);
+                    const primedEvents = recordParser(trimmed, { suppressedByCutoff: true });
                     const effectiveCallId = recordParserHandle.getLastTouchedCallId?.();
                     if (effectiveCallId !== undefined) {
                       recordParserHandle.markCallHistorical?.(effectiveCallId);
@@ -2681,7 +2684,12 @@ export class PeekfeedLauncherServer {
           const stopTailer = activeTailer.start(
             (line, meta) => {
               if (prepared.paused) return;
-              const recordEvents = recordParser(line);
+              const isCrossingCutoff =
+                crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset;
+              const recordEvents = recordParser(
+                line,
+                isCrossingCutoff ? { suppressedByCutoff: true } : undefined,
+              );
               const effectiveCallId = recordParserHandle.getLastTouchedCallId?.();
               const observePreCutoff = (evs: readonly RawAgentEvent[]): void => {
                 if (effectiveCallId !== undefined) {
@@ -2689,7 +2697,7 @@ export class PeekfeedLauncherServer {
                 }
                 preCutoffTracker?.observePreCutoffRecord(line, evs, { effectiveCallId });
               };
-              if (crossingCutoffOffset !== undefined && meta.startOffset < crossingCutoffOffset) {
+              if (isCrossingCutoff) {
                 // A record that began before the `from_now` snapshot completed live after startup.
                 // Keep parser state, drift containment, and pre-cutoff call tracking accurate,
                 // while suppressing publication of its pre-cutoff events to guests.

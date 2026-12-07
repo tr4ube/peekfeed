@@ -22,6 +22,8 @@ export interface CodexAdapterOptions {
    */
   sessionsDir?: string;
   pollIntervalMs?: number;
+  /** Optional active cutoff timestamp (ms); pre-cutoff records will not populate mirror deduplication state. */
+  sinceTs?: number;
   historyReadChunk?: StreamJsonlOptions["readChunk"];
   historyLstatSync?: (path: string) => FileStatLike;
   historyFstatSync?: (fd: number) => FileStatLike;
@@ -39,6 +41,66 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 function isValidCodexCwd(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "" && !CONTROL_CHAR_RE.test(value);
+}
+
+function isValidCodexTimestamp(ts: number): boolean {
+  return typeof ts === "number" && Number.isFinite(ts) && Math.abs(ts) <= MAX_VALID_DATE_MS;
+}
+
+function isValidCutoffSinceTs(sinceTs: number): boolean {
+  return (
+    typeof sinceTs === "number" &&
+    Number.isFinite(sinceTs) &&
+    sinceTs >= 0 &&
+    sinceTs <= MAX_VALID_DATE_MS
+  );
+}
+
+type CodexMessageRole = "user" | "assistant" | "system" | "developer";
+
+function normalizeCodexMessageRole(
+  role: unknown,
+  hasExplicitRole: boolean,
+): CodexMessageRole | null {
+  if (!hasExplicitRole || role === undefined) {
+    return "assistant";
+  }
+  if (typeof role !== "string") {
+    return null;
+  }
+  const normalized = role.trim().toLowerCase();
+  if (
+    normalized === "user" ||
+    normalized === "assistant" ||
+    normalized === "system" ||
+    normalized === "developer"
+  ) {
+    return normalized;
+  }
+  return null;
+}
+
+function isRecordEligibleForMirror(
+  ts: number,
+  timestampOmitted: true | undefined,
+  activeSinceTs: number | undefined,
+  suppressedByCutoff: boolean,
+): boolean {
+  if (suppressedByCutoff) {
+    return false;
+  }
+  if (!isValidCodexTimestamp(ts)) {
+    return false;
+  }
+  if (activeSinceTs !== undefined) {
+    if (!isValidCutoffSinceTs(activeSinceTs)) {
+      return false;
+    }
+    if (timestampOmitted === true || ts < activeSinceTs) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function parseTs(
@@ -152,7 +214,8 @@ function stripTaggedBlocks(text: string, allowedNames: (name: string) => boolean
  */
 export function scrubCodexMessageText(text: string, role: string): string {
   if (typeof text !== "string" || text === "") return "";
-  const harnessRole = role !== "assistant";
+  const normalizedRole = typeof role === "string" ? role.trim().toLowerCase() : "";
+  const harnessRole = normalizedRole !== "assistant";
   let out = text;
   if (harnessRole) {
     // An AGENTS.md header whose body is not wrapped in <INSTRUCTIONS> is dropped to end of text.
@@ -568,6 +631,8 @@ function createEmptyCallTrack(): CallTrack {
     completed: false,
     compromised: false,
     historical: false,
+    emittedEligibleStart: false,
+    emittedStartTimestampOmitted: false,
   };
 }
 
@@ -618,6 +683,10 @@ interface CallTrack {
    * calls cannot lose cutoff status if an external bounded tracker evicts their ID.
    */
   historical: boolean;
+  /** True once a start event with an eligible timestamp was emitted for this call_id. */
+  emittedEligibleStart: boolean;
+  /** True when the last eligible start emitted for this call_id had an omitted timestamp. */
+  emittedStartTimestampOmitted: boolean;
 }
 
 interface PendingCall {
@@ -645,6 +714,16 @@ export interface CodexSessionParserOptions {
   maxTrackedCallIds?: number;
   /** Maximum number of evicted call IDs retained to fail closed on late mirrors (default 65536). */
   maxEvictedCallIds?: number;
+  /** Optional active cutoff timestamp (ms); records failing the cutoff do not populate mirror state. */
+  sinceTs?: number;
+}
+
+export interface CodexParseLineOptions {
+  preserveOmittedTimestamp?: boolean;
+  /** Optional per-call cutoff timestamp (ms) overriding the parser's configured `sinceTs`. */
+  sinceTs?: number;
+  /** True when the caller suppresses this record regardless of timestamp (e.g. from_now priming). */
+  suppressedByCutoff?: boolean;
 }
 
 export interface CodexSessionParserStats {
@@ -788,6 +867,7 @@ export class CodexSessionParser {
   private readonly maxPendingSubagents: number;
   private readonly maxTrackedCallIds: number;
   private readonly maxEvictedCallIds: number;
+  private readonly sinceTs?: number;
   private context: EventContext = {};
   /**
    * Set when `session_meta` / `turn_context` provides an explicitly present but malformed `cwd`
@@ -831,7 +911,9 @@ export class CodexSessionParser {
    * The current run of identical emitted messages still awaiting their mirror from the other
    * record source. Scoped to the current turn: cleared by any turn/tool boundary or other message.
    */
-  private pendingMirror: { source: MessageSource; role: string; text: string; count: number } | undefined;
+  private pendingMirror:
+    | { source: MessageSource; role: string; text: string; count: number; timestampOmitted: boolean }
+    | undefined;
   private seq = 0;
   private lastTouchedCallId: string | undefined;
   private lastTouchedCallHistorical = false;
@@ -853,6 +935,7 @@ export class CodexSessionParser {
       options.maxEvictedCallIds,
       DEFAULT_MAX_EVICTED_CALL_IDS,
     );
+    this.sinceTs = options.sinceTs;
   }
 
   getStats(): CodexSessionParserStats {
@@ -1137,9 +1220,20 @@ export class CodexSessionParser {
    * arrive before any turn/tool boundary or other message. Repeats from the same source (a user
    * genuinely saying "yes" twice) are kept and pair up one-to-one with their mirrors.
    */
-  private isMirroredMessage(source: MessageSource, role: string, text: string): boolean {
+  private isMirroredMessage(
+    source: MessageSource,
+    role: string,
+    text: string,
+    timestampOmitted: boolean,
+  ): boolean {
     const pending = this.pendingMirror;
     if (pending && pending.role === role && pending.text === text) {
+      // Never let an earlier omitted-timestamp record suppress a dated mirror, because
+      // a downstream from_now/time_window cutoff rejects timestampOmitted records.
+      if (pending.timestampOmitted && !timestampOmitted) {
+        this.pendingMirror = { source, role, text, count: 1, timestampOmitted: false };
+        return false;
+      }
       if (pending.source !== source) {
         pending.count -= 1;
         if (pending.count === 0) this.pendingMirror = undefined;
@@ -1148,7 +1242,7 @@ export class CodexSessionParser {
       pending.count += 1;
       return false;
     }
-    this.pendingMirror = { source, role, text, count: 1 };
+    this.pendingMirror = { source, role, text, count: 1, timestampOmitted };
     return false;
   }
 
@@ -1156,16 +1250,22 @@ export class CodexSessionParser {
     source: MessageSource,
     id: string,
     ts: number,
-    role: "user" | "assistant" | "system" | "developer",
+    role: CodexMessageRole,
     rawText: string,
+    eligibleForMirror: boolean,
+    timestampOmitted: true | undefined,
   ): RawAgentEvent[] {
     const text = scrubCodexMessageText(rawText, role);
     if (!text) {
-      // A scrubbed-away record still ends the pending mirror run, so it can't pair across it.
-      this.pendingMirror = undefined;
+      // A scrubbed-away eligible record still ends the pending mirror run, so it can't pair across it.
+      if (eligibleForMirror) {
+        this.pendingMirror = undefined;
+      }
       return [];
     }
-    if (this.isMirroredMessage(source, role, text)) return [];
+    if (eligibleForMirror && this.isMirroredMessage(source, role, text, timestampOmitted === true)) {
+      return [];
+    }
     return [{ id, ts, kind: "message", role, text, context: { ...this.context } }];
   }
 
@@ -1196,6 +1296,8 @@ export class CodexSessionParser {
     filePath: string | undefined,
     call: { context: EventContext; explicitDir: boolean; dirs: string[]; hasMalformedDir: boolean },
     hasInternalConflict = false,
+    eligibleForMirror = true,
+    timestampOmitted: true | undefined = undefined,
   ): RawAgentEvent[] {
     if (this.evictedCallIds.has(callId)) {
       // Fail closed symmetrically for all start forms (`exec_command_begin`, `function_call`,
@@ -1249,6 +1351,8 @@ export class CodexSessionParser {
       completed: false,
       compromised: false,
       historical: false,
+      emittedEligibleStart: false,
+      emittedStartTimestampOmitted: false,
     };
 
     // Fail closed if this start supplies conflicting command/path fields or disagrees with an
@@ -1316,7 +1420,14 @@ export class CodexSessionParser {
       }
     }
 
-    if (prior && dirSeen && fileSeen) return [];
+    const isDatedUpgrade =
+      eligibleForMirror &&
+      !timestampOmitted &&
+      track.emittedStartTimestampOmitted &&
+      !track.historical;
+    const preserveMirroredStart =
+      (eligibleForMirror && !track.emittedEligibleStart && !track.historical) || isDatedUpgrade;
+    if (prior && dirSeen && fileSeen && !preserveMirroredStart) return [];
 
     const effectiveName = pending?.name ?? normalizedName;
     // Never inherit an earlier command onto a late mirror emitted after the call already completed
@@ -1329,8 +1440,13 @@ export class CodexSessionParser {
       !track.completed &&
       command === undefined &&
       (track.command !== undefined || pending?.command !== undefined);
-    const emitsInheritedFields = inheritedName || inheritedCommand;
+    const emitsInheritedFields =
+      inheritedName || inheritedCommand || (prior !== undefined && preserveMirroredStart);
     const summary = formatToolCallSummary(effectiveName, effectiveCommand, filePath);
+    if (eligibleForMirror) {
+      track.emittedEligibleStart = true;
+      track.emittedStartTimestampOmitted = timestampOmitted === true;
+    }
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
       this.setPendingCall(callId, {
@@ -1412,6 +1528,7 @@ export class CodexSessionParser {
       explicitDirs?: string[];
       hasInternalConflict?: boolean;
     },
+    suppressedByCutoff = false,
   ): RawAgentEvent[] {
     if (this.evictedCallIds.has(callId)) return [];
     if (this.pendingSubagents.has(callId) || this.startedSubagentIds.has(callId)) {
@@ -1441,8 +1558,15 @@ export class CodexSessionParser {
       }
       return [];
     }
-    this.pendingCalls.delete(callId);
-    if (call.track.compromised || this.startedCalls.get(callId)?.compromised) return [];
+    const hasValidTs = isValidCodexTimestamp(ts);
+    const deferInvalidCompletion = !hasValidTs && !suppressedByCutoff;
+    if (!deferInvalidCompletion) {
+      this.pendingCalls.delete(callId);
+    }
+    if (call.track.compromised || this.startedCalls.get(callId)?.compromised) {
+      this.pendingCalls.delete(callId);
+      return [];
+    }
 
     if (metadata?.hasInternalConflict) {
       this.compromiseCall(callId, call.track);
@@ -1491,10 +1615,12 @@ export class CodexSessionParser {
       }
     }
 
-    call.track.completed = true;
+    if (!deferInvalidCompletion) {
+      call.track.completed = true;
+    }
     this.lastTouchedCallId = callId;
     this.lastTouchedCallHistorical = call.track.historical;
-    if (!this.startedCalls.has(callId)) {
+    if (!deferInvalidCompletion && !this.startedCalls.has(callId)) {
       // If this call was previously evicted from `startedCalls` while still pending (e.g.
       // `maxTrackedCallIds < maxPendingCalls`), tombstone it upon completion so a late mirror
       // cannot reopen it after it leaves `pendingCalls`.
@@ -1540,7 +1666,7 @@ export class CodexSessionParser {
   parseLine(
     rawLine: string,
     fallbackTs = Date.now(),
-    options: { preserveOmittedTimestamp?: boolean } = {},
+    options: CodexParseLineOptions = {},
   ): RawAgentEvent[] {
     this.lastTouchedCallId = undefined;
     this.lastTouchedCallHistorical = false;
@@ -1562,6 +1688,14 @@ export class CodexSessionParser {
       hasTimestamp,
       fallbackTs,
       options.preserveOmittedTimestamp ?? false,
+    );
+    const activeSinceTs = options.sinceTs !== undefined ? options.sinceTs : this.sinceTs;
+    const suppressedByCutoff = options.suppressedByCutoff === true;
+    const eligibleForMirror = isRecordEligibleForMirror(
+      ts,
+      timestampOmitted,
+      activeSinceTs,
+      suppressedByCutoff,
     );
     const finish = (list: RawAgentEvent[]): RawAgentEvent[] => {
       if (timestampOmitted) {
@@ -1622,10 +1756,30 @@ export class CodexSessionParser {
     if (record.type === "event_msg") {
       const msgType = typeof payload.type === "string" ? payload.type : "";
       if (msgType === "user_message" && typeof payload.message === "string") {
-        return finish(this.messageEvent("event_msg", `${id}:user`, ts, "user", payload.message));
+        return finish(
+          this.messageEvent(
+            "event_msg",
+            `${id}:user`,
+            ts,
+            "user",
+            payload.message,
+            eligibleForMirror,
+            timestampOmitted,
+          ),
+        );
       }
       if (msgType === "agent_message" && typeof payload.message === "string") {
-        return finish(this.messageEvent("event_msg", `${id}:agent`, ts, "assistant", payload.message));
+        return finish(
+          this.messageEvent(
+            "event_msg",
+            `${id}:agent`,
+            ts,
+            "assistant",
+            payload.message,
+            eligibleForMirror,
+            timestampOmitted,
+          ),
+        );
       }
       if (msgType === "task_started" && typeof payload.goal === "string" && payload.goal.trim()) {
         return finish([
@@ -1650,6 +1804,9 @@ export class CodexSessionParser {
               payload.working_directory,
               payload.working_dir,
             ),
+            false,
+            eligibleForMirror,
+            timestampOmitted,
           ),
         );
       }
@@ -1699,12 +1856,19 @@ export class CodexSessionParser {
             commandParsed !== undefined &&
             !areCommandsEquivalent(cmdParsed, commandParsed));
         return finish(
-          this.finishToolCall(id, ts, payload.call_id, output, {
-            command: commandParsed ?? cmdParsed,
-            explicitDir: endDirs[0],
-            explicitDirs: endDirs,
-            hasInternalConflict,
-          }),
+          this.finishToolCall(
+            id,
+            ts,
+            payload.call_id,
+            output,
+            {
+              command: commandParsed ?? cmdParsed,
+              explicitDir: endDirs[0],
+              explicitDirs: endDirs,
+              hasInternalConflict,
+            },
+            suppressedByCutoff,
+          ),
         );
       }
       return [];
@@ -1714,13 +1878,25 @@ export class CodexSessionParser {
       const itemType = typeof payload.type === "string" ? payload.type : "";
 
       if (itemType === "message") {
-        const roleRaw = typeof payload.role === "string" ? payload.role : "assistant";
-        const role =
-          roleRaw === "user" || roleRaw === "assistant" || roleRaw === "system" || roleRaw === "developer"
-            ? roleRaw
-            : "assistant";
+        const hasRole =
+          Object.prototype.hasOwnProperty.call(payload, "role") && payload.role !== undefined;
+        const role = normalizeCodexMessageRole(payload.role, hasRole);
+        if (role === null) {
+          if (eligibleForMirror) {
+            this.pendingMirror = undefined;
+          }
+          return [];
+        }
         return finish(
-          this.messageEvent("response_item", `${id}:msg`, ts, role, extractCodexContentText(payload.content)),
+          this.messageEvent(
+            "response_item",
+            `${id}:msg`,
+            ts,
+            role,
+            extractCodexContentText(payload.content),
+            eligibleForMirror,
+            timestampOmitted,
+          ),
         );
       }
 
@@ -1743,6 +1919,9 @@ export class CodexSessionParser {
               payload.cwd,
               payload.working_dir,
             ),
+            false,
+            eligibleForMirror,
+            timestampOmitted,
           ),
         );
       }
@@ -1856,7 +2035,20 @@ export class CodexSessionParser {
           (pathArg !== undefined && filePathArg !== undefined && pathArg !== filePathArg);
         const command = cmdArg ?? commandArg;
         const filePath = pathArg ?? filePathArg;
-        return finish(this.startToolCall(id, ts, callId, name, command, filePath, call, hasInternalConflict));
+        return finish(
+          this.startToolCall(
+            id,
+            ts,
+            callId,
+            name,
+            command,
+            filePath,
+            call,
+            hasInternalConflict,
+            eligibleForMirror,
+            timestampOmitted,
+          ),
+        );
       }
 
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
@@ -1895,7 +2087,7 @@ export class CodexSessionParser {
           ]);
         }
 
-        return finish(this.finishToolCall(id, ts, callId, output));
+        return finish(this.finishToolCall(id, ts, callId, output, undefined, suppressedByCutoff));
       }
     }
 
@@ -1945,6 +2137,7 @@ export class CodexCliAdapter implements PublisherAdapter {
   readonly kind = "codex" as const;
   private readonly sessionsDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly sinceTs?: number;
   private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
   private readonly historyLstatFn: (path: string) => FileStatLike;
   private readonly historyFstatFn: (fd: number) => FileStatLike;
@@ -1953,6 +2146,7 @@ export class CodexCliAdapter implements PublisherAdapter {
   constructor(options: CodexAdapterOptions = {}) {
     this.sessionsDir = options.sessionsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
+    this.sinceTs = options.sinceTs;
     this.historyReadChunk = options.historyReadChunk;
     this.historyLstatFn = options.historyLstatSync ?? ((path) => lstatSync(path, { bigint: true }));
     this.historyFstatFn = options.historyFstatSync ?? ((fd) => fstatSync(fd, { bigint: true }));
@@ -2015,7 +2209,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       session.sourceLocation,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
     );
-    const parser = new CodexSessionParser();
+    const parser = new CodexSessionParser({ sinceTs: this.sinceTs });
     const events: RawAgentEvent[] = [];
     let dev: bigint;
     let ino: bigint;
@@ -2104,7 +2298,7 @@ export class CodexCliAdapter implements PublisherAdapter {
       }
     }
 
-    const parser = handoff?.parser ?? new CodexSessionParser();
+    const parser = handoff?.parser ?? new CodexSessionParser({ sinceTs: this.sinceTs });
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,

@@ -6,7 +6,9 @@ import { CodexSessionParser, normalizeDirForCompare, scrubCodexMessageText } fro
 import { verifyEventWorkspaceContainment } from "../src/adapters/drift-guard.ts";
 import type { RawAgentEvent } from "../src/core/model.ts";
 import { evaluateScope } from "../src/core/scope.ts";
+import { SharedStreamSession } from "../src/core/stream.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
+import { RedactionPipeline } from "../src/security/projection.ts";
 
 function feed(parser: CodexSessionParser, ...records: unknown[]): RawAgentEvent[] {
   return records.flatMap((r, i) => parser.parseLine(JSON.stringify(r), 1_000 + i));
@@ -1163,6 +1165,494 @@ describe("Codex adapter: bounded, fail-closed observed paths (PR #17 review)", (
       expect(dualEndEvents.filter((ev) => ev.kind === "tool_call" && ev.summary.endsWith("(completed)"))).toHaveLength(0);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibility", () => {
+  test("normalizes mixed-case/padded roles so developer/system stay blocked and drops unrecognized explicit roles", () => {
+    const parser = new CodexSessionParser();
+    const blocklist = new PathSourceBlocklist();
+    const pipeline = new RedactionPipeline();
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    session.knock();
+
+    const tsBase = Date.parse("2026-12-06T03:00:00.000Z");
+    const parseRecord = (role: unknown, text: string, idx: number, omitRole = false) =>
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: tsBase + idx * 1_000,
+          type: "response_item",
+          payload: {
+            type: "message",
+            ...(omitRole ? {} : { role }),
+            content: [{ type: "output_text", text }],
+          },
+        }),
+        tsBase + idx * 1_000,
+      );
+
+    // 1. Mixed-case / padded developer and system roles normalize and are blocked by PathSourceBlocklist & projection.
+    const devEvents = parseRecord(" Developer ", "synthetic instruction", 1);
+    expect(devEvents).toHaveLength(1);
+    expect(devEvents[0]).toMatchObject({ kind: "message", role: "developer", text: "synthetic instruction" });
+    expect(blocklist.checkEvent(devEvents[0]!)).toEqual({ blocked: true, reason: "blocked_source" });
+    expect(pipeline.project(devEvents[0]!, 1)).toEqual({ status: "dropped", reason: "blocked_source" });
+    expect(session.ingest(devEvents[0]!)).toEqual({ status: "dropped", reason: "blocked_source" });
+
+    const sysEvents = parseRecord("SYSTEM", "synthetic system policy", 2);
+    expect(sysEvents).toHaveLength(1);
+    expect(sysEvents[0]).toMatchObject({ kind: "message", role: "system", text: "synthetic system policy" });
+    expect(blocklist.checkEvent(sysEvents[0]!)).toEqual({ blocked: true, reason: "blocked_source" });
+    expect(pipeline.project(sysEvents[0]!, 2)).toEqual({ status: "dropped", reason: "blocked_source" });
+    expect(session.ingest(sysEvents[0]!)).toEqual({ status: "dropped", reason: "blocked_source" });
+
+    // Defense-in-depth: blocklist also normalizes mixed-case/padded roles directly.
+    expect(
+      blocklist.checkEvent({
+        id: "direct-dev",
+        ts: tsBase,
+        kind: "message",
+        role: " Developer " as "developer",
+        text: "synthetic direct developer",
+      }),
+    ).toEqual({ blocked: true, reason: "blocked_source" });
+
+    // 2. Unrecognized explicit roles (" tool ", empty, arbitrary strings, non-strings) are dropped instead of defaulting to assistant.
+    const unrecognizedRoles: unknown[] = [
+      " tool ",
+      "TOOL",
+      "function",
+      "custom_internal",
+      "",
+      "   ",
+      null,
+      123,
+      { role: "developer" },
+    ];
+    for (let i = 0; i < unrecognizedRoles.length; i += 1) {
+      const dropped = parseRecord(unrecognizedRoles[i], `synthetic hidden ${i}`, 10 + i);
+      expect(dropped).toEqual([]);
+    }
+
+    // 3. Mixed-case / padded user and assistant roles (and omitted role) normalize cleanly.
+    const userEvents = parseRecord("  UsEr \t", "synthetic user turn", 30);
+    expect(userEvents).toHaveLength(1);
+    expect(userEvents[0]).toMatchObject({ kind: "message", role: "user", text: "synthetic user turn" });
+
+    const assistantEvents = parseRecord(" ASSISTANT ", "synthetic assistant turn", 31);
+    expect(assistantEvents).toHaveLength(1);
+    expect(assistantEvents[0]).toMatchObject({ kind: "message", role: "assistant", text: "synthetic assistant turn" });
+
+    const omittedRoleEvents = parseRecord(undefined, "synthetic omitted role turn", 32, true);
+    expect(omittedRoleEvents).toHaveLength(1);
+    expect(omittedRoleEvents[0]).toMatchObject({
+      kind: "message",
+      role: "assistant",
+      text: "synthetic omitted role turn",
+    });
+
+    // 4. scrubCodexMessageText also normalizes role casing/whitespace.
+    expect(
+      scrubCodexMessageText("<environment_context><cwd>/ws</cwd></environment_context>\nVisible", " ASSISTANT "),
+    ).toBe("<environment_context><cwd>/ws</cwd></environment_context>\nVisible");
+    expect(
+      scrubCodexMessageText("<environment_context><cwd>/ws</cwd></environment_context>\nVisible", " Developer "),
+    ).toBe("Visible");
+  });
+
+  test("invalid timestamp record does not suppress its valid dated mirror in either direction (assistant, user, and tool calls)", () => {
+    const validIso = "2026-12-06T04:00:00.000Z";
+    const validTs = Date.parse(validIso);
+
+    // 1. event_msg.agent_message ("bad" ts) -> response_item.message (valid ts): valid dated copy survives ingestion.
+    {
+      const parser = new CodexSessionParser();
+      const first = parser.parseLine(
+        JSON.stringify({
+          timestamp: "bad",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "synthetic assistant reply" },
+        }),
+      );
+      expect(first).toHaveLength(1);
+      expect(Number.isNaN(first[0]!.ts)).toBe(true);
+
+      const second = parser.parseLine(
+        JSON.stringify({
+          timestamp: validIso,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic assistant reply" }],
+          },
+        }),
+      );
+      expect(second).toHaveLength(1);
+      expect(second[0]).toMatchObject({
+        kind: "message",
+        role: "assistant",
+        text: "synthetic assistant reply",
+        ts: validTs,
+      });
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "all" } },
+      });
+      session.knock();
+      expect(session.ingest(first[0]!)).toEqual({ status: "dropped", reason: "invalid_timestamp" });
+      expect(session.ingest(second[0]!)).toMatchObject({ status: "emitted" });
+    }
+
+    // 2. Reverse direction: response_item.message ("bad" ts) -> event_msg.agent_message (valid ts).
+    {
+      const parser = new CodexSessionParser();
+      const first = parser.parseLine(
+        JSON.stringify({
+          timestamp: "bad",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic reverse reply" }],
+          },
+        }),
+      );
+      expect(first).toHaveLength(1);
+      expect(Number.isNaN(first[0]!.ts)).toBe(true);
+
+      const second = parser.parseLine(
+        JSON.stringify({
+          timestamp: validIso,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "synthetic reverse reply" },
+        }),
+      );
+      expect(second).toHaveLength(1);
+      expect(second[0]).toMatchObject({
+        kind: "message",
+        role: "assistant",
+        text: "synthetic reverse reply",
+        ts: validTs,
+      });
+    }
+
+    // 3. User message mirrors in both directions (event_msg.user_message <-> response_item.message).
+    {
+      const p1 = new CodexSessionParser();
+      p1.parseLine(
+        JSON.stringify({
+          timestamp: "bad",
+          type: "event_msg",
+          payload: { type: "user_message", message: "synthetic user prompt" },
+        }),
+      );
+      const userMirror1 = p1.parseLine(
+        JSON.stringify({
+          timestamp: validIso,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "synthetic user prompt" }],
+          },
+        }),
+      );
+      expect(userMirror1).toHaveLength(1);
+      expect(userMirror1[0]).toMatchObject({ kind: "message", role: "user", text: "synthetic user prompt", ts: validTs });
+
+      const p2 = new CodexSessionParser();
+      p2.parseLine(
+        JSON.stringify({
+          timestamp: null,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "synthetic user prompt 2" }],
+          },
+        }),
+      );
+      const userMirror2 = p2.parseLine(
+        JSON.stringify({
+          timestamp: validIso,
+          type: "event_msg",
+          payload: { type: "user_message", message: "synthetic user prompt 2" },
+        }),
+      );
+      expect(userMirror2).toHaveLength(1);
+      expect(userMirror2[0]).toMatchObject({ kind: "message", role: "user", text: "synthetic user prompt 2", ts: validTs });
+    }
+
+    // 4. An intervening invalid-timestamp message does not consume or clobber an active valid mirror run.
+    {
+      const parser = new CodexSessionParser();
+      const first = parser.parseLine(
+        JSON.stringify({
+          timestamp: validIso,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "synthetic deduped" },
+        }),
+      );
+      const badIntervening = parser.parseLine(
+        JSON.stringify({
+          timestamp: "bad",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic deduped" }],
+          },
+        }),
+      );
+      const validMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: validTs + 10,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic deduped" }],
+          },
+        }),
+      );
+      expect(first).toHaveLength(1);
+      expect(badIntervening).toHaveLength(1);
+      expect(Number.isNaN(badIntervening[0]!.ts)).toBe(true);
+      expect(validMirror).toEqual([]);
+    }
+
+    // 5. Tool mirrors: invalid-timestamp start/end does not suppress valid dated mirror AND still carries prior security paths.
+    {
+      const parser = new CodexSessionParser();
+      parser.parseLine(JSON.stringify({ timestamp: validTs - 100, type: "session_meta", payload: { cwd: "/ws" } }));
+
+      const badStart = parser.parseLine(
+        JSON.stringify({
+          timestamp: "bad",
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: "t-bad-1", command: ["echo", "hi"], cwd: "/ws" },
+        }),
+      );
+      expect(badStart).toHaveLength(1);
+      expect(Number.isNaN(badStart[0]!.ts)).toBe(true);
+
+      const goodStart = parser.parseLine(
+        JSON.stringify({
+          timestamp: validTs,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "shell",
+            call_id: "t-bad-1",
+            arguments: JSON.stringify({ command: ["echo", "hi"], workdir: "/ws" }),
+          },
+        }),
+      );
+      expect(goodStart).toHaveLength(1);
+      expect(goodStart[0]).toMatchObject({ kind: "tool_call", ts: validTs });
+
+      const badEnd = parser.parseLine(
+        JSON.stringify({
+          timestamp: "bad",
+          type: "event_msg",
+          payload: { type: "exec_command_end", call_id: "t-bad-1", stdout: "hi" },
+        }),
+      );
+      expect(badEnd).toHaveLength(1);
+      expect(Number.isNaN(badEnd[0]!.ts)).toBe(true);
+
+      const goodEnd = parser.parseLine(
+        JSON.stringify({
+          timestamp: validTs + 50,
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "t-bad-1", output: "hi" },
+        }),
+      );
+      expect(goodEnd).toHaveLength(1);
+      expect(goodEnd[0]).toMatchObject({ kind: "tool_call", ts: validTs + 50, rawStdout: "hi" });
+    }
+  });
+
+  test("pre-cutoff or omitted-timestamp copy does not suppress a valid post-cutoff dated mirror", () => {
+    const cutoffTs = Date.parse("2026-12-06T05:00:00.000Z");
+
+    // 1. Pre-cutoff event_msg -> post-cutoff response_item (assistant)
+    {
+      const parser = new CodexSessionParser({ sinceTs: cutoffTs });
+      const pre = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs - 1_000,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "synthetic boundary reply" },
+        }),
+      );
+      const post = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs + 500,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic boundary reply" }],
+          },
+        }),
+      );
+      expect(pre).toHaveLength(1);
+      expect(post).toHaveLength(1);
+      expect(post[0]).toMatchObject({
+        kind: "message",
+        role: "assistant",
+        text: "synthetic boundary reply",
+        ts: cutoffTs + 500,
+      });
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "from_now", sinceTs: cutoffTs } },
+      });
+      session.knock();
+      expect(session.ingest(pre[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(session.ingest(post[0]!)).toMatchObject({ status: "emitted" });
+    }
+
+    // 2. Reverse direction: pre-cutoff response_item -> post-cutoff event_msg (user)
+    {
+      const parser = new CodexSessionParser({ sinceTs: cutoffTs });
+      const pre = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs - 500,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "synthetic boundary user" }],
+          },
+        }),
+      );
+      const post = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs + 500,
+          type: "event_msg",
+          payload: { type: "user_message", message: "synthetic boundary user" },
+        }),
+      );
+      expect(pre).toHaveLength(1);
+      expect(post).toHaveLength(1);
+      expect(post[0]).toMatchObject({
+        kind: "message",
+        role: "user",
+        text: "synthetic boundary user",
+        ts: cutoffTs + 500,
+      });
+    }
+
+    // 3. Post-cutoff message -> delayed pre-cutoff mirror -> post-cutoff mirror still deduplicates cleanly.
+    {
+      const parser = new CodexSessionParser({ sinceTs: cutoffTs });
+      const post1 = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs + 100,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "synthetic live msg" },
+        }),
+      );
+      const delayedPre = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs - 100,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic live msg" }],
+          },
+        }),
+      );
+      const post2 = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs + 120,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic live msg" }],
+          },
+        }),
+      );
+      expect(post1).toHaveLength(1);
+      expect(delayedPre).toHaveLength(1);
+      expect(post2).toEqual([]);
+    }
+
+    // 4. Omitted-timestamp copy under preserveOmittedTimestamp does not suppress a dated mirror.
+    {
+      const parser = new CodexSessionParser();
+      const omitted = parser.parseLine(
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "agent_message", message: "synthetic omitted then dated" },
+        }),
+        cutoffTs,
+        { preserveOmittedTimestamp: true },
+      );
+      const dated = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs + 250,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic omitted then dated" }],
+          },
+        }),
+        cutoffTs,
+        { preserveOmittedTimestamp: true },
+      );
+      expect(omitted).toHaveLength(1);
+      expect(omitted[0]!.timestampOmitted).toBe(true);
+      expect(dated).toHaveLength(1);
+      expect(dated[0]!.timestampOmitted).toBeUndefined();
+      expect(dated[0]!.ts).toBe(cutoffTs + 250);
+    }
+
+    // 5. suppressedByCutoff (e.g. from_now priming) does not suppress a subsequent live mirror.
+    {
+      const parser = new CodexSessionParser({ sinceTs: cutoffTs });
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs + 100,
+          type: "event_msg",
+          payload: { type: "agent_message", message: "synthetic primed skew" },
+        }),
+        cutoffTs,
+        { suppressedByCutoff: true },
+      );
+      const liveMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: cutoffTs + 200,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "synthetic primed skew" }],
+          },
+        }),
+      );
+      expect(liveMirror).toHaveLength(1);
+      expect(liveMirror[0]).toMatchObject({
+        kind: "message",
+        role: "assistant",
+        text: "synthetic primed skew",
+        ts: cutoffTs + 200,
+      });
     }
   });
 });

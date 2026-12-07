@@ -577,10 +577,9 @@ export class RedactionPipeline {
                 failClosedOnUnresolvableSymlink: false,
               })
             ) {
-              acc.add("blocked_path");
-            } else {
-              safeTouchedFiles.push(cleanPath(filePath));
+              return { status: "dropped", reason: "blocked_path" };
             }
+            safeTouchedFiles.push(cleanPath(filePath));
           }
         }
 
