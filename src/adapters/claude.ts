@@ -54,6 +54,24 @@ interface PendingSubagentCall {
   parentEventId: string;
   childId: string;
   title: string;
+  cwd?: string;
+}
+
+function mergeStartCwd(base: EventContext, startCwd: string | undefined): EventContext {
+  if (!startCwd) {
+    return base;
+  }
+  if (!base.repoPath) {
+    return { ...base, repoPath: startCwd };
+  }
+  if (base.repoPath === startCwd) {
+    return base;
+  }
+  const extraPaths = base.extraPaths ? [...base.extraPaths] : [];
+  if (!extraPaths.includes(startCwd)) {
+    extraPaths.push(startCwd);
+  }
+  return { ...base, extraPaths };
 }
 
 const FILE_MODIFY_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "edit", "write"]);
@@ -270,7 +288,7 @@ export class ClaudeSessionParser {
   private readonly pendingSubagents = new Map<string, PendingSubagentCall>();
   private readonly pendingTools = new Map<
     string,
-    { toolName: string; filePath?: string; command?: string; summary: string }
+    { toolName: string; filePath?: string; command?: string; summary: string; cwd?: string }
   >();
   private lineSeq = 0;
 
@@ -410,7 +428,7 @@ export class ClaudeSessionParser {
                 status,
                 summary: shortSummary || (block.is_error ? "Subagent failed" : "Subagent completed"),
                 rawTranscript: resultText || undefined,
-                context,
+                context: mergeStartCwd(context, sub.cwd),
               });
               this.pendingSubagents.delete(block.tool_use_id);
               continue;
@@ -429,7 +447,7 @@ export class ClaudeSessionParser {
                 command: pendingTool.command,
                 rawStdout: isReadTool ? undefined : resultText || undefined,
                 rawFileContent: isReadTool ? resultText || undefined : undefined,
-                context,
+                context: mergeStartCwd(context, pendingTool.cwd),
               });
               this.pendingTools.delete(block.tool_use_id);
             }
@@ -481,6 +499,8 @@ export class ClaudeSessionParser {
             const input = block.input;
             const toolUseId = block.id ?? `${baseId}:tool:${blockIdx}`;
 
+            const startCwd = typeof parsed.cwd === "string" && parsed.cwd ? parsed.cwd : undefined;
+
             if (SUBAGENT_TOOLS.has(toolName)) {
               // Strip reminders BEFORE truncating so a cut can never leave a half-open reminder.
               const title =
@@ -491,6 +511,7 @@ export class ClaudeSessionParser {
                 parentEventId: baseId,
                 childId: toolUseId,
                 title: shortTitle,
+                cwd: startCwd,
               });
               events.push({
                 id: `${baseId}:substart:${blockIdx}`,
@@ -525,7 +546,7 @@ export class ClaudeSessionParser {
                 context,
               });
             } else {
-              this.pendingTools.set(toolUseId, { toolName, filePath, command, summary });
+              this.pendingTools.set(toolUseId, { toolName, filePath, command, summary, cwd: startCwd });
               events.push({
                 id: `${baseId}:tool:${blockIdx}`,
                 ts,
@@ -574,18 +595,20 @@ function collectJsonlFiles(rootDir: string, maxDepth = 2): string[] {
   return results;
 }
 
+interface ClaudeHistoryState {
+  sourceLocation: string;
+  offset: number;
+  dev: number;
+  ino: number;
+  parser: ClaudeSessionParser;
+}
+
 export class ClaudeCodeAdapter implements PublisherAdapter {
   readonly kind = "claude" as const;
   private readonly projectsDir?: string;
   private readonly pollIntervalMs: number;
   private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
-  private lastHistoryState?: {
-    sourceLocation: string;
-    offset: number;
-    dev: number;
-    ino: number;
-    parser: ClaudeSessionParser;
-  };
+  private readonly historyStates = new WeakMap<SessionDescriptor, ClaudeHistoryState>();
 
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
@@ -637,7 +660,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    this.lastHistoryState = undefined;
+    this.historyStates.delete(session);
     const pathStat = lstatSync(session.sourceLocation);
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError(`Session source is a symlink or non-file: ${session.sourceLocation}`);
@@ -673,7 +696,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
         (trimmed) => {
           events.push(...parser.parseLine(trimmed));
         },
-        { maxBytes: targetSize, readChunk: this.historyReadChunk },
+        { maxBytes: targetSize, readChunk: this.historyReadChunk, parseCompleteFinalLine: true },
       );
       if (result.eofEarly) {
         throw new SourceLostError(`Session source truncated during read: ${session.sourceLocation}`);
@@ -687,13 +710,13 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       }
     }
 
-    this.lastHistoryState = {
+    this.historyStates.set(session, {
       sourceLocation: session.sourceLocation,
       offset: consumedOffset,
       dev,
       ino,
       parser,
-    };
+    });
     return events;
   }
 
@@ -702,28 +725,24 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    let handoff: typeof this.lastHistoryState;
-    if (
-      session.startOffset === undefined &&
-      this.lastHistoryState?.sourceLocation === session.sourceLocation
-    ) {
-      const candidate = this.lastHistoryState;
-      const pinMatches =
-        (session.pinnedDev === undefined || session.pinnedDev === candidate.dev) &&
-        (session.pinnedIno === undefined || session.pinnedIno === candidate.ino);
-      let currentFileMatches = false;
-      if (pinMatches) {
-        try {
-          const st = lstatSync(session.sourceLocation);
-          currentFileMatches = st.isFile() && st.dev === candidate.dev && st.ino === candidate.ino;
-        } catch {
-          currentFileMatches = false;
+    let handoff: ClaudeHistoryState | undefined;
+    if (session.startOffset !== undefined) {
+      this.historyStates.delete(session);
+    } else {
+      const candidate = this.historyStates.get(session);
+      if (candidate) {
+        if (candidate.sourceLocation !== session.sourceLocation) {
+          this.historyStates.delete(session);
+        } else {
+          if (
+            (session.pinnedDev !== undefined && session.pinnedDev !== candidate.dev) ||
+            (session.pinnedIno !== undefined && session.pinnedIno !== candidate.ino)
+          ) {
+            throw new SourceLostError("Source file identity does not match history handoff");
+          }
+          handoff = candidate;
         }
       }
-      if (pinMatches && currentFileMatches) {
-        handoff = candidate;
-      }
-      this.lastHistoryState = undefined;
     }
     const parser = handoff?.parser ?? new ClaudeSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
@@ -733,10 +752,14 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
     });
-    return tailer.start((line) => {
+    const stop = tailer.start((line) => {
       for (const ev of parser.parseLine(line)) {
         onEvent(ev);
       }
     }, onError);
+    if (handoff) {
+      this.historyStates.delete(session);
+    }
+    return stop;
   }
 }

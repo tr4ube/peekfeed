@@ -37,18 +37,20 @@ export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgen
   return { ...obj, id, ts } as unknown as RawAgentEvent;
 }
 
+interface GenericHistoryState {
+  sourceLocation: string;
+  offset: number;
+  dev: number;
+  ino: number;
+  seq: number;
+}
+
 export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
   private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
-  private lastHistoryState?: {
-    sourceLocation: string;
-    offset: number;
-    dev: number;
-    ino: number;
-    seq: number;
-  };
+  private readonly historyStates = new WeakMap<SessionDescriptor, GenericHistoryState>();
 
   constructor(
     options: {
@@ -87,7 +89,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   }
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    this.lastHistoryState = undefined;
+    this.historyStates.delete(session);
     const pathStat = lstatSync(session.sourceLocation);
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError(`Session source is a symlink or non-file: ${session.sourceLocation}`);
@@ -127,7 +129,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
             events.push(ev);
           }
         },
-        { maxBytes: targetSize, readChunk: this.historyReadChunk },
+        { maxBytes: targetSize, readChunk: this.historyReadChunk, parseCompleteFinalLine: true },
       );
       if (result.eofEarly) {
         throw new SourceLostError(`Session source truncated during read: ${session.sourceLocation}`);
@@ -141,13 +143,13 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       }
     }
 
-    this.lastHistoryState = {
+    this.historyStates.set(session, {
       sourceLocation: session.sourceLocation,
       offset: consumedOffset,
       dev,
       ino,
       seq,
-    };
+    });
     return events;
   }
 
@@ -156,28 +158,24 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
-    let handoff: typeof this.lastHistoryState;
-    if (
-      session.startOffset === undefined &&
-      this.lastHistoryState?.sourceLocation === session.sourceLocation
-    ) {
-      const candidate = this.lastHistoryState;
-      const pinMatches =
-        (session.pinnedDev === undefined || session.pinnedDev === candidate.dev) &&
-        (session.pinnedIno === undefined || session.pinnedIno === candidate.ino);
-      let currentFileMatches = false;
-      if (pinMatches) {
-        try {
-          const st = lstatSync(session.sourceLocation);
-          currentFileMatches = st.isFile() && st.dev === candidate.dev && st.ino === candidate.ino;
-        } catch {
-          currentFileMatches = false;
+    let handoff: GenericHistoryState | undefined;
+    if (session.startOffset !== undefined) {
+      this.historyStates.delete(session);
+    } else {
+      const candidate = this.historyStates.get(session);
+      if (candidate) {
+        if (candidate.sourceLocation !== session.sourceLocation) {
+          this.historyStates.delete(session);
+        } else {
+          if (
+            (session.pinnedDev !== undefined && session.pinnedDev !== candidate.dev) ||
+            (session.pinnedIno !== undefined && session.pinnedIno !== candidate.ino)
+          ) {
+            throw new SourceLostError("Source file identity does not match history handoff");
+          }
+          handoff = candidate;
         }
       }
-      if (pinMatches && currentFileMatches) {
-        handoff = candidate;
-      }
-      this.lastHistoryState = undefined;
     }
     let seq = handoff?.seq ?? 0;
     const tailer = new JsonlFileTailer(session.sourceLocation, {
@@ -187,12 +185,16 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       pinnedIno: session.pinnedIno ?? handoff?.ino,
       startOffset: session.startOffset ?? handoff?.offset,
     });
-    return tailer.start((line) => {
+    const stop = tailer.start((line) => {
       seq += 1;
       const ev = parseGenericEventLine(line, seq);
       if (ev) {
         onEvent(ev);
       }
     }, onError);
+    if (handoff) {
+      this.historyStates.delete(session);
+    }
+    return stop;
   }
 }

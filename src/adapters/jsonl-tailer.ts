@@ -18,14 +18,21 @@ export interface StreamJsonlOptions {
   maxLineBytes?: number;
   /** Optional custom fd chunk reader (defaults to `fs.readSync`). */
   readChunk?: (fd: number, buffer: Buffer, offset: number, length: number, position: number) => number;
+  /**
+   * When true, if bytes remain after the last `0x0a` at `maxBytes` (without early EOF),
+   * decode strictly as UTF-8 and test with `JSON.parse`: if valid complete JSON, emit it
+   * and advance `consumedOffset` to `bytesRead`; otherwise leave it unconsumed so a handoff
+   * tailer reads it once completed. Defaults to false.
+   */
+  parseCompleteFinalLine?: boolean;
 }
 
 export interface StreamJsonlResult {
   /** Total bytes read from the open fd (`<= maxBytes`). */
   bytesRead: number;
-  /** Exact byte offset immediately after the last consumed `0x0a`-terminated line (`<= bytesRead`). */
+  /** Exact byte offset immediately after the last consumed line (`<= bytesRead`). */
   consumedOffset: number;
-  /** True when bytes remain after the last `0x0a` (an incomplete trailing record). */
+  /** True when unconsumed trailing bytes remain after the last consumed line (an incomplete trailing record). */
   hasTrailingIncomplete: boolean;
   /** True when `readSync` reached EOF before `maxBytes` (file shrunk during read). */
   eofEarly: boolean;
@@ -117,6 +124,34 @@ export function streamCompleteJsonlLinesFromFd(
       // Copy out of reused readBuf before the next readSync overwrites it.
       pendingChunks.push(Buffer.from(incoming.subarray(cursor)));
       pendingBytes += tailLen;
+    }
+  }
+
+  if (options.parseCompleteFinalLine && !eofEarly && pendingBytes > 0) {
+    const lineBuf =
+      pendingChunks.length === 1
+        ? pendingChunks[0]!
+        : Buffer.concat(pendingChunks, pendingBytes);
+    let lineEnd = lineBuf.length;
+    if (lineEnd > 0 && lineBuf[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1;
+    }
+    let validFinalLine: string | undefined;
+    try {
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(lineBuf.subarray(0, lineEnd));
+      const trimmed = decoded.trim();
+      if (trimmed) {
+        JSON.parse(trimmed);
+        validFinalLine = trimmed;
+      }
+    } catch {
+      validFinalLine = undefined;
+    }
+    if (validFinalLine !== undefined) {
+      consumedOffset = bytesRead;
+      pendingChunks = [];
+      pendingBytes = 0;
+      onLine(validFinalLine);
     }
   }
 

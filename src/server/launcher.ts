@@ -558,11 +558,17 @@ class PreCutoffPendingTracker {
     if (ev.command && this.blocklist.containsBlockedPathReference(ev.command)) {
       return null;
     }
-    // Keep pre-cutoff filePath in internal-only extraPaths so blocklist checks still see it,
-    // without exposing pre-cutoff path/command/summary text to guests.
-    const nextContext = ev.context ? { ...ev.context } : {};
+    // Preserve all internal-only extraPaths (e.g. start workspace cwd) and keep pre-cutoff
+    // filePath in extraPaths so drift/blocklist/scope checks still see them without exposing
+    // pre-cutoff path/command/summary text to guests.
+    const nextContext = ev.context
+      ? {
+          ...ev.context,
+          ...(ev.context.extraPaths ? { extraPaths: [...ev.context.extraPaths] } : {}),
+        }
+      : {};
     if (ev.filePath !== undefined) {
-      const extraPaths = nextContext.extraPaths ? [...nextContext.extraPaths] : [];
+      const extraPaths = nextContext.extraPaths ?? [];
       if (!extraPaths.includes(ev.filePath)) {
         extraPaths.push(ev.filePath);
       }
@@ -577,9 +583,16 @@ class PreCutoffPendingTracker {
   }
 
   private sanitizePreCutoffSubagentEvent(ev: RawSubagentEvent): RawSubagentEvent {
+    const nextContext = ev.context
+      ? {
+          ...ev.context,
+          ...(ev.context.extraPaths ? { extraPaths: [...ev.context.extraPaths] } : {}),
+        }
+      : undefined;
     return {
       ...ev,
       title: "Subagent",
+      ...(nextContext ? { context: nextContext } : {}),
     };
   }
 
@@ -1594,6 +1607,7 @@ export class PeekfeedLauncherServer {
                     maxBytes: verifiedInfo.size,
                     chunkSize: 64 * 1024,
                     maxLineBytes: MAX_PRIME_LINE_BYTES,
+                    parseCompleteFinalLine: false,
                   },
                 );
                 if (primed.eofEarly) {

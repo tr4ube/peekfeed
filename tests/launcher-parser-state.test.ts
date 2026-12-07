@@ -1273,6 +1273,188 @@ describe("launcher shared history + live parser state", () => {
     const liveRead = events.find((e) => e.kind === "activity" && e.payload.toolName === "read_file");
     expect(liveRead?.kind === "activity" && liveRead.payload.filePath).toBe("sub/after.ts");
   });
+
+  test("Claude shareAll=false (from_now) catches workspace_drift when a pre-cutoff shell tool or subagent started outside workspace completes live with in-workspace cwd", async () => {
+    const now = Date.now();
+    // Part 1: Pre-cutoff Claude Bash tool (no filePath) started in otherWorkspaceDir, completed live in workspaceDir
+    const driftClaudeDir = join(root, "claude-pre-cwd-drift");
+    const sessPath = writeJsonl(
+      join(driftClaudeDir, "proj-alpha", "claude-pre-cwd-drift.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "pre-in-ws",
+        cwd: workspaceDir,
+        timestamp: now - 20_000,
+        message: { role: "assistant", content: "Started in shared workspace" },
+      },
+      {
+        type: "assistant",
+        uuid: "pre-out-bash",
+        cwd: otherWorkspaceDir,
+        timestamp: now - 10_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-pre-outside-bash",
+              name: "Bash",
+              input: { command: "ls -la", description: "Inspect outside repo" },
+            },
+          ],
+        },
+      },
+    );
+
+    const started = await createLauncher({
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: driftClaudeDir,
+        codexSessionsDir: join(root, "codex-empty-claude-drift"),
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    }).start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const claudeSess = sessions.find((s) => s.agent === "claude");
+    expect(claudeSess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: claudeSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    expect(share.paused).toBe(false);
+    const guestToken = await knockGuest(share.localUrl);
+
+    // Complete the outside-workspace shell tool live with an IN-WORKSPACE cwd -> MUST trip workspace_drift!
+    appendFileSync(
+      sessPath,
+      JSON.stringify({
+        type: "user",
+        uuid: "live-in-ws-res",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 200,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu-pre-outside-bash", content: "outside-listing" }],
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    await waitFor(async () => {
+      activeState = (await (
+        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+      ).json()) as { active: boolean; share?: ActiveShareSummary };
+      return activeState.share?.paused === true;
+    });
+
+    expect(activeState.share?.pauseReason).toBe("workspace_drift");
+    expect(await fetchGuestEvents(share.localUrl, guestToken)).toHaveLength(0);
+
+    await launcher!.close();
+    launcher = undefined;
+
+    // Part 2: Pre-cutoff Claude Task subagent started in otherWorkspaceDir, completed live in workspaceDir
+    const subDriftClaudeDir = join(root, "claude-pre-sub-cwd-drift");
+    const subSessPath = writeJsonl(
+      join(subDriftClaudeDir, "proj-alpha", "claude-pre-sub-cwd-drift.jsonl"),
+      Date.now(),
+      {
+        type: "assistant",
+        uuid: "pre-sub-in-ws",
+        cwd: workspaceDir,
+        timestamp: Date.now() - 20_000,
+        message: { role: "assistant", content: "Started in shared workspace" },
+      },
+      {
+        type: "assistant",
+        uuid: "pre-out-sub",
+        cwd: otherWorkspaceDir,
+        timestamp: Date.now() - 10_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-pre-outside-sub",
+              name: "Task",
+              input: { description: "Audit outside repo", prompt: "Inspect external tree" },
+            },
+          ],
+        },
+      },
+    );
+
+    const subStarted = await createLauncher({
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: subDriftClaudeDir,
+        codexSessionsDir: join(root, "codex-empty-claude-sub-drift"),
+        genericDirs: [],
+        includeDefaultAgentDirs: false,
+      },
+    }).start();
+    const subAuth = await bootstrapLauncher(subStarted);
+    const subSessions = (await (
+      await fetch(`${subStarted.localUrl}/api/launcher/sessions`, { headers: subAuth.getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string }> };
+    const subPin = subSessions.sessions.find((s) => s.agent === "claude")!.pin;
+
+    const subStartRes = await fetch(`${subStarted.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: subAuth.postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: subPin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(subStartRes.status).toBe(200);
+    const subShare = (await subStartRes.json()) as ActiveShareSummary;
+    expect(subShare.paused).toBe(false);
+    const subGuest = await knockGuest(subShare.localUrl);
+
+    appendFileSync(
+      subSessPath,
+      JSON.stringify({
+        type: "user",
+        uuid: "live-sub-in-ws-res",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 200,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu-pre-outside-sub", content: "outside subagent summary" }],
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    let subActiveState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    await waitFor(async () => {
+      subActiveState = (await (
+        await fetch(`${subStarted.localUrl}/api/launcher/active`, { headers: subAuth.getHeaders })
+      ).json()) as { active: boolean; share?: ActiveShareSummary };
+      return subActiveState.share?.paused === true;
+    });
+
+    expect(subActiveState.share?.pauseReason).toBe("workspace_drift");
+    expect(await fetchGuestEvents(subShare.localUrl, subGuest)).toHaveLength(0);
+  });
 });
 
 describe("adapter readHistory() -> watch() handoff", () => {
@@ -1616,7 +1798,8 @@ describe("adapter readHistory() -> watch() handoff", () => {
       await stop();
     }
 
-    // Also verify rotation without explicit pins in watch() discards stale handoff instead of reusing old parser/offset
+    // Reusing the SAME descriptor after rotation enforces the handoff (dev, ino) pin and rejects with SourceLostError,
+    // keeping the handoff intact until pinned tailer startup succeeds (so a retry also rejects).
     const history2 = await adapter.readHistory(baseDesc);
     expect(history2.length).toBeGreaterThanOrEqual(2);
     const tmpReplacement2 = join(root, "claude-rotate.replacement2.jsonl");
@@ -1633,8 +1816,14 @@ describe("adapter readHistory() -> watch() handoff", () => {
     renameSync(tmpReplacement2, sessPath);
     expect(lstatSync(sessPath).size).toBeGreaterThanOrEqual(newStat.size);
 
+    await expect(adapter.watch(baseDesc, () => {})).rejects.toThrow(SourceLostError);
+    // Handoff was NOT deleted on failed pinned startup, so a second attempt also rejects instead of silently opening the new file
+    await expect(adapter.watch(baseDesc, () => {})).rejects.toThrow(SourceLostError);
+
+    // Watching with a fresh descriptor (no prior history handoff) opens the replacement cleanly with a fresh parser
+    const freshDesc = ClaudeCodeAdapter.descriptorForFile(sessPath);
     const liveNoPin: RawAgentEvent[] = [];
-    const stopNoPin = await adapter.watch(baseDesc, (ev) => liveNoPin.push(ev));
+    const stopNoPin = await adapter.watch(freshDesc, (ev) => liveNoPin.push(ev));
     try {
       appendFileSync(
         sessPath,
@@ -1710,6 +1899,24 @@ describe("adapter readHistory() -> watch() handoff", () => {
     } finally {
       await stop();
     }
+
+    // Reusing the SAME descriptor after rotation enforces the handoff (dev, ino) pin and rejects with SourceLostError
+    // on repeated attempts until pinned tailer startup succeeds.
+    expect((await adapter.readHistory(baseDesc)).length).toBeGreaterThanOrEqual(2);
+    const tmpReplacement2 = join(root, "generic-rotate.replacement2.jsonl");
+    writeFileSync(
+      tmpReplacement2,
+      JSON.stringify({
+        ts: 3000,
+        kind: "message",
+        role: "assistant",
+        text: "Second generic replacement padding ".repeat(30),
+      }) + "\n",
+      "utf8",
+    );
+    renameSync(tmpReplacement2, logPath);
+    await expect(adapter.watch(baseDesc, () => {})).rejects.toThrow(SourceLostError);
+    await expect(adapter.watch(baseDesc, () => {})).rejects.toThrow(SourceLostError);
   });
 
   test("streamCompleteJsonlLinesFromFd bounds reads strictly to snapshot maxBytes and handles multi-chunk UTF-8 boundaries", async () => {
@@ -1875,6 +2082,415 @@ describe("adapter readHistory() -> watch() handoff", () => {
       expect(live[0]!.kind === "message" && live[0]!.text).toBe("Fresh generic post-trunc");
     } finally {
       await stop();
+    }
+  });
+
+  test("ClaudeCodeAdapter isolates per-descriptor handoffs across interleaved readers and consumes handoff on explicit startOffset", async () => {
+    const sessPath = join(root, "claude-interleaved.jsonl");
+    writeFileSync(
+      sessPath,
+      [
+        { type: "assistant", timestamp: 1000, message: { role: "assistant", content: "Initial msg" } },
+        {
+          type: "assistant",
+          uuid: "u-tool-a",
+          timestamp: 1001,
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-a", name: "Bash", input: { command: "echo A", description: "Tool A" } }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    const adapter = new ClaudeCodeAdapter({ pollIntervalMs: 25 });
+    const descA = ClaudeCodeAdapter.descriptorForFile(sessPath);
+    const descB = ClaudeCodeAdapter.descriptorForFile(sessPath);
+
+    // Reader A reads initial history (lines 1..2)
+    const histA = await adapter.readHistory(descA);
+    expect(histA.map((e) => e.id)).toEqual(["claude-1:asst", "u-tool-a:tool:1"]);
+
+    // Middle records arrive on the SAME inode before Reader B reads history
+    appendFileSync(
+      sessPath,
+      [
+        { type: "assistant", timestamp: 1002, message: { role: "assistant", content: "Middle msg" } },
+        {
+          type: "assistant",
+          uuid: "u-tool-b",
+          timestamp: 1003,
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-b", name: "Bash", input: { command: "echo B", description: "Tool B" } }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    // Reader B reads history (lines 1..4) — must NOT clobber Reader A's offset or parser state!
+    const histB = await adapter.readHistory(descB);
+    expect(histB.map((e) => e.id)).toEqual([
+      "claude-1:asst",
+      "u-tool-a:tool:1",
+      "claude-3:asst",
+      "u-tool-b:tool:1",
+    ]);
+
+    const liveA: RawAgentEvent[] = [];
+    const liveB: RawAgentEvent[] = [];
+    const stopA = await adapter.watch(descA, (ev) => liveA.push(ev));
+    const stopB = await adapter.watch(descB, (ev) => liveB.push(ev));
+    try {
+      // Reader A must receive the middle records (lines 3..4) while Reader B receives none yet
+      await waitFor(() => liveA.length >= 2);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(liveA.map((e) => e.id)).toEqual(["claude-3:asst", "u-tool-b:tool:1"]);
+      expect(liveB).toHaveLength(0);
+
+      // Append final live completions for BOTH tools + a UUID-less message (lines 5..6)
+      appendFileSync(
+        sessPath,
+        [
+          {
+            type: "user",
+            uuid: "u-res-ab",
+            timestamp: 1004,
+            message: {
+              role: "user",
+              content: [
+                { type: "tool_result", tool_use_id: "tu-a", content: "res A" },
+                { type: "tool_result", tool_use_id: "tu-b", content: "res B" },
+              ],
+            },
+          },
+          { type: "assistant", timestamp: 1005, message: { role: "assistant", content: "Final live msg" } },
+        ]
+          .map((r) => JSON.stringify(r) + "\n")
+          .join(""),
+        "utf8",
+      );
+
+      await waitFor(() => liveA.length >= 5 && liveB.length >= 3);
+      expect(liveA.map((e) => e.id)).toEqual([
+        "claude-3:asst",
+        "u-tool-b:tool:1",
+        "u-res-ab:res:1",
+        "u-res-ab:res:2",
+        "claude-6:asst",
+      ]);
+      expect(liveB.map((e) => e.id)).toEqual([
+        "u-res-ab:res:1",
+        "u-res-ab:res:2",
+        "claude-6:asst",
+      ]);
+    } finally {
+      await stopA();
+      await stopB();
+    }
+
+    // Explicit startOffset on the SAME descriptor must delete its cached handoff so a later watch() does not reuse it
+    const explicitPath = join(root, "claude-explicit-consume.jsonl");
+    writeFileSync(
+      explicitPath,
+      [
+        {
+          type: "assistant",
+          uuid: "u-stale",
+          timestamp: 2000,
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-stale", name: "Bash", input: { command: "echo STALE_HANDOFF" } }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+    const sameDesc = ClaudeCodeAdapter.descriptorForFile(explicitPath);
+    expect(await adapter.readHistory(sameDesc)).toHaveLength(1);
+
+    // Watch with explicit startOffset=0 on the SAME descriptor object -> consumes & deletes the cached handoff
+    sameDesc.startOffset = 0;
+    const replayed: RawAgentEvent[] = [];
+    const stopReplay = await adapter.watch(sameDesc, (ev) => replayed.push(ev));
+    try {
+      await waitFor(() => replayed.length >= 1);
+      expect(replayed[0]!.id).toBe("u-stale:tool:1");
+    } finally {
+      await stopReplay();
+    }
+
+    // Remove startOffset and watch SAME descriptor again -> must NOT resurrect the deleted handoff!
+    delete sameDesc.startOffset;
+    const afterExplicit: RawAgentEvent[] = [];
+    const stopAfter = await adapter.watch(sameDesc, (ev) => afterExplicit.push(ev));
+    try {
+      appendFileSync(
+        explicitPath,
+        [
+          {
+            type: "user",
+            uuid: "u-stale-res",
+            timestamp: 2001,
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "tu-stale", content: "ignored" }],
+            },
+          },
+          { type: "assistant", timestamp: 2002, message: { role: "assistant", content: "Fresh after explicit" } },
+        ]
+          .map((r) => JSON.stringify(r) + "\n")
+          .join(""),
+        "utf8",
+      );
+      await waitFor(() => afterExplicit.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(afterExplicit).toHaveLength(1);
+      // Fresh parser: line 1 was u-stale-res (unmatched -> no event), line 2 is UUID-less -> claude-2:asst
+      expect(afterExplicit[0]!.id).toBe("claude-2:asst");
+      expect(JSON.stringify(afterExplicit)).not.toContain("STALE_HANDOFF");
+    } finally {
+      await stopAfter();
+    }
+  });
+
+  test("GenericJsonlAdapter isolates per-descriptor handoffs across interleaved readers and consumes handoff on explicit startOffset", async () => {
+    const logPath = join(root, "generic-interleaved.jsonl");
+    writeFileSync(
+      logPath,
+      JSON.stringify({ ts: 1000, kind: "goal_update", goal: "Initial goal" }) + "\n",
+      "utf8",
+    );
+
+    const adapter = new GenericJsonlAdapter({ filePath: logPath, pollIntervalMs: 25 });
+    const descA = GenericJsonlAdapter.descriptorForFile(logPath);
+    const descB = GenericJsonlAdapter.descriptorForFile(logPath);
+
+    // Reader A reads record 1
+    expect((await adapter.readHistory(descA)).map((e) => e.id)).toEqual(["generic-1"]);
+
+    // Record 2 arrives on the same inode before Reader B reads history
+    appendFileSync(
+      logPath,
+      JSON.stringify({ ts: 1001, kind: "message", role: "assistant", text: "Middle record" }) + "\n",
+      "utf8",
+    );
+
+    // Reader B reads records 1..2 — must NOT overwrite Reader A's handoff!
+    expect((await adapter.readHistory(descB)).map((e) => e.id)).toEqual(["generic-1", "generic-2"]);
+
+    const liveA: RawAgentEvent[] = [];
+    const liveB: RawAgentEvent[] = [];
+    const stopA = await adapter.watch(descA, (ev) => liveA.push(ev));
+    const stopB = await adapter.watch(descB, (ev) => liveB.push(ev));
+    try {
+      await waitFor(() => liveA.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(liveA.map((e) => e.id)).toEqual(["generic-2"]);
+      expect(liveB).toHaveLength(0);
+
+      appendFileSync(
+        logPath,
+        JSON.stringify({ ts: 1002, kind: "message", role: "assistant", text: "Live record 3" }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => liveA.length >= 2 && liveB.length >= 1);
+      expect(liveA.map((e) => e.id)).toEqual(["generic-2", "generic-3"]);
+      expect(liveB.map((e) => e.id)).toEqual(["generic-3"]);
+    } finally {
+      await stopA();
+      await stopB();
+    }
+
+    // Explicit startOffset on the SAME descriptor consumes its handoff so a later watch() starts fresh (seq=0)
+    const explicitPath = join(root, "generic-explicit-consume.jsonl");
+    writeFileSync(
+      explicitPath,
+      [
+        { ts: 2000, kind: "goal_update", goal: "One" },
+        { ts: 2001, kind: "message", role: "assistant", text: "Two" },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+    const sameDesc = GenericJsonlAdapter.descriptorForFile(explicitPath);
+    expect((await adapter.readHistory(sameDesc)).map((e) => e.id)).toEqual(["generic-1", "generic-2"]);
+
+    sameDesc.startOffset = 0;
+    const replayed: RawAgentEvent[] = [];
+    const stopReplay = await adapter.watch(sameDesc, (ev) => replayed.push(ev));
+    try {
+      await waitFor(() => replayed.length >= 2);
+      expect(replayed.map((e) => e.id)).toEqual(["generic-1", "generic-2"]);
+    } finally {
+      await stopReplay();
+    }
+
+    delete sameDesc.startOffset;
+    const afterExplicit: RawAgentEvent[] = [];
+    const stopAfter = await adapter.watch(sameDesc, (ev) => afterExplicit.push(ev));
+    try {
+      appendFileSync(
+        explicitPath,
+        JSON.stringify({ ts: 2002, kind: "message", role: "assistant", text: "Fresh after explicit" }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => afterExplicit.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(afterExplicit).toHaveLength(1);
+      // Fresh seq counter (generic-1, NOT generic-3 from the deleted handoff)
+      expect(afterExplicit[0]!.id).toBe("generic-1");
+    } finally {
+      await stopAfter();
+    }
+  });
+
+  test("ClaudeCodeAdapter parses a complete final JSON line without trailing newline, avoids duplication on later newline, and still defers incomplete JSON", async () => {
+    // Part 1: Complete final JSON line without trailing '\n'
+    const completePath = join(root, "claude-eof-no-nl.jsonl");
+    const line1 =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-eof-1",
+        timestamp: 1000,
+        message: { role: "assistant", content: "Line 1 with newline" },
+      }) + "\n";
+    const line2NoNl = JSON.stringify({
+      type: "assistant",
+      uuid: "u-eof-2",
+      timestamp: 1001,
+      message: { role: "assistant", content: "Final line 🚀 without newline" },
+    });
+    writeFileSync(completePath, line1 + line2NoNl, "utf8");
+
+    const adapter = new ClaudeCodeAdapter({ pollIntervalMs: 25 });
+    const desc = ClaudeCodeAdapter.descriptorForFile(completePath);
+    const history = await adapter.readHistory(desc);
+    expect(history.map((e) => e.id)).toEqual(["u-eof-1:asst", "u-eof-2:asst"]);
+    expect(history[1]!.kind === "message" && history[1]!.text).toBe("Final line 🚀 without newline");
+
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc, (ev) => live.push(ev));
+    try {
+      // Appending '\n' alone must NOT duplicate line 2; a subsequent record must arrive once with monotonic seq (claude-3)
+      appendFileSync(completePath, "\n", "utf8");
+      await new Promise((r) => setTimeout(r, 70));
+      expect(live).toHaveLength(0);
+
+      appendFileSync(
+        completePath,
+        JSON.stringify({ type: "assistant", timestamp: 1002, message: { role: "assistant", content: "Live after EOF" } }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => live.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(live).toHaveLength(1);
+      expect(live[0]!.id).toBe("claude-3:asst");
+      expect(live[0]!.kind === "message" && live[0]!.text).toBe("Live after EOF");
+    } finally {
+      await stop();
+    }
+
+    // Part 2: Incomplete/partial JSON line at EOF is deferred to watch() and delivered once
+    const partialPath = join(root, "claude-eof-partial.jsonl");
+    const fullLine2 =
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-partial-2",
+        timestamp: 2001,
+        message: { role: "assistant", content: "Deferred partial record" },
+      }) + "\n";
+    const cut = Math.floor(fullLine2.length / 2);
+    writeFileSync(partialPath, line1 + fullLine2.slice(0, cut), "utf8");
+
+    const partialDesc = ClaudeCodeAdapter.descriptorForFile(partialPath);
+    const partialHistory = await adapter.readHistory(partialDesc);
+    expect(partialHistory.map((e) => e.id)).toEqual(["u-eof-1:asst"]);
+
+    const partialLive: RawAgentEvent[] = [];
+    const stopPartial = await adapter.watch(partialDesc, (ev) => partialLive.push(ev));
+    try {
+      appendFileSync(partialPath, fullLine2.slice(cut), "utf8");
+      await waitFor(() => partialLive.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(partialLive).toHaveLength(1);
+      expect(partialLive[0]!.id).toBe("u-partial-2:asst");
+      expect(partialLive[0]!.kind === "message" && partialLive[0]!.text).toBe("Deferred partial record");
+    } finally {
+      await stopPartial();
+    }
+  });
+
+  test("GenericJsonlAdapter parses a complete final JSON line without trailing newline, avoids duplication on later newline, and still defers incomplete JSON", async () => {
+    // Part 1: Complete final JSON line without trailing '\n'
+    const completePath = join(root, "generic-eof-no-nl.jsonl");
+    const line1 = JSON.stringify({ ts: 1000, kind: "goal_update", goal: "Line 1" }) + "\n";
+    const line2NoNl = JSON.stringify({
+      ts: 1001,
+      kind: "message",
+      role: "assistant",
+      text: "Final generic 🚀 without newline",
+    });
+    writeFileSync(completePath, line1 + line2NoNl, "utf8");
+
+    const adapter = new GenericJsonlAdapter({ filePath: completePath, pollIntervalMs: 25 });
+    const desc = GenericJsonlAdapter.descriptorForFile(completePath);
+    const history = await adapter.readHistory(desc);
+    expect(history.map((e) => e.id)).toEqual(["generic-1", "generic-2"]);
+    expect(history[1]!.kind === "message" && history[1]!.text).toBe("Final generic 🚀 without newline");
+
+    const live: RawAgentEvent[] = [];
+    const stop = await adapter.watch(desc, (ev) => live.push(ev));
+    try {
+      appendFileSync(completePath, "\n", "utf8");
+      await new Promise((r) => setTimeout(r, 70));
+      expect(live).toHaveLength(0);
+
+      appendFileSync(
+        completePath,
+        JSON.stringify({ ts: 1002, kind: "message", role: "assistant", text: "Generic live after EOF" }) + "\n",
+        "utf8",
+      );
+      await waitFor(() => live.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(live).toHaveLength(1);
+      expect(live[0]!.id).toBe("generic-3");
+      expect(live[0]!.kind === "message" && live[0]!.text).toBe("Generic live after EOF");
+    } finally {
+      await stop();
+    }
+
+    // Part 2: Incomplete/partial JSON line at EOF is deferred to watch() and delivered once
+    const partialPath = join(root, "generic-eof-partial.jsonl");
+    const fullLine2 =
+      JSON.stringify({ ts: 2001, kind: "message", role: "assistant", text: "Deferred generic partial" }) + "\n";
+    const cut = Math.floor(fullLine2.length / 2);
+    writeFileSync(partialPath, line1 + fullLine2.slice(0, cut), "utf8");
+
+    const partialDesc = GenericJsonlAdapter.descriptorForFile(partialPath);
+    const partialHistory = await adapter.readHistory(partialDesc);
+    expect(partialHistory.map((e) => e.id)).toEqual(["generic-1"]);
+
+    const partialLive: RawAgentEvent[] = [];
+    const stopPartial = await adapter.watch(partialDesc, (ev) => partialLive.push(ev));
+    try {
+      appendFileSync(partialPath, fullLine2.slice(cut), "utf8");
+      await waitFor(() => partialLive.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(partialLive).toHaveLength(1);
+      expect(partialLive[0]!.id).toBe("generic-2");
+      expect(partialLive[0]!.kind === "message" && partialLive[0]!.text).toBe("Deferred generic partial");
+    } finally {
+      await stopPartial();
     }
   });
 });
