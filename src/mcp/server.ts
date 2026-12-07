@@ -107,6 +107,7 @@ export const MAX_REMOTE_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const MAX_REMOTE_ERROR_BYTES = 64 * 1024;
 export const MAX_MCP_TOOL_OUTPUT_BYTES = 2 * 1024 * 1024;
 export const MAX_MCP_STDIO_REQUEST_BYTES = 256 * 1024;
+export const MAX_MCP_STDIO_IN_FLIGHT_REQUESTS = 16;
 const MAX_MCP_STDIO_FRAME_BYTES = MAX_MCP_TOOL_OUTPUT_BYTES * 3 + 64 * 1024;
 const MAX_RECENT_EVENTS_LIMIT = 200;
 const MAX_SEARCH_EVENTS = 200;
@@ -617,17 +618,21 @@ function parseProjectedAttachment(
   scrub: StringScrubber = IDENTITY_SCRUBBER,
 ): ProjectedAttachment {
   if (!isPlainObject(raw)) invalidRemoteResponse();
+  const shared = expectBoolean(raw.shared);
   const attachment: ProjectedAttachment = {
     id: expectString(raw.id, scrub),
     name: expectString(raw.name, scrub),
     mimeType: expectString(raw.mimeType, scrub),
     kind: expectEnum(raw.kind, ATTACHMENT_KINDS),
-    shared: expectBoolean(raw.shared),
+    shared,
   };
   const summary = expectOptionalString(raw.summary, scrub);
   if (summary !== undefined) attachment.summary = summary;
   const url = expectOptionalString(raw.url, scrub);
-  if (url !== undefined) attachment.url = url;
+  if (url !== undefined) {
+    if (!shared) invalidRemoteResponse();
+    attachment.url = url;
+  }
   return attachment;
 }
 
@@ -658,10 +663,12 @@ export function parseProjectedStreamEvent(
         payload: { goal: expectString(p.goal, scrub) },
       };
     case "activity": {
+      const suppressedFields = expectEnumArray(p.suppressedFields, ACTIVITY_SUPPRESSED_FIELDS);
+      const suppressed = new Set(suppressedFields);
       const payload: Extract<ProjectedStreamEvent, { kind: "activity" }>["payload"] = {
         toolName: expectString(p.toolName, scrub),
         summary: expectString(p.summary, scrub),
-        suppressedFields: expectEnumArray(p.suppressedFields, ACTIVITY_SUPPRESSED_FIELDS),
+        suppressedFields,
       };
       const filePath = expectOptionalString(p.filePath, scrub);
       if (filePath !== undefined) payload.filePath = filePath;
@@ -672,23 +679,34 @@ export function parseProjectedStreamEvent(
       const diffPatch = expectOptionalString(p.diffPatch, scrub);
       if (diffPatch !== undefined) payload.diffPatch = diffPatch;
       const rawStdout = expectOptionalString(p.rawStdout, scrub);
-      if (rawStdout !== undefined) payload.rawStdout = rawStdout;
+      if (rawStdout !== undefined) {
+        if (suppressed.has("rawStdout")) invalidRemoteResponse();
+        payload.rawStdout = rawStdout;
+      }
       const rawFileContent = expectOptionalString(p.rawFileContent, scrub);
-      if (rawFileContent !== undefined) payload.rawFileContent = rawFileContent;
+      if (rawFileContent !== undefined) {
+        if (suppressed.has("rawFileContent")) invalidRemoteResponse();
+        payload.rawFileContent = rawFileContent;
+      }
       return { ...base, kind: "activity", payload };
     }
     case "file_change": {
+      const suppressedFields = expectEnumArray(p.suppressedFields, FILE_CHANGE_SUPPRESSED_FIELDS);
+      const suppressed = new Set(suppressedFields);
       const payload: Extract<ProjectedStreamEvent, { kind: "file_change" }>["payload"] = {
         filePath: expectString(p.filePath, scrub),
         changeType: expectEnum(p.changeType, FILE_CHANGE_TYPES),
-        suppressedFields: expectEnumArray(p.suppressedFields, FILE_CHANGE_SUPPRESSED_FIELDS),
+        suppressedFields,
       };
       const diffSummary = expectOptionalString(p.diffSummary, scrub);
       if (diffSummary !== undefined) payload.diffSummary = diffSummary;
       const diffPatch = expectOptionalString(p.diffPatch, scrub);
       if (diffPatch !== undefined) payload.diffPatch = diffPatch;
       const rawFileContent = expectOptionalString(p.rawFileContent, scrub);
-      if (rawFileContent !== undefined) payload.rawFileContent = rawFileContent;
+      if (rawFileContent !== undefined) {
+        if (suppressed.has("rawFileContent")) invalidRemoteResponse();
+        payload.rawFileContent = rawFileContent;
+      }
       return { ...base, kind: "file_change", payload };
     }
     case "chat": {
@@ -711,22 +729,29 @@ export function parseProjectedStreamEvent(
       return { ...base, kind: "chat", payload };
     }
     case "subagent_summary": {
+      const logsHidden = expectBoolean(p.logsHidden);
       const payload: Extract<ProjectedStreamEvent, { kind: "subagent_summary" }>["payload"] = {
         parentEventId: expectString(p.parentEventId, scrub),
         childId: expectString(p.childId, scrub),
         title: expectString(p.title, scrub),
         status: expectEnum(p.status, SUBAGENT_STATUSES),
         touchedFiles: expectStringArray(p.touchedFiles, scrub),
-        logsHidden: expectBoolean(p.logsHidden),
+        logsHidden,
       };
       const parentChildId = expectOptionalString(p.parentChildId, scrub);
       if (parentChildId !== undefined) payload.parentChildId = parentChildId;
       const summary = expectOptionalString(p.summary, scrub);
       if (summary !== undefined) payload.summary = summary;
       const transcript = expectOptionalString(p.transcript, scrub);
-      if (transcript !== undefined) payload.transcript = transcript;
+      if (transcript !== undefined) {
+        if (logsHidden) invalidRemoteResponse();
+        payload.transcript = transcript;
+      }
       const toolLog = expectOptionalString(p.toolLog, scrub);
-      if (toolLog !== undefined) payload.toolLog = toolLog;
+      if (toolLog !== undefined) {
+        if (logsHidden) invalidRemoteResponse();
+        payload.toolLog = toolLog;
+      }
       return { ...base, kind: "subagent_summary", payload };
     }
     default:
@@ -1396,16 +1421,25 @@ export interface BoundedStdioLineReaderOptions {
   onOversizedLine: (maxLineBytes: number) => void;
 }
 
+export interface BoundedStdioLineReaderHandle {
+  close: () => void;
+  pause: () => void;
+  resume: () => void;
+}
+
 /**
  * Reads newline-delimited UTF-8 frames from a ReadableStream while strictly bounding
  * in-memory buffering per line. If a frame exceeds `maxLineBytes` (even before any newline
  * arrives), buffered chunks are immediately discarded, `onOversizedLine` is invoked once,
  * and remaining bytes until the next `\n` are ignored in O(1) memory.
+ *
+ * Supports backpressure via `pause()` / `resume()`, stopping mid-chunk if paused during
+ * `onLine` / `onOversizedLine` and deferring EOF until queued chunk remainders drain.
  */
 export function attachBoundedStdioLineReader(
   input: NodeJS.ReadableStream,
   options: BoundedStdioLineReaderOptions,
-): { close: () => void } {
+): BoundedStdioLineReaderHandle {
   const maxLineBytes =
     typeof options.maxLineBytes === "number" &&
     Number.isSafeInteger(options.maxLineBytes) &&
@@ -1413,10 +1447,15 @@ export function attachBoundedStdioLineReader(
       ? options.maxLineBytes
       : MAX_MCP_STDIO_REQUEST_BYTES;
   const chunks: Buffer[] = [];
+  const pendingChunks: Array<{ buf: Buffer; offset: number }> = [];
   let bufferedBytes = 0;
   // Tracks a single trailing CR right after an exact-limit payload, valid only if immediately followed by LF.
   let pendingTrailingCr = false;
   let discarding = false;
+  let paused = false;
+  let inputPaused = false;
+  let endPending = false;
+  let draining = false;
   let closed = false;
 
   const resetBuffer = () => {
@@ -1439,98 +1478,94 @@ export function attachBoundedStdioLineReader(
     options.onLine(stripped.toString("utf8"));
   };
 
-  const onData = (chunk: Buffer | Uint8Array | string) => {
-    if (closed) {
-      return;
-    }
-    const buf = Buffer.isBuffer(chunk)
-      ? chunk
-      : typeof chunk === "string"
-        ? Buffer.from(chunk, "utf8")
-        : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-
-    let offset = 0;
-    while (offset < buf.length && !closed) {
-      const nlIdx = buf.indexOf(0x0a, offset);
+  const processChunk = (entry: { buf: Buffer; offset: number }) => {
+    const { buf } = entry;
+    while (entry.offset < buf.length && !closed && !paused) {
+      const nlIdx = buf.indexOf(0x0a, entry.offset);
 
       if (discarding) {
         if (nlIdx === -1) {
+          entry.offset = buf.length;
           break;
         }
         discarding = false;
-        offset = nlIdx + 1;
+        entry.offset = nlIdx + 1;
         continue;
       }
 
       if (pendingTrailingCr) {
-        if (buf[offset] === 0x0a) {
+        if (buf[entry.offset] === 0x0a) {
           const lineBuf = takeBufferedLine();
-          offset += 1;
+          entry.offset += 1;
           emitLine(lineBuf, false);
           continue;
         }
         resetBuffer();
         if (nlIdx === -1) {
           discarding = true;
+          entry.offset = buf.length;
           options.onOversizedLine(maxLineBytes);
           break;
         }
-        offset = nlIdx + 1;
+        entry.offset = nlIdx + 1;
         options.onOversizedLine(maxLineBytes);
         continue;
       }
 
       if (nlIdx === -1) {
-        const remaining = buf.length - offset;
+        const remaining = buf.length - entry.offset;
         const nextTotal = bufferedBytes + remaining;
         if (nextTotal > maxLineBytes) {
           if (nextTotal === maxLineBytes + 1 && buf[buf.length - 1] === 0x0d) {
             const payloadRemaining = remaining - 1;
             if (payloadRemaining > 0) {
               // Copy slice so a small tail cannot retain a much larger backing chunk buffer.
-              chunks.push(Buffer.from(buf.subarray(offset, buf.length - 1)));
+              chunks.push(Buffer.from(buf.subarray(entry.offset, buf.length - 1)));
               bufferedBytes += payloadRemaining;
             }
             pendingTrailingCr = true;
+            entry.offset = buf.length;
           } else {
             resetBuffer();
             discarding = true;
+            entry.offset = buf.length;
             options.onOversizedLine(maxLineBytes);
           }
         } else if (remaining > 0) {
           // Copy slice so a small tail cannot retain a much larger backing chunk buffer.
-          chunks.push(Buffer.from(buf.subarray(offset)));
+          chunks.push(Buffer.from(buf.subarray(entry.offset)));
           bufferedBytes += remaining;
+          entry.offset = buf.length;
         }
         break;
       }
 
-      const segmentLen = nlIdx - offset;
+      const segmentLen = nlIdx - entry.offset;
       const hasTrailingCrInBuf = segmentLen > 0 && buf[nlIdx - 1] === 0x0d;
       const effectiveSegmentLen = hasTrailingCrInBuf ? segmentLen - 1 : segmentLen;
       if (bufferedBytes + effectiveSegmentLen > maxLineBytes) {
         resetBuffer();
-        offset = nlIdx + 1;
+        entry.offset = nlIdx + 1;
         options.onOversizedLine(maxLineBytes);
         continue;
       }
 
       let lineBuf: Buffer;
       if (chunks.length === 0) {
-        lineBuf = buf.subarray(offset, offset + effectiveSegmentLen);
+        lineBuf = buf.subarray(entry.offset, entry.offset + effectiveSegmentLen);
       } else {
         if (effectiveSegmentLen > 0) {
-          chunks.push(buf.subarray(offset, offset + effectiveSegmentLen));
+          chunks.push(buf.subarray(entry.offset, entry.offset + effectiveSegmentLen));
         }
         lineBuf = Buffer.concat(chunks, bufferedBytes + effectiveSegmentLen);
       }
       resetBuffer();
-      offset = nlIdx + 1;
+      entry.offset = nlIdx + 1;
       emitLine(lineBuf, segmentLen === 0);
     }
   };
 
-  const onEnd = () => {
+  const finishEnd = () => {
     if (closed) {
       return;
     }
@@ -1546,15 +1581,101 @@ export function attachBoundedStdioLineReader(
     }
   };
 
+  const drainPending = () => {
+    if (draining || paused || closed) {
+      return;
+    }
+    draining = true;
+    try {
+      while (!paused && !closed) {
+        if (pendingChunks.length > 0) {
+          const head = pendingChunks[0]!;
+          processChunk(head);
+          if (head.offset >= head.buf.length) {
+            pendingChunks.shift();
+          }
+          continue;
+        }
+        if (endPending) {
+          endPending = false;
+          finishEnd();
+          continue;
+        }
+        break;
+      }
+    } finally {
+      draining = false;
+    }
+
+    if (!paused && !closed && pendingChunks.length === 0 && !endPending && inputPaused) {
+      inputPaused = false;
+      if (typeof input.resume === "function") {
+        input.resume();
+      }
+    }
+  };
+
+  const onData = (chunk: Buffer | Uint8Array | string) => {
+    if (closed) {
+      return;
+    }
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === "string"
+        ? Buffer.from(chunk, "utf8")
+        : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (buf.length === 0) {
+      return;
+    }
+    pendingChunks.push({ buf, offset: 0 });
+    drainPending();
+  };
+
+  const onEnd = () => {
+    if (closed) {
+      return;
+    }
+    if (paused || draining || pendingChunks.length > 0) {
+      endPending = true;
+      return;
+    }
+    finishEnd();
+  };
+
+  const pause = () => {
+    if (closed || paused) {
+      return;
+    }
+    paused = true;
+    if (!inputPaused && typeof input.pause === "function") {
+      inputPaused = true;
+      input.pause();
+    }
+  };
+
+  const resume = () => {
+    if (closed || !paused) {
+      return;
+    }
+    paused = false;
+    drainPending();
+  };
+
   input.on("data", onData);
   input.on("end", onEnd);
 
   return {
+    pause,
+    resume,
     close: () => {
       if (closed) {
         return;
       }
       closed = true;
+      paused = false;
+      inputPaused = false;
+      endPending = false;
+      pendingChunks.length = 0;
       resetBuffer();
       discarding = false;
       input.off("data", onData);
@@ -1566,55 +1687,171 @@ export function attachBoundedStdioLineReader(
   };
 }
 
+export interface StdioJsonRpcServerOptions {
+  maxLineBytes?: number;
+  maxResponseFrameBytes?: number;
+  maxInFlightRequests?: number;
+}
+
 /**
- * Runs a standard read-only MCP server over newline-delimited JSON-RPC on stdin/stdout,
- * compatible with Claude Code, Codex CLI, Cursor, Gemini CLI, OpenCode, and any MCP host.
+ * Runs a newline-delimited JSON-RPC handler over stdio with bounded in-flight concurrency
+ * and output backpressure (`output.write() === false` pauses input until `drain`).
  */
-export function serveMcpOverStdio(
-  client: ReadOnlyStreamClient,
+export function serveJsonRpcOverStdio(
+  handleRequest: (request: JsonRpcRequest) => Promise<JsonRpcResponse | null>,
   input: NodeJS.ReadableStream = process.stdin,
   output: NodeJS.WritableStream = process.stdout,
+  options: StdioJsonRpcServerOptions = {},
 ): { close: () => void } {
-  return attachBoundedStdioLineReader(input, {
-    maxLineBytes: MAX_MCP_STDIO_REQUEST_BYTES,
+  const maxLineBytes =
+    typeof options.maxLineBytes === "number" &&
+    Number.isSafeInteger(options.maxLineBytes) &&
+    options.maxLineBytes > 0
+      ? options.maxLineBytes
+      : MAX_MCP_STDIO_REQUEST_BYTES;
+  const maxResponseFrameBytes =
+    typeof options.maxResponseFrameBytes === "number" &&
+    Number.isSafeInteger(options.maxResponseFrameBytes) &&
+    options.maxResponseFrameBytes > 0
+      ? options.maxResponseFrameBytes
+      : MAX_MCP_STDIO_FRAME_BYTES;
+  const maxInFlight =
+    typeof options.maxInFlightRequests === "number" &&
+    Number.isSafeInteger(options.maxInFlightRequests) &&
+    options.maxInFlightRequests > 0
+      ? options.maxInFlightRequests
+      : MAX_MCP_STDIO_IN_FLIGHT_REQUESTS;
+
+  let closed = false;
+  let inFlight = 0;
+  let waitingForDrain = false;
+  const pendingWrites: string[] = [];
+
+  let reader: BoundedStdioLineReaderHandle | undefined;
+
+  const updateBackpressure = () => {
+    if (closed || !reader) {
+      return;
+    }
+    if (inFlight >= maxInFlight || waitingForDrain || pendingWrites.length > 0) {
+      reader.pause();
+    } else {
+      reader.resume();
+    }
+  };
+
+  const close = () => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    waitingForDrain = false;
+    pendingWrites.length = 0;
+    if (typeof output.off === "function") {
+      output.off("drain", onDrain);
+      output.off("close", onOutputClose);
+    } else if (typeof output.removeListener === "function") {
+      output.removeListener("drain", onDrain);
+      output.removeListener("close", onOutputClose);
+    }
+    reader?.close();
+  };
+
+  const onOutputClose = () => {
+    close();
+  };
+
+  const writeRawFrame = (frame: string) => {
+    if (closed) {
+      return;
+    }
+    try {
+      const ok = output.write(frame);
+      if (ok === false && !closed && typeof output.once === "function") {
+        waitingForDrain = true;
+        output.once("drain", onDrain);
+      }
+    } catch {
+      // Output stream is gone; nothing more to do.
+      pendingWrites.length = 0;
+      waitingForDrain = false;
+      if ((output as { destroyed?: boolean }).destroyed) {
+        close();
+      }
+    }
+  };
+
+  const flushPendingWrites = () => {
+    while (!closed && !waitingForDrain && pendingWrites.length > 0) {
+      const frame = pendingWrites.shift()!;
+      writeRawFrame(frame);
+    }
+  };
+
+  const onDrain = () => {
+    if (closed) {
+      return;
+    }
+    waitingForDrain = false;
+    flushPendingWrites();
+    updateBackpressure();
+  };
+
+  const enqueueWrite = (frame: string) => {
+    if (closed) {
+      return;
+    }
+    if (waitingForDrain || pendingWrites.length > 0) {
+      pendingWrites.push(frame);
+    } else {
+      writeRawFrame(frame);
+    }
+    updateBackpressure();
+  };
+
+  if (typeof output.once === "function") {
+    output.once("close", onOutputClose);
+  }
+
+  reader = attachBoundedStdioLineReader(input, {
+    maxLineBytes,
     onOversizedLine: (limit) => {
+      const errResp: JsonRpcResponse = {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: `Request frame exceeded ${limit} byte limit`,
+        },
+      };
+      enqueueWrite(`${JSON.stringify(errResp)}\n`);
+    },
+    onLine: (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        return;
+      }
+      let req: JsonRpcRequest | undefined;
       try {
+        req = JSON.parse(trimmed) as JsonRpcRequest;
+      } catch {
         const errResp: JsonRpcResponse = {
           jsonrpc: "2.0",
           id: null,
-          error: {
-            code: -32600,
-            message: `Request frame exceeded ${limit} byte limit`,
-          },
+          error: { code: -32700, message: "Parse error" },
         };
-        output.write(`${JSON.stringify(errResp)}\n`);
-      } catch {
-        // Output stream is gone; nothing more to do.
+        enqueueWrite(`${JSON.stringify(errResp)}\n`);
+        return;
       }
-    },
-    onLine: (line) => {
-      void (async () => {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          return;
-        }
-        let req: JsonRpcRequest | undefined;
-        try {
-          try {
-            req = JSON.parse(trimmed) as JsonRpcRequest;
-          } catch {
-            const errResp: JsonRpcResponse = {
-              jsonrpc: "2.0",
-              id: null,
-              error: { code: -32700, message: "Parse error" },
-            };
-            output.write(`${JSON.stringify(errResp)}\n`);
-            return;
-          }
 
-          const resp = await handleMcpJsonRpcRequest(req, client);
-          if (resp) {
-            output.write(`${serializeBoundedCompactJson(resp, MAX_MCP_STDIO_FRAME_BYTES)}\n`);
+      inFlight += 1;
+      updateBackpressure();
+
+      void (async () => {
+        try {
+          const resp = await handleRequest(req);
+          if (resp && !closed) {
+            enqueueWrite(`${serializeBoundedCompactJson(resp, maxResponseFrameBytes)}\n`);
           }
         } catch {
           const isValidNotification =
@@ -1623,22 +1860,44 @@ export function serveMcpOverStdio(
             req.jsonrpc === "2.0" &&
             typeof req.method === "string" &&
             (!("id" in req) || req.id === undefined);
-          if (isValidNotification) {
-            return;
-          }
-          // Never let a malformed or unexpected request become an unhandled rejection.
-          try {
+          if (!isValidNotification && !closed) {
+            // Never let a malformed or unexpected request become an unhandled rejection.
             const errResp: JsonRpcResponse = {
               jsonrpc: "2.0",
               id: null,
               error: { code: -32603, message: "Internal error" },
             };
-            output.write(`${JSON.stringify(errResp)}\n`);
-          } catch {
-            // Output stream is gone; nothing more to do.
+            enqueueWrite(`${JSON.stringify(errResp)}\n`);
           }
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
+          updateBackpressure();
         }
       })();
     },
   });
+
+  return { close };
+}
+
+/**
+ * Runs a standard read-only MCP server over newline-delimited JSON-RPC on stdin/stdout,
+ * compatible with Claude Code, Codex CLI, Cursor, Gemini CLI, OpenCode, and any MCP host.
+ */
+export function serveMcpOverStdio(
+  client: ReadOnlyStreamClient,
+  input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stdout,
+  options?: StdioJsonRpcServerOptions,
+): { close: () => void } {
+  return serveJsonRpcOverStdio(
+    (req) => handleMcpJsonRpcRequest(req, client),
+    input,
+    output,
+    {
+      maxLineBytes: MAX_MCP_STDIO_REQUEST_BYTES,
+      maxResponseFrameBytes: MAX_MCP_STDIO_FRAME_BYTES,
+      ...options,
+    },
+  );
 }

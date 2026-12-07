@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { PeekfeedPublisherMcpServer, servePublisherMcpOverStdio } from "../src/mcp/publisher-server.ts";
 import {
   handleMcpJsonRpcRequest,
+  MAX_MCP_STDIO_IN_FLIGHT_REQUESTS,
   MAX_MCP_STDIO_REQUEST_BYTES,
   serveMcpOverStdio,
   type ReadOnlyStreamClient,
@@ -315,4 +316,453 @@ describe("MCP JSON-RPC hardening: bounded chunked stdio frame limits", () => {
       expect(eofResponses).toEqual([oversizedError]);
     });
   }
+});
+
+describe("MCP JSON-RPC hardening: bounded stdio concurrency and output backpressure", () => {
+  const waitTick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+
+  async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error("Timed out waiting for condition");
+      }
+      await waitTick(5);
+    }
+  }
+
+  test("serveMcpOverStdio bounds in-flight concurrency, pauses stdin, and preserves EOF tail line", async () => {
+    let activeInFlight = 0;
+    let maxObservedInFlight = 0;
+    const pendingResolvers: Array<() => void> = [];
+
+    const slowClient: ReadOnlyStreamClient = {
+      getStatus: () =>
+        new Promise((resolve) => {
+          activeInFlight += 1;
+          if (activeInFlight > maxObservedInFlight) {
+            maxObservedInFlight = activeInFlight;
+          }
+          pendingResolvers.push(() => {
+            activeInFlight -= 1;
+            resolve({
+              streamId: "stream-bound",
+              publisher: { kind: "codex" },
+              state: "active",
+              admissionMode: "auto",
+              disclosure: {
+                level: "activity_only",
+                includeRawStdout: false,
+                includeRawFileContent: false,
+                includeSubagentLogs: false,
+                attachmentPolicy: "summary_only",
+                redactPii: true,
+              },
+              allowedGuestViews: ["activity_only"],
+              createdAt: 1_700_000_000_000,
+              expiresAt: 1_700_003_600_000,
+              remainingMs: 3_600_000,
+              viewerCount: 0,
+              pendingKnockCount: 0,
+              activeFiles: [],
+              subagents: [],
+              latestSeq: 0,
+            });
+          });
+        }),
+      getRecentEvents: () => [],
+      getDiffSummary: () => [],
+      searchEvents: () => [],
+    };
+
+    const totalRequests = MAX_MCP_STDIO_IN_FLIGHT_REQUESTS * 2 + 5;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let outBuf = "";
+    output.on("data", (chunk) => {
+      outBuf += chunk.toString("utf8");
+    });
+
+    const handle = serveMcpOverStdio(slowClient, input, output);
+    try {
+      // Send all requests in a single chunk, omitting the final trailing newline to verify EOF tail preservation.
+      const lines = Array.from({ length: totalRequests }, (_, idx) =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: idx + 1,
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        }),
+      );
+      input.write(lines.join("\n"));
+      input.end();
+
+      await waitUntil(() => pendingResolvers.length === MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      await waitTick(25);
+      expect(activeInFlight).toBe(MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      expect(maxObservedInFlight).toBe(MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      expect(input.isPaused()).toBe(true);
+
+      // Release one request at a time initially and verify concurrency stays strictly bounded.
+      const first = pendingResolvers.shift()!;
+      first();
+      await waitUntil(() => pendingResolvers.length === MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      expect(maxObservedInFlight).toBe(MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+
+      // Drain the remaining requests in waves.
+      while (pendingResolvers.length > 0 || outBuf.split("\n").filter(Boolean).length < totalRequests) {
+        const batch = pendingResolvers.splice(0, pendingResolvers.length);
+        for (const release of batch) {
+          release();
+        }
+        await waitTick(10);
+      }
+
+      const responses = outBuf
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { id: number; result?: { isError?: boolean } });
+      expect(responses).toHaveLength(totalRequests);
+      expect(maxObservedInFlight).toBe(MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      const seenIds = new Set(responses.map((r) => r.id));
+      for (let id = 1; id <= totalRequests; id += 1) {
+        expect(seenIds.has(id)).toBe(true);
+      }
+      for (const resp of responses) {
+        expect(resp.result?.isError).toBe(false);
+      }
+    } finally {
+      handle.close();
+    }
+  });
+
+  test("servePublisherMcpOverStdio bounds in-flight concurrency, pauses stdin, and preserves EOF tail line", async () => {
+    let activeInFlight = 0;
+    let maxObservedInFlight = 0;
+    const pendingResolvers: Array<() => void> = [];
+
+    const sidecar = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () =>
+        new Promise<Response>((resolve) => {
+          activeInFlight += 1;
+          if (activeInFlight > maxObservedInFlight) {
+            maxObservedInFlight = activeInFlight;
+          }
+          pendingResolvers.push(() => {
+            activeInFlight -= 1;
+            resolve(
+              Response.json({
+                status: {
+                  streamId: "pub-bound",
+                  state: "active",
+                  admissionMode: "auto",
+                  disclosure: { level: "activity_only" },
+                  viewerCount: 0,
+                  pendingKnockCount: 0,
+                  remainingMs: 60_000,
+                },
+              }),
+            );
+          });
+        }),
+    });
+
+    const totalRequests = MAX_MCP_STDIO_IN_FLIGHT_REQUESTS * 2 + 3;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let outBuf = "";
+    output.on("data", (chunk) => {
+      outBuf += chunk.toString("utf8");
+    });
+
+    const handle = servePublisherMcpOverStdio(
+      {
+        localUrl: `http://127.0.0.1:${sidecar.port}`,
+        hostToken: "synth_host_token_bound",
+        env: {},
+      },
+      input,
+      output,
+    );
+    try {
+      const lines = Array.from({ length: totalRequests }, (_, idx) =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: idx + 1,
+          method: "tools/call",
+          params: { name: "peek_publish_status", arguments: {} },
+        }),
+      );
+      input.write(lines.join("\n"));
+      input.end();
+
+      await waitUntil(() => pendingResolvers.length === MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      await waitTick(25);
+      expect(activeInFlight).toBe(MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      expect(maxObservedInFlight).toBe(MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      expect(input.isPaused()).toBe(true);
+
+      // Drain requests and verify every response completes without exceeding the bound.
+      while (pendingResolvers.length > 0 || outBuf.split("\n").filter(Boolean).length < totalRequests) {
+        const batch = pendingResolvers.splice(0, pendingResolvers.length);
+        for (const release of batch) {
+          release();
+        }
+        await waitTick(10);
+      }
+
+      const responses = outBuf
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { id: number; result?: { isError?: boolean } });
+      expect(responses).toHaveLength(totalRequests);
+      expect(maxObservedInFlight).toBe(MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      const seenIds = new Set(responses.map((r) => r.id));
+      for (let id = 1; id <= totalRequests; id += 1) {
+        expect(seenIds.has(id)).toBe(true);
+      }
+      for (const resp of responses) {
+        expect(resp.result?.isError).toBe(false);
+      }
+    } finally {
+      handle.close();
+      sidecar.stop(true);
+    }
+  });
+
+  for (const [label, startServer] of [
+    [
+      "serveMcpOverStdio",
+      (i: PassThrough, o: Writable) => serveMcpOverStdio(client, i, o),
+    ],
+    [
+      "servePublisherMcpOverStdio",
+      (i: PassThrough, o: Writable) => servePublisherMcpOverStdio({ env: {} }, i, o),
+    ],
+  ] as const) {
+    test(`${label} respects output.write() === false backpressure and resumes only after drain`, async () => {
+      const input = new PassThrough();
+      const writtenFrames: string[] = [];
+      const pendingWriteCallbacks: Array<() => void> = [];
+      let writeCalls = 0;
+
+      // highWaterMark: 1 guarantees every frame returns false from output.write() until its callback fires + drain emits.
+      const slowOutput = new Writable({
+        highWaterMark: 1,
+        write(chunk, _encoding, callback) {
+          writtenFrames.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+          pendingWriteCallbacks.push(() => callback());
+        },
+      });
+      const origWrite = slowOutput.write.bind(slowOutput);
+      slowOutput.write = ((...args: Parameters<Writable["write"]>) => {
+        writeCalls += 1;
+        return origWrite(...args);
+      }) as Writable["write"];
+
+      const totalRequests = 24;
+      const handle = startServer(input, slowOutput);
+      try {
+        const lines = Array.from({ length: totalRequests }, (_, idx) =>
+          idx === 0
+            ? "not-valid-json"
+            : JSON.stringify({ jsonrpc: "2.0", id: idx, method: "ping" }),
+        );
+        input.write(`${lines.join("\n")}\n`);
+        input.end();
+
+        await waitUntil(() => writeCalls >= 1);
+        await waitTick(30);
+
+        // First synchronous parse-error write returned false -> reader paused immediately mid-chunk;
+        // no further output.write() calls may happen while waiting for drain.
+        expect(writeCalls).toBe(1);
+        expect(pendingWriteCallbacks).toHaveLength(1);
+        expect(input.isPaused()).toBe(true);
+
+        // Release drain one frame at a time and verify writes never outrun drain.
+        let drained = 0;
+        while (writtenFrames.length < totalRequests || pendingWriteCallbacks.length > 0) {
+          const cb = pendingWriteCallbacks.shift();
+          if (cb) {
+            drained += 1;
+            cb();
+            await waitTick(8);
+            // At most one new write is accepted per drain cycle before output.write() returns false again.
+            expect(writeCalls).toBeLessThanOrEqual(drained + 1);
+          } else {
+            await waitTick(8);
+          }
+        }
+
+        const parsed = writtenFrames
+          .join("")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { id: number | null; error?: { code: number }; result?: unknown });
+        expect(parsed).toHaveLength(totalRequests);
+        expect(parsed[0]).toEqual({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        });
+        const seenPingIds = new Set(parsed.slice(1).map((r) => r.id));
+        for (let id = 1; id < totalRequests; id += 1) {
+          expect(seenPingIds.has(id)).toBe(true);
+        }
+      } finally {
+        handle.close();
+        expect(slowOutput.listenerCount("drain")).toBe(0);
+      }
+    });
+
+    test(`${label} cleans up drain listeners and drops late writes on close()`, async () => {
+      const input = new PassThrough();
+      let writeCalls = 0;
+      const pendingCbs: Array<() => void> = [];
+      const slowOutput = new Writable({
+        highWaterMark: 1,
+        write(_chunk, _enc, cb) {
+          pendingCbs.push(() => cb());
+        },
+      });
+      const origWrite = slowOutput.write.bind(slowOutput);
+      slowOutput.write = ((...args: Parameters<Writable["write"]>) => {
+        writeCalls += 1;
+        return origWrite(...args);
+      }) as Writable["write"];
+
+      const handle = startServer(input, slowOutput);
+      input.write(
+        'not-json\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
+      );
+      await waitUntil(() => writeCalls === 1);
+      expect(slowOutput.listenerCount("drain")).toBe(1);
+
+      handle.close();
+      expect(slowOutput.listenerCount("drain")).toBe(0);
+      expect(input.listenerCount("data")).toBe(0);
+
+      // Draining after close must not resume reading or write buffered lines.
+      for (const cb of pendingCbs.splice(0)) {
+        cb();
+      }
+      await waitTick(25);
+      expect(writeCalls).toBe(1);
+    });
+  }
+
+  test("serveMcpOverStdio keeps input paused when in-flight requests drain into a backpressured output", async () => {
+    const resolvers: Array<() => void> = [];
+    const startedIds: number[] = [];
+    let callIdx = 0;
+    const deferredClient: ReadOnlyStreamClient = {
+      getStatus: () =>
+        new Promise((resolve) => {
+          callIdx += 1;
+          startedIds.push(callIdx);
+          resolvers.push(() =>
+            resolve({
+              streamId: "stream-combo",
+              publisher: { kind: "codex" },
+              state: "active",
+              admissionMode: "auto",
+              disclosure: {
+                level: "activity_only",
+                includeRawStdout: false,
+                includeRawFileContent: false,
+                includeSubagentLogs: false,
+                attachmentPolicy: "summary_only",
+                redactPii: true,
+              },
+              allowedGuestViews: ["activity_only"],
+              createdAt: 1_700_000_000_000,
+              expiresAt: 1_700_003_600_000,
+              remainingMs: 3_600_000,
+              viewerCount: 0,
+              pendingKnockCount: 0,
+              activeFiles: [],
+              subagents: [],
+              latestSeq: 0,
+            }),
+          );
+        }),
+      getRecentEvents: () => [],
+      getDiffSummary: () => [],
+      searchEvents: () => [],
+    };
+
+    const input = new PassThrough();
+    const writtenFrames: string[] = [];
+    const pendingWriteCbs: Array<() => void> = [];
+    let writeCalls = 0;
+    const slowOutput = new Writable({
+      highWaterMark: 1,
+      write(chunk, _enc, cb) {
+        writtenFrames.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+        pendingWriteCbs.push(() => cb());
+      },
+    });
+    const origWrite = slowOutput.write.bind(slowOutput);
+    slowOutput.write = ((...args: Parameters<Writable["write"]>) => {
+      writeCalls += 1;
+      return origWrite(...args);
+    }) as Writable["write"];
+
+    const total = MAX_MCP_STDIO_IN_FLIGHT_REQUESTS + 6;
+    const handle = serveMcpOverStdio(deferredClient, input, slowOutput);
+    try {
+      const lines = Array.from({ length: total }, (_, idx) =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: idx + 1,
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        }),
+      );
+      input.write(`${lines.join("\n")}\n`);
+      input.end();
+
+      // Wait until the first batch of MAX_MCP_STDIO_IN_FLIGHT_REQUESTS is in flight.
+      await waitUntil(() => resolvers.length === MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      expect(input.isPaused()).toBe(true);
+
+      // Resolve ALL 16 in-flight requests while output is stalled; only 1 write may hit output.write(),
+      // and no 17th request may start even though inFlight has dropped to 0!
+      for (const release of resolvers.splice(0)) {
+        release();
+      }
+      await waitTick(30);
+      expect(writeCalls).toBe(1);
+      expect(startedIds).toHaveLength(MAX_MCP_STDIO_IN_FLIGHT_REQUESTS);
+      expect(input.isPaused()).toBe(true);
+
+      // Drain writes and resolve any newly started requests until all responses are written.
+      while (writtenFrames.length < total || pendingWriteCbs.length > 0 || resolvers.length > 0) {
+        const cb = pendingWriteCbs.shift();
+        if (cb) {
+          cb();
+        }
+        for (const release of resolvers.splice(0)) {
+          release();
+        }
+        await waitTick(8);
+      }
+
+      const parsed = writtenFrames
+        .join("")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { id: number; result?: { isError?: boolean } });
+      expect(parsed).toHaveLength(total);
+      expect(new Set(parsed.map((r) => r.id)).size).toBe(total);
+      for (const resp of parsed) {
+        expect(resp.result?.isError).toBe(false);
+      }
+    } finally {
+      handle.close();
+    }
+  });
 });

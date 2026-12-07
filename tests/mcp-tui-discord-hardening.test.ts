@@ -10520,4 +10520,343 @@ describe("PR #28 Astra re-review round 2: launcher host state, picker retryable 
     expect(unsafeUrlUi.cmd).not.toContain("bun run src/cli.ts watch");
     expect(unsafeUrlUi.copyDisabled).toBe(true);
   });
+
+  test("rejects contradictory private/suppressed fields in parseProjectedStreamEvent and remote MCP responses", async () => {
+    const secretSentinel = "SYNTH_PRIVATE_SECRET_99412";
+    const token = "pf_guest_contradictory_99412";
+
+    const contradictoryCases: Array<{ label: string; event: unknown }> = [
+      {
+        label: "subagent_summary with logsHidden=true and transcript",
+        event: {
+          seq: 1,
+          id: "ev-sub-1",
+          ts: 1_700_000_000_100,
+          kind: "subagent_summary",
+          payload: {
+            parentEventId: "ev-parent",
+            childId: "child-1",
+            title: "Worker",
+            status: "done",
+            touchedFiles: [],
+            logsHidden: true,
+            transcript: `hidden transcript ${secretSentinel}`,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary with logsHidden=true and toolLog",
+        event: {
+          seq: 2,
+          id: "ev-sub-2",
+          ts: 1_700_000_000_200,
+          kind: "subagent_summary",
+          payload: {
+            parentEventId: "ev-parent",
+            childId: "child-2",
+            title: "Worker",
+            status: "done",
+            touchedFiles: [],
+            logsHidden: true,
+            toolLog: `hidden tool log ${secretSentinel}`,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary with logsHidden=true and empty transcript",
+        event: {
+          seq: 3,
+          id: "ev-sub-3",
+          ts: 1_700_000_000_300,
+          kind: "subagent_summary",
+          payload: {
+            parentEventId: "ev-parent",
+            childId: "child-3",
+            title: "Worker",
+            status: "running",
+            touchedFiles: [],
+            logsHidden: true,
+            transcript: "",
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary with logsHidden=true and empty toolLog",
+        event: {
+          seq: 4,
+          id: "ev-sub-4",
+          ts: 1_700_000_000_400,
+          kind: "subagent_summary",
+          payload: {
+            parentEventId: "ev-parent",
+            childId: "child-4",
+            title: "Worker",
+            status: "running",
+            touchedFiles: [],
+            logsHidden: true,
+            toolLog: "",
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "activity with suppressedFields=['rawStdout'] and rawStdout present",
+        event: {
+          seq: 5,
+          id: "ev-act-1",
+          ts: 1_700_000_000_500,
+          kind: "activity",
+          payload: {
+            toolName: "Bash",
+            summary: "Ran command",
+            suppressedFields: ["rawStdout"],
+            rawStdout: `leaked stdout ${secretSentinel}`,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "activity with suppressedFields=['rawFileContent'] and rawFileContent present",
+        event: {
+          seq: 6,
+          id: "ev-act-2",
+          ts: 1_700_000_000_600,
+          kind: "activity",
+          payload: {
+            toolName: "Read",
+            summary: "Read file",
+            suppressedFields: ["rawFileContent"],
+            rawFileContent: `leaked file ${secretSentinel}`,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "activity with both suppressedFields and empty rawStdout",
+        event: {
+          seq: 7,
+          id: "ev-act-3",
+          ts: 1_700_000_000_700,
+          kind: "activity",
+          payload: {
+            toolName: "Bash",
+            summary: "Ran command",
+            suppressedFields: ["rawStdout", "rawFileContent"],
+            rawStdout: "",
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "file_change with suppressedFields=['rawFileContent'] and rawFileContent present",
+        event: {
+          seq: 8,
+          id: "ev-fc-1",
+          ts: 1_700_000_000_800,
+          kind: "file_change",
+          payload: {
+            filePath: "src/app.ts",
+            changeType: "modify",
+            suppressedFields: ["rawFileContent"],
+            rawFileContent: `leaked file change ${secretSentinel}`,
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "file_change with suppressedFields=['rawFileContent'] and empty rawFileContent",
+        event: {
+          seq: 9,
+          id: "ev-fc-2",
+          ts: 1_700_000_000_900,
+          kind: "file_change",
+          payload: {
+            filePath: "src/app.ts",
+            changeType: "modify",
+            suppressedFields: ["rawFileContent"],
+            rawFileContent: "",
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat attachment with shared=false and url present",
+        event: {
+          seq: 10,
+          id: "ev-chat-1",
+          ts: 1_700_000_001_000,
+          kind: "chat",
+          payload: {
+            role: "assistant",
+            speaker: { name: "Agent", kind: "agent" },
+            text: "Attached file",
+            attachments: [
+              {
+                id: "att-hidden",
+                name: "diagram.png",
+                mimeType: "image/png",
+                kind: "image",
+                shared: false,
+                url: `/api/stream/attachments/att-hidden?leak=${secretSentinel}`,
+              },
+            ],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+    ];
+
+    // 1. Direct parser fails closed on every contradictory event.
+    for (const tc of contradictoryCases) {
+      expect(() => parseProjectedStreamEvent(tc.event)).toThrow(
+        "Invalid JSON response from peekfeed host",
+      );
+    }
+
+    // 2. Valid non-contradictory counterparts continue to parse cleanly.
+    const validEvents = [
+      {
+        seq: 11,
+        id: "ev-sub-hidden-ok",
+        ts: 1_700_000_001_100,
+        kind: "subagent_summary",
+        payload: {
+          parentEventId: "ev-parent",
+          childId: "child-ok-1",
+          title: "Worker",
+          status: "done",
+          touchedFiles: ["src/a.ts"],
+          summary: "Safe summary while logs hidden",
+          logsHidden: true,
+        },
+        redactions: { count: 0, categories: [] },
+      },
+      {
+        seq: 12,
+        id: "ev-sub-visible-ok",
+        ts: 1_700_000_001_200,
+        kind: "subagent_summary",
+        payload: {
+          parentEventId: "ev-parent",
+          childId: "child-ok-2",
+          title: "Worker",
+          status: "done",
+          touchedFiles: [],
+          logsHidden: false,
+          transcript: "Allowed transcript",
+          toolLog: "Allowed tool log",
+        },
+        redactions: { count: 0, categories: [] },
+      },
+      {
+        seq: 13,
+        id: "ev-act-partial-ok",
+        ts: 1_700_000_001_300,
+        kind: "activity",
+        payload: {
+          toolName: "Read",
+          summary: "Read file",
+          suppressedFields: ["rawStdout"],
+          rawFileContent: "Allowed file content",
+        },
+        redactions: { count: 0, categories: [] },
+      },
+      {
+        seq: 14,
+        id: "ev-fc-ok",
+        ts: 1_700_000_001_400,
+        kind: "file_change",
+        payload: {
+          filePath: "src/app.ts",
+          changeType: "modify",
+          suppressedFields: [],
+          rawFileContent: "Allowed file change content",
+        },
+        redactions: { count: 0, categories: [] },
+      },
+      {
+        seq: 15,
+        id: "ev-chat-att-ok",
+        ts: 1_700_000_001_500,
+        kind: "chat",
+        payload: {
+          role: "assistant",
+          speaker: { name: "Agent", kind: "agent" },
+          text: "Attachments",
+          attachments: [
+            {
+              id: "att-unshared",
+              name: "private.png",
+              mimeType: "image/png",
+              kind: "image",
+              shared: false,
+            },
+            {
+              id: "att-shared",
+              name: "public.png",
+              mimeType: "image/png",
+              kind: "image",
+              shared: true,
+              url: "/api/stream/attachments/att-shared",
+            },
+          ],
+        },
+        redactions: { count: 0, categories: [] },
+      },
+    ];
+    for (const validEv of validEvents) {
+      expect(parseProjectedStreamEvent(validEv)).toEqual(validEv);
+    }
+
+    // 3. End-to-end RemoteHttpStreamClient + MCP JSON-RPC rejects contradictory events without leaking private fields.
+    let currentEvents: unknown[] = [];
+    const srv = await startTempServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/api/stream/events" || url.pathname === "/api/stream/search") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ events: currentEvents, nextCursor: 10 }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(srv.baseUrl, token);
+      for (const tc of contradictoryCases) {
+        currentEvents = [tc.event];
+        for (const [toolName, args] of [
+          ["peek_recent_events", {}],
+          ["peek_search", { query: "Worker" }],
+        ] as const) {
+          const resp = await handleMcpJsonRpcRequest(
+            {
+              jsonrpc: "2.0",
+              id: `contradictory-${toolName}-${tc.label}`,
+              method: "tools/call",
+              params: { name: toolName, arguments: args },
+            },
+            client,
+          );
+          const result = resp?.result as {
+            isError?: boolean;
+            content?: Array<{ type: string; text: string }>;
+            structuredContent?: unknown;
+          };
+          expect(result?.isError).toBe(true);
+          expect(result?.structuredContent).toBeUndefined();
+          const serialized = JSON.stringify(resp);
+          expect(result?.content?.[0]?.text).toBe("Invalid JSON response from peekfeed host");
+          expect(serialized).not.toContain(secretSentinel);
+          expect(serialized).not.toContain(token);
+        }
+      }
+    } finally {
+      await srv.close();
+    }
+  });
 });
