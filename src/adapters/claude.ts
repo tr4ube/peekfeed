@@ -1,3 +1,4 @@
+import { resolveParseLineTimestampConfig, type ParseLineOptions } from "./timestamp.ts";
 import { lstatSync, readdirSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
@@ -69,6 +70,7 @@ interface ClaudeContentBlock {
 }
 
 interface ClaudeRawLine {
+  role?: string;
   type?: string;
   uuid?: string;
   parentUuid?: string | null;
@@ -478,7 +480,7 @@ function parseTimestamp(
   preserveOmittedTimestamp = false,
 ): { ts: number; timestampOmitted?: true } {
   if (!hasTimestamp || value === undefined) {
-    return preserveOmittedTimestamp ? { ts: 0, timestampOmitted: true } : { ts: fallback };
+    return preserveOmittedTimestamp ? { ts: Number.NaN, timestampOmitted: true } : { ts: fallback };
   }
   if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_VALID_DATE_MS) {
     return { ts: value };
@@ -853,7 +855,7 @@ export class ClaudeSessionParser {
 
   parseLine(
     rawLine: string,
-    fallbackTs = Date.now(),
+    fallbackOrOptions?: number | ParseLineOptions,
     options: { preserveOmittedTimestamp?: boolean } = {},
   ): RawAgentEvent[] {
     let parsed: ClaudeRawLine;
@@ -868,17 +870,18 @@ export class ClaudeSessionParser {
 
     this.lineSeq += 1;
     const baseId = asNonEmptyString(parsed.uuid) ?? `claude-${this.lineSeq}`;
+    const { fallbackTs, policy } = resolveParseLineTimestampConfig(fallbackOrOptions);
     const hasTimestamp = Object.prototype.hasOwnProperty.call(parsed, "timestamp");
     const { ts, timestampOmitted } = parseTimestamp(
       parsed.timestamp,
       hasTimestamp,
       fallbackTs,
-      options.preserveOmittedTimestamp ?? false,
+      options.preserveOmittedTimestamp === true || policy === "history",
     );
     const finish = (list: RawAgentEvent[]): RawAgentEvent[] => {
       if (timestampOmitted) {
         for (const ev of list) {
-          ev.timestampOmitted = true;
+          ev.tsOmitted = true;
         }
       }
       return list;
@@ -903,6 +906,43 @@ export class ClaudeSessionParser {
     const makeContext = (): EventContext => context;
 
     const events: RawAgentEvent[] = [];
+
+    // Enforce system/developer role classification BEFORE summary and sidechain conversion so
+    // role-marked `summary` records cannot expose system/developer content as `goal_update`
+    // (even under `activity_only`) and sidechain system/developer records can NEVER be wrapped
+    // into a `subagent_event` whose `rawTranscript` would bypass Stage 1 system-message exclusion.
+    const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+    const rawTopRole = typeof parsed.role === "string" ? parsed.role.trim().toLowerCase() : "";
+    const rawMessageRole =
+      typeof parsed.message?.role === "string" ? parsed.message.role.trim().toLowerCase() : "";
+    if (
+      rawType === "system" ||
+      rawType === "developer" ||
+      rawTopRole === "system" ||
+      rawTopRole === "developer" ||
+      rawMessageRole === "system" ||
+      rawMessageRole === "developer"
+    ) {
+      const text = extractTextFromContent(
+        parsed.message?.content ??
+          parsed.content ??
+          (typeof parsed.summary === "string" ? parsed.summary : undefined),
+      );
+      if (text) {
+        events.push({
+          id: `${baseId}:sys`,
+          ts,
+          kind: "message",
+          role:
+            rawType === "developer" || rawTopRole === "developer" || rawMessageRole === "developer"
+              ? "developer"
+              : "system",
+          text,
+          context: makeContext(),
+        });
+      }
+      return finish(events);
+    }
 
     if (parsed.type === "summary") {
       const goal = typeof parsed.summary === "string" ? stripSystemReminders(parsed.summary) : "";
@@ -1426,7 +1466,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
           }
         }
       }
-      const recordEvents = parser.parseLine(trimmed, Date.now(), { preserveOmittedTimestamp: true });
+      const recordEvents = parser.parseLine(trimmed, { timestampPolicy: "history" });
       if (recordEvents.length === 0) return;
       if (canonicalWorkspaceRoot !== undefined) {
         const check = checkRecordBatchContainment(recordEvents, canonicalWorkspaceRoot);

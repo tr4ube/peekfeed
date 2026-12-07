@@ -2952,7 +2952,7 @@ describe("shareAll split record at preview boundary", () => {
       maxByteOffset: number;
       maxEventCount: number;
     };
-    expect(preview.maxByteOffset).toBe(Buffer.byteLength(metaLine + previewMsgLine + turnContextFirstHalf, "utf8"));
+    expect(preview.maxByteOffset).toBe(Buffer.byteLength(metaLine + previewMsgLine, "utf8"));
     expect(preview.maxEventCount).toBe(1);
 
     const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
@@ -3101,23 +3101,23 @@ describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff",
 
     // Direct parser checks
     expect(
-      parseGenericEventLine('{"id":"inf","ts":1e400,"kind":"message","role":"assistant","text":"overflow"}', 1),
-    ).toBeNull();
+      parseGenericEventLine('{"id":"inf","ts":1e400,"kind":"message","role":"assistant","text":"overflow"}', 1)?.ts,
+    ).toBeNaN();
     expect(
-      parseGenericEventLine('{"id":"ninf","ts":-1e400,"kind":"message","role":"assistant","text":"neg-overflow"}', 2),
-    ).toBeNull();
+      parseGenericEventLine('{"id":"ninf","ts":-1e400,"kind":"message","role":"assistant","text":"neg-overflow"}', 2)?.ts,
+    ).toBeNaN();
     expect(
-      parseGenericEventLine('{"id":"str","ts":"invalid","kind":"message","role":"assistant","text":"bad-str"}', 3),
-    ).toBeNull();
+      parseGenericEventLine('{"id":"str","ts":"invalid","kind":"message","role":"assistant","text":"bad-str"}', 3)?.ts,
+    ).toBeNaN();
     expect(
-      parseGenericEventLine('{"id":"null-ts","ts":null,"kind":"message","role":"assistant","text":"null-ts"}', 4),
-    ).toBeNull();
+      parseGenericEventLine('{"id":"null-ts","ts":null,"kind":"message","role":"assistant","text":"null-ts"}', 4)?.ts,
+    ).toBeNaN();
     expect(
-      parseGenericEventLine('{"id":"oob","ts":9000000000000000,"kind":"message","role":"assistant","text":"oob"}', 5),
-    ).toBeNull();
+      parseGenericEventLine('{"id":"oob","ts":9000000000000000,"kind":"message","role":"assistant","text":"oob"}', 5)?.ts,
+    ).toBeNaN();
     expect(
-      parseGenericEventLine('{"id":"noob","ts":-9000000000000000,"kind":"message","role":"assistant","text":"noob"}', 6),
-    ).toBeNull();
+      parseGenericEventLine('{"id":"noob","ts":-9000000000000000,"kind":"message","role":"assistant","text":"noob"}', 6)?.ts,
+    ).toBeNaN();
 
     // End-to-end GenericJsonlAdapter + from_now scope cutoff
     const logPath = join(root, "generic-invalid-ts.jsonl");
@@ -3131,7 +3131,7 @@ describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff",
         '{"id":"bad-oob","ts":8640000000000001,"kind":"message","role":"assistant","text":"Out-of-range Date ts"}',
         JSON.stringify({ id: "hist-valid", ts: historicalTs, kind: "message", role: "assistant", text: "Valid historical" }),
         JSON.stringify({ id: "live-valid", ts: validLiveTs, kind: "message", role: "assistant", text: "Valid live" }),
-        JSON.stringify({ id: "omitted-ts", kind: "message", role: "assistant", text: "Omitted ts historical", timestampOmitted: false }),
+        JSON.stringify({ id: "omitted-ts", kind: "message", role: "assistant", text: "Omitted ts historical", tsOmitted: false }),
       ].join("\n") + "\n",
       "utf8",
     );
@@ -3140,13 +3140,14 @@ describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff",
     const desc = GenericJsonlAdapter.descriptorForFile(logPath);
     const parsed = await adapter.readHistory(desc);
 
-    // Invalid timestamp lines are dropped cleanly; valid & omitted-ts lines remain,
-    // and historical omitted-ts rows preserve timestamp omission instead of synthesizing Date.now().
+    // Invalid rows and omitted timestamps remain distinct until cutoff evaluation.
+    expect(parsed.slice(0, 3).every((ev) => Number.isNaN(ev.ts) && !ev.tsOmitted)).toBe(true);
+    parsed.splice(0, 3);
     expect(parsed.map((e) => e.id)).toEqual(["hist-valid", "live-valid", "omitted-ts"]);
     expect(parsed[0]!.ts).toBe(historicalTs);
     expect(parsed[1]!.ts).toBe(validLiveTs);
-    expect(parsed[2]!.timestampOmitted).toBe(true);
-    expect(parsed[2]!.ts).toBe(0);
+    expect(parsed[2]!.tsOmitted).toBe(true);
+    expect(parsed[2]!.ts).toBeNaN();
 
     // None of the invalid-ts, historical, or historical-omitted-ts records can pass a from_now or time_window cutoff
     const scopedAtFuture = sliceEventsForScope(parsed, fromNowScope);
@@ -3201,7 +3202,7 @@ describe("GenericJsonlAdapter invalid timestamp rejection with from_now cutoff",
       );
       await waitFor(() => receivedLive.some((e) => e.id === "live-omitted"));
       expect(receivedLive.map((e) => e.id)).toEqual(["live-omitted"]);
-      expect(receivedLive[0]!.timestampOmitted).toBeUndefined();
+      expect(receivedLive[0]!.tsOmitted).toBeUndefined();
       expect(receivedLive[0]!.ts).toBeGreaterThanOrEqual(watchStart - 1000);
       const emitted = session.getHostPreviewEvents();
       expect(emitted.map((e) => e.payload.text)).toEqual(["Live omitted ts"]);
@@ -9576,6 +9577,11 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
               },
             },
             {
+              timestamp: new Date(Date.now() + 275).toISOString(),
+              type: "turn_context",
+              payload: { cwd: workspaceDir },
+            },
+            {
               timestamp: new Date(Date.now() + 300).toISOString(),
               type: "event_msg",
               payload: {
@@ -13611,7 +13617,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             stdout: "SYNTHETIC_EXEC_END_CONFLICT_CMD_SECRET",
           },
         }),
-      ).toHaveLength(0);
+      ).toMatchObject([{ context: { observedPathsOverflowed: true }, rawStdout: undefined }]);
       expect(
         feedLine({
           timestamp: 9511,
@@ -13648,7 +13654,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
             stdout: "SYNTHETIC_EXEC_END_CONFLICT_DIR_SECRET",
           },
         }),
-      ).toHaveLength(0);
+      ).toMatchObject([{ context: { observedPathsOverflowed: true }, rawStdout: undefined }]);
 
       // 6) Benign equivalent wrapped command + matching cwd completes cleanly
       expect(
@@ -14308,7 +14314,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       now + 500,
     );
     expect(claudeOmittedLive[0]!.ts).toBe(now + 500);
-    expect(claudeOmittedLive[0]!.timestampOmitted).toBeUndefined();
+    expect(claudeOmittedLive[0]!.tsOmitted).toBeUndefined();
 
     const claudeOmittedHist = claudeParser.parseLine(
       JSON.stringify({
@@ -14320,7 +14326,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       now + 500,
       { preserveOmittedTimestamp: true },
     );
-    expect(claudeOmittedHist[0]!.timestampOmitted).toBe(true);
+    expect(claudeOmittedHist[0]!.tsOmitted).toBe(true);
     expect(
       evaluateScope(claudeOmittedHist[0]!, { kind: "session", cutoff: { mode: "from_now", sinceTs: 0 } }),
     ).toEqual({ allowed: false, reason: "before_cutoff" });
@@ -14347,7 +14353,7 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       now + 500,
     );
     expect(codexOmittedLive[0]!.ts).toBe(now + 500);
-    expect(codexOmittedLive[0]!.timestampOmitted).toBeUndefined();
+    expect(codexOmittedLive[0]!.tsOmitted).toBeUndefined();
 
     // 2. End-to-end Launcher `from_now` + `shareAll` tests for Claude
     const claudeDir = join(root, "claude-bad-ts");

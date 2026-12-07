@@ -1,6 +1,6 @@
 import { lstatSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import type { ChatRole, RawAgentEvent } from "../core/model.ts";
+import { isValidDateTimestamp, type ChatRole, type RawAgentEvent } from "../core/model.ts";
 import {
   normalizeAttachmentKind,
   normalizeFileChangeType,
@@ -52,13 +52,11 @@ const VALID_CHAT_ROLES = new Set<ChatRole>([
   "developer",
 ]);
 
-/** Maximum valid ECMAScript Date time value in milliseconds (±8.64e15). */
-const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
 
 export interface ParseGenericEventOptions {
   /**
    * When `true` (used during `readHistory()`), an omitted `ts` is NOT assigned `Date.now()`;
-   * instead timestamp omission is preserved (`ts: 0, timestampOmitted: true`) so time-based
+   * instead timestamp omission is preserved (`ts: NaN, tsOmitted: true`) so time-based
    * cutoffs (`from_now`, `time_window`) fail closed instead of admitting undated historical rows.
    * Defaults to `false` (live records receive arrival time `fallbackTs ?? Date.now()`).
    */
@@ -75,7 +73,7 @@ export interface ParseGenericEventOptions {
 export function parseGenericEventLine(
   rawLine: string,
   fallbackSeq = 0,
-  options: ParseGenericEventOptions = {},
+  options: ParseGenericEventOptions | number = {},
 ): RawAgentEvent | null {
   let obj: Record<string, unknown>;
   try {
@@ -95,6 +93,7 @@ export function parseGenericEventLine(
   // Never allow untrusted JSONL input to spoof or clear the internal omission marker.
   const cleaned: Record<string, unknown> = { ...obj };
   delete cleaned.timestampOmitted;
+  delete cleaned.tsOmitted;
 
   if (cleaned.kind === "file_change") {
     cleaned.changeType = normalizeFileChangeType(cleaned.changeType);
@@ -141,31 +140,17 @@ export function parseGenericEventLine(
   }
 
   const id = typeof cleaned.id === "string" && cleaned.id ? cleaned.id : `generic-${fallbackSeq}`;
-  let ts: number;
-  let timestampOmitted = false;
-  if (!Object.hasOwn(obj, "ts") || obj.ts === undefined) {
-    if (options.preserveOmittedTimestamp) {
-      ts = 0;
-      timestampOmitted = true;
-    } else {
-      ts = options.fallbackTs ?? Date.now();
-    }
-  } else if (
-    typeof obj.ts === "number" &&
-    Number.isFinite(obj.ts) &&
-    Math.abs(obj.ts) <= MAX_VALID_DATE_MS
-  ) {
-    ts = obj.ts;
-  } else {
-    // Reject explicitly present invalid/non-finite/out-of-range timestamps rather than
-    // silently rewriting them to Date.now() (which would bypass from_now scope cutoffs).
-    return null;
-  }
+  const opts = typeof options === "number"
+    ? { fallbackTs: options, preserveOmittedTimestamp: Number.isNaN(options) }
+    : options;
+  const omitted = obj.ts === undefined && opts.preserveOmittedTimestamp === true;
+  const ts = omitted ? Number.NaN : obj.ts === undefined ? (opts.fallbackTs ?? Date.now()) : obj.ts;
+  const parsedTs = isValidDateTimestamp(ts) ? ts : Number.NaN;
   return {
     ...cleaned,
     id,
-    ts,
-    ...(timestampOmitted ? { timestampOmitted: true as const } : {}),
+    ts: parsedTs,
+    ...(omitted ? { tsOmitted: true as const } : {}),
   } as unknown as RawAgentEvent;
 }
 
@@ -628,6 +613,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
                 return;
               }
             }
+            if (!isValidDateTimestamp(ev.ts)) return;
             if (starting) {
               initialEvents.push(ev);
             } else {

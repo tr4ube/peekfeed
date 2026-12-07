@@ -1,3 +1,4 @@
+import { resolveParseLineTimestampConfig, type ParseLineOptions } from "./timestamp.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -176,7 +177,7 @@ function parseTimestamp(
   preserveOmittedTimestamp = false,
 ): { ts: number; timestampOmitted?: true } {
   if (!hasTimestamp || value === undefined) {
-    return preserveOmittedTimestamp ? { ts: 0, timestampOmitted: true } : { ts: fallback };
+    return preserveOmittedTimestamp ? { ts: Number.NaN, timestampOmitted: true } : { ts: fallback };
   }
   if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_VALID_DATE_MS) {
     return { ts: value };
@@ -486,7 +487,7 @@ export class AntigravitySessionParser {
 
   parseLine(
     rawLine: string,
-    fallbackTs = Date.now(),
+    fallbackOrOptions?: number | ParseLineOptions,
     options: { preserveOmittedTimestamp?: boolean } = {},
   ): RawAgentEvent[] {
     this._lastRecordOverflowed = false;
@@ -501,17 +502,18 @@ export class AntigravitySessionParser {
     const baseId = Number.isSafeInteger(record.step_index)
       ? `agy-${record.step_index}`
       : `${this.unindexedPrefix}-${++this.unindexedSequence}`;
+    const { fallbackTs, policy } = resolveParseLineTimestampConfig(fallbackOrOptions);
     const hasTimestamp = Object.prototype.hasOwnProperty.call(record, "created_at");
     const { ts, timestampOmitted } = parseTimestamp(
       record.created_at,
       hasTimestamp,
       fallbackTs,
-      options.preserveOmittedTimestamp ?? false,
+      options.preserveOmittedTimestamp === true || policy === "history",
     );
     const finish = (list: RawAgentEvent[]): RawAgentEvent[] => {
       if (timestampOmitted) {
         for (const ev of list) {
-          ev.timestampOmitted = true;
+          ev.tsOmitted = true;
         }
       }
       return list;
@@ -915,7 +917,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
           }
         }
       }
-      const recordEvents = parser.parseLine(trimmed, Date.now(), { preserveOmittedTimestamp: true });
+      const recordEvents = parser.parseLine(trimmed, { timestampPolicy: "history" });
       if (parser.lastRecordOverflowed) {
         if (canonicalWorkspaceRoot !== undefined) {
           throw new WorkspaceDriftError(OVERFLOW_OFFENDING_PATH);

@@ -296,9 +296,9 @@ describe("AntigravitySessionParser", () => {
     expect(Number.isNaN(first?.ts)).toBe(true);
     expect(Number.isNaN(third?.ts)).toBe(true);
     expect(second?.ts).toBe(25);
-    expect(second?.timestampOmitted).toBeUndefined();
-    expect(omittedHistory?.ts).toBe(0);
-    expect(omittedHistory?.timestampOmitted).toBe(true);
+    expect(second?.tsOmitted).toBeUndefined();
+    expect(omittedHistory?.ts).toBeNaN();
+    expect(omittedHistory?.tsOmitted).toBe(true);
     expect(first?.id).not.toBe(second?.id);
   });
 });

@@ -2,10 +2,14 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -30,11 +34,14 @@ import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import { createTranscriptAdapter, parseCliArgs, runShare } from "../src/cli.ts";
 import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
 import {
+  CodexPrimeAbortedError,
   PeekfeedLauncherServer,
+  primeCodexParserFromOpenFd,
   type ActiveShareSummary,
   type LauncherAddress,
   type LauncherServerOptions,
 } from "../src/server/launcher.ts";
+import { CodexSessionParser } from "../src/adapters/codex.ts";
 
 const SECRET = "synthetic-workspace-literal";
 const api = "/api/launcher";
@@ -422,6 +429,7 @@ describe("launcher HTTP server", () => {
       thread: { threadId: "thread:synthetic" },
       items: [{
         itemId: "message", position: 1, type: "assistant_message",
+        updatedAt: new Date(Date.now() + 1000).toISOString(),
         text: `Synthetic T3 event ${hostToken} ${SECRET}`,
       }],
       hasMore: false,
@@ -819,7 +827,7 @@ describe("launcher HTTP server", () => {
     const bindClaudeDir = join(cliRoot, "claude-bind");
     const autoAllClaudeDir = join(cliRoot, "claude-auto-all");
     const autoWatchClaudeDir = join(cliRoot, "claude-auto-watch");
-    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
     mkdirSync(unitDir, { recursive: true });
     mkdirSync(bindClaudeDir, { recursive: true });
     mkdirSync(autoAllClaudeDir, { recursive: true });
@@ -984,5 +992,1328 @@ describe("launcher HTTP server", () => {
     } finally {
       rmSync(cliRoot, { recursive: true, force: true });
     }
+  });
+
+  test("pauses live share with workspace_drift if approved workspace is moved and replaced by a symlink after share creation", async () => {
+    if (process.platform === "win32") return;
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json() as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const claudeId = rawSessions.find((session) => session.sourceLocation === data.claudePath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === claudeId)!.pin;
+
+    const share = await launch(
+      localUrl,
+      { target: { kind: "discovered", pin }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
+    const guest = await knock(share);
+
+    // Legitimate event before swap reaches the guest.
+    appendFileSync(
+      data.claudePath,
+      JSON.stringify(claudeMessage(data.workspaceDir, "before-swap", "Legitimate pre-swap message")) + "\n",
+    );
+    const preSwapRes = await get(`${share.localUrl}/api/stream/events?afterSeq=0&waitMs=1200`, guest);
+    expect(preSwapRes.status).toBe(200);
+    const preSwapBody = await preSwapRes.json() as { events: unknown[]; nextCursor: number };
+    expect(JSON.stringify(preSwapBody)).toContain("Legitimate pre-swap message");
+
+    // Move the approved workspace directory away and replace its old pathname with a symlink
+    // pointing to a different directory.
+    const movedWorkspace = join(root, "repo-moved-away");
+    const replacementWorkspace = join(root, "replacement-other-repo");
+    mkdirSync(replacementWorkspace, { recursive: true });
+    writeFileSync(join(replacementWorkspace, "foreign.ts"), "export const secret = 1;\n");
+    renameSync(data.workspaceDir, movedWorkspace);
+    symlinkSync(replacementWorkspace, data.workspaceDir, "dir");
+
+    // Append a record from the replacement directory (using the old workspace pathname).
+    appendFileSync(
+      data.claudePath,
+      JSON.stringify(claudeMessage(data.workspaceDir, "after-swap", "SYNTHETIC_REPLACEMENT_DIR_LEAK")) + "\n",
+    );
+
+    // Poll /api/launcher/active until the tailer processes the record and trips workspace_drift.
+    let activeStatus: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      activeStatus = await (await get(`${localUrl}${api}/active`, client.getHeaders)).json() as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeStatus.share?.paused) break;
+      await Bun.sleep(50);
+    }
+
+    expect(activeStatus.active).toBe(true);
+    expect(activeStatus.share?.paused).toBe(true);
+    expect(activeStatus.share?.pauseReason).toBe("workspace_drift");
+
+    // The replacement-directory record must NEVER reach the guest.
+    const postSwapEvents = await getEvents(share, guest);
+    const serialized = JSON.stringify(postSwapEvents);
+    expect(serialized).toContain("Legitimate pre-swap message");
+    expect(serialized).not.toContain("SYNTHETIC_REPLACEMENT_DIR_LEAK");
+  });
+
+  test("rejects workspace_live share creation when configured workspace alias is repointed after launcher startup and never watches repointed directory", async () => {
+    if (process.platform === "win32") return;
+
+    const realParent = join(root, "ws-live-real-parent");
+    const realRepo = join(realParent, "repo");
+    const evilParent = join(root, "ws-live-evil-parent");
+    const evilRepo = join(evilParent, "repo");
+    const aliasParent = join(root, "ws-live-alias-parent");
+    const aliasRepo = join(aliasParent, "repo");
+
+    mkdirSync(realParent, { mode: 0o755 });
+    mkdirSync(realRepo, { mode: 0o755 });
+    mkdirSync(evilParent, { mode: 0o755 });
+    mkdirSync(evilRepo, { mode: 0o755 });
+    writeFileSync(join(realRepo, "safe.ts"), "export const safe = 1;\n", "utf8");
+    writeFileSync(join(evilRepo, "secret.ts"), "export const secret = 1;\n", "utf8");
+    symlinkSync(realParent, aliasParent, "dir");
+
+    // Start launcher pointing at the lexical workspace alias `<root>/ws-live-alias-parent/repo`.
+    const started = await startLauncher({ workspaceDir: aliasRepo });
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    // Sanity check: before repointing, workspace_live succeeds and watches the canonical root.
+    const initialShare = await launch(
+      localUrl,
+      { target: { kind: "workspace_live" }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
+    expect(initialShare.paused).toBe(false);
+    expect(
+      (await post(`${localUrl}/api/host/shares/${initialShare.shareId}/stop`, {}, client.postHeaders)).status,
+    ).toBe(200);
+
+    // Repoint the configured workspace alias parent to a different directory BEFORE share creation.
+    rmSync(aliasParent, { force: true });
+    symlinkSync(evilParent, aliasParent, "dir");
+
+    // Attempting to start workspace_live must fail closed (HTTP 409 source_lost) and NEVER
+    // watch or publish metadata into the repointed directory.
+    const rejectedRes = await post(
+      `${localUrl}${api}/start`,
+      {
+        clientRequestId: randomUUID(),
+        target: { kind: "workspace_live" },
+        admissionMode: "auto",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    expect(rejectedRes.status).toBe(409);
+    const rejectedBody = (await rejectedRes.json()) as { code?: string; error?: string };
+    expect(rejectedBody.code).toBe("source_lost");
+
+    // Confirm no active share was started and no host metadata was written into evilRepo.
+    const activeAfterReject = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+      active: boolean;
+    };
+    expect(activeAfterReject.active).toBe(false);
+    expect(existsSync(join(evilRepo, ".peekfeed", "host.json"))).toBe(false);
+
+    // Mutate evilRepo and verify still nothing is watching or sharing it.
+    writeFileSync(join(evilRepo, "repointed-edit.ts"), "export const leak = true;\n", "utf8");
+    await Bun.sleep(150);
+    const activeLater = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+      active: boolean;
+    };
+    expect(activeLater.active).toBe(false);
+  });
+
+  test("keeps the active share when the replacement workspace alias drifts during metadata publication", async () => {
+    if (process.platform === "win32") return;
+
+    const alias = join(root, "workspace-alias");
+    symlinkSync(data.workspaceDir, alias, "dir");
+    let repointBeforePublish = false;
+    const started = await startLauncher({
+      workspaceDir: alias,
+      hostMetaOptions: {
+        onBeforeMetadataPublish: () => {
+          if (!repointBeforePublish) return;
+          rmSync(alias);
+          symlinkSync(data.foreignWorkspace, alias, "dir");
+        },
+      },
+    });
+    const client = await bootstrapClient(started);
+    const body = { target: { kind: "workspace_live" }, admissionMode: "auto" };
+    const first = await launch(started.localUrl, body, client.postHeaders);
+    const metaPath = join(data.workspaceDir, ".peekfeed", "host.json");
+    const originalMeta = readFileSync(metaPath, "utf8");
+
+    repointBeforePublish = true;
+    const rejected = await post(
+      `${started.localUrl}${api}/start`,
+      { clientRequestId: randomUUID(), ...body },
+      client.postHeaders,
+    );
+    expect(rejected.status).toBe(409);
+    expect((await get(`${first.localUrl}/api/info`)).status).toBe(200);
+    expect(readFileSync(metaPath, "utf8")).toBe(originalMeta);
+    expect(existsSync(join(data.foreignWorkspace, ".peekfeed", "host.json"))).toBe(false);
+  });
+
+  test("releases pinned workspace directory fd on share stop, preview completion, and failed share start", async () => {
+    if (process.platform !== "linux") return;
+
+    const canonicalWs = realpathSync(data.workspaceDir);
+    const countOpenFdsToTarget = (target: string): number => {
+      let count = 0;
+      for (const entry of readdirSync("/proc/self/fd")) {
+        try {
+          if (readlinkSync(`/proc/self/fd/${entry}`) === target) {
+            count += 1;
+          }
+        } catch {
+          // fd closed concurrently
+        }
+      }
+      return count;
+    };
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const baselineFds = countOpenFdsToTarget(canonicalWs);
+
+    // 1. History preview (both success and drift rejection) must not leak the pinned dir fd.
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const claudeId = rawSessions.find((session) => session.sourceLocation === data.claudePath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === claudeId)!.pin;
+
+    const previewRes = await post(
+      `${localUrl}${api}/preview`,
+      { pin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(previewRes.status).toBe(200);
+    expect(countOpenFdsToTarget(canonicalWs)).toBe(baselineFds);
+
+    // 2. Active share holds a pinned dir fd; stopping the share releases it.
+    const share = await launch(
+      localUrl,
+      { target: { kind: "discovered", pin }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
+    expect(countOpenFdsToTarget(canonicalWs)).toBeGreaterThan(baselineFds);
+
+    const stopRes = await post(`${localUrl}/api/host/shares/${share.shareId}/stop`, {}, client.postHeaders);
+    expect(stopRes.status).toBe(200);
+    expect(countOpenFdsToTarget(canonicalWs)).toBe(baselineFds);
+
+    // 3. Failed startup (tunnel launch failure) also releases the pinned dir fd.
+    await launcher!.close();
+    launcher = undefined;
+    let tunnelFactoryCalled = false;
+    const failingStarted = await startLauncher({
+      tunnelFactory: async () => {
+        tunnelFactoryCalled = true;
+        throw new Error("synthetic tunnel failure");
+      },
+    });
+    const failingClient = await bootstrapClient(failingStarted);
+    const failRes = await post(
+      `${failingStarted.localUrl}${api}/start`,
+      {
+        clientRequestId: randomUUID(),
+        target: { kind: "demo" },
+        online: true,
+        admissionMode: "auto",
+        shareAll: false,
+      },
+      failingClient.postHeaders,
+    );
+    expect(tunnelFactoryCalled).toBe(true);
+    expect(failRes.status).toBeGreaterThanOrEqual(500);
+    expect(countOpenFdsToTarget(canonicalWs)).toBe(baselineFds);
+  });
+
+  test("preserves Codex turn_context workspace cwd across shareAll history-to-live handoff and pauses on out-of-scope live messages", async () => {
+    const codexDriftedPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-shareall-turn-context-drifted.jsonl",
+    );
+    const codexLivePath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-shareall-turn-context.jsonl",
+    );
+    const subDir = join(data.workspaceDir, "sub");
+    mkdirSync(subDir, { recursive: true });
+    const nowTs = Date.now();
+    // 1. A transcript whose historical turn_context already drifted outside the workspace is
+    //    rejected fail-closed at preview time (HTTP 422 workspace_drift).
+    writeJsonl(
+      codexDriftedPath,
+      nowTs - 100,
+      { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir, git: { branch: "main" } } },
+      { type: "event_msg", timestamp: nowTs - 2000, payload: { type: "agent_message", message: "Safe in-scope history message" } },
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.foreignWorkspace } },
+    );
+    // 2. A transcript ending with an in-scope subdirectory turn_context preserves that cwd across
+    //    shareAll history-to-live handoff so a live out-of-scope transition/escape pauses cleanly.
+    writeJsonl(
+      codexLivePath,
+      nowTs,
+      { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir, git: { branch: "main" } } },
+      { type: "event_msg", timestamp: nowTs - 2000, payload: { type: "agent_message", message: "Safe in-scope history message" } },
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: subDir } },
+    );
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const driftedId = rawSessions.find((s) => s.sourceLocation === codexDriftedPath)!.id;
+    const driftedPin = listRes.sessions.find((s) => s.id === driftedId)!.pin;
+    const driftedPreviewRes = await post(
+      `${localUrl}${api}/preview`,
+      { pin: driftedPin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(driftedPreviewRes.status).toBe(422);
+
+    const codexId = rawSessions.find((s) => s.sourceLocation === codexLivePath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === codexId)!.pin;
+
+    const previewRes = await post(
+      `${localUrl}${api}/preview`,
+      { pin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(previewRes.status).toBe(200);
+    const { previewId } = (await previewRes.json()) as { previewId: string };
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: true,
+        previewId,
+      },
+      client.postHeaders,
+    );
+    expect(share.paused).toBe(false);
+
+    const guest = await knock(share);
+    const beforeEvents = (await getEvents(share, guest)) as Array<{ kind: string; payload: Record<string, unknown> }>;
+    expect(beforeEvents.some((e) => e.kind === "chat" && e.payload.text === "Safe in-scope history message")).toBe(true);
+
+    // Append a live relative tool call anchored against the handed-off `sub` turn_context cwd
+    // that escapes workspace via `../../foreign.txt`, followed by a live message.
+    appendFileSync(
+      codexLivePath,
+      [
+        JSON.stringify({
+          type: "response_item",
+          timestamp: Date.now() + 1000,
+          payload: {
+            type: "function_call",
+            call_id: "handoff-escape-call",
+            name: "read_file",
+            arguments: JSON.stringify({ file_path: "../../outside-secret.txt" }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: Date.now() + 1100,
+          payload: { type: "agent_message", message: "SYNTHETIC_OUT_OF_SCOPE_LIVE_AFTER_SHAREALL" },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      activeState = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(true);
+    expect(activeState.share?.pauseReason).toBe("workspace_drift");
+
+    const afterEvents = await getEvents(share, guest);
+    expect(JSON.stringify(afterEvents)).not.toContain("SYNTHETIC_OUT_OF_SCOPE_LIVE_AFTER_SHAREALL");
+  });
+
+  test("primes Codex historical turn_context before from_now start offset so prior out-of-scope cwd pauses live tail", async () => {
+    const codexFromNowPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-fromnow-turn-context.jsonl",
+    );
+    const nowTs = Date.now();
+    writeJsonl(
+      codexFromNowPath,
+      nowTs,
+      { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir, git: { branch: "main" } } },
+      { type: "event_msg", timestamp: nowTs - 2000, payload: { type: "agent_message", message: "Pre-cutoff history" } },
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.foreignWorkspace } },
+    );
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const codexId = rawSessions.find((s) => s.sourceLocation === codexFromNowPath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === codexId)!.pin;
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    // Primed parser already saw the out-of-scope historical turn_context and fails closed immediately.
+    expect(share.paused).toBe(true);
+    expect(share.pauseReason).toBe("workspace_drift");
+
+    const guest = await knock(share);
+    const initialEvents = await getEvents(share, guest);
+    expect(initialEvents).toEqual([]);
+
+    // Append a live message without explicit cwd — primed parser retains foreignWorkspace from before startOffset.
+    appendFileSync(
+      codexFromNowPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 1000,
+        payload: { type: "agent_message", message: "SYNTHETIC_OUT_OF_SCOPE_LIVE_FROM_NOW" },
+      })}\n`,
+      "utf8",
+    );
+
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      activeState = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(true);
+    expect(activeState.share?.pauseReason).toBe("workspace_drift");
+
+    const afterEvents = await getEvents(share, guest);
+    expect(JSON.stringify(afterEvents)).not.toContain("SYNTHETIC_OUT_OF_SCOPE_LIVE_FROM_NOW");
+
+    // Positive control: a fresh in-scope turn_context in from_now allows subsequent in-scope live messages.
+    const codexReturnPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-fromnow-return-inscope.jsonl",
+    );
+    writeJsonl(
+      codexReturnPath,
+      nowTs + 2000,
+      { type: "session_meta", timestamp: nowTs - 3000, payload: { cwd: data.workspaceDir } },
+      { type: "turn_context", timestamp: nowTs - 2000, payload: { cwd: data.foreignWorkspace } },
+      { type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.workspaceDir } },
+    );
+
+    const rawSessions2 = await discoverSessions(data.discoverOptions);
+    const listRes2 = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const returnId = rawSessions2.find((s) => s.sourceLocation === codexReturnPath)!.id;
+    const returnPin = listRes2.sessions.find((s) => s.id === returnId)!.pin;
+
+    const share2 = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin: returnPin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    const guest2 = await knock(share2);
+    appendFileSync(
+      codexReturnPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 2000,
+        payload: { type: "agent_message", message: "Safe in-scope live message after return" },
+      })}\n`,
+      "utf8",
+    );
+
+    let events2: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    const deadline2 = Date.now() + 3_000;
+    while (Date.now() < deadline2) {
+      events2 = (await getEvents(share2, guest2)) as Array<{ kind: string; payload: Record<string, unknown> }>;
+      if (events2.length > 0) break;
+      await Bun.sleep(40);
+    }
+    expect(events2.some((e) => e.kind === "chat" && e.payload.text === "Safe in-scope live message after return")).toBe(
+      true,
+    );
+  });
+
+  test("truncates preview boundary at last complete newline so a split Codex turn_context triggers workspace_drift once completed", async () => {
+    const nowTs = Date.now();
+
+    // Case A: partial turn_context exists at preview time and completes AFTER share start (during live tailing).
+    const splitLivePath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-split-preview-live.jsonl",
+    );
+    mkdirSync(dirname(splitLivePath), { recursive: true });
+    const completePrefix = [
+      JSON.stringify({
+        type: "session_meta",
+        timestamp: nowTs - 3000,
+        payload: { cwd: data.workspaceDir, git: { branch: "main" } },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: nowTs - 2000,
+        payload: { type: "agent_message", message: "Safe history before split turn_context" },
+      }),
+    ].join("\n") + "\n";
+    const fullTurnContextLine = `${JSON.stringify({
+      type: "turn_context",
+      timestamp: nowTs - 1000,
+      payload: { cwd: data.foreignWorkspace },
+    })}\n`;
+    const splitPoint = Math.floor(fullTurnContextLine.length / 2);
+    const partialTurnContextHead = fullTurnContextLine.slice(0, splitPoint);
+    const partialTurnContextTail = fullTurnContextLine.slice(splitPoint);
+
+    writeFileSync(splitLivePath, completePrefix + partialTurnContextHead, "utf8");
+    utimesSync(splitLivePath, nowTs / 1000, nowTs / 1000);
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const splitId = rawSessions.find((s) => s.sourceLocation === splitLivePath)!.id;
+    const splitPin = listRes.sessions.find((s) => s.id === splitId)!.pin;
+
+    const previewRes = await post(
+      `${localUrl}${api}/preview`,
+      { pin: splitPin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(previewRes.status).toBe(200);
+    const preview = (await previewRes.json()) as { previewId: string; maxByteOffset: number; maxEventCount: number };
+    // Preview MUST stop at the exact end of the last complete newline-delimited record, never mid-line.
+    expect(preview.maxByteOffset).toBe(Buffer.byteLength(completePrefix, "utf8"));
+    expect(preview.maxByteOffset).toBeLessThan(statSync(splitLivePath).size);
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin: splitPin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: true,
+        previewId: preview.previewId,
+      },
+      client.postHeaders,
+    );
+    expect(share.paused).toBe(false);
+
+    const guest = await knock(share);
+    const beforeEvents = (await getEvents(share, guest)) as Array<{ kind: string; payload: Record<string, unknown> }>;
+    expect(beforeEvents.some((e) => e.kind === "chat" && e.payload.text === "Safe history before split turn_context")).toBe(true);
+
+    // Complete the split turn_context line and append an out-of-scope live message with no explicit cwd.
+    appendFileSync(
+      splitLivePath,
+      partialTurnContextTail +
+        `${JSON.stringify({
+          type: "event_msg",
+          timestamp: Date.now() + 1000,
+          payload: { type: "agent_message", message: "SYNTHETIC_SPLIT_TURN_CONTEXT_LEAK_A" },
+        })}\n`,
+      "utf8",
+    );
+
+    let activeState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      activeState = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(true);
+    expect(activeState.share?.pauseReason).toBe("workspace_drift");
+
+    const afterEvents = await getEvents(share, guest);
+    expect(JSON.stringify(afterEvents)).not.toContain("SYNTHETIC_SPLIT_TURN_CONTEXT_LEAK_A");
+
+    // Case B: partial turn_context completes BETWEEN preview and share start.
+    const splitPreStartPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-split-preview-prestart.jsonl",
+    );
+    writeFileSync(splitPreStartPath, completePrefix + partialTurnContextHead, "utf8");
+    utimesSync(splitPreStartPath, (nowTs + 2000) / 1000, (nowTs + 2000) / 1000);
+
+    const rawSessions2 = await discoverSessions(data.discoverOptions);
+    const listRes2 = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const splitId2 = rawSessions2.find((s) => s.sourceLocation === splitPreStartPath)!.id;
+    const splitPin2 = listRes2.sessions.find((s) => s.id === splitId2)!.pin;
+
+    const previewRes2 = await post(
+      `${localUrl}${api}/preview`,
+      { pin: splitPin2, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(previewRes2.status).toBe(200);
+    const preview2 = (await previewRes2.json()) as { previewId: string; maxByteOffset: number };
+    expect(preview2.maxByteOffset).toBe(Buffer.byteLength(completePrefix, "utf8"));
+
+    // Finish the turn_context and append a foreign message BEFORE /api/launcher/start.
+    appendFileSync(
+      splitPreStartPath,
+      partialTurnContextTail +
+        `${JSON.stringify({
+          type: "event_msg",
+          timestamp: Date.now() + 2000,
+          payload: { type: "agent_message", message: "SYNTHETIC_SPLIT_TURN_CONTEXT_LEAK_B" },
+        })}\n`,
+      "utf8",
+    );
+
+    const share2 = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin: splitPin2 },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: true,
+        previewId: preview2.previewId,
+      },
+      client.postHeaders,
+    );
+    const guest2 = await knock(share2);
+
+    let activeState2: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const deadline2 = Date.now() + 3_000;
+    while (Date.now() < deadline2) {
+      activeState2 = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (activeState2.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(activeState2.active).toBe(true);
+    expect(activeState2.share?.paused).toBe(true);
+    expect(activeState2.share?.pauseReason).toBe("workspace_drift");
+
+    const afterEvents2 = await getEvents(share2, guest2);
+    expect(JSON.stringify(afterEvents2)).not.toContain("SYNTHETIC_SPLIT_TURN_CONTEXT_LEAK_B");
+  });
+
+  test("rejects undated, malformed, and pre-cutoff T3 snapshot items on /api/host/ingest/t3 under from_now while admitting valid post-cutoff items", async () => {
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "t3_ingest", title: "T3 Cutoff Hardening" },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    const hostHeaders = readHostMetaHeaders(data.workspaceDir);
+    const guest = await knock(share);
+
+    const nowMs = Date.now();
+    const page = {
+      thread: { threadId: "thread:cutoff-test" },
+      items: [
+        {
+          itemId: "undated-old",
+          position: 1,
+          type: "assistant_message",
+          text: "SYNTHETIC_UNDATED_HISTORY_MUST_NOT_LEAK",
+        },
+        {
+          itemId: "malformed-ts",
+          position: 2,
+          type: "user_message",
+          updatedAt: "not-a-valid-iso-timestamp",
+          text: "SYNTHETIC_MALFORMED_TS_MUST_NOT_LEAK",
+        },
+        {
+          itemId: "empty-ts",
+          position: 3,
+          type: "assistant_message",
+          updatedAt: "",
+          text: "SYNTHETIC_EMPTY_TS_MUST_NOT_LEAK",
+        },
+        {
+          itemId: "pre-cutoff-dated",
+          position: 4,
+          type: "assistant_message",
+          updatedAt: new Date(nowMs - 60_000).toISOString(),
+          text: "SYNTHETIC_PRE_CUTOFF_MUST_NOT_LEAK",
+        },
+        {
+          itemId: "post-cutoff-valid",
+          position: 5,
+          type: "assistant_message",
+          updatedAt: new Date(nowMs + 5_000).toISOString(),
+          text: "Valid post-cutoff live T3 message",
+        },
+      ],
+      hasMore: false,
+      nextPosition: 5,
+    };
+
+    const ingestRes = await post(share.t3IngestUrl, page, hostHeaders);
+    expect(ingestRes.status).toBe(200);
+    expect(await ingestRes.json()).toMatchObject({
+      threadId: "thread:cutoff-test",
+      accepted: 1,
+      dropped: 4,
+      skipped: 0,
+    });
+
+    const events = (await getEvents(share, guest)) as Array<{ kind: string; payload: { text?: string } }>;
+    const serialized = JSON.stringify(events);
+    expect(serialized).toContain("Valid post-cutoff live T3 message");
+    expect(serialized).not.toContain("SYNTHETIC_UNDATED_HISTORY_MUST_NOT_LEAK");
+    expect(serialized).not.toContain("SYNTHETIC_MALFORMED_TS_MUST_NOT_LEAK");
+    expect(serialized).not.toContain("SYNTHETIC_EMPTY_TS_MUST_NOT_LEAK");
+    expect(serialized).not.toContain("SYNTHETIC_PRE_CUTOFF_MUST_NOT_LEAK");
+    expect(events).toHaveLength(1);
+  });
+
+  test("Codex from_now priming yields for concurrent launcher requests, respects cancellation, and fails closed on bounded scans", async () => {
+    const largeRolloutPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-large-async-prime.jsonl",
+    );
+    mkdirSync(dirname(largeRolloutPath), { recursive: true });
+    const nowTs = Date.now();
+    const lines: string[] = [
+      JSON.stringify({ type: "session_meta", timestamp: nowTs - 10_000, payload: { cwd: data.workspaceDir } }),
+    ];
+    const pad = "x".repeat(512);
+    for (let i = 0; i < 600; i += 1) {
+      lines.push(
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: nowTs - 9_000 + i,
+          payload: { type: "agent_message", message: `hist-${i}-${pad}` },
+        }),
+      );
+    }
+    lines.push(JSON.stringify({ type: "turn_context", timestamp: nowTs - 1000, payload: { cwd: data.foreignWorkspace } }));
+    writeFileSync(largeRolloutPath, `${lines.join("\n")}\n`, "utf8");
+    utimesSync(largeRolloutPath, nowTs / 1000, nowTs / 1000);
+
+    // Part 1: Direct cancellation check on primeCodexParserFromOpenFd.
+    const fd = openSync(largeRolloutPath, "r");
+    try {
+      const st = statSync(largeRolloutPath);
+      const ac = new AbortController();
+      let chunksProcessed = 0;
+      const parser = new CodexSessionParser({ timestampPolicy: "history", requireKnownCwd: true });
+      await expect(
+        primeCodexParserFromOpenFd(
+          fd,
+          st.size,
+          {
+            parseLine: (line) => parser.parseLine(line),
+            setTimestampPolicy: (p) => parser.setTimestampPolicy(p),
+            markContextUnknown: () => parser.markContextUnknown(),
+          },
+          {
+            signal: ac.signal,
+            chunkSize: 4096,
+            onChunkProcessed: () => {
+              chunksProcessed += 1;
+              if (chunksProcessed === 2) {
+                ac.abort();
+              }
+            },
+          },
+        ),
+      ).rejects.toBeInstanceOf(CodexPrimeAbortedError);
+      expect(chunksProcessed).toBe(2);
+    } finally {
+      closeSync(fd);
+    }
+
+    // Part 2: Concurrent launcher HTTP requests (including stopping an active share) are NOT starved while priming.
+    const started = await startLauncher({ codexPrimeChunkBytes: 4096 });
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const activeShare = await launch(
+      localUrl,
+      { target: { kind: "demo" }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const largeId = rawSessions.find((s) => s.sourceLocation === largeRolloutPath)!.id;
+    const largePin = listRes.sessions.find((s) => s.id === largeId)!.pin;
+
+    let primingFinished = false;
+    const startReq = post(
+      `${localUrl}${api}/start`,
+      {
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: largePin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    ).finally(() => {
+      primingFinished = true;
+    });
+
+    // Give the start request a tick to enter async priming, then send concurrent active + stop requests.
+    await Bun.sleep(1);
+    const concurrentActive = await get(`${localUrl}${api}/active`, client.getHeaders);
+    expect(concurrentActive.status).toBe(200);
+    const stopRes = await post(`${localUrl}/api/host/shares/${activeShare.shareId}/stop`, {}, client.postHeaders);
+    expect(stopRes.status).toBe(200);
+    // Stop and active both returned promptly while priming was yielding across chunks.
+    const finishedBeforeStop = primingFinished;
+    const startRes = await startReq;
+    expect(startRes.status).toBe(200);
+    expect(finishedBeforeStop).toBe(false);
+
+    // Part 2b: Aborting the in-flight start request cancels priming cleanly without committing a share.
+    const stopLarge = await post(
+      `${localUrl}/api/host/shares/${((await startRes.json()) as ActiveShareSummary).shareId}/stop`,
+      {},
+      client.postHeaders,
+    );
+    expect(stopLarge.status).toBe(200);
+
+    const cancelAc = new AbortController();
+    const cancelledStartReq = fetch(`${localUrl}${api}/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...client.postHeaders },
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: largePin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      }),
+      signal: cancelAc.signal,
+    });
+    await Bun.sleep(1);
+    cancelAc.abort();
+    await expect(cancelledStartReq).rejects.toThrow();
+    await Bun.sleep(30);
+    const activeAfterCancel = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+      active: boolean;
+    };
+    expect(activeAfterCancel.active).toBe(false);
+
+    // Part 3a: Cross-boundary pending-call provenance is preserved when the two starts sit on
+    // opposite sides of the maxCodexPrimeBytes tail window boundary.
+    await launcher!.close();
+    launcher = undefined;
+
+    const crossBoundaryPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-cross-boundary-provenance.jsonl",
+    );
+    const crossLines: string[] = [
+      JSON.stringify({ type: "session_meta", timestamp: nowTs - 10_000, payload: { cwd: data.workspaceDir } }),
+      JSON.stringify({
+        type: "response_item",
+        timestamp: nowTs - 9_500,
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "cross-boundary-call",
+          arguments: JSON.stringify({ cmd: "pwd", workdir: data.foreignWorkspace }),
+        },
+      }),
+    ];
+    for (let i = 0; i < 40; i += 1) {
+      crossLines.push(
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: nowTs - 9_000 + i,
+          payload: { type: "agent_message", message: `filler-${i}-${"y".repeat(256)}` },
+        }),
+      );
+    }
+    // Mirrored start sits in the retained tail (well past the 4096-byte scan boundary) with an
+    // explicit in-workspace cwd; prefix provenance must still retain the earlier foreign workdir.
+    crossLines.push(
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: nowTs - 500,
+        payload: {
+          type: "exec_command_begin",
+          call_id: "cross-boundary-call",
+          command: ["bash", "-lc", "pwd"],
+          cwd: data.workspaceDir,
+        },
+      }),
+    );
+    writeFileSync(crossBoundaryPath, `${crossLines.join("\n")}\n`, "utf8");
+    utimesSync(crossBoundaryPath, (nowTs + 3000) / 1000, (nowTs + 3000) / 1000);
+
+    const crossStarted = await startLauncher({ maxCodexPrimeBytes: 4096, codexPrimeChunkBytes: 1024 });
+    const crossClient = await bootstrapClient(crossStarted);
+    const rawCross = await discoverSessions(data.discoverOptions);
+    const crossList = (await (
+      await get(`${crossStarted.localUrl}${api}/sessions`, crossClient.getHeaders)
+    ).json()) as { sessions: Array<{ id: string; pin: string }> };
+    const crossId = rawCross.find((s) => s.sourceLocation === crossBoundaryPath)!.id;
+    const crossPin = crossList.sessions.find((s) => s.id === crossId)!.pin;
+
+    const crossShare = await launch(
+      crossStarted.localUrl,
+      {
+        target: { kind: "discovered", pin: crossPin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      crossClient.postHeaders,
+    );
+    const crossGuest = await knock(crossShare);
+
+    // Append live completion for the cross-boundary call: foreign workdir from before the scan
+    // boundary must trigger workspace_drift and never leak stdout.
+    appendFileSync(
+      crossBoundaryPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 1000,
+        payload: {
+          type: "exec_command_end",
+          call_id: "cross-boundary-call",
+          stdout: "SYNTHETIC_CROSS_BOUNDARY_FOREIGN_SECRET",
+        },
+      })}\n`,
+      "utf8",
+    );
+    let crossState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const crossDeadline = Date.now() + 3_000;
+    while (Date.now() < crossDeadline) {
+      crossState = (await (await get(`${crossStarted.localUrl}${api}/active`, crossClient.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (crossState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(crossState.active).toBe(true);
+    expect(crossState.share?.paused).toBe(true);
+    expect(crossState.share?.pauseReason).toBe("workspace_drift");
+    const crossEvents = await getEvents(crossShare, crossGuest);
+    expect(JSON.stringify(crossEvents)).not.toContain("SYNTHETIC_CROSS_BOUNDARY_FOREIGN_SECRET");
+
+    // Part 3b: When priming must skip an oversized line (> maxCodexPrimeLineBytes), context-dependent
+    // events are withheld until a fresh turn_context AND tool calls with truncated provenance fail closed.
+    await launcher!.close();
+    launcher = undefined;
+
+    const oversizedRolloutPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-oversized-truncated.jsonl",
+    );
+    const oversizedLines: string[] = [
+      JSON.stringify({ type: "session_meta", timestamp: nowTs - 10_000, payload: { cwd: data.workspaceDir } }),
+      // Oversized line (> 512 bytes) containing a foreign start that gets skipped by maxCodexPrimeLineBytes.
+      JSON.stringify({
+        type: "response_item",
+        timestamp: nowTs - 9_000,
+        payload: {
+          type: "function_call",
+          name: "exec_command",
+          call_id: "oversized-call",
+          arguments: JSON.stringify({ cmd: "pwd", workdir: data.foreignWorkspace, padding: "z".repeat(1024) }),
+        },
+      }),
+      // Mirror after the oversized line with explicit in-workspace cwd must inherit fail-closed truncation.
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: nowTs - 8_000,
+        payload: {
+          type: "exec_command_begin",
+          call_id: "oversized-call",
+          command: ["bash", "-lc", "pwd"],
+          cwd: data.workspaceDir,
+        },
+      }),
+    ];
+    writeFileSync(oversizedRolloutPath, `${oversizedLines.join("\n")}\n`, "utf8");
+    utimesSync(oversizedRolloutPath, (nowTs + 4000) / 1000, (nowTs + 4000) / 1000);
+
+    const truncStarted = await startLauncher({
+      maxCodexPrimeBytes: 4096,
+      maxCodexPrimeLineBytes: 512,
+      codexPrimeChunkBytes: 256,
+    });
+    const truncClient = await bootstrapClient(truncStarted);
+    const rawTrunc = await discoverSessions(data.discoverOptions);
+    const truncList = (await (
+      await get(`${truncStarted.localUrl}${api}/sessions`, truncClient.getHeaders)
+    ).json()) as { sessions: Array<{ id: string; pin: string }> };
+    const truncId = rawTrunc.find((s) => s.sourceLocation === oversizedRolloutPath)!.id;
+    const truncPin = truncList.sessions.find((s) => s.id === truncId)!.pin;
+
+    const truncShare = await launch(
+      truncStarted.localUrl,
+      {
+        target: { kind: "discovered", pin: truncPin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      truncClient.postHeaders,
+    );
+    const truncGuest = await knock(truncShare);
+
+    // Context-dependent message (no cwd) is withheld because the oversized line cleared cwd.
+    appendFileSync(
+      oversizedRolloutPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 1000,
+        payload: { type: "agent_message", message: "SYNTHETIC_WITHHELD_UNTIL_TURN_CONTEXT" },
+      })}\n`,
+      "utf8",
+    );
+    await Bun.sleep(250);
+    const withheldEvents = await getEvents(truncShare, truncGuest);
+    expect(JSON.stringify(withheldEvents)).not.toContain("SYNTHETIC_WITHHELD_UNTIL_TURN_CONTEXT");
+
+    // Once a live in-scope turn_context establishes the cwd, subsequent in-scope messages flow normally.
+    appendFileSync(
+      oversizedRolloutPath,
+      [
+        JSON.stringify({ type: "turn_context", timestamp: Date.now() + 1500, payload: { cwd: data.workspaceDir } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: Date.now() + 2000,
+          payload: { type: "agent_message", message: "Safe live message after fresh turn_context" },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    let resumedEvents: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    const resumedDeadline = Date.now() + 3_000;
+    while (Date.now() < resumedDeadline) {
+      resumedEvents = (await getEvents(truncShare, truncGuest)) as Array<{
+        kind: string;
+        payload: Record<string, unknown>;
+      }>;
+      if (resumedEvents.length > 0) break;
+      await Bun.sleep(40);
+    }
+    expect(JSON.stringify(resumedEvents)).toContain("Safe live message after fresh turn_context");
+    expect(JSON.stringify(resumedEvents)).not.toContain("SYNTHETIC_WITHHELD_UNTIL_TURN_CONTEXT");
+
+    // Live completion for the call whose mirror followed the skipped oversized line MUST still fail closed.
+    appendFileSync(
+      oversizedRolloutPath,
+      `${JSON.stringify({
+        type: "event_msg",
+        timestamp: Date.now() + 2500,
+        payload: {
+          type: "exec_command_end",
+          call_id: "oversized-call",
+          stdout: "SYNTHETIC_OVERSIZED_TRUNCATED_SECRET",
+        },
+      })}\n`,
+      "utf8",
+    );
+    let truncState: { active: boolean; share?: ActiveShareSummary } = { active: false };
+    const truncDeadline = Date.now() + 3_000;
+    while (Date.now() < truncDeadline) {
+      truncState = (await (await get(`${truncStarted.localUrl}${api}/active`, truncClient.getHeaders)).json()) as {
+        active: boolean;
+        share?: ActiveShareSummary;
+      };
+      if (truncState.share?.paused) break;
+      await Bun.sleep(40);
+    }
+    expect(truncState.share?.paused).toBe(true);
+    expect(truncState.share?.pauseReason).toBe("workspace_drift");
+    const afterTruncEvents = await getEvents(truncShare, truncGuest);
+    expect(JSON.stringify(afterTruncEvents)).not.toContain("SYNTHETIC_OVERSIZED_TRUNCATED_SECRET");
+  });
+
+  test("ordinary shell-wrapped Codex command completes cleanly and subsequent live events continue flowing", async () => {
+    const rolloutPath = join(
+      data.discoverOptions.codexSessionsDir,
+      "2026",
+      "12",
+      "07",
+      "rollout-shell-wrapped-live.jsonl",
+    );
+    mkdirSync(dirname(rolloutPath), { recursive: true });
+    const nowTs = Date.now();
+    writeFileSync(
+      rolloutPath,
+      `${JSON.stringify({ type: "session_meta", timestamp: nowTs - 2000, payload: { cwd: data.workspaceDir } })}\n`,
+      "utf8",
+    );
+    utimesSync(rolloutPath, nowTs / 1000, nowTs / 1000);
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const sid = rawSessions.find((s) => s.sourceLocation === rolloutPath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === sid)!.pin;
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "discovered", pin },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    const guest = await knock(share);
+
+    // Append an ordinary Codex shell-wrapped command (cmd: "pwd" + exec_command_begin ["bash", "-lc", "pwd"])
+    // followed by its completion AND a subsequent live assistant message.
+    const liveBase = Date.now() + 1000;
+    appendFileSync(
+      rolloutPath,
+      [
+        JSON.stringify({
+          type: "response_item",
+          timestamp: liveBase,
+          payload: {
+            type: "function_call",
+            name: "exec_command",
+            call_id: "live-shell-wrap-1",
+            arguments: JSON.stringify({ cmd: "pwd" }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: liveBase + 10,
+          payload: {
+            type: "exec_command_begin",
+            call_id: "live-shell-wrap-1",
+            command: ["bash", "-lc", "pwd"],
+            cwd: data.workspaceDir,
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: liveBase + 20,
+          payload: {
+            type: "exec_command_end",
+            call_id: "live-shell-wrap-1",
+            stdout: data.workspaceDir,
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: liveBase + 30,
+          payload: {
+            type: "agent_message",
+            message: "Next live event after shell-wrapped pwd",
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let events: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      events = (await getEvents(share, guest)) as Array<{ kind: string; payload: Record<string, unknown> }>;
+      if (events.some((e) => e.kind === "chat" && e.payload.text === "Next live event after shell-wrapped pwd")) {
+        break;
+      }
+      await Bun.sleep(40);
+    }
+
+    const activeState = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+      active: boolean;
+      share?: ActiveShareSummary;
+    };
+    expect(activeState.active).toBe(true);
+    expect(activeState.share?.paused).toBe(false);
+    expect(
+      events.some(
+        (e) =>
+          e.kind === "activity" &&
+          typeof e.payload.summary === "string" &&
+          e.payload.summary.includes("(completed)"),
+      ),
+    ).toBe(true);
+    expect(events.some((e) => e.kind === "chat" && e.payload.text === "Next live event after shell-wrapped pwd")).toBe(
+      true,
+    );
+  });
+
+  test("T3 ingest under from_now admits an item once it acquires a valid post-cutoff timestamp after an undated rejection", async () => {
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const share = await launch(
+      localUrl,
+      {
+        target: { kind: "t3_ingest", title: "T3 Timestamp Recovery" },
+        admissionMode: "auto",
+        level: "activity_plus_chat",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    const hostHeaders = readHostMetaHeaders(data.workspaceDir);
+    const guest = await knock(share);
+
+    // Push 1: undated item -> rejected under from_now; guest receives nothing.
+    const undatedPage = {
+      thread: { threadId: "thread:ts-recovery" },
+      items: [
+        {
+          itemId: "item-delayed-ts",
+          position: 1,
+          type: "assistant_message",
+          status: "completed",
+          text: "Recovered once timestamp arrives",
+        },
+      ],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    const push1 = await post(share.t3IngestUrl, undatedPage, hostHeaders);
+    expect(push1.status).toBe(200);
+    expect(await push1.json()).toMatchObject({ accepted: 0, dropped: 1, skipped: 0 });
+    expect(await getEvents(share, guest)).toHaveLength(0);
+
+    // Identical undated retry remains deduplicated.
+    const push1Retry = await post(share.t3IngestUrl, undatedPage, hostHeaders);
+    expect(push1Retry.status).toBe(200);
+    expect(await push1Retry.json()).toMatchObject({ accepted: 0, dropped: 0, skipped: 1 });
+
+    // Push 2: same item acquires a valid post-cutoff updatedAt -> admitted once to guest.
+    const datedPage = {
+      thread: { threadId: "thread:ts-recovery" },
+      items: [
+        {
+          itemId: "item-delayed-ts",
+          position: 1,
+          type: "assistant_message",
+          status: "completed",
+          updatedAt: new Date(Date.now() + 5_000).toISOString(),
+          text: "Recovered once timestamp arrives",
+        },
+      ],
+      hasMore: false,
+      nextPosition: 1,
+    };
+    const push2 = await post(share.t3IngestUrl, datedPage, hostHeaders);
+    expect(push2.status).toBe(200);
+    expect(await push2.json()).toMatchObject({ accepted: 1, dropped: 0, skipped: 0 });
+
+    // Identical dated retry stays deduplicated.
+    const push2Retry = await post(share.t3IngestUrl, datedPage, hostHeaders);
+    expect(push2Retry.status).toBe(200);
+    expect(await push2Retry.json()).toMatchObject({ accepted: 0, dropped: 0, skipped: 1 });
+
+    const events = (await getEvents(share, guest)) as Array<{ kind: string; payload: { text?: string } }>;
+    expect(events).toHaveLength(1);
+    expect(events[0]?.kind).toBe("chat");
+    expect(events[0]?.payload.text).toBe("Recovered once timestamp arrives");
   });
 });

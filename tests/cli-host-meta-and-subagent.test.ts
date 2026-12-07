@@ -373,7 +373,15 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
         payloadPath,
         JSON.stringify({
           thread: { threadId: "thread:ws-test" },
-          items: [{ itemId: "item-1", position: 1, type: "user_message", text: "Hello workspace" }],
+          items: [
+            {
+              itemId: "item-1",
+              position: 1,
+              type: "user_message",
+              text: "Hello workspace",
+              createdAt: new Date().toISOString(),
+            },
+          ],
           hasMore: false,
           nextPosition: 1,
         }),
@@ -395,7 +403,13 @@ describe("CLI --workspace host.json placement, ingest t3 hardening, and --port v
         JSON.stringify({
           thread: { threadId: "thread:ws-test" },
           items: [
-            { itemId: "item-2", position: 2, type: "assistant_message", text: "Via hostMetaPath" },
+            {
+              itemId: "item-2",
+              position: 2,
+              type: "assistant_message",
+              text: "Via hostMetaPath",
+              createdAt: new Date().toISOString(),
+            },
           ],
           hasMore: false,
           nextPosition: 2,

@@ -1,9 +1,15 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
-import type { RawAgentEvent, RawFileChangeEvent } from "../core/model.ts";
+import { isValidDateTimestamp, type RawAgentEvent, type RawFileChangeEvent } from "../core/model.ts";
 import { PathSourceBlocklist } from "../security/blocklist.ts";
 import { PollingSyncBridge } from "./live-sync.ts";
+import {
+  parseRecordTimestamp,
+  type ParsedRecordTimestamp,
+  type ParseLineOptions,
+  type RecordTimestampPolicy,
+} from "./timestamp.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 
 export interface T3ThreadItem {
@@ -838,17 +844,29 @@ function joinedUtf8ByteLength(
 function parseSourceTimestamp(item: T3ThreadItem): number | undefined {
   if (typeof item.updatedAt === "string") {
     const updated = Date.parse(item.updatedAt);
-    if (Number.isFinite(updated)) {
+    if (isValidDateTimestamp(updated)) {
       return updated;
     }
   }
   if (typeof item.createdAt === "string") {
     const created = Date.parse(item.createdAt);
-    if (Number.isFinite(created)) {
+    if (isValidDateTimestamp(created)) {
       return created;
     }
   }
   return undefined;
+}
+
+function parseT3ItemTimestamp(
+  item: T3ThreadItem,
+  fallbackOrOptions?: number | ParseLineOptions,
+): ParsedRecordTimestamp {
+  const sourceTs = parseSourceTimestamp(item);
+  if (sourceTs !== undefined) {
+    return { ts: sourceTs };
+  }
+  const rawSourceTs = item.updatedAt !== undefined ? item.updatedAt : item.createdAt;
+  return parseRecordTimestamp(rawSourceTs, fallbackOrOptions);
 }
 
 function isPreShareInitialItem(
@@ -882,15 +900,19 @@ function isValidTruncationMetadata(item: Record<string, unknown>): boolean {
   return true;
 }
 
-function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent | undefined {
+function parseItem(
+  item: T3ThreadItem,
+  fallbackOrOptions?: number | ParseLineOptions,
+): RawAgentEvent | undefined {
   const sourceThread = getItemSourceThreadId(item);
   if (!sourceThread.valid || !isValidTruncationMetadata(item)) {
     return;
   }
-  const sourceTs = parseSourceTimestamp(item);
+  const parsedTs = parseT3ItemTimestamp(item, fallbackOrOptions);
   const base = {
     id: item.itemId,
-    ts: sourceTs ?? fallbackTs,
+    ts: parsedTs.ts,
+    ...(parsedTs.tsOmitted ? { tsOmitted: true as const } : {}),
     context: sourceThread.value ? { threadId: sourceThread.value } : undefined,
   };
   switch (item.type) {
@@ -1061,11 +1083,19 @@ function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent |
 
 export function parseT3ThreadItems(
   items: readonly T3ThreadItem[],
-  _options?: { threadTitle?: string },
+  options?: {
+    threadTitle?: string;
+    fallbackTs?: number;
+    timestampPolicy?: RecordTimestampPolicy;
+  },
 ): RawAgentEvent[] {
+  const timestampOptions: ParseLineOptions | undefined =
+    options?.timestampPolicy !== undefined || options?.fallbackTs !== undefined
+      ? { fallbackTs: options.fallbackTs, timestampPolicy: options.timestampPolicy }
+      : undefined;
   const events: RawAgentEvent[] = [];
   for (const item of items) {
-    const event = parseItem(item);
+    const event = parseItem(item, timestampOptions);
     if (event) events.push(event);
   }
   return events;
@@ -1606,10 +1636,11 @@ function computeItemContentRevision(
   item: T3ThreadItem,
   effectiveThreadId: string | undefined,
   pageThreadId: string | undefined,
-  fallbackTs: number,
+  fallbackOrOptions?: number | ParseLineOptions,
   qualifyAllIds = false,
+  trackTimestampState = false,
 ): { event: RawAgentEvent; revision: string } | undefined {
-  let event = parseItem(item, fallbackTs);
+  let event = parseItem(item, fallbackOrOptions);
   if (!event) return undefined;
 
   if (effectiveThreadId) {
@@ -1624,9 +1655,24 @@ function computeItemContentRevision(
   } else {
     event = escapeLocalEventIds(event);
   }
-  // Ignore timestamps so a status-only transition with identical content is a duplicate.
-  const { ts: _ts, ...content } = event;
-  const revision = createHash("sha256").update(JSON.stringify(content)).digest("hex");
+  // Ignore concrete timestamp values so a status-only transition between valid timestamps with
+  // identical content stays deduplicated. When tracking timestamp eligibility, classify the
+  // source item's timestamp (valid/omitted/invalid) so an item rejected for a missing or
+  // malformed timestamp is reconsidered once it acquires a valid timestamp, while still
+  // skipping status-only retries whose timestamp remains unchanged (e.g. still omitted).
+  const { ts: _ts, tsOmitted: _tsOmitted, ...content } = event;
+  const revisionInput = trackTimestampState
+    ? (() => {
+        const sourceTs = parseT3ItemTimestamp(item, { timestampPolicy: "history" });
+        const timestampState = isValidDateTimestamp(sourceTs.ts)
+          ? "valid"
+          : sourceTs.tsOmitted
+            ? "omitted"
+            : "invalid";
+        return { content, timestampState };
+      })()
+    : content;
+  const revision = createHash("sha256").update(JSON.stringify(revisionInput)).digest("hex");
   return { event, revision };
 }
 
@@ -1635,9 +1681,10 @@ function collectPageDelta(
   baseline: ReadonlyMap<string, string> | undefined,
   afterPosition: number,
   threadId: string | undefined,
-  fallbackTs: number,
+  fallbackOrOptions?: number | ParseLineOptions,
   skipItemIndices?: ReadonlySet<number>,
   qualifyAllIds = false,
+  trackTimestampState = false,
 ) {
   const entries: T3DeltaEntry[] = [];
   const pageRevisions = new Map<string, string>();
@@ -1671,8 +1718,9 @@ function collectPageDelta(
       item,
       effectiveSource.value,
       pageThreadId,
-      fallbackTs,
+      fallbackOrOptions,
       qualifyAllIds,
+      trackTimestampState,
     );
     if (!computed) continue;
     const { event, revision } = computed;
@@ -2089,6 +2137,7 @@ interface EvictedSettledCheckContext {
   effectiveThreadId: string | undefined;
   pageThreadId: string | undefined;
   qualifyAllIds?: boolean;
+  trackTimestampState?: boolean;
 }
 
 function matchesTrackedDigestContent(
@@ -2104,6 +2153,7 @@ function matchesTrackedDigestContent(
   effectiveThreadId: string | undefined,
   pageThreadId: string | undefined,
   qualifyAllIds = false,
+  trackTimestampState = false,
 ): boolean {
   if (digest.revision !== undefined) {
     const computed = computeItemContentRevision(
@@ -2112,6 +2162,7 @@ function matchesTrackedDigestContent(
       pageThreadId,
       0,
       qualifyAllIds,
+      trackTimestampState,
     );
     if (computed !== undefined && computed.revision === digest.revision) {
       return true;
@@ -2156,8 +2207,16 @@ function matchesEvictedItemContent(
   effectiveThreadId: string | undefined,
   pageThreadId: string | undefined,
   qualifyAllIds = false,
+  trackTimestampState = false,
 ): boolean {
-  return matchesTrackedDigestContent(evicted, item, effectiveThreadId, pageThreadId, qualifyAllIds);
+  return matchesTrackedDigestContent(
+    evicted,
+    item,
+    effectiveThreadId,
+    pageThreadId,
+    qualifyAllIds,
+    trackTimestampState,
+  );
 }
 
 function isEvictedSettledReplay(
@@ -2181,6 +2240,7 @@ function isEvictedSettledReplay(
       context.effectiveThreadId,
       context.pageThreadId,
       context.qualifyAllIds,
+      context.trackTimestampState,
     )
   ) {
     return true;
@@ -2886,6 +2946,7 @@ export class T3IngestState {
           effectiveThreadId: eff.value,
           pageThreadId: threadId,
           qualifyAllIds: namespaceIds,
+          trackTimestampState: true,
         })
       ) {
         staleSkipped += 1;
@@ -2910,14 +2971,17 @@ export class T3IngestState {
 
     const filteredPage: T3ThreadReadResult =
       filteredItems.length !== page.items.length ? { ...page, items: filteredItems } : page;
+    // Snapshot pages can carry historical items; never synthesize Date.now() for missing or
+    // malformed updatedAt fields or they would bypass time-based cutoffs such as `from_now`.
     const delta = collectPageDelta(
       filteredPage,
       state.baseline,
       state.highWaterMark,
       threadId,
-      Date.now(),
+      { timestampPolicy: "history" },
       undefined,
       namespaceIds,
+      true,
     );
     const nextHighWaterMark = Math.max(rawHighWaterMark, delta.highWaterMark);
 
@@ -3592,7 +3656,11 @@ export class T3ThreadAdapter implements PublisherAdapter {
   private async readDelta(
     cursor?: T3DeltaCursor,
     signal?: AbortSignal,
-    options?: { suppressPreShare?: boolean; sinceTs?: number },
+    options?: {
+      suppressPreShare?: boolean;
+      sinceTs?: number;
+      timestampOptions?: ParseLineOptions;
+    },
   ): Promise<ThreadDelta> {
     const { threadId, environmentId } = this.options;
     const updates: ThreadDelta["updates"] = new Map();
@@ -3742,7 +3810,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           retainedPreShare !== undefined &&
           !isHydratableTruncatedItem(item) &&
           !isRunningItem(item) &&
-          matchesTrackedDigestContent(retainedPreShare, item, eff.value, pageThreadId)
+          matchesTrackedDigestContent(retainedPreShare, item, eff.value, pageThreadId, false, true)
         ) {
           clearDeferredPendingState(key, item.position);
           suppressedCompletedPosOnPage.set(key, item.position);
@@ -3764,6 +3832,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             sinceTs: this.options.sinceTs,
             effectiveThreadId: eff.value,
             pageThreadId,
+            trackTimestampState: true,
           })
         ) {
           continue;
@@ -3924,7 +3993,14 @@ export class T3ThreadAdapter implements PublisherAdapter {
               retainedAfterHydration !== undefined &&
               !hydrated.unverifiedReread &&
               !hydratedMutable &&
-              matchesTrackedDigestContent(retainedAfterHydration, hydrated.item, eff.value, pageThreadId)
+              matchesTrackedDigestContent(
+                retainedAfterHydration,
+                hydrated.item,
+                eff.value,
+                pageThreadId,
+                false,
+                true,
+              )
             ) {
               clearDeferredPendingState(key, item.position);
               suppressedCompletedPosOnPage.set(key, item.position);
@@ -3940,6 +4016,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
                 sinceTs: this.options.sinceTs,
                 effectiveThreadId: eff.value,
                 pageThreadId,
+                trackTimestampState: true,
               })
             ) {
               clearDeferredPendingState(key, item.position);
@@ -4109,7 +4186,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
               const activeRev = baseline.get(key);
               const computedRev =
                 activeRev !== undefined
-                  ? computeItemContentRevision(item, eff.value, pageThreadId, 0)?.revision
+                  ? computeItemContentRevision(item, eff.value, pageThreadId, 0, false, true)?.revision
                   : undefined;
               unchangedActivePreShare =
                 activeCompleted.itemType === item.type &&
@@ -4166,8 +4243,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
         baseline,
         afterPosition,
         pageThreadId,
-        pageNow,
+        options?.timestampOptions ?? pageNow,
         skipDeltaIndices.size > 0 ? skipDeltaIndices : undefined,
+        false,
+        true,
       );
       highWaterMark = Math.max(highWaterMark, delta.highWaterMark);
       for (const { key, event, revision } of delta.entries) {
@@ -4293,7 +4372,9 @@ export class T3ThreadAdapter implements PublisherAdapter {
   }
 
   async readHistory(_session: SessionDescriptor): Promise<RawAgentEvent[]> {
-    const { cursor, updates } = await this.readDelta();
+    const { cursor, updates } = await this.readDelta(undefined, undefined, {
+      timestampOptions: { timestampPolicy: "history" },
+    });
     this.historyCursor = cursor;
     return Array.from(updates.values(), ({ event }) => event);
   }
@@ -4325,14 +4406,21 @@ export class T3ThreadAdapter implements PublisherAdapter {
           const delta = await this.readDelta(
             cursor,
             signal,
-            cursor ? undefined : { suppressPreShare: true, sinceTs: this.options.sinceTs },
+            cursor
+              ? undefined
+              : {
+                  suppressPreShare: true,
+                  sinceTs: this.options.sinceTs,
+                  timestampOptions: { timestampPolicy: "history" },
+                },
           );
           let emittedEntries: Array<[string, { event: RawAgentEvent; revision: string }]>;
           if (cursor) {
             emittedEntries = Array.from(delta.updates.entries());
           } else if (this.options.sinceTs !== undefined) {
             emittedEntries = Array.from(delta.updates.entries()).filter(
-              ([, { event }]) => event.ts >= this.options.sinceTs!,
+              ([, { event }]) =>
+                isValidDateTimestamp(event.ts) && event.ts >= this.options.sinceTs!,
             );
           } else {
             emittedEntries = [];
