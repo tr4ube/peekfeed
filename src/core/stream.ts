@@ -735,9 +735,13 @@ export class SharedStreamSession {
     return this.getHostPreviewDiffSummary();
   }
 
-  searchEventsForGuest(guestId: string, query: string): ProjectedStreamEvent[] {
+  searchEventsForGuest(
+    guestId: string,
+    query: string,
+    options?: { limit?: number },
+  ): ProjectedStreamEvent[] {
     this.assertGuestAuthorized(guestId);
-    return this.searchHostPreviewEvents(query);
+    return this.searchHostPreviewEvents(query, options);
   }
 
   redactForDisplay(text: string): string {
@@ -893,9 +897,19 @@ export class SharedStreamSession {
       .map((s) => ({ ...s }));
   }
 
-  searchHostPreviewEvents(query: string): ProjectedStreamEvent[] {
+  searchHostPreviewEvents(
+    query: string,
+    options?: { limit?: number },
+  ): ProjectedStreamEvent[] {
     const needle = query.trim().toLowerCase();
     if (!needle) {
+      return [];
+    }
+    const maxResults =
+      options?.limit !== undefined && Number.isFinite(options.limit) && options.limit >= 0
+        ? Math.floor(options.limit)
+        : undefined;
+    if (maxResults === 0) {
       return [];
     }
     const { level } = this.stream.disclosure;
@@ -911,6 +925,9 @@ export class SharedStreamSession {
       );
       if (JSON.stringify(sanitized.payload).toLowerCase().includes(needle)) {
         matches.push(sanitized);
+        if (maxResults !== undefined && matches.length >= maxResults) {
+          break;
+        }
       }
     }
     return matches;

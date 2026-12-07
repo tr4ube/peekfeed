@@ -1195,6 +1195,20 @@ export class PeekfeedSidecarServer {
 
         if (method === "GET" && pathname === "/api/host/state") {
           const status = this.session.getHostPreviewStatus();
+          const includePreviewParam = url.searchParams.get("includePreview");
+          const summaryOnlyParam = url.searchParams.get("summaryOnly");
+          const statusOnly =
+            includePreviewParam === "0" ||
+            includePreviewParam === "false" ||
+            summaryOnlyParam === "1" ||
+            summaryOnlyParam === "true";
+          if (statusOnly) {
+            sendJsonNoCors(res, 200, {
+              shareUrl: this.shareUrl,
+              status,
+            });
+            return;
+          }
           sendJsonNoCors(res, 200, {
             shareUrl: this.shareUrl,
             discordShareText: formatDiscordShareMessage({
@@ -1495,7 +1509,20 @@ export class PeekfeedSidecarServer {
 
         if (method === "GET" && pathname === "/api/stream/search") {
           const query = url.searchParams.get("q") ?? "";
-          const events = this.session.searchEventsForGuest(guestId, query);
+          const limitParam = url.searchParams.get("limit");
+          const rawLimit =
+            limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : Number.NaN;
+          const limit =
+            limitParam === null
+              ? undefined
+              : Number.isFinite(rawLimit)
+                ? Math.max(0, Math.min(MAX_STREAM_EVENTS_LIMIT, Math.floor(rawLimit)))
+                : 50;
+          const events = this.session.searchEventsForGuest(
+            guestId,
+            query,
+            limit !== undefined ? { limit } : undefined,
+          );
           sendJson(res, 200, { query, events });
           return;
         }

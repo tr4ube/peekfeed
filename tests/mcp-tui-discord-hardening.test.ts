@@ -170,7 +170,7 @@ describe("RemoteHttpStreamClient hardening", () => {
         "/prefix/share/api/stream/diff?route=eu1&tenant=alpha&afterSeq=999&limit=999&q=stale",
         "/prefix/share/api/stream/events?route=eu1&tenant=alpha&afterSeq=7&limit=25&q=stale",
         "/prefix/share/api/stream/events?route=eu1&tenant=alpha&q=stale",
-        "/prefix/share/api/stream/search?route=eu1&tenant=alpha&afterSeq=999&limit=999&q=deploy",
+        "/prefix/share/api/stream/search?route=eu1&tenant=alpha&afterSeq=999&limit=200&q=deploy",
       ]);
     } finally {
       await close();
@@ -2316,19 +2316,24 @@ describe("formatDiscordShareMessage hardening", () => {
     const quotedArg = match![1]!;
     // Pathname apostrophe is POSIX single-quote escaped as '\'' so it stays a single argument.
     expect(quotedArg).toContain("'\\''");
+    expect(quotedArg).toBe(
+      "'https://share.example.test/s/demo'\\''s?route=eu1&token=dummy_tok&x=a%27b;id&y=$HOME&z=hello%20world'",
+    );
 
     // Verify with real POSIX sh that the quoted argument expands to exactly 1 verbatim argv
     // without backgrounding (&), chaining (;), or expanding ($HOME).
-    const shRes = Bun.spawnSync(
-      ["sh", "-c", `set -- ${quotedArg}; printf '%s\\n%s\\n' "$#" "$1"`],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    expect(shRes.exitCode).toBe(0);
-    const shLines = shRes.stdout.toString("utf8").trimEnd().split("\n");
-    expect(shLines).toEqual([
-      "1",
-      "https://share.example.test/s/demo's?route=eu1&token=dummy_tok&x=a%27b;id&y=$HOME&z=hello%20world",
-    ]);
+    if (process.platform !== "win32") {
+      const shRes = Bun.spawnSync(
+        ["sh", "-c", `set -- ${quotedArg}; printf '%s\\n%s\\n' "$#" "$1"`],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(shRes.exitCode).toBe(0);
+      const shLines = shRes.stdout.toString("utf8").trimEnd().split("\n");
+      expect(shLines).toEqual([
+        "1",
+        "https://share.example.test/s/demo's?route=eu1&token=dummy_tok&x=a%27b;id&y=$HOME&z=hello%20world",
+      ]);
+    }
 
     // 4. IPv6 loopback URLs remain valid without encoding host brackets.
     const ipv6Msg = formatDiscordShareMessage({
@@ -3648,6 +3653,7 @@ describe("PR #28 Astra re-review regression tests", () => {
     const harness = new Function(
       "document",
       "location",
+      "navigator",
       `
       const baseUrl = "${shareUrl}";
       let streamState = "active";
@@ -3661,7 +3667,7 @@ describe("PR #28 Astra re-review regression tests", () => {
         updateAgentSheet,
       };
       `,
-    )(fakeDocument, fakeLocation) as {
+    )(fakeDocument, fakeLocation, { platform: "Linux x86_64", userAgent: "Linux" }) as {
       setTab: (tab: string) => void;
       buildGuestAgentCopyText: () => string;
       updateAgentSheet: () => void;
@@ -3972,45 +3978,58 @@ describe("PR #28 Astra re-review regression tests", () => {
 
     // 1. Two-parameter URL (?a=1&b=2) and single-quote/shell-metachar token survive as single shell arguments.
     const twoParamUrl = "https://tunnel.example.test/share?a=1&b=2";
-    const quotedBasic = formatShareCliCommands(twoParamUrl);
+    const quotedBasic = formatShareCliCommands(twoParamUrl, { platform: "linux" });
     expect(quotedBasic.mcpCommand).toBe(`bun run src/cli.ts mcp '${twoParamUrl}'`);
     expect(quotedBasic.watchCommand).toBe(`bun run src/cli.ts watch '${twoParamUrl}' --json`);
-    expect(parseShellWords(quotedBasic.mcpCommand)).toEqual([
-      "bun",
-      "run",
-      "src/cli.ts",
-      "mcp",
-      twoParamUrl,
-    ]);
-    expect(parseShellWords(quotedBasic.watchCommand)).toEqual([
-      "bun",
-      "run",
-      "src/cli.ts",
-      "watch",
-      twoParamUrl,
-      "--json",
-    ]);
+    if (process.platform !== "win32") {
+      expect(parseShellWords(quotedBasic.mcpCommand)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "mcp",
+        twoParamUrl,
+      ]);
+      expect(parseShellWords(quotedBasic.watchCommand)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "watch",
+        twoParamUrl,
+        "--json",
+      ]);
+    }
 
     const trickyUrl = "https://tunnel.example.test/s/demo's?a=1&b=2&c=$HOME;id";
     const trickyToken = "tok'en&val$HOME;id";
-    const quotedWithToken = formatShareCliCommands(trickyUrl, { token: trickyToken });
-    expect(parseShellWords(quotedWithToken.mcpCommand)).toEqual([
-      "bun",
-      "run",
-      "src/cli.ts",
-      "mcp",
-      trickyUrl,
-      "--token",
-      trickyToken,
-    ]);
-    expect(parseShellWords(quotedWithToken.watchCommand)).toEqual([
-      "bun",
-      "run",
-      "src/cli.ts",
-      "watch",
-      trickyUrl,
-      "--json",
-    ]);
+    const quotedWithToken = formatShareCliCommands(trickyUrl, {
+      token: trickyToken,
+      platform: "linux",
+    });
+    expect(quotedWithToken.mcpCommand).toBe(
+      "bun run src/cli.ts mcp 'https://tunnel.example.test/s/demo'\\''s?a=1&b=2&c=$HOME;id' --token 'tok'\\''en&val$HOME;id'",
+    );
+    expect(quotedWithToken.watchCommand).toBe(
+      "bun run src/cli.ts watch 'https://tunnel.example.test/s/demo'\\''s?a=1&b=2&c=$HOME;id' --json",
+    );
+    if (process.platform !== "win32") {
+      expect(parseShellWords(quotedWithToken.mcpCommand)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "mcp",
+        trickyUrl,
+        "--token",
+        trickyToken,
+      ]);
+      expect(parseShellWords(quotedWithToken.watchCommand)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "watch",
+        trickyUrl,
+        "--json",
+      ]);
+    }
 
     // 2. End-to-end CLI `share --demo --no-tui` (both --json and plain text) quotes ?a=1&b=2 in emitted commands.
     const workDir = mkdtempSync(resolve(tmpdir(), "peekfeed-cli-quote-"));
@@ -4023,7 +4042,7 @@ describe("PR #28 Astra re-review regression tests", () => {
       ].join("\n"),
       "utf8",
     );
-    const tunnelCmd = `bun --no-env-file run '${fakeTunnelScript}' {port}`;
+    const tunnelCmd = `bun --no-env-file run ${JSON.stringify(fakeTunnelScript)} {port}`;
 
     const readUntil = async (
       proc: ReturnType<typeof Bun.spawn>,
@@ -4068,6 +4087,7 @@ describe("PR #28 Astra re-review regression tests", () => {
     };
 
     try {
+      const expectedNative = formatShareCliCommands(twoParamUrl);
       const jsonProc = Bun.spawn(
         [
           "bun",
@@ -4088,23 +4108,32 @@ describe("PR #28 Astra re-review regression tests", () => {
         shareUrl: string;
         mcpCommand: string;
         watchCommand: string;
+        commands: {
+          posix: { mcpCommand: string; watchCommand: string };
+        };
       };
       expect(startup.shareUrl).toBe(twoParamUrl);
-      expect(parseShellWords(startup.mcpCommand)).toEqual([
-        "bun",
-        "run",
-        "src/cli.ts",
-        "mcp",
-        twoParamUrl,
-      ]);
-      expect(parseShellWords(startup.watchCommand)).toEqual([
-        "bun",
-        "run",
-        "src/cli.ts",
-        "watch",
-        twoParamUrl,
-        "--json",
-      ]);
+      expect(startup.mcpCommand).toBe(expectedNative.mcpCommand);
+      expect(startup.watchCommand).toBe(expectedNative.watchCommand);
+      expect(startup.commands.posix.mcpCommand).toBe(`bun run src/cli.ts mcp '${twoParamUrl}'`);
+      expect(startup.commands.posix.watchCommand).toBe(`bun run src/cli.ts watch '${twoParamUrl}' --json`);
+      if (process.platform !== "win32") {
+        expect(parseShellWords(startup.mcpCommand)).toEqual([
+          "bun",
+          "run",
+          "src/cli.ts",
+          "mcp",
+          twoParamUrl,
+        ]);
+        expect(parseShellWords(startup.watchCommand)).toEqual([
+          "bun",
+          "run",
+          "src/cli.ts",
+          "watch",
+          twoParamUrl,
+          "--json",
+        ]);
+      }
 
       const plainProc = Bun.spawn(
         [
@@ -4125,14 +4154,16 @@ describe("PR #28 Astra re-review regression tests", () => {
         .split("\n")
         .map((l) => l.trim())
         .find((l) => l.startsWith("bun run src/cli.ts mcp "));
-      expect(mcpLine).toBeDefined();
-      expect(parseShellWords(mcpLine!)).toEqual([
-        "bun",
-        "run",
-        "src/cli.ts",
-        "mcp",
-        twoParamUrl,
-      ]);
+      expect(mcpLine).toBe(expectedNative.mcpCommand);
+      if (process.platform !== "win32") {
+        expect(parseShellWords(mcpLine!)).toEqual([
+          "bun",
+          "run",
+          "src/cli.ts",
+          "mcp",
+          twoParamUrl,
+        ]);
+      }
 
       // 3. HTTP manual-mode /context.md 403 hint also quotes ?a=1&b=2.
       const session = new SharedStreamSession({
@@ -4152,7 +4183,10 @@ describe("PR #28 Astra re-review regression tests", () => {
         const body = await res.text();
         const match = body.match(/connect via: (peekfeed mcp .+)$/m);
         expect(match).not.toBeNull();
-        expect(parseShellWords(match![1]!)).toEqual(["peekfeed", "mcp", twoParamUrl]);
+        expect(match![1]!).toBe(`peekfeed mcp '${twoParamUrl}'`);
+        if (process.platform !== "win32") {
+          expect(parseShellWords(match![1]!)).toEqual(["peekfeed", "mcp", twoParamUrl]);
+        }
       } finally {
         await sidecar.close();
       }
@@ -6622,7 +6656,7 @@ describe("PR #28 Astra re-review regression tests", () => {
       expect(seenUrls.slice(0, 5)).toEqual([
         "/share/api/stream/status?route=a%20b&&sig=x%2Fy",
         "/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=0&limit=25",
-        "/share/api/stream/search?route=a%20b&&sig=x%2Fy&q=signed",
+        "/share/api/stream/search?route=a%20b&&sig=x%2Fy&q=signed&limit=200",
         "/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=0&limit=50",
         "/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=1&limit=50",
       ]);
@@ -8916,6 +8950,266 @@ describe("PR #28 Astra review: peekfeed watch adaptive batching under 2 MiB resp
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
       rmSync(cliCwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PR #28 Astra re-review: status-only host state & server-side search limit", () => {
+  test("peek_publish_status succeeds on populated sessions where full /api/host/state exceeds 2 MiB while retaining the 2 MiB cap", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Populated Session Status",
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    expect(
+      session.ingest({
+        id: "goal-populated",
+        ts: 1_700_000_000_000,
+        kind: "goal_update",
+        goal: "Ship populated status check",
+      }).status,
+    ).toBe("emitted");
+    const bigChat = "m".repeat(48 * 1024);
+    for (let i = 1; i <= 50; i += 1) {
+      expect(
+        session.ingest({
+          id: `populated-msg-${i}`,
+          ts: 1_700_000_000_000 + i,
+          kind: "message",
+          role: "assistant",
+          text: `entry-${i}:${bigChat}`,
+        }).status,
+      ).toBe("emitted");
+    }
+
+    const sidecar = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      publicBaseUrl: "https://populated.example.test/share",
+    });
+    const started = await sidecar.start();
+    const hostHeaders = { Authorization: `Bearer ${sidecar.hostToken}` };
+    try {
+      // 1. Confirm full /api/host/state genuinely exceeds the 2 MiB publisher response cap.
+      const fullRes = await fetch(`${started.localUrl}/api/host/state`, { headers: hostHeaders });
+      expect(fullRes.status).toBe(200);
+      const fullText = await fullRes.text();
+      expect(Buffer.byteLength(fullText, "utf8")).toBeGreaterThan(MAX_REMOTE_RESPONSE_BYTES);
+
+      // 2. Status-only query still enforces full host-bearer auth, rejects query tokens, and omits CORS & preview events.
+      const unauthStatus = await fetch(`${started.localUrl}/api/host/state?includePreview=0`);
+      expect(unauthStatus.status).toBe(403);
+      expect(unauthStatus.headers.get("access-control-allow-origin")).toBeNull();
+
+      const queryTokenStatus = await fetch(
+        `${started.localUrl}/api/host/state?includePreview=0&token=${encodeURIComponent(sidecar.hostToken)}`,
+      );
+      expect(queryTokenStatus.status).toBe(403);
+
+      for (const query of ["includePreview=0", "summaryOnly=1"]) {
+        const statusOnlyRes = await fetch(`${started.localUrl}/api/host/state?${query}`, {
+          headers: hostHeaders,
+        });
+        expect(statusOnlyRes.status).toBe(200);
+        expect(statusOnlyRes.headers.get("access-control-allow-origin")).toBeNull();
+        const statusOnlyText = await statusOnlyRes.text();
+        expect(Buffer.byteLength(statusOnlyText, "utf8")).toBeLessThan(16 * 1024);
+        const statusOnlyJson = JSON.parse(statusOnlyText) as Record<string, unknown>;
+        expect(statusOnlyJson.shareUrl).toBe("https://populated.example.test/share");
+        expect(statusOnlyJson.events).toBeUndefined();
+        expect(statusOnlyJson.diffs).toBeUndefined();
+        expect(statusOnlyJson.status).toBeDefined();
+      }
+
+      // 3. PeekfeedPublisherMcpServer peek_publish_status succeeds cleanly on this populated session.
+      const pubServer = new PeekfeedPublisherMcpServer({
+        localUrl: started.localUrl,
+        hostToken: sidecar.hostToken,
+        env: {},
+      });
+      const resp = await pubServer.handle({
+        jsonrpc: "2.0",
+        id: "pub-populated-ok",
+        method: "tools/call",
+        params: { name: "peek_publish_status", arguments: {} },
+      });
+      const result = resp?.result as {
+        isError?: boolean;
+        content?: Array<{ text: string }>;
+        structuredContent?: Record<string, unknown>;
+      };
+      expect(result.isError).toBe(false);
+      expect(result.structuredContent).toMatchObject({
+        active: true,
+        shareUrl: "https://populated.example.test/share",
+        title: "Populated Session Status",
+        state: "active",
+        disclosureLevel: "activity_plus_chat",
+        admissionMode: "auto",
+        currentGoal: "Ship populated status check",
+        viewerCount: 0,
+      });
+      expect(result.content?.[0]?.text).not.toContain(sidecar.hostToken);
+    } finally {
+      await sidecar.close();
+    }
+
+    // 4. Strict 2 MiB response cap is still enforced if a misbehaving host sends >2 MiB even for ?includePreview=0.
+    const oversizedPayload = JSON.stringify({
+      shareUrl: "https://populated.example.test/share",
+      status: { state: "active", title: "x".repeat(MAX_REMOTE_RESPONSE_BYTES + 4096) },
+    });
+    const oversizedBytes = Buffer.byteLength(oversizedPayload, "utf8");
+    const { baseUrl: badBaseUrl, close: closeBad } = await startTempServer((_req, res) => {
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": String(oversizedBytes),
+      });
+      res.end(oversizedPayload);
+    });
+    try {
+      const pubServer = new PeekfeedPublisherMcpServer({
+        localUrl: badBaseUrl,
+        hostToken: "DUMMY_POPULATED_CAP_TOKEN",
+        env: {},
+      });
+      const resp = await pubServer.handle({
+        jsonrpc: "2.0",
+        id: "pub-populated-cap",
+        method: "tools/call",
+        params: { name: "peek_publish_status", arguments: {} },
+      });
+      const result = resp?.result as { isError?: boolean; content?: Array<{ text: string }> };
+      expect(result.isError).toBe(true);
+      expect(result.content?.[0]?.text).toMatch(/exceeded size limit/i);
+    } finally {
+      await closeBad();
+    }
+  });
+
+  test("RemoteHttpStreamClient.searchEvents passes limit to /api/stream/search so >200 matches exceeding 2 MiB in total succeed and match local search", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Large Search Limit Test",
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      maxBufferedEvents: 500,
+    });
+    const smallBody = "a".repeat(4 * 1024);
+    const largeTailBody = "b".repeat(36 * 1024);
+    for (let i = 1; i <= 260; i += 1) {
+      const body = i <= 200 ? smallBody : largeTailBody;
+      expect(
+        session.ingest({
+          id: `search-ev-${i}`,
+          ts: 1_700_000_000_000 + i,
+          kind: "message",
+          role: "assistant",
+          text: `needle-match-${i}:${body}`,
+        }).status,
+      ).toBe("emitted");
+    }
+
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const started = await sidecar.start();
+    try {
+      const knockRes = await fetch(`${started.localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "Search Guest" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestId, guestToken } = (await knockRes.json()) as {
+        guestId: string;
+        guestToken: string;
+      };
+      const authHeaders = { Authorization: `Bearer ${guestToken}` };
+
+      // 1. Without a limit, serializing all 260 matches genuinely exceeds the 2 MiB HTTP cap.
+      const unlimitedRes = await fetch(`${started.localUrl}/api/stream/search?q=needle-match`, {
+        headers: authHeaders,
+      });
+      expect(unlimitedRes.status).toBe(200);
+      const unlimitedText = await unlimitedRes.text();
+      expect(Buffer.byteLength(unlimitedText, "utf8")).toBeGreaterThan(MAX_REMOTE_RESPONSE_BYTES);
+
+      // 2. Server-side limit parameter enforces bounds before serialization (consistent with /api/stream/events).
+      const limited200Res = await fetch(
+        `${started.localUrl}/api/stream/search?q=needle-match&limit=200`,
+        { headers: authHeaders },
+      );
+      expect(limited200Res.status).toBe(200);
+      const limited200Text = await limited200Res.text();
+      expect(Buffer.byteLength(limited200Text, "utf8")).toBeLessThan(MAX_REMOTE_RESPONSE_BYTES);
+      expect((JSON.parse(limited200Text) as { events: unknown[] }).events).toHaveLength(200);
+
+      const zeroRes = await fetch(`${started.localUrl}/api/stream/search?q=needle-match&limit=0`, {
+        headers: authHeaders,
+      });
+      expect(zeroRes.status).toBe(200);
+      expect(((await zeroRes.json()) as { events: unknown[] }).events).toHaveLength(0);
+
+      const negRes = await fetch(`${started.localUrl}/api/stream/search?q=needle-match&limit=-5`, {
+        headers: authHeaders,
+      });
+      expect(negRes.status).toBe(200);
+      expect(((await negRes.json()) as { events: unknown[] }).events).toHaveLength(0);
+
+      const nanRes = await fetch(`${started.localUrl}/api/stream/search?q=needle-match&limit=NaN`, {
+        headers: authHeaders,
+      });
+      expect(nanRes.status).toBe(200);
+      expect(((await nanRes.json()) as { events: unknown[] }).events).toHaveLength(50);
+
+      // 3. RemoteHttpStreamClient.searchEvents succeeds over HTTP and matches LocalGuestStreamClient identically.
+      const localClient = new LocalGuestStreamClient(session, guestId);
+      const remoteClient = new RemoteHttpStreamClient(started.localUrl, guestToken);
+
+      const localDefault = localClient.searchEvents("needle-match");
+      const remoteDefault = await remoteClient.searchEvents("needle-match");
+      expect(remoteDefault).toHaveLength(200);
+      expect(remoteDefault).toEqual(localDefault);
+
+      const local25 = localClient.searchEvents("needle-match", { limit: 25 });
+      const remote25 = await remoteClient.searchEvents("needle-match", { limit: 25 });
+      expect(remote25).toHaveLength(25);
+      expect(remote25).toEqual(local25);
+
+      // 4. End-to-end MCP peek_search tool succeeds over HTTP and matches local client output.
+      const remoteMcpResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "search-remote-200",
+          method: "tools/call",
+          params: { name: "peek_search", arguments: { query: "needle-match" } },
+        },
+        remoteClient,
+      );
+      const localMcpResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "search-local-200",
+          method: "tools/call",
+          params: { name: "peek_search", arguments: { query: "needle-match" } },
+        },
+        localClient,
+      );
+      const remoteMcpResult = remoteMcpResp?.result as {
+        isError?: boolean;
+        structuredContent?: { query: string; count: number; events: unknown[] };
+      };
+      const localMcpResult = localMcpResp?.result as {
+        isError?: boolean;
+        structuredContent?: { query: string; count: number; events: unknown[] };
+      };
+      expect(remoteMcpResult.isError).toBe(false);
+      expect(remoteMcpResult.structuredContent?.count).toBe(200);
+      expect(remoteMcpResult.structuredContent).toEqual(localMcpResult.structuredContent);
+    } finally {
+      await sidecar.close();
     }
   });
 });

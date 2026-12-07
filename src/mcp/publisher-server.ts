@@ -506,8 +506,10 @@ export class PeekfeedPublisherMcpServer {
     }
     let state: unknown;
     try {
-      // Note: the sidecar exposes host status through GET /api/host/state.
-      state = await this.request(connection, "GET", "/api/host/state");
+      // Request status-only host state (omitting the 100-event preview payload) so
+      // populated sessions stay well within the 2 MiB response cap while remaining
+      // compatible with older hosts serving /api/host/state.
+      state = await this.request(connection, "GET", "/api/host/state?includePreview=0");
     } catch (err) {
       if (err instanceof ConnectionError) return inactive();
       throw err;

@@ -33,7 +33,10 @@ export interface ReadOnlyStreamClient {
     limit?: number;
   }): Promise<ProjectedStreamEvent[]> | ProjectedStreamEvent[];
   getDiffSummary(): Promise<DiffFileSummary[]> | DiffFileSummary[];
-  searchEvents(query: string): Promise<ProjectedStreamEvent[]> | ProjectedStreamEvent[];
+  searchEvents(
+    query: string,
+    options?: { limit?: number },
+  ): Promise<ProjectedStreamEvent[]> | ProjectedStreamEvent[];
 }
 
 export class LocalGuestStreamClient implements ReadOnlyStreamClient {
@@ -64,8 +67,12 @@ export class LocalGuestStreamClient implements ReadOnlyStreamClient {
     return this.session.getDiffSummaryForGuest(this.guestId).slice(0, MAX_DIFF_FILES);
   }
 
-  searchEvents(query: string): ProjectedStreamEvent[] {
-    return this.session.searchEventsForGuest(this.guestId, query).slice(0, MAX_SEARCH_EVENTS);
+  searchEvents(query: string, options?: { limit?: number }): ProjectedStreamEvent[] {
+    const limit =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.min(MAX_SEARCH_EVENTS, Math.max(1, Math.floor(options.limit)))
+        : MAX_SEARCH_EVENTS;
+    return this.session.searchEventsForGuest(this.guestId, query, { limit }).slice(0, limit);
   }
 }
 
@@ -975,13 +982,23 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
     return res.files.slice(0, MAX_DIFF_FILES).map((item) => parseDiffFileSummary(item, this.scrubValue));
   }
 
-  async searchEvents(query: string): Promise<ProjectedStreamEvent[]> {
-    const res = await this.fetchJson<unknown>("/api/stream/search", { q: query });
+  async searchEvents(
+    query: string,
+    options?: { limit?: number },
+  ): Promise<ProjectedStreamEvent[]> {
+    const limit =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.min(MAX_SEARCH_EVENTS, Math.max(1, Math.floor(options.limit)))
+        : MAX_SEARCH_EVENTS;
+    const res = await this.fetchJson<unknown>("/api/stream/search", {
+      q: query,
+      limit: String(limit),
+    });
     if (!isPlainObject(res) || !Array.isArray(res.events)) {
       invalidRemoteResponse();
     }
     return res.events
-      .slice(0, MAX_SEARCH_EVENTS)
+      .slice(0, limit)
       .map((ev) => parseProjectedStreamEvent(ev, this.scrubValue));
   }
 }
