@@ -3059,6 +3059,114 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     await handleEof.close();
   });
 
+  test("CloudflareTunnelAdapter decodes multi-byte UTF-8 delimiters split across pipe chunks consistently with single-buffer delivery", async () => {
+    const expectedUrl = "https://nbsp-utf8-1.trycloudflare.com";
+    const fullPayload = Buffer.from(`INF | ${expectedUrl}\u00a0`, "utf8");
+    const nbspIndex = fullPayload.indexOf(Buffer.from([0xc2, 0xa0]));
+    expect(nbspIndex).toBeGreaterThan(0);
+
+    // Case A: single Buffer containing URL followed by U+00A0 (0xc2 0xa0) on an open stream.
+    const fakeSingle = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSingle = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 500,
+      spawnImpl: (() => {
+        setTimeout(() => fakeSingle.stderr.write(fullPayload), 5);
+        return fakeSingle.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSingle = await adapterSingle.start({ localPort: 4173, streamId: "s-cf-utf8-single" });
+    expect(handleSingle.publicUrl).toBe(expectedUrl);
+    await handleSingle.close();
+
+    // Case B: exact same payload split mid-UTF-8 sequence (0xc2 in chunk 1, 0xa0 in chunk 2)
+    // on an open stream (no trailing newline or EOF), while stdout holds an unrelated partial byte.
+    const chunk1 = fullPayload.subarray(0, nbspIndex + 1); // ends with 0xc2
+    const chunk2 = fullPayload.subarray(nbspIndex + 1); // starts with 0xa0
+    expect(chunk1[chunk1.length - 1]).toBe(0xc2);
+    expect(chunk2[0]).toBe(0xa0);
+
+    const fakeSplit = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSplit = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 500,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeSplit.stdout.write(Buffer.from([0xe3]));
+          fakeSplit.stderr.write(chunk1);
+        }, 5);
+        setTimeout(() => {
+          fakeSplit.stderr.write(chunk2);
+        }, 20);
+        return fakeSplit.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSplit = await adapterSplit.start({ localPort: 4173, streamId: "s-cf-utf8-split" });
+    expect(handleSplit.publicUrl).toBe(expectedUrl);
+    expect(handleSplit.publicUrl).toBe(handleSingle.publicUrl);
+    await handleSplit.close();
+
+    // Case C: U+00A0 split across chunks on the left boundary as well as the right boundary.
+    const wrappedPayload = Buffer.from(`prefix\u00a0${expectedUrl}\u00a0`, "utf8");
+    const firstNbsp = wrappedPayload.indexOf(Buffer.from([0xc2, 0xa0]));
+    const secondNbsp = wrappedPayload.indexOf(Buffer.from([0xc2, 0xa0]), firstNbsp + 2);
+    expect(firstNbsp).toBeGreaterThan(0);
+    expect(secondNbsp).toBeGreaterThan(firstNbsp);
+
+    const fakeWrapped = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterWrapped = new CloudflareTunnelAdapter({
+      binaryPath: "/synthetic/cloudflared",
+      startupTimeoutMs: 500,
+      spawnImpl: (() => {
+        setTimeout(() => fakeWrapped.stderr.write(wrappedPayload.subarray(0, firstNbsp + 1)), 5);
+        setTimeout(
+          () => fakeWrapped.stderr.write(wrappedPayload.subarray(firstNbsp + 1, secondNbsp + 1)),
+          15,
+        );
+        setTimeout(() => fakeWrapped.stderr.write(wrappedPayload.subarray(secondNbsp + 1)), 25);
+        return fakeWrapped.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleWrapped = await adapterWrapped.start({
+      localPort: 4173,
+      streamId: "s-cf-utf8-wrapped",
+    });
+    expect(handleWrapped.publicUrl).toBe(expectedUrl);
+    await handleWrapped.close();
+
+    // Case D: truncated/invalid trailing UTF-8 byte at EOF is flushed via decoder.end() before
+    // finalizing pendingUrl, so single-buffer and split-buffer reject consistently.
+    const malformedPayload = Buffer.concat([
+      Buffer.from(`INF | ${expectedUrl}`, "utf8"),
+      Buffer.from([0xc2]),
+    ]);
+    for (const [label, chunks] of [
+      ["single-eof-malformed", [malformedPayload]],
+      [
+        "split-eof-malformed",
+        [malformedPayload.subarray(0, malformedPayload.length - 1), malformedPayload.subarray(-1)],
+      ],
+    ] as const) {
+      const fakeMalformed = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+      const adapterMalformed = new CloudflareTunnelAdapter({
+        binaryPath: "/synthetic/cloudflared",
+        startupTimeoutMs: 120,
+        spawnImpl: (() => {
+          let delay = 5;
+          for (const part of chunks) {
+            setTimeout(() => fakeMalformed.stderr.write(part), delay);
+            delay += 10;
+          }
+          setTimeout(() => fakeMalformed.stderr.end(), delay);
+          return fakeMalformed.proc;
+        }) as unknown as typeof spawn,
+      });
+      await expect(
+        adapterMalformed.start({ localPort: 4173, streamId: `s-cf-${label}` }),
+      ).rejects.toThrow(/Timed out/);
+    }
+  });
+
   posixTest(
     "CLI share --workspace <dir> --json reports the exact published hostMetaPath inside <dir>",
     async () => {

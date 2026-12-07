@@ -13,6 +13,7 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type {
   StreamTransportAdapter,
   TransportHandle,
@@ -585,14 +586,15 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
 
       const attachStream = (stream: NodeJS.ReadableStream | null | undefined) => {
         if (!stream) return;
+        let streamClosed = false;
+        const decoder = new StringDecoder("utf8");
         let streamLogs = "";
         let priorPrefix = "";
         let priorActiveOuterUrl = false;
         let pendingUrl: string | undefined;
 
-        const onChunk = (chunk: Buffer | string) => {
-          if (settled) return;
-          const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        const processText = (text: string) => {
+          if (settled || text.length === 0) return;
           capturedLogs = (capturedLogs + text).slice(-MAX_LOG_CHARS);
           // Search each stream independently (never concatenate stdout with stderr) and require
           // a standalone, delimited hostname before resolving.
@@ -624,8 +626,24 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           pendingUrl = pendingAtEnd;
         };
 
-        const onStreamEnd = () => {
+        const onChunk = (chunk: Buffer | Uint8Array | string) => {
           if (settled) return;
+          const text =
+            typeof chunk === "string"
+              ? decoder.end() + chunk
+              : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          processText(text);
+        };
+
+        const onStreamEnd = () => {
+          if (streamClosed) return;
+          streamClosed = true;
+          if (settled) return;
+          const flushed = decoder.end();
+          if (flushed.length > 0) {
+            processText(flushed);
+            if (settled) return;
+          }
           if (pendingUrl) {
             finish(null, pendingUrl);
           }
