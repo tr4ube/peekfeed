@@ -1,5 +1,5 @@
 import { readdirSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import {
@@ -56,6 +56,46 @@ interface ClaudeRawLine {
   };
 }
 
+const CLAUDE_TOOL_PATH_KEYS = ["file_path", "path", "notebook_path"] as const;
+
+function anchorRelativePath(path: string, baseDir: string | undefined): string {
+  if (isAbsolute(path) || !baseDir) return path;
+  return `${baseDir}${baseDir.endsWith(sep) || baseDir.endsWith("/") ? "" : sep}${path}`;
+}
+
+/**
+ * Anchor a relative tool path against an absolute working directory so the emitted
+ * `filePath` is self-contained (and never double-prefixed by downstream containment checks).
+ * When the working directory itself is relative, keep `filePath` unprefixed and return the
+ * workspace-relative composed path separately for `extraPaths` / raw-line checking.
+ */
+function resolveClaudeToolFilePath(
+  rawFilePath: string | undefined,
+  baseDir: string | undefined,
+): { filePath?: string; composedRelativePath?: string } {
+  if (rawFilePath === undefined) return {};
+  if (isAbsolute(rawFilePath) || !baseDir) {
+    return { filePath: rawFilePath };
+  }
+  const composed = anchorRelativePath(rawFilePath, baseDir);
+  if (isAbsolute(baseDir)) {
+    return { filePath: composed };
+  }
+  return { filePath: rawFilePath, composedRelativePath: composed };
+}
+
+function collectToolInputPaths(input: Record<string, unknown> | undefined): string[] {
+  if (!input) return [];
+  const paths: string[] = [];
+  for (const key of CLAUDE_TOOL_PATH_KEYS) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim() && !paths.includes(val)) {
+      paths.push(val);
+    }
+  }
+  return paths;
+}
+
 function extractClaudeWorkspacePaths(parsed: Record<string, unknown>): {
   repoPath?: string;
   extraPaths?: string[];
@@ -72,8 +112,32 @@ function extractClaudeWorkspacePaths(parsed: Record<string, unknown>): {
       ? [projectPath]
       : undefined;
   const allPaths: string[] = [];
-  if (cwd !== undefined) allPaths.push(cwd);
-  if (projectPath !== undefined && projectPath !== cwd) allPaths.push(projectPath);
+  const addAll = (candidate: string | undefined) => {
+    if (candidate !== undefined && !allPaths.includes(candidate)) {
+      allPaths.push(candidate);
+    }
+  };
+  addAll(cwd);
+  if (projectPath !== cwd) addAll(projectPath);
+
+  const message =
+    parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message)
+      ? (parsed.message as Record<string, unknown>)
+      : undefined;
+  if (Array.isArray(message?.content)) {
+    for (const block of message.content) {
+      if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+      const rec = block as Record<string, unknown>;
+      if (rec.type !== "tool_use") continue;
+      const input =
+        rec.input && typeof rec.input === "object" && !Array.isArray(rec.input)
+          ? (rec.input as Record<string, unknown>)
+          : undefined;
+      for (const rawToolPath of collectToolInputPaths(input)) {
+        addAll(anchorRelativePath(rawToolPath, repoPath));
+      }
+    }
+  }
   return { repoPath, extraPaths, allPaths };
 }
 
@@ -94,6 +158,7 @@ interface PendingSubagentCall {
   parentEventId: string;
   childId: string;
   title: string;
+  extraPaths?: string[];
 }
 
 const FILE_MODIFY_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "edit", "write"]);
@@ -310,7 +375,13 @@ export class ClaudeSessionParser {
   private readonly pendingSubagents = new Map<string, PendingSubagentCall>();
   private readonly pendingTools = new Map<
     string,
-    { toolName: string; filePath?: string; command?: string; summary: string }
+    {
+      toolName: string;
+      filePath?: string;
+      command?: string;
+      summary: string;
+      extraPaths?: string[];
+    }
   >();
   private lineSeq = 0;
 
@@ -331,11 +402,21 @@ export class ClaudeSessionParser {
     const { repoPath, extraPaths } = extractClaudeWorkspacePaths(
       parsed as Record<string, unknown>,
     );
-    const makeContext = (): EventContext => ({
-      repoPath,
-      branch: parsed.gitBranch,
-      ...(extraPaths ? { extraPaths: [...extraPaths] } : {}),
-    });
+    const makeContext = (additionalExtraPaths?: readonly string[]): EventContext => {
+      const mergedExtra: string[] = extraPaths ? [...extraPaths] : [];
+      if (additionalExtraPaths) {
+        for (const p of additionalExtraPaths) {
+          if (p !== repoPath && !mergedExtra.includes(p)) {
+            mergedExtra.push(p);
+          }
+        }
+      }
+      return {
+        repoPath,
+        branch: parsed.gitBranch,
+        ...(mergedExtra.length > 0 ? { extraPaths: mergedExtra } : {}),
+      };
+    };
 
     const events: RawAgentEvent[] = [];
 
@@ -358,12 +439,21 @@ export class ClaudeSessionParser {
       const childId = parsed.agentId ?? parsed.parentUuid ?? `sidechain-${this.lineSeq}`;
       const text = extractTextFromContent(parsed.message?.content);
       const touchedFiles: string[] = [];
+      const sidechainExtraPaths: string[] = [];
       if (Array.isArray(parsed.message?.content)) {
         for (const block of parsed.message.content) {
           if (block?.type === "tool_use") {
-            const fp = pickString(block.input, ["file_path", "path"]);
-            if (fp) {
-              touchedFiles.push(fp);
+            for (const rawPath of collectToolInputPaths(block.input)) {
+              const resolved = resolveClaudeToolFilePath(rawPath, repoPath);
+              if (resolved.filePath && !touchedFiles.includes(resolved.filePath)) {
+                touchedFiles.push(resolved.filePath);
+              }
+              if (
+                resolved.composedRelativePath &&
+                !sidechainExtraPaths.includes(resolved.composedRelativePath)
+              ) {
+                sidechainExtraPaths.push(resolved.composedRelativePath);
+              }
             }
           }
         }
@@ -378,7 +468,7 @@ export class ClaudeSessionParser {
         status: "running",
         touchedFiles,
         rawTranscript: text || undefined,
-        context: makeContext(),
+        context: makeContext(sidechainExtraPaths),
       });
       return events;
     }
@@ -454,7 +544,7 @@ export class ClaudeSessionParser {
                 status,
                 summary: shortSummary || (block.is_error ? "Subagent failed" : "Subagent completed"),
                 rawTranscript: resultText || undefined,
-                context: makeContext(),
+                context: makeContext(sub.extraPaths),
               });
               this.pendingSubagents.delete(block.tool_use_id);
               continue;
@@ -473,7 +563,7 @@ export class ClaudeSessionParser {
                 command: pendingTool.command,
                 rawStdout: isReadTool ? undefined : resultText || undefined,
                 rawFileContent: isReadTool ? resultText || undefined : undefined,
-                context: makeContext(),
+                context: makeContext(pendingTool.extraPaths),
               });
               this.pendingTools.delete(block.tool_use_id);
             }
@@ -531,10 +621,14 @@ export class ClaudeSessionParser {
                 pickScrubbedString(input, ["description", "role", "subagent_type", "prompt"]) ??
                 "Subagent task";
               const shortTitle = title.length > 80 ? `${title.slice(0, 77)}...` : title;
+              const subExtraPaths = collectToolInputPaths(input).map((p) =>
+                anchorRelativePath(p, repoPath),
+              );
               this.pendingSubagents.set(toolUseId, {
                 parentEventId: baseId,
                 childId: toolUseId,
                 title: shortTitle,
+                ...(subExtraPaths.length > 0 ? { extraPaths: subExtraPaths } : {}),
               });
               events.push({
                 id: `${baseId}:substart:${blockIdx}`,
@@ -545,12 +639,25 @@ export class ClaudeSessionParser {
                 title: shortTitle,
                 status: "running",
                 rawToolLog: pickScrubbedString(input, ["prompt"]),
-                context: makeContext(),
+                context: makeContext(subExtraPaths),
               });
               continue;
             }
 
-            const filePath = pickString(input, ["file_path", "path", "notebook_path"]);
+            const rawFilePath = pickString(input, ["file_path", "path", "notebook_path"]);
+            const resolvedPrimary = resolveClaudeToolFilePath(rawFilePath, repoPath);
+            const filePath = resolvedPrimary.filePath;
+            const toolExtraPaths: string[] = [];
+            if (resolvedPrimary.composedRelativePath) {
+              toolExtraPaths.push(resolvedPrimary.composedRelativePath);
+            }
+            for (const rawPath of collectToolInputPaths(input)) {
+              if (rawPath === rawFilePath) continue;
+              const anchored = anchorRelativePath(rawPath, repoPath);
+              if (anchored !== filePath && !toolExtraPaths.includes(anchored)) {
+                toolExtraPaths.push(anchored);
+              }
+            }
             const command = pickString(input, ["command", "cmd"]);
             const summary = buildToolSummary(toolName, input);
 
@@ -566,10 +673,16 @@ export class ClaudeSessionParser {
                 changeType,
                 diffSummary: summary,
                 rawFileContent: newContent,
-                context: makeContext(),
+                context: makeContext(toolExtraPaths),
               });
             } else {
-              this.pendingTools.set(toolUseId, { toolName, filePath, command, summary });
+              this.pendingTools.set(toolUseId, {
+                toolName,
+                filePath,
+                command,
+                summary,
+                ...(toolExtraPaths.length > 0 ? { extraPaths: toolExtraPaths } : {}),
+              });
               events.push({
                 id: `${baseId}:tool:${blockIdx}`,
                 ts,
@@ -578,7 +691,7 @@ export class ClaudeSessionParser {
                 summary,
                 filePath,
                 command,
-                context: makeContext(),
+                context: makeContext(toolExtraPaths),
               });
             }
           }

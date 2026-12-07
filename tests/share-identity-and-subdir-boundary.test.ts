@@ -16,14 +16,20 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { scanCandidatesForBindNonce } from "../src/adapters/bind.ts";
-import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
+import { ClaudeCodeAdapter, ClaudeSessionParser } from "../src/adapters/claude.ts";
 import { CodexCliAdapter } from "../src/adapters/codex.ts";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
+  analyzeDiscoveredSessions,
   discoverSessionsWithMeta,
+  pickBestWorkspaceSession,
   resolveExplicitSourcePath,
 } from "../src/adapters/discover.ts";
-import { WorkspaceDriftError } from "../src/adapters/drift-guard.ts";
+import {
+  checkRecordBatchContainment,
+  verifyEventWorkspaceContainment,
+  WorkspaceDriftError,
+} from "../src/adapters/drift-guard.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import {
   JsonlFileTailer,
@@ -3050,6 +3056,490 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
       expect(JSON.stringify(safeEvents)).toContain("Safe live reply after 160KiB streamed prefix");
     } finally {
       stopSafe();
+    }
+  });
+
+  test("Finding 7: Antigravity discovery and explicit resolution compose relative Path against Cwd and refuse to certify a workspace when relative Path targets a sibling workspace or symlink escape", async () => {
+    const root = createTempDir("peekfeed-agy-discover-relpath-");
+    const monoRepo = join(root, "monorepo");
+    const serviceA = join(monoRepo, "service-a");
+    const serviceB = join(monoRepo, "service-b");
+    const nonGitA = join(root, "standalone-a");
+    const nonGitB = join(root, "standalone-b");
+    const brainDir = join(root, "brain");
+    const consentFile = join(root, "consents.json");
+
+    mkdirSync(join(monoRepo, ".git"), { recursive: true });
+    mkdirSync(join(serviceA, "src"), { recursive: true });
+    mkdirSync(serviceB, { recursive: true });
+    mkdirSync(join(nonGitA, "src"), { recursive: true });
+    mkdirSync(nonGitB, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    writeFileSync(join(serviceA, "src", "app.ts"), "export const serviceA = true;\n", "utf8");
+    writeFileSync(join(serviceB, "secret.ts"), "export const serviceB = 'synthetic';\n", "utf8");
+    writeFileSync(join(nonGitA, "src", "app.ts"), "export const standaloneA = true;\n", "utf8");
+    writeFileSync(join(nonGitB, "secret.ts"), "export const standaloneB = 'synthetic';\n", "utf8");
+    symlinkSync(serviceB, join(serviceA, "sibling-link"), "dir");
+
+    const consentStore = new DirectoryConsentStore(consentFile);
+    consentStore.grant("antigravity", brainDir);
+
+    const makeTranscript = (convId: string, lines: string[]): string => {
+      const p = join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, lines.join(""), "utf8");
+      return p;
+    };
+
+    const siblingRelTranscript = makeTranscript("conv-rel-sibling", [
+      antigravityPlannerLine(
+        { Cwd: serviceA, Path: "../service-b/secret.ts" },
+        "Inspecting sibling service file via relative Path",
+      ),
+    ]);
+    const siblingQuotedTranscript = makeTranscript("conv-rel-sibling-quoted", [
+      antigravityPlannerLine(
+        { Cwd: JSON.stringify(serviceA), Path: JSON.stringify("../service-b/secret.ts") },
+        "Inspecting sibling service via JSON-quoted relative Path",
+      ),
+    ]);
+    const siblingLowerCwdTranscript = makeTranscript("conv-rel-sibling-lowercwd", [
+      antigravityPlannerLine(
+        { cwd: serviceA, Path: "../service-b/secret.ts" },
+        "Inspecting sibling service via lowercase cwd + relative Path",
+      ),
+    ]);
+    const symlinkRelTranscript = makeTranscript("conv-rel-symlink", [
+      antigravityPlannerLine(
+        { Cwd: serviceA, Path: "sibling-link/secret.ts" },
+        "Inspecting sibling service via relative symlink",
+      ),
+    ]);
+    const unanchoredRelTranscript = makeTranscript("conv-unanchored-rel", [
+      antigravityPlannerLine({ Cwd: serviceA }, "Step inside service-a"),
+      antigravityPlannerLine({ Path: "../service-b/secret.ts" }, "Unanchored relative Path"),
+    ]);
+    const nonGitSiblingTranscript = makeTranscript("conv-nongit-rel-sibling", [
+      antigravityPlannerLine(
+        { Cwd: nonGitA, Path: "../standalone-b/secret.ts" },
+        "Non-git sibling escape via relative Path",
+      ),
+    ]);
+    const safeRelTranscript = makeTranscript("conv-rel-safe", [
+      antigravityPlannerLine(
+        { Cwd: serviceA, Path: "src/app.ts" },
+        "Safe relative path inside service-a",
+      ),
+    ]);
+
+    // 1. Discovery for serviceA: NONE of the sibling/symlink/unanchored transcripts may match serviceA;
+    // ONLY the safe in-workspace relative path transcript qualifies for automatic selection.
+    const discoveredMono = await discoverSessionsWithMeta({
+      workspaceDir: serviceA,
+      homeDir: root,
+      antigravityBrainDir: brainDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+    });
+    expect(discoveredMono.truncated).toBe(false);
+    const bySource = new Map(discoveredMono.sessions.map((s) => [s.sourceLocation, s]));
+
+    for (const badPath of [
+      siblingRelTranscript,
+      siblingQuotedTranscript,
+      siblingLowerCwdTranscript,
+      symlinkRelTranscript,
+      unanchoredRelTranscript,
+    ]) {
+      const entry = bySource.get(badPath);
+      expect(entry).toBeDefined();
+      expect(entry!.matchesWorkspace).toBe(false);
+    }
+    expect(bySource.get(unanchoredRelTranscript)!.resolvable).toBe(false);
+
+    const safeEntry = bySource.get(safeRelTranscript);
+    expect(safeEntry).toBeDefined();
+    expect(safeEntry!.matchesWorkspace).toBe(true);
+    expect(safeEntry!.resolvedWorkspaceDir).toBe(serviceA);
+
+    const best = pickBestWorkspaceSession(discoveredMono.sessions, {
+      truncated: discoveredMono.truncated,
+    });
+    expect(best?.sourceLocation).toBe(safeRelTranscript);
+    const analysis = analyzeDiscoveredSessions(discoveredMono.sessions, undefined, {
+      truncated: discoveredMono.truncated,
+    });
+    expect(analysis.ambiguous).toBe(false);
+    expect(analysis.focusId).toBe(safeEntry!.id);
+
+    // 2. Explicit resolution for serviceA: all escaping/unanchored transcripts MUST be rejected,
+    // while the safe relative path transcript resolves and pins serviceA.
+    for (const badPath of [
+      siblingRelTranscript,
+      siblingQuotedTranscript,
+      siblingLowerCwdTranscript,
+      symlinkRelTranscript,
+      unanchoredRelTranscript,
+    ]) {
+      await expect(
+        resolveExplicitSourcePath(badPath, {
+          workspaceDir: serviceA,
+          consentStore,
+          homeDir: root,
+        }),
+      ).rejects.toThrow("Cannot verify Antigravity source belongs to this workspace");
+    }
+
+    const resolvedSafe = await resolveExplicitSourcePath(safeRelTranscript, {
+      workspaceDir: serviceA,
+      consentStore,
+      homeDir: root,
+    });
+    expect(resolvedSafe.matchesWorkspace).toBe(true);
+    expect(resolvedSafe.resolvedWorkspaceDir).toBe(serviceA);
+
+    // 3. Standalone (non-Git) workspace discovery and explicit resolution also fail closed.
+    const discoveredNonGit = await discoverSessionsWithMeta({
+      workspaceDir: nonGitA,
+      homeDir: root,
+      antigravityBrainDir: brainDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+    });
+    const nonGitEntry = discoveredNonGit.sessions.find(
+      (s) => s.sourceLocation === nonGitSiblingTranscript,
+    );
+    expect(nonGitEntry).toBeDefined();
+    expect(nonGitEntry!.matchesWorkspace).toBe(false);
+    expect(nonGitEntry!.resolvable).toBe(false);
+    await expect(
+      resolveExplicitSourcePath(nonGitSiblingTranscript, {
+        workspaceDir: nonGitA,
+        consentStore,
+        homeDir: root,
+      }),
+    ).rejects.toThrow("Cannot verify Antigravity source belongs to this workspace");
+  });
+
+  test("Finding 8: Claude relative file paths are anchored against record cwd (once, never double-prefixed) so nested-cwd symlinks escaping the workspace fail closed on both tool_use and tool_result", async () => {
+    const root = createTempDir("peekfeed-claude-nested-cwd-symlink-");
+    const ws = join(root, "workspace");
+    const sub = join(ws, "sub");
+    const outside = join(root, "outside");
+    const claudeProjectsDir = join(root, "claude-projects");
+    const projectBucket = join(claudeProjectsDir, "proj-nested");
+
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(projectBucket, { recursive: true });
+
+    writeFileSync(join(sub, "safe.txt"), "safe content inside sub\n", "utf8");
+    writeFileSync(join(outside, "secret.txt"), "SYNTHETIC_OUTSIDE_SECRET_VALUE\n", "utf8");
+    // Symlink exists ONLY inside <workspace>/sub/link (NOT at <workspace>/link!).
+    symlinkSync(outside, join(sub, "link"), "dir");
+
+    // 1. Direct verifyEventWorkspaceContainment unit checks on raw events with relative filePath + nested repoPath.
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "raw-tool",
+          ts: 1,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read link/secret.txt",
+          filePath: "link/secret.txt",
+          context: { repoPath: sub },
+        },
+        ws,
+      ).allowed,
+    ).toBe(false);
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "raw-edit",
+          ts: 2,
+          kind: "file_change",
+          changeType: "modify",
+          filePath: "link/secret.txt",
+          context: { repoPath: sub },
+        },
+        ws,
+      ).allowed,
+    ).toBe(false);
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "raw-subagent",
+          ts: 3,
+          kind: "subagent_event",
+          parentEventId: "p1",
+          childId: "c1",
+          title: "Check",
+          status: "running",
+          touchedFiles: ["link/secret.txt"],
+          context: { repoPath: sub },
+        },
+        ws,
+      ).allowed,
+    ).toBe(false);
+    // Relative repoPath ("sub") + relative filePath ("link/secret.txt") is anchored once to <ws>/sub/link/secret.txt.
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "raw-rel-repo",
+          ts: 4,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read link/secret.txt",
+          filePath: "link/secret.txt",
+          context: { repoPath: "sub" },
+        },
+        ws,
+      ).allowed,
+    ).toBe(false);
+    // Positive controls: safe relative file under sub and already-anchored absolute file (never double-prefixed).
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "raw-safe-rel",
+          ts: 5,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read safe.txt",
+          filePath: "safe.txt",
+          context: { repoPath: sub },
+        },
+        ws,
+      ),
+    ).toEqual({ allowed: true });
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "raw-safe-abs",
+          ts: 6,
+          kind: "tool_call",
+          toolName: "Read",
+          summary: "Read safe.txt",
+          filePath: join(sub, "safe.txt"),
+          context: { repoPath: sub },
+        },
+        ws,
+      ),
+    ).toEqual({ allowed: true });
+
+    // 2. ClaudeSessionParser: both tool_use AND subsequent tool_result (with cwd=sub, cwd=ws, or omitted cwd)
+    // must be rejected by containment, and already-anchored absolute filePath is never double-prefixed.
+    for (const resultCwdVariant of [sub, ws, undefined] as const) {
+      const parser = new ClaudeSessionParser();
+      const toolUseEvents = parser.parseLine(
+        claudeLine({
+          type: "assistant",
+          uuid: "u-tool-use",
+          timestamp: "2026-12-07T13:00:00.000Z",
+          cwd: sub,
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: "LEAKED ASSISTANT TEXT BEFORE ESCAPED READ" },
+              {
+                type: "tool_use",
+                id: "tu-escape-read",
+                name: "Read",
+                input: { file_path: "link/secret.txt" },
+              },
+            ],
+          },
+        }),
+      );
+      expect(toolUseEvents).toHaveLength(2);
+      const toolUseEv = toolUseEvents[1]!;
+      expect(toolUseEv.kind).toBe("tool_call");
+      if (toolUseEv.kind === "tool_call") {
+        expect(toolUseEv.filePath).toBe(`${sub}/link/secret.txt`);
+      }
+      expect(verifyEventWorkspaceContainment(toolUseEv, ws).allowed).toBe(false);
+      expect(checkRecordBatchContainment(toolUseEvents, ws).allowed).toBe(false);
+
+      const toolResultRecord: Record<string, unknown> = {
+        type: "user",
+        uuid: "u-tool-result",
+        timestamp: "2026-12-07T13:00:01.000Z",
+        ...(resultCwdVariant !== undefined ? { cwd: resultCwdVariant } : {}),
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tu-escape-read",
+              content: "SYNTHETIC_OUTSIDE_SECRET_VALUE",
+            },
+          ],
+        },
+      };
+      const toolResultEvents = parser.parseLine(claudeLine(toolResultRecord));
+      expect(toolResultEvents).toHaveLength(1);
+      const toolResultEv = toolResultEvents[0]!;
+      expect(toolResultEv.kind).toBe("tool_call");
+      if (toolResultEv.kind === "tool_call") {
+        expect(toolResultEv.filePath).toBe(`${sub}/link/secret.txt`);
+      }
+      expect(verifyEventWorkspaceContainment(toolResultEv, ws).allowed).toBe(false);
+      expect(checkRecordBatchContainment(toolResultEvents, ws).allowed).toBe(false);
+    }
+
+    // Also verify relative cwd ("sub") on Claude tool_use + subsequent tool_result with omitted cwd
+    // does NOT double-prefix filePath and still rejects both events.
+    {
+      const relParser = new ClaudeSessionParser();
+      const useEvs = relParser.parseLine(
+        claudeLine({
+          type: "assistant",
+          uuid: "u-rel-use",
+          cwd: "sub",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "tu-rel-1",
+                name: "Read",
+                input: { file_path: "link/secret.txt" },
+              },
+            ],
+          },
+        }),
+      );
+      expect(useEvs).toHaveLength(1);
+      if (useEvs[0]!.kind === "tool_call") {
+        expect(useEvs[0]!.filePath).toBe("link/secret.txt");
+      }
+      expect(verifyEventWorkspaceContainment(useEvs[0]!, ws).allowed).toBe(false);
+
+      const resEvs = relParser.parseLine(
+        claudeLine({
+          type: "user",
+          uuid: "u-rel-res",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tu-rel-1",
+                content: "SYNTHETIC_OUTSIDE_SECRET_VALUE",
+              },
+            ],
+          },
+        }),
+      );
+      expect(resEvs).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(resEvs[0]!, ws).allowed).toBe(false);
+    }
+
+    // 3. End-to-end ClaudeCodeAdapter: readHistory() and live watch() reject the nested-cwd symlink
+    // BEFORE emitting ANY event from the record (including preceding assistant text).
+    const transcriptPath = join(projectBucket, "sess-nested-symlink.jsonl");
+    const safeInitLine = claudeLine({
+      type: "assistant",
+      uuid: "u-init",
+      timestamp: "2026-12-07T13:00:00.000Z",
+      cwd: sub,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "tu-safe", name: "Read", input: { file_path: "safe.txt" } },
+        ],
+      },
+    });
+    const safeResultLine = claudeLine({
+      type: "user",
+      uuid: "u-init-res",
+      timestamp: "2026-12-07T13:00:01.000Z",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "tu-safe", content: "safe content inside sub" },
+        ],
+      },
+    });
+    const driftedUseLine = claudeLine({
+      type: "assistant",
+      uuid: "u-drift-use",
+      timestamp: "2026-12-07T13:00:02.000Z",
+      cwd: sub,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "LEAKED LIVE TEXT IN DRIFTED RECORD" },
+          {
+            type: "tool_use",
+            id: "tu-drift-read",
+            name: "Read",
+            input: { file_path: "link/secret.txt" },
+          },
+        ],
+      },
+    });
+    const driftedResultLine = claudeLine({
+      type: "user",
+      uuid: "u-drift-res",
+      timestamp: "2026-12-07T13:00:03.000Z",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "tu-drift-read",
+            content: "SYNTHETIC_OUTSIDE_SECRET_VALUE",
+          },
+        ],
+      },
+    });
+
+    const adapter = new ClaudeCodeAdapter({ projectsDir: claudeProjectsDir, pollIntervalMs: 15 });
+
+    // Positive control: safe relative path inside sub succeeds in readHistory().
+    writeFileSync(transcriptPath, safeInitLine + safeResultLine, "utf8");
+    const safeHistory = await adapter.readHistory({
+      ...ClaudeCodeAdapter.descriptorForFile(transcriptPath),
+      workspaceRoot: ws,
+    });
+    expect(safeHistory).toHaveLength(2);
+    expect(safeHistory.every((ev) => verifyEventWorkspaceContainment(ev, ws).allowed)).toBe(true);
+
+    // History mode with escaped relative symlink fails closed with WorkspaceDriftError.
+    writeFileSync(
+      transcriptPath,
+      safeInitLine + safeResultLine + driftedUseLine + driftedResultLine,
+      "utf8",
+    );
+    await expect(
+      adapter.readHistory({
+        ...ClaudeCodeAdapter.descriptorForFile(transcriptPath),
+        workspaceRoot: ws,
+      }),
+    ).rejects.toThrow(WorkspaceDriftError);
+
+    // Live watch mode: appending drifted record fails closed with WorkspaceDriftError and emits ZERO leaked events.
+    writeFileSync(transcriptPath, safeInitLine + safeResultLine, "utf8");
+    const liveEvents: RawAgentEvent[] = [];
+    const liveErrors: Error[] = [];
+    const stopWatch = await adapter.watch(
+      {
+        ...ClaudeCodeAdapter.descriptorForFile(transcriptPath),
+        workspaceRoot: ws,
+      },
+      (ev) => liveEvents.push(ev),
+      (err) => liveErrors.push(err),
+    );
+    try {
+      appendFileSync(transcriptPath, driftedUseLine + driftedResultLine, "utf8");
+      await waitFor(() => liveErrors.some((err) => err instanceof WorkspaceDriftError));
+      expect(liveEvents).toEqual([]);
+      expect(JSON.stringify(liveEvents)).not.toContain("LEAKED LIVE TEXT");
+      expect(JSON.stringify(liveEvents)).not.toContain("SYNTHETIC_OUTSIDE_SECRET_VALUE");
+    } finally {
+      stopWatch();
     }
   });
 });

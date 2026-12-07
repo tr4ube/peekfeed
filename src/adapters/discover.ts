@@ -5,7 +5,10 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { AntigravityTranscriptAdapter } from "./antigravity.ts";
+import {
+  AntigravityTranscriptAdapter,
+  extractAntigravityToolCallPathEvidence,
+} from "./antigravity.ts";
 import type { ConsentCheckStatus, DirectoryConsentSnapshot, DirectoryConsentStore } from "./consents.ts";
 import { canonicalizePath, isWithin } from "./drift-guard.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
@@ -494,18 +497,6 @@ function findProjectRoot(path: string, home: string): string | undefined {
   }
 }
 
-function absoluteToolPath(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  if (value.startsWith('"') && value.endsWith('"')) {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      return undefined;
-    }
-  }
-  if (typeof value === "string" && isAbsolute(value)) return value;
-}
-
 function metadataForAntigravity(
   fd: number,
   size: number,
@@ -527,20 +518,30 @@ function metadataForAntigravity(
   if (!startsAtLineBoundary) lines.shift();
 
   const extracted = new Set<string>();
+  let hasUnanchoredRelative = false;
   for (const line of lines) {
     try {
       const record = JSON.parse(line);
       if (record?.type !== "PLANNER_RESPONSE" || !Array.isArray(record.tool_calls)) continue;
       for (const call of record.tool_calls) {
-        for (const value of [call?.args?.Cwd, call?.args?.cwd, call?.args?.Path]) {
-          const path = absoluteToolPath(value);
-          if (path !== undefined) extracted.add(path);
+        const args =
+          call && typeof call === "object" && !Array.isArray(call) &&
+          call.args && typeof call.args === "object" && !Array.isArray(call.args)
+            ? (call.args as Record<string, unknown>)
+            : undefined;
+        const evidence = extractAntigravityToolCallPathEvidence(args);
+        for (const path of evidence.absolutePaths) {
+          extracted.add(path);
+        }
+        if (evidence.hasUnanchoredRelative) {
+          hasUnanchoredRelative = true;
         }
       }
     } catch {
       // Skip malformed lines.
     }
   }
+  if (hasUnanchoredRelative) return { allPathsInWorkspace: false };
   if (extracted.size === 0) return { allPathsInWorkspace: false, indeterminate: hasPrecedingByte };
 
   try {

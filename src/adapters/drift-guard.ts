@@ -102,6 +102,11 @@ export function verifyContextWorkspaceContainment(
   );
 }
 
+function anchorRelativeToBase(path: string, base: string): string {
+  if (isAbsolute(path)) return path;
+  return `${base}${base.endsWith(sep) || base.endsWith("/") ? "" : sep}${path}`;
+}
+
 export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
@@ -110,15 +115,70 @@ export function verifyEventWorkspaceContainment(
     // The retained observed-path list is incomplete, so containment cannot be proven.
     return { allowed: false, reason: "workspace_drift", offendingPath: OVERFLOW_OFFENDING_PATH };
   }
-  let paths: Array<string | undefined> = [
-    event.context?.repoPath,
-    event.context?.sourcePath,
-    ...(event.context?.extraPaths ?? []),
-  ];
-  if (event.kind === "file_change" || event.kind === "tool_call") paths.push(event.filePath);
-  if (event.kind === "subagent_event" && event.touchedFiles) paths = paths.concat(event.touchedFiles);
+  const contextCheck = verifyPathsWorkspaceContainment(
+    [
+      event.context?.repoPath,
+      event.context?.sourcePath,
+      ...(event.context?.extraPaths ?? []),
+    ],
+    canonicalWorkspaceRoot,
+  );
+  if (!contextCheck.allowed) {
+    return contextCheck;
+  }
 
-  return verifyPathsWorkspaceContainment(paths, canonicalWorkspaceRoot);
+  const targetPaths: Array<string | undefined> = [];
+  if (event.kind === "file_change" || event.kind === "tool_call") {
+    targetPaths.push(event.filePath);
+  }
+  if (event.kind === "subagent_event" && event.touchedFiles) {
+    targetPaths.push(...event.touchedFiles);
+  }
+  if (targetPaths.length === 0) {
+    return { allowed: true };
+  }
+
+  const repoPath = event.context?.repoPath;
+  const hasRepoBase = repoPath !== undefined && repoPath.trim() !== "";
+  let canonicalRepoRelBase: string | undefined;
+  if (hasRepoBase) {
+    try {
+      const repoTarget = isAbsolute(repoPath)
+        ? repoPath
+        : `${canonicalWorkspaceRoot}${sep}${repoPath}`;
+      canonicalRepoRelBase = relative(canonicalWorkspaceRoot, canonicalizePath(repoTarget));
+    } catch {
+      return { allowed: false, reason: "workspace_drift", offendingPath: repoPath };
+    }
+  }
+
+  for (const path of targetPaths) {
+    if (path === undefined) continue;
+    try {
+      if (isAbsolute(path)) {
+        if (isWithin(canonicalWorkspaceRoot, canonicalizePath(path))) continue;
+      } else {
+        // Anchor relative target paths ONCE against the event's repoPath (when present),
+        // preserving intermediate symlinks and dot segments for filesystem lookup.
+        const anchored = hasRepoBase ? anchorRelativeToBase(path, repoPath) : path;
+        const wsRelative =
+          canonicalRepoRelBase !== undefined && canonicalRepoRelBase !== ""
+            ? `${canonicalRepoRelBase}${sep}${path}`
+            : path;
+        const target = isAbsolute(anchored)
+          ? anchored
+          : `${canonicalWorkspaceRoot}${sep}${anchored}`;
+        if (!escapesRelativeRoot(wsRelative) &&
+            isWithin(canonicalWorkspaceRoot, canonicalizePath(target))) {
+          continue;
+        }
+      }
+    } catch {
+      // Unverifiable paths fail closed.
+    }
+    return { allowed: false, reason: "workspace_drift", offendingPath: path };
+  }
+  return { allowed: true };
 }
 
 export function checkRecordBatchContainment(

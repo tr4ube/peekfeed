@@ -116,28 +116,68 @@ function childIdForTask(taskId: string): string {
   return `agy-task-${createHash("sha256").update(taskId).digest("hex").slice(0, 32)}`;
 }
 
-function extractToolCallPaths(args: Record<string, unknown> | undefined): string[] {
-  if (!args) return [];
+export interface AntigravityToolCallPathEvidence {
+  /** All extracted and cwd-composed paths for live containment checking. */
+  allPaths: string[];
+  /** Absolute paths, including relative `Path` composed against absolute `Cwd`/`cwd`. */
+  absolutePaths: string[];
+  /** True when a relative `Cwd`/`cwd` or a relative `Path` lacking any absolute `Cwd`/`cwd` was present. */
+  hasUnanchoredRelative: boolean;
+}
+
+export function extractAntigravityToolCallPathEvidence(
+  args: Record<string, unknown> | undefined,
+): AntigravityToolCallPathEvidence {
+  if (!args) {
+    return { allPaths: [], absolutePaths: [], hasUnanchoredRelative: false };
+  }
   const cwdPrimary = nonEmptyString(args.Cwd);
   const cwdAlt = nonEmptyString(args.cwd);
   const filePath = nonEmptyString(args.Path);
-  const paths: string[] = [];
-  const add = (candidate: string | undefined) => {
-    if (candidate !== undefined && !paths.includes(candidate)) {
-      paths.push(candidate);
+  const allPaths: string[] = [];
+  const absolutePaths: string[] = [];
+  const addAll = (candidate: string | undefined) => {
+    if (candidate !== undefined && !allPaths.includes(candidate)) {
+      allPaths.push(candidate);
     }
   };
-  add(cwdPrimary);
-  add(cwdAlt);
-  add(filePath);
+  const addAbs = (candidate: string | undefined) => {
+    if (candidate !== undefined && isAbsolute(candidate) && !absolutePaths.includes(candidate)) {
+      absolutePaths.push(candidate);
+    }
+  };
+  addAll(cwdPrimary);
+  addAll(cwdAlt);
+  addAll(filePath);
+  addAbs(cwdPrimary);
+  addAbs(cwdAlt);
+  addAbs(filePath);
+
+  let hasUnanchoredRelative =
+    (cwdPrimary !== undefined && !isAbsolute(cwdPrimary)) ||
+    (cwdAlt !== undefined && !isAbsolute(cwdAlt));
+
   if (filePath !== undefined && !isAbsolute(filePath)) {
+    let anchoredToAbsoluteBase = false;
     for (const base of [cwdPrimary, cwdAlt]) {
       if (base !== undefined) {
-        add(`${base}${base.endsWith(sep) || base.endsWith("/") ? "" : sep}${filePath}`);
+        const composed = `${base}${base.endsWith(sep) || base.endsWith("/") ? "" : sep}${filePath}`;
+        addAll(composed);
+        if (isAbsolute(base)) {
+          addAbs(composed);
+          anchoredToAbsoluteBase = true;
+        }
       }
     }
+    if (!anchoredToAbsoluteBase) {
+      hasUnanchoredRelative = true;
+    }
   }
-  return paths;
+  return { allPaths, absolutePaths, hasUnanchoredRelative };
+}
+
+function extractToolCallPaths(args: Record<string, unknown> | undefined): string[] {
+  return extractAntigravityToolCallPathEvidence(args).allPaths;
 }
 
 function extractAntigravityRecordPaths(record: Record<string, unknown>): string[] {
