@@ -20,7 +20,11 @@ import {
   type PendingFoldedKeyState,
 } from "./diagnostic-yaml-state.ts";
 
-import { redactCurlCredentialLine, redactRelativeUrlQueries } from "./redact.ts";
+import {
+  createOverflowCliContinuationCheck,
+  redactCurlCredentialLine,
+  redactRelativeUrlQueries,
+} from "./redact.ts";
 
 const DEFAULT_MAX_DIAGNOSTIC_CHARS = 2000;
 const DEFAULT_MAX_LINE_CHARS = 512;
@@ -136,8 +140,8 @@ export interface TunnelDiagnosticLogOptions {
   literalSecretMasker?: TunnelLiteralSecretMasker;
   /**
    * When true, encountering a line longer than `maxPendingLineChars` emits the truncation marker,
-   * tracks multiline secret state across the discarded overflow bytes, and continues processing
-   * subsequent lines instead of permanently suppressing the stream. Defaults to false.
+   * tracks multiline secret state across the discarded overflow bytes, and resumes processing
+   * when the continuation state is known. Defaults to false.
    */
   continueAfterOversizedLine?: boolean;
 }
@@ -3463,7 +3467,7 @@ export class TunnelDiagnosticLog {
   createStreamCollector(): TunnelStreamDiagnosticCollector {
     let pendingLine = "";
     let streamSuppressed = false;
-    let overflowTracker: ReturnType<typeof createOverflowLineTracker> | null = null;
+    let overflowTracker: Pick<ReturnType<typeof createOverflowLineTracker>, "feed" | "finish"> | null = null;
     let inPrivateKeyBlock = false;
     let pendingUnclosedQuote: QuoteDelimiter | null = null;
     let pendingSecretContinuation: SecretContinuationIndent | null = null;
@@ -3531,6 +3535,7 @@ export class TunnelDiagnosticLog {
       heldChars = 0;
       activeMatch = null;
       streamSuppressed = true;
+      curlState = null;
       inPrivateKeyBlock = false;
       pendingUnclosedQuote = null;
       pendingSecretContinuation = null;
@@ -3544,7 +3549,15 @@ export class TunnelDiagnosticLog {
     const beginOverflowLine = (firstChunk: string, secondChunk?: string) => {
       pendingLine = "";
       this.appendRedactedLine(TRUNCATED_OVERSIZED_STREAM);
-      overflowTracker = createOverflowLineTracker({
+      // These continuations require the full line to recover their state.
+      if (
+        curlState !== null || pendingArraySecretValue || pendingUnclosedQuote === "`" ||
+        pendingSecretContinuation?.mode === "plain"
+      ) {
+        streamSuppressed = true;
+        return;
+      }
+      const structural = createOverflowLineTracker({
         inPrivateKeyBlock,
         openQuotedSecretQuote:
           pendingUnclosedQuote === '"' || pendingUnclosedQuote === "'" ? pendingUnclosedQuote : null,
@@ -3567,9 +3580,18 @@ export class TunnelDiagnosticLog {
         pendingSecretSeqIndent: null,
         yamlFlowDepth,
       });
-      if (firstChunk) {
-        overflowTracker.feed(firstChunk);
-      }
+      const cli = createOverflowCliContinuationCheck();
+      overflowTracker = {
+        feed(chunk: string) {
+          cli.feed(chunk);
+          structural.feed(chunk);
+        },
+        finish() {
+          if (cli.mayContinue()) streamSuppressed = true;
+          return structural.finish();
+        },
+      };
+      overflowTracker.feed(firstChunk);
       if (secondChunk) {
         overflowTracker.feed(secondChunk);
       }
@@ -4640,7 +4662,7 @@ export class TunnelDiagnosticLog {
       push: (text: string) => {
         if (!text || streamSuppressed) return;
         let pos = 0;
-        while (pos < text.length) {
+        while (pos < text.length && !streamSuppressed) {
           const nlIdx = text.indexOf("\n", pos);
           if (overflowTracker !== null) {
             if (nlIdx === -1) {

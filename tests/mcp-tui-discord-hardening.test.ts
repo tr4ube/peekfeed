@@ -6099,6 +6099,13 @@ describe("PR #28 Astra re-review regression tests", () => {
         expectedVisible: ["INFO after-overflow-pem"],
       },
       {
+        label: "curl credential continued from discarded overflow suffix",
+        payload: `${"a".repeat(17_000)} curl -u \\\n  alice:buttercup\n`,
+        mode: "exit",
+        forbidden: ["alice:buttercup"],
+        expectedVisible: ["oversized line omitted"],
+      },
+      {
         label: "PEM private key split across 16 KiB boundary (timeout)",
         payload: `${"a".repeat(16_380)}-----BEGIN PRIVATE KEY-----\nMIIE-split-pem-secret-body\n-----END PRIVATE KEY-----\nINFO after-split-pem\n`,
         mode: "timeout",

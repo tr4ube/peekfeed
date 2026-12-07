@@ -549,36 +549,6 @@ function isSingleQuoteBoundaryPrefix(beforeQuote: string): boolean {
   return beforeQuote.length === 0 || SINGLE_QUOTE_PREFIX_BOUNDARY_RE.test(beforeQuote);
 }
 
-function stripMatchedWrappers(prefix: string, candidate: string): string {
-  let c = candidate;
-  const openers: string[] = [];
-  for (let i = prefix.length - 1; i >= 0; i -= 1) {
-    const ch = prefix[i]!;
-    if (ch === "'") {
-      if (isSingleQuoteBoundaryPrefix(prefix.slice(0, i))) {
-        openers.unshift(ch);
-        continue;
-      }
-      break;
-    }
-    if (WRAPPING_PAIRS.some(([o]) => o === ch)) {
-      openers.unshift(ch);
-      continue;
-    }
-    break;
-  }
-  for (const open of openers) {
-    if (c.length === 0) break;
-    const close = c[c.length - 1];
-    const matched =
-      (open === "'" && close === "'") ||
-      WRAPPING_PAIRS.some(([o, cl]) => o === open && cl === close);
-    if (!matched) break;
-    c = c.slice(0, -1);
-  }
-  return c;
-}
-
 function stripSurroundingDelimiters(
   prefix: string,
   candidate: string,
@@ -594,11 +564,15 @@ function stripSurroundingDelimiters(
       return closingQuoteMatch[1]!;
     }
   }
-  const unwrapped = stripMatchedWrappers(prefix, candidate);
-  if (quotedByHardDelimiter || unwrapped !== candidate) {
-    return unwrapped;
+  if (quotedByHardDelimiter) {
+    return candidate;
   }
-  return trimTrailingUrlPunctuation(unwrapped);
+  const opener = prefix[prefix.length - 1];
+  const closer = candidate[candidate.length - 1];
+  if (WRAPPING_PAIRS.some(([open, close]) => open === opener && close === closer)) {
+    return candidate.slice(0, -1);
+  }
+  return trimTrailingUrlPunctuation(candidate);
 }
 
 function extractValidatedTunnelUrl(
@@ -3131,24 +3105,12 @@ function stopProcess(
   return p;
 }
 
-function closesOuterUrlWrapper(pending: string, ch: string): boolean {
+function closesUrlWrapper(pending: string, ch: string): boolean {
   if (ch !== "]" && ch !== ")" && ch !== "}") return false;
   const schemeMatch = /https?:\/\//i.exec(pending);
   if (!schemeMatch || schemeMatch.index === 0) return false;
-  const opener = ch === "]" ? "[" : ch === ")" ? "(" : "{";
-  const prefix = pending.slice(0, schemeMatch.index);
-  let hasOuterOpener = false;
-  for (let i = prefix.length - 1; i >= 0; i -= 1) {
-    const p = prefix[i]!;
-    if (p === opener) {
-      hasOuterOpener = true;
-      break;
-    }
-    if (p !== "[" && p !== "(" && p !== "{" && p !== "'") {
-      break;
-    }
-  }
-  if (!hasOuterOpener) return false;
+  const opener = pending[schemeMatch.index - 1];
+  if (!WRAPPING_PAIRS.some(([open, close]) => open === opener && close === ch)) return false;
   let depth = 0;
   for (let i = schemeMatch.index + schemeMatch[0].length; i < pending.length - 1; i += 1) {
     const c = pending[i]!;
@@ -3655,7 +3617,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             }
 
             pending += ch;
-            if (closesOuterUrlWrapper(pending, ch)) {
+            if (closesUrlWrapper(pending, ch)) {
               if (emitPendingToken()) {
                 return;
               }

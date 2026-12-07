@@ -628,6 +628,40 @@ function matchShortUserFlagEnd(
   return -1;
 }
 
+/** Checks discarded diagnostic chunks for syntax that could carry a CLI secret across a newline. */
+export function createOverflowCliContinuationCheck() {
+  let atOptionBoundary = true;
+  let inShortCluster = false;
+  let lastNonWhitespace = "";
+  let uncertain = false;
+
+  return {
+    feed(text: string) {
+      for (let i = 0; i < text.length && !uncertain; i += 1) {
+        const ch = text[i]!;
+        const code = text.charCodeAt(i);
+        // Terminal sanitization can join option fragments across stripped controls.
+        if ((code < 0x20 && code !== 0x09 && code !== 0x0d) || (code >= 0x7f && code <= 0x9f)) {
+          uncertain = true;
+          break;
+        }
+        if (inShortCluster && ch === "u") {
+          uncertain = true;
+          break;
+        }
+        // The second dash of --user keeps the scan active, as do clustered short flags.
+        inShortCluster = (ch === "-" && atOptionBoundary) ||
+          (inShortCluster && (ch === "-" || CURL_NO_ARG_SHORT_FLAGS.has(ch)));
+        atOptionBoundary = isCliPrefixBoundary(code) || ch === '"' || ch === "'" || ch === "`";
+        if (!isWhitespaceCode(code)) {
+          lastNonWhitespace = ch;
+        }
+      }
+    },
+    mayContinue: () => uncertain || lastNonWhitespace === "\\",
+  };
+}
+
 function isJsonClosingQuoteAt(text: string, idx: number): boolean {
   if (idx >= text.length || text.charCodeAt(idx) !== 0x22 /* " */) {
     return false;

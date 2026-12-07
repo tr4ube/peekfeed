@@ -7862,6 +7862,38 @@ describe("Astra review regression tests (Windows taskkill retryability, relative
     expect(log.format()).toBe("[REDACTED:ENV]");
   });
 
+  test("TunnelDiagnosticLog suppresses uncertain curl continuations after oversized lines", () => {
+    const longText = "x".repeat(300);
+    const cases = [
+      [`${longText} curl -u \\\n`],
+      [longText, " curl --us", "er \\ \t\r", "\n"],
+      ['curl -sLu "prefix', longText, '\n'],
+      ['curl "-u" ', longText.replaceAll("x", " "), "\n"],
+      ['curl --user "start\n', longText, "\n"],
+    ];
+
+    for (const chunks of cases) {
+      const log = new TunnelDiagnosticLog({
+        maxPendingLineChars: 256,
+        continueAfterOversizedLine: true,
+      });
+      const stream = log.createStreamCollector();
+      stream.push("Before overflow\n");
+      for (const chunk of chunks) stream.push(chunk);
+      stream.push("alice:buttercup\n");
+      expect(log.format()).toContain("Before overflow");
+      expect(log.format()).toContain("oversized line omitted");
+      expect(log.format()).not.toContain("alice:buttercup");
+    }
+
+    const log = new TunnelDiagnosticLog({
+      maxPendingLineChars: 256,
+      continueAfterOversizedLine: true,
+    });
+    log.createStreamCollector().push(`${longText} setup-update\nAfter safe overflow\n`);
+    expect(log.format()).toContain("After safe overflow");
+  });
+
   test("TunnelDiagnosticLog projects a multiline literal mask over the original curl continuation", () => {
     const log = new TunnelDiagnosticLog({
       literalSecretMasker: EnvLiteralMasker.fromExactLiterals(["notice\ncurl -u"]),
@@ -7955,6 +7987,21 @@ describe("Astra review regression tests (Windows taskkill retryability, relative
       {
         id: "s-angle-bang-outside-period",
         chunks: ["<https://demo.example.test/?route=blue!>.\n"],
+        expected: "https://demo.example.test/?route=blue!",
+      },
+      {
+        id: "s-nested-bracket-bang",
+        chunks: ["([https://demo.example.test/?route=blue!", "])\n"],
+        expected: "https://demo.example.test/?route=blue!",
+      },
+      {
+        id: "s-nested-angle-bang",
+        chunks: ['("<https://demo.example.test/?route=blue!>")\n'],
+        expected: "https://demo.example.test/?route=blue!",
+      },
+      {
+        id: "s-nested-paren-bang",
+        chunks: ["((https://demo.example.test/?route=blue!))\n"],
         expected: "https://demo.example.test/?route=blue!",
       },
       {
