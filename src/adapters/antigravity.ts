@@ -13,6 +13,12 @@ export interface AntigravityAdapterOptions {
   /** Opt-in directory of conversation folders and/or direct JSONL transcript files. */
   brainDir?: string;
   pollIntervalMs?: number;
+  /**
+   * Test seam: invoked after pre-watch identity checks pass and right before `tailer.start()`
+   * runs its initial pinned open/drain, so tests can deterministically simulate a file swap in
+   * that window.
+   */
+  beforeTailerStart?: () => void;
 }
 
 // Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
@@ -290,11 +296,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly brainDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly beforeTailerStart?: () => void;
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, AntigravityHistoryHandoff>();
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
     this.pollIntervalMs = options.pollIntervalMs ?? 200;
+    this.beforeTailerStart = options.beforeTailerStart;
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -440,38 +448,76 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       if (!sameFile(lstatSync(path), stat)) {
         throw new SourceLostError("Antigravity transcript changed before live tailing");
       }
+      this.beforeTailerStart?.();
     } catch (err) {
       tailer.stop();
       throw err;
     }
-    if (candidate) {
-      this.historyHandoffs.delete(session);
-    }
+
+    let starting = true;
+    let startupError: Error | undefined;
+    const initialEvents: RawAgentEvent[] = [];
     let stopped = false;
     const fail = (error: Error) => {
       if (stopped) return;
       stopped = true;
       tailer.stop();
-      onError?.(error);
-    };
-    const stop = tailer.start((line) => {
-      if (stopped) return;
-      try {
-        const current = checkedSource(source, root);
-        if (current.path !== path || !sameFile(current.stat, stat)) {
-          throw new SourceLostError("Antigravity transcript changed during live tailing");
-        }
-      } catch (error) {
-        fail(error instanceof Error ? error : new Error(String(error)));
+      if (starting) {
+        startupError = error;
         return;
       }
-      for (const event of parser.parseLine(line)) {
-        if (stopped) break;
+      onError?.(error);
+    };
+    let stop: () => void;
+    try {
+      stop = tailer.start((line) => {
+        if (stopped) return;
+        try {
+          const current = checkedSource(source, root);
+          if (current.path !== path || !sameFile(current.stat, stat)) {
+            throw new SourceLostError("Antigravity transcript changed during live tailing");
+          }
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+          return;
+        }
+        for (const event of parser.parseLine(line)) {
+          if (stopped) break;
+          if (starting) {
+            initialEvents.push(event);
+          } else {
+            onEvent(event);
+          }
+        }
+      }, fail);
+    } catch (err) {
+      stopped = true;
+      tailer.stop();
+      throw err;
+    }
+    starting = false;
+
+    // start() may detect an open/identity failure in its synchronous first drain.
+    if (startupError || stopped) {
+      stopped = true;
+      stop();
+      throw startupError ?? new SourceLostError("Antigravity transcript stopped during startup");
+    }
+
+    if (candidate) {
+      this.historyHandoffs.delete(session);
+    }
+
+    for (const event of initialEvents) {
+      if (stopped) break;
+      try {
         onEvent(event);
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+        break;
       }
-    }, fail);
-    // start() may detect a change in its synchronous first drain.
-    if (stopped) stop();
+    }
+
     return () => {
       stopped = true;
       stop();

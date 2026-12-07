@@ -406,7 +406,77 @@ describe("T3 thread adapter hardening", () => {
     expect(reduced3.nextCursor.unresolvedFloor).toBe(totalRunning);
     expect(reduced3.nextCursor.afterPosition).toBe(totalRunning - 1);
 
-    // Out-of-order earlier running item arriving while mutablePositions is at cap also pins unresolvedFloor.
+    // Once overflowed item 5001 completes, unresolvedFloor clears and the cursor advances past 5001.
+    const completedOverflow = {
+      ...runningItems[totalRunning - 1]!,
+      status: "completed",
+      text: `Done ${totalRunning}`,
+    };
+    const reduced4 = reduceT3ThreadPage(
+      { items: [completedOverflow], hasMore: false, nextPosition: totalRunning },
+      reduced3.nextCursor,
+      { threadId: "synthetic-cap-reduce" },
+    );
+    expect(reduced4.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(reduced4.nextCursor.afterPosition).toBe(totalRunning);
+
+    const postRecoveryItem = threadItem(totalRunning + 1, {
+      itemId: `run-${totalRunning + 1}`,
+      type: "assistant_message",
+      status: "completed",
+      text: "Post-recovery item",
+    });
+    const reduced5 = reduceT3ThreadPage(
+      { items: [postRecoveryItem], hasMore: false, nextPosition: totalRunning + 1 },
+      reduced4.nextCursor,
+      { threadId: "synthetic-cap-reduce" },
+    );
+    expect(reduced5.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(reduced5.nextCursor.afterPosition).toBe(totalRunning + 1);
+
+    // Multi-item overflow (5001 and 5002): partial poll returning only 5001 does NOT clear unresolvedFloor;
+    // observing the full overflow range [5001, 5002] clears it and advances to 5002.
+    const extraOverflowItem = threadItem(totalRunning + 1, {
+      itemId: `run-${totalRunning + 1}`,
+      type: "assistant_message",
+      status: "running",
+      text: `Working ${totalRunning + 1}`,
+    });
+    const multi1 = reduceT3ThreadPage(
+      { items: [...runningItems, extraOverflowItem], hasMore: false, nextPosition: totalRunning + 1 },
+      undefined,
+      { threadId: "synthetic-cap-multi" },
+    );
+    expect(multi1.nextCursor.unresolvedFloor).toBe(totalRunning);
+    const multi2 = reduceT3ThreadPage(
+      {
+        items: [...firstBatchCompleted, completedOverflow],
+        hasMore: false,
+        nextPosition: totalRunning + 1,
+      },
+      multi1.nextCursor,
+      { threadId: "synthetic-cap-multi" },
+    );
+    // 5002 was omitted, so unresolvedFloor stays pinned at 5001 (afterPosition = 5000).
+    expect(multi2.nextCursor.unresolvedFloor).toBe(totalRunning);
+    expect(multi2.nextCursor.afterPosition).toBe(totalRunning - 1);
+    const multi3 = reduceT3ThreadPage(
+      {
+        items: [
+          completedOverflow,
+          { ...extraOverflowItem, status: "completed", text: `Done ${totalRunning + 1}` },
+        ],
+        hasMore: false,
+        nextPosition: totalRunning + 1,
+      },
+      multi2.nextCursor,
+      { threadId: "synthetic-cap-multi" },
+    );
+    expect(multi3.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(multi3.nextCursor.afterPosition).toBe(totalRunning + 1);
+
+    // Out-of-order earlier running item arriving while mutablePositions is at cap also pins unresolvedFloor,
+    // and cleanly recovers once it and the tracked items complete.
     const shiftedRunning: T3ThreadItem[] = Array.from({ length: MAX_TRACKED_ITEMS_PER_THREAD }, (_, idx) => {
       const pos = idx + 10;
       return threadItem(pos, {
@@ -445,9 +515,39 @@ describe("T3 thread adapter hardening", () => {
       { threadId: "synthetic-cap-ooo" },
     );
     expect(rShift3.nextCursor.afterPosition).toBe(4);
+    const rShift4 = reduceT3ThreadPage(
+      {
+        items: [
+          threadItem(5, {
+            itemId: "shift-5",
+            type: "assistant_message",
+            status: "completed",
+            text: "Earlier out-of-order completed",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: MAX_TRACKED_ITEMS_PER_THREAD + 9,
+      },
+      rShift3.nextCursor,
+      { threadId: "synthetic-cap-ooo" },
+    );
+    expect(rShift4.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(rShift4.nextCursor.afterPosition).toBe(9);
+    const rShift5 = reduceT3ThreadPage(
+      {
+        items: shiftedRunning.map((item) => ({ ...item, status: "completed", text: `Done ${item.position}` })),
+        hasMore: false,
+        nextPosition: MAX_TRACKED_ITEMS_PER_THREAD + 9,
+      },
+      rShift4.nextCursor,
+      { threadId: "synthetic-cap-ooo" },
+    );
+    expect(rShift5.nextCursor.unresolvedFloor).toBeUndefined();
+    expect(rShift5.nextCursor.afterPosition).toBe(MAX_TRACKED_ITEMS_PER_THREAD + 9);
 
     // 2. T3ThreadAdapter.readDelta (readHistory -> watch): must keep afterPosition=0 on 5,001 running items,
-    //    deliver item 1's completion, and keep afterPosition=5000 when 1..5000 complete while 5001 is omitted.
+    //    deliver item 1's completion, keep afterPosition=5000 while 5001 is omitted, and recover past 5001
+    //    once 5001 completes so subsequent polls advance to 5001 and 5002.
     let pollCount = 0;
     const seenAfterPositions: number[] = [];
     const fetcher: T3ThreadFetcher = async (req) => {
@@ -481,16 +581,25 @@ describe("T3 thread adapter hardening", () => {
           nextPosition: totalRunning,
         };
       }
-      // Poll 4+: item 5001 finally completes.
-      const completedLast = {
-        ...runningItems[totalRunning - 1]!,
-        status: "completed",
-        text: "Completed overflowed item",
-      };
+      if (pollCount === 4) {
+        // Poll 4: item 5001 finally completes.
+        const completedLast = {
+          ...runningItems[totalRunning - 1]!,
+          status: "completed",
+          text: "Completed overflowed item",
+        };
+        return {
+          items: [completedLast].filter((item) => item.position > after),
+          hasMore: false,
+          nextPosition: totalRunning,
+        };
+      }
+      // Poll 5+: a new completed item arrives at 5002; afterPosition must advance to 5001 then 5002.
+      const items = [postRecoveryItem].filter((item) => item.position > after);
       return {
-        items: [completedLast].filter((item) => item.position > after),
+        items,
         hasMore: false,
-        nextPosition: totalRunning,
+        nextPosition: items.at(-1)?.position ?? null,
       };
     };
 
@@ -511,10 +620,17 @@ describe("T3 thread adapter hardening", () => {
       (err) => errors.push(err),
     );
     try {
-      await until(() => live.some((ev) => ev.id === `run-${totalRunning}`), 2000);
+      await until(() => pollCount >= 6 && live.some((ev) => ev.id === postRecoveryItem.itemId), 2000);
       expect(errors).toEqual([]);
-      // Poll 1: -1 -> Poll 2: 0 (did NOT skip run-1!) -> Poll 3: 1 -> Poll 4: 5000 (did NOT skip run-5001!)
-      expect(seenAfterPositions.slice(0, 4)).toEqual([-1, 0, 1, totalRunning - 1]);
+      // Poll 1: -1 -> Poll 2: 0 -> Poll 3: 1 -> Poll 4: 5000 -> Poll 5: 5001 (recovered!) -> Poll 6: 5002
+      expect(seenAfterPositions.slice(0, 6)).toEqual([
+        -1,
+        0,
+        1,
+        totalRunning - 1,
+        totalRunning,
+        totalRunning + 1,
+      ]);
       expect(live.find((ev) => ev.id === "run-1")).toMatchObject({
         id: "run-1",
         text: "Completed first item",
@@ -523,19 +639,48 @@ describe("T3 thread adapter hardening", () => {
         id: `run-${totalRunning}`,
         text: "Completed overflowed item",
       });
+      expect(live.find((ev) => ev.id === postRecoveryItem.itemId)).toMatchObject({
+        id: postRecoveryItem.itemId,
+        text: "Post-recovery item",
+      });
     } finally {
       stop();
     }
 
-    // 3. T3IngestState: nextAfterPosition also stays pinned at 0 when > MAX_TRACKED_ITEMS_PER_THREAD running.
+    // 3. T3IngestState: nextAfterPosition stays pinned at 0 on 5,001 running, holds at 5000 when 5001 is omitted,
+    //    and recovers to 5001 and 5002 once 5001 completes.
     const ingest = new T3IngestState();
-    const ingestRes = ingest.ingestPage({
+    const ingestRes1 = ingest.ingestPage({
       thread: { threadId: "synthetic-cap-ingest" },
       items: runningItems,
       hasMore: false,
       nextPosition: totalRunning,
     });
-    expect(ingestRes.nextAfterPosition).toBe(0);
+    expect(ingestRes1.nextAfterPosition).toBe(0);
+
+    const ingestRes2 = ingest.ingestPage({
+      thread: { threadId: "synthetic-cap-ingest" },
+      items: firstBatchCompleted,
+      hasMore: false,
+      nextPosition: totalRunning,
+    });
+    expect(ingestRes2.nextAfterPosition).toBe(totalRunning - 1);
+
+    const ingestRes3 = ingest.ingestPage({
+      thread: { threadId: "synthetic-cap-ingest" },
+      items: [completedOverflow],
+      hasMore: false,
+      nextPosition: totalRunning,
+    });
+    expect(ingestRes3.nextAfterPosition).toBe(totalRunning);
+
+    const ingestRes4 = ingest.ingestPage({
+      thread: { threadId: "synthetic-cap-ingest" },
+      items: [postRecoveryItem],
+      hasMore: false,
+      nextPosition: totalRunning + 1,
+    });
+    expect(ingestRes4.nextAfterPosition).toBe(totalRunning + 1);
   });
 
   test("Bug 3: T3IngestState namespaces subagent childId, parentEventId, and parentChildId in unpinned mode", () => {
@@ -900,10 +1045,10 @@ describe("T3 thread adapter hardening", () => {
     expect(parsed[0]).toMatchObject({
       kind: "file_change",
       filePath: "src/public.ts",
-      context: {
-        extraPaths: ["private/secret.ts"],
-      },
     });
+    expect(parsed[0]!.context?.extraPaths).toEqual(
+      expect.arrayContaining(["private/secret.ts", "a/private/secret.ts", "b/private/secret.ts"]),
+    );
     expect(customPipeline.project(parsed[0]!, 1)).toEqual({
       status: "dropped",
       reason: "blocked_path",
@@ -926,10 +1071,10 @@ describe("T3 thread adapter hardening", () => {
       { threadId: "thread-custom-deny" },
     );
     expect(reduced.updates).toHaveLength(1);
-    expect(reduced.updates[0]!.event.context).toEqual({
-      threadId: "thread-custom-deny",
-      extraPaths: ["private/secret.ts"],
-    });
+    expect(reduced.updates[0]!.event.context?.threadId).toBe("thread-custom-deny");
+    expect(reduced.updates[0]!.event.context?.extraPaths).toEqual(
+      expect.arrayContaining(["private/secret.ts", "a/private/secret.ts", "b/private/secret.ts"]),
+    );
     expect(customPipeline.project(reduced.updates[0]!.event, 2)).toEqual({
       status: "dropped",
       reason: "blocked_path",
@@ -952,6 +1097,66 @@ describe("T3 thread adapter hardening", () => {
     expect(renameParsed).toHaveLength(1);
     expect(renameParsed[0]!.context?.extraPaths).toContain("private/secret.ts");
     expect(customPipeline.project(renameParsed[0]!, 3)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    // --no-prefix multi-file diff touching real a/ and b/ directories must retain the raw a/ and b/
+    // candidate paths alongside prefix-stripped paths so custom deny rules like `a/private/**` match.
+    const noPrefixPipelineA = new RedactionPipeline({
+      blocklist: { extraDenyPatterns: ["a/private/**"] },
+    });
+    const noPrefixPatchA = [
+      "src/public.ts",
+      "diff --git src/public.ts src/public.ts",
+      "--- src/public.ts",
+      "+++ src/public.ts",
+      "@@ -1 +1 @@",
+      "-export const a = 1;",
+      "+export const a = 2;",
+      "diff --git a/private/secret.ts a/private/secret.ts",
+      "--- a/private/secret.ts",
+      "+++ a/private/secret.ts",
+      "@@ -1 +1 @@",
+      "-export const secret = 'old';",
+      "+export const secret = 'new';",
+    ].join("\n");
+    const noPrefixParsedA = parseT3ThreadItems([
+      threadItem(406, {
+        type: "file_change",
+        title: "No-prefix diff touching a/private",
+        text: noPrefixPatchA,
+      }),
+    ]);
+    expect(noPrefixParsedA).toHaveLength(1);
+    expect(noPrefixParsedA[0]!.context?.extraPaths).toEqual(
+      expect.arrayContaining(["a/private/secret.ts", "private/secret.ts"]),
+    );
+    expect(noPrefixPipelineA.project(noPrefixParsedA[0]!, 6)).toEqual({
+      status: "dropped",
+      reason: "blocked_path",
+    });
+
+    const noPrefixPipelineB = new RedactionPipeline({
+      blocklist: { extraDenyPatterns: ["b/private/**"] },
+    });
+    const noPrefixPatchB = [
+      "src/public.ts",
+      "rename from src/public.ts",
+      "rename to b/private/secret.ts",
+    ].join("\n");
+    const noPrefixParsedB = parseT3ThreadItems([
+      threadItem(407, {
+        type: "file_change",
+        title: "No-prefix rename touching b/private",
+        text: noPrefixPatchB,
+      }),
+    ]);
+    expect(noPrefixParsedB).toHaveLength(1);
+    expect(noPrefixParsedB[0]!.context?.extraPaths).toEqual(
+      expect.arrayContaining(["b/private/secret.ts", "private/secret.ts"]),
+    );
+    expect(noPrefixPipelineB.project(noPrefixParsedB[0]!, 7)).toEqual({
       status: "dropped",
       reason: "blocked_path",
     });
@@ -980,7 +1185,7 @@ describe("T3 thread adapter hardening", () => {
       }),
     ]);
     expect(benignParsed).toHaveLength(1);
-    expect(benignParsed[0]!.context?.extraPaths).toEqual(["src/helper.ts"]);
+    expect(benignParsed[0]!.context?.extraPaths).toContain("src/helper.ts");
     expect(benignParsed[0]!.context?.observedPathsOverflowed).toBeUndefined();
     expect(customPipeline.project(benignParsed[0]!, 4).status).toBe("emitted");
 
@@ -1413,5 +1618,71 @@ describe("Antigravity transcript adapter hardening", () => {
       stopA();
       stopB();
     }
+  });
+
+  test("Bug 6f: watch rejects with SourceLostError and preserves handoff if file is swapped between pre-check and tailer.start()", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "startup-race.jsonl");
+    writeFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Original history" }) + "\n",
+    );
+
+    const replacementPath = join(fixture, "replacement-race.jsonl");
+    writeFileSync(
+      replacementPath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 99, content: "Replacement secret" }) + "\n",
+    );
+
+    let swapTriggered = false;
+    const adapter = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      beforeTailerStart: () => {
+        if (!swapTriggered) {
+          swapTriggered = true;
+          renameSync(replacementPath, filePath);
+        }
+      },
+    });
+
+    // Unpinned descriptor: identity pinning comes solely from the readHistory() WeakMap handoff.
+    const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    const history = await adapter.readHistory(desc);
+    expect(history).toMatchObject([{ id: "agy-1-user", text: "Original history" }]);
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+
+    // First watch() sees the swap during tailer.start()'s initial pinned drain:
+    // must reject with SourceLostError (not resolve with a dead stop handle) and NOT delete the handoff.
+    await expect(
+      adapter.watch(
+        desc,
+        (ev) => live.push(ev),
+        (err) => errors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+    expect(swapTriggered).toBe(true);
+    expect(live).toEqual([]);
+    expect(errors).toEqual([]);
+
+    // Subsequent retry on the same unpinned descriptor must STILL reject with SourceLostError
+    // because the handoff (with the original dev/ino pin) was preserved.
+    await expect(
+      adapter.watch(
+        desc,
+        (ev) => live.push(ev),
+        (err) => errors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+
+    // Appending to the replacement inode never delivers anything.
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 100, content: "Should never be tailed" }) + "\n",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(live).toEqual([]);
+    expect(errors).toEqual([]);
   });
 });

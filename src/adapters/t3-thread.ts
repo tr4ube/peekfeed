@@ -129,11 +129,17 @@ function unquoteDiffPath(raw: string): string {
   return Buffer.from(bytes).toString("utf8");
 }
 
-function normalizeDiffHeaderPath(raw: string): string | undefined {
+function normalizeDiffHeaderPaths(raw: string): string[] {
   const unquoted = unquoteDiffPath(raw);
-  if (!unquoted || unquoted === "/dev/null") return undefined;
-  const stripped = unquoted.replace(/^[ab]\//, "");
-  return stripped && stripped !== "/dev/null" ? stripped : undefined;
+  if (!unquoted || unquoted === "/dev/null") return [];
+  const candidates = [unquoted];
+  if (/^[ab]\//.test(unquoted)) {
+    const stripped = unquoted.slice(2);
+    if (stripped && stripped !== "/dev/null") {
+      candidates.push(stripped);
+    }
+  }
+  return candidates;
 }
 
 interface DiffHeaderInspection {
@@ -142,20 +148,22 @@ interface DiffHeaderInspection {
   overflowed: boolean;
 }
 
-function recordDiffPath(
-  path: string | undefined,
+function recordDiffPaths(
+  paths: readonly string[],
   observedPaths: Set<string>,
   state: { overflowed: boolean },
 ): boolean {
-  if (!path) return false;
-  if (SHARED_BLOCKLIST.isBlockedPath(path)) {
-    return true;
-  }
-  if (!observedPaths.has(path)) {
-    if (observedPaths.size >= MAX_OBSERVED_DIFF_PATHS) {
-      state.overflowed = true;
-    } else {
-      observedPaths.add(path);
+  for (const path of paths) {
+    if (!path) continue;
+    if (SHARED_BLOCKLIST.isBlockedPath(path)) {
+      return true;
+    }
+    if (!observedPaths.has(path)) {
+      if (observedPaths.size >= MAX_OBSERVED_DIFF_PATHS) {
+        state.overflowed = true;
+      } else {
+        observedPaths.add(path);
+      }
     }
   }
   return false;
@@ -184,7 +192,7 @@ function inspectDiffGitHeader(
       if (token.startsWith('"') && (token.length < 2 || !token.endsWith('"'))) {
         return true;
       }
-      if (recordDiffPath(normalizeDiffHeaderPath(token), observedPaths, state)) {
+      if (recordDiffPaths(normalizeDiffHeaderPaths(token), observedPaths, state)) {
         return true;
       }
     }
@@ -204,14 +212,26 @@ function inspectDiffGitHeader(
         idx = trimmed.indexOf(" b/", idx + 3);
       }
       for (const splitIdx of splitIndices) {
-        if (recordDiffPath(normalizeDiffHeaderPath(trimmed.slice(0, splitIdx)), observedPaths, state)) {
+        if (recordDiffPaths(normalizeDiffHeaderPaths(trimmed.slice(0, splitIdx)), observedPaths, state)) {
           return true;
         }
-        if (recordDiffPath(normalizeDiffHeaderPath(trimmed.slice(splitIdx + 1)), observedPaths, state)) {
+        if (recordDiffPaths(normalizeDiffHeaderPaths(trimmed.slice(splitIdx + 1)), observedPaths, state)) {
           return true;
         }
       }
       return false;
+    }
+  }
+
+  if (trimmed.length >= 3 && trimmed.length % 2 === 1) {
+    const mid = (trimmed.length - 1) / 2;
+    if (trimmed[mid] === " ") {
+      const half = trimmed.slice(0, mid);
+      if (half.includes(" ") && half === trimmed.slice(mid + 1)) {
+        if (recordDiffPaths(normalizeDiffHeaderPaths(half), observedPaths, state)) {
+          return true;
+        }
+      }
     }
   }
 
@@ -221,7 +241,7 @@ function inspectDiffGitHeader(
     if (tokenCount > MAX_DIFF_GIT_TOKENS) {
       return true;
     }
-    if (recordDiffPath(normalizeDiffHeaderPath(match[0]), observedPaths, state)) {
+    if (recordDiffPaths(normalizeDiffHeaderPaths(match[0]), observedPaths, state)) {
       return true;
     }
   }
@@ -279,7 +299,7 @@ function inspectDiffHeaders(text: string): DiffHeaderInspection {
         return { blocked: true, paths: [], overflowed: false };
       }
       const rawPath = line.slice(4).split("\t", 1)[0]?.trim() ?? "";
-      if (recordDiffPath(normalizeDiffHeaderPath(rawPath), observedPaths, state)) {
+      if (recordDiffPaths(normalizeDiffHeaderPaths(rawPath), observedPaths, state)) {
         return { blocked: true, paths: [], overflowed: false };
       }
       continue;
@@ -289,7 +309,7 @@ function inspectDiffHeaders(text: string): DiffHeaderInspection {
         return { blocked: true, paths: [], overflowed: false };
       }
       const rawPath = line.slice(line.indexOf(" ", 7) + 1).trim();
-      if (recordDiffPath(normalizeDiffHeaderPath(rawPath), observedPaths, state)) {
+      if (recordDiffPaths(normalizeDiffHeaderPaths(rawPath), observedPaths, state)) {
         return { blocked: true, paths: [], overflowed: false };
       }
       continue;
@@ -299,7 +319,7 @@ function inspectDiffHeaders(text: string): DiffHeaderInspection {
         return { blocked: true, paths: [], overflowed: false };
       }
       const rawPath = line.slice(line.indexOf(" ", 5) + 1).trim();
-      if (recordDiffPath(normalizeDiffHeaderPath(rawPath), observedPaths, state)) {
+      if (recordDiffPaths(normalizeDiffHeaderPaths(rawPath), observedPaths, state)) {
         return { blocked: true, paths: [], overflowed: false };
       }
     }
@@ -554,6 +574,8 @@ export interface T3DeltaCursor {
   positions?: Map<string, number>;
   mutablePositions?: Map<string, number>;
   unresolvedFloor?: number;
+  unresolvedCeiling?: number;
+  unresolvedFloorSeen?: boolean;
 }
 
 interface T3DeltaOptions {
@@ -636,35 +658,131 @@ function trimMapToMax<K, V>(map: Map<K, V>, max: number): void {
   }
 }
 
-function trimMutablePositionsToMax(
-  map: Map<string, number>,
-  max: number,
-  unresolvedFloor: number,
-): number {
-  let floor = unresolvedFloor;
-  while (map.size > max) {
-    const oldest = map.entries().next().value;
-    if (oldest === undefined) break;
-    const [key, pos] = oldest;
-    map.delete(key);
-    floor = Math.min(floor, pos);
-  }
-  return floor;
+interface UnresolvedOverflowState {
+  unresolvedFloor?: number;
+  unresolvedCeiling?: number;
+  unresolvedFloorSeen?: boolean;
 }
 
-function trackMutablePosition(
-  map: Map<string, number>,
-  itemId: string,
-  position: number,
-  max: number,
-  unresolvedFloor: number,
-): number {
-  if (map.has(itemId) || map.size < max) {
-    map.delete(itemId);
-    map.set(itemId, position);
-    return unresolvedFloor;
+interface OverflowPollTracker {
+  prevFloor: number;
+  prevCeiling: number;
+  sawPrevFloor: boolean;
+  sawPrevCeiling: boolean;
+  newOverflowFloor: number;
+  newOverflowCeiling: number;
+}
+
+function createOverflowPollTracker(
+  mutablePositions: Map<string, number>,
+  prev: UnresolvedOverflowState | undefined,
+): OverflowPollTracker {
+  let prevFloor = prev?.unresolvedFloor ?? Infinity;
+  let prevCeiling = prev?.unresolvedCeiling ?? (Number.isFinite(prevFloor) ? prevFloor : -Infinity);
+  while (mutablePositions.size > MAX_TRACKED_ITEMS_PER_THREAD) {
+    const oldest = mutablePositions.entries().next().value;
+    if (oldest === undefined) break;
+    const [key, pos] = oldest;
+    mutablePositions.delete(key);
+    prevFloor = Math.min(prevFloor, pos);
+    prevCeiling = Math.max(prevCeiling, pos);
   }
-  return Math.min(unresolvedFloor, position);
+  return {
+    prevFloor,
+    prevCeiling,
+    sawPrevFloor: prev?.unresolvedFloorSeen ?? false,
+    sawPrevCeiling: false,
+    newOverflowFloor: Infinity,
+    newOverflowCeiling: -Infinity,
+  };
+}
+
+function applyPageMutableItems(
+  mutablePositions: Map<string, number>,
+  items: readonly T3ThreadItem[],
+  tracker: OverflowPollTracker,
+  completedIds?: Set<string>,
+  rawItemsForObservation?: readonly T3ThreadItem[],
+): void {
+  for (const item of rawItemsForObservation ?? items) {
+    if (item.position === tracker.prevFloor) tracker.sawPrevFloor = true;
+    if (item.position === tracker.prevCeiling) tracker.sawPrevCeiling = true;
+  }
+
+  // Last occurrence per itemId wins; process terminal deletions first so freed slots
+  // can absorb previously overflowed mutable items in the same page.
+  const latestByItem = new Map<string, { position: number; mutable: boolean }>();
+  for (const item of items) {
+    latestByItem.set(item.itemId, { position: item.position, mutable: isMutableItem(item) });
+  }
+
+  for (const [itemId, entry] of latestByItem) {
+    if (!entry.mutable) {
+      mutablePositions.delete(itemId);
+      if (completedIds) {
+        completedIds.delete(itemId);
+        completedIds.add(itemId);
+      }
+    }
+  }
+
+  for (const [itemId, entry] of latestByItem) {
+    if (!entry.mutable) continue;
+    if (mutablePositions.has(itemId) || mutablePositions.size < MAX_TRACKED_ITEMS_PER_THREAD) {
+      mutablePositions.delete(itemId);
+      mutablePositions.set(itemId, entry.position);
+    } else {
+      tracker.newOverflowFloor = Math.min(tracker.newOverflowFloor, entry.position);
+      tracker.newOverflowCeiling = Math.max(tracker.newOverflowCeiling, entry.position);
+    }
+  }
+}
+
+function finalizeOverflowPoll(
+  mutablePositions: Map<string, number>,
+  tracker: OverflowPollTracker,
+  hasMore: boolean,
+): UnresolvedOverflowState {
+  while (mutablePositions.size > MAX_TRACKED_ITEMS_PER_THREAD) {
+    const oldest = mutablePositions.entries().next().value;
+    if (oldest === undefined) break;
+    const [key, pos] = oldest;
+    mutablePositions.delete(key);
+    tracker.newOverflowFloor = Math.min(tracker.newOverflowFloor, pos);
+    tracker.newOverflowCeiling = Math.max(tracker.newOverflowCeiling, pos);
+  }
+
+  let nextFloor: number;
+  let nextCeiling: number;
+  let nextFloorSeen = false;
+
+  if (Number.isFinite(tracker.prevFloor)) {
+    if (tracker.sawPrevFloor && tracker.sawPrevCeiling) {
+      // The previously overflowed range [prevFloor, prevCeiling] was swept: every
+      // item in it has either completed, been admitted into mutablePositions, or
+      // been re-recorded in [newOverflowFloor, newOverflowCeiling].
+      nextFloor = tracker.newOverflowFloor;
+      nextCeiling = tracker.newOverflowCeiling;
+    } else {
+      nextFloor = Math.min(tracker.prevFloor, tracker.newOverflowFloor);
+      nextCeiling = Math.max(tracker.prevCeiling, tracker.newOverflowCeiling);
+      nextFloorSeen =
+        hasMore &&
+        tracker.sawPrevFloor &&
+        !Number.isFinite(tracker.newOverflowFloor);
+    }
+  } else {
+    nextFloor = tracker.newOverflowFloor;
+    nextCeiling = tracker.newOverflowCeiling;
+  }
+
+  return {
+    ...(Number.isFinite(nextFloor) ? { unresolvedFloor: nextFloor } : {}),
+    ...(Number.isFinite(nextCeiling) && nextCeiling !== nextFloor
+      ? { unresolvedCeiling: nextCeiling }
+      : {}),
+    ...(nextFloorSeen ? { unresolvedFloorSeen: true } : {}),
+  };
 }
 
 function trimSetToMax<V>(set: Set<V>, max: number): void {
@@ -683,40 +801,20 @@ export function reduceT3ThreadPage(
 ) {
   assertShareableThread(page, options);
   const threadId = options?.threadId ?? page.thread?.threadId ?? page.threadId;
-  const { highWaterMark, firstMutablePosition: pageFirstMutable, ...delta } = collectPageDelta(
+  const { highWaterMark, firstMutablePosition: _pageFirstMutable, ...delta } = collectPageDelta(
     page, cursor?.baseline, cursor?.afterPosition ?? -1, threadId, 0,
   );
   const baseline = new Map(cursor?.baseline);
   const mutablePositions = new Map(cursor?.mutablePositions);
-  let unresolvedFloor = trimMutablePositionsToMax(
-    mutablePositions,
-    MAX_TRACKED_ITEMS_PER_THREAD,
-    cursor?.unresolvedFloor ?? Infinity,
-  );
-  for (const item of page.items) {
-    if (isMutableItem(item)) {
-      unresolvedFloor = trackMutablePosition(
-        mutablePositions,
-        item.itemId,
-        item.position,
-        MAX_TRACKED_ITEMS_PER_THREAD,
-        unresolvedFloor,
-      );
-    } else {
-      mutablePositions.delete(item.itemId);
-    }
-  }
-  unresolvedFloor = trimMutablePositionsToMax(
-    mutablePositions,
-    MAX_TRACKED_ITEMS_PER_THREAD,
-    unresolvedFloor,
-  );
+  const overflowTracker = createOverflowPollTracker(mutablePositions, cursor);
+  applyPageMutableItems(mutablePositions, page.items, overflowTracker);
+  const overflow = finalizeOverflowPoll(mutablePositions, overflowTracker, page.hasMore);
   for (const { event, revision } of delta.updates) {
     baseline.delete(event.id);
     baseline.set(event.id, revision);
   }
   trimMapToMax(baseline, MAX_TRACKED_ITEMS_PER_THREAD);
-  let firstMutablePosition = Math.min(pageFirstMutable, unresolvedFloor);
+  let firstMutablePosition = overflow.unresolvedFloor ?? Infinity;
   for (const pos of mutablePositions.values()) {
     firstMutablePosition = Math.min(firstMutablePosition, pos);
   }
@@ -726,17 +824,16 @@ export function reduceT3ThreadPage(
       afterPosition: Math.min(highWaterMark, firstMutablePosition - 1),
       baseline,
       ...(mutablePositions.size > 0 ? { mutablePositions } : {}),
-      ...(Number.isFinite(unresolvedFloor) ? { unresolvedFloor } : {}),
+      ...overflow,
     },
   };
 }
 
 export type T3DeltaReducer = typeof reduceT3ThreadPage;
 
-interface T3IngestThread {
+interface T3IngestThread extends UnresolvedOverflowState {
   baseline: Map<string, string>;
   runningPositions: Map<string, number>;
-  unresolvedFloor?: number;
   completedIds: Set<string>;
   highWaterMark: number;
 }
@@ -779,35 +876,15 @@ export class T3IngestState {
     const delta = collectPageDelta(filteredPage, state.baseline, state.highWaterMark, threadId, Date.now());
     state.highWaterMark = Math.max(state.highWaterMark, delta.highWaterMark);
 
-    let unresolvedFloor = trimMutablePositionsToMax(
-      state.runningPositions,
-      MAX_TRACKED_ITEMS_PER_THREAD,
-      state.unresolvedFloor ?? Infinity,
-    );
-    for (const item of filteredItems) {
-      if (isMutableItem(item)) {
-        unresolvedFloor = trackMutablePosition(
-          state.runningPositions,
-          item.itemId,
-          item.position,
-          MAX_TRACKED_ITEMS_PER_THREAD,
-          unresolvedFloor,
-        );
-      } else {
-        state.runningPositions.delete(item.itemId);
-        state.completedIds.delete(item.itemId);
-        state.completedIds.add(item.itemId);
-      }
-    }
-    unresolvedFloor = trimMutablePositionsToMax(
-      state.runningPositions,
-      MAX_TRACKED_ITEMS_PER_THREAD,
-      unresolvedFloor,
-    );
-    state.unresolvedFloor = Number.isFinite(unresolvedFloor) ? unresolvedFloor : undefined;
+    const overflowTracker = createOverflowPollTracker(state.runningPositions, state);
+    applyPageMutableItems(state.runningPositions, filteredItems, overflowTracker, state.completedIds, page.items);
+    const overflow = finalizeOverflowPoll(state.runningPositions, overflowTracker, page.hasMore);
+    state.unresolvedFloor = overflow.unresolvedFloor;
+    state.unresolvedCeiling = overflow.unresolvedCeiling;
+    state.unresolvedFloorSeen = overflow.unresolvedFloorSeen;
     trimSetToMax(state.completedIds, MAX_TRACKED_ITEMS_PER_THREAD);
 
-    let nextAfterPosition = Math.min(state.highWaterMark, unresolvedFloor - 1);
+    let nextAfterPosition = Math.min(state.highWaterMark, (overflow.unresolvedFloor ?? Infinity) - 1);
     for (const position of state.runningPositions.values()) {
       nextAfterPosition = Math.min(nextAfterPosition, position - 1);
     }
@@ -946,11 +1023,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     const baseline = new Map(cursor?.baseline);
     const positions = new Map(cursor?.positions);
     const mutablePositions = new Map(cursor?.mutablePositions);
-    let unresolvedFloor = trimMutablePositionsToMax(
-      mutablePositions,
-      MAX_TRACKED_ITEMS_PER_THREAD,
-      cursor?.unresolvedFloor ?? Infinity,
-    );
+    const overflowTracker = createOverflowPollTracker(mutablePositions, cursor);
     let afterPosition = cursor?.afterPosition ?? -1;
     let highWaterMark = afterPosition;
 
@@ -959,21 +1032,11 @@ export class T3ThreadAdapter implements PublisherAdapter {
       const page = unwrapT3ThreadRead(await this.fetcher({ threadId, environmentId, afterPosition }, signal));
       assertShareableThread(page, this.options);
 
+      applyPageMutableItems(mutablePositions, page.items, overflowTracker);
       const items: T3ThreadItem[] = [];
       for (const item of page.items) {
         positions.delete(item.itemId);
         positions.set(item.itemId, item.position);
-        if (isMutableItem(item)) {
-          unresolvedFloor = trackMutablePosition(
-            mutablePositions,
-            item.itemId,
-            item.position,
-            MAX_TRACKED_ITEMS_PER_THREAD,
-            unresolvedFloor,
-          );
-        } else {
-          mutablePositions.delete(item.itemId);
-        }
         items.push(isMutableItem(item) ? item : await this.hydrateTruncatedText(item, signal));
       }
       const delta = collectPageDelta({ ...page, items }, baseline, afterPosition, threadId, Date.now());
@@ -985,12 +1048,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
       }
 
       if (!page.hasMore) {
-        unresolvedFloor = trimMutablePositionsToMax(
-          mutablePositions,
-          MAX_TRACKED_ITEMS_PER_THREAD,
-          unresolvedFloor,
-        );
-        let firstMutablePosition = unresolvedFloor;
+        const overflow = finalizeOverflowPoll(mutablePositions, overflowTracker, false);
+        let firstMutablePosition = overflow.unresolvedFloor ?? Infinity;
         for (const pos of mutablePositions.values()) {
           firstMutablePosition = Math.min(firstMutablePosition, pos);
         }
@@ -1015,7 +1074,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             baseline,
             positions,
             mutablePositions,
-            ...(Number.isFinite(unresolvedFloor) ? { unresolvedFloor } : {}),
+            ...overflow,
           },
           updates,
         };
