@@ -25,6 +25,8 @@ export interface DiscoveredSession {
   workspaceHint?: string;
   /** Canonical workspace root verified from session metadata (never sent to guests). */
   resolvedWorkspaceDir?: string;
+  /** Canonical authorized root directory for opt-in sources such as Antigravity brainDir (never sent to guests). */
+  authorizedRoot?: string;
   resolvable?: boolean;
   dev?: number;
   ino?: number;
@@ -217,6 +219,7 @@ function describeSession(
   workspace?: VerifiedPath,
   branch?: string,
   workspaceHint = workspace ? basename(workspace.path) : undefined,
+  authorizedRoot?: string,
 ): DiscoveredSession {
   const id = createHash("sha256").update(`${agent}:${source.path}`).digest("hex").slice(0, 32);
   return {
@@ -229,6 +232,7 @@ function describeSession(
     branch,
     workspaceHint,
     resolvedWorkspaceDir: workspace?.path,
+    ...(authorizedRoot !== undefined ? { authorizedRoot } : {}),
     sourceLocation: source.path,
     resolvable: workspace !== undefined,
     dev: source.stat.dev,
@@ -288,7 +292,16 @@ export async function discoverSessions(options: DiscoverSessionsOptions = {}): P
         add(withVerifiedSource(descriptor.sourceLocation, (source, fd) => {
           const { root: project, allPathsInWorkspace } = metadataForAntigravity(fd, source.stat.size, realWorkspace);
           const matchesWorkspace = matchesAntigravityWorkspace(realWorkspace, project, allPathsInWorkspace);
-          return describeSession(descriptor, "antigravity", source, matchesWorkspace, project);
+          return describeSession(
+            descriptor,
+            "antigravity",
+            source,
+            matchesWorkspace,
+            project,
+            undefined,
+            undefined,
+            root.path,
+          );
         }));
       } catch {
         // Ignore unsafe or unreadable sources.
@@ -386,7 +399,16 @@ export async function resolveExplicitSourcePath(
       if (!matchesAntigravityWorkspace(workspace, root, allPathsInWorkspace)) {
         throw new Error("Cannot verify Antigravity source belongs to this workspace");
       }
-      return describeSession(AntigravityTranscriptAdapter.descriptorForFile(path), "antigravity", source, true, root);
+      return describeSession(
+        AntigravityTranscriptAdapter.descriptorForFile(path),
+        "antigravity",
+        source,
+        true,
+        root,
+        undefined,
+        undefined,
+        consent.realpath,
+      );
     }
     return describeSession(GenericJsonlAdapter.descriptorForFile(path), "generic", source, true, workspace);
   }, suppliedPath);

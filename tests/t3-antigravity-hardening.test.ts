@@ -3,14 +3,17 @@ import {
   appendFileSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
+import { runShare } from "../src/cli.ts";
 import {
   HYDRATION_TRUNCATION_MARKER,
   MAX_HYDRATION_REVISION_RETRIES,
@@ -1279,7 +1282,8 @@ describe("T3 thread adapter hardening", () => {
     expect(benignEvents[0]).toMatchObject({
       kind: "file_change",
       filePath: "src/app.ts",
-      changeType: "create",
+      // Scoped to the src/app.ts section (modified), not the sibling src/new-helper.ts creation section.
+      changeType: "modify",
     });
   });
 
@@ -6810,5 +6814,342 @@ describe("Antigravity transcript adapter hardening", () => {
     const swappedEvents: RawAgentEvent[] = [];
     await expect(adapter3.watch(desc3, (ev) => swappedEvents.push(ev))).rejects.toThrow(SourceLostError);
     expect(swappedEvents).toEqual([]);
+  });
+
+  test("CLI runShare automatic Antigravity selection preserves (dev, ino) pin and rejects file swap before startup", async () => {
+    for (const shareAll of [true, false]) {
+      const fixture = createFixture();
+      const workspaceDir = join(fixture, "repo");
+      const brainDir = join(fixture, "brain");
+      const transcriptPath = join(brainDir, "conv-alpha", ".system_generated", "logs", "transcript.jsonl");
+      const replacementPath = join(fixture, "replacement.jsonl");
+      mkdirSync(workspaceDir, { recursive: true });
+      mkdirSync(dirname(transcriptPath), { recursive: true });
+
+      const workspaceRefRecord = JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "index.ts") } }],
+      });
+      const originalHistoryRecord = JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 2,
+        content: "<USER_REQUEST>Original selected session prompt</USER_REQUEST>",
+      });
+      const replacementRecord = JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 99,
+        content: "<USER_REQUEST>Replacement transcript content that must never publish</USER_REQUEST>",
+      });
+      writeFileSync(transcriptPath, `${workspaceRefRecord}\n${originalHistoryRecord}\n`);
+
+      const canonicalBrain = realpathSync(brainDir);
+      const originalStat = statSync(transcriptPath);
+      const ingested: RawAgentEvent[] = [];
+      let selectedObserved = false;
+
+      await expect(
+        runShare(
+          {
+            workspace: workspaceDir,
+            "antigravity-dir": brainDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+            ...(shareAll ? { all: true } : {}),
+          },
+          {
+            onSessionSelected: (selected) => {
+              selectedObserved = true;
+              expect(selected.agent).toBe("antigravity");
+              expect(selected.dev).toBe(originalStat.dev);
+              expect(selected.ino).toBe(originalStat.ino);
+              expect(selected.authorizedRoot).toBe(canonicalBrain);
+
+              // Swap the discovered transcript with a brand-new inode before startup reads/watches it.
+              writeFileSync(replacementPath, `${replacementRecord}\n`);
+              renameSync(replacementPath, selected.sourceLocation);
+            },
+            onEventIngested: (ev) => ingested.push(ev),
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      expect(selectedObserved).toBe(true);
+      expect(ingested).toEqual([]);
+    }
+  });
+
+  test("CLI runShare automatic Antigravity selection enforces authorized brainDir even when (dev, ino) is unchanged", async () => {
+    for (const shareAll of [true, false]) {
+      const fixture = createFixture();
+      const workspaceDir = join(fixture, "repo");
+      const brainDir = join(fixture, "brain");
+      const outsideDir = join(fixture, "outside");
+      const logsDir = join(brainDir, "conv-beta", ".system_generated", "logs");
+      const transcriptPath = join(logsDir, "transcript.jsonl");
+      mkdirSync(workspaceDir, { recursive: true });
+      mkdirSync(logsDir, { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+
+      writeFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            step_index: 1,
+            tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "app.ts") } }],
+          }),
+          JSON.stringify({
+            type: "USER_INPUT",
+            step_index: 2,
+            content: "<USER_REQUEST>Beta session prompt</USER_REQUEST>",
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const originalStat = statSync(transcriptPath);
+      const ingested: RawAgentEvent[] = [];
+
+      await expect(
+        runShare(
+          {
+            workspace: workspaceDir,
+            "antigravity-dir": brainDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+            ...(shareAll ? { all: true } : {}),
+          },
+          {
+            onSessionSelected: () => {
+              // Move the logs directory outside brainDir (preserving the exact same dev/ino!)
+              // and replace it with a symlink pointing outside brainDir.
+              const escapedLogs = join(outsideDir, "logs");
+              renameSync(logsDir, escapedLogs);
+              symlinkSync(escapedLogs, logsDir, "dir");
+              const escapedStat = statSync(transcriptPath);
+              expect(escapedStat.dev).toBe(originalStat.dev);
+              expect(escapedStat.ino).toBe(originalStat.ino);
+            },
+            onEventIngested: (ev) => ingested.push(ev),
+          },
+        ),
+      ).rejects.toThrow(/outside brainDir/i);
+
+      expect(ingested).toEqual([]);
+    }
+  });
+
+  test("CLI runShare rejects Antigravity transcript swap between readHistory and watch under --all", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    const brainDir = join(fixture, "brain");
+    const transcriptPath = join(brainDir, "conv-gamma", ".system_generated", "logs", "transcript.jsonl");
+    const replacementPath = join(fixture, "replacement-gamma.jsonl");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(dirname(transcriptPath), { recursive: true });
+
+    writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          tool_calls: [{ name: "read_file", args: { Path: join(workspaceDir, "main.ts") } }],
+        }),
+        JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 2,
+          content: "<USER_REQUEST>Original gamma prompt</USER_REQUEST>",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    let beforeWatchCalled = false;
+    await expect(
+      runShare(
+        {
+          workspace: workspaceDir,
+          "antigravity-dir": brainDir,
+          "no-default-dirs": true,
+          "no-tui": true,
+          port: "0",
+          all: true,
+        },
+        {
+          beforeWatch: (descriptor) => {
+            beforeWatchCalled = true;
+            writeFileSync(
+              replacementPath,
+              JSON.stringify({ type: "USER_INPUT", step_index: 3, content: "Swapped before watch" }) + "\n",
+            );
+            renameSync(replacementPath, descriptor.sourceLocation);
+          },
+        },
+      ),
+    ).rejects.toThrow(SourceLostError);
+
+    expect(beforeWatchCalled).toBe(true);
+  });
+
+  test("t3-thread parseItem classifies changeType from unified-diff headers outside hunks and scoped to target file", () => {
+    // 1. Ordinary modification to guide.md whose hunk adds/removes/shows --- /dev/null, +++ /dev/null,
+    //    and git file-mode/rename lines inside hunk body must classify as "modify".
+    const guideAddedPatch = [
+      "docs/guide.md",
+      "diff --git a/docs/guide.md b/docs/guide.md",
+      "--- a/docs/guide.md",
+      "+++ b/docs/guide.md",
+      "@@ -1,3 +1,11 @@",
+      " # Unified diff reference",
+      "+--- /dev/null",
+      "++++ /dev/null",
+      "+new file mode 100644",
+      "+deleted file mode 100644",
+      "+rename from old.md",
+      "+rename to new.md",
+      "+ --- /dev/null",
+      "+ +++ /dev/null",
+      " --- /dev/null",
+      " +++ /dev/null",
+    ].join("\n");
+
+    const guideAddedEvents = parseT3ThreadItems([
+      threadItem(901, { type: "file_change", title: "Update docs", text: guideAddedPatch }),
+    ]);
+    expect(guideAddedEvents).toHaveLength(1);
+    expect(guideAddedEvents[0]).toMatchObject({
+      kind: "file_change",
+      filePath: "docs/guide.md",
+      changeType: "modify",
+    });
+
+    // 2. Hunk deleting "-- /dev/null" (renders as "--- /dev/null") and adding "++ /dev/null"
+    //    (renders as "+++ /dev/null") must still classify as "modify".
+    const guideExactLinePatch = [
+      "docs/guide.md",
+      "diff --git a/docs/guide.md b/docs/guide.md",
+      "--- a/docs/guide.md",
+      "+++ b/docs/guide.md",
+      "@@ -1,3 +1,3 @@",
+      " intro",
+      "--- /dev/null",
+      "+++ /dev/null",
+      " outro",
+    ].join("\n");
+
+    const guideExactEvents = parseT3ThreadItems([
+      threadItem(902, { type: "file_change", title: "Update docs", text: guideExactLinePatch }),
+    ]);
+    expect(guideExactEvents).toHaveLength(1);
+    expect(guideExactEvents[0]).toMatchObject({
+      kind: "file_change",
+      filePath: "docs/guide.md",
+      changeType: "modify",
+    });
+
+    // 3. True create (with standard unified diff timestamp suffix) and true delete headers.
+    const createPatch = [
+      "src/created.ts",
+      "--- /dev/null\t1970-01-01 00:00:00 +0000",
+      "+++ b/src/created.ts\t2026-01-01 00:00:00 +0000",
+      "@@ -0,0 +1,2 @@",
+      "+export const created = true;",
+      "+// +++ /dev/null",
+    ].join("\n");
+    const deletePatch = [
+      "src/removed.ts",
+      "--- a/src/removed.ts",
+      "+++ /dev/null",
+      "@@ -1,2 +0,0 @@",
+      "-export const removed = true;",
+      "-// --- /dev/null",
+    ].join("\n");
+
+    const createDeleteEvents = parseT3ThreadItems([
+      threadItem(903, { type: "file_change", title: "Create file", text: createPatch }),
+      threadItem(904, { type: "file_change", title: "Delete file", text: deletePatch }),
+    ]);
+    expect(createDeleteEvents).toMatchObject([
+      { kind: "file_change", filePath: "src/created.ts", changeType: "create" },
+      { kind: "file_change", filePath: "src/removed.ts", changeType: "delete" },
+    ]);
+
+    // 4. Empty-file create/delete via git mode headers and pure rename via rename headers.
+    const emptyCreatePatch = [
+      "src/empty-new.ts",
+      "diff --git a/src/empty-new.ts b/src/empty-new.ts",
+      "new file mode 100644",
+      "index 0000000..e69de29",
+    ].join("\n");
+    const emptyDeletePatch = [
+      "src/empty-old.ts",
+      "diff --git a/src/empty-old.ts b/src/empty-old.ts",
+      "deleted file mode 100644",
+      "index e69de29..0000000",
+    ].join("\n");
+    const renamePatch = [
+      "src/renamed.ts",
+      "diff --git a/src/original.ts b/src/renamed.ts",
+      "similarity index 100%",
+      "rename from src/original.ts",
+      "rename to src/renamed.ts",
+    ].join("\n");
+
+    const headerOnlyEvents = parseT3ThreadItems([
+      threadItem(905, { type: "file_change", title: "Empty create", text: emptyCreatePatch }),
+      threadItem(906, { type: "file_change", title: "Empty delete", text: emptyDeletePatch }),
+      threadItem(907, { type: "file_change", title: "Pure rename", text: renamePatch }),
+    ]);
+    expect(headerOnlyEvents).toMatchObject([
+      { kind: "file_change", filePath: "src/empty-new.ts", changeType: "create" },
+      { kind: "file_change", filePath: "src/empty-old.ts", changeType: "delete" },
+      { kind: "file_change", filePath: "src/renamed.ts", changeType: "rename" },
+    ]);
+
+    // 5. Multi-file patch scopes changeType strictly to the target item's file section.
+    const multiFilePatch = [
+      "diff --git a/src/new-mod.ts b/src/new-mod.ts",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/src/new-mod.ts",
+      "@@ -0,0 +1 @@",
+      "+export const a = 1;",
+      "diff --git a/src/old-mod.ts b/src/old-mod.ts",
+      "deleted file mode 100644",
+      "--- a/src/old-mod.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const b = 2;",
+      "diff --git a/src/before.ts b/src/after.ts",
+      "rename from src/before.ts",
+      "rename to src/after.ts",
+      "diff --git a/docs/guide.md b/docs/guide.md",
+      "--- a/docs/guide.md",
+      "+++ b/docs/guide.md",
+      "@@ -1,2 +1,4 @@",
+      " header",
+      "+--- /dev/null",
+      "++++ /dev/null",
+      " footer",
+    ].join("\n");
+
+    const multiEvents = parseT3ThreadItems([
+      threadItem(908, { type: "file_change", filePath: "docs/guide.md", text: multiFilePatch }),
+      threadItem(909, { type: "file_change", filePath: "src/new-mod.ts", text: multiFilePatch }),
+      threadItem(910, { type: "file_change", filePath: "src/old-mod.ts", text: multiFilePatch }),
+      threadItem(911, { type: "file_change", filePath: "src/after.ts", text: multiFilePatch }),
+      threadItem(912, { type: "file_change", filePath: "/synthetic/repo/src/new-mod.ts", text: multiFilePatch }),
+      threadItem(913, { type: "file_change", filePath: "src/not-in-patch.ts", text: multiFilePatch }),
+    ]);
+    expect(multiEvents).toMatchObject([
+      { kind: "file_change", filePath: "docs/guide.md", changeType: "modify" },
+      { kind: "file_change", filePath: "src/new-mod.ts", changeType: "create" },
+      { kind: "file_change", filePath: "src/old-mod.ts", changeType: "delete" },
+      { kind: "file_change", filePath: "src/after.ts", changeType: "rename" },
+      { kind: "file_change", filePath: "/synthetic/repo/src/new-mod.ts", changeType: "create" },
+      { kind: "file_change", filePath: "src/not-in-patch.ts", changeType: "modify" },
+    ]);
   });
 });

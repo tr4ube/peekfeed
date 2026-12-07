@@ -9,7 +9,7 @@ import { AntigravityTranscriptAdapter } from "./adapters/antigravity.ts";
 import { formatBindCommand, generateBindNonce, waitForBindNonce } from "./adapters/bind.ts";
 import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
-import { discoverSessions, pickBestWorkspaceSession } from "./adapters/discover.ts";
+import { discoverSessions, pickBestWorkspaceSession, type DiscoveredSession } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
@@ -313,7 +313,58 @@ async function knockAndWaitForApproval(
   }
 }
 
-async function runShare(flags: Record<string, string | boolean>): Promise<void> {
+export interface ShareTranscriptSourceOptions {
+  agent: string;
+  sessionPath: string;
+  title?: string;
+  pinnedDev?: number;
+  pinnedIno?: number;
+  antigravityBrainDir?: string;
+}
+
+export interface RunShareHooks {
+  /** Test seam: invoked right after automatic or bind selection pins a session, before startup reads or watches it. */
+  onSessionSelected?: (selected: DiscoveredSession) => void | Promise<void>;
+  /** Test seam: invoked right before adapter.watch() starts (after any readHistory() under --all). */
+  beforeWatch?: (descriptor: SessionDescriptor) => void | Promise<void>;
+  /** Test seam: observes every raw event ingested by runShare from the transcript adapter. */
+  onEventIngested?: (event: RawAgentEvent) => void;
+}
+
+export function createTranscriptAdapterForShare(
+  options: ShareTranscriptSourceOptions,
+): { adapter: PublisherAdapter; descriptor: SessionDescriptor } {
+  const { agent, sessionPath, title, pinnedDev, pinnedIno, antigravityBrainDir } = options;
+  let adapter: PublisherAdapter;
+  let descriptor: SessionDescriptor;
+  if (agent === "claude") {
+    adapter = new ClaudeCodeAdapter();
+    descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath, title);
+  } else if (agent === "codex") {
+    adapter = new CodexCliAdapter();
+    descriptor = CodexCliAdapter.descriptorForFile(sessionPath, title);
+  } else if (agent === "antigravity") {
+    adapter = new AntigravityTranscriptAdapter({
+      ...(antigravityBrainDir !== undefined ? { brainDir: antigravityBrainDir } : {}),
+    });
+    descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath, title);
+  } else {
+    adapter = new GenericJsonlAdapter({ filePath: sessionPath });
+    descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath, title);
+  }
+  if (pinnedDev !== undefined) {
+    descriptor.pinnedDev = pinnedDev;
+  }
+  if (pinnedIno !== undefined) {
+    descriptor.pinnedIno = pinnedIno;
+  }
+  return { adapter, descriptor };
+}
+
+export async function runShare(
+  flags: Record<string, string | boolean>,
+  hooks?: RunShareHooks,
+): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
   const levelFlag = getStringFlag(flags, "level") ?? "all";
@@ -357,6 +408,9 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
   let boundWorkspaceDir: string | undefined;
+  let pinnedSourceDev: number | undefined;
+  let pinnedSourceIno: number | undefined;
+  let antigravityAuthorizedRoot: string | undefined = antigravityBrainDir;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");
@@ -407,6 +461,12 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     sessionPath = bound.sourceLocation;
     autoTitle = bound.title;
     boundWorkspaceDir = bound.resolvedWorkspaceDir;
+    pinnedSourceDev = bound.dev;
+    pinnedSourceIno = bound.ino;
+    if (bound.agent === "antigravity") {
+      antigravityAuthorizedRoot = bound.authorizedRoot ?? antigravityBrainDir;
+    }
+    await hooks?.onSessionSelected?.(bound);
     console.error(formatBindAnnouncement(bound));
   }
 
@@ -426,6 +486,12 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       sessionPath = best.sourceLocation;
       autoTitle = best.title;
       boundWorkspaceDir = best.resolvedWorkspaceDir;
+      pinnedSourceDev = best.dev;
+      pinnedSourceIno = best.ino;
+      if (best.agent === "antigravity") {
+        antigravityAuthorizedRoot = best.authorizedRoot ?? antigravityBrainDir;
+      }
+      await hooks?.onSessionSelected?.(best);
     } else if (!explicitAgent) {
       throw new Error(
         `No active session found for workspace "${sanitizeTerminalText(basename(workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
@@ -608,31 +674,27 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         adapterStops.push(stopT3);
       }
     } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
-      let adapter: PublisherAdapter;
-      let descriptor: SessionDescriptor;
-      if (agent === "claude") {
-        adapter = new ClaudeCodeAdapter();
-        descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
-      } else if (agent === "codex") {
-        adapter = new CodexCliAdapter();
-        descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
-      } else if (agent === "antigravity") {
-        adapter = new AntigravityTranscriptAdapter();
-        descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath);
-      } else {
-        adapter = new GenericJsonlAdapter({ filePath: sessionPath });
-        descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
-      }
+      const { adapter, descriptor } = createTranscriptAdapterForShare({
+        agent,
+        sessionPath,
+        title: autoTitle,
+        pinnedDev: pinnedSourceDev,
+        pinnedIno: pinnedSourceIno,
+        antigravityBrainDir: antigravityAuthorizedRoot,
+      });
 
       if (shareAll) {
         const history = await adapter.readHistory(descriptor);
         for (const ev of history) {
+          hooks?.onEventIngested?.(ev);
           session.ingest(ev);
         }
       }
+      await hooks?.beforeWatch?.(descriptor);
       const stopTranscript = await adapter.watch(
         descriptor,
         (ev) => {
+          hooks?.onEventIngested?.(ev);
           session.ingest(ev);
         },
         reportAdapterError,
