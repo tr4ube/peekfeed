@@ -78,16 +78,21 @@ const ALREADY_REDACTED_PREFIX = "[REDACTED:";
 const ALREADY_REDACTED_EXACT_RE = /^\[REDACTED:[A-Z0-9_]+\]$/;
 
 // Keep relative paths such as src/home/example intact. Also recognize local file URLs.
-const PATH_START = String.raw`(?<![\p{L}\p{N}_.@~/\\-])(?:file://(?:/(?=[A-Za-z]:))?)?`;
+const PATH_START = String.raw`(?<![\p{L}\p{N}_.@~/\\-])(?:[Ff][Ii][Ll][Ee]://(?:/(?=[A-Za-z]:))?)?`;
 const PATH_SEPARATOR = String.raw`[/\\]+`;
 const PATH_SEGMENT_CHAR = String.raw`[^\s/\\'"\x60<>()\[\]{},;:|]`;
 const PATH_TAIL = String.raw`[^\s'"\x60<>()\[\]{},;:|]*`;
 const USER_SEGMENT = String.raw`(?:${PATH_SEGMENT_CHAR}|(?<=\p{L})\\?'(?=\p{L}))+`;
-const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=[/\\])|${USER_SEGMENT}`;
+// For bare Windows home paths without a trailing separator, only consume space-separated
+// Title Case / initial name tokens (e.g. `Carol Smith`, `Mary O'Brien`, `Carol J. Smith`)
+// so lowercase trailing prose like `C:\Users\Alice wrote code` is never swallowed.
+const WINDOWS_BARE_NAME_PART = String.raw`(?:\p{Lu}\.|\p{Lu}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{Lu}\p{N}_-])*\p{Ll}(?:(?<=\p{L})\\?'(?=\p{L})|[\p{L}\p{N}_-])*)`;
+const WINDOWS_BARE_NAME_BOUNDARY = String.raw`(?=$|[\s'"\x60<>()\[\]{},;|]|:(?![/\\])|[.!?](?=$|[\s'"\x60<>()\[\]{},;:|]))`;
+const WINDOWS_USER = String.raw`${USER_SEGMENT}(?: +${USER_SEGMENT})+(?=[/\\])|${WINDOWS_BARE_NAME_PART}(?: +${WINDOWS_BARE_NAME_PART})+${WINDOWS_BARE_NAME_BOUNDARY}|${USER_SEGMENT}`;
 const HOME_PATH_RE = new RegExp(
-  `${PATH_START}(?:[a-z]:${PATH_SEPARATOR}Users${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:home|Users)${PATH_SEPARATOR}${USER_SEGMENT})` +
+  `${PATH_START}(?:[A-Za-z]:${PATH_SEPARATOR}[Uu][Ss][Ee][Rr][Ss]${PATH_SEPARATOR}(?:${WINDOWS_USER})|${PATH_SEPARATOR}(?:[Hh][Oo][Mm][Ee]|[Uu][Ss][Ee][Rr][Ss])${PATH_SEPARATOR}${USER_SEGMENT})` +
     `(${PATH_SEPARATOR}${PATH_TAIL})?`,
-  "giu",
+  "gu",
 );
 
 const QUOTED_HOME_PREFIX_START = String.raw`(?:file://(?:/(?=[A-Za-z]:))?)?`;
@@ -272,11 +277,38 @@ const KNOWN_PATH_ROOTS = new Set([
 ]);
 
 const PATH_LIKE_SEGMENT_RE = /^(?:[a-z]{3,}|v\d+(?:(?:alpha|beta|rc)\d*)?|\d{2,})$/;
-const WORD_LIKE_SEGMENT_RE = /^(?:[a-z]{2,}|[A-Z][a-z]+(?:[A-Z][a-z]+|\d+)*|v\d+(?:(?:alpha|beta|rc)\d*)?|\d{2,})$/;
+const SIMPLE_WORD_SEGMENT_RE = /^(?:[a-z]{2,}\d*|[A-Z]{2,5}\d*|v\d+(?:(?:alpha|beta|rc)\d*)?|\d{2,})$/;
+const CAMEL_PASCAL_SEGMENT_RE =
+  /^(?:[a-z]{2,}|[A-Z][a-z]+|[A-Z]{2,5}(?=[A-Z][a-z]|\d|$))(?:[A-Z][a-z]+|[A-Z]{2,5}(?=[A-Z][a-z]|\d|$)|[Vv]\d+|\d+(?=[A-Z][a-z]))*[A-Z]?\d*$/;
+
+function isWordLikePathSegment(segment: string): boolean {
+  if (SIMPLE_WORD_SEGMENT_RE.test(segment)) {
+    return true;
+  }
+  if (!CAMEL_PASCAL_SEGMENT_RE.test(segment)) {
+    return false;
+  }
+  const digitGroups = segment.match(/\d+/g) ?? [];
+  if (digitGroups.length > 2) {
+    return false;
+  }
+  const words = segment.match(/[a-z]{2,}|[A-Z][a-z]+|[A-Z]{2,5}(?=[A-Z][a-z]|\d|$)/g) ?? [];
+  if (words.length === 0) {
+    return false;
+  }
+  const totalWordChars = words.reduce((sum, w) => sum + w.length, 0);
+  const avgWordLen = totalWordChars / words.length;
+  const maxWordLen = Math.max(...words.map((w) => w.length));
+  // Reject alternating 2-char mixed-case noise (e.g. AbCdEfGhIjKl) and overly fragmented chunks.
+  if (maxWordLen < 3) {
+    return false;
+  }
+  return avgWordLen >= 3.0 || (words.length <= 4 && avgWordLen >= 2.5);
+}
 
 function isLikelyPathWithSlashes(token: string, trailingText: string, precededByDot: boolean): boolean {
   // Standard Base64 uses only [A-Za-z0-9+/] (with optional trailing `=`); tokens with `-` or `_`
-  // alongside multiple `/` are paths or URLs rather than Base64 secrets.
+  // alongside `/` are paths or URLs rather than standard Base64 secrets.
   if (!BASE64_TOKEN_RE.test(token)) {
     return true;
   }
@@ -287,10 +319,18 @@ function isLikelyPathWithSlashes(token: string, trailingText: string, precededBy
   if (token.endsWith("=")) {
     return false;
   }
+  // Internal consecutive slashes (e.g. Base64 `//`) are not normal relative paths.
+  if (token.slice(1).includes("//")) {
+    return false;
+  }
 
   const segments = token.split("/").filter(Boolean);
   if (segments.length === 0) {
     return true;
+  }
+  // A single non-empty segment surrounded by multiple slashes (e.g. `//.../` in Base64) is not a path.
+  if (segments.length === 1 && (token.match(/\//g)?.length ?? 0) >= 2) {
+    return false;
   }
   const firstSegment = segments[0]!;
   // URL paths immediately after a hostname dot (e.g. `example.com/api/...`, `app.internal/...`).
@@ -307,7 +347,7 @@ function isLikelyPathWithSlashes(token: string, trailingText: string, precededBy
     if (PATH_LIKE_SEGMENT_RE.test(segment)) {
       pathLikeCount += 1;
     }
-    if (!WORD_LIKE_SEGMENT_RE.test(segment)) {
+    if (!isWordLikePathSegment(segment)) {
       allWordLike = false;
     }
   }
@@ -321,20 +361,31 @@ function isLikelySecretHighEntropy(token: string, trailingText = "", precededByD
   if (UUID_RE.test(token) || PURE_HEX_RE.test(token)) {
     return false;
   }
-  // Avoid flagging genuine file/URL paths (e.g. src/components/SomethingLong/index.ts),
-  // while still catching standard Base64 secrets containing >= 2 slashes even without `+` or `=`.
-  if ((token.match(/\//g)?.length ?? 0) >= 2 && isLikelyPathWithSlashes(token, trailingText, precededByDot)) {
+  // Avoid flagging genuine file/URL paths (e.g. src/components/SomethingLong/index.ts,
+  // clientV2/BuildOutput2026/ReleaseCandidate3), while still catching standard Base64 secrets
+  // containing slashes even when unpadded or digit-free.
+  if (token.includes("/") && isLikelyPathWithSlashes(token, trailingText, precededByDot)) {
     return false;
   }
-  // Avoid camelCase / snake_case identifiers with no digits
+  // Avoid flagging unspaced `+` identifier expressions like `firstVariableName+secondVariableName`.
+  if (!token.includes("/") && token.includes("+") && !token.endsWith("=")) {
+    const plusParts = token.split("+").filter(Boolean);
+    if (plusParts.length >= 2 && plusParts.every(isWordLikePathSegment)) {
+      return false;
+    }
+  }
+  // Require mixed case plus either digits or a standard Base64 symbol (`+`, `/`, `=`) so
+  // plain camelCase / snake_case identifiers with no digits are never flagged, while
+  // digit-free Base64 secrets (e.g. containing `/` or `+`) are still caught.
   const hasLower = /[a-z]/.test(token);
   const hasUpper = /[A-Z]/.test(token);
   const hasDigit = /\d/.test(token);
-  const classCount = Number(hasLower) + Number(hasUpper) + Number(hasDigit);
-  if (classCount < 3) {
+  const hasBase64Symbol = BASE64_TOKEN_RE.test(token) && /[+/=]/.test(token);
+  if (!hasLower || !hasUpper || (!hasDigit && !hasBase64Symbol)) {
     return false;
   }
-  return shannonEntropy(token) >= 3.8;
+  const minEntropy = hasDigit ? 3.8 : 4.0;
+  return shannonEntropy(token) >= minEntropy;
 }
 
 export function scrubSecretsAndPii(input: string, options: ScrubOptions = {}): ScrubResult {
