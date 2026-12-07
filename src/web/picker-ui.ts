@@ -1222,10 +1222,12 @@ const PICKER_SCRIPT = `
     const workspacePathHint = bodyDataset.workspacePathHint || "";
 
     // Closure-only bearer token (held strictly in JS memory)
+    const BEARER_REFRESH_TIMEOUT_MS = 5000;
     let sessionBearer = "";
     let bearerExpiresAt = 0;
     let bearerGeneration = 0;
     let bearerRefreshPromise = null;
+    let bearerRefreshAbort = null;
     let authState = bootstrapMode ? "bootstrapping" : "ready";
 
     // Safe defaults matching Host UX v3 API boundary
@@ -1479,8 +1481,67 @@ const PICKER_SCRIPT = `
       }
     }
 
+    function createBearerRefreshTimeout(timeoutMs) {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      let timerId = null;
+      let timedOut = false;
+      let rejectAbort = null;
+      const abortPromise = new Promise((_, reject) => {
+        rejectAbort = reject;
+      });
+      abortPromise.catch(() => {});
+
+      const triggerAbort = (reason) => {
+        if (controller && !controller.signal.aborted) {
+          try {
+            controller.abort(reason);
+          } catch {
+            try { controller.abort(); } catch {}
+          }
+        }
+        if (rejectAbort) {
+          const fn = rejectAbort;
+          rejectAbort = null;
+          fn(reason);
+        }
+      };
+
+      if (typeof timeoutMs === "number" && timeoutMs > 0) {
+        timerId = setTimeout(() => {
+          timerId = null;
+          timedOut = true;
+          triggerAbort(new Error("Bearer refresh timed out"));
+        }, timeoutMs);
+      }
+
+      return {
+        signal: controller ? controller.signal : undefined,
+        race(promise) {
+          const p = Promise.resolve(promise);
+          p.catch(() => {});
+          return Promise.race([p, abortPromise]);
+        },
+        abort(reason) {
+          triggerAbort(reason || new Error("Bearer refresh aborted"));
+        },
+        isTimedOut() {
+          return timedOut;
+        },
+        cleanup() {
+          if (timerId !== null) {
+            if (typeof clearTimeout === "function") clearTimeout(timerId);
+            timerId = null;
+          }
+        },
+      };
+    }
+
     function enterReauthState() {
       stopNoncePolling();
+      if (bearerRefreshAbort) {
+        try { bearerRefreshAbort.abort(new Error("Reauth required")); } catch {}
+        bearerRefreshAbort = null;
+      }
       previewGeneration += 1;
       sessionBearer = "";
       bearerExpiresAt = 0;
@@ -2366,13 +2427,19 @@ const PICKER_SCRIPT = `
       }
       const sentBearer = sessionBearer;
       const sentGen = bearerGeneration;
-      const run = (async () => {
+      const refreshTimeout = createBearerRefreshTimeout(BEARER_REFRESH_TIMEOUT_MS);
+      let run = null;
+      run = (async () => {
         try {
-          const res = await fetch("/api/launcher/refresh", {
+          const fetchOpts = {
             method: "POST",
             headers: authHeaders(true),
             body: JSON.stringify({}),
-          });
+          };
+          if (refreshTimeout.signal) {
+            fetchOpts.signal = refreshTimeout.signal;
+          }
+          const res = await refreshTimeout.race(fetch("/api/launcher/refresh", fetchOpts));
           if (res && res.status === 401) {
             if (authState === "ready" && bearerGeneration === sentGen && sessionBearer === sentBearer) {
               enterReauthState();
@@ -2380,7 +2447,7 @@ const PICKER_SCRIPT = `
             return;
           }
           if (!res || !res.ok) return;
-          const data = await res.json();
+          const data = await refreshTimeout.race(res.json());
           if (authState !== "ready" || bearerGeneration !== sentGen || sessionBearer !== sentBearer) return;
           if (data && typeof data.sessionBearer === "string" && data.sessionBearer.trim()) {
             sessionBearer = data.sessionBearer.trim();
@@ -2390,13 +2457,26 @@ const PICKER_SCRIPT = `
             bearerExpiresAt = data.expiresAt;
           }
         } catch {
-          // Keep current bearer until next poll
+          // Keep current bearer until next poll or subsequent 401 triggers reauth
+        } finally {
+          refreshTimeout.cleanup();
+          if (bearerRefreshAbort === refreshTimeout) {
+            bearerRefreshAbort = null;
+          }
+          if (bearerRefreshPromise === run) {
+            bearerRefreshPromise = null;
+          }
         }
       })();
+      bearerRefreshAbort = refreshTimeout;
       bearerRefreshPromise = run;
       try {
         await run;
       } finally {
+        refreshTimeout.cleanup();
+        if (bearerRefreshAbort === refreshTimeout) {
+          bearerRefreshAbort = null;
+        }
         if (bearerRefreshPromise === run) {
           bearerRefreshPromise = null;
         }

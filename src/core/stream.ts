@@ -988,24 +988,56 @@ export class SharedStreamSession {
       options.afterSeq !== undefined && Number.isFinite(options.afterSeq);
     const afterSeq = hasExplicitAfterSeq ? Math.max(0, Math.floor(options.afterSeq!)) : 0;
     const { level } = this.stream.disclosure;
-    const filtered = this.events
-      .filter((event) => event.seq > afterSeq && isProjectedEventVisibleForDisclosure(event, level))
-      .map((event) =>
-        sanitizeProjectedEventForDisclosure(event, this.stream.disclosure, this.expandedSubagentIds),
-      );
-    if (options.limit !== undefined && Number.isFinite(options.limit) && options.limit >= 0) {
-      const limit = Math.floor(options.limit);
-      if (limit === 0) {
-        return [];
-      }
-      // Explicit afterSeq cursor paging (including afterSeq: 0) returns the earliest N matches so
-      // callers never skip events. Requests that omit afterSeq (without explicit forward direction)
-      // keep latest-N semantics.
-      const useForward =
-        options.direction === "forward" || (options.direction === undefined && hasExplicitAfterSeq);
-      return useForward ? filtered.slice(0, limit) : filtered.slice(-limit);
+    const hasLimit =
+      options.limit !== undefined && Number.isFinite(options.limit) && options.limit >= 0;
+    const limit = hasLimit ? Math.floor(options.limit!) : undefined;
+    if (limit === 0) {
+      return [];
     }
-    return filtered;
+
+    // Explicit afterSeq cursor paging (including afterSeq: 0) returns the earliest N matches so
+    // callers never skip events. Requests that omit afterSeq (without explicit forward direction)
+    // keep latest-N semantics.
+    const useForward =
+      options.direction === "forward" || (options.direction === undefined && hasExplicitAfterSeq);
+
+    const selected: ProjectedStreamEvent[] = [];
+    if (limit !== undefined && !useForward) {
+      for (let i = this.events.length - 1; i >= 0 && selected.length < limit; i -= 1) {
+        const event = this.events[i]!;
+        if (event.seq <= afterSeq) {
+          break;
+        }
+        if (isProjectedEventVisibleForDisclosure(event, level)) {
+          selected.push(event);
+        }
+      }
+      selected.reverse();
+    } else {
+      let left = 0;
+      let right = this.events.length;
+      while (left < right) {
+        const mid = (left + right) >>> 1;
+        if (this.events[mid]!.seq <= afterSeq) {
+          left = mid + 1;
+        } else {
+          right = mid;
+        }
+      }
+      for (let i = left; i < this.events.length; i += 1) {
+        const event = this.events[i]!;
+        if (isProjectedEventVisibleForDisclosure(event, level)) {
+          selected.push(event);
+          if (limit !== undefined && selected.length >= limit) {
+            break;
+          }
+        }
+      }
+    }
+
+    return selected.map((event) =>
+      sanitizeProjectedEventForDisclosure(event, this.stream.disclosure, this.expandedSubagentIds),
+    );
   }
 
   getHostPreviewDiffSummary(): DiffFileSummary[] {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { RawAttachment } from "../src/core/model.ts";
+import type { ProjectedStreamEvent, RawAttachment } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 
@@ -1213,5 +1213,141 @@ test("Astra R7-2: enabling redactPii scrubs attachment mimeType parameters acros
     clearTimeout(timeout);
     abort.abort();
     await sidecar.close();
+  }
+});
+
+test("Astra R8-2: paginated getEvents/getHostPreviewEvents slices before PII sanitization on large retained backlogs", () => {
+  const baseTs = 1_750_000_000_000;
+  const totalEvents = 2000;
+  const session = new SharedStreamSession({
+    publisher: { kind: "codex" },
+    admissionMode: "auto",
+    scope: { kind: "session", cutoff: { mode: "all" } },
+    disclosure: {
+      level: "activity_plus_chat",
+      redactPii: false,
+    },
+    maxBufferedEvents: 2500,
+    clock: () => baseTs,
+  });
+
+  for (let i = 1; i <= totalEvents; i += 1) {
+    if (i % 2 === 1) {
+      session.ingest({
+        id: `msg-${i}`,
+        ts: baseTs + i,
+        kind: "message",
+        role: "assistant",
+        text: `Synthetic chat ${i} contact synthetic-user-${i}@example.test`,
+      });
+    } else {
+      session.ingest({
+        id: `act-${i}`,
+        ts: baseTs + i,
+        kind: "tool_call",
+        toolName: "shell",
+        summary: `Synthetic activity ${i} contact synthetic-ops-${i}@example.test`,
+      });
+    }
+  }
+
+  // Enable PII redaction after ingestion so retained events contain raw synthetic emails.
+  session.setDisclosure({ redactPii: true });
+
+  const { guestId, state } = session.knock({ displayName: "Pagination Guest" });
+  expect(state).toBe("approved");
+
+  // Instrument retained events' payload text/summary getters to count exact PII scans per read.
+  const retained = (session as unknown as { events: ProjectedStreamEvent[] }).events;
+  expect(retained.length).toBe(totalEvents);
+  const scannedSeqs = new Set<number>();
+  for (const ev of retained) {
+    if (ev.kind === "chat") {
+      const originalText = ev.payload.text;
+      Object.defineProperty(ev.payload, "text", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          scannedSeqs.add(ev.seq);
+          return originalText;
+        },
+      });
+    } else if (ev.kind === "activity") {
+      const originalSummary = ev.payload.summary;
+      Object.defineProperty(ev.payload, "summary", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          scannedSeqs.add(ev.seq);
+          return originalSummary;
+        },
+      });
+    }
+  }
+
+  // 1. Latest/tail slicing: limit: 1 (omitting afterSeq) returns only seq 2000 and scans ONLY seq 2000.
+  scannedSeqs.clear();
+  const latestOne = session.getRecentEventsForGuest(guestId, { limit: 1 });
+  expect(latestOne).toHaveLength(1);
+  expect(latestOne[0]!.seq).toBe(2000);
+  expect(latestOne[0]!.kind).toBe("activity");
+  if (latestOne[0]!.kind === "activity") {
+    expect(latestOne[0]!.payload.summary).toContain("[REDACTED:EMAIL]");
+    expect(latestOne[0]!.payload.summary).not.toContain("synthetic-ops-2000@example.test");
+  }
+  expect(Array.from(scannedSeqs)).toEqual([2000]);
+
+  // 2. Forward pagination from start: afterSeq: 0, limit: 1 scans ONLY seq 1.
+  scannedSeqs.clear();
+  const firstOne = session.getRecentEventsForGuest(guestId, { afterSeq: 0, limit: 1 });
+  expect(firstOne).toHaveLength(1);
+  expect(firstOne[0]!.seq).toBe(1);
+  expect(firstOne[0]!.kind).toBe("chat");
+  if (firstOne[0]!.kind === "chat") {
+    expect(firstOne[0]!.payload.text).toContain("[REDACTED:EMAIL]");
+    expect(firstOne[0]!.payload.text).not.toContain("synthetic-user-1@example.test");
+  }
+  expect(Array.from(scannedSeqs)).toEqual([1]);
+
+  // 3. Mid-stream forward pagination: afterSeq: 500, limit: 3 scans ONLY seqs 501, 502, 503.
+  scannedSeqs.clear();
+  const midPage = session.getRecentEventsForGuest(guestId, { afterSeq: 500, limit: 3 });
+  expect(midPage.map((e) => e.seq)).toEqual([501, 502, 503]);
+  for (const ev of midPage) {
+    expect(JSON.stringify(ev.payload)).toContain("[REDACTED:EMAIL]");
+    expect(JSON.stringify(ev.payload)).not.toContain("@example.test");
+  }
+  expect(Array.from(scannedSeqs).sort((a, b) => a - b)).toEqual([501, 502, 503]);
+
+  // 4. Explicit limit: 0 scans 0 retained rows.
+  scannedSeqs.clear();
+  expect(session.getRecentEventsForGuest(guestId, { limit: 0 })).toEqual([]);
+  expect(scannedSeqs.size).toBe(0);
+
+  // 5. Filtered disclosure level (chat_only): skips activity rows cheaply without PII scanning them,
+  // and scans ONLY the 2 returned chat rows for both forward and tail reads.
+  session.setDisclosure({ level: "chat_only", redactPii: true });
+  scannedSeqs.clear();
+  const chatForward = session.getRecentEventsForGuest(guestId, { afterSeq: 100, limit: 2 });
+  expect(chatForward.map((e) => e.seq)).toEqual([101, 103]);
+  expect(Array.from(scannedSeqs).sort((a, b) => a - b)).toEqual([101, 103]);
+  for (const ev of chatForward) {
+    expect(ev.kind).toBe("chat");
+    if (ev.kind === "chat") {
+      expect(ev.payload.text).toContain("[REDACTED:EMAIL]");
+      expect(ev.payload.text).not.toContain("@example.test");
+    }
+  }
+
+  scannedSeqs.clear();
+  const chatLatest = session.getRecentEventsForGuest(guestId, { limit: 2 });
+  expect(chatLatest.map((e) => e.seq)).toEqual([1997, 1999]);
+  expect(Array.from(scannedSeqs).sort((a, b) => a - b)).toEqual([1997, 1999]);
+  for (const ev of chatLatest) {
+    expect(ev.kind).toBe("chat");
+    if (ev.kind === "chat") {
+      expect(ev.payload.text).toContain("[REDACTED:EMAIL]");
+      expect(ev.payload.text).not.toContain("@example.test");
+    }
   }
 });

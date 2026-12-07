@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SharedStreamSession } from "../src/core/stream.ts";
+import { SubagentTracker } from "../src/core/subagent.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 import { renderSafeMarkdown } from "../src/web/markdown.ts";
@@ -5177,6 +5178,541 @@ describe("Web UI Hardening regressions", () => {
         reason: "resync_overflow_gap",
       });
       expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("1200");
+    }
+  });
+
+  test("Astra R8-1: stalled bearer refresh (hanging headers or hanging body) times out, cleans up timer, unblocks Stop Share, and handles post-rotation 401 cleanly", async () => {
+    const html = renderLauncherPickerHtml({
+      bootstrapMode: true,
+      workspaceName: "stalled-refresh-ws",
+      tunnelAvailable: false,
+    });
+
+    const runStalledRefreshScenario = async (mode: "hanging_headers" | "hanging_body" | "hanging_body_rotated_401") => {
+      let currentValidBearer = "sess_tok_initial";
+      let stopCalls = 0;
+      let capturedRefreshSignal: AbortSignal | undefined;
+      let activeOnServer = true;
+
+      const h = createPickerHarness({
+        html,
+        hash: "#bootstrap=boot_stalled_1",
+        useFakeTimeouts: true,
+        fetchImpl: async (url, init) => {
+          const authHeader = (init?.headers as Record<string, string> | undefined)?.["Authorization"] ?? "";
+          if (url === "/api/launcher/bootstrap") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                sessionBearer: currentValidBearer,
+                expiresAt: Date.now() + 30_000, // Within 120s refresh window
+              }),
+            };
+          }
+          if (url === "/api/launcher/active") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () =>
+                activeOnServer
+                  ? {
+                      active: true,
+                      share: {
+                        shareId: "sh_stalled_1",
+                        localUrl: "http://127.0.0.1:4321",
+                        title: "stalled-refresh-ws",
+                        agent: "workspace",
+                        tunnelActive: false,
+                        disclosureLevel: "activity_plus_chat",
+                        admissionMode: "manual",
+                        expiresAt: Date.now() + 3_600_000,
+                      },
+                    }
+                  : { active: false },
+            };
+          }
+          if (url === "/api/launcher/sessions") {
+            return { ok: true, status: 200, json: async () => ({ sessions: [] }) };
+          }
+          if (url === "/api/launcher/consents") {
+            return { ok: true, status: 200, json: async () => ({ consents: [] }) };
+          }
+          if (url === "/api/launcher/refresh") {
+            capturedRefreshSignal = init?.signal ?? undefined;
+            if (mode === "hanging_headers") {
+              return await new Promise<never>(() => {});
+            }
+            if (mode === "hanging_body_rotated_401") {
+              currentValidBearer = "sess_tok_rotated_lost";
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: () => new Promise<never>(() => {}),
+            };
+          }
+          if (url === "/api/host/shares/sh_stalled_1/stop") {
+            stopCalls += 1;
+            if (authHeader !== `Bearer ${currentValidBearer}`) {
+              return { ok: false, status: 401, json: async () => ({ error: "Unauthorized" }) };
+            }
+            activeOnServer = false;
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      for (let i = 0; i < 20 && !h.api.getState().activeShare; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(h.api.getState().authState).toBe("ready");
+      expect(h.api.getState().activeShare).not.toBeNull();
+      expect(h.api.getState().isBusy).toBe(false);
+
+      const refreshPromise = h.api.maybeRefreshBearer();
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(capturedRefreshSignal).toBeDefined();
+      expect(capturedRefreshSignal!.aborted).toBe(false);
+      const refreshTimers = Array.from(h.timeoutCallbacks.entries()).filter(([, t]) => t.ms === 5000);
+      expect(refreshTimers).toHaveLength(1);
+
+      h.getEl("btn-stop-share").click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(h.api.getState().isBusy).toBe(true);
+      expect(stopCalls).toBe(0);
+
+      const [timerId, timerEntry] = refreshTimers[0]!;
+      h.timeoutCallbacks.delete(timerId);
+      timerEntry.fn();
+
+      await refreshPromise;
+      for (let i = 0; i < 20 && h.api.getState().isBusy; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      expect(capturedRefreshSignal!.aborted).toBe(true);
+      expect(Array.from(h.timeoutCallbacks.values()).filter((t) => t.ms === 5000)).toHaveLength(0);
+      expect(stopCalls).toBe(1);
+      expect(h.api.getState().isBusy).toBe(false);
+
+      return { h, activeOnServer };
+    };
+
+    // Case 1A: Hanging headers, server did not rotate -> Stop Share succeeds cleanly
+    {
+      const { h, activeOnServer } = await runStalledRefreshScenario("hanging_headers");
+      expect(activeOnServer).toBe(false);
+      expect(h.api.getState().authState).toBe("ready");
+      expect(h.api.getState().activeShare).toBeNull();
+    }
+
+    // Case 1B: Hanging body, server did not rotate -> Stop Share succeeds cleanly
+    {
+      const { h, activeOnServer } = await runStalledRefreshScenario("hanging_body");
+      expect(activeOnServer).toBe(false);
+      expect(h.api.getState().authState).toBe("ready");
+      expect(h.api.getState().activeShare).toBeNull();
+    }
+
+    // Case 1C: Hanging body after server already rotated token -> Stop Share gets 401 -> clean reauth state, NOT stuck busy
+    {
+      const { h } = await runStalledRefreshScenario("hanging_body_rotated_401");
+      expect(h.api.getState().authState).toBe("reauth_needed");
+      expect(h.api.getState().sessionBearer).toBe("");
+      expect(h.api.getState().isBusy).toBe(false);
+      expect(h.getEl("state-reauth").classList.contains("hidden")).toBe(false);
+    }
+  });
+
+  test("Astra R8-3: SubagentTracker.getTree preserves multi-node cycles with descendants and handles deep linear chains in O(N)", () => {
+    const collectIds = (tracks: Array<{ childId: string; children: unknown[] }>): string[] => {
+      const ids: string[] = [];
+      const stack = [...tracks].reverse();
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        ids.push(cur.childId);
+        const kids = cur.children as Array<{ childId: string; children: unknown[] }>;
+        for (let i = kids.length - 1; i >= 0; i -= 1) {
+          stack.push(kids[i]!);
+        }
+      }
+      return ids;
+    };
+
+    const makeSubagentEv = (
+      seq: number,
+      ts: number,
+      childId: string,
+      parentChildId: string | undefined,
+      title: string,
+      status: "running" | "completed" = "running",
+    ) => ({
+      id: `sub-ev-${seq}`,
+      seq,
+      ts,
+      kind: "subagent_summary" as const,
+      redactions: { count: 0, categories: [] },
+      payload: {
+        parentEventId: "root-ev",
+        childId,
+        ...(parentChildId !== undefined ? { parentChildId } : {}),
+        title,
+        status,
+        touchedFiles: [],
+        logsHidden: true,
+      },
+    });
+
+    // (a) 2-node cycle A <-> B with descendant C attached to B (including C having an earlier startedAt than A/B)
+    {
+      const tracker = new SubagentTracker();
+      tracker.applyProjectedEvent(makeSubagentEv(1, 200, "node-a", "node-b", "Cycle A", "running"));
+      tracker.applyProjectedEvent(makeSubagentEv(2, 300, "node-b", "node-a", "Cycle B", "running"));
+      tracker.applyProjectedEvent(makeSubagentEv(3, 100, "node-c", "node-b", "Descendant C", "completed"));
+
+      const tree = tracker.getTree();
+      expect(tree).toHaveLength(1);
+      expect(tree[0]!.childId).toBe("node-a");
+      expect(tree[0]!.children).toHaveLength(1);
+      expect(tree[0]!.children[0]!.childId).toBe("node-b");
+      expect(tree[0]!.children[0]!.children).toHaveLength(1);
+      expect(tree[0]!.children[0]!.children[0]!.childId).toBe("node-c");
+      expect(tree[0]!.children[0]!.children[0]!.children).toEqual([]);
+      expect(collectIds(tree)).toEqual(["node-a", "node-b", "node-c"]);
+    }
+
+    // (b) 3-node cycle A -> B -> C -> A
+    {
+      const tracker = new SubagentTracker();
+      tracker.applyProjectedEvent(makeSubagentEv(1, 10, "c-a", "c-c", "Node A", "running"));
+      tracker.applyProjectedEvent(makeSubagentEv(2, 20, "c-b", "c-a", "Node B", "running"));
+      tracker.applyProjectedEvent(makeSubagentEv(3, 30, "c-c", "c-b", "Node C", "running"));
+
+      const tree = tracker.getTree();
+      expect(tree).toHaveLength(1);
+      expect(tree[0]!.childId).toBe("c-a");
+      expect(tree[0]!.children[0]!.childId).toBe("c-b");
+      expect(tree[0]!.children[0]!.children[0]!.childId).toBe("c-c");
+      expect(tree[0]!.children[0]!.children[0]!.children).toEqual([]);
+      expect(collectIds(tree)).toEqual(["c-a", "c-b", "c-c"]);
+    }
+
+    // (c) Deep valid linear chain (1,500 nodes) runs cleanly in O(N) without stack overflow or O(N^2) blowup
+    {
+      const depth = 1500;
+      const tracker = new SubagentTracker();
+      for (let i = 0; i < depth; i += 1) {
+        tracker.applyProjectedEvent(
+          makeSubagentEv(
+            i + 1,
+            1000 + i,
+            `chain-${i}`,
+            i === 0 ? undefined : `chain-${i - 1}`,
+            `Step ${i}`,
+            "completed",
+          ),
+        );
+      }
+
+      const startMs = performance.now();
+      const tree = tracker.getTree();
+      const elapsedMs = performance.now() - startMs;
+
+      expect(tree).toHaveLength(1);
+      let cursor = tree[0]!;
+      let count = 1;
+      while (cursor.children.length > 0) {
+        expect(cursor.children).toHaveLength(1);
+        cursor = cursor.children[0]!;
+        count += 1;
+      }
+      expect(count).toBe(depth);
+      expect(cursor.childId).toBe(`chain-${depth - 1}`);
+      expect(elapsedMs).toBeLessThan(1000);
+    }
+  });
+
+  test("Astra R8-4: overflow recovery does not hide missing seq between same-record updates and unions overlapping multi-kind gap ranges", async () => {
+    const fullDisclosure = {
+      level: "activity_plus_chat",
+      includeRawStdout: false,
+      includeRawFileContent: false,
+      includeSubagentLogs: false,
+      redactPii: false,
+      attachmentPolicy: "summary_only",
+    };
+
+    // Case 4A: Same record updated at seq 1002 (buffered) and seq 1004 (returned by catch-up),
+    // while unrelated seq 1003 overflowed and was evicted by the server before catch-up.
+    // Seq 1003 MUST still be reported missing (not hidden by [firstSeq=1002, latestSeq=1004]).
+    {
+      const html = renderGuestUiHtml({ shareUrl: "https://example.test/s" });
+      let currentRev = 1;
+      const initialBacklogEvents: Array<Record<string, unknown>> = [
+        { id: "ev-1", seq: 1, ts: 1001, kind: "chat", payload: { role: "assistant", text: "init-1" } },
+        { id: "ev-2", seq: 2, ts: 1002, kind: "chat", payload: { role: "assistant", text: "init-2" } },
+      ];
+      let catchUpServerEvents: Array<Record<string, unknown>> | null = null;
+      let holdFirstBacklogPage = false;
+      let releaseFirstBacklogPage = () => {};
+      let backlogHeld = false;
+
+      const h = createGuestHarness({
+        html,
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            const activeList = catchUpServerEvents ?? initialBacklogEvents;
+            const latestSeq = activeList.length > 0 ? Number(activeList[activeList.length - 1]!.seq) : 0;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                remainingMs: 3_600_000,
+                viewerCount: 1,
+                disclosure: fullDisclosure,
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                latestSeq,
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const parsed = new URL(url, "https://example.test");
+            const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0");
+            const limit = Number(parsed.searchParams.get("limit") ?? "500");
+            let sourceEvents = initialBacklogEvents;
+            if (holdFirstBacklogPage) {
+              holdFirstBacklogPage = false;
+              backlogHeld = true;
+              await new Promise<void>((resolve) => {
+                releaseFirstBacklogPage = resolve;
+              });
+              sourceEvents = initialBacklogEvents;
+            } else if (catchUpServerEvents !== null && afterSeq > 0) {
+              sourceEvents = catchUpServerEvents;
+            }
+            const matching = sourceEvents.filter((ev) => Number(ev.seq) > afterSeq);
+            const slice = matching.slice(0, limit);
+            const nextCursor = slice.length > 0 ? Number(slice[slice.length - 1]!.seq) : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: slice,
+                nextCursor,
+                hasMore: matching.length > slice.length,
+                disclosure: fullDisclosure,
+                disclosureLevel: "activity_plus_chat",
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_gap_span", "tok_gap_span");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdFirstBacklogPage = true;
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      const emittedBurst: Array<Record<string, unknown>> = [];
+      for (let seq = 3; seq <= 1004; seq += 1) {
+        const ev =
+          seq === 1002
+            ? { id: "shared-rec", seq: 1002, ts: 2002, kind: "chat", payload: { role: "assistant", text: "v1" } }
+            : seq === 1004
+              ? { id: "shared-rec", seq: 1004, ts: 2004, kind: "chat", payload: { role: "assistant", text: "v2" } }
+              : { id: `ev-${seq}`, seq, ts: 1000 + seq, kind: "chat", payload: { role: "assistant", text: `m-${seq}` } };
+        emittedBurst.push(ev);
+        emitSse("stream_event", ev);
+      }
+
+      catchUpServerEvents = [emittedBurst[emittedBurst.length - 1]!];
+      releaseFirstBacklogPage();
+
+      for (let i = 0; i < 40 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const state = h.api.getState();
+      expect(state.disclosureResyncPending).toBe(false);
+      const sharedRec = state.received.find((e) => e.id === "shared-rec") as
+        | { firstSeq?: number; latestSeq?: number; seq?: number }
+        | undefined;
+      expect(sharedRec).toBeDefined();
+      expect(sharedRec!.firstSeq).toBe(1002);
+      expect(sharedRec!.latestSeq).toBe(1004);
+      expect(state.feedGapNotice).toEqual({
+        fromSeq: 1003,
+        toSeq: 1003,
+        missingCount: 1,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-from")).toBe("1003");
+      expect(gapBar.getAttribute("data-gap-to")).toBe("1003");
+      expect(gapBar.getAttribute("data-gap-count")).toBe("1");
+    }
+
+    // Case 4B: Interleaved event kinds (chat, activity, file_change) with overlapping overflow ranges
+    // evicted before initialFirstReturnedSeq -> missingCount MUST equal exact union cardinality (100), not 297!
+    {
+      const html = renderGuestUiHtml({ shareUrl: "https://example.test/s" });
+      let currentRev = 1;
+      let serverMaxSeq = 100;
+      const serverCapacity = 2000;
+      let holdFirstBacklogPage = false;
+      let releaseFirstBacklogPage = () => {};
+      let backlogHeld = false;
+
+      const makeInterleavedEv = (seq: number) => {
+        const mod = seq % 3;
+        if (mod === 0) {
+          return {
+            id: `ev-${seq}`,
+            seq,
+            ts: 1000 + seq,
+            kind: "chat",
+            payload: { role: "assistant", text: `chat-${seq}` },
+          };
+        }
+        if (mod === 1) {
+          return {
+            id: `ev-${seq}`,
+            seq,
+            ts: 1000 + seq,
+            kind: "activity",
+            payload: { toolName: "shell", summary: `act-${seq}`, suppressedFields: [] },
+          };
+        }
+        return {
+          id: `ev-${seq}`,
+          seq,
+          ts: 1000 + seq,
+          kind: "file_change",
+          payload: { filePath: `src/f-${seq}.ts`, changeType: "modify", suppressedFields: [] },
+        };
+      };
+
+      const h = createGuestHarness({
+        html,
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                remainingMs: 3_600_000,
+                viewerCount: 1,
+                disclosure: fullDisclosure,
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                latestSeq: serverMaxSeq,
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (holdFirstBacklogPage) {
+              holdFirstBacklogPage = false;
+              backlogHeld = true;
+              await new Promise<void>((resolve) => {
+                releaseFirstBacklogPage = resolve;
+              });
+            }
+            const parsed = new URL(url, "https://example.test");
+            const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0");
+            const limit = Number(parsed.searchParams.get("limit") ?? "500");
+            const minRetained = Math.max(1, serverMaxSeq - serverCapacity + 1);
+            const start = Math.max(minRetained, afterSeq + 1);
+            const slice: Array<Record<string, unknown>> = [];
+            for (let s = start; s <= serverMaxSeq && slice.length < limit; s += 1) {
+              slice.push(makeInterleavedEv(s));
+            }
+            const nextCursor = slice.length > 0 ? Number(slice[slice.length - 1]!.seq) : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: slice,
+                nextCursor,
+                hasMore: nextCursor < serverMaxSeq,
+                disclosure: fullDisclosure,
+                disclosureLevel: "activity_plus_chat",
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_gap_union", "tok_gap_union");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdFirstBacklogPage = true;
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      serverMaxSeq = 3200;
+      for (let seq = 101; seq <= 1300; seq += 1) {
+        emitSse("stream_event", makeInterleavedEv(seq));
+      }
+
+      releaseFirstBacklogPage();
+      for (let i = 0; i < 40 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const state = h.api.getState();
+      expect(state.disclosureResyncPending).toBe(false);
+      expect(state.feedGapNotice).toEqual({
+        fromSeq: 1101,
+        toSeq: 1200,
+        missingCount: 100,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-from")).toBe("1101");
+      expect(gapBar.getAttribute("data-gap-to")).toBe("1200");
+      expect(gapBar.getAttribute("data-gap-count")).toBe("100");
     }
   });
 });

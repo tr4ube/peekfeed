@@ -3171,32 +3171,89 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    function collectSnapshotSeqIntervals(list) {
-      if (!Array.isArray(list) || list.length === 0) return [];
-      const raw = [];
-      for (let i = 0; i < list.length; i += 1) {
-        const ev = list[i];
-        if (!ev) continue;
-        const lo = typeof ev.firstSeq === "number" ? ev.firstSeq : (typeof ev.seq === "number" ? ev.seq : null);
-        const hi = eventLatestSeq(ev);
-        if (lo === null && hi === null) continue;
-        const a = lo !== null ? lo : hi;
-        const b = hi !== null ? hi : lo;
-        raw.push([Math.min(a, b), Math.max(a, b)]);
+    function addObservedSeqRange(ranges, rawLo, rawHi) {
+      if (!Array.isArray(ranges) || typeof rawLo !== "number" || !Number.isFinite(rawLo)) return;
+      const lo = Math.floor(rawLo);
+      const hi = typeof rawHi === "number" && Number.isFinite(rawHi) ? Math.floor(rawHi) : lo;
+      const start = Math.min(lo, hi);
+      const end = Math.max(lo, hi);
+      if (ranges.length === 0) {
+        ranges.push([start, end]);
+        return;
       }
-      if (raw.length === 0) return [];
-      raw.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
-      const merged = [raw[0]];
-      for (let i = 1; i < raw.length; i += 1) {
-        const cur = raw[i];
-        const prev = merged[merged.length - 1];
-        if (cur[0] <= prev[1] + 1) {
-          if (cur[1] > prev[1]) prev[1] = cur[1];
+      const last = ranges[ranges.length - 1];
+      if (start > last[1] + 1) {
+        ranges.push([start, end]);
+        return;
+      }
+      if (start >= last[0] && start <= last[1] + 1) {
+        if (end > last[1]) last[1] = end;
+        return;
+      }
+      let left = 0;
+      let right = ranges.length;
+      while (left < right) {
+        const mid = (left + right) >>> 1;
+        if (ranges[mid][1] + 1 < start) {
+          left = mid + 1;
         } else {
-          merged.push(cur);
+          right = mid;
         }
       }
-      return merged;
+      let mergedStart = start;
+      let mergedEnd = end;
+      let mergeEndIdx = left;
+      while (mergeEndIdx < ranges.length && ranges[mergeEndIdx][0] <= mergedEnd + 1) {
+        if (ranges[mergeEndIdx][0] < mergedStart) mergedStart = ranges[mergeEndIdx][0];
+        if (ranges[mergeEndIdx][1] > mergedEnd) mergedEnd = ranges[mergeEndIdx][1];
+        mergeEndIdx += 1;
+      }
+      ranges.splice(left, mergeEndIdx - left, [mergedStart, mergedEnd]);
+    }
+
+    function observedSeqRangesContain(ranges, targetSeq) {
+      if (!Array.isArray(ranges) || typeof targetSeq !== "number" || !Number.isFinite(targetSeq)) {
+        return false;
+      }
+      const target = Math.floor(targetSeq);
+      let left = 0;
+      let right = ranges.length - 1;
+      while (left <= right) {
+        const mid = (left + right) >>> 1;
+        const r = ranges[mid];
+        if (target < r[0]) {
+          right = mid - 1;
+        } else if (target > r[1]) {
+          left = mid + 1;
+        } else {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function recordObservedEventSeqs(observedSeqs, ev) {
+      if (!Array.isArray(observedSeqs) || !ev) return;
+      const seq = typeof ev.seq === "number" && Number.isFinite(ev.seq) ? Math.floor(ev.seq) : null;
+      const latest = eventLatestSeq(ev);
+      const first = typeof ev.firstSeq === "number" && Number.isFinite(ev.firstSeq) ? Math.floor(ev.firstSeq) : null;
+      if (seq !== null) addObservedSeqRange(observedSeqs, seq, seq);
+      if (latest !== null && latest !== seq) addObservedSeqRange(observedSeqs, latest, latest);
+      if (first !== null && first !== seq && first !== latest) addObservedSeqRange(observedSeqs, first, first);
+    }
+
+    function collectSnapshotSeqIntervals(snapshotOrList) {
+      if (!snapshotOrList) return [];
+      if (!Array.isArray(snapshotOrList) && Array.isArray(snapshotOrList.observedSeqs)) {
+        return snapshotOrList.observedSeqs;
+      }
+      const list = Array.isArray(snapshotOrList) ? snapshotOrList : snapshotOrList.list;
+      if (!Array.isArray(list) || list.length === 0) return [];
+      const exactRanges = [];
+      for (let i = 0; i < list.length; i += 1) {
+        recordObservedEventSeqs(exactRanges, list[i]);
+      }
+      return exactRanges;
     }
 
     function subtractSeqIntervals(lo, hi, covered) {
@@ -3256,15 +3313,23 @@ ${SHARED_VIEWER_JS}
       }
     }
 
-    function snapshotHasSeq(list, targetSeq) {
-      if (!Array.isArray(list) || targetSeq == null) return false;
+    function snapshotHasSeq(snapshotOrList, targetSeq) {
+      if (!snapshotOrList || targetSeq == null || typeof targetSeq !== "number" || !Number.isFinite(targetSeq)) {
+        return false;
+      }
+      if (!Array.isArray(snapshotOrList) && Array.isArray(snapshotOrList.observedSeqs)) {
+        return observedSeqRangesContain(snapshotOrList.observedSeqs, targetSeq);
+      }
+      const list = Array.isArray(snapshotOrList) ? snapshotOrList : snapshotOrList.list;
+      if (!Array.isArray(list)) return false;
+      const target = Math.floor(targetSeq);
       for (let i = 0; i < list.length; i += 1) {
         const ev = list[i];
         if (!ev) continue;
-        const lo = typeof ev.firstSeq === "number" ? ev.firstSeq : (typeof ev.seq === "number" ? ev.seq : null);
-        const hi = eventLatestSeq(ev);
-        if (lo === targetSeq || hi === targetSeq) return true;
-        if (lo !== null && hi !== null && lo <= targetSeq && targetSeq <= hi) return true;
+        const first = typeof ev.firstSeq === "number" ? ev.firstSeq : null;
+        const seq = typeof ev.seq === "number" ? ev.seq : null;
+        const latest = eventLatestSeq(ev);
+        if (first === target || seq === target || latest === target) return true;
       }
       return false;
     }
@@ -4152,6 +4217,9 @@ ${SHARED_VIEWER_JS}
       unverifiedBoundarySeq,
     ) {
       const startCursor = typeof snapshot.cursor === "number" ? snapshot.cursor : 0;
+      if (!Array.isArray(snapshot.observedSeqs)) {
+        snapshot.observedSeqs = [];
+      }
       let contiguousCursor = startCursor;
       let maxMergedSeq = startCursor;
       let mergedCount = 0;
@@ -4172,7 +4240,10 @@ ${SHARED_VIEWER_JS}
         if (expectedStr === null && unverifiedBoundarySeq !== null && unverifiedBoundarySeq !== undefined && evSeq != null && evSeq <= unverifiedBoundarySeq) {
           continue;
         }
-        if (isEventAlreadyInSnapshot(snapshot, rawEv, evSeq)) continue;
+        if (isEventAlreadyInSnapshot(snapshot, rawEv, evSeq)) {
+          recordObservedEventSeqs(snapshot.observedSeqs, rawEv);
+          continue;
+        }
         candidates.push({ rawEv, evSeq, idx: i });
       }
       candidates.sort((a, b) => {
@@ -4183,12 +4254,16 @@ ${SHARED_VIEWER_JS}
       for (let i = 0; i < candidates.length; i += 1) {
         const rawEv = candidates[i].rawEv;
         const evSeq = candidates[i].evSeq;
-        if (isEventAlreadyInSnapshot(snapshot, rawEv, evSeq)) continue;
+        if (isEventAlreadyInSnapshot(snapshot, rawEv, evSeq)) {
+          recordObservedEventSeqs(snapshot.observedSeqs, rawEv);
+          continue;
+        }
         const safeEv = sanitizeEventForClientDisclosure(rawEv, effLevel, { config: effConfig });
         const safeLatest = eventLatestSeq(safeEv);
         if (safeLatest != null && safeLatest > maxMergedSeq) {
           maxMergedSeq = safeLatest;
         }
+        recordObservedEventSeqs(snapshot.observedSeqs, safeEv);
         const res = upsertEventRecord(snapshot.list, snapshot.byId, snapshot.seenNoIdSeqs, safeEv);
         if (res.changed) {
           mergedCount += 1;
@@ -4319,6 +4394,9 @@ ${SHARED_VIEWER_JS}
       const snapList = isSnapshotMode ? (baseSnap ? baseSnap.list : []) : null;
       const snapById = isSnapshotMode ? (baseSnap ? baseSnap.byId : new Map()) : null;
       const snapSeenNoIdSeqs = isSnapshotMode ? (baseSnap ? baseSnap.seenNoIdSeqs : new Set()) : null;
+      const snapObservedSeqs = isSnapshotMode
+        ? (baseSnap && Array.isArray(baseSnap.observedSeqs) ? baseSnap.observedSeqs : [])
+        : null;
       const ownsLiveBuffer = authoritative && !options.liveBuffer;
       const liveBuffer = options.liveBuffer
         ? options.liveBuffer
@@ -4522,6 +4600,7 @@ ${SHARED_VIEWER_JS}
               if (evLatest != null && evLatest > snapshotMaxSeq) {
                 snapshotMaxSeq = evLatest;
               }
+              recordObservedEventSeqs(snapObservedSeqs, safeEv);
               const res = upsertEventRecord(
                 snapList,
                 snapById,
@@ -4594,6 +4673,7 @@ ${SHARED_VIEWER_JS}
             list: snapList,
             byId: snapById,
             seenNoIdSeqs: snapSeenNoIdSeqs,
+            observedSeqs: snapObservedSeqs,
             cursor: snapshotMaxSeq,
             latestGoal,
             latestGoalSeq,
@@ -5002,7 +5082,7 @@ ${SHARED_VIEWER_JS}
                     typeof backlogResult.firstReturnedSeq === "number" ? backlogResult.firstReturnedSeq : null;
                   const preSnapshotCovered =
                     initialFirstReturnedSeq !== null
-                      ? collectSnapshotSeqIntervals(backlogResult.snapshot.list)
+                      ? collectSnapshotSeqIntervals(backlogResult.snapshot)
                       : [];
                   for (let i = 0; i < overflowBuckets.length; i += 1) {
                     const b = overflowBuckets[i];
@@ -5073,13 +5153,13 @@ ${SHARED_VIEWER_JS}
                   if (expectedOverflowMinSeq !== null) {
                     const headMissed =
                       (catchUp.firstReturnedSeq === null || catchUp.firstReturnedSeq > expectedOverflowMinSeq) &&
-                      !snapshotHasSeq(catchUp.snapshot.list, expectedOverflowMinSeq);
+                      !snapshotHasSeq(catchUp.snapshot, expectedOverflowMinSeq);
                     if (headMissed) {
                       const gapTo =
                         catchUp.firstReturnedSeq !== null
                           ? Math.max(expectedOverflowMinSeq, catchUp.firstReturnedSeq - 1)
                           : Math.max(expectedOverflowMinSeq, expectedOverflowMaxSeq);
-                      const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot.list);
+                      const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot);
                       for (let i = 0; i < allowedOverflowBuckets.length; i += 1) {
                         recordBucketRangesInWindow(
                           allowedOverflowBuckets[i],
@@ -5098,10 +5178,10 @@ ${SHARED_VIEWER_JS}
                     } else if (
                       expectedOverflowMaxSeq !== null &&
                       catchUp.snapshot.cursor < expectedOverflowMaxSeq &&
-                      !snapshotHasSeq(catchUp.snapshot.list, expectedOverflowMaxSeq)
+                      !snapshotHasSeq(catchUp.snapshot, expectedOverflowMaxSeq)
                     ) {
                       const gapFrom = Math.max(expectedOverflowMinSeq, catchUp.snapshot.cursor + 1);
-                      const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot.list);
+                      const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot);
                       for (let i = 0; i < allowedOverflowBuckets.length; i += 1) {
                         recordBucketRangesInWindow(
                           allowedOverflowBuckets[i],
