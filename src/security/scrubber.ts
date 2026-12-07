@@ -366,16 +366,17 @@ function scrubYamlBlockScalars(input: string): { text: string; count: number } {
   return { text: out.join(""), count };
 }
 
-// Value forms, in order: closed "..." / '...' / `...`; an unterminated quote (redacted through end
-// of line so trailing words never leak); or a bare token. Keys may be unquoted or wrapped in
-// single/double quotes. After the separator, a single newline followed by indentation is allowed
-// for YAML-style `password:\n  value`, but an unindented next line (another key) or a blank line is
-// never consumed. An indented-next-line scalar is redacted through end of line so multi-word values
+// Value forms, in order: closed "..." / '...' (supporting both YAML `''` doubled-apostrophe
+// escapes and backslash escapes) / `...`; an unterminated quote (redacted through end of line so
+// trailing words never leak); or a bare token. Keys may be unquoted or wrapped in single/double
+// quotes. After the separator, a single newline followed by indentation is allowed for YAML-style
+// `password:\n  value`, but an unindented next line (another key) or a blank line is never
+// consumed. An indented-next-line scalar is redacted through end of line so multi-word values
 // never leak past the first space.
 const KV_SECRET_FIELD_RE = new RegExp(
   `(${KV_SECRET_KEY_PATTERN}[ \\t]*[:=][ \\t]*(?:(?:\\r\\n?|\\n)[ \\t]+)?)(?:` +
     `(")([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)(")|` +
-    `(')([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)(')|` +
+    `(')([^'\\\\\\r\\n]*(?:(?:''|\\\\.)[^'\\\\\\r\\n]*)*)(')(?!')|` +
     "(`)([^`\\\\\\r\\n]*(?:\\\\.[^`\\\\\\r\\n]*)*)(`)|" +
     `(["'\`])([^\\r\\n]*)|` +
     `(['"\`]?)((?<=[\\r\\n][ \\t]+)[^\\r\\n]+|[^\\s'",;}{\`]+)(['"\`]?))`,
@@ -431,8 +432,8 @@ const STANDALONE_HOME_PATH_RE =
   /^(?:file:\/\/(?:\/(?=[A-Za-z]:))?)?(?:[A-Za-z]:[/\\]+Users[/\\]+[^/\\\r\n]+|[/\\]+(?:home|Users)[/\\]+[^/\\\r\n]+)([/\\]+[^\r\n]*)?$/i;
 
 const QUOTED_HOME_PREFIX_START = String.raw`(?:file://(?:/(?=[A-Za-z]:))?)?`;
-const SQ_USER_SEGMENT = String.raw`(?:\\'(?=[\p{L}\p{N}])|(?<=\p{L})'(?=\p{L})|[^/\\'\r\n])+`;
-const SQ_REST_CHAR = String.raw`\\'(?=[\p{L}\p{N}])|(?<=\p{L})'(?=\p{L})|[^'\r\n]`;
+const SQ_USER_SEGMENT = String.raw`(?:\\'(?=[\p{L}\p{N}])|(?<=\p{L})''?(?=\p{L})|[^/\\'\r\n])+`;
+const SQ_REST_CHAR = String.raw`\\'(?=[\p{L}\p{N}])|(?<=\p{L})''?(?=\p{L})|[^'\r\n]`;
 const QUOTED_HOME_PATH_PATTERNS: readonly RegExp[] = [
   // Double-quoted paths: allow spaces and apostrophes freely inside "...".
   new RegExp(

@@ -211,6 +211,21 @@ describe("Scrubber regression: apostrophe home paths and Windows user prose boun
         leaks: ["o'neil", "'neil", "neil"],
       },
       {
+        input: "'/Users/O''Brien/project/src/index.ts'",
+        expected: "'[REDACTED:HOME]/project/src/index.ts'",
+        leaks: ["O''Brien", "''Brien", "Brien"],
+      },
+      {
+        input: "'/home/o''neil/repo/a.ts'",
+        expected: "'[REDACTED:HOME]/repo/a.ts'",
+        leaks: ["o''neil", "''neil", "neil"],
+      },
+      {
+        input: String.raw`'C:\Users\Mary O''Brien\repo\b.ts'`,
+        expected: "'[REDACTED:HOME]/repo/b.ts'",
+        leaks: ["Mary", "O''Brien", "Brien"],
+      },
+      {
         input: "/Users/O'Brien/project/src/index.ts",
         expected: "[REDACTED:HOME]/project/src/index.ts",
         leaks: ["O'Brien", "'Brien", "Brien"],
@@ -722,6 +737,114 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
     expect(pemRes.count).toBe(1);
     expect(pemRes.categories).toEqual(["private_key"]);
     expect(scrubSecretsAndPii(pemRes.text, { redactHighEntropy: false }).count).toBe(0);
+  });
+
+  test("redacts YAML single-quoted scalars containing doubled apostrophes ('') without leaking suffixes or over-consuming", () => {
+    const cases = [
+      {
+        input: "api_key: 'sec''ret_tail'",
+        expected: "api_key: '[REDACTED:SECRET]'",
+        leaks: ["sec", "ret_tail"],
+      },
+      {
+        input: "password: 'a''b''c'",
+        expected: "password: '[REDACTED:SECRET]'",
+        leaks: ["a''b", "b''c", "c'"],
+      },
+      {
+        input: "password: 'abc''def''ghi'",
+        expected: "password: '[REDACTED:SECRET]'",
+        leaks: ["abc", "def", "ghi"],
+      },
+      {
+        input: "api_key: 'sec'''",
+        expected: "api_key: '[REDACTED:SECRET]'",
+        leaks: ["sec"],
+      },
+      {
+        input: "api_key: '''sec'",
+        expected: "api_key: '[REDACTED:SECRET]'",
+        leaks: ["sec"],
+      },
+      {
+        input: "api_key: ''''",
+        expected: "api_key: '[REDACTED:SECRET]'",
+        leaks: ["''''"],
+      },
+      {
+        input: "api_key: 'sec''ret_tail",
+        expected: "api_key: '[REDACTED:SECRET]",
+        leaks: ["sec", "ret_tail"],
+      },
+      {
+        input: String.raw`api_key: 'sec\'ret_tail'`,
+        expected: "api_key: '[REDACTED:SECRET]'",
+        leaks: ["sec", "ret_tail"],
+      },
+      {
+        input: "api_key:\n  'sec''ret_tail'",
+        expected: "api_key:\n  '[REDACTED:SECRET]'",
+        leaks: ["sec", "ret_tail"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of cases) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["secret_field"]);
+      for (const leak of leaks) {
+        expect(res.text).not.toContain(leak);
+      }
+      // Idempotent on second pass
+      expect(scrubSecretsAndPii(res.text, { redactHighEntropy: false }).count).toBe(0);
+    }
+
+    // Adjacent comma-separated single-quoted key/values must not over-consume neighboring tokens
+    const adjacent = scrubSecretsAndPii("api_key: 'secret1', other: 'public_val'", {
+      redactHighEntropy: false,
+    });
+    expect(adjacent.text).toBe("api_key: '[REDACTED:SECRET]', other: 'public_val'");
+    expect(adjacent.count).toBe(1);
+    expect(adjacent.text).not.toContain("secret1");
+    expect(adjacent.text).toContain("other: 'public_val'");
+
+    const adjacentTwoSecrets = scrubSecretsAndPii(
+      "api_key: 'sec''ret1', token: 'tok''en2', other: 'public_val'",
+      { redactHighEntropy: false },
+    );
+    expect(adjacentTwoSecrets.text).toBe(
+      "api_key: '[REDACTED:SECRET]', token: '[REDACTED:SECRET]', other: 'public_val'",
+    );
+    expect(adjacentTwoSecrets.count).toBe(2);
+
+    // Empty single-quoted values stay untouched and do not eat subsequent keys
+    const emptyCases = [
+      "api_key: ''",
+      "api_key: '', other: 'public_val'",
+      "api_key: '' other: 'public_val'",
+      "api_key: ''\nother: 'public_val'",
+    ];
+    for (const input of emptyCases) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(input);
+      expect(res.count).toBe(0);
+      expect(res.categories).toEqual([]);
+    }
+
+    // ReDoS check: long unterminated single-quoted value with repeated '' completes in milliseconds
+    scrubSecretsAndPii("api_key: 'a''b'", { redactHighEntropy: false });
+    const adversarial = `api_key: '${"''".repeat(20_000)}tail`;
+    const start = performance.now();
+    const redosRes = scrubSecretsAndPii(adversarial, {
+      redactPii: false,
+      redactHighEntropy: false,
+      redactLocalPaths: false,
+    });
+    const elapsedMs = performance.now() - start;
+    expect(redosRes.text).toBe("api_key: '[REDACTED:SECRET]");
+    expect(redosRes.count).toBe(1);
+    expect(elapsedMs).toBeLessThan(100);
   });
 });
 
