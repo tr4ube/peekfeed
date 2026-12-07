@@ -131,23 +131,28 @@ function isBenignCandidateSourceError(error: unknown): boolean {
   return typeof code === "string" && BENIGN_CANDIDATE_SOURCE_ERROR_CODES.has(code);
 }
 
-function safeConsentSnapshot(store?: DirectoryConsentStore): DirectoryConsentSnapshot {
-  if (!store) return EMPTY_CONSENT_SNAPSHOT;
+interface SafeConsentSnapshotResult {
+  snapshot: DirectoryConsentSnapshot;
+  errored: boolean;
+}
+
+function safeConsentSnapshot(store?: DirectoryConsentStore): SafeConsentSnapshotResult {
+  if (!store) return { snapshot: EMPTY_CONSENT_SNAPSHOT, errored: false };
   try {
-    return store.snapshot();
+    return { snapshot: store.snapshot(), errored: false };
   } catch {
-    return EMPTY_CONSENT_SNAPSHOT;
+    return { snapshot: EMPTY_CONSENT_SNAPSHOT, errored: true };
   }
 }
 
 function safeRefreshConsentSnapshot(
   store: DirectoryConsentStore,
   current?: DirectoryConsentSnapshot,
-): DirectoryConsentSnapshot {
+): SafeConsentSnapshotResult {
   try {
-    return store.refreshSnapshot(current);
+    return { snapshot: store.refreshSnapshot(current), errored: false };
   } catch {
-    return EMPTY_CONSENT_SNAPSHOT;
+    return { snapshot: EMPTY_CONSENT_SNAPSHOT, errored: true };
   }
 }
 
@@ -901,7 +906,13 @@ export async function discoverSessionsWithMeta(
   const claudeRoot = claudeDir === undefined ? undefined : resolveRootDirectory(claudeDir);
   const codexRoot = codexDir === undefined ? undefined : resolveRootDirectory(codexDir);
 
-  let consentSnapshot = options.consentStore ? safeConsentSnapshot(options.consentStore) : undefined;
+  let consentSnapshot: DirectoryConsentSnapshot | undefined;
+  let consentSnapshotErrored = false;
+  if (options.consentStore) {
+    const initialConsent = safeConsentSnapshot(options.consentStore);
+    consentSnapshot = initialConsent.snapshot;
+    consentSnapshotErrored = initialConsent.errored;
+  }
   const antigravityRoots: VerifiedPath[] = [];
   const seenAntigravityRoots = new Set<string>();
   let consentRootsTruncated = false;
@@ -960,7 +971,11 @@ export async function discoverSessionsWithMeta(
   if (sourceCount === 0) {
     return {
       sessions: [],
-      truncated: rootResolutionErrored || consentRootsTruncated || extraGenericRootsTruncated,
+      truncated:
+        rootResolutionErrored ||
+        consentSnapshotErrored ||
+        consentRootsTruncated ||
+        extraGenericRootsTruncated,
     };
   }
 
@@ -1072,7 +1087,11 @@ export async function discoverSessionsWithMeta(
       break;
     }
     if (candidate.agent === "antigravity" && options.consentStore && candidate.consentDir) {
-      consentSnapshot = safeRefreshConsentSnapshot(options.consentStore, consentSnapshot);
+      const refreshedConsent = safeRefreshConsentSnapshot(options.consentStore, consentSnapshot);
+      consentSnapshot = refreshedConsent.snapshot;
+      if (refreshedConsent.errored) {
+        consentSnapshotErrored = true;
+      }
       if (!consentSnapshot.hasValidConsent("antigravity", candidate.consentDir)) continue;
     }
 
@@ -1116,6 +1135,7 @@ export async function discoverSessionsWithMeta(
 
   const truncated =
     rootResolutionErrored ||
+    consentSnapshotErrored ||
     consentRootsTruncated ||
     extraGenericRootsTruncated ||
     scanBudget.truncated ||
@@ -1189,7 +1209,7 @@ export async function resolveExplicitSourcePath(
   if (!suppliedPath.endsWith(".jsonl")) throw new Error("Source path must be a .jsonl file");
 
   const { consentStore } = options;
-  const consentSnapshot = consentStore ? safeConsentSnapshot(consentStore) : undefined;
+  const consentSnapshot = consentStore ? safeConsentSnapshot(consentStore).snapshot : undefined;
   const consent = consentSnapshot
     ? consentSnapshot.grants.find((grant) =>
         isWithin(grant.realpath, path) && consentSnapshot.hasValidConsent("antigravity", grant.realpath),

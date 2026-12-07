@@ -4941,4 +4941,210 @@ describe("consents.ts hardening", () => {
       realpathSpy.mockRestore();
     }
   });
+
+  test("marks discovery truncated and disables auto-selection and binding when consent store snapshot or refresh throws", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const claudeDir = join(root, "claude-projects");
+    const brainDir = join(root, "brain");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(claudeDir, "proj"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const now = Date.now();
+    const nonce = generateBindNonce();
+    const wsFile = join(workspaceDir, "index.ts");
+    writeFileSync(wsFile, "export const ok = true;\n");
+
+    const claudeVisible = writeJsonl(
+      join(claudeDir, "proj", "visible-claude.jsonl"),
+      now - 2_000,
+      { type: "user", cwd: workspaceDir, gitBranch: "main" },
+      {
+        type: "assistant",
+        cwd: workspaceDir,
+        message: {
+          content: [{ type: "tool_use", id: "tool_1", name: "Bash", input: { command: `peekfeed-bind:${nonce}` } }],
+        },
+      },
+    );
+    const antigravityFile = join(brainDir, "consented-ag.jsonl");
+    writeFileSync(antigravityFile, planner({ Cwd: workspaceDir, Path: wsFile }));
+    utimesSync(antigravityFile, (now - 1_000) / 1000, (now - 1_000) / 1000);
+
+    const consentStore = createConsentStore({ configDir });
+    consentStore.grant("antigravity", brainDir);
+
+    // Positive control: healthy consent store discovers both sessions with truncated: false.
+    const healthy = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(healthy.truncated).toBe(false);
+    expect(healthy.sessions.map((s) => s.sourceLocation).sort()).toEqual([antigravityFile, claudeVisible].sort());
+
+    // 1. Initial consentStore.snapshot() throws alongside one visible workspace session.
+    const snapshotError = Object.assign(new Error("simulated transient EIO reading consent store"), { code: "EIO" });
+    const snapshotSpy = spyOn(consentStore, "snapshot").mockImplementation(() => {
+      throw snapshotError;
+    });
+    try {
+      const meta = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(meta.truncated).toBe(true);
+      expect(meta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+      expect(pickBestWorkspaceSession(meta.sessions, { truncated: meta.truncated })).toBeUndefined();
+      const analyzedMeta = analyzeDiscoveredSessions(meta.sessions, undefined, { truncated: meta.truncated });
+      expect(analyzedMeta.truncated).toBe(true);
+      expect(analyzedMeta.focusId).toBeNull();
+
+      const discovered = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(discovered.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+      expect(isDiscoveryTruncated(discovered)).toBe(true);
+      expect(pickBestWorkspaceSession(discovered)).toBeUndefined();
+      const analyzed = analyzeDiscoveredSessions(discovered);
+      expect(analyzed.truncated).toBe(true);
+      expect(analyzed.focusId).toBeNull();
+
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          consentStore,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+
+      // Early sourceCount === 0 path must also report truncated: true and fail closed for bind.
+      const noOtherSources = await discoverSessionsWithMeta({
+        workspaceDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(noOtherSources).toEqual({ sessions: [], truncated: true });
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          consentStore,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+
+      // End-to-end launcher: GET /api/launcher/sessions reports truncated: true and focus: null;
+      // POST /api/launcher/bind refuses with 409 discovery_truncated.
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir,
+        discoverOptions: {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        },
+        consentStore,
+        controlFilePath: join(root, "launcher-consent-eio", "launcher.json"),
+        renderHtml: () => "",
+        tunnelBinaryPath: join(root, "absent-cloudflared"),
+      });
+      try {
+        const started = await launcher.start();
+        const bsRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        });
+        expect(bsRes.status).toBe(200);
+        const { sessionBearer } = (await bsRes.json()) as { sessionBearer: string };
+
+        const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(sessionsRes.status).toBe(200);
+        const snapshot = (await sessionsRes.json()) as {
+          snapshotId: string;
+          sessions: Array<{ agent: string; pin: string }>;
+          focus: string | null;
+          truncated: boolean;
+        };
+        expect(snapshot.truncated).toBe(true);
+        expect(snapshot.focus).toBeNull();
+        expect(snapshot.sessions).toHaveLength(1);
+        expect(snapshot.sessions[0]?.agent).toBe("claude");
+
+        const bindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${sessionBearer}`,
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ snapshotId: snapshot.snapshotId }),
+        });
+        expect(bindRes.status).toBe(409);
+        const bindErr = (await bindRes.json()) as { error?: string };
+        expect(bindErr.error).toBe("discovery_truncated");
+      } finally {
+        await launcher.close();
+      }
+    } finally {
+      snapshotSpy.mockRestore();
+    }
+
+    // 2. Initial snapshot() succeeds, then refreshSnapshot() throws during Antigravity candidate evaluation.
+    const refreshError = Object.assign(new Error("simulated transient EIO refreshing consent store"), { code: "EIO" });
+    const refreshSpy = spyOn(consentStore, "refreshSnapshot").mockImplementation(() => {
+      throw refreshError;
+    });
+    try {
+      const refreshedMeta = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(refreshedMeta.truncated).toBe(true);
+      expect(refreshedMeta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+      expect(pickBestWorkspaceSession(refreshedMeta.sessions, { truncated: refreshedMeta.truncated })).toBeUndefined();
+      const analyzedRefresh = analyzeDiscoveredSessions(refreshedMeta.sessions, undefined, {
+        truncated: refreshedMeta.truncated,
+      });
+      expect(analyzedRefresh.truncated).toBe(true);
+      expect(analyzedRefresh.focusId).toBeNull();
+
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          consentStore,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+    } finally {
+      refreshSpy.mockRestore();
+    }
+  });
 });

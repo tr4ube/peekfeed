@@ -18,6 +18,7 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
   discoverSessions,
   pickBestWorkspaceSession,
@@ -175,10 +176,16 @@ afterEach(async () => {
 });
 
 async function startLauncher(options: Partial<LauncherServerOptions> = {}) {
+  const consentHomeDir = join(root, "home");
+  mkdirSync(consentHomeDir, { recursive: true });
+  const consentConfigDir = options.consentConfigDir ?? join(root, "consents-config");
+  const consentStore =
+    options.consentStore ??
+    new DirectoryConsentStore({ configDir: consentConfigDir, homeDir: consentHomeDir });
   launcher = new PeekfeedLauncherServer({
     workspaceDir: data.workspaceDir,
     discoverOptions: data.discoverOptions,
-    consentConfigDir: join(root, "consents-config"),
+    consentStore,
     controlFilePath: join(root, "runtime", "launcher.json"),
     renderHtml: ({ workspaceName, tunnelAvailable, bootstrapMode }) =>
       `<title>${workspaceName}</title><p>${Boolean(bootstrapMode)} ${tunnelAvailable}</p>`,
@@ -633,10 +640,15 @@ describe("launcher HTTP server", () => {
     const fakeBinDir = join(data.workspaceDir, ".peekfeed", "bin");
     mkdirSync(fakeBinDir, { recursive: true });
     writeFileSync(join(fakeBinDir, "cloudflared"), "#!/bin/sh\necho pwned\n", { mode: 0o755 });
+    const isoConsentHomeDir = join(root, "iso-home");
+    mkdirSync(isoConsentHomeDir, { recursive: true });
     const isolatedLauncher = new PeekfeedLauncherServer({
       workspaceDir: data.workspaceDir,
       discoverOptions: data.discoverOptions,
-      consentConfigDir: join(root, "iso-consents"),
+      consentStore: new DirectoryConsentStore({
+        configDir: join(root, "iso-consents"),
+        homeDir: isoConsentHomeDir,
+      }),
       controlFilePath: join(root, "iso-runtime", "launcher.json"),
       renderHtml: ({ tunnelAvailable }) => String(tunnelAvailable),
       tunnelBinaryPath: undefined,
