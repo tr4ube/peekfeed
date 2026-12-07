@@ -4,6 +4,7 @@ import { PassThrough } from "node:stream";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -11,6 +12,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -876,6 +878,110 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
     const handleInvalidPort = await adapterInvalidPort.start({ localPort: 4173, streamId: "s-invalid-port" });
     expect(handleInvalidPort.publicUrl).toBe("https://good.example.test:8443/live");
     await handleInvalidPort.close();
+  });
+
+  test("extracts HTTPS URLs with fragments directly after authority, port, path, or query including split before #", async () => {
+    const cases: Array<{ output: string; expected: string; id: string }> = [
+      {
+        output: "Forwarding https://demo.example.test#viewer\n",
+        expected: "https://demo.example.test#viewer",
+        id: "s-direct-fragment",
+      },
+      {
+        output: "Forwarding https://demo.example.test:8443#viewer\n",
+        expected: "https://demo.example.test:8443#viewer",
+        id: "s-port-fragment",
+      },
+      {
+        output: "Forwarding https://demo.example.test/live#viewer\n",
+        expected: "https://demo.example.test/live#viewer",
+        id: "s-path-fragment",
+      },
+      {
+        output: "Forwarding https://demo.example.test?mode=live#viewer\n",
+        expected: "https://demo.example.test?mode=live#viewer",
+        id: "s-query-fragment",
+      },
+      {
+        output: "Forwarding https://demo.example.test/live?mode=live#viewer\n",
+        expected: "https://demo.example.test/live?mode=live#viewer",
+        id: "s-path-query-fragment",
+      },
+      {
+        output: "Visit (https://demo.example.test#viewer).\n",
+        expected: "https://demo.example.test#viewer",
+        id: "s-framed-direct-fragment",
+      },
+    ];
+
+    for (const { output, expected, id } of cases) {
+      const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 2000,
+        spawnImpl: (() => {
+          setTimeout(() => fake.stdout.write(output), 5);
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: id });
+      expect(handle.publicUrl).toBe(expected);
+      await handle.close();
+    }
+
+    // Coalesces announcement split across chunks immediately before '#'.
+    const fakeSplitBeforeHash = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSplitBeforeHash = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeSplitBeforeHash.stdout.write("Forwarding https://demo.example.test"), 5);
+        setTimeout(() => fakeSplitBeforeHash.stdout.write("#viewer\n"), 20);
+        return fakeSplitBeforeHash.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSplitBeforeHash = await adapterSplitBeforeHash.start({
+      localPort: 4173,
+      streamId: "s-split-before-hash",
+    });
+    expect(handleSplitBeforeHash.publicUrl).toBe("https://demo.example.test#viewer");
+    await handleSplitBeforeHash.close();
+
+    // Also coalesces split immediately before '#' after port and immediately after '#'.
+    const fakeSplitPortHash = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSplitPortHash = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeSplitPortHash.stdout.write("https://demo.example.test:8443"), 5);
+        setTimeout(() => fakeSplitPortHash.stdout.write("#viewer\n"), 20);
+        return fakeSplitPortHash.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSplitPortHash = await adapterSplitPortHash.start({
+      localPort: 4173,
+      streamId: "s-split-port-hash",
+    });
+    expect(handleSplitPortHash.publicUrl).toBe("https://demo.example.test:8443#viewer");
+    await handleSplitPortHash.close();
+
+    const fakeSplitAfterHash = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterSplitAfterHash = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeSplitAfterHash.stdout.write("https://demo.example.test#"), 5);
+        setTimeout(() => fakeSplitAfterHash.stdout.write("viewer\n"), 20);
+        return fakeSplitAfterHash.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleSplitAfterHash = await adapterSplitAfterHash.start({
+      localPort: 4173,
+      streamId: "s-split-after-hash",
+    });
+    expect(handleSplitAfterHash.publicUrl).toBe("https://demo.example.test#viewer");
+    await handleSplitAfterHash.close();
   });
 
   test("does not consume closing/framing punctuation or trailing sentence periods into URL path or query", async () => {
@@ -2283,9 +2389,10 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     expect(probeCalls).toBe(2);
 
     // Case C: Early leader exit gets EPERM on exit probe -> must NOT mark groupGone=true;
-    // subsequent close() fails closed without signalling a potentially reassigned PGID.
-    let exitProbeCalls = 0;
-    let closeKillCalls = 0;
+    // subsequent close() probes only with non-destructive signal 0 and fails closed without
+    // sending destructive signals (SIGTERM/SIGKILL) to a potentially reassigned PGID.
+    let probeCallsC = 0;
+    let destructiveCloseCallsC = 0;
     const fakeC = createControlledFakeChild({ pid: 9013 });
     const adapterC = new CommandTunnelAdapter({
       commandTemplate: "synthetic-tunnel --port {port}",
@@ -2299,22 +2406,24 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         termGraceMs: 50,
         killWaitMs: 50,
         processKill: (_pgid, sig) => {
-          if (sig === 0 && exitProbeCalls === 0) {
-            exitProbeCalls += 1;
-            throw makeErrno("EPERM", "exit probe EPERM");
+          if (sig === 0) {
+            probeCallsC += 1;
+            throw makeErrno("EPERM", "probe EPERM");
           }
-          closeKillCalls += 1;
-          throw makeErrno("EPERM", "unexpected signal after leader exit");
+          destructiveCloseCallsC += 1;
+          throw makeErrno("EPERM", "unexpected destructive signal after leader exit");
         },
       },
     });
     const handleC = await adapterC.start({ localPort: 4173, streamId: "s-eperm-c" });
     fakeC.emitExit(0, null);
-    expect(exitProbeCalls).toBe(1);
+    expect(probeCallsC).toBe(1);
     await expect(handleC.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
-    expect(closeKillCalls).toBe(0);
+    expect(probeCallsC).toBe(2);
+    expect(destructiveCloseCallsC).toBe(0);
     await expect(handleC.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
-    expect(closeKillCalls).toBe(0);
+    expect(probeCallsC).toBe(3);
+    expect(destructiveCloseCallsC).toBe(0);
   });
 
   test("TUI stop action via createSafeShutdownTrigger prevents unhandledRejection and preserves retry path", async () => {
@@ -3304,8 +3413,9 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
 
     await expect(handleA.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
     await expect(handleA.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
-    // Zero signals sent during either close() attempt!
-    expect(signalsA).toEqual([{ pgid: -9101, sig: 0 }]);
+    // Only non-destructive signal-0 existence probes may be issued; zero destructive signals!
+    expect(signalsA.every((s) => s.pgid === -9101 && s.sig === 0)).toBe(true);
+    expect(signalsA.length).toBe(3);
 
     // Case B: Leader stays alive through SIGTERM (holding PGID), SIGKILL kills leader while
     // a stubborn descendant keeps the group alive until timeout -> first close() sends SIGTERM +
@@ -3340,9 +3450,9 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     expect(signalsB.some((s) => s.sig === "SIGKILL")).toBe(true);
     expect(fakeB.hasExited()).toBe(true);
 
-    // Delayed retry must fail closed without issuing any further kill(-9102, ...) calls.
+    // Delayed retry must fail closed with only a non-destructive signal-0 probe and zero destructive signals.
     await expect(handleB.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
-    expect(signalsB.length).toBe(signalCountAfterFirstClose);
+    expect(signalsB.slice(signalCountAfterFirstClose)).toEqual([{ pgid: -9102, sig: 0 }]);
 
     // Case C: Leader exits and exit probe gets ESRCH (group already completely gone) ->
     // close() resolves cleanly without signalling -9103.
@@ -3441,6 +3551,128 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
     await handleE.close();
     expect(signalsE.some((s) => s.sig === "SIGTERM")).toBe(true);
     expect(signalsE.some((s) => s.sig === "SIGKILL")).toBe(false);
+  });
+
+  test("POSIX CommandTunnelAdapter teardown retry probes signal 0 and succeeds on ESRCH once descendants exit while refusing destructive signals on EPERM", async () => {
+    const makeErrno = (code: string, msg: string) => {
+      const err = new Error(msg) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // Case 1: Leader exits while descendant is still alive at the instant of the exit callback
+    // (groupKnownGone stays false). First close() sees group still present and fails closed.
+    // Descendant then exits before retry -> retry probes signal 0, gets ESRCH, and resolves cleanly
+    // without ever sending SIGTERM or SIGKILL.
+    const signals1: Array<{ pgid: number; sig: NodeJS.Signals | 0 }> = [];
+    let descendantsAlive1 = true;
+    const fake1 = createControlledFakeChild({ pid: 9201 });
+    const adapter1 = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fake1.stdout.write("https://pgid-retry-esrch-1.example.test\n"));
+        return fake1.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 40,
+        killWaitMs: 40,
+        processKill: (pgid, sig) => {
+          signals1.push({ pgid, sig });
+          if (!descendantsAlive1) {
+            throw makeErrno("ESRCH", "No such process");
+          }
+        },
+      },
+    });
+    const handle1 = await adapter1.start({ localPort: 4173, streamId: "s-retry-esrch-1" });
+    fake1.emitExit(0, null);
+    expect(signals1).toEqual([{ pgid: -9201, sig: 0 }]);
+
+    await expect(handle1.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
+    expect(signals1).toEqual([
+      { pgid: -9201, sig: 0 },
+      { pgid: -9201, sig: 0 },
+    ]);
+
+    // Descendant finishes before the retry.
+    descendantsAlive1 = false;
+    await handle1.close();
+    expect(signals1).toEqual([
+      { pgid: -9201, sig: 0 },
+      { pgid: -9201, sig: 0 },
+      { pgid: -9201, sig: 0 },
+    ]);
+    // Subsequent idempotent close() resolves from cached promise without probing again.
+    await handle1.close();
+    expect(signals1.length).toBe(3);
+
+    // Case 2: Leader dies on SIGKILL during first close() while a stubborn descendant survives
+    // past killWaitMs -> first close() rejects. Before retry, the descendant finishes -> retry
+    // probes signal 0, observes ESRCH, sends ZERO further destructive signals, and resolves.
+    const signals2: Array<{ pgid: number; sig: NodeJS.Signals | 0 }> = [];
+    let descendantsAlive2 = true;
+    const fake2 = createControlledFakeChild({ pid: 9202 });
+    const adapter2 = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fake2.stdout.write("https://pgid-retry-esrch-2.example.test\n"));
+        return fake2.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 30,
+        killWaitMs: 30,
+        processKill: (pgid, sig) => {
+          signals2.push({ pgid, sig });
+          if (sig === "SIGKILL") {
+            fake2.emitExit(null, "SIGKILL");
+            return;
+          }
+          if (!descendantsAlive2) {
+            throw makeErrno("ESRCH", "No such process");
+          }
+        },
+      },
+    });
+    const handle2 = await adapter2.start({ localPort: 4173, streamId: "s-retry-esrch-2" });
+    await expect(handle2.close()).rejects.toThrow(/Failed to terminate tunnel process group/);
+    const countAfterFirst2 = signals2.length;
+
+    descendantsAlive2 = false;
+    await handle2.close();
+    expect(signals2.slice(countAfterFirst2)).toEqual([{ pgid: -9202, sig: 0 }]);
+
+    // Case 3: Ownership uncertain on retry (signal-0 probe gets EPERM) -> MUST fail closed
+    // without issuing any destructive signal.
+    const signals3: Array<{ pgid: number; sig: NodeJS.Signals | 0 }> = [];
+    const fake3 = createControlledFakeChild({ pid: 9203 });
+    const adapter3 = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        queueMicrotask(() => fake3.stdout.write("https://pgid-retry-eperm-3.example.test\n"));
+        return fake3.proc;
+      }) as unknown as typeof spawn,
+      terminateOptions: {
+        isWindows: false,
+        termGraceMs: 30,
+        killWaitMs: 30,
+        processKill: (pgid, sig) => {
+          signals3.push({ pgid, sig });
+          throw makeErrno("EPERM", "Operation not permitted");
+        },
+      },
+    });
+    const handle3 = await adapter3.start({ localPort: 4173, streamId: "s-retry-eperm-3" });
+    fake3.emitExit(0, null);
+    await expect(handle3.close()).rejects.toThrow(/group leader already exited on POSIX.*reassigned PGID/i);
+    expect(signals3).toEqual([
+      { pgid: -9203, sig: 0 },
+      { pgid: -9203, sig: 0 },
+    ]);
   });
 
   posixTest(
@@ -4347,11 +4579,15 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
       const repoRoot = resolve(import.meta.dir, "..");
       const hostMetaModulePath = resolve(repoRoot, "src", "server", "host-meta.ts");
       const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+      const contendedMarkerPath = join(tempRoot, "b-observed-lock");
+      const errorMarkerPath = join(tempRoot, "b-error");
 
       try {
         let childB: ReturnType<typeof realSpawn> | undefined;
         let childBStderr = "";
         let hostJsonTokenDuringHook = "";
+        let bObservedHeldLock = false;
+        let bErroredDuringHook = false;
 
         const cleanupA = publishHostMetadata(
           {
@@ -4366,17 +4602,30 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
           {
             onBeforeCleanupUnlink: () => {
               // While process A holds `.peekfeed/host.json.lock` right between token verification
-              // and unlinkSync, launch a real child process B that publishes newer host metadata.
+              // and unlinkSync, launch a real child process B that publishes newer host metadata
+              // and deterministically signals when it observes A's held lock.
               const script = `
+                import { existsSync, writeFileSync } from "node:fs";
                 import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
-                publishHostMetadata({
-                  localUrl: "http://127.0.0.1:43003",
-                  hostToken: "synthetic-token-process-B",
-                  ingestUrl: "http://127.0.0.1:43003/api/host/ingest",
-                  t3IngestUrl: "http://127.0.0.1:43003/api/host/ingest/t3",
-                  shareUrl: "http://127.0.0.1:43004",
-                  startedAt: Date.now(),
-                }, ${JSON.stringify(tempRoot)});
+                try {
+                  publishHostMetadata({
+                    localUrl: "http://127.0.0.1:43003",
+                    hostToken: "synthetic-token-process-B",
+                    ingestUrl: "http://127.0.0.1:43003/api/host/ingest",
+                    t3IngestUrl: "http://127.0.0.1:43003/api/host/ingest/t3",
+                    shareUrl: "http://127.0.0.1:43004",
+                    startedAt: Date.now(),
+                  }, ${JSON.stringify(tempRoot)}, {
+                    onLockContended: () => {
+                      if (!existsSync(${JSON.stringify(contendedMarkerPath)})) {
+                        writeFileSync(${JSON.stringify(contendedMarkerPath)}, "contended\\n");
+                      }
+                    },
+                  });
+                } catch (err) {
+                  writeFileSync(${JSON.stringify(errorMarkerPath)}, String(err));
+                  throw err;
+                }
               `;
               childB = realSpawn(process.execPath, ["-e", script], {
                 cwd: repoRoot,
@@ -4385,8 +4634,17 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
               childB.stderr?.on("data", (d: Buffer) => {
                 childBStderr += d.toString("utf8");
               });
-              // Give process B time to start and attempt publication while A still holds the lock.
-              Atomics.wait(sleepBuf, 0, 0, 250);
+              // Synchronize deterministically on process B observing A's held lock before A unlinks.
+              const waitDeadline = Date.now() + 5000;
+              while (
+                !existsSync(contendedMarkerPath) &&
+                !existsSync(errorMarkerPath) &&
+                Date.now() < waitDeadline
+              ) {
+                Atomics.wait(sleepBuf, 0, 0, 10);
+              }
+              bObservedHeldLock = existsSync(contendedMarkerPath);
+              bErroredDuringHook = existsSync(errorMarkerPath);
               // Because A holds the lock, B must NOT have overwritten host.json before A's unlink!
               hostJsonTokenDuringHook = (
                 JSON.parse(readFileSync(cleanupA.hostMetaPath, "utf8")) as { hostToken: string }
@@ -4398,6 +4656,8 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         cleanupA();
 
         expect(childB).toBeDefined();
+        expect(bErroredDuringHook).toBe(false);
+        expect(bObservedHeldLock).toBe(true);
         expect(hostJsonTokenDuringHook).toBe("synthetic-token-process-A");
 
         const exitCodeB = await new Promise<number | null>((resolveExit, rejectExit) => {
@@ -4452,6 +4712,234 @@ describe("Astra re-review regression tests (launcher races, EPERM, TUI stop, CF 
         expect(existsSync(cleanupC.hostMetaPath)).toBe(false);
         expect(existsSync(staleLockPath)).toBe(false);
       } finally {
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  posixTest(
+    "publishHostMetadata never reclaims a live holder's lock by age alone when paused past staleLockMs, and reclaims ownerless/malformed locks by age",
+    async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), "peekfeed-hostmeta-live-stale-"));
+      const repoRoot = resolve(import.meta.dir, "..");
+      const hostMetaModulePath = resolve(repoRoot, "src", "server", "host-meta.ts");
+      const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+      const lockPath = join(tempRoot, ".peekfeed", "host.json.lock");
+      const staleThresholdMs = 40;
+      const pastStaleMarkerPath = join(tempRoot, "b-contended-past-stale");
+      const errorMarkerPath = join(tempRoot, "b-error");
+      let liveSleeper: ReturnType<typeof realSpawn> | undefined;
+
+      try {
+        let childB: ReturnType<typeof realSpawn> | undefined;
+        let childBStderr = "";
+        let bContendedPastStale = false;
+        let bErrored = false;
+        let lockInoUnchangedPastStale = false;
+        let hostTokenStillAPastStale = "";
+
+        // Part 1: Live holder A pauses during cleanup well beyond staleLockMs (40ms).
+        // Publisher B with the same staleLockMs=40 MUST NOT reclaim A's live lock by age,
+        // so A cannot resume after B publishes and unlink B's host.json.
+        const cleanupA = publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:43101",
+            hostToken: "synthetic-token-live-A",
+            ingestUrl: "http://127.0.0.1:43101/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:43101/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:43102",
+            startedAt: Date.now(),
+          },
+          tempRoot,
+          {
+            staleLockMs: staleThresholdMs,
+            onBeforeCleanupUnlink: () => {
+              const lockStatBefore = lstatSync(lockPath);
+              const pastStaleTargetMs = lockStatBefore.mtimeMs + staleThresholdMs * 3;
+              const script = `
+                import { existsSync, writeFileSync } from "node:fs";
+                import { publishHostMetadata } from ${JSON.stringify(hostMetaModulePath)};
+                try {
+                  publishHostMetadata({
+                    localUrl: "http://127.0.0.1:43103",
+                    hostToken: "synthetic-token-live-B",
+                    ingestUrl: "http://127.0.0.1:43103/api/host/ingest",
+                    t3IngestUrl: "http://127.0.0.1:43103/api/host/ingest/t3",
+                    shareUrl: "http://127.0.0.1:43104",
+                    startedAt: Date.now(),
+                  }, ${JSON.stringify(tempRoot)}, {
+                    staleLockMs: ${staleThresholdMs},
+                    lockTimeoutMs: 5000,
+                    onLockContended: () => {
+                      if (Date.now() >= ${Math.ceil(pastStaleTargetMs)} && !existsSync(${JSON.stringify(pastStaleMarkerPath)})) {
+                        writeFileSync(${JSON.stringify(pastStaleMarkerPath)}, "contended-past-stale\\n");
+                      }
+                    },
+                  });
+                } catch (err) {
+                  writeFileSync(${JSON.stringify(errorMarkerPath)}, String(err));
+                  throw err;
+                }
+              `;
+              childB = realSpawn(process.execPath, ["-e", script], {
+                cwd: repoRoot,
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              childB.stderr?.on("data", (d: Buffer) => {
+                childBStderr += d.toString("utf8");
+              });
+
+              const waitDeadline = Date.now() + 5000;
+              while (
+                !existsSync(pastStaleMarkerPath) &&
+                !existsSync(errorMarkerPath) &&
+                Date.now() < waitDeadline
+              ) {
+                Atomics.wait(sleepBuf, 0, 0, 10);
+              }
+              bContendedPastStale = existsSync(pastStaleMarkerPath);
+              bErrored = existsSync(errorMarkerPath);
+              lockInoUnchangedPastStale =
+                existsSync(lockPath) && lstatSync(lockPath).ino === lockStatBefore.ino;
+              hostTokenStillAPastStale = (
+                JSON.parse(readFileSync(cleanupA.hostMetaPath, "utf8")) as { hostToken: string }
+              ).hostToken;
+            },
+          },
+        );
+
+        cleanupA();
+
+        expect(childB).toBeDefined();
+        expect(bErrored).toBe(false);
+        expect(bContendedPastStale).toBe(true);
+        expect(lockInoUnchangedPastStale).toBe(true);
+        expect(hostTokenStillAPastStale).toBe("synthetic-token-live-A");
+
+        const exitCodeB = await new Promise<number | null>((resolveExit, rejectExit) => {
+          if (childB!.exitCode !== null || childB!.signalCode !== null) {
+            resolveExit(childB!.exitCode);
+            return;
+          }
+          const timer = setTimeout(() => {
+            rejectExit(new Error(`Process B did not finish publishing. stderr=${childBStderr}`));
+          }, 5000);
+          childB!.once("exit", (code) => {
+            clearTimeout(timer);
+            resolveExit(code);
+          });
+        });
+
+        expect(exitCodeB).toBe(0);
+        expect(existsSync(cleanupA.hostMetaPath)).toBe(true);
+        expect(
+          (JSON.parse(readFileSync(cleanupA.hostMetaPath, "utf8")) as { hostToken: string }).hostToken,
+        ).toBe("synthetic-token-live-B");
+
+        // Part 2: Backdated lock owned by a distinct live child PID is NEVER reclaimed by age,
+        // and IS reclaimed immediately once that PID exits.
+        liveSleeper = realSpawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+          stdio: "ignore",
+        });
+        expect(liveSleeper.pid).toBeDefined();
+        const oldEpochSec = Math.floor((Date.now() - 60_000) / 1000);
+        writeFileSync(
+          lockPath,
+          `${JSON.stringify({ pid: liveSleeper.pid, token: "live-sleeper", createdAt: Date.now() - 60_000 })}\n`,
+          { mode: 0o600 },
+        );
+        utimesSync(lockPath, oldEpochSec, oldEpochSec);
+        const sleeperLockIno = lstatSync(lockPath).ino;
+
+        expect(() =>
+          publishHostMetadata(
+            {
+              localUrl: "http://127.0.0.1:43105",
+              hostToken: "synthetic-token-timeout",
+              ingestUrl: "http://127.0.0.1:43105/api/host/ingest",
+              t3IngestUrl: "http://127.0.0.1:43105/api/host/ingest/t3",
+              shareUrl: "http://127.0.0.1:43106",
+              startedAt: Date.now(),
+            },
+            tempRoot,
+            { staleLockMs: 20, lockTimeoutMs: 120 },
+          ),
+        ).toThrow(/Timed out waiting for host metadata lock/);
+        expect(lstatSync(lockPath).ino).toBe(sleeperLockIno);
+
+        liveSleeper.kill("SIGKILL");
+        await new Promise<void>((resolveExit) => {
+          if (liveSleeper!.exitCode !== null || liveSleeper!.signalCode !== null) {
+            resolveExit();
+            return;
+          }
+          liveSleeper!.once("exit", () => resolveExit());
+        });
+        liveSleeper = undefined;
+
+        const cleanupAfterExit = publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:43107",
+            hostToken: "synthetic-token-after-exit",
+            ingestUrl: "http://127.0.0.1:43107/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:43107/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:43108",
+            startedAt: Date.now(),
+          },
+          tempRoot,
+          { staleLockMs: 60_000, lockTimeoutMs: 2000 },
+        );
+        expect(
+          (JSON.parse(readFileSync(cleanupAfterExit.hostMetaPath, "utf8")) as { hostToken: string })
+            .hostToken,
+        ).toBe("synthetic-token-after-exit");
+        cleanupAfterExit();
+
+        // Part 3: Ownerless (missing valid PID) and malformed locks ARE still reclaimed by age.
+        writeFileSync(
+          lockPath,
+          `${JSON.stringify({ token: "ownerless", createdAt: Date.now() - 60_000 })}\n`,
+          { mode: 0o600 },
+        );
+        utimesSync(lockPath, oldEpochSec, oldEpochSec);
+        const cleanupOwnerless = publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:43109",
+            hostToken: "synthetic-token-ownerless",
+            ingestUrl: "http://127.0.0.1:43109/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:43109/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:43110",
+            startedAt: Date.now(),
+          },
+          tempRoot,
+          { staleLockMs: 20, lockTimeoutMs: 2000 },
+        );
+        cleanupOwnerless();
+
+        writeFileSync(lockPath, "{truncated-malformed-lock", { mode: 0o600 });
+        utimesSync(lockPath, oldEpochSec, oldEpochSec);
+        const cleanupMalformed = publishHostMetadata(
+          {
+            localUrl: "http://127.0.0.1:43111",
+            hostToken: "synthetic-token-malformed",
+            ingestUrl: "http://127.0.0.1:43111/api/host/ingest",
+            t3IngestUrl: "http://127.0.0.1:43111/api/host/ingest/t3",
+            shareUrl: "http://127.0.0.1:43112",
+            startedAt: Date.now(),
+          },
+          tempRoot,
+          { staleLockMs: 20, lockTimeoutMs: 2000 },
+        );
+        cleanupMalformed();
+        expect(existsSync(lockPath)).toBe(false);
+      } finally {
+        if (liveSleeper && liveSleeper.exitCode === null && liveSleeper.signalCode === null) {
+          try {
+            liveSleeper.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
         rmSync(tempRoot, { recursive: true, force: true });
       }
     },

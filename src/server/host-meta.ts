@@ -31,8 +31,14 @@ function sleepSync(ms: number): void {
   Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, ms));
 }
 
+const MAX_OWNER_PID = 0x7fffffff;
+
+function isValidOwnerPid(pid: unknown): pid is number {
+  return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && pid <= MAX_OWNER_PID;
+}
+
 function isPidDefinitelyDead(pid: unknown): boolean {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+  if (!isValidOwnerPid(pid)) {
     return false;
   }
   if (pid === process.pid) {
@@ -80,29 +86,40 @@ function inspectLockFile(lockPath: string, staleLockMs: number): LockInspection 
     throw err;
   }
 
-  let parsed: { pid?: unknown; token?: unknown; createdAt?: unknown } | null = null;
+  let parsed: unknown = null;
   if (raw.trim().length > 0) {
     try {
-      parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown; createdAt?: unknown } | null;
+      parsed = JSON.parse(raw);
     } catch {
       parsed = null;
     }
   }
+  const lockRecord =
+    parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as { pid?: unknown; token?: unknown; createdAt?: unknown })
+      : null;
 
   const now = Date.now();
-  const staleByPid = isPidDefinitelyDead(parsed?.pid);
+  const hasValidOwnerPid = lockRecord !== null && isValidOwnerPid(lockRecord.pid);
+  const staleByPid = hasValidOwnerPid && isPidDefinitelyDead(lockRecord.pid);
   const staleByMtime = now - stat.mtimeMs >= staleLockMs;
   const staleByCreatedAt =
-    typeof parsed?.createdAt === "number" &&
-    Number.isFinite(parsed.createdAt) &&
-    now - parsed.createdAt >= staleLockMs;
+    lockRecord !== null &&
+    typeof lockRecord.createdAt === "number" &&
+    Number.isFinite(lockRecord.createdAt) &&
+    now - lockRecord.createdAt >= staleLockMs;
+
+  // Age-based recovery applies ONLY to ownerless or malformed locks (missing/invalid PID or
+  // unparseable/empty lockfile). When a valid owner PID is recorded, require confirmation that
+  // the PID has exited (ESRCH) before reclaiming so a paused live holder cannot lose its lock.
+  const stale = hasValidOwnerPid ? staleByPid : staleByMtime || staleByCreatedAt;
 
   return {
     exists: true,
     dev: stat.dev,
     ino: stat.ino,
-    token: typeof parsed?.token === "string" ? parsed.token : undefined,
-    stale: staleByPid || staleByMtime || staleByCreatedAt,
+    token: typeof lockRecord?.token === "string" ? lockRecord.token : undefined,
+    stale,
   };
 }
 
@@ -214,7 +231,7 @@ function tryReclaimStaleLock(
 function withHostMetadataLock<T>(
   directory: string,
   fn: () => T,
-  options?: { lockTimeoutMs?: number; staleLockMs?: number },
+  options?: { lockTimeoutMs?: number; staleLockMs?: number; onLockContended?: () => void },
 ): T {
   const lockPath = resolve(directory, HOST_META_LOCK_NAME);
   const reclaimLockPath = resolve(directory, HOST_META_RECLAIM_LOCK_NAME);
@@ -263,6 +280,8 @@ function withHostMetadataLock<T>(
         if (tryReclaimStaleLock(lockPath, reclaimLockPath, info, staleLockMs)) {
           continue;
         }
+      } else {
+        options?.onLockContended?.();
       }
       if (Date.now() >= deadline) {
         throw new Error(`Timed out waiting for host metadata lock: ${lockPath}`);
@@ -296,6 +315,8 @@ export interface PublishHostMetadataOptions {
   staleLockMs?: number;
   /** Optional test hook invoked after cleanup verifies token ownership and right before unlink. */
   onBeforeCleanupUnlink?: () => void;
+  /** Optional test hook invoked when acquiring `.peekfeed/host.json.lock` observes an active held lock. */
+  onLockContended?: () => void;
 }
 
 /**

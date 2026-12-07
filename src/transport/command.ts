@@ -8,7 +8,7 @@ import type {
 } from "./types.ts";
 
 const GENERIC_HTTPS_URL_RE =
-  /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"'`<>\{\}|?\x00-\x1f\x7f]*)?(?:\?[^\s"'`<>\{\}|\x00-\x1f\x7f]+)?/i;
+  /https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?(?:\/[^\s"'`<>\{\}|?#\x00-\x1f\x7f]*)?(?:\?[^\s"'`<>\{\}|#\x00-\x1f\x7f]*)?(?:#[^\s"'`<>\{\}|\x00-\x1f\x7f]*)?/i;
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_LOG_CHARS = 4000;
 const MAX_URL_CANDIDATE_CHARS = 4096;
@@ -187,6 +187,22 @@ function signalGroup(
   }
 }
 
+/**
+ * Non-destructive existence probe (`kill(-pid, 0)`) used when leader ownership is lost.
+ * Returns `true` ONLY when the kernel reports `ESRCH` (no process group with PGID `pid` exists).
+ * Returns `false` when the group still exists or when `EPERM`/other errors leave ownership uncertain.
+ */
+function isGroupProbeGone(
+  pid: number,
+  killFn: (pid: number, signal: NodeJS.Signals | 0) => void = process.kill,
+): boolean {
+  try {
+    return !signalGroup(pid, 0, killFn);
+  } catch {
+    return false;
+  }
+}
+
 async function waitForGroupGone(
   pid: number,
   timeoutMs: number,
@@ -338,15 +354,20 @@ export async function terminate(
       // Spawned detached: pid is the owned pgid ONLY while the group leader has not exited.
       // If the group was already verified gone at leader exit, teardown is complete with no signal.
       // Otherwise, if the leader already exited (before or during teardown) without confirming
-      // group absence, fail closed WITHOUT sending SIGTERM/SIGKILL to `-pid` because descendants
-      // may have exited and the OS may have reassigned the PGID to an unrelated process group.
+      // group absence, perform only a non-destructive signal-0 existence probe: treat ESRCH as
+      // confirmed teardown, and fail closed WITHOUT sending SIGTERM/SIGKILL to `-pid` if the
+      // group still exists or ownership is uncertain (e.g. EPERM / potentially reassigned PGID).
       if (groupKnownGone()) {
         // Group already observed absent at leader exit; nothing to signal.
         teardownConfirmed = true;
       } else if (leaderGoneAtStart) {
-        throw new Error(
-          "Failed to confirm tunnel process group termination: group leader already exited on POSIX, refusing to signal potentially reassigned PGID",
-        );
+        if (isGroupProbeGone(pid, processKill)) {
+          teardownConfirmed = true;
+        } else {
+          throw new Error(
+            "Failed to confirm tunnel process group termination: group leader already exited on POSIX, refusing to signal potentially reassigned PGID",
+          );
+        }
       } else if (opts.supervisorHold) {
         // Supervised POSIX process group: supervisor traps SIGTERM so it keeps PGID pinned
         // throughout the graceful SIGTERM window and through the final atomic SIGKILL.
@@ -355,9 +376,13 @@ export async function terminate(
         if (groupKnownGone()) {
           teardownConfirmed = true;
         } else if (isLeaderGone()) {
-          throw new Error(
-            "Failed to confirm tunnel process group termination: group leader exited during teardown on POSIX, refusing to send SIGKILL to potentially reassigned PGID",
-          );
+          if (isGroupProbeGone(pid, processKill)) {
+            teardownConfirmed = true;
+          } else {
+            throw new Error(
+              "Failed to confirm tunnel process group termination: group leader exited during teardown on POSIX, refusing to send SIGKILL to potentially reassigned PGID",
+            );
+          }
         } else {
           signalGroup(pid, "SIGKILL", processKill);
           const goneAfterKill = await waitForGroupGone(
@@ -382,9 +407,13 @@ export async function terminate(
         if (goneAfterTerm || groupKnownGone()) {
           teardownConfirmed = true;
         } else if (isLeaderGone()) {
-          throw new Error(
-            "Failed to confirm tunnel process group termination: group leader exited during teardown on POSIX, refusing to send SIGKILL to potentially reassigned PGID",
-          );
+          if (isGroupProbeGone(pid, processKill)) {
+            teardownConfirmed = true;
+          } else {
+            throw new Error(
+              "Failed to confirm tunnel process group termination: group leader exited during teardown on POSIX, refusing to send SIGKILL to potentially reassigned PGID",
+            );
+          }
         } else {
           signalGroup(pid, "SIGKILL", processKill);
           const goneAfterKill = await waitForGroupGone(
