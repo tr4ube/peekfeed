@@ -63,6 +63,7 @@ export const MAX_TEXT_CONTINUATION_PAGES = 32;
 export const MAX_HYDRATION_REVISION_RETRIES = 3;
 export const MAX_HYDRATION_TOTAL_BYTES = 2 * 1024 * 1024;
 export const HYDRATION_TRUNCATION_MARKER = "[omitted: exceeded 2 MiB hydration limit]";
+export const TRUNCATED_TEXT_OMISSION_MARKER = "[omitted: truncated text unavailable]";
 export const MAX_ACTIVE_HYDRATIONS = 64;
 const MAX_DIFF_HEADER_LENGTH = 4096;
 const MAX_DIFF_GIT_SPLIT_CANDIDATES = 16;
@@ -1096,6 +1097,8 @@ export interface T3HydrationProgress {
   nextTextOffset: number;
   byteLength: number;
   updatedAt?: string;
+  filePath?: string;
+  title?: string;
 }
 
 export interface T3PreShareSuppression {
@@ -1261,6 +1264,8 @@ function selectMatchingContinuationChunk(
   originalEnclosingThreadId: string | undefined,
   continuationEnclosingThreadId: string | undefined,
   expectedUpdatedAt: string | undefined = nonEmptyString(original.updatedAt),
+  expectedFilePath: string | undefined = nonEmptyString(original.filePath),
+  expectedTitle: string | undefined = nonEmptyString(original.title),
 ): ContinuationChunkMatch {
   const sameId = candidates.filter((it) => it.itemId === original.itemId);
   if (sameId.length === 0) return { status: "missing" };
@@ -1293,13 +1298,11 @@ function selectMatchingContinuationChunk(
       continue;
     }
     if (original.type === "file_change") {
-      const origFilePath = nonEmptyString(original.filePath);
       const candFilePath = nonEmptyString(candidate.filePath);
-      const origTitle = nonEmptyString(original.title);
       const candTitle = nonEmptyString(candidate.title);
       if (
-        (origFilePath !== undefined && candFilePath !== undefined && origFilePath !== candFilePath) ||
-        (origTitle !== undefined && candTitle !== undefined && origTitle !== candTitle)
+        (expectedFilePath !== undefined && candFilePath !== undefined && expectedFilePath !== candFilePath) ||
+        (expectedTitle !== undefined && candTitle !== undefined && expectedTitle !== candTitle)
       ) {
         sawRevisionConflict = true;
         continue;
@@ -3129,6 +3132,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
     nextTextOffset: number,
     byteLength: number,
     updatedAt?: string,
+    filePath?: string,
+    title?: string,
   ): void {
     if (nextTextOffset <= baseOffset) {
       hydrations.delete(itemId);
@@ -3150,6 +3155,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
       nextTextOffset,
       byteLength,
       ...(updatedAt !== undefined ? { updatedAt } : {}),
+      ...(filePath !== undefined ? { filePath } : {}),
+      ...(title !== undefined ? { title } : {}),
     });
   }
 
@@ -3168,6 +3175,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
     baseItem: T3ThreadItem;
     baseFingerprint: string;
     skipDelta?: boolean;
+    unverifiedReread?: boolean;
+    terminallyTruncated?: boolean;
   }> {
     let currentItem = item;
     let currentEnclosingThreadId = pageThreadId;
@@ -3179,6 +3188,27 @@ export class T3ThreadAdapter implements PublisherAdapter {
         hydrations.delete(trackingKey);
         hydratedFingerprints.delete(trackingKey);
         cappedHydrationFingerprints.delete(trackingKey);
+        if (isTextOnlyItemType(currentItem.type) && currentItem.textTruncated === true) {
+          if (isRunningItem(currentItem)) {
+            return {
+              item: currentItem,
+              baseItem: currentItem,
+              baseFingerprint: currentBaseFingerprint,
+              skipDelta: true,
+            };
+          }
+          return {
+            item: {
+              ...currentItem,
+              text: TRUNCATED_TEXT_OMISSION_MARKER,
+              textTruncated: true,
+              nextTextOffset: null,
+            },
+            baseItem: currentItem,
+            baseFingerprint: currentBaseFingerprint,
+            terminallyTruncated: true,
+          };
+        }
         return {
           item: currentItem,
           baseItem: currentItem,
@@ -3194,6 +3224,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
       let offset: number;
       let byteLength: number;
       let expectedUpdatedAt = nonEmptyString(currentItem.updatedAt);
+      let expectedFilePath =
+        currentItem.type === "file_change" ? nonEmptyString(currentItem.filePath) : undefined;
+      let expectedTitle =
+        currentItem.type === "file_change" ? nonEmptyString(currentItem.title) : undefined;
 
       if (
         existing &&
@@ -3206,12 +3240,29 @@ export class T3ThreadAdapter implements PublisherAdapter {
         if (expectedUpdatedAt === undefined) {
           expectedUpdatedAt = existing.updatedAt;
         }
+        if (currentItem.type === "file_change") {
+          if (expectedFilePath === undefined) {
+            expectedFilePath = existing.filePath;
+          }
+          if (expectedTitle === undefined) {
+            expectedTitle = existing.title;
+          }
+        }
       } else {
         hydrations.delete(trackingKey);
         fullText = baseText;
         offset = baseOffset;
         byteLength = Buffer.byteLength(baseText, "utf8");
       }
+
+      const withAdoptedMetadata = (base: T3ThreadItem): T3ThreadItem =>
+        base.type === "file_change"
+          ? {
+              ...base,
+              ...(expectedFilePath !== undefined ? { filePath: expectedFilePath } : {}),
+              ...(expectedTitle !== undefined ? { title: expectedTitle } : {}),
+            }
+          : base;
 
       const finishCapped = () => {
         // Fail closed on over-cap items: never slice raw text at the 2 MiB boundary before
@@ -3223,7 +3274,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
         cappedHydrationFingerprints.set(trackingKey, currentBaseFingerprint);
         return {
           item: {
-            ...currentItem,
+            ...withAdoptedMetadata(currentItem),
             text: HYDRATION_TRUNCATION_MARKER,
             textTruncated: true,
             nextTextOffset: null,
@@ -3264,6 +3315,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
           currentEnclosingThreadId,
           contThreadId,
           expectedUpdatedAt,
+          expectedFilePath,
+          expectedTitle,
         );
         if (match.status === "revision_mismatch") {
           revisionMismatch = true;
@@ -3280,11 +3333,19 @@ export class T3ThreadAdapter implements PublisherAdapter {
             offset,
             byteLength,
             expectedUpdatedAt,
+            expectedFilePath,
+            expectedTitle,
           );
           return {
-            item: { ...currentItem, text: fullText, textTruncated: true, nextTextOffset: offset },
+            item: {
+              ...withAdoptedMetadata(currentItem),
+              text: fullText,
+              textTruncated: true,
+              nextTextOffset: offset,
+            },
             baseItem: currentItem,
             baseFingerprint: currentBaseFingerprint,
+            skipDelta: true,
           };
         }
 
@@ -3309,12 +3370,29 @@ export class T3ThreadAdapter implements PublisherAdapter {
               offset,
               byteLength,
               expectedUpdatedAt,
+              expectedFilePath,
+              expectedTitle,
             );
             return {
-              item: { ...currentItem, text: fullText, textTruncated: true, nextTextOffset: offset },
+              item: {
+                ...withAdoptedMetadata(currentItem),
+                text: fullText,
+                textTruncated: true,
+                nextTextOffset: offset,
+              },
               baseItem: currentItem,
               baseFingerprint: currentBaseFingerprint,
+              skipDelta: true,
             };
+          }
+        }
+
+        if (currentItem.type === "file_change") {
+          if (expectedFilePath === undefined) {
+            expectedFilePath = nonEmptyString(chunkItem.filePath);
+          }
+          if (expectedTitle === undefined) {
+            expectedTitle = nonEmptyString(chunkItem.title);
           }
         }
 
@@ -3335,7 +3413,12 @@ export class T3ThreadAdapter implements PublisherAdapter {
           hydratedFingerprints.delete(trackingKey);
           hydratedFingerprints.set(trackingKey, currentBaseFingerprint);
           return {
-            item: { ...currentItem, text: fullText, textTruncated: false, nextTextOffset: null },
+            item: {
+              ...withAdoptedMetadata(currentItem),
+              text: fullText,
+              textTruncated: false,
+              nextTextOffset: null,
+            },
             baseItem: currentItem,
             baseFingerprint: currentBaseFingerprint,
           };
@@ -3353,11 +3436,21 @@ export class T3ThreadAdapter implements PublisherAdapter {
           offset,
           byteLength,
           expectedUpdatedAt,
+          expectedFilePath,
+          expectedTitle,
         );
+        // Never emit raw partial text while hydration is incomplete: an env literal or secret
+        // spanning the page-budget boundary would miss exact-value masking and leak its prefix.
         return {
-          item: { ...currentItem, text: fullText, textTruncated: true, nextTextOffset: offset },
+          item: {
+            ...withAdoptedMetadata(currentItem),
+            text: fullText,
+            textTruncated: true,
+            nextTextOffset: offset,
+          },
           baseItem: currentItem,
           baseFingerprint: currentBaseFingerprint,
+          skipDelta: true,
         };
       }
 
@@ -3372,6 +3465,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           baseItem: currentItem,
           baseFingerprint: currentBaseFingerprint,
           skipDelta: true,
+          unverifiedReread: true,
         };
       }
       revisionRetries += 1;
@@ -3403,6 +3497,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
           baseItem: currentItem,
           baseFingerprint: currentBaseFingerprint,
           skipDelta: true,
+          unverifiedReread: true,
         };
       }
       currentItem = freshBase;
@@ -3657,10 +3752,13 @@ export class T3ThreadAdapter implements PublisherAdapter {
           const deferUnverifiedPreShareRunning =
             !isSuppressedPreShare &&
             (evictedEntry?.preShare === true || retainedPreShareDigests.has(key));
+          const withholdTruncatedRunning =
+            isTextOnlyItemType(item.type) && item.textTruncated === true;
           validRawItems.push(item);
-          if (deferUnverifiedPreShareRunning) {
+          if (deferUnverifiedPreShareRunning || withholdTruncatedRunning) {
             skipDeltaIndices.add(outIdx);
-          } else {
+          }
+          if (!deferUnverifiedPreShareRunning) {
             evictedItems.delete(key);
             recordAcceptedItemRevision(key, item, runningTimestamps, completedItems, {
               requireNextTextOffset: true,
@@ -3727,7 +3825,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             const existingCompleted = completedItems.get(key);
             if (
               effectiveBaseItem !== item &&
-              !hydrated.skipDelta &&
+              !hydrated.unverifiedReread &&
               isStaleItemRevision(
                 hydrated.item,
                 runningTimestamps.get(key),
@@ -3741,7 +3839,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             const retainedAfterHydration = retainedPreShareDigests.get(key);
             if (
               retainedAfterHydration !== undefined &&
-              !hydrated.skipDelta &&
+              !hydrated.unverifiedReread &&
               !hydratedMutable &&
               matchesTrackedDigestContent(retainedAfterHydration, hydrated.item, eff.value, pageThreadId)
             ) {
@@ -3752,7 +3850,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             const evictedEntry = evictedItems.get(key);
             if (
               evictedEntry !== undefined &&
-              !hydrated.skipDelta &&
+              !hydrated.unverifiedReread &&
               isEvictedSettledReplay(hydrated.item, key, {
                 evictedItems,
                 prunedThroughPosition,
@@ -3770,7 +3868,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
               hydratedIncomingTs !== undefined &&
               compareItemTimestamps(hydratedIncomingTs, existingCompleted.timestamp) > 0;
             const indeterminateVsCompleted =
-              !hydrated.skipDelta &&
+              !hydrated.unverifiedReread &&
               existingCompleted !== undefined &&
               !hydratedTsNewer &&
               hydratedMutable
@@ -3787,8 +3885,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
             }
             const deferUnverifiedPartial =
               indeterminateVsCompleted === "indeterminate" ||
-              (!hydrated.skipDelta &&
-                hydratedMutable &&
+              (hydratedMutable &&
                 (evictedEntry?.preShare === true ||
                   retainedAfterHydration !== undefined ||
                   existingCompleted?.preShare === true));
@@ -3814,7 +3911,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
             const hydrationFullyCompleted =
               hydratedFingerprints.get(key) === effectiveBaseFingerprint;
             const hydrationCapped =
-              cappedHydrationFingerprints.get(key) === effectiveBaseFingerprint;
+              cappedHydrationFingerprints.get(key) === effectiveBaseFingerprint ||
+              hydrated.terminallyTruncated === true;
             if (hydrated.skipDelta || deferUnverifiedPartial) {
               skipDeltaIndices.add(outIdx);
               if (isSuppressedPreShare) {
@@ -3940,14 +4038,19 @@ export class T3ThreadAdapter implements PublisherAdapter {
             retainFromActiveIfPreShare(key, existingPreShare);
             retainFromEvictedIfPreShare(key);
           }
+          const terminallyTruncated = isTextOnlyItemType(item.type) && item.textTruncated === true;
+          const emittedItem = terminallyTruncated
+            ? { ...item, text: TRUNCATED_TEXT_OMISSION_MARKER, nextTextOffset: null }
+            : item;
           validRawItems.push(item);
           evictedItems.delete(key);
-          recordAcceptedItemRevision(key, item, runningTimestamps, completedItems, {
+          recordAcceptedItemRevision(key, emittedItem, runningTimestamps, completedItems, {
             requireNextTextOffset: true,
             preShare: completedPreShare,
             unchangedRevision: unchangedActivePreShare,
+            capped: terminallyTruncated,
           });
-          items.push(item);
+          items.push(emittedItem);
         }
       }
       applyPageMutableItems(

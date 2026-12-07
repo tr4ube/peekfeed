@@ -21,6 +21,7 @@ import {
   writeSync,
   type BigIntStats,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
 import { findSessionByBindNonce } from "../src/adapters/bind.ts";
@@ -52,6 +53,7 @@ import {
   T3IngestState,
   T3ReplayCapacityError,
   T3ThreadAdapter,
+  TRUNCATED_TEXT_OMISSION_MARKER,
   type T3ThreadFetcher,
   type T3ThreadItem,
 } from "../src/adapters/t3-thread.ts";
@@ -187,21 +189,13 @@ describe("T3 thread adapter hardening", () => {
     const [session] = await adapter.discoverSessions();
     const events = await adapter.readHistory(session!);
 
-    expect(events).toHaveLength(3);
+    // Incomplete hydrations (msg-target missing chunk, msg-null-chunk non-string text) are withheld
+    // rather than emitting unverified raw truncated prefixes; only completed msg-second is emitted.
+    expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
-      id: "msg-target",
-      kind: "message",
-      text: "prefix-only",
-    });
-    expect(events[1]).toMatchObject({
       id: "msg-second",
       kind: "message",
       text: "hello world",
-    });
-    expect(events[2]).toMatchObject({
-      id: "msg-null-chunk",
-      kind: "message",
-      text: "keep-prefix",
     });
   });
 
@@ -419,10 +413,9 @@ describe("T3 thread adapter hardening", () => {
     });
     const [session] = await adapter.discoverSessions();
 
-    // Poll 1 (readHistory): continuation omitted msg-trunc, so it emits prefix only and pins cursor at 0.
+    // Poll 1 (readHistory): continuation omitted msg-trunc, so it withholds raw partial text and pins cursor at 0.
     const history = await adapter.readHistory(session!);
     expect(history).toMatchObject([
-      { id: "msg-trunc", kind: "message", text: "initial prefix" },
       { id: "msg-after", kind: "message", text: "Subsequent message" },
     ]);
 
@@ -517,10 +510,7 @@ describe("T3 thread adapter hardening", () => {
     });
     const [capSession] = await capAdapter.discoverSessions();
     const capHistory = await capAdapter.readHistory(capSession!);
-    expect(capHistory[0]).toMatchObject({
-      id: "msg-huge",
-      text: "start" + "x".repeat(MAX_TEXT_CONTINUATION_PAGES),
-    });
+    expect(capHistory).toEqual([]);
     const capLive: RawAgentEvent[] = [];
     const stopCap = await capAdapter.watch(capSession!, (ev) => capLive.push(ev));
     try {
@@ -1734,14 +1724,9 @@ describe("T3 thread adapter hardening", () => {
     });
     const [session] = await adapter.discoverSessions();
 
-    // Poll 1: fetches pages 1..32, emits partial progress, and keeps cursor pinned at 0.
+    // Poll 1: fetches pages 1..32, keeps incomplete progress private (withholds emission), and keeps cursor pinned at 0.
     const history = await adapter.readHistory(session!);
-    expect(history).toHaveLength(1);
-    expect(history[0]).toMatchObject({
-      id: "msg-33-pages",
-      kind: "message",
-      text: baseText + chunks.slice(0, MAX_TEXT_CONTINUATION_PAGES).join(""),
-    });
+    expect(history).toEqual([]);
     expect(requestedOffsets).toEqual(offsets.slice(0, MAX_TEXT_CONTINUATION_PAGES));
 
     // Poll 2 (watch): resumes directly at page 33's offset, completes full text, emits it, and advances cursor to 1.
@@ -2614,14 +2599,10 @@ describe("T3 thread adapter hardening", () => {
       await until(() => pinnedLivePolls >= 4);
       await new Promise((resolve) => setTimeout(resolve, 35));
       expect(pinnedLiveErrors).toEqual([]);
-      // Exactly 32 chunks on poll 1 + 1 chunk on poll 2 = 33 total; zero restarts on polls 3 and 4!
+      // Exactly 32 chunks on poll 1 (withheld) + 1 chunk on poll 2 = 33 total; zero restarts on polls 3 and 4!
       expect(pinnedLiveContOffsets).toEqual(offsets.slice(0, totalPages));
-      expect(pinnedLiveEvents).toHaveLength(2);
+      expect(pinnedLiveEvents).toHaveLength(1);
       expect(pinnedLiveEvents[0]).toMatchObject({
-        id: "msg-live-33",
-        text: baseText + chunks.slice(0, MAX_TEXT_CONTINUATION_PAGES).join(""),
-      });
-      expect(pinnedLiveEvents[1]).toMatchObject({
         id: "msg-live-33",
         text: baseText + chunks.join(""),
       });
@@ -2712,13 +2693,9 @@ describe("T3 thread adapter hardening", () => {
     });
     const [session] = await adapter.discoverSessions();
 
-    // Poll 1: caches 32 pages of source-alpha prefix.
+    // Poll 1: caches 32 pages of source-alpha prefix privately without emitting partial text.
     const history = await adapter.readHistory(session!);
-    expect(history).toHaveLength(1);
-    expect(history[0]).toMatchObject({
-      id: "12:source-alpha:msg-threadid-change",
-      text: baseText + alphaChunks.slice(0, MAX_TEXT_CONTINUATION_PAGES).join(""),
-    });
+    expect(history).toEqual([]);
 
     // Poll 2: item.threadId changed to "source-beta" -> must invalidate cache, restart at baseOffset=5,
     // and emit "BASE|[B-FULL]" without splicing any source-alpha prefix!
@@ -2836,13 +2813,9 @@ describe("T3 thread adapter hardening", () => {
     });
     const [session] = await adapter.discoverSessions();
 
-    // Poll 1: accepts [p1] (5 -> 9), rejects non-advancing [p2] (9 -> 9) WITHOUT appending [p2].
+    // Poll 1: accepts [p1] (5 -> 9), rejects non-advancing [p2] (9 -> 9) WITHOUT appending [p2] or emitting partial text.
     const history = await adapter.readHistory(session!);
-    expect(history).toHaveLength(1);
-    expect(history[0]).toMatchObject({
-      id: "msg-non-advancing",
-      text: "BASE|[p1]",
-    });
+    expect(history).toEqual([]);
 
     // Poll 2: retries at offset 9 and completes with [p2] appended exactly ONCE (no duplication!).
     const live: RawAgentEvent[] = [];
@@ -18562,6 +18535,621 @@ describe("Antigravity transcript adapter hardening", () => {
       expect(snapSerialized.includes(secret)).toBe(false);
       expect(snapSerialized.includes(secret.slice(0, 12))).toBe(false);
       expect(snapSerialized.includes(secret.slice(-12))).toBe(false);
+    }
+  });
+
+  test("Astra PR25 Final Finding 1: T3 withholds incomplete hydration across the 32-page budget so an env literal spanning page 32..33 never leaks prefix bytes, and fails closed on terminally truncated messages", async () => {
+    const completeSecret = "SYNTHETIC_ENV_PAGE32_COMPLETE_998877665544";
+    const overCapSecret = "SYNTHETIC_ENV_PAGE32_OVERCAP_112233445566";
+    const terminalSecret = "SYNTHETIC_ENV_TERMINAL_TRUNC_776655443322";
+    const envLiterals = [completeSecret, overCapSecret, terminalSecret];
+
+    const splitMid = (s: string) => [s.slice(0, Math.floor(s.length / 2)), s.slice(Math.floor(s.length / 2))] as const;
+    const [completeHalfA, completeHalfB] = splitMid(completeSecret);
+    const [overCapHalfA, overCapHalfB] = splitMid(overCapSecret);
+    const [terminalHalfA] = splitMid(terminalSecret);
+
+    const totalPages = MAX_TEXT_CONTINUATION_PAGES + 1; // 33 pages
+    const baseText = "START|";
+    const completeChunks = Array.from({ length: totalPages }, (_, idx) => {
+      if (idx === MAX_TEXT_CONTINUATION_PAGES - 1) return `[p32]${completeHalfA}`;
+      if (idx === MAX_TEXT_CONTINUATION_PAGES) return `${completeHalfB}[p33]`;
+      return `[p${idx + 1}]`;
+    });
+    const completeOffsets: number[] = [baseText.length];
+    for (const c of completeChunks) completeOffsets.push(completeOffsets.at(-1)! + c.length);
+
+    const overCapChunks = Array.from({ length: totalPages }, (_, idx) => {
+      if (idx === MAX_TEXT_CONTINUATION_PAGES - 1) return `[c32]${overCapHalfA}`;
+      if (idx === MAX_TEXT_CONTINUATION_PAGES) {
+        return `${overCapHalfB}${"Z".repeat(MAX_HYDRATION_TOTAL_BYTES)}`;
+      }
+      return `[c${idx + 1}]`;
+    });
+    const overCapOffsets: number[] = [baseText.length];
+    for (const c of overCapChunks) overCapOffsets.push(overCapOffsets.at(-1)! + c.length);
+
+    let polls = 0;
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-page32-env-straddle",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "msg-33-complete") {
+          const idx = completeOffsets.indexOf(req.textOffset ?? -1);
+          const isLast = idx === totalPages - 1;
+          return {
+            threadId: "synthetic-page32-env-straddle",
+            items: [
+              threadItem(1, {
+                itemId: "msg-33-complete",
+                type: "assistant_message",
+                status: "completed",
+                text: completeChunks[idx]!,
+                textTruncated: !isLast,
+                nextTextOffset: isLast ? null : completeOffsets[idx + 1]!,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "msg-33-overcap") {
+          const idx = overCapOffsets.indexOf(req.textOffset ?? -1);
+          const isLast = idx === totalPages - 1;
+          return {
+            threadId: "synthetic-page32-env-straddle",
+            items: [
+              threadItem(2, {
+                itemId: "msg-33-overcap",
+                type: "user_message",
+                status: "completed",
+                text: overCapChunks[idx]!,
+                textTruncated: !isLast,
+                nextTextOffset: isLast ? null : overCapOffsets[idx + 1]!,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+
+        polls += 1;
+        const after = req.afterPosition ?? -1;
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "msg-33-complete",
+            type: "assistant_message",
+            status: "completed",
+            text: baseText,
+            textTruncated: true,
+            nextTextOffset: completeOffsets[0]!,
+          }),
+          threadItem(2, {
+            itemId: "msg-33-overcap",
+            type: "user_message",
+            status: "completed",
+            text: baseText,
+            textTruncated: true,
+            nextTextOffset: overCapOffsets[0]!,
+          }),
+          // Terminally truncated message (no nextTextOffset) carrying a truncated env literal prefix:
+          threadItem(3, {
+            itemId: "msg-terminal-trunc",
+            type: "assistant_message",
+            status: "completed",
+            text: `Partial output before cut: ${terminalHalfA}`,
+            textTruncated: true,
+            nextTextOffset: null,
+          }),
+          // Running truncated message carrying a truncated env literal prefix on poll 1, completing on poll 2:
+          threadItem(4, {
+            itemId: "msg-running-trunc",
+            type: "assistant_message",
+            status: polls === 1 ? "running" : "completed",
+            text: polls === 1 ? `Streaming ${completeHalfA}` : `Streaming ${completeSecret}`,
+            textTruncated: polls === 1,
+            nextTextOffset: null,
+          }),
+        ].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-page32-env-straddle",
+          items: all,
+          hasMore: false,
+          nextPosition: all.at(-1)?.position ?? null,
+        };
+      },
+    });
+
+    const [session] = await adapter.discoverSessions();
+    const pipeline = new RedactionPipeline({ envLiterals });
+    const stream = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "synthetic-page32-env-straddle" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      envLiterals,
+      disclosure: {
+        level: "activity_plus_chat",
+        includeRawStdout: false,
+        includeRawFileContent: false,
+        includeSubagentLogs: false,
+        attachmentPolicy: "summary_only",
+        redactPii: true,
+      },
+    });
+
+    // Poll 1: pages 1..32 fetched for both 33-page items -> BOTH withheld; running truncated withheld;
+    // terminally truncated emits ONLY TRUNCATED_TEXT_OMISSION_MARKER (zero secret prefix bytes!).
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({
+      id: "msg-terminal-trunc",
+      kind: "message",
+      text: TRUNCATED_TEXT_OMISSION_MARKER,
+    });
+    const historySerialized = JSON.stringify(history);
+    for (const half of [completeHalfA, overCapHalfA, terminalHalfA]) {
+      expect(historySerialized.includes(half)).toBe(false);
+    }
+
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => polls >= 3 && live.length >= 3);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(live.map((e) => e.id).sort()).toEqual([
+        "msg-33-complete",
+        "msg-33-overcap",
+        "msg-running-trunc",
+      ]);
+
+      const allEmitted = [...history, ...live];
+      const projectedTexts = new Map<string, string>();
+      for (const [idx, rawEvent] of allEmitted.entries()) {
+        const projected = pipeline.project(rawEvent, idx + 1, {
+          level: "activity_plus_chat",
+          includeRawStdout: false,
+          includeRawFileContent: false,
+          includeSubagentLogs: false,
+          attachmentPolicy: "summary_only",
+          redactPii: true,
+        });
+        expect(projected.status).toBe("emitted");
+        if (projected.status === "emitted" && projected.event.kind === "chat") {
+          projectedTexts.set(rawEvent.id, projected.event.payload.text);
+        }
+        stream.ingest(rawEvent);
+      }
+
+      // 33-page complete message delivers full text on poll 2 and masks completeSecret cleanly.
+      const completeText = projectedTexts.get("msg-33-complete")!;
+      expect(completeText).toContain("[p32][REDACTED:ENV][p33]");
+      // 33-page over-cap message emits ONLY HYDRATION_TRUNCATION_MARKER on poll 2 (never raw prefix).
+      expect(projectedTexts.get("msg-33-overcap")).toBe(HYDRATION_TRUNCATION_MARKER);
+      // Terminally truncated message emitted ONLY TRUNCATED_TEXT_OMISSION_MARKER.
+      expect(projectedTexts.get("msg-terminal-trunc")).toBe(TRUNCATED_TEXT_OMISSION_MARKER);
+      // Running truncated message waited until complete and masked completeSecret cleanly.
+      expect(projectedTexts.get("msg-running-trunc")).toBe("Streaming [REDACTED:ENV]");
+
+      const snapSerialized = JSON.stringify(stream.getHostPreviewEvents());
+      for (const secret of envLiterals) {
+        expect(snapSerialized.includes(secret)).toBe(false);
+        expect(snapSerialized.includes(secret.slice(0, 12))).toBe(false);
+        expect(snapSerialized.includes(secret.slice(-12))).toBe(false);
+      }
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra PR25 Final Finding 2: file_change hydration adopts continuation-supplied filePath/title across polls and blocks .env paths and conflicting metadata", async () => {
+    const allowedDiffHead = [
+      "diff --git a/src/allowed.ts b/src/allowed.ts",
+      "--- a/src/allowed.ts",
+      "+++ b/src/allowed.ts",
+      "@@ -1 +1,2 @@",
+      " export const a = 1;",
+    ].join("\n") + "\n";
+    const allowedDiffTail = "+export const b = 2;\n";
+
+    // 2a & 2b: Single-poll continuation supplies blocked .env in filePath (base omitted both),
+    //          or blocked .env in title (base omitted both), plus a safe control item.
+    const singlePollAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-fc-cont-metadata",
+      fetcher: async (req) => {
+        if (req.itemId === "fc-cont-env-path") {
+          return {
+            threadId: "synthetic-fc-cont-metadata",
+            items: [
+              threadItem(1, {
+                itemId: "fc-cont-env-path",
+                type: "file_change",
+                status: "completed",
+                filePath: ".env",
+                text: allowedDiffTail,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "fc-cont-env-title") {
+          return {
+            threadId: "synthetic-fc-cont-metadata",
+            items: [
+              threadItem(2, {
+                itemId: "fc-cont-env-title",
+                type: "file_change",
+                status: "completed",
+                title: "Edit secrets in .env.local",
+                text: allowedDiffTail,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "fc-cont-conflict") {
+          const offset = req.textOffset ?? 0;
+          if (offset === allowedDiffHead.length) {
+            return {
+              threadId: "synthetic-fc-cont-metadata",
+              items: [
+                threadItem(3, {
+                  itemId: "fc-cont-conflict",
+                  type: "file_change",
+                  status: "completed",
+                  filePath: "src/allowed.ts",
+                  text: "+export const mid = 1;\n",
+                  textTruncated: true,
+                  nextTextOffset: allowedDiffHead.length + "+export const mid = 1;\n".length,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+          return {
+            threadId: "synthetic-fc-cont-metadata",
+            items: [
+              threadItem(3, {
+                itemId: "fc-cont-conflict",
+                type: "file_change",
+                status: "completed",
+                filePath: ".env",
+                text: allowedDiffTail,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (req.itemId === "fc-cont-safe") {
+          return {
+            threadId: "synthetic-fc-cont-metadata",
+            items: [
+              threadItem(4, {
+                itemId: "fc-cont-safe",
+                type: "file_change",
+                status: "completed",
+                filePath: "src/allowed.ts",
+                title: "Update src/allowed.ts",
+                text: allowedDiffTail,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        const after = req.afterPosition ?? -1;
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "fc-cont-env-path",
+            type: "file_change",
+            status: "completed",
+            // Base omits filePath and title!
+            text: allowedDiffHead,
+            textTruncated: true,
+            nextTextOffset: allowedDiffHead.length,
+          }),
+          threadItem(2, {
+            itemId: "fc-cont-env-title",
+            type: "file_change",
+            status: "completed",
+            // Base omits filePath and title!
+            text: allowedDiffHead,
+            textTruncated: true,
+            nextTextOffset: allowedDiffHead.length,
+          }),
+          threadItem(3, {
+            itemId: "fc-cont-conflict",
+            type: "file_change",
+            status: "completed",
+            // Base omits filePath; chunk 1 supplies src/allowed.ts, chunk 2 conflicts with .env!
+            text: allowedDiffHead,
+            textTruncated: true,
+            nextTextOffset: allowedDiffHead.length,
+          }),
+          threadItem(4, {
+            itemId: "fc-cont-safe",
+            type: "file_change",
+            status: "completed",
+            text: allowedDiffHead,
+            textTruncated: true,
+            nextTextOffset: allowedDiffHead.length,
+          }),
+        ].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-fc-cont-metadata",
+          items: all,
+          hasMore: false,
+          nextPosition: all.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [singleSession] = await singlePollAdapter.discoverSessions();
+    const singleHistory = await singlePollAdapter.readHistory(singleSession!);
+    expect(singleHistory).toHaveLength(1);
+    expect(singleHistory[0]).toMatchObject({
+      id: "fc-cont-safe",
+      kind: "file_change",
+      filePath: "src/allowed.ts",
+    });
+
+    // 2c: Multi-poll (> MAX_TEXT_CONTINUATION_PAGES) file_change where base omits filePath/title,
+    //     chunk 1 (on poll 1) supplies blocked filePath=".env" / title="Edit .env", and chunk 33
+    //     (on poll 2) omits filePath/title -> adopted metadata persists across polls and blocks it!
+    const totalPages = MAX_TEXT_CONTINUATION_PAGES + 1;
+    const chunks = Array.from({ length: totalPages }, (_, idx) => `+line_${idx}\n`);
+    const offsets: number[] = [allowedDiffHead.length];
+    for (const c of chunks) offsets.push(offsets.at(-1)! + c.length);
+
+    let multiPolls = 0;
+    const multiAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-fc-cont-multipoll-meta",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "fc-mp-env-path" || req.itemId === "fc-mp-env-title") {
+          const idx = offsets.indexOf(req.textOffset ?? -1);
+          const isLast = idx === totalPages - 1;
+          return {
+            threadId: "synthetic-fc-cont-multipoll-meta",
+            items: [
+              threadItem(req.itemId === "fc-mp-env-path" ? 1 : 2, {
+                itemId: req.itemId,
+                type: "file_change",
+                status: "completed",
+                // Only chunk 0 (fetched on poll 1) carries the blocked metadata; poll 2's chunk 32 omits it!
+                ...(idx === 0 && req.itemId === "fc-mp-env-path" ? { filePath: ".env" } : {}),
+                ...(idx === 0 && req.itemId === "fc-mp-env-title" ? { title: "Update .env" } : {}),
+                text: chunks[idx]!,
+                textTruncated: !isLast,
+                nextTextOffset: isLast ? null : offsets[idx + 1]!,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        multiPolls += 1;
+        const after = req.afterPosition ?? -1;
+        const all: T3ThreadItem[] = [
+          threadItem(1, {
+            itemId: "fc-mp-env-path",
+            type: "file_change",
+            status: "completed",
+            text: allowedDiffHead,
+            textTruncated: true,
+            nextTextOffset: offsets[0]!,
+          }),
+          threadItem(2, {
+            itemId: "fc-mp-env-title",
+            type: "file_change",
+            status: "completed",
+            text: allowedDiffHead,
+            textTruncated: true,
+            nextTextOffset: offsets[0]!,
+          }),
+          ...(multiPolls >= 2
+            ? [
+                threadItem(3, {
+                  itemId: "msg-after-mp-fc",
+                  type: "assistant_message",
+                  status: "completed",
+                  text: "After multi-poll metadata-blocked file changes",
+                }),
+              ]
+            : []),
+        ].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-fc-cont-multipoll-meta",
+          items: all,
+          hasMore: false,
+          nextPosition: all.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [multiSession] = await multiAdapter.discoverSessions();
+    expect(await multiAdapter.readHistory(multiSession!)).toEqual([]);
+
+    const multiLive: RawAgentEvent[] = [];
+    const multiErrors: Error[] = [];
+    const stopMulti = await multiAdapter.watch(
+      multiSession!,
+      (ev) => multiLive.push(ev),
+      (err) => multiErrors.push(err),
+    );
+    try {
+      await until(() => multiPolls >= 3 && multiLive.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(multiErrors).toEqual([]);
+      expect(multiLive).toHaveLength(1);
+      expect(multiLive[0]).toMatchObject({ id: "msg-after-mp-fc" });
+    } finally {
+      stopMulti();
+    }
+  });
+
+  test("Astra PR25 Final Finding 3: Antigravity checkedSource() throws SourceLostError when first lstat shrinks below prior high-water mark even if second lstat regrows above it", async () => {
+    const root = mkdtempSync(join(tmpdir(), "peekfeed-agy-f3-"));
+    try {
+      const brainDir = join(root, "brain");
+      mkdirSync(brainDir, { recursive: true });
+      const rec1 = JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "First line with enough bytes" }) + "\n";
+      const rec2 = JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", content: "Second line appended live" }) + "\n";
+      const rec3 = JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", content: "Third line appended after regrow" }) + "\n";
+
+      const synthStat = (base: BigIntStats, size: number): BigIntStats =>
+        Object.assign(Object.create(Object.getPrototypeOf(base)), base, { size: BigInt(size) });
+
+      // 3a. Post-read checkedSource() in readHistory(): first lstat < highObservedSize, second lstat > highObservedSize.
+      {
+        const filePath = join(brainDir, "read-history-dip.jsonl");
+        writeFileSync(filePath, rec1 + rec2);
+        const fullSize = Buffer.byteLength(rec1 + rec2);
+        let fileLstatCalls = 0;
+        const adapter = new AntigravityTranscriptAdapter({
+          brainDir,
+          fsOps: {
+            lstatSync: (p, opts) => {
+              const st = lstatSync(p, opts);
+              if (p === filePath) {
+                fileLstatCalls += 1;
+                // Calls 1 & 2: initial checkedSource(); Call 3: first lstat of post-read checkedSource();
+                // Call 4: second lstat of post-read checkedSource().
+                if (fileLstatCalls === 3) return synthStat(st, Math.max(1, fullSize - 20));
+                if (fileLstatCalls === 4) return synthStat(st, fullSize + 40);
+              }
+              return st;
+            },
+          },
+        });
+        const descriptor = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+        await expect(adapter.readHistory(descriptor)).rejects.toThrow(SourceLostError);
+        expect(fileLstatCalls).toBe(3); // Rejected immediately on first lstat without continuing!
+      }
+
+      // 3b. Handoff entry checkedSource() in watch() after readHistory(): first lstat < history high-water mark, second regrows.
+      {
+        const filePath = join(brainDir, "watch-entry-dip.jsonl");
+        writeFileSync(filePath, rec1 + rec2);
+        const fullSize = Buffer.byteLength(rec1 + rec2);
+        let injectWatchDip = false;
+        let dipCalls = 0;
+        const adapter = new AntigravityTranscriptAdapter({
+          brainDir,
+          pollIntervalMs: POLL_MS,
+          fsOps: {
+            lstatSync: (p, opts) => {
+              const st = lstatSync(p, opts);
+              if (injectWatchDip && p === filePath) {
+                dipCalls += 1;
+                if (dipCalls === 1) return synthStat(st, Math.max(1, fullSize - 20));
+                if (dipCalls === 2) return synthStat(st, fullSize + 40);
+              }
+              return st;
+            },
+          },
+        });
+        const descriptor = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+        const hist = await adapter.readHistory(descriptor);
+        expect(hist).toHaveLength(2);
+        injectWatchDip = true;
+        await expect(adapter.watch(descriptor, () => {})).rejects.toThrow(SourceLostError);
+      }
+
+      // 3c. Post-startup checkedSource() in watch(): first lstat < tailer high-water mark, second regrows.
+      {
+        const filePath = join(brainDir, "watch-startup-dip.jsonl");
+        writeFileSync(filePath, rec1 + rec2);
+        const fullSize = Buffer.byteLength(rec1 + rec2);
+        let injectStartupDip = false;
+        let startupDipCalls = 0;
+        const adapter = new AntigravityTranscriptAdapter({
+          brainDir,
+          pollIntervalMs: POLL_MS,
+          beforeTailerDrain: () => {
+            injectStartupDip = true;
+          },
+          fsOps: {
+            lstatSync: (p, opts) => {
+              const st = lstatSync(p, opts);
+              if (injectStartupDip && p === filePath) {
+                startupDipCalls += 1;
+                // Call 1 inside post-startup checkedSource() dips below fullSize; Call 2 would regrow above fullSize.
+                if (startupDipCalls === 1) return synthStat(st, Math.max(1, fullSize - 20));
+                if (startupDipCalls === 2) return synthStat(st, fullSize + 40);
+              }
+              return st;
+            },
+          },
+        });
+        const descriptor = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+        await expect(adapter.watch(descriptor, () => {})).rejects.toThrow(SourceLostError);
+      }
+
+      // 3d. Live per-line checkedSource() in watch(): first lstat dips below tailer high-water mark, second regrows.
+      {
+        const filePath = join(brainDir, "watch-live-dip.jsonl");
+        writeFileSync(filePath, rec1);
+        const sizeAfterRec2 = Buffer.byteLength(rec1 + rec2);
+        let injectLiveDip = false;
+        let liveDipCalls = 0;
+        const adapter = new AntigravityTranscriptAdapter({
+          brainDir,
+          pollIntervalMs: POLL_MS,
+          fsOps: {
+            lstatSync: (p, opts) => {
+              const st = lstatSync(p, opts);
+              if (injectLiveDip && p === filePath) {
+                liveDipCalls += 1;
+                // Call 1 is JsonlFileTailer's drain() lstat; Call 2 is first lstat of onLine's checkedSource();
+                // Call 3 would be second lstat of onLine's checkedSource().
+                if (liveDipCalls === 2) return synthStat(st, Math.max(1, sizeAfterRec2 - 20));
+                if (liveDipCalls === 3) return synthStat(st, sizeAfterRec2 + 50);
+              }
+              return st;
+            },
+          },
+        });
+        const descriptor = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+        const hist = await adapter.readHistory(descriptor);
+        expect(hist).toHaveLength(1);
+        const liveEvents: RawAgentEvent[] = [];
+        const liveErrors: Error[] = [];
+        const stop = await adapter.watch(
+          descriptor,
+          (ev) => liveEvents.push(ev),
+          (err) => liveErrors.push(err),
+        );
+        try {
+          injectLiveDip = true;
+          appendFileSync(filePath, rec2);
+          await until(() => liveErrors.length >= 1, 2000);
+          expect(liveErrors[0]).toBeInstanceOf(SourceLostError);
+          expect(liveEvents).toEqual([]);
+          // Further appends after source loss produce no events.
+          appendFileSync(filePath, rec3);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          expect(liveEvents).toEqual([]);
+        } finally {
+          stop();
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

@@ -113,6 +113,12 @@ export interface LauncherServerOptions {
   maxPreviewBytes?: number;
   /** Optional test hook invoked immediately before creating the live transcript tailer. */
   beforeLiveTailerStart?: () => void;
+  /** Optional test hook invoked during preview immediately before reading the opened fd. */
+  beforePreviewRead?: () => void;
+  /** Optional test hook invoked during preview after reading the fd and before post-read fstat. */
+  beforePreviewPostReadCheck?: () => void;
+  /** Optional test hook invoked during preview immediately before final Antigravity disk verification. */
+  beforePreviewAntigravityVerify?: () => void;
   onShareStarted?: (info: ActiveShareSummary) => void;
   onShareStopped?: () => void;
 }
@@ -190,6 +196,8 @@ interface StoredPreview {
   disclosure: DisclosureLevel;
   expiresAt: number;
   maxByteOffset: number;
+  /** Highest verified byte length observed for this transcript during preview. */
+  observedByteLength: number;
   maxEventCount: number;
   /** Hex SHA-256 of the exact raw bytes [0..maxByteOffset] that were previewed. */
   contentSha256: string;
@@ -1080,7 +1088,10 @@ export class PeekfeedLauncherServer {
    * Revalidates a pinned candidate on disk using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat`
    * and returns the verified open file descriptor (caller owns and MUST close it once).
    */
-  private openVerifiedPinnedCandidate(candidate: PinnedCandidate): {
+  private openVerifiedPinnedCandidate(
+    candidate: PinnedCandidate,
+    minObservedSize?: number,
+  ): {
     fd: number;
     size: number;
     dev: FsIdentityValue;
@@ -1158,6 +1169,9 @@ export class PeekfeedLauncherServer {
         throw new HttpError(409, "stale_selection", "workspace_changed");
       }
       let verifiedSize = statSizeNumber(st);
+      if (minObservedSize !== undefined && verifiedSize < minObservedSize) {
+        throw new HttpError(409, "stale_selection", "source_shrunk");
+      }
       if (session.agent === "antigravity") {
         const diskSize = this.verifyAntigravitySourceOnDisk(session, stDev, stIno);
         if (diskSize === null) {
@@ -1277,7 +1291,10 @@ export class PeekfeedLauncherServer {
         }
         boundPreview = preview;
       }
-      const opened = this.openVerifiedPinnedCandidate(pinnedCandidate);
+      const minPreviewObservedSize = boundPreview
+        ? Math.max(boundPreview.maxByteOffset, boundPreview.observedByteLength)
+        : undefined;
+      const opened = this.openVerifiedPinnedCandidate(pinnedCandidate, minPreviewObservedSize);
       openFd = opened.fd;
       verifiedInfo = {
         size: opened.size,
@@ -1394,9 +1411,14 @@ export class PeekfeedLauncherServer {
         let observedFingerprint: ObservedByteFingerprint | undefined;
         try {
           if (shareAll && boundPreview) {
-            if (verifiedInfo.size < boundPreview.maxByteOffset) {
+            const minPreviewObservedSize = Math.max(
+              boundPreview.maxByteOffset,
+              boundPreview.observedByteLength,
+            );
+            if (verifiedInfo.size < minPreviewObservedSize) {
               throw new HttpError(409, "stale_selection", "source_shrunk");
             }
+            observedByteLength = Math.max(observedByteLength, minPreviewObservedSize);
             const { raw, bytesRead, sha256 } = readBoundedFromOpenFd(openFd, boundPreview.maxByteOffset);
             // Bind to previewed CONTENT, not just offset/inode: same-length in-place rewrites must fail
             // BEFORE any event is ingested.
@@ -1729,6 +1751,7 @@ export class PeekfeedLauncherServer {
     let raw: string;
     let bytesRead: number;
     let contentSha256: string;
+    let observedByteLength = opened.size;
     try {
       // H2: Never silently truncate preview below EOF (which would allow live tail to drain unpreviewed bytes).
       if (opened.size > this.maxPreviewBytes) {
@@ -1738,12 +1761,45 @@ export class PeekfeedLauncherServer {
           "preview_too_large",
         );
       }
+      this.options.beforePreviewRead?.();
       ({ raw, bytesRead, sha256: contentSha256 } = readBoundedFromOpenFd(opened.fd, opened.size));
+      if (bytesRead < observedByteLength) {
+        throw new HttpError(409, "stale_selection", "source_shrunk");
+      }
+      observedByteLength = Math.max(observedByteLength, bytesRead);
+
+      this.options.beforePreviewPostReadCheck?.();
+      const postReadStat = fstatSync(opened.fd, { bigint: true });
+      const expectedDev = parseOptionalFsIdentity(opened.dev, "Source device pin");
+      const expectedIno = parseOptionalFsIdentity(opened.ino, "Source inode pin");
       if (
-        candidate.session.agent === "antigravity" &&
-        this.verifyAntigravitySourceOnDisk(candidate.session, opened.dev, opened.ino) === null
+        !postReadStat.isFile() ||
+        statNlinkBigInt(postReadStat) === 0n ||
+        (expectedDev !== undefined && statDevBigInt(postReadStat) !== expectedDev) ||
+        (expectedIno !== undefined && statInoBigInt(postReadStat) !== expectedIno)
       ) {
-        throw new HttpError(409, "stale_selection", "consent_revoked");
+        throw new HttpError(409, "stale_selection", "source_changed");
+      }
+      const postReadSize = statSizeNumber(postReadStat);
+      if (postReadSize < observedByteLength) {
+        throw new HttpError(409, "stale_selection", "source_shrunk");
+      }
+      observedByteLength = Math.max(observedByteLength, postReadSize);
+
+      if (candidate.session.agent === "antigravity") {
+        this.options.beforePreviewAntigravityVerify?.();
+        const diskSize = this.verifyAntigravitySourceOnDisk(
+          candidate.session,
+          opened.dev,
+          opened.ino,
+        );
+        if (diskSize === null) {
+          throw new HttpError(409, "stale_selection", "consent_revoked");
+        }
+        if (diskSize < observedByteLength) {
+          throw new HttpError(409, "stale_selection", "source_shrunk");
+        }
+        observedByteLength = Math.max(observedByteLength, diskSize);
       }
     } finally {
       try {
@@ -1822,6 +1878,7 @@ export class PeekfeedLauncherServer {
       disclosure,
       expiresAt,
       maxByteOffset: bytesRead,
+      observedByteLength,
       maxEventCount: safeEventCount,
       contentSha256,
     });
