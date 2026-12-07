@@ -317,8 +317,10 @@ describe("Host UX v3 mandatory verification matrix (SPEC §7)", () => {
 
     // Control file is 0600 inside 0700 dir with matching PID and secret.
     expect(existsSync(controlPath)).toBe(true);
-    expect(statSync(controlPath).mode & 0o777).toBe(0o600);
-    expect(statSync(dirname(controlPath)).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") {
+      expect(statSync(controlPath).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(controlPath)).mode & 0o777).toBe(0o700);
+    }
     const rec = readLauncherControlFile(controlPath);
     expect(rec).toMatchObject({
       pid: process.pid,

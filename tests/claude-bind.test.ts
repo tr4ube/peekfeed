@@ -945,7 +945,8 @@ describe("findSessionByBindNonce / waitForBindNonce", () => {
     );
     writeJsonl(join(codexSessionsDir, "2026", "12", "06", "rollout-two.jsonl"), 20_000,
       { type: "session_meta", payload: { cwd: workspaceDir } },
-      { type: "event_msg", payload: { type: "exec_command_begin", command: ["bash", "-lc", formatBindCommand(nonce)] } },
+      { type: "event_msg", payload: { type: "exec_command_begin", call_id: "c2", command: ["bash", "-lc", formatBindCommand(nonce)] } },
+      { type: "event_msg", payload: { type: "exec_command_end", call_id: "c2", exit_code: 0, stdout: `${nonce}\n` } },
     );
 
     await expect(findSessionByBindNonce(nonce, options())).rejects.toBeInstanceOf(AmbiguousBindNonceError);

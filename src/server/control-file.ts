@@ -113,16 +113,19 @@ function assertTrustedAncestors(
           }
         }
       } else {
-        if (isFilesystemRoot) {
-          const isLocalDriveRoot = /^[A-Za-z]:[\\/]?$/.test(current) || current === "/";
-          if (isTargetDir || !isLocalDriveRoot) {
-            throw new Error(`Refusing untrusted Windows root control ancestor: ${current}`);
-          }
-        } else if (!isTargetDir || checkTargetDir) {
+        const isDriveRoot =
+          isFilesystemRoot && (/^[A-Za-z]:[\\/]?$/.test(current) || (process.platform !== "win32" && current === "/"));
+        if (isFilesystemRoot && (isTargetDir || !isDriveRoot)) {
+          throw new Error(`Refusing untrusted Windows root control ancestor: ${current}`);
+        }
+        if (isDriveRoot || !isTargetDir || checkTargetDir) {
+          const ancestorOpts: WindowsTrustedAncestorOptions = isDriveRoot
+            ? { isTargetDir: false, isDriveRoot: true }
+            : { isTargetDir };
           if (options.verifyWindowsTrustedAncestor) {
-            options.verifyWindowsTrustedAncestor(current, { isTargetDir });
+            options.verifyWindowsTrustedAncestor(current, ancestorOpts);
           } else {
-            verifyWindowsTrustedAncestorDefault(current, { isTargetDir }, options.execFileSync, getWinUserSid());
+            verifyWindowsTrustedAncestorDefault(current, ancestorOpts, options.execFileSync, getWinUserSid());
           }
         }
       }
@@ -136,10 +139,12 @@ const WINDOWS_SID_RE = /^S-\d+-\d+(?:-\d+)+$/i;
 const WINDOWS_CSV_PAIR_RE = /^"((?:[^"]|"")*)","((?:[^"]|"")*)"$/;
 const WINDOWS_SYSTEM_SID = "s-1-5-18";
 const WINDOWS_ADMINISTRATORS_SID = "s-1-5-32-544";
+const WINDOWS_TRUSTED_INSTALLER_SID = "s-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 const WINDOWS_CREATOR_OWNER_SID = "s-1-3-0";
 
 // Exact Win32 ACCESS_MASK / .NET FileSystemRights bitmasks.
 const WIN_RIGHT_READ_DATA = 0x00000001;
+const WIN_RIGHT_APPEND_DATA = 0x00000004; // CreateDirectories on directories
 const WIN_RIGHT_READ_EA = 0x00000008;
 const WIN_RIGHT_EXECUTE = 0x00000020;
 const WIN_RIGHT_READ_ATTRIBUTES = 0x00000080;
@@ -164,6 +169,15 @@ const WIN_SAFE_ANCESTOR_NON_TRUSTED_RIGHTS =
     WIN_RIGHT_GENERIC_EXECUTE |
     WIN_RIGHT_GENERIC_READ) >>>
   0;
+
+// On a Windows drive root (e.g. C:\), standard Windows ACLs also grant Authenticated Users / Users
+// CreateDirectories/AppendData (0x4) to create new top-level folders, which cannot rename, delete,
+// or replace existing children or modify the drive root's ACL. Any right permitting deletion,
+// renaming, child replacement, or ACL takeover (DeleteSubdirectoriesAndFiles/DELETE_CHILD, Delete,
+// ChangePermissions/WRITE_DAC, TakeOwnership/WRITE_OWNER, Modify, FullControl, GenericWrite,
+// GenericAll, WriteData, etc.) fails closed.
+const WIN_SAFE_DRIVE_ROOT_NON_TRUSTED_RIGHTS =
+  (WIN_SAFE_ANCESTOR_NON_TRUSTED_RIGHTS | WIN_RIGHT_APPEND_DATA) >>> 0;
 
 // .NET InheritanceFlags / PropagationFlags
 const WIN_INHERIT_CONTAINER = 1; // ContainerInherit (CI)
@@ -207,6 +221,8 @@ export interface WindowsPrivateAclOptions {
 export interface WindowsTrustedAncestorOptions {
   /** True when inspecting the target control directory itself before lockdown; false for strict ancestors. */
   isTargetDir: boolean;
+  /** True when inspecting a Windows local drive-letter root (e.g. `C:\`). */
+  isDriveRoot?: boolean;
 }
 
 interface WindowsAceRecord {
@@ -388,7 +404,14 @@ function verifyWindowsTrustedAncestorDefault(
   const sd = inspectWindowsSecurityDescriptor(ancestorPath, execFile);
   const userSidLower = userSid.toLowerCase();
   const ownerSidLower = sd.ownerSid.toLowerCase();
-  const trustedSids = new Set([userSidLower, WINDOWS_SYSTEM_SID, WINDOWS_ADMINISTRATORS_SID]);
+  const isDriveRoot =
+    !options.isTargetDir &&
+    (options.isDriveRoot ?? /^[A-Za-z]:[\\/]?$/.test(ancestorPath));
+  const trustedSids = new Set(
+    options.isTargetDir
+      ? [userSidLower, WINDOWS_SYSTEM_SID, WINDOWS_ADMINISTRATORS_SID]
+      : [userSidLower, WINDOWS_SYSTEM_SID, WINDOWS_ADMINISTRATORS_SID, WINDOWS_TRUSTED_INSTALLER_SID],
+  );
 
   if (options.isTargetDir) {
     if (ownerSidLower !== userSidLower) {
@@ -398,9 +421,13 @@ function verifyWindowsTrustedAncestorDefault(
     }
   } else if (!trustedSids.has(ownerSidLower)) {
     throw new Error(
-      `Refusing control ancestor owned by untrusted Windows SID "${sd.ownerSid}": ${ancestorPath}`,
+      `Refusing control ${isDriveRoot ? "drive root" : "ancestor"} owned by untrusted Windows SID "${sd.ownerSid}": ${ancestorPath}`,
     );
   }
+
+  const safeNonTrustedRights = isDriveRoot
+    ? WIN_SAFE_DRIVE_ROOT_NON_TRUSTED_RIGHTS
+    : WIN_SAFE_ANCESTOR_NON_TRUSTED_RIGHTS;
 
   for (const ace of sd.aces) {
     if (ace.type === "Deny") {
@@ -411,14 +438,19 @@ function verifyWindowsTrustedAncestorDefault(
     if (trustedSids.has(sidLower)) {
       continue;
     }
-    if (sidLower === WINDOWS_CREATOR_OWNER_SID && (ace.propagationFlags & WIN_PROP_INHERIT_ONLY) !== 0) {
-      // Inherit-only CREATOR OWNER grants rights only to the creator of new child objects, not peers.
+    if (
+      (ace.propagationFlags & WIN_PROP_INHERIT_ONLY) !== 0 &&
+      (isDriveRoot || sidLower === WINDOWS_CREATOR_OWNER_SID)
+    ) {
+      // Inherit-only ACEs do not grant rights on the directory itself (e.g. CREATOR OWNER on
+      // system directories, or Windows' default `Authenticated Users:(OI)(CI)(IO)(M)` on `C:\`).
+      // Every child directory along the path is independently inspected by the ancestor walk.
       continue;
     }
     const rights = ace.rights >>> 0;
-    if ((rights & ~WIN_SAFE_ANCESTOR_NON_TRUSTED_RIGHTS) !== 0) {
+    if ((rights & ~safeNonTrustedRights) !== 0) {
       throw new Error(
-        `Refusing control ${options.isTargetDir ? "directory" : "ancestor"} granting unsafe Windows rights (0x${rights.toString(16)}) to untrusted SID "${ace.sid}": ${ancestorPath}`,
+        `Refusing control ${options.isTargetDir ? "directory" : isDriveRoot ? "drive root" : "ancestor"} granting unsafe Windows rights (0x${rights.toString(16)}) to untrusted SID "${ace.sid}": ${ancestorPath}`,
       );
     }
   }

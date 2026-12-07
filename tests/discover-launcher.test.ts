@@ -618,7 +618,9 @@ describe("launcher HTTP server", () => {
     );
     expect(t3Share.hostMetaPath).toBe(".peekfeed/host.json");
     expect(existsSync(hostMetaPath)).toBe(true);
-    expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(statSync(hostMetaPath).mode & 0o777).toBe(0o600);
+    }
     const publishedMeta = JSON.parse(readFileSync(hostMetaPath, "utf8"));
     expect(publishedMeta.localUrl).toBe(localUrl);
     expect(publishedMeta.t3IngestUrl).toBe(t3Share.t3IngestUrl);

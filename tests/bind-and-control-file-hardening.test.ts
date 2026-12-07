@@ -637,20 +637,29 @@ describe("bind.ts hardening", () => {
       expect(transcriptLinesHaveBindExecution([fnCall], "codex", nonce)).toBe(false);
       expect(transcriptLinesHaveBindExecution([localShellCall], "codex", nonce)).toBe(false);
 
-      // Denied/aborted function_call_output MUST NOT bind.
-      expect(
-        transcriptLinesHaveBindExecution(
-          [
-            fnCall,
-            line({
-              type: "response_item",
-              payload: { type: "function_call_output", call_id: "call-1", output: "exec command rejected by user" },
-            }),
-          ],
-          "codex",
-          nonce,
-        ),
-      ).toBe(false);
+      // Denied/aborted function_call_output MUST NOT bind, even when a subsequent line echoes the nonce.
+      for (const deniedOutput of [
+        "exec command rejected by user",
+        `Command rejected by user\n${nonce}\n`,
+        `execution denied\n${nonce}\n`,
+        `approval denied\n${nonce}\n`,
+        `Command aborted by user\n${nonce}\n`,
+        JSON.stringify({ output: `Command rejected by user\n${nonce}\n` }),
+      ]) {
+        expect(
+          transcriptLinesHaveBindExecution(
+            [
+              fnCall,
+              line({
+                type: "response_item",
+                payload: { type: "function_call_output", call_id: "call-1", output: deniedOutput },
+              }),
+            ],
+            "codex",
+            nonce,
+          ),
+        ).toBe(false);
+      }
 
       // Non-zero exit_code in JSON or text output MUST NOT bind (even if nonce appears in output).
       expect(
@@ -680,6 +689,101 @@ describe("bind.ts hardening", () => {
                 type: "function_call_output",
                 call_id: "call-1",
                 output: `Process exited with code 1\nOutput:\n${nonce}\n`,
+              },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // exec_command_begin alone stays pending (never confirms before completion outcome is known).
+      const execBegin = line({
+        type: "event_msg",
+        payload: { type: "exec_command_begin", call_id: "call-begin-1", command: ["bash", "-lc", `echo ${nonce}`] },
+      });
+      expect(transcriptLinesHaveBindExecution([execBegin], "codex", nonce)).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            line({
+              type: "event_msg",
+              payload: { type: "exec_command_begin", command: ["bash", "-lc", `echo ${nonce}`] },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            fnCall,
+            line({
+              type: "event_msg",
+              payload: { type: "exec_command_begin", call_id: "call-1", command: ["bash", "-lc", `echo ${nonce}`] },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+
+      // exec_command_begin + matching exec_command_end (exit_code: 0, nonce) confirms, while exit_code: 1 or denial text rejects.
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            execBegin,
+            line({
+              type: "event_msg",
+              payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 0, stdout: `${nonce}\n` },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(true);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            execBegin,
+            line({
+              type: "response_item",
+              payload: {
+                type: "function_call_output",
+                call_id: "call-begin-1",
+                output: JSON.stringify({ output: `${nonce}\n`, metadata: { exit_code: 0 } }),
+              },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(true);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            execBegin,
+            line({
+              type: "event_msg",
+              payload: { type: "exec_command_end", call_id: "call-begin-1", exit_code: 1, stdout: `${nonce}\n` },
+            }),
+          ],
+          "codex",
+          nonce,
+        ),
+      ).toBe(false);
+      expect(
+        transcriptLinesHaveBindExecution(
+          [
+            execBegin,
+            line({
+              type: "event_msg",
+              payload: {
+                type: "exec_command_end",
+                call_id: "call-begin-1",
+                exit_code: 0,
+                stdout: `Command rejected by user\n${nonce}\n`,
               },
             }),
           ],
@@ -1008,6 +1112,7 @@ describe("bind.ts hardening", () => {
 });
 
 describe("control-file.ts hardening", () => {
+  const dirSymlinkType: "junction" | "dir" = process.platform === "win32" ? "junction" : "dir";
   let root: string;
 
   const makeRecord = (overrides: Partial<LauncherControlRecord> = {}): LauncherControlRecord => ({
@@ -1032,7 +1137,7 @@ describe("control-file.ts hardening", () => {
     const attacker = join(root, "attacker");
     mkdirSync(join(attacker, "sub"), { recursive: true });
     const evilLink = join(root, "evil-link");
-    symlinkSync(attacker, evilLink);
+    symlinkSync(attacker, evilLink, dirSymlinkType);
 
     const symlinkedControlPath = join(evilLink, "sub", "peekfeed", "launcher.json");
     expect(() => writeLauncherControlFile(symlinkedControlPath, makeRecord())).toThrow(/symlink|ancestor/i);
@@ -1051,7 +1156,7 @@ describe("control-file.ts hardening", () => {
       expect(readLauncherControlFile(realControlPath)).toEqual(record);
 
       const evilLink = join(root, "evil-link");
-      symlinkSync(targetBase, evilLink);
+      symlinkSync(targetBase, evilLink, dirSymlinkType);
       const viaSymlink = join(evilLink, "sub", "peekfeed", "launcher.json");
 
       // Reading through the ancestor symlink must fail closed.
@@ -1154,7 +1259,7 @@ describe("control-file.ts hardening", () => {
     mkdirSync(targetDir, { mode: 0o755 });
     chmodSync(targetDir, 0o755);
     const linkDir = join(root, "symlinked-ctl-dir");
-    symlinkSync(targetDir, linkDir);
+    symlinkSync(targetDir, linkDir, dirSymlinkType);
 
     expect(() => ensurePrivateDirNoSymlink(linkDir)).toThrow(/symlink|non-directory/i);
     if (process.platform !== "win32") {
@@ -1174,11 +1279,20 @@ describe("control-file.ts hardening", () => {
     writeFileSync(targetFile, "untouched\n", { mode: 0o644 });
     chmodSync(targetFile, 0o644);
     const linkToFile = join(root, "symlinked-ctl-file");
-    symlinkSync(targetFile, linkToFile);
-
-    expect(() => ensurePrivateDirNoSymlink(linkToFile)).toThrow(/symlink|non-directory/i);
-    if (process.platform !== "win32") {
-      expect(statSync(targetFile).mode & 0o777).toBe(0o644);
+    let createdFileSymlink = false;
+    try {
+      symlinkSync(targetFile, linkToFile);
+      createdFileSymlink = true;
+    } catch (err) {
+      if (!(process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM")) {
+        throw err;
+      }
+    }
+    if (createdFileSymlink) {
+      expect(() => ensurePrivateDirNoSymlink(linkToFile)).toThrow(/symlink|non-directory/i);
+      if (process.platform !== "win32") {
+        expect(statSync(targetFile).mode & 0o777).toBe(0o644);
+      }
     }
   });
 
@@ -1660,6 +1774,7 @@ describe("control-file.ts hardening", () => {
     const peerSid = "S-1-5-21-1000-2000-3000-1002";
     const systemSid = "S-1-5-18";
     const adminsSid = "S-1-5-32-544";
+    const trustedInstallerSid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
     const usersSid = "S-1-5-32-545";
     const authenticatedUsersSid = "S-1-5-11";
     const everyoneSid = "S-1-1-0";
@@ -1667,6 +1782,7 @@ describe("control-file.ts hardening", () => {
 
     const WIN_FULL_CONTROL = 0x001f01ff;
     const WIN_READ_EXECUTE_SYNC = 0x001200a9;
+    const WIN_APPEND_DATA = 0x00000004;
     const WIN_MODIFY = 0x001301bf;
 
     type MockWinAce = {
@@ -2168,6 +2284,127 @@ describe("control-file.ts hardening", () => {
       }
     });
 
+    test("win32 inspects drive-letter roots for trusted owner SID and rejects child-deletion/takeover ACEs while accepting standard Windows C:\\ ACLs", () => {
+      const makeStandardDriveRootSd = (ownerSid = trustedInstallerSid): MockWinSd => ({
+        ownerSid,
+        protected: false,
+        aces: [
+          { sid: systemSid, type: "Allow", rights: WIN_FULL_CONTROL, inherited: false, inheritanceFlags: 3, propagationFlags: 0 },
+          { sid: adminsSid, type: "Allow", rights: WIN_FULL_CONTROL, inherited: false, inheritanceFlags: 3, propagationFlags: 0 },
+          { sid: trustedInstallerSid, type: "Allow", rights: WIN_FULL_CONTROL, inherited: false, inheritanceFlags: 1, propagationFlags: 0 },
+          { sid: usersSid, type: "Allow", rights: WIN_READ_EXECUTE_SYNC, inherited: false, inheritanceFlags: 3, propagationFlags: 0 },
+          // Standard Windows C:\ ACL grants Authenticated Users AppendData/CreateDirectories (0x4) on C:\ itself
+          // and InheritOnly Modify (IO) for newly created subfolders, neither of which can rename/delete existing children.
+          { sid: authenticatedUsersSid, type: "Allow", rights: WIN_APPEND_DATA | 0x00100000, inherited: false, inheritanceFlags: 0, propagationFlags: 0 },
+          { sid: authenticatedUsersSid, type: "Allow", rights: WIN_MODIFY, inherited: false, inheritanceFlags: 3, propagationFlags: 2 },
+        ],
+      });
+
+      const fsRootPath = (() => {
+        let cur = root;
+        while (dirname(cur) !== cur) cur = dirname(cur);
+        return cur;
+      })();
+
+      // 1. Standard Windows C:\ ACL owned by TrustedInstaller / SYSTEM / Administrators / current user is ACCEPTED.
+      for (const ownerSid of [trustedInstallerSid, systemSid, adminsSid, syntheticSid]) {
+        const okDriveExec = createMockWindowsExecFile({
+          sdOutput: (targetPath, isDir) =>
+            targetPath === "C:\\" || targetPath === fsRootPath ? makeStandardDriveRootSd(ownerSid) : makePrivateSd(isDir),
+        });
+        expect(() =>
+          verifyWindowsTrustedAncestor("C:\\", { isTargetDir: false, isDriveRoot: true }, okDriveExec),
+        ).not.toThrow();
+        // Auto-detection from drive-letter path also works when isDriveRoot is omitted.
+        expect(() =>
+          verifyWindowsTrustedAncestor("C:\\", { isTargetDir: false }, okDriveExec),
+        ).not.toThrow();
+      }
+
+      // End-to-end ancestor walk inspects the filesystem root and succeeds on a standard Windows C:\ ACL.
+      const e2eOkDir = join(root, "win-drive-root-ok");
+      mkdirSync(e2eOkDir, { mode: 0o755 });
+      const e2eOkPath = join(e2eOkDir, ".peekfeed", "launcher.json");
+      const e2eOkCalls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+      const e2eOkExec = createMockWindowsExecFile({
+        calls: e2eOkCalls,
+        sdOutput: (targetPath, isDir) =>
+          targetPath === fsRootPath ? makeStandardDriveRootSd(trustedInstallerSid) : makePrivateSd(isDir),
+      });
+      const rec = makeRecord({ controlSecret: "d".repeat(48) });
+      const release = writeLauncherControlFile(e2eOkPath, rec, { platform: "win32", execFileSync: e2eOkExec });
+      try {
+        const inspectedPaths = new Set(
+          e2eOkCalls
+            .filter((c) => c.file.toLowerCase().endsWith("powershell.exe"))
+            .map((c) => c.env?.PEEKFEED_ACL_PATH),
+        );
+        expect(inspectedPaths.has(fsRootPath)).toBe(true);
+        expect(readLauncherControlFile(e2eOkPath, { platform: "win32", execFileSync: e2eOkExec })).toEqual(rec);
+      } finally {
+        release();
+      }
+
+      // 2. Drive root owned by an untrusted SID MUST fail closed (direct and end-to-end).
+      const untrustedRootExec = createMockWindowsExecFile({
+        sdOutput: (targetPath, isDir) =>
+          targetPath === "C:\\" || targetPath === fsRootPath ? makeStandardDriveRootSd(otherSid) : makePrivateSd(isDir),
+      });
+      expect(() =>
+        verifyWindowsTrustedAncestor("C:\\", { isTargetDir: false, isDriveRoot: true }, untrustedRootExec),
+      ).toThrow(/control drive root owned by untrusted windows sid/i);
+      const untrustedRootWs = join(root, "win-drive-root-bad-owner");
+      mkdirSync(untrustedRootWs, { mode: 0o755 });
+      expect(() =>
+        writeLauncherControlFile(join(untrustedRootWs, ".peekfeed", "launcher.json"), rec, {
+          platform: "win32",
+          execFileSync: untrustedRootExec,
+        }),
+      ).toThrow(/control drive root owned by untrusted windows sid/i);
+      expect(existsSync(join(untrustedRootWs, ".peekfeed"))).toBe(false);
+
+      // 3. Drive root granting child deletion, delete, ACL takeover, Modify, FullControl, GenericWrite, or GenericAll
+      //    to a non-trusted SID MUST fail closed (direct and end-to-end).
+      const unsafeDriveRootRights: Array<{ label: string; sid: string; rights: number }> = [
+        { label: "DeleteSubdirectoriesAndFiles (DELETE_CHILD)", sid: peerSid, rights: 0x00000040 },
+        { label: "Delete", sid: peerSid, rights: 0x00010000 },
+        { label: "ChangePermissions (WRITE_DAC)", sid: peerSid, rights: 0x00040000 },
+        { label: "TakeOwnership (WRITE_OWNER)", sid: peerSid, rights: 0x00080000 },
+        { label: "Modify", sid: authenticatedUsersSid, rights: WIN_MODIFY },
+        { label: "FullControl", sid: everyoneSid, rights: WIN_FULL_CONTROL },
+        { label: "GenericWrite", sid: peerSid, rights: 0x40000000 },
+        { label: "GenericAll", sid: everyoneSid, rights: 0x10000000 },
+      ];
+
+      for (let i = 0; i < unsafeDriveRootRights.length; i += 1) {
+        const tc = unsafeDriveRootRights[i]!;
+        const badRootSd: MockWinSd = {
+          ...makeStandardDriveRootSd(trustedInstallerSid),
+          aces: [
+            ...makeStandardDriveRootSd(trustedInstallerSid).aces,
+            { sid: tc.sid, type: "Allow", rights: tc.rights, inherited: false, inheritanceFlags: 3, propagationFlags: 0 },
+          ],
+        };
+        const badRootExec = createMockWindowsExecFile({
+          sdOutput: (targetPath, isDir) =>
+            targetPath === "C:\\" || targetPath === fsRootPath ? badRootSd : makePrivateSd(isDir),
+        });
+        expect(() =>
+          verifyWindowsTrustedAncestor("C:\\", { isTargetDir: false, isDriveRoot: true }, badRootExec),
+        ).toThrow(/control drive root granting unsafe windows rights/i);
+
+        const badWs = join(root, `win-drive-root-unsafe-${i}`);
+        mkdirSync(badWs, { mode: 0o755 });
+        expect(() =>
+          writeLauncherControlFile(join(badWs, ".peekfeed", "launcher.json"), rec, {
+            platform: "win32",
+            execFileSync: badRootExec,
+          }),
+        ).toThrow(/control drive root granting unsafe windows rights/i);
+        expect(existsSync(join(badWs, ".peekfeed"))).toBe(false);
+      }
+    });
+
     test("win32 aborts fail-closed across publication stages if an ancestor DACL becomes peer-writable mid-operation", () => {
       const stagesToTest: Array<{ stage: "before-stage" | "before-secret-write" | "before-link"; expectSecretWritten: boolean }> = [
         { stage: "before-stage", expectSecretWritten: false },
@@ -2343,7 +2580,7 @@ describe("control-file.ts hardening", () => {
       const victimDir = join(root, "win-victim-dir");
       mkdirSync(victimDir, { mode: 0o755 });
       const symlinkDir = join(root, "win-symlink-dir");
-      symlinkSync(victimDir, symlinkDir);
+      symlinkSync(victimDir, symlinkDir, dirSymlinkType);
       const regularFile = join(root, "win-regular-file");
       writeFileSync(regularFile, "not-a-dir\n");
 
@@ -2387,7 +2624,7 @@ describe("control-file.ts hardening", () => {
           enforceWindowsPrivateAcl: (targetPath, opts) => {
             if (opts.isDirectory && targetPath === swapDir) {
               renameSync(swapDir, movedDir);
-              symlinkSync(victimDir, swapDir);
+              symlinkSync(victimDir, swapDir, dirSymlinkType);
             }
           },
           openSync: ((p, flags, mode) => {

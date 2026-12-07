@@ -402,13 +402,13 @@ function evaluateCodexCallOutput(payload: JsonObject, nonce: string): "confirmed
         : typeof parsedObj.stdout === "string"
           ? parsedObj.stdout
           : "";
-    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text)) return "denied";
+    if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(text) || CODEX_DENIAL_TEXT_RE.test(text)) return "denied";
     return outputContainsStandaloneNonceLine(text, nonce) ? "confirmed" : "none";
   }
   if (typeof rawOutput === "string") {
     if (CODEX_NON_ZERO_EXIT_BANNER_RE.test(rawOutput)) return "denied";
-    if (outputContainsStandaloneNonceLine(rawOutput, nonce)) return "confirmed";
     if (CODEX_DENIAL_TEXT_RE.test(rawOutput)) return "denied";
+    if (outputContainsStandaloneNonceLine(rawOutput, nonce)) return "confirmed";
   }
   return "none";
 }
@@ -580,7 +580,6 @@ export function transcriptLinesHaveBindExecution(
     const requestedBindCallIds = new Set<string>();
     const confirmedCallIds = new Set<string>();
     const deniedCallIds = new Set<string>();
-    let unkeyedExecBeginConfirmed = false;
 
     for (const rawLine of lines) {
       const trimmed = rawLine.trim();
@@ -655,17 +654,16 @@ export function transcriptLinesHaveBindExecution(
       if (record.type === "event_msg") {
         if (payload.type === "exec_command_begin") {
           const callId = nonEmptyTrimmedString(payload.call_id);
+          if (!callId) continue;
+          if (payload.is_error === true || isFailedToolStatus(payload.status)) {
+            deniedCallIds.add(callId);
+            continue;
+          }
           if (payload.command !== undefined) {
             const cmd = commandFromSchema(payload, { field: "command", valueKind: "argv" });
             if (cmd !== undefined && commandMatchesBindNonce(cmd, nonce)) {
-              if (callId) {
-                confirmedCallIds.add(callId);
-              } else {
-                unkeyedExecBeginConfirmed = true;
-              }
+              requestedBindCallIds.add(callId);
             }
-          } else if (callId && requestedBindCallIds.has(callId)) {
-            confirmedCallIds.add(callId);
           }
           continue;
         }
@@ -673,27 +671,30 @@ export function transcriptLinesHaveBindExecution(
           const callId = nonEmptyTrimmedString(payload.call_id);
           if (!callId) continue;
           const failed =
-            (typeof payload.exit_code === "number" && payload.exit_code !== 0) ||
+            (payload.exit_code !== undefined && payload.exit_code !== 0) ||
             payload.is_error === true ||
             isFailedToolStatus(payload.status);
           if (failed) {
             deniedCallIds.add(callId);
             continue;
           }
-          if (!requestedBindCallIds.has(callId)) continue;
           const output =
             (typeof payload.aggregated_output === "string" && payload.aggregated_output) ||
             (typeof payload.formatted_output === "string" && payload.formatted_output) ||
             (typeof payload.stdout === "string" && payload.stdout) ||
             "";
-          if (output && !CODEX_NON_ZERO_EXIT_BANNER_RE.test(output) && outputContainsStandaloneNonceLine(output, nonce)) {
+          if (output && (CODEX_NON_ZERO_EXIT_BANNER_RE.test(output) || CODEX_DENIAL_TEXT_RE.test(output))) {
+            deniedCallIds.add(callId);
+            continue;
+          }
+          if (!requestedBindCallIds.has(callId)) continue;
+          if (output && outputContainsStandaloneNonceLine(output, nonce)) {
             confirmedCallIds.add(callId);
           }
         }
       }
     }
 
-    if (unkeyedExecBeginConfirmed) return true;
     for (const callId of confirmedCallIds) {
       if (!deniedCallIds.has(callId)) return true;
     }
