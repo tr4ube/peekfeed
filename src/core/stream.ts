@@ -26,6 +26,7 @@ import {
 } from "./model.ts";
 import {
   evaluateScope,
+  isOmittedTimestampEvent,
   sliceEventsForScope,
   type EvaluateScopeOptions,
   type ScopeEvaluation,
@@ -582,7 +583,7 @@ export class SharedStreamSession {
     | { ok: false; reason: "invalid_timestamp" | NonNullable<ScopeEvaluation["reason"]> } {
     let effectiveEvent = rawEvent;
     if (!isValidTimestampMs(rawEvent.ts)) {
-      if (!this.isOmittedTimestampEvent(rawEvent)) {
+      if (!isOmittedTimestampEvent(rawEvent)) {
         return { ok: false, reason: "invalid_timestamp" };
       }
       if (this.isTimeBasedCutoff()) {
@@ -1003,13 +1004,6 @@ export class SharedStreamSession {
   private isTimeBasedCutoff(): boolean {
     const mode = this.stream.scope.cutoff.mode;
     return mode === "from_now" || mode === "time_window";
-  }
-
-  private isOmittedTimestampEvent(rawEvent: RawAgentEvent): boolean {
-    return (
-      rawEvent.tsOmitted === true &&
-      (rawEvent.ts === undefined || Number.isNaN(rawEvent.ts))
-    );
   }
 
   private registerEventId(

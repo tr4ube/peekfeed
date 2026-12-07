@@ -458,12 +458,100 @@ function formatResolvedPath(resolved: ResolvedPath): string {
   return `${resolved.root}${joined}`;
 }
 
+function isResolvedWithin(target: ResolvedPath, base: ResolvedPath): boolean {
+  return (
+    target.root === base.root &&
+    target.segments.length >= base.segments.length &&
+    base.segments.every((segment, idx) => target.segments[idx] === segment)
+  );
+}
+
+function computeContainmentFloor(
+  anchor: ResolvedPath,
+  containmentBases?: readonly (ResolvedPath | undefined)[],
+): number {
+  if (!containmentBases) {
+    return 0;
+  }
+  let floor = 0;
+  for (const base of containmentBases) {
+    if (base && isResolvedWithin(anchor, base) && base.segments.length > floor) {
+      floor = base.segments.length;
+    }
+  }
+  return floor;
+}
+
 /**
- * Resolve `input` and, when it is relative, anchor it at the absolute `relativeTo`. The relative
- * part is re-parsed with the anchor's separator flavor, so on a POSIX anchor `\` stays literal.
- * Returns `null` when the input is relative and there is no resolvable absolute anchor.
+ * Parse a relative `input` using `anchor.flavor` and resolve its `.` / `..` segments against
+ * `anchor.segments`. When `minDepth` is provided, every intermediate step must remain at or
+ * above that depth so relative traversal cannot climb out of an enclosing containment root and
+ * bounce back in (e.g. `../repo/a.ts` from `/repo`).
+ *
+ * Returns `null` if `input` is invalid, ambiguous, absolute (carries a root), or climbs past
+ * the allowed floor (depth 0 or `minDepth`).
  */
-function resolveAnchored(input: string, relativeTo: string | undefined): ResolvedPath | null {
+function resolveRelativeAgainstAnchor(
+  input: unknown,
+  anchor: ResolvedPath,
+  minDepth = 0,
+): ResolvedPath | null {
+  if (typeof input !== "string" || !input || input.includes("\0")) {
+    return null;
+  }
+
+  const flavor = detectPathFlavor(input, anchor.flavor);
+  if (!flavor) {
+    return null;
+  }
+
+  const path = flavor === "win32" ? input.replaceAll("\\", "/") : input;
+
+  if (
+    flavor === "win32" &&
+    (/^\/\/[?.]\//.test(path) || WIN_DRIVE_RE.test(path) || /^\/\/[^/]/.test(path))
+  ) {
+    return null;
+  }
+  if (path.startsWith("/")) {
+    return null;
+  }
+
+  const floor = Math.max(0, minDepth);
+  if (anchor.segments.length < floor) {
+    return null;
+  }
+
+  const segments = [...anchor.segments];
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (segments.length <= floor) {
+        return null;
+      }
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+
+  return { root: anchor.root, segments, flavor: anchor.flavor };
+}
+
+/**
+ * Resolve `input` and, when it is relative, anchor it at the absolute `relativeTo` by resolving
+ * its dot segments against the anchor's depth. The relative part is parsed with the anchor's
+ * separator flavor, so on a POSIX anchor `\` stays literal. Returns `null` when the input is
+ * relative and there is no resolvable absolute anchor, or when traversal climbs past the root
+ * (or past any enclosing containment base).
+ */
+function resolveAnchored(
+  input: string,
+  relativeTo: string | undefined,
+  containmentBases?: readonly (ResolvedPath | undefined)[],
+): ResolvedPath | null {
   // Absolute inputs carry their own flavor; the relative-flavor argument only matters otherwise.
   const parsed = parseAndResolvePath(input, "posix");
   if (parsed && parsed.root !== "") {
@@ -476,11 +564,8 @@ function resolveAnchored(input: string, relativeTo: string | undefined): Resolve
   if (!base || base.root === "") {
     return null;
   }
-  const target = parseAndResolvePath(input, base.flavor);
-  if (!target || target.root !== "") {
-    return null;
-  }
-  return { root: base.root, segments: [...base.segments, ...target.segments], flavor: base.flavor };
+  const floor = computeContainmentFloor(base, containmentBases);
+  return resolveRelativeAgainstAnchor(input, base, floor);
 }
 
 /**
@@ -794,7 +879,7 @@ export function isPathWithin(
     }
     if (effectiveRelativeTo === undefined) {
       return {
-        target: resolveAnchored(effectiveTargetPath, wsRoot),
+        target: resolveAnchored(effectiveTargetPath, wsRoot, [parsedWs, effectiveBase]),
         rawTargetFs: pathApi.isAbsolute(wsRoot)
           ? joinPreservingSegments(wsRoot, effectiveTargetPath, platform)
           : null,
@@ -803,29 +888,30 @@ export function isPathWithin(
     const parsedRelAnchorAbs = parseAndResolvePath(effectiveRelativeTo, "posix");
     if (parsedRelAnchorAbs && parsedRelAnchorAbs.root !== "") {
       return {
-        target: resolveAnchored(effectiveTargetPath, effectiveRelativeTo),
+        target: resolveAnchored(effectiveTargetPath, effectiveRelativeTo, [parsedWs, effectiveBase]),
         rawTargetFs: pathApi.isAbsolute(effectiveRelativeTo)
           ? joinPreservingSegments(effectiveRelativeTo, effectiveTargetPath, platform)
           : null,
       };
     }
-    const relAnchor = parseAndResolvePath(effectiveRelativeTo, parsedWs.flavor);
-    if (!relAnchor || relAnchor.root !== "") {
+    const anchoredRelBase = resolveRelativeAgainstAnchor(
+      effectiveRelativeTo,
+      parsedWs,
+      parsedWs.segments.length,
+    );
+    if (!anchoredRelBase) {
       return null;
     }
-    const relTarget = parseAndResolvePath(effectiveTargetPath, parsedWs.flavor);
-    if (!relTarget || relTarget.root !== "") {
+    const floor = computeContainmentFloor(anchoredRelBase, [parsedWs, effectiveBase]);
+    const resolvedTarget = resolveRelativeAgainstAnchor(effectiveTargetPath, anchoredRelBase, floor);
+    if (!resolvedTarget) {
       return null;
     }
     const anchoredRelativeToRawFs = pathApi.isAbsolute(wsRoot)
       ? joinPreservingSegments(wsRoot, effectiveRelativeTo, platform)
       : null;
     return {
-      target: {
-        root: parsedWs.root,
-        segments: [...parsedWs.segments, ...relAnchor.segments, ...relTarget.segments],
-        flavor: parsedWs.flavor,
-      },
+      target: resolvedTarget,
       rawTargetFs:
         anchoredRelativeToRawFs !== null
           ? joinPreservingSegments(anchoredRelativeToRawFs, effectiveTargetPath, platform)
@@ -898,15 +984,8 @@ export function isPathWithin(
       if (!anchor || anchor.root !== "") {
         return false;
       }
-      const relTarget = parseAndResolvePath(effectiveTargetPath, anchor.flavor);
-      if (!relTarget || relTarget.root !== "") {
-        return false;
-      }
-      target = {
-        root: "",
-        segments: [...anchor.segments, ...relTarget.segments],
-        flavor: anchor.flavor,
-      };
+      const floor = computeContainmentFloor(anchor, [effectiveBase]);
+      target = resolveRelativeAgainstAnchor(effectiveTargetPath, anchor, floor);
     }
   } else if (effectiveWorkspaceRoot !== undefined) {
     const parsedWs = parseAndResolvePath(effectiveWorkspaceRoot);
@@ -930,7 +1009,7 @@ export function isPathWithin(
       }
     }
   } else {
-    target = resolveAnchored(effectiveTargetPath, effectiveRelativeTo);
+    target = resolveAnchored(effectiveTargetPath, effectiveRelativeTo, [effectiveBase]);
     rawTargetFs = pathApi.isAbsolute(effectiveTargetPath)
       ? effectiveTargetPath
       : effectiveRelativeTo !== undefined && pathApi.isAbsolute(effectiveRelativeTo)
@@ -938,13 +1017,7 @@ export function isPathWithin(
         : null;
   }
 
-  if (!target) {
-    return false;
-  }
-  if (target.root !== effectiveBase.root || target.segments.length < effectiveBase.segments.length) {
-    return false;
-  }
-  if (!effectiveBase.segments.every((segment, idx) => target.segments[idx] === segment)) {
+  if (!target || !isResolvedWithin(target, effectiveBase)) {
     return false;
   }
 
@@ -1215,6 +1288,21 @@ export function evaluateScope(
 }
 
 /**
+ * Returns true for historical records whose timestamp was genuinely omitted (e.g. generic JSONL
+ * history rows without a `ts` field), distinct from explicitly malformed/invalid timestamps.
+ */
+export function isOmittedTimestampEvent(event: RawAgentEvent): boolean {
+  return (
+    event.tsOmitted === true &&
+    (event.ts === undefined || Number.isNaN(event.ts))
+  );
+}
+
+function hasEligibleEventTimestamp(event: RawAgentEvent): boolean {
+  return isValidDateTimestamp(event.ts) || isOmittedTimestampEvent(event);
+}
+
+/**
  * Slices a historical event batch (e.g. from a persistent bot channel or long session)
  * according to `scope.cutoff` (`last_n`, `since_event`, `time_window`, `from_now`, `all`)
  * and `scope.filter` so hosts can share "the work we were just doing" safely.
@@ -1234,7 +1322,9 @@ export function sliceEventsForScope(
     candidates = [...events];
   }
 
-  const filtered = candidates.filter((ev) => evaluateScope(ev, scope, options).allowed);
+  const filtered = candidates.filter(
+    (ev) => hasEligibleEventTimestamp(ev) && evaluateScope(ev, scope, options).allowed,
+  );
 
   if (cutoff.mode === "last_n") {
     if (!Number.isFinite(cutoff.count) || cutoff.count <= 0) {

@@ -6782,6 +6782,9 @@ describe("Astra security & correctness regression hardening", () => {
       'reader --input="path/.en\\\r\nv"',
       "cat private\\\n\\ dir/note.txt",
       "cat foo\\\\\n.env",
+      'echo "don\'t" .en\\\nv',
+      'echo \'foo"bar\' .en\\\nv',
+      'echo "a\\"b\'c" .en\\\nv',
     ];
 
     for (const [idx, cmd] of blockedCommands.entries()) {
@@ -6807,6 +6810,12 @@ describe("Astra security & correctness regression hardening", () => {
       "cat src/re\\\nadme.md",
       'cat "src/re\\\r\nadme.md"',
       "echo foo\\\\\nbar",
+      // Single-quoted strings preserve literal backslash-newline in POSIX shells.
+      "echo '.en\\\nv'",
+      "echo '.en\\\r\nv'",
+      "echo 'private\\\n dir/note.txt'",
+      'echo "don\'t" \'.en\\\nv\'',
+      "reader --input='.en\\\nv'",
     ];
     for (const [idx, cmd] of benignCommands.entries()) {
       expect(blocklist.containsBlockedPathReference(cmd), `continuation allowed: ${JSON.stringify(cmd)}`).toBe(false);
@@ -7030,5 +7039,259 @@ describe("Astra security & correctness regression hardening", () => {
       reason: "workspace_drift",
       offendingPath: "..\\alias\\..\\w\\file",
     });
+  });
+
+  test("47. evaluateScope allows valid sibling paths from nested working directories while rejecting escapes outside project", () => {
+    const projectScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "/repo" },
+    };
+
+    const makeFileChange = (id: string, filePath: string, repoPath: string): RawAgentEvent => ({
+      id,
+      ts: 1_000,
+      kind: "file_change",
+      filePath,
+      changeType: "modify",
+      context: { repoPath },
+    });
+
+    // Exact regression scenario: project `/repo`, event rooted at `/repo/packages/app`, touching `../shared/index.ts`.
+    expect(
+      evaluateScope(makeFileChange("sib-ok-1", "../shared/index.ts", "/repo/packages/app"), projectScope),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateScope(makeFileChange("sib-ok-2", "../../README.md", "/repo/packages/app"), projectScope),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateScope(makeFileChange("sib-ok-3", "src/../../shared/index.ts", "/repo/packages/app"), projectScope),
+    ).toEqual({ allowed: true });
+
+    // Genuine escapes outside `/repo` and bounce-out-and-back-in traversals are rejected as repo_mismatch.
+    const rejectedCases: Array<{ id: string; filePath: string; repoPath: string }> = [
+      { id: "esc-etc", filePath: "../../../etc/passwd", repoPath: "/repo/packages/app" },
+      { id: "esc-above-root", filePath: "../../../../etc/passwd", repoPath: "/repo/packages/app" },
+      { id: "esc-other-repo", filePath: "../../../other-repo/file.ts", repoPath: "/repo/packages/app" },
+      { id: "esc-shallow-other", filePath: "../../other-repo/file.ts", repoPath: "/repo/app" },
+      { id: "esc-bounce-nested", filePath: "../../../repo/packages/shared/index.ts", repoPath: "/repo/packages/app" },
+      { id: "esc-bounce-root", filePath: "../repo/a.ts", repoPath: "/repo" },
+    ];
+    for (const tc of rejectedCases) {
+      expect(
+        evaluateScope(makeFileChange(tc.id, tc.filePath, tc.repoPath), projectScope),
+        `expected repo_mismatch for ${tc.filePath} from ${tc.repoPath}`,
+      ).toEqual({ allowed: false, reason: "repo_mismatch" });
+    }
+
+    // Relative project filter with relative event root (no workspaceRoot) also resolves against anchor depth.
+    const relNoWsScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "repo" },
+    };
+    expect(
+      evaluateScope(makeFileChange("rel-ok", "../shared/index.ts", "repo/packages/app"), relNoWsScope),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateScope(makeFileChange("rel-esc", "../../../other-repo/file.ts", "repo/packages/app"), relNoWsScope),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // On-disk canonical project and workspace containment checks still enforce real symlink boundaries.
+    const root = createFixtureDir();
+    const repo = join(root, "repo");
+    const appDir = join(repo, "packages", "app");
+    const sharedDir = join(repo, "packages", "shared");
+    const outsideDir = join(root, "other-repo");
+    mkdirSync(appDir, { recursive: true });
+    mkdirSync(sharedDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(sharedDir, "index.ts"), "export const shared = 1;\n", "utf8");
+    writeFileSync(join(outsideDir, "file.ts"), "export const outside = 1;\n", "utf8");
+
+    const diskScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: repo },
+    };
+    expect(
+      evaluateScope(makeFileChange("disk-ok", "../shared/index.ts", appDir), diskScope, {
+        workspaceRoot: repo,
+      }),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateScope(makeFileChange("disk-esc", "../../../other-repo/file.ts", appDir), diskScope, {
+        workspaceRoot: repo,
+      }),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    // Relative project filter + relative event root anchored to workspaceRoot on disk.
+    const relWsScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "packages" },
+    };
+    expect(
+      evaluateScope(makeFileChange("rel-ws-ok", "../shared/index.ts", "packages/app"), relWsScope, {
+        workspaceRoot: repo,
+      }),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateScope(makeFileChange("rel-ws-esc", "../../other-repo/file.ts", "packages/app"), relWsScope, {
+        workspaceRoot: repo,
+      }),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+
+    if (process.platform !== "win32") {
+      // Symlinked sibling directory escaping outside repo must still be rejected canonically.
+      symlinkSync(outsideDir, join(repo, "packages", "escaped-shared"), "dir");
+      expect(
+        evaluateScope(
+          makeFileChange("disk-symlink-esc", "../escaped-shared/file.ts", appDir),
+          diskScope,
+          { workspaceRoot: repo },
+        ),
+      ).toEqual({ allowed: false, reason: "repo_mismatch" });
+    }
+
+    // Win32 drive-letter nested working directory also allows in-project sibling and blocks escapes.
+    const winScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "C:\\repo" },
+    };
+    const winOpts = {
+      platform: "win32" as const,
+      fsOps: {
+        realpathSync: (p: string) => p,
+        lstatSync: () => ({ isSymbolicLink: () => false }),
+        readlinkSync: () => {
+          throw new Error("unexpected readlinkSync");
+        },
+      },
+    };
+    expect(
+      evaluateScope(makeFileChange("win-ok", "..\\shared\\index.ts", "C:\\repo\\packages\\app"), winScope, winOpts),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateScope(
+        makeFileChange("win-esc", "..\\..\\..\\other-repo\\file.ts", "C:\\repo\\packages\\app"),
+        winScope,
+        winOpts,
+      ),
+    ).toEqual({ allowed: false, reason: "repo_mismatch" });
+  });
+
+  test("48. explicitly invalid timestamps do not consume last_n slots while omitted-timestamp history remains eligible", async () => {
+    const fixedNow = 1_760_000_000_000;
+
+    // 1. Exact regression scenario: last_n: 1 with [validMsg, malformedTsMsg] must publish validMsg.
+    const validMsg: RawAgentEvent = {
+      id: "msg-valid-1",
+      ts: fixedNow - 1_000,
+      kind: "message",
+      role: "assistant",
+      text: "Valid message that must be published",
+    };
+    const malformedCases: Array<{ label: string; event: RawAgentEvent }> = [
+      {
+        label: "NaN without tsOmitted",
+        event: { id: "bad-nan", ts: Number.NaN, kind: "message", role: "assistant", text: "bad" },
+      },
+      {
+        label: "string timestamp",
+        event: { id: "bad-str", ts: "not-a-ts" as unknown as number, kind: "message", role: "assistant", text: "bad" },
+      },
+      {
+        label: "null timestamp",
+        event: { id: "bad-null", ts: null as unknown as number, kind: "message", role: "assistant", text: "bad" },
+      },
+      {
+        label: "Infinity timestamp",
+        event: { id: "bad-inf", ts: Number.POSITIVE_INFINITY, kind: "message", role: "assistant", text: "bad" },
+      },
+      {
+        label: "out-of-range timestamp",
+        event: { id: "bad-oor", ts: 1e20, kind: "message", role: "assistant", text: "bad" },
+      },
+      {
+        label: "spoofed tsOmitted with invalid string ts",
+        event: {
+          id: "bad-spoof",
+          ts: "bad" as unknown as number,
+          tsOmitted: true,
+          kind: "message",
+          role: "assistant",
+          text: "bad",
+        },
+      },
+    ];
+
+    for (const tc of malformedCases) {
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom", sessionId: `last-n-1-${tc.label}` },
+        scope: { kind: "session", cutoff: { mode: "last_n", count: 1 } },
+        clock: () => fixedNow,
+      });
+      const results = session.ingestBatch([validMsg, tc.event]);
+      expect(results, `last_n: 1 results for ${tc.label}`).toHaveLength(1);
+      expect(results[0]!.status, `last_n: 1 status for ${tc.label}`).toBe("emitted");
+      expect(session.getHostPreviewEvents().map((e) => e.id), `published ids for ${tc.label}`).toEqual([
+        "msg-valid-1",
+      ]);
+    }
+
+    // 2. Multi-item batch from GenericJsonlAdapter.readHistory mixing valid, omitted-ts, and malformed-ts rows.
+    const dir = createFixtureDir();
+    const jsonlPath = join(dir, "last-n-mixed.jsonl");
+    writeFileSync(
+      jsonlPath,
+      [
+        JSON.stringify({ id: "m-valid-old", ts: fixedNow - 5_000, kind: "message", role: "assistant", text: "Older valid" }),
+        JSON.stringify({ id: "m-omitted", kind: "message", role: "assistant", text: "Omitted-ts history row" }),
+        JSON.stringify({ id: "m-valid-new", ts: fixedNow - 1_000, kind: "message", role: "assistant", text: "Latest valid" }),
+        JSON.stringify({ id: "m-bad-str", ts: "bad", kind: "message", role: "assistant", text: "Malformed string ts" }),
+        JSON.stringify({ id: "m-bad-null", ts: null, kind: "message", role: "assistant", text: "Malformed null ts" }),
+        JSON.stringify({ id: "m-bad-spoof", ts: 1e20, tsOmitted: true, kind: "message", role: "assistant", text: "Spoofed out-of-range ts" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const adapter = new GenericJsonlAdapter({ filePath: jsonlPath });
+    const [desc] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(desc!);
+    expect(history).toHaveLength(6);
+
+    // last_n: 1 selects `m-valid-new`, skipping all 3 trailing malformed-ts rows.
+    const last1Session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "last-n-mixed-1" },
+      scope: { kind: "session", cutoff: { mode: "last_n", count: 1 } },
+      clock: () => fixedNow,
+    });
+    last1Session.ingestBatch(history);
+    expect(last1Session.getHostPreviewEvents().map((e) => e.id)).toEqual(["m-valid-new"]);
+
+    // last_n: 2 selects both `m-omitted` (omitted-ts history remains eligible with finite display ts) and `m-valid-new`.
+    const last2Session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "last-n-mixed-2" },
+      scope: { kind: "session", cutoff: { mode: "last_n", count: 2 } },
+      clock: () => fixedNow,
+    });
+    last2Session.ingestBatch(history);
+    const publishedLast2 = last2Session.getHostPreviewEvents();
+    expect(publishedLast2.map((e) => e.id)).toEqual(["m-omitted", "m-valid-new"]);
+    expect(publishedLast2[0]!.ts).toBe(fixedNow);
+    expect(publishedLast2[1]!.ts).toBe(fixedNow - 1_000);
+
+    // Omitted-ts history row followed by malformed-ts row under last_n: 1 still publishes the omitted-ts row.
+    const last1OmittedSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "last-n-omitted-1" },
+      scope: { kind: "session", cutoff: { mode: "last_n", count: 1 } },
+      clock: () => fixedNow,
+    });
+    last1OmittedSession.ingestBatch([history[1]!, history[3]!]);
+    const publishedOmitted = last1OmittedSession.getHostPreviewEvents();
+    expect(publishedOmitted.map((e) => e.id)).toEqual(["m-omitted"]);
+    expect(publishedOmitted[0]!.ts).toBe(fixedNow);
   });
 });

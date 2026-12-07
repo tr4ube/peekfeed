@@ -844,13 +844,74 @@ interface ShellCommandToken {
   hasEscape: boolean;
 }
 
+function findClosingDoubleQuote(text: string, openIdx: number, platform: NodeJS.Platform): number {
+  let j = openIdx + 1;
+  const len = text.length;
+  while (j < len) {
+    const ch = text[j]!;
+    if (ch === "\\" && j + 1 < len) {
+      const next = text[j + 1]!;
+      if (next === "\n") {
+        j += 2;
+        continue;
+      }
+      if (next === "\r" && j + 2 < len && text[j + 2] === "\n") {
+        j += 3;
+        continue;
+      }
+      if (next === '"' || (platform !== "win32" && next === "\\")) {
+        j += 2;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      return j;
+    }
+    j += 1;
+  }
+  return -1;
+}
+
 function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): ShellCommandToken[] {
   const results: ShellCommandToken[] = [];
   let i = 0;
   const len = text.length;
+  let inDoubleQuote = false;
+  let noMoreSingleQuote = false;
+  let noMoreDoubleQuote = false;
 
   while (i < len) {
-    while (i < len && isCommandDelimiter(text[i]!)) {
+    while (i < len) {
+      const ch = text[i]!;
+      if (ch === "'" && !inDoubleQuote && !noMoreSingleQuote) {
+        const closeIdx = text.indexOf("'", i + 1);
+        if (closeIdx !== -1) {
+          // Single-quoted spans are literal in POSIX shells (no backslash-newline
+          // continuation or backslash unescaping); quotedRe and
+          // extractCompositeQuotedTokens inspect their verbatim contents.
+          i = closeIdx + 1;
+          continue;
+        }
+        noMoreSingleQuote = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        if (inDoubleQuote) {
+          inDoubleQuote = false;
+        } else if (!noMoreDoubleQuote) {
+          if (findClosingDoubleQuote(text, i, platform) !== -1) {
+            inDoubleQuote = true;
+          } else {
+            noMoreDoubleQuote = true;
+          }
+        }
+        i += 1;
+        continue;
+      }
+      if (!isCommandDelimiter(ch)) {
+        break;
+      }
       i += 1;
     }
     if (i >= len) {
@@ -877,6 +938,13 @@ function extractShellEscapedTokens(text: string, platform: NodeJS.Platform): She
           raw += "\\\r\n";
           hasEscape = true;
           i += 3;
+          continue;
+        }
+        if (inDoubleQuote && next === '"') {
+          raw += '\\"';
+          unescaped += '"';
+          hasEscape = true;
+          i += 2;
           continue;
         }
         if (isHorizontalWhitespace(next)) {
