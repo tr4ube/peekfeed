@@ -24,6 +24,7 @@ import {
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
   renderOpenGraphMetaTags,
+  shellQuotePosix,
 } from "../web/discord.ts";
 import { renderGuestUiHtml, renderHostUiHtml } from "../web/ui.ts";
 
@@ -1067,7 +1068,7 @@ export class PeekfeedSidecarServer {
         sendText(
           res,
           403,
-          `This peekfeed session requires host knock approval.\nOpen ${this.shareUrl} or connect via: peekfeed mcp ${this.shareUrl}\n`,
+          `This peekfeed session requires host knock approval.\nOpen ${this.shareUrl} or connect via: peekfeed mcp ${shellQuotePosix(this.shareUrl)}\n`,
           "text/plain; charset=utf-8",
         );
         return;

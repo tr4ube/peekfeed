@@ -177,9 +177,13 @@ export function resolveLocalHostConnection(
           "Refusing to read peekfeed host metadata not owned by current user",
         );
       }
-      if ((stat.mode & 0o022) !== 0) {
+      if ((stat.mode & 0o077) !== 0) {
+        const permDesc =
+          (stat.mode & 0o022) !== 0
+            ? "group- or world-writable"
+            : "group- or world-accessible";
         throw new PublisherConfigError(
-          "Refusing to read peekfeed host metadata with group- or world-writable permissions",
+          `Refusing to read peekfeed host metadata with ${permDesc} permissions (owner-only 0600 required)`,
         );
       }
       const isStickyRootDir = dirStat.uid === 0 && (dirStat.mode & 0o1000) !== 0;

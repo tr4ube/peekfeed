@@ -20,7 +20,7 @@ describe("formatDiscordShareMessage", () => {
     expect(msg).toContain(
       "`この共有セッションを読んで今の作業状況を教えて: https://demo.example.test/context.md`",
     );
-    expect(msg).toContain("[REDACTED:API_KEY]");
+    expect(msg).toContain("\\[REDACTED:API\\_KEY\\]");
     expect(msg).not.toContain("sk-test-DUMMYKEY0123456789ABCDEF");
     expect(msg).not.toContain("dummy.user@example.test");
 

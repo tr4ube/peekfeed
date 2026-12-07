@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import {
   fetchWatchEvents,
+  formatShareCliCommands,
   formatWatchEventLine,
   knockAndWaitForApproval,
   stringifySafeJsonLine,
@@ -2089,9 +2090,9 @@ describe("formatDiscordShareMessage hardening", () => {
     expect(quoteLine).not.toMatch(/<@!?&?\d+>/);
     expect(quoteLine).toContain("@\u200beveryone");
     expect(quoteLine).toContain("@\u200bHERE");
-    expect(quoteLine).toContain("<@\u200b12345>");
-    expect(quoteLine).toContain("<@\u200b!67890>");
-    expect(quoteLine).toContain("<@\u200b&999>");
+    expect(quoteLine).toContain("\\<@\u200b12345\\>");
+    expect(quoteLine).toContain("\\<@\u200b!67890\\>");
+    expect(quoteLine).toContain("\\<@\u200b&999\\>");
   });
 
   test("strips control chars and percent-encodes backticks/mentions/markdown chars in shareUrl and contextUrl while preserving query params", () => {
@@ -2222,7 +2223,7 @@ describe("formatDiscordShareMessage hardening", () => {
     });
     expect(splitEmailMsg).not.toContain("alice@example.test");
     expect(splitEmailMsg).not.toContain("bob@example.test");
-    expect(splitEmailMsg).toContain("[REDACTED:EMAIL]");
+    expect(splitEmailMsg).toContain("\\[REDACTED:EMAIL\\]");
 
     // Regression: U+200C (ZWNJ), U+200D (ZWJ), and U+00AD (SHY) placed immediately before '@'
     // or inside API keys must be stripped before scrubbing in both Discord and OpenGraph output.
@@ -2236,7 +2237,7 @@ describe("formatDiscordShareMessage hardening", () => {
     });
     const zwnjZwjQuoteLine = zwnjZwjDiscord.split("\n").find((l) => l.startsWith("> ")) ?? "";
     expect(zwnjZwjQuoteLine).toBe(
-      "> Reach [REDACTED:EMAIL], [REDACTED:EMAIL], [REDACTED:EMAIL]",
+      "> Reach \\[REDACTED:EMAIL\\], \\[REDACTED:EMAIL\\], \\[REDACTED:EMAIL\\]",
     );
     expect(zwnjZwjDiscord).not.toContain("carol");
     expect(zwnjZwjDiscord).not.toContain("dave");
@@ -2251,7 +2252,7 @@ describe("formatDiscordShareMessage hardening", () => {
     });
     expect(zwnjZwjSecretDiscord).not.toContain("DUMMYKEY01234567");
     expect(zwnjZwjSecretDiscord).not.toContain("DUMMYTOKEN0123456789");
-    expect(zwnjZwjSecretDiscord).toContain("[REDACTED:API_KEY]");
+    expect(zwnjZwjSecretDiscord).toContain("\\[REDACTED:API\\_KEY\\]");
 
     const zwnjZwjOg = renderOpenGraphMetaTags({
       shareUrl: "https://live.example.test/",
@@ -2284,7 +2285,7 @@ describe("formatDiscordShareMessage hardening", () => {
       state: "active",
     });
     const vsQuoteLine = vsDiscord.split("\n").find((l) => l.startsWith("> ")) ?? "";
-    expect(vsQuoteLine).toBe("> Ping [REDACTED:EMAIL] and [REDACTED:EMAIL]");
+    expect(vsQuoteLine).toBe("> Ping \\[REDACTED:EMAIL\\] and \\[REDACTED:EMAIL\\]");
     expect(vsDiscord).not.toContain("frank");
     expect(vsDiscord).not.toContain("grace");
     expect(vsDiscord).not.toContain("@example.test");
@@ -2314,7 +2315,7 @@ describe("formatDiscordShareMessage hardening", () => {
     });
     expect(splitSecretMsg).not.toContain("sk-test-DUMMYKEY01234567");
     expect(splitSecretMsg).not.toContain("ghp_DUMMYTOKEN0123456789");
-    expect(splitSecretMsg).toContain("[REDACTED:API_KEY]");
+    expect(splitSecretMsg).toContain("\\[REDACTED:API\\_KEY\\]");
 
     const ogHtml = renderOpenGraphMetaTags({
       shareUrl: "https://live.example.test/",
@@ -3741,5 +3742,340 @@ describe("PR #28 Astra re-review regression tests", () => {
     } finally {
       await close();
     }
+  });
+
+  test("CLI copyable commands POSIX single-quote URLs (including ?a=1&b=2) and --token arguments", async () => {
+    const parseShellWords = (cmd: string): string[] => {
+      const shRes = Bun.spawnSync(
+        ["sh", "-c", `set -- ${cmd}; printf '%s\\n' "$#" "$@"`],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(shRes.exitCode).toBe(0);
+      const lines = shRes.stdout.toString("utf8").trimEnd().split("\n");
+      const count = Number(lines[0]);
+      const words = lines.slice(1);
+      expect(words).toHaveLength(count);
+      return words;
+    };
+
+    // 1. Two-parameter URL (?a=1&b=2) and single-quote/shell-metachar token survive as single shell arguments.
+    const twoParamUrl = "https://tunnel.example.test/share?a=1&b=2";
+    const quotedBasic = formatShareCliCommands(twoParamUrl);
+    expect(quotedBasic.mcpCommand).toBe(`bun run src/cli.ts mcp '${twoParamUrl}'`);
+    expect(quotedBasic.watchCommand).toBe(`bun run src/cli.ts watch '${twoParamUrl}' --json`);
+    expect(parseShellWords(quotedBasic.mcpCommand)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      twoParamUrl,
+    ]);
+    expect(parseShellWords(quotedBasic.watchCommand)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "watch",
+      twoParamUrl,
+      "--json",
+    ]);
+
+    const trickyUrl = "https://tunnel.example.test/s/demo's?a=1&b=2&c=$HOME;id";
+    const trickyToken = "tok'en&val$HOME;id";
+    const quotedWithToken = formatShareCliCommands(trickyUrl, { token: trickyToken });
+    expect(parseShellWords(quotedWithToken.mcpCommand)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "mcp",
+      trickyUrl,
+      "--token",
+      trickyToken,
+    ]);
+    expect(parseShellWords(quotedWithToken.watchCommand)).toEqual([
+      "bun",
+      "run",
+      "src/cli.ts",
+      "watch",
+      trickyUrl,
+      "--json",
+    ]);
+
+    // 2. End-to-end CLI `share --demo --no-tui` (both --json and plain text) quotes ?a=1&b=2 in emitted commands.
+    const workDir = mkdtempSync(resolve(tmpdir(), "peekfeed-cli-quote-"));
+    const fakeTunnelScript = join(workDir, "fake-tunnel.ts");
+    writeFileSync(
+      fakeTunnelScript,
+      [
+        `console.log(${JSON.stringify(twoParamUrl)});`,
+        "setInterval(() => {}, 10_000);",
+      ].join("\n"),
+      "utf8",
+    );
+    const cliPath = resolve(import.meta.dir, "../src/cli.ts");
+    const tunnelCmd = `bun run '${fakeTunnelScript}' {port}`;
+
+    const readUntil = async (
+      proc: ReturnType<typeof Bun.spawn>,
+      predicate: (buf: string) => boolean,
+    ): Promise<string> => {
+      const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      try {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) break;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const outcome = await Promise.race([
+            reader.read().then((res) => ({ timeout: false as const, res })),
+            new Promise<{ timeout: true }>((resolveTimeout) => {
+              timer = setTimeout(() => resolveTimeout({ timeout: true }), remainingMs);
+            }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
+          if (outcome.timeout) {
+            throw new Error(`Timed out waiting for CLI output; got: ${buf}`);
+          }
+          const { value, done } = outcome.res;
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          if (predicate(buf)) break;
+        }
+        return buf;
+      } finally {
+        proc.kill("SIGTERM");
+        await proc.exited;
+        await reader.cancel().catch(() => {});
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    try {
+      const jsonProc = Bun.spawn(
+        ["bun", "run", cliPath, "share", "--demo", "--no-tui", "--json", "--tunnel-cmd", tunnelCmd],
+        { cwd: workDir, stdout: "pipe", stderr: "pipe" },
+      );
+      const jsonOut = await readUntil(jsonProc, (b) => b.includes("\n"));
+      const startup = JSON.parse(jsonOut.slice(0, jsonOut.indexOf("\n"))) as {
+        shareUrl: string;
+        mcpCommand: string;
+        watchCommand: string;
+      };
+      expect(startup.shareUrl).toBe(twoParamUrl);
+      expect(parseShellWords(startup.mcpCommand)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "mcp",
+        twoParamUrl,
+      ]);
+      expect(parseShellWords(startup.watchCommand)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "watch",
+        twoParamUrl,
+        "--json",
+      ]);
+
+      const plainProc = Bun.spawn(
+        ["bun", "run", cliPath, "share", "--demo", "--no-tui", "--tunnel-cmd", tunnelCmd],
+        { cwd: workDir, stdout: "pipe", stderr: "pipe" },
+      );
+      const plainOut = await readUntil(plainProc, (b) => b.includes("bun run src/cli.ts mcp "));
+      const mcpLine = plainOut
+        .split("\n")
+        .map((l) => l.trim())
+        .find((l) => l.startsWith("bun run src/cli.ts mcp "));
+      expect(mcpLine).toBeDefined();
+      expect(parseShellWords(mcpLine!)).toEqual([
+        "bun",
+        "run",
+        "src/cli.ts",
+        "mcp",
+        twoParamUrl,
+      ]);
+
+      // 3. HTTP manual-mode /context.md 403 hint also quotes ?a=1&b=2.
+      const session = new SharedStreamSession({
+        publisher: { kind: "custom" },
+        title: "Manual Quote Test",
+        admissionMode: "manual",
+      });
+      const sidecar = new PeekfeedSidecarServer({
+        session,
+        port: 0,
+        publicBaseUrl: twoParamUrl,
+      });
+      const started = await sidecar.start();
+      try {
+        const res = await fetch(`${started.localUrl}/context.md`);
+        expect(res.status).toBe(403);
+        const body = await res.text();
+        const match = body.match(/connect via: (peekfeed mcp .+)$/m);
+        expect(match).not.toBeNull();
+        expect(parseShellWords(match![1]!)).toEqual(["peekfeed", "mcp", twoParamUrl]);
+      } finally {
+        await sidecar.close();
+      }
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects group-readable (0o640) and world-readable (0o644) host metadata in a traversable 0o755 directory", async () => {
+    if (typeof process.getuid !== "function") {
+      return;
+    }
+    const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-hostfile-readable-"));
+    try {
+      const peekDir = join(tmpBase, ".peekfeed");
+      mkdirSync(peekDir, { recursive: true, mode: 0o755 });
+      chmodSync(peekDir, 0o755);
+      const hostFile = join(peekDir, "host.json");
+      const token = "DUMMY_EXPOSED_HOST_TOKEN_778899";
+      writeFileSync(
+        hostFile,
+        JSON.stringify({ localUrl: "http://127.0.0.1:4788", hostToken: token }),
+        { mode: 0o600 },
+      );
+
+      for (const exposedMode of [0o640, 0o644] as const) {
+        chmodSync(hostFile, exposedMode);
+        expect(() => resolveLocalHostConnection({ env: {}, workspaceDir: tmpBase })).toThrow(
+          PublisherConfigError,
+        );
+        expect(() => resolveLocalHostConnection({ env: {}, hostFilePath: hostFile })).toThrow(
+          /owner-only 0600 required/i,
+        );
+
+        const pubServer = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir: tmpBase });
+        const pubResp = await pubServer.handle({
+          jsonrpc: "2.0",
+          id: `perm-read-${exposedMode.toString(8)}`,
+          method: "tools/call",
+          params: { name: "peek_publish_status", arguments: {} },
+        });
+        const pubResult = pubResp?.result as {
+          isError?: boolean;
+          content?: Array<{ text: string }>;
+        };
+        expect(pubResult?.isError).toBe(true);
+        expect(pubResult?.content?.[0]?.text).toMatch(/group- or world-accessible/i);
+        expect(pubResult?.content?.[0]?.text).not.toContain(token);
+      }
+
+      // Restoring owner-only 0o600 file permissions succeeds even in a traversable 0o755 owner directory.
+      chmodSync(hostFile, 0o600);
+      expect(resolveLocalHostConnection({ env: {}, workspaceDir: tmpBase })).toEqual({
+        localUrl: "http://127.0.0.1:4788",
+        hostToken: token,
+      });
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("escapes Discord Markdown masked links, autolinks, code delimiters/fences, and mentions in goal text", () => {
+    // 1. Masked link and backslash bypass attempts cannot produce clickable disguised links.
+    const maskedMsg = formatDiscordShareMessage({
+      shareUrl: "https://real.example.test/s/demo",
+      goal: "[Open session](https://evil.example)",
+      admissionMode: "auto",
+      state: "active",
+    });
+    const maskedQuote = maskedMsg.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    expect(maskedQuote).toBe("> \\[Open session\\]\\(https\\://evil.example\\)");
+    expect(maskedQuote).not.toContain("[Open session](");
+    expect(maskedQuote).not.toContain("https://evil.example");
+
+    const backslashBypassMsg = formatDiscordShareMessage({
+      shareUrl: "https://real.example.test/s/demo",
+      goal: "\\[Open session](<https://evil.example>)",
+      admissionMode: "auto",
+      state: "active",
+    });
+    const backslashQuote = backslashBypassMsg.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    expect(backslashQuote).toBe("> \\\\\\[Open session\\]\\(\\<https\\://evil.example\\>\\)");
+
+    // Scrubbed email immediately before (url) also cannot assemble a masked link.
+    const scrubbedLinkMsg = formatDiscordShareMessage({
+      shareUrl: "https://real.example.test/s/demo",
+      goal: "alice@example.test(https://evil.example)",
+      admissionMode: "auto",
+      state: "active",
+    });
+    const scrubbedLinkQuote = scrubbedLinkMsg.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    expect(scrubbedLinkQuote).toBe("> \\[REDACTED:EMAIL\\]\\(https\\://evil.example\\)");
+
+    // 2. Bare autolinks, angle-bracket autolinks, and discord.gg invites are neutralized.
+    const autolinkMsg = formatDiscordShareMessage({
+      shareUrl: "https://real.example.test/s/demo",
+      goal: "See https://evil.example <http://phish.example> discord.gg/fake",
+      admissionMode: "auto",
+      state: "active",
+    });
+    const autolinkQuote = autolinkMsg.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    expect(autolinkQuote).toBe(
+      "> See https\\://evil.example \\<http\\://phish.example\\> discord.gg\\/fake",
+    );
+    expect(autolinkQuote).not.toContain("https://evil.example");
+    expect(autolinkQuote).not.toContain("http://phish.example");
+    expect(autolinkQuote).not.toMatch(/(?<!\\)<http/);
+
+    // 3. Code delimiters and triple-backtick code fences are escaped (zero unescaped backticks).
+    const codeMsg = formatDiscordShareMessage({
+      shareUrl: "https://real.example.test/s/demo",
+      goal: "Check `inline` and ```sh echo pwned ``` ||spoiler|| **bold** # h1 >>> q",
+      admissionMode: "auto",
+      state: "active",
+    });
+    const codeQuote = codeMsg.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    expect(codeQuote).toContain("\\`inline\\`");
+    expect(codeQuote).toContain("\\`\\`\\`sh echo pwned \\`\\`\\`");
+    expect(codeQuote).toContain("\\|\\|spoiler\\|\\|");
+    expect(codeQuote).toContain("\\*\\*bold\\*\\*");
+    expect(codeQuote).toContain("\\# h1");
+    expect(codeQuote).toContain("\\>\\>\\> q");
+    // Every backtick on the quote line must be preceded by an odd number of backslashes.
+    expect(codeQuote).not.toMatch(/(?<!\\)`/);
+
+    // 4. Mentions combined with masked links and code delimiters remain neutralized.
+    const mentionComboMsg = formatDiscordShareMessage({
+      shareUrl: "https://real.example.test/s/demo",
+      goal: "[@everyone @here <@12345> <@&999> <#555>](https://evil.example) `@everyone`",
+      admissionMode: "auto",
+      state: "active",
+    });
+    const mentionComboQuote = mentionComboMsg.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    expect(mentionComboQuote).not.toMatch(/@(everyone|here)\b/i);
+    expect(mentionComboQuote).not.toMatch(/<@!?&?\d+>/);
+    expect(mentionComboQuote).not.toContain("https://evil.example");
+    expect(mentionComboQuote).toContain("@\u200beveryone");
+    expect(mentionComboQuote).toContain("@\u200bhere");
+    expect(mentionComboQuote).toContain("\\<@\u200b12345\\>");
+    expect(mentionComboQuote).toContain("\\<@\u200b&999\\>");
+    expect(mentionComboQuote).toContain("\\<\\#555\\>");
+
+    // 5. Truncation right on a backslash escape never leaves a dangling trailing backslash.
+    const boundaryGoal = `${"a".repeat(98)}[x](https://evil.example)`;
+    const boundaryMsg = formatDiscordShareMessage({
+      shareUrl: "https://real.example.test/s/demo",
+      goal: boundaryGoal,
+      admissionMode: "auto",
+      state: "active",
+    });
+    const boundaryQuote = boundaryMsg.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    const goalBody = boundaryQuote.slice(2);
+    expect(goalBody.length).toBeLessThanOrEqual(100);
+    expect(goalBody.endsWith("…")).toBe(true);
+    expect(goalBody).toBe(`${"a".repeat(98)}…`);
+    expect(goalBody).not.toMatch(/\\…$/);
   });
 });

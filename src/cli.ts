@@ -60,8 +60,27 @@ import {
   type TransportHandle,
 } from "./transport/index.ts";
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
-import { deriveDefaultContextUrl, formatDiscordShareMessage } from "./web/discord.ts";
+import {
+  deriveDefaultContextUrl,
+  formatDiscordShareMessage,
+  shellQuotePosix,
+} from "./web/discord.ts";
 import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
+
+export function formatShareCliCommands(
+  shareUrl: string,
+  options?: { token?: string },
+): {
+  mcpCommand: string;
+  watchCommand: string;
+} {
+  const quotedShareUrl = shellQuotePosix(shareUrl);
+  const tokenFlag = options?.token ? ` --token ${shellQuotePosix(options.token)}` : "";
+  return {
+    mcpCommand: `bun run src/cli.ts mcp ${quotedShareUrl}${tokenFlag}`,
+    watchCommand: `bun run src/cli.ts watch ${quotedShareUrl} --json`,
+  };
+}
 
 export function formatBindAnnouncement(bound: { agent: string; title: string }): string {
   const safeAgent = sanitizeTerminalText(bound.agent).trim() || "session";
@@ -897,6 +916,8 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
 
+  const { mcpCommand, watchCommand } = formatShareCliCommands(shareUrl);
+
   if (jsonOutput) {
     console.log(
       JSON.stringify({
@@ -919,8 +940,8 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         envLiteralsArmed: envLiterals.length,
         discordShareText,
         guestAgentPrompt,
-        mcpCommand: `bun run src/cli.ts mcp ${shareUrl}`,
-        watchCommand: `bun run src/cli.ts watch ${shareUrl} --json`,
+        mcpCommand,
+        watchCommand,
       }),
     );
     return;
@@ -940,6 +961,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const safeShareUrl = sanitizeTerminalText(shareUrl);
   const safeHostUiUrl = sanitizeTerminalText(hostStarted.hostUiUrl);
   const safeGuestAgentPrompt = sanitizeTerminalText(guestAgentPrompt);
+  const safeMcpCommand = formatShareCliCommands(safeShareUrl).mcpCommand;
 
   console.log(`\npeekfeed sidecar running!`);
   console.log(`  Guest Share URL : ${safeShareUrl}${transportHandle ? " (online tunnel)" : " (local only)"}`);
@@ -951,7 +973,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   console.log(`\nPass to ANY agent (simplest):`);
   console.log(`  ${safeGuestAgentPrompt}`);
   console.log(`\nOr connect via Read-only MCP:`);
-  console.log(`  bun run src/cli.ts mcp ${safeShareUrl}`);
+  console.log(`  ${safeMcpCommand}`);
 }
 
 async function runHostNote(

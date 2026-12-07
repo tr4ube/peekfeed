@@ -111,8 +111,26 @@ export function deriveDefaultContextUrl(shareUrl: string): string {
   return `${parsed.origin}${pathname}${search}`;
 }
 
-function shellQuotePosix(arg: string): string {
+export function shellQuotePosix(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+const DISCORD_MARKDOWN_ESCAPE_RE = /[\\`*_~|[\]()<>#]/g;
+
+function escapeDiscordMarkdown(text: string): string {
+  return text
+    .replace(DISCORD_MARKDOWN_ESCAPE_RE, "\\$&")
+    .replace(/:\/\//g, "\\://")
+    .replace(/\b(discord\.gg)\//gi, "$1\\/")
+    .replace(/^[-+]/, "\\$&");
+}
+
+function trimDanglingEscape(text: string): string {
+  let backslashes = 0;
+  for (let i = text.length - 1; i >= 0 && text[i] === "\\"; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1 ? text.slice(0, -1) : text;
 }
 
 function neutralizeDiscordMentions(text: string): string {
@@ -121,6 +139,10 @@ function neutralizeDiscordMentions(text: string): string {
     .replace(/@(everyone|here)\b/gi, "@\u200b$1")
     .replace(/<@(!?&?\d+)>/g, "<@\u200b$1>")
     .trim();
+}
+
+function sanitizeDiscordGoal(text: string): string {
+  return escapeDiscordMarkdown(neutralizeDiscordMentions(text));
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -136,6 +158,7 @@ function sanitizeInlineText(
   value: string | undefined,
   maxChars: number,
   transform?: (text: string) => string,
+  options?: { trimDanglingBackslash?: boolean },
 ): string | undefined {
   if (!value) {
     return undefined;
@@ -160,7 +183,11 @@ function sanitizeInlineText(
   if (processed.length <= maxChars) {
     return processed;
   }
-  return `${processed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  const base = processed.slice(0, Math.max(1, maxChars - 1)).trimEnd();
+  const safeSlice = options?.trimDanglingBackslash
+    ? trimDanglingEscape(base).trimEnd()
+    : base;
+  return `${safeSlice}…`;
 }
 
 /**
@@ -192,7 +219,8 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
   const safeGoal = sanitizeInlineText(
     options.goal,
     MAX_DISCORD_GOAL_CHARS,
-    neutralizeDiscordMentions,
+    sanitizeDiscordGoal,
+    { trimDanglingBackslash: true },
   );
 
   const lines = ["**peekfeed** — ライブ共有（Read-Only）"];
