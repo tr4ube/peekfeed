@@ -423,6 +423,175 @@ export function createSafeShutdownTrigger(shutdown: () => Promise<void>): () => 
   };
 }
 
+export interface SignalTarget {
+  on(event: "SIGINT" | "SIGTERM", listener: () => void): unknown;
+  off(event: "SIGINT" | "SIGTERM", listener: () => void): unknown;
+}
+
+export interface ShareShutdownControllerOptions {
+  beforeCleanup?: () => void;
+  cleanup: () => Promise<void>;
+  isAborted: () => boolean;
+  signalTarget?: SignalTarget;
+  onExit?: (code: number) => void;
+  onSetExitCode?: (code: number) => void;
+  onErrorLog?: (message: string) => void;
+  keepaliveIntervalMs?: number;
+}
+
+export interface ShareShutdownController {
+  readonly shutdown: () => Promise<void>;
+  readonly triggerShutdown: () => void;
+  readonly installSignals: () => void;
+  readonly detachSignals: () => void;
+  readonly hasUnconfirmedTeardown: () => boolean;
+  readonly handleStartupError: (err: unknown) => Promise<{ rethrow: boolean }>;
+  readonly handlePostStartupAbort: () => Promise<void>;
+}
+
+/**
+ * Coordinates SIGINT/SIGTERM lifecycle, retryable teardown, and startup-error cleanup so
+ * signal handlers and the retained tunnel cleanup handle are NEVER discarded while tunnel
+ * termination remains unconfirmed.
+ */
+export function createShareShutdownController(
+  options: ShareShutdownControllerOptions,
+): ShareShutdownController {
+  const signalTarget = options.signalTarget ?? process;
+  const onExit = options.onExit ?? ((code: number) => process.exit(code));
+  const onSetExitCode =
+    options.onSetExitCode ??
+    ((code: number) => {
+      process.exitCode = code;
+    });
+  const onErrorLog = options.onErrorLog ?? ((message: string) => console.error(message));
+  const keepaliveIntervalMs = options.keepaliveIntervalMs ?? 60_000;
+
+  let signalsInstalled = false;
+  let startupFailed = false;
+  let startupErrorCleanupActive = false;
+  let unconfirmedTeardown = false;
+  let lastShutdownAttempt: Promise<void> | undefined;
+  let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+
+  const clearKeepalive = () => {
+    if (keepaliveTimer !== undefined) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = undefined;
+    }
+  };
+
+  const ensureKeepalive = () => {
+    if (keepaliveTimer === undefined && keepaliveIntervalMs > 0) {
+      keepaliveTimer = setInterval(() => {}, keepaliveIntervalMs);
+    }
+  };
+
+  const detachSignals = () => {
+    if (!signalsInstalled) {
+      return;
+    }
+    signalsInstalled = false;
+    signalTarget.off("SIGINT", triggerShutdown);
+    signalTarget.off("SIGTERM", triggerShutdown);
+  };
+
+  const shutdown = createShutdownHandler({
+    beforeCleanup: options.beforeCleanup,
+    cleanup: options.cleanup,
+    onSuccess: () => {
+      unconfirmedTeardown = false;
+      clearKeepalive();
+      detachSignals();
+      if (!startupErrorCleanupActive) {
+        onExit(startupFailed ? 1 : 0);
+      }
+    },
+    onFailure: (error) => {
+      unconfirmedTeardown = true;
+      onSetExitCode(1);
+      ensureKeepalive();
+      if (!startupErrorCleanupActive) {
+        onErrorLog(
+          `[peekfeed] Shutdown cleanup failed: ${sanitizeTerminalText(error.message)}`,
+        );
+      }
+    },
+  });
+
+  const triggerShutdown = createSafeShutdownTrigger(() => {
+    const attempt = shutdown();
+    lastShutdownAttempt = attempt;
+    return attempt;
+  });
+
+  const installSignals = () => {
+    if (signalsInstalled) {
+      return;
+    }
+    signalsInstalled = true;
+    signalTarget.on("SIGINT", triggerShutdown);
+    signalTarget.on("SIGTERM", triggerShutdown);
+  };
+
+  const handleStartupError = async (err: unknown): Promise<{ rethrow: boolean }> => {
+    if (options.isAborted()) {
+      await (lastShutdownAttempt ?? shutdown()).catch(() => {
+        // Failure is logged and recorded via onFailure / exitCode = 1; signals remain installed for retry.
+      });
+      return { rethrow: false };
+    }
+
+    startupFailed = true;
+    startupErrorCleanupActive = true;
+    let cleanupErr: unknown;
+    let cleanupFailed = false;
+    try {
+      const attempt = shutdown();
+      lastShutdownAttempt = attempt;
+      await attempt;
+    } catch (caught) {
+      cleanupFailed = true;
+      cleanupErr = caught;
+    } finally {
+      startupErrorCleanupActive = false;
+    }
+
+    if (!cleanupFailed) {
+      // Teardown is confirmed and signals were detached in onSuccess; caller may rethrow startup error.
+      return { rethrow: true };
+    }
+
+    // Teardown remains unconfirmed: keep SIGINT/SIGTERM installed and keep the event loop alive
+    // so a subsequent signal/retry can invoke the retained tunnel cleanup handle instead of
+    // propagating to main() -> process.exit(1) and stranding a detached tunnel.
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+    onSetExitCode(1);
+    ensureKeepalive();
+    onErrorLog(
+      `[peekfeed] Error: ${sanitizeTerminalText(baseMsg)}\nCleanup failed: ${sanitizeTerminalText(cleanupMsg)}\n[peekfeed] Tunnel cleanup is still pending; send SIGINT or SIGTERM to retry teardown.`,
+    );
+    return { rethrow: false };
+  };
+
+  const handlePostStartupAbort = async (): Promise<void> => {
+    await (lastShutdownAttempt ?? shutdown()).catch(() => {
+      // Failure is logged and recorded via onFailure / exitCode = 1; signals remain installed for retry.
+    });
+  };
+
+  return {
+    shutdown,
+    triggerShutdown,
+    installSignals,
+    detachSignals,
+    hasUnconfirmedTeardown: () => unconfirmedTeardown,
+    handleStartupError,
+    handlePostStartupAbort,
+  };
+}
+
 const TRUSTED_PEEKFEED_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export function parseCliArgs(argv: string[]): ParsedArgs {
@@ -846,7 +1015,6 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   let removeHostMetadata: (() => void) | undefined;
   let stopTui: (() => void) | undefined;
   let expiryWatcher: ReturnType<typeof setInterval> | undefined;
-  let lastShutdownAttempt: Promise<void> | undefined;
 
   const cleanupResources = () =>
     cleanupShareResources({
@@ -878,7 +1046,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       closeHostServer: () => hostServer.close(),
     });
 
-  const shutdown = createShutdownHandler({
+  const shutdownController = createShareShutdownController({
     beforeCleanup: () => {
       transportTracker.abortStartup(new Error("Share shutdown requested"));
       if (expiryWatcher) {
@@ -889,24 +1057,11 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       stopTui = undefined;
     },
     cleanup: cleanupResources,
-    onSuccess: () => {
-      process.exit(0);
-    },
-    onFailure: (error) => {
-      process.exitCode = 1;
-      console.error(`[peekfeed] Shutdown cleanup failed: ${sanitizeTerminalText(error.message)}`);
-    },
-  });
-
-  const triggerShutdown = createSafeShutdownTrigger(() => {
-    const attempt = shutdown();
-    lastShutdownAttempt = attempt;
-    return attempt;
+    isAborted: () => transportTracker.signal.aborted,
   });
   // Install shutdown signal handlers BEFORE launching any detached tunnel process so Ctrl-C /
   // SIGTERM during startup aborts and awaits full tunnel process-group termination.
-  process.on("SIGINT", triggerShutdown);
-  process.on("SIGTERM", triggerShutdown);
+  shutdownController.installSignals();
 
   const throwIfStartupAborted = () => {
     if (transportTracker.signal.aborted) {
@@ -1071,28 +1226,15 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     publishedHostMetaPath = hostMetadataCleanup.hostMetaPath;
     removeHostMetadata = hostMetadataCleanup;
   } catch (err) {
-    if (transportTracker.signal.aborted) {
-      await (lastShutdownAttempt ?? shutdown()).catch(() => {
-        // Failure is logged and recorded via onFailure / process.exitCode = 1; guard resets for retry.
-      });
-      return;
+    const { rethrow } = await shutdownController.handleStartupError(err);
+    if (rethrow) {
+      throw err;
     }
-    process.off("SIGINT", triggerShutdown);
-    process.off("SIGTERM", triggerShutdown);
-    try {
-      await cleanupResources();
-    } catch (cleanupErr) {
-      const baseMsg = err instanceof Error ? err.message : String(err);
-      const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
-      throw new Error(`${baseMsg}\nCleanup failed: ${cleanupMsg}`);
-    }
-    throw err;
+    return;
   }
 
   if (transportTracker.signal.aborted) {
-    await (lastShutdownAttempt ?? shutdown()).catch(() => {
-      // Failure is logged and recorded via onFailure / process.exitCode = 1.
-    });
+    await shutdownController.handlePostStartupAbort();
     return;
   }
 
@@ -1148,7 +1290,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
 
   expiryWatcher = setInterval(() => {
     if (session.getState() !== "active") {
-      triggerShutdown();
+      shutdownController.triggerShutdown();
     }
   }, 5000);
 
@@ -1199,7 +1341,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       session,
       shareUrl,
       hostUiUrl: hostStarted.hostUiUrl,
-      onStop: triggerShutdown,
+      onStop: shutdownController.triggerShutdown,
     });
     stopTui = tui.start();
     return;
@@ -1476,19 +1618,11 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     console.log(`  Press Ctrl+C to stop.\n`);
   }
 
-  const shutdown = createShutdownHandler({
+  const shutdownController = createShareShutdownController({
     cleanup: () => launcher.close(),
-    onSuccess: () => {
-      process.exit(0);
-    },
-    onFailure: (error) => {
-      process.exitCode = 1;
-      console.error(`[peekfeed] Shutdown cleanup failed: ${sanitizeTerminalText(error.message)}`);
-    },
+    isAborted: () => false,
   });
-  const triggerShutdown = createSafeShutdownTrigger(shutdown);
-  process.on("SIGINT", triggerShutdown);
-  process.on("SIGTERM", triggerShutdown);
+  shutdownController.installSignals();
 }
 
 async function main(): Promise<void> {

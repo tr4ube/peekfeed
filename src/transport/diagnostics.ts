@@ -23,10 +23,10 @@ const COOKIE_HEADER_RE = /\b((?:Set-)?Cookie["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
 const SECRET_HEADER_RE =
   /\b((?:X-(?:Api|Auth|Access|Session|Refresh|Secret|Csrf|Xsrf|Amz-Security|Amz-Credential|Amz-Signature|Goog-Api|Functions|Client|Private|Internal)[A-Za-z0-9-]*|Api-Key|Private-Token|Ocp-Apim-Subscription-Key|Proxy-Authenticate|WWW-Authenticate)["']?[ \t]*:[ \t]*)([^\r\n]+)/gi;
 const CLI_SECRET_FLAG_RE =
-  /((?:^|[\s"'`(])--(?:[a-z0-9]+-)*(?:token|authtoken|password|passwd|secret|apikey|key|auth)(?:[ \t]*=[ \t]*|[ \t]+))(?:"[^"]*"|'[^']*'|["'][^\r\n]*|[^\s"'`<>()\[\]{},;]+)/gi;
+  /((?:^|[\s"'`(\[,])--?(?:(?:[a-z0-9]+[-_])*(?:token|authtoken|password|passwd|pwd|secret|apikey|key|auth|passphrase|credential|credentials)|p)(?:[ \t]*=[ \t]*|[ \t]+))(?:"(?:\\[^\r\n]|[^"\\\r\n])*"(?:\\[^\r\n]|[^\s"'`\\])*|'(?:[^'\r\n]*)'(?:(?:\\'|"'")'(?:[^'\r\n]*)')*(?:\\[^\r\n]|[^\s"'`\\])*|\\"(?:\\(?:\\|[^"\\\r\n])|[^"\\\r\n])*\\"|["'][^\r\n]*|(?:\\[^\r\n]|[^\s"'`\\])+)/gi;
 const URL_QUERY_OR_HASH_RE = /([a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'`<>?#]+)([?#][^\s"'`<>]*)/gi;
 const TRAILING_SECRET_KEY_RE =
-  /(?:^|[\s,{])["']?(?:(?:proxy-)?authorization|(?:set-)?cookie|(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token))["']?[ \t]*[:=][ \t]*(?:[|>][+-]?)?[ \t]*$/i;
+  /(?:^|[\s,{])["']?(?:(?:proxy-)?authorization|(?:set-)?cookie|(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token))["']?[ \t]*[:=][ \t]*(?:[|>](?:[+-]\d?|\d[+-]?)?(?:[ \t]+#[^\r\n]*)?)?[ \t]*$/i;
 const SENSITIVE_HEADER_LINE_RE =
   /\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie|X-(?:Api|Auth|Access|Session|Refresh|Secret|Csrf|Xsrf|Amz-Security|Amz-Credential|Amz-Signature|Goog-Api|Functions|Client|Private|Internal)[A-Za-z0-9-]*|Api-Key|Private-Token|Ocp-Apim-Subscription-Key|Proxy-Authenticate|WWW-Authenticate)["']?[ \t]*:/i;
 
@@ -67,6 +67,16 @@ function scrubDiagnosticLine(cleanLine: string, workspaceRoot?: string): string 
     return `${base}${marker}`;
   });
 
+  // Redact CLI secret flags BEFORE scrubSecretsAndPii so KV_SECRET_FIELD_RE cannot stop early
+  // at commas, semicolons, quotes, or backslash escapes inside `--flag=value` / `--flag value`.
+  text = text.replace(CLI_SECRET_FLAG_RE, (full, prefix: string) => {
+    const rawValue = full.slice(prefix.length);
+    if (!rawValue || isAlreadyRedactedToken(rawValue)) {
+      return full;
+    }
+    return `${prefix}[REDACTED:SECRET]`;
+  });
+
   text = scrubSecretsAndPii(text, {
     redactPii: true,
     redactHighEntropy: true,
@@ -104,14 +114,6 @@ function scrubDiagnosticLine(cleanLine: string, workspaceRoot?: string): string 
 
   text = text.replace(SECRET_HEADER_RE, (full, prefix: string, value: string) => {
     if (isAlreadyRedactedToken(value)) {
-      return full;
-    }
-    return `${prefix}[REDACTED:SECRET]`;
-  });
-
-  text = text.replace(CLI_SECRET_FLAG_RE, (full, prefix: string) => {
-    const rawValue = full.slice(prefix.length);
-    if (!rawValue || isAlreadyRedactedToken(rawValue)) {
       return full;
     }
     return `${prefix}[REDACTED:SECRET]`;
@@ -213,7 +215,10 @@ export class TunnelDiagnosticLog {
       }
 
       if (pendingSecretContinuation) {
-        if (/^[ \t]+\S/.test(workingLine)) {
+        if (workingLine.trim().length === 0) {
+          return;
+        }
+        if (/^\s+\S/.test(workingLine)) {
           this.appendRedactedLine("[REDACTED:SECRET]");
           return;
         }

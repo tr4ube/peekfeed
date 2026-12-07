@@ -22,6 +22,7 @@ import { createServer } from "node:http";
 import {
   cleanupShareResources,
   createSafeShutdownTrigger,
+  createShareShutdownController,
   createShutdownHandler,
   createTransportStartupTracker,
   knockAndWaitForApproval,
@@ -6603,6 +6604,529 @@ describe("Tunnel startup error diagnostic redaction (synthetic)", () => {
     expect(message).not.toContain(keyBodyLine1);
     expect(message).not.toContain(keyBodyLine2);
     expect(message).not.toContain("PRIVATE KEY");
+  });
+
+  test("preserves multiline secret continuation across blank and whitespace-only lines until an unindented nonempty line arrives", async () => {
+    const yamlLine1 = "syn_yaml_secret_part_one_1111";
+    const yamlLine2 = "syn_yaml_secret_part_two_2222";
+    const yamlLine3 = "syn_yaml_secret_after_tabs_3333";
+    const yamlLeadingBlank = "syn_yaml_secret_after_leading_blank_4444";
+    const yamlIndentNum1 = "syn_yaml_indent2_part1_5555";
+    const yamlIndentNum2 = "syn_yaml_indent2_part2_6666";
+    const foldedAuthUser = "syn_folded_user_7777";
+    const foldedAuthResp1 = "syn_folded_auth_resp_after_blank_8888";
+    const foldedProxyResp = "syn_folded_proxy_resp_after_spaces_9999";
+
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 4000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    // 1. YAML block scalar with empty blank line, spaces-only line, tab-only line, and ANSI-only blank line.
+    collector.push(
+      [
+        "password: |",
+        `  ${yamlLine1}`,
+        "",
+        `  ${yamlLine2}`,
+        "   ",
+        "\t  ",
+        "\x1b[0m   \x1b[0m",
+        `  ${yamlLine3}`,
+        "service_host: visible-after-yaml.example.test",
+        "",
+      ].join("\n"),
+    );
+
+    // 2. YAML block scalar with leading blank line immediately after key.
+    collector.push(
+      [
+        "secret: |-",
+        "",
+        `  ${yamlLeadingBlank}`,
+        "region: visible-region-1",
+        "",
+      ].join("\n"),
+    );
+
+    // 3. YAML block scalar with explicit indentation indicator + comment.
+    collector.push(
+      [
+        "api_key: >2- # synthetic block",
+        `  ${yamlIndentNum1}`,
+        "  ",
+        `  ${yamlIndentNum2}`,
+        "mode: visible-mode-ok",
+        "",
+      ].join("\n"),
+    );
+
+    // 4. Folded HTTP Authorization and Proxy-Authorization headers with blank and whitespace-only lines.
+    collector.push(
+      [
+        `Authorization: Digest username="${foldedAuthUser}",`,
+        "",
+        `  response="${foldedAuthResp1}"`,
+        "Host: visible-http-host.example.test",
+        `Proxy-Authorization: Digest username="${foldedAuthUser}",`,
+        "   \t ",
+        `  response="${foldedProxyResp}"`,
+        "X-Request-Id: visible-req-42",
+        "",
+      ].join("\n"),
+    );
+
+    const formatted = log.format();
+    const forbidden = [
+      yamlLine1,
+      yamlLine2,
+      yamlLine3,
+      yamlLeadingBlank,
+      yamlIndentNum1,
+      yamlIndentNum2,
+      foldedAuthUser,
+      foldedAuthResp1,
+      foldedProxyResp,
+    ];
+    for (const secret of forbidden) {
+      expect(formatted).not.toContain(secret);
+    }
+    expect(formatted).toContain("service_host: visible-after-yaml.example.test");
+    expect(formatted).toContain("region: visible-region-1");
+    expect(formatted).toContain("mode: visible-mode-ok");
+    expect(formatted).toContain("Host: visible-http-host.example.test");
+    expect(formatted).toContain("X-Request-Id: visible-req-42");
+    expect(formatted).toContain("Authorization: Digest [REDACTED:AUTH]");
+    expect(formatted).toContain("Proxy-Authorization: Digest [REDACTED:AUTH]");
+
+    // End-to-end via CommandTunnelAdapter early exit.
+    const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapter = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fake.stderr.write(`password: |\n  ${yamlLine1}\n\n  ${yamlLine2}\nstatus: failed\n`);
+          fake.stderr.write(
+            `Authorization: Digest username="${foldedAuthUser}",\n   \n  response="${foldedAuthResp1}"\n`,
+          );
+          fake.emitExit(1, null);
+        }, 10);
+        return fake.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let err: unknown;
+    try {
+      await adapter.start({ localPort: 4173, streamId: "s-cmd-blank-continuation" });
+    } catch (caught) {
+      err = caught;
+    }
+    expect(err).toBeInstanceOf(Error);
+    const msg = (err as Error).message;
+    expect(msg).not.toContain(yamlLine1);
+    expect(msg).not.toContain(yamlLine2);
+    expect(msg).not.toContain(foldedAuthUser);
+    expect(msg).not.toContain(foldedAuthResp1);
+    expect(msg).toContain("status: failed");
+  });
+
+  test("redacts complete CLI secret arguments containing commas and other punctuation (quoted, unquoted, and structured)", async () => {
+    const log = new TunnelDiagnosticLog({ maxTotalChars: 6000, maxLineChars: 512 });
+    const collector = log.createStreamCollector();
+
+    collector.push("Running tunnel --password dummy,tail --region us-east\n");
+    collector.push("Running tunnel --token=abc,def:ghi+jkl/mno= --verbose\n");
+    collector.push("Running tunnel --secret=s1!b2@c3#d4$e5%f6^g7&h8*i9(j0)k[l]m{n}o;p,q --ok\n");
+    collector.push("Running tunnel --api-key key_partA,key_partB:partC+partD/partE= --port 4173 --pid=999\n");
+    collector.push("Running tunnel -p short_pw,short_tail --host example.test\n");
+    collector.push("Running tunnel -p=short_eq_pw,short_eq_tail --flag\n");
+    collector.push('Running tunnel --password "quoted_pw,tail:with+spaces/and=punct" --after-dq\n');
+    collector.push('Running tunnel --password "escaped_pw,\\"inner,secret\\",tail_dq" --after-esc\n');
+    collector.push("Running tunnel --secret 'single_pw,tail;part+1/2=' --after-sq\n");
+    collector.push("Running tunnel --token 'posix_tok'\\''special&1,posix_tail' --after-posix\n");
+    collector.push("Running tunnel --password 'concat_sq,head'concat_sq_tail --after-csq\n");
+    collector.push('Running tunnel --password "concat_dq,head"concat_dq_tail --after-cdq\n');
+    collector.push("Running tunnel --password escaped\\ space_pw,esc_tail --after-bs\n");
+    collector.push('Running tunnel --password "unterminated_pw,unterm_tail\n');
+    collector.push(
+      '{"cmd":"tunnel --password json_pw,json_tail --token=jtok_a,jtok_b:jtok_c+jtok_d/jtok_e=","status":"failed"}\n',
+    );
+    collector.push('{"args":["--password=arr_pw,arr_tail","--region=eu"]}\n');
+    collector.push(
+      '{"msg":"failed: --password \\"jesc_pw,jesc_tail with spaces\\" --region ap","code":1}\n',
+    );
+
+    const formatted = log.format();
+    const forbidden = [
+      "dummy",
+      "tail",
+      "abc,def",
+      "def:ghi",
+      "ghi+jkl",
+      "jkl/mno=",
+      "s1!b2",
+      "o;p,q",
+      "key_partA",
+      "key_partB",
+      "partC+partD",
+      "partE=",
+      "short_pw",
+      "short_tail",
+      "short_eq_pw",
+      "short_eq_tail",
+      "quoted_pw",
+      "with+spaces",
+      "escaped_pw",
+      "inner,secret",
+      "tail_dq",
+      "single_pw",
+      "part+1/2=",
+      "posix_tok",
+      "special&1",
+      "posix_tail",
+      "concat_sq",
+      "concat_sq_tail",
+      "concat_dq",
+      "concat_dq_tail",
+      "space_pw",
+      "esc_tail",
+      "unterminated_pw",
+      "unterm_tail",
+      "json_pw",
+      "json_tail",
+      "jtok_a",
+      "jtok_b",
+      "jtok_c",
+      "jtok_d",
+      "jtok_e",
+      "arr_pw",
+      "arr_tail",
+      "jesc_pw",
+      "jesc_tail",
+    ];
+    for (const secret of forbidden) {
+      expect(formatted).not.toContain(secret);
+    }
+
+    expect(formatted).toContain("Running tunnel --password [REDACTED:SECRET] --region us-east");
+    expect(formatted).toContain("Running tunnel --token=[REDACTED:SECRET] --verbose");
+    expect(formatted).toContain("Running tunnel --secret=[REDACTED:SECRET] --ok");
+    expect(formatted).toContain("Running tunnel --api-key [REDACTED:SECRET] --port 4173 --pid=999");
+    expect(formatted).toContain("Running tunnel -p [REDACTED:SECRET] --host example.test");
+    expect(formatted).toContain("Running tunnel -p=[REDACTED:SECRET] --flag");
+    expect(formatted).toContain("Running tunnel --password [REDACTED:SECRET] --after-dq");
+    expect(formatted).toContain("Running tunnel --password [REDACTED:SECRET] --after-esc");
+    expect(formatted).toContain("Running tunnel --secret [REDACTED:SECRET] --after-sq");
+    expect(formatted).toContain("Running tunnel --token [REDACTED:SECRET] --after-posix");
+    expect(formatted).toContain("Running tunnel --password [REDACTED:SECRET] --after-csq");
+    expect(formatted).toContain("Running tunnel --password [REDACTED:SECRET] --after-cdq");
+    expect(formatted).toContain("Running tunnel --password [REDACTED:SECRET] --after-bs");
+    expect(formatted).toContain(
+      '{"cmd":"tunnel --password [REDACTED:SECRET] --token=[REDACTED:SECRET]","status":"failed"}',
+    );
+    expect(formatted).toContain('{"args":["--password=[REDACTED:SECRET]","--region=eu"]}');
+    expect(formatted).toContain('{"msg":"failed: --password [REDACTED:SECRET] --region ap","code":1}');
+
+    // End-to-end via CloudflareTunnelAdapter early exit.
+    const fakeCf = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const cfAdapter = new CloudflareTunnelAdapter({
+      binaryPath: process.execPath,
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => {
+          fakeCf.stderr.write("cloudflared --password dummy,tail --token=abc,def:ghi+jkl/mno=\n");
+          fakeCf.emitExit(1, null);
+        }, 10);
+        return fakeCf.proc;
+      }) as unknown as typeof spawn,
+    });
+
+    let cfErr: unknown;
+    try {
+      await cfAdapter.start({ localPort: 4173, streamId: "s-cf-cli-comma" });
+    } catch (caught) {
+      cfErr = caught;
+    }
+    expect(cfErr).toBeInstanceOf(Error);
+    const cfMsg = (cfErr as Error).message;
+    expect(cfMsg).toContain("--password [REDACTED:SECRET] --token=[REDACTED:SECRET]");
+    expect(cfMsg).not.toContain("dummy");
+    expect(cfMsg).not.toContain("tail");
+    expect(cfMsg).not.toContain("abc,def");
+    expect(cfMsg).not.toContain("jkl/mno=");
+  });
+});
+
+describe("CLI startup error shutdown-handler retention across consecutive teardown failures", () => {
+  function makeErrno(code: string, message: string): NodeJS.ErrnoException {
+    const err = new Error(message) as NodeJS.ErrnoException;
+    err.code = code;
+    return err;
+  }
+
+  test("keeps SIGINT/SIGTERM installed and retains tunnel cleanup across consecutive startup teardown failures until retry succeeds", async () => {
+    const session = new SharedStreamSession({
+      title: "synthetic-startup-retry",
+      publisher: { kind: "custom" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat" },
+      admissionMode: "manual",
+    });
+    const guestSidecar = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      hostToken: "syn-host-tok-1",
+      listenerMode: "guest_only",
+    });
+    const hostServer = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      hostToken: "syn-host-tok-1",
+      listenerMode: "combined",
+      guestSidecar,
+    });
+
+    try {
+      const guestStarted = await guestSidecar.start();
+      await hostServer.start();
+
+      // Fail 3 consecutive termination attempts:
+      //  1) internal startup timeout teardown inside CommandTunnelAdapter.start()
+      //  2) immediate cleanup retry inside handleStartupError()
+      //  3) first SIGINT retry
+      // Succeed on attempt 4 (SIGTERM retry).
+      let termAttempts = 0;
+      const fake = createControlledFakeChild({ pid: 9701 });
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 30,
+        spawnImpl: (() => fake.proc) as unknown as typeof spawn,
+        terminateOptions: {
+          isWindows: false,
+          termGraceMs: 25,
+          killWaitMs: 25,
+          processKill: (_pgid, sig) => {
+            if (sig === "SIGTERM") {
+              termAttempts += 1;
+              if (termAttempts <= 3) {
+                throw makeErrno("EPERM", `synthetic EPERM on teardown attempt ${termAttempts}`);
+              }
+              fake.emitExit(null, "SIGTERM");
+              return;
+            }
+            if (sig === 0 && fake.hasExited()) {
+              throw makeErrno("ESRCH", "No such process");
+            }
+          },
+        },
+      });
+
+      const tracker = createTransportStartupTracker();
+      const signalTarget = new EventEmitter();
+      const exits: number[] = [];
+      const exitCodes: number[] = [];
+      const logs: string[] = [];
+
+      const controller = createShareShutdownController({
+        beforeCleanup: () => {
+          tracker.abortStartup(new Error("Share shutdown requested"));
+        },
+        cleanup: () =>
+          cleanupShareResources({
+            abortStartup: () => tracker.abortStartup(new Error("Share startup interrupted")),
+            waitForPendingTransport: () => tracker.waitForPendingStart(),
+            getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
+            clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
+            getRemoveHostMetadata: () => undefined,
+            clearRemoveHostMetadata: () => {},
+            stopSidecars: () => {
+              guestSidecar.stopAndTerminate("stream_stopped");
+              hostServer.stopAndTerminate("stream_stopped");
+            },
+            getAdapterStops: () => [],
+            setAdapterStops: () => {},
+            getTransportHandle: () => tracker.getTransportHandle(),
+            clearTransportHandle: () => tracker.clearTransportHandle(),
+            closeGuestSidecar: () => guestSidecar.close(),
+            closeHostServer: () => hostServer.close(),
+          }),
+        isAborted: () => tracker.signal.aborted,
+        signalTarget,
+        onExit: (code) => {
+          exits.push(code);
+        },
+        onSetExitCode: (code) => {
+          exitCodes.push(code);
+        },
+        onErrorLog: (msg) => {
+          logs.push(msg);
+        },
+        keepaliveIntervalMs: 50,
+      });
+
+      controller.installSignals();
+      expect(signalTarget.listenerCount("SIGINT")).toBe(1);
+      expect(signalTarget.listenerCount("SIGTERM")).toBe(1);
+
+      let startupErr: unknown;
+      try {
+        await tracker.start((signal, onSpawnedCleanup) =>
+          adapter.start({
+            localPort: guestStarted.port,
+            streamId: session.id,
+            expectedLocalPort: guestStarted.port,
+            signal,
+            onSpawnedCleanup,
+          }),
+        );
+      } catch (err) {
+        startupErr = err;
+      }
+
+      expect(startupErr).toBeInstanceOf(Error);
+      expect(termAttempts).toBe(1);
+      expect(fake.hasExited()).toBe(false);
+      expect(tracker.getPendingTransportCleanup()).toBeDefined();
+
+      // Startup error cleanup runs attempt #2, which ALSO fails -> must NOT rethrow to main()/process.exit(1),
+      // must keep SIGINT/SIGTERM installed, and must retain the pending cleanup handle.
+      const outcome = await controller.handleStartupError(startupErr);
+      expect(outcome).toEqual({ rethrow: false });
+      expect(termAttempts).toBe(2);
+      expect(exits).toEqual([]);
+      expect(exitCodes).toContain(1);
+      expect(controller.hasUnconfirmedTeardown()).toBe(true);
+      expect(signalTarget.listenerCount("SIGINT")).toBe(1);
+      expect(signalTarget.listenerCount("SIGTERM")).toBe(1);
+      expect(tracker.getPendingTransportCleanup()).toBeDefined();
+      expect(fake.hasExited()).toBe(false);
+      expect(logs.some((m) => m.includes("Cleanup failed:") && m.includes("attempt 2"))).toBe(true);
+
+      // Emit SIGINT -> runs attempt #3, which fails again -> handlers and cleanup handle remain installed.
+      signalTarget.emit("SIGINT");
+      await new Promise((r) => setTimeout(r, 40));
+      expect(termAttempts).toBe(3);
+      expect(exits).toEqual([]);
+      expect(controller.hasUnconfirmedTeardown()).toBe(true);
+      expect(signalTarget.listenerCount("SIGINT")).toBe(1);
+      expect(signalTarget.listenerCount("SIGTERM")).toBe(1);
+      expect(tracker.getPendingTransportCleanup()).toBeDefined();
+      expect(fake.hasExited()).toBe(false);
+
+      // Emit SIGTERM -> runs attempt #4, which succeeds -> tunnel exits, signals detach, exits with code 1.
+      signalTarget.emit("SIGTERM");
+      await new Promise((r) => setTimeout(r, 40));
+      expect(termAttempts).toBe(4);
+      expect(fake.hasExited()).toBe(true);
+      expect(tracker.getPendingTransportCleanup()).toBeUndefined();
+      expect(controller.hasUnconfirmedTeardown()).toBe(false);
+      expect(signalTarget.listenerCount("SIGINT")).toBe(0);
+      expect(signalTarget.listenerCount("SIGTERM")).toBe(0);
+      expect(exits).toEqual([1]);
+    } finally {
+      await guestSidecar.close().catch(() => {});
+      await hostServer.close().catch(() => {});
+    }
+  });
+
+  test("retains live TransportHandle and signal handlers on post-tunnel startup error until retry succeeds, and detaches immediately when cleanup succeeds", async () => {
+    // Case A: Tunnel starts cleanly, later startup step throws, transport.close() fails twice then succeeds on SIGINT.
+    let closeAttempts = 0;
+    let closed = false;
+    const tracker = createTransportStartupTracker();
+    await tracker.start(async () => ({
+      publicUrl: "https://syn-live-retry.example.test",
+      close: async () => {
+        closeAttempts += 1;
+        if (closeAttempts <= 2) {
+          throw new Error(`synthetic close failure #${closeAttempts}`);
+        }
+        closed = true;
+      },
+    }));
+
+    const signalTarget = new EventEmitter();
+    const exits: number[] = [];
+    const logs: string[] = [];
+
+    const controller = createShareShutdownController({
+      beforeCleanup: () => tracker.abortStartup(new Error("Share shutdown requested")),
+      cleanup: () =>
+        cleanupShareResources({
+          abortStartup: () => tracker.abortStartup(new Error("Share startup interrupted")),
+          waitForPendingTransport: () => tracker.waitForPendingStart(),
+          getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
+          clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
+          getRemoveHostMetadata: () => undefined,
+          clearRemoveHostMetadata: () => {},
+          stopSidecars: () => {},
+          getAdapterStops: () => [],
+          setAdapterStops: () => {},
+          getTransportHandle: () => tracker.getTransportHandle(),
+          clearTransportHandle: () => tracker.clearTransportHandle(),
+          closeGuestSidecar: async () => {},
+          closeHostServer: async () => {},
+        }),
+      isAborted: () => tracker.signal.aborted,
+      signalTarget,
+      onExit: (code) => exits.push(code),
+      onSetExitCode: () => {},
+      onErrorLog: (msg) => logs.push(msg),
+      keepaliveIntervalMs: 50,
+    });
+
+    controller.installSignals();
+
+    // Post-tunnel startup step fails -> handleStartupError runs close attempt #1 (fails).
+    const firstOutcome = await controller.handleStartupError(new Error("synthetic adapter.watch failure"));
+    expect(firstOutcome).toEqual({ rethrow: false });
+    expect(closeAttempts).toBe(1);
+    expect(closed).toBe(false);
+    expect(tracker.getTransportHandle()).toBeDefined();
+    expect(signalTarget.listenerCount("SIGINT")).toBe(1);
+    expect(signalTarget.listenerCount("SIGTERM")).toBe(1);
+    expect(exits).toEqual([]);
+
+    // SIGINT attempt #2 fails -> still installed.
+    signalTarget.emit("SIGINT");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(closeAttempts).toBe(2);
+    expect(closed).toBe(false);
+    expect(tracker.getTransportHandle()).toBeDefined();
+    expect(signalTarget.listenerCount("SIGINT")).toBe(1);
+    expect(exits).toEqual([]);
+
+    // SIGINT attempt #3 succeeds -> detached and exits with code 1.
+    signalTarget.emit("SIGINT");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(closeAttempts).toBe(3);
+    expect(closed).toBe(true);
+    expect(tracker.getTransportHandle()).toBeUndefined();
+    expect(signalTarget.listenerCount("SIGINT")).toBe(0);
+    expect(signalTarget.listenerCount("SIGTERM")).toBe(0);
+    expect(exits).toEqual([1]);
+
+    // Case B: Startup error where cleanup succeeds immediately -> detaches signals and returns { rethrow: true }.
+    let cleanCloseCalls = 0;
+    const cleanTarget = new EventEmitter();
+    const cleanExits: number[] = [];
+    const cleanController = createShareShutdownController({
+      cleanup: async () => {
+        cleanCloseCalls += 1;
+      },
+      isAborted: () => false,
+      signalTarget: cleanTarget,
+      onExit: (code) => cleanExits.push(code),
+      onSetExitCode: () => {},
+      onErrorLog: () => {},
+    });
+    cleanController.installSignals();
+    expect(cleanTarget.listenerCount("SIGINT")).toBe(1);
+    const cleanOutcome = await cleanController.handleStartupError(new Error("synthetic startup error"));
+    expect(cleanOutcome).toEqual({ rethrow: true });
+    expect(cleanCloseCalls).toBe(1);
+    expect(cleanTarget.listenerCount("SIGINT")).toBe(0);
+    expect(cleanTarget.listenerCount("SIGTERM")).toBe(0);
+    expect(cleanExits).toEqual([]);
   });
 });
 
