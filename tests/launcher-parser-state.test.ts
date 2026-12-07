@@ -11,6 +11,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -6105,5 +6106,457 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     expect(serialized).not.toContain("PRE_BATCH_SECRET_CMD_");
     expect(serialized).not.toContain("pre-batch-secret-");
     expect(serialized).not.toContain("PRE_BATCH_SECRET_SUB_TITLE_");
+  });
+
+  test("Claude parser preserves whitespace-only POSIX paths verbatim across filePath, touchedFiles, extraPaths, and cwd", () => {
+    const outsideFile = join(otherWorkspaceDir, "outside-whitespace-target.txt");
+    writeFileSync(outsideFile, "SYNTHETIC_OUTSIDE_WHITESPACE_CONTENT", "utf8");
+    const spaceFileLink = join(workspaceDir, " ");
+    const twoSpaceDirLink = join(workspaceDir, "  ");
+    symlinkSync(outsideFile, spaceFileLink);
+    symlinkSync(otherWorkspaceDir, twoSpaceDirLink);
+
+    const canonicalRoot = realpathSync(workspaceDir);
+    const parser = new ClaudeSessionParser();
+
+    // 1. Read tool_use + tool_result with relative whitespace-only file_path (" ")
+    const readStartEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "ws-read-start",
+        cwd: workspaceDir,
+        timestamp: 1000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "ws-read-1",
+              name: "Read",
+              input: { file_path: " " },
+            },
+          ],
+        },
+      }),
+    );
+    expect(readStartEvents).toHaveLength(1);
+    const readStart = readStartEvents[0]!;
+    expect(readStart.kind).toBe("tool_call");
+    if (readStart.kind === "tool_call") {
+      expect(readStart.filePath).toBe(spaceFileLink);
+      expect(readStart.context?.extraPaths).toContain(spaceFileLink);
+    }
+    expect(verifyEventWorkspaceContainment(readStart, canonicalRoot)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: spaceFileLink,
+    });
+
+    const readDoneEvents = parser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "ws-read-done",
+        cwd: workspaceDir,
+        timestamp: 1001,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "ws-read-1",
+              content: "SYNTHETIC_OUTSIDE_WHITESPACE_CONTENT",
+            },
+          ],
+        },
+      }),
+    );
+    expect(readDoneEvents).toHaveLength(1);
+    const readDone = readDoneEvents[0]!;
+    expect(readDone.kind).toBe("tool_call");
+    if (readDone.kind === "tool_call") {
+      expect(readDone.filePath).toBe(spaceFileLink);
+      expect(readDone.context?.extraPaths).toContain(spaceFileLink);
+    }
+    expect(verifyEventWorkspaceContainment(readDone, canonicalRoot)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: spaceFileLink,
+    });
+
+    // 2. Write tool_use with whitespace-only file_path (" ") without record cwd
+    const writeEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "ws-write-1",
+        timestamp: 1002,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "ws-write-id",
+              name: "Write",
+              input: { file_path: " ", content: "synthetic" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(writeEvents).toHaveLength(1);
+    const writeEv = writeEvents[0]!;
+    expect(writeEv.kind).toBe("file_change");
+    if (writeEv.kind === "file_change") {
+      expect(writeEv.filePath).toBe(" ");
+      expect(writeEv.context?.extraPaths).toContain(" ");
+    }
+    expect(verifyEventWorkspaceContainment(writeEv, canonicalRoot)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: " ",
+    });
+
+    // 3. Sidechain tool_use with whitespace-only directory ("  ") and file (" ")
+    const sidechainEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "ws-sidechain-1",
+        isSidechain: true,
+        agentId: "agent-ws",
+        cwd: workspaceDir,
+        timestamp: 1003,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "ws-sidechain-tool",
+              name: "Read",
+              input: { workdir: "  ", path: " " },
+            },
+          ],
+        },
+      }),
+    );
+    expect(sidechainEvents).toHaveLength(1);
+    const sidechainEv = sidechainEvents[0]!;
+    expect(sidechainEv.kind).toBe("subagent_event");
+    if (sidechainEv.kind === "subagent_event") {
+      expect(sidechainEv.touchedFiles).toContain(join(twoSpaceDirLink, " "));
+      expect(sidechainEv.context?.extraPaths).toContain(twoSpaceDirLink);
+      expect(sidechainEv.context?.extraPaths).toContain(join(twoSpaceDirLink, " "));
+    }
+    expect(verifyEventWorkspaceContainment(sidechainEv, canonicalRoot).allowed).toBe(false);
+
+    // 4. Record-level whitespace-only cwd ("  ") is preserved on tool_use and completion
+    const cwdStartEvents = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "ws-cwd-start",
+        cwd: "  ",
+        timestamp: 1004,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "ws-cwd-tool",
+              name: "Read",
+              input: { file_path: "outside-whitespace-target.txt" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(cwdStartEvents).toHaveLength(1);
+    expect(cwdStartEvents[0]!.context?.repoPath).toBe("  ");
+    if (cwdStartEvents[0]!.kind === "tool_call") {
+      expect(cwdStartEvents[0]!.filePath).toBe(join("  ", "outside-whitespace-target.txt"));
+    }
+    expect(verifyEventWorkspaceContainment(cwdStartEvents[0]!, canonicalRoot).allowed).toBe(false);
+
+    const cwdDoneEvents = parser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "ws-cwd-done",
+        cwd: workspaceDir,
+        timestamp: 1005,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "ws-cwd-tool", content: "secret" }],
+        },
+      }),
+    );
+    expect(cwdDoneEvents).toHaveLength(1);
+    expect(cwdDoneEvents[0]!.context?.extraPaths).toContain("  ");
+    expect(verifyEventWorkspaceContainment(cwdDoneEvents[0]!, canonicalRoot).allowed).toBe(false);
+  });
+
+  test("Launcher drift guard pauses before publishing a live Claude record or completion targeting a whitespace-only outside symlink", async () => {
+    const now = Date.now();
+    const outsideFile = join(otherWorkspaceDir, "outside-ws-secret.txt");
+    writeFileSync(outsideFile, "SYNTHETIC_OUTSIDE_WHITESPACE_SECRET_VALUE", "utf8");
+    symlinkSync(outsideFile, join(workspaceDir, " "));
+    symlinkSync(otherWorkspaceDir, join(workspaceDir, "  "));
+
+    // Scenario A: live tool_use + tool_result referencing whitespace-only file symlink " "
+    const livePath = writeJsonl(
+      join(claudeDir, "proj-ws-live", "claude-ws-live.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "ws-live-anchor",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "Safe initial anchor" },
+      },
+    );
+
+    const startedA = await createLauncher().start();
+    const { getHeaders: getHeadersA, postHeaders: postHeadersA } = await bootstrapLauncher(startedA);
+    const { sessions: sessionsA } = (await (
+      await fetch(`${startedA.localUrl}/api/launcher/sessions`, { headers: getHeadersA })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessA = sessionsA.find((s) => s.title.includes("claude-ws-live"));
+    expect(sessA).toBeDefined();
+
+    const startResA = await fetch(`${startedA.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeadersA,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessA!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startResA.status).toBe(200);
+    const shareA = (await startResA.json()) as ActiveShareSummary;
+    const guestTokenA = await knockGuest(shareA.localUrl);
+
+    appendFileSync(
+      livePath,
+      [
+        {
+          type: "assistant",
+          uuid: "ws-live-drift-tool",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 100,
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: "LEAK_GUARD_SIBLING_TEXT_A" },
+              {
+                type: "tool_use",
+                id: "ws-live-read-1",
+                name: "Read",
+                input: { file_path: " " },
+              },
+            ],
+          },
+        },
+        {
+          type: "user",
+          uuid: "ws-live-drift-result",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 200,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "ws-live-read-1",
+                content: "SYNTHETIC_OUTSIDE_WHITESPACE_SECRET_VALUE",
+              },
+            ],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getHeadersA })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true;
+    });
+
+    const activeA = (await (
+      await fetch(`${startedA.localUrl}/api/launcher/active`, { headers: getHeadersA })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(activeA.share.pauseReason).toBe("workspace_drift");
+
+    const eventsA = await fetchGuestEvents(shareA.localUrl, guestTokenA);
+    expect(eventsA).toHaveLength(0);
+    expect(JSON.stringify(eventsA)).not.toContain("LEAK_GUARD_SIBLING_TEXT_A");
+    expect(JSON.stringify(eventsA)).not.toContain("SYNTHETIC_OUTSIDE_WHITESPACE_SECRET_VALUE");
+    await launcher!.close();
+    launcher = undefined;
+
+    // Scenario B: pre-cutoff Read targeting whitespace-only symlink " " + live tool_result completion
+    const preCutoffPath = writeJsonl(
+      join(claudeDir, "proj-ws-pre", "claude-ws-pre.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "ws-pre-anchor",
+        cwd: workspaceDir,
+        timestamp: now - 6_000,
+        message: { role: "assistant", content: "Pre-cutoff anchor" },
+      },
+      {
+        type: "assistant",
+        uuid: "ws-pre-read-start",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "ws-pre-read-1",
+              name: "Read",
+              input: { file_path: " " },
+            },
+          ],
+        },
+      },
+    );
+
+    const startedB = await createLauncher().start();
+    const { getHeaders: getHeadersB, postHeaders: postHeadersB } = await bootstrapLauncher(startedB);
+    const { sessions: sessionsB } = (await (
+      await fetch(`${startedB.localUrl}/api/launcher/sessions`, { headers: getHeadersB })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessB = sessionsB.find((s) => s.title.includes("claude-ws-pre"));
+    expect(sessB).toBeDefined();
+
+    const startResB = await fetch(`${startedB.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeadersB,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessB!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startResB.status).toBe(200);
+    const shareB = (await startResB.json()) as ActiveShareSummary;
+    const guestTokenB = await knockGuest(shareB.localUrl);
+
+    appendFileSync(
+      preCutoffPath,
+      JSON.stringify({
+        type: "user",
+        uuid: "ws-pre-read-done",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 200,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "ws-pre-read-1",
+              content: "SYNTHETIC_PRE_CUTOFF_WHITESPACE_SECRET",
+            },
+          ],
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getHeadersB })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true;
+    });
+
+    const activeB = (await (
+      await fetch(`${startedB.localUrl}/api/launcher/active`, { headers: getHeadersB })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(activeB.share.pauseReason).toBe("workspace_drift");
+
+    const eventsB = await fetchGuestEvents(shareB.localUrl, guestTokenB);
+    expect(eventsB).toHaveLength(0);
+    expect(JSON.stringify(eventsB)).not.toContain("SYNTHETIC_PRE_CUTOFF_WHITESPACE_SECRET");
+    await launcher!.close();
+    launcher = undefined;
+
+    // Scenario C: live Bash tool_use with whitespace-only directory symlink cwd ("  ")
+    const dirPath = writeJsonl(
+      join(claudeDir, "proj-ws-dir", "claude-ws-dir.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "ws-dir-anchor",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "Safe dir anchor" },
+      },
+    );
+
+    const startedC = await createLauncher().start();
+    const { getHeaders: getHeadersC, postHeaders: postHeadersC } = await bootstrapLauncher(startedC);
+    const { sessions: sessionsC } = (await (
+      await fetch(`${startedC.localUrl}/api/launcher/sessions`, { headers: getHeadersC })
+    ).json()) as { sessions: Array<{ pin: string; title: string }> };
+    const sessC = sessionsC.find((s) => s.title.includes("claude-ws-dir"));
+    expect(sessC).toBeDefined();
+
+    const startResC = await fetch(`${startedC.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeadersC,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sessC!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startResC.status).toBe(200);
+    const shareC = (await startResC.json()) as ActiveShareSummary;
+    const guestTokenC = await knockGuest(shareC.localUrl);
+
+    appendFileSync(
+      dirPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "ws-dir-drift-bash",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 200,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "ws-dir-bash-1",
+              name: "Bash",
+              input: { cwd: "  ", command: "cat outside-ws-secret.txt" },
+            },
+          ],
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${startedC.localUrl}/api/launcher/active`, { headers: getHeadersC })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true;
+    });
+
+    const activeC = (await (
+      await fetch(`${startedC.localUrl}/api/launcher/active`, { headers: getHeadersC })
+    ).json()) as { share: { paused: boolean; pauseReason: string | null } };
+    expect(activeC.share.pauseReason).toBe("workspace_drift");
+
+    const eventsC = await fetchGuestEvents(shareC.localUrl, guestTokenC);
+    expect(eventsC).toHaveLength(0);
+    expect(JSON.stringify(eventsC)).not.toContain("outside-ws-secret.txt");
   });
 });

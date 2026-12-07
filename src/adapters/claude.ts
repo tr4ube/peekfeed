@@ -75,6 +75,10 @@ function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+function asNonEmptyPathString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 function anchorPathToCwd(filePath: string | undefined, cwd: string | undefined): string | undefined {
   if (filePath === undefined) {
     return undefined;
@@ -317,7 +321,8 @@ function pickAllStrings(obj: Record<string, unknown> | undefined, keys: readonly
   const values: string[] = [];
   for (const key of keys) {
     const val = obj[key];
-    if (typeof val === "string" && val.trim() && !values.includes(val)) {
+    // Preserve whitespace-only POSIX filenames and directories verbatim (e.g. " " or "  ").
+    if (typeof val === "string" && val.length > 0 && !values.includes(val)) {
       values.push(val);
     }
   }
@@ -378,7 +383,7 @@ function extractAnchoredInputPaths(
 }
 
 function buildToolSummary(toolName: string, input: Record<string, unknown> | undefined): string {
-  const filePath = pickString(input, ["file_path", "path", "notebook_path"]);
+  const filePath = pickAllStrings(input, CLAUDE_FILE_KEYS)[0];
   const command = pickString(input, ["command", "cmd"]);
   const pattern = pickString(input, ["pattern", "query"]);
   const description = pickScrubbedString(input, ["description"]);
@@ -433,8 +438,9 @@ export class ClaudeSessionParser {
     this.lineSeq += 1;
     const baseId = asNonEmptyString(parsed.uuid) ?? `claude-${this.lineSeq}`;
     const ts = parseTimestamp(parsed.timestamp, fallbackTs);
+    const recordCwd = asNonEmptyPathString(parsed.cwd);
     const context: EventContext = {
-      repoPath: parsed.cwd,
+      repoPath: recordCwd,
       branch: parsed.gitBranch,
     };
 
@@ -458,7 +464,7 @@ export class ClaudeSessionParser {
     if (parsed.isSidechain) {
       const childId = parsed.agentId ?? parsed.parentUuid ?? `sidechain-${this.lineSeq}`;
       const text = extractTextFromContent(parsed.message?.content);
-      const sidechainCwd = asNonEmptyString(parsed.cwd);
+      const sidechainCwd = recordCwd;
       const touchedFiles: string[] = [];
       const sidechainExtraPaths: string[] = [];
       if (Array.isArray(parsed.message?.content)) {
@@ -640,7 +646,7 @@ export class ClaudeSessionParser {
             const validToolUseId = asNonEmptyString(block.id);
             const childId = validToolUseId ?? `${baseId}:tool:${blockIdx}`;
 
-            const startCwd = asNonEmptyString(parsed.cwd);
+            const startCwd = recordCwd;
             const { primaryFilePath, extraPaths: inputExtraPaths } = extractAnchoredInputPaths(
               input,
               startCwd,
