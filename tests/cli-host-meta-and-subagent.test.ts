@@ -10356,6 +10356,403 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       rmSync(dirC, { recursive: true, force: true });
     }
   });
+
+  test("Astra Finding 1: runShare reports non-zero exit and diagnostic when host metadata cleanup rejects alongside successful transport close", async () => {
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    const dir = makeTempDir("cli-share-host-meta-cleanup-fail");
+    const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+    const tunnelPid = 545451;
+    let tunnelAlive = true;
+    let tunnelClosed = false;
+    let tunnelExitCode: number | null = null;
+    const tunnelChild = new EventEmitter() as ChildProcess;
+    const tunnelStdout = new PassThrough();
+    const tunnelStderr = new PassThrough();
+    Object.defineProperty(tunnelChild, "pid", { value: tunnelPid });
+    Object.defineProperty(tunnelChild, "stdout", { value: tunnelStdout });
+    Object.defineProperty(tunnelChild, "stderr", { value: tunnelStderr });
+    Object.defineProperty(tunnelChild, "exitCode", { get: () => tunnelExitCode });
+    Object.defineProperty(tunnelChild, "signalCode", { get: () => null });
+    tunnelChild.kill = (() => true) as ChildProcess["kill"];
+
+    let recordedExitCode: number | undefined;
+    let resolveExit!: (code: number) => void;
+    const exitPromise = new Promise<number>((r) => {
+      resolveExit = r;
+    });
+    let removeMetadataCalled = 0;
+
+    const savedConsoleError = console.error;
+    const savedConsoleLog = console.log;
+    const errorLogs: string[] = [];
+    const stdoutLogs: string[] = [];
+    console.error = (...args: unknown[]) => {
+      errorLogs.push(args.map(String).join(" "));
+    };
+    console.log = (...args: unknown[]) => {
+      stdoutLogs.push(args.map(String).join(" "));
+    };
+
+    try {
+      await runShare(
+        {
+          demo: true,
+          workspace: dir,
+          "tunnel-cmd": "synthetic-tunnel --port {port}",
+          "no-tui": true,
+          json: true,
+          port: "0",
+        },
+        {
+          commandTunnelOptions: {
+            startupTimeoutMs: 5_000,
+            termGraceMs: 25,
+            killWaitMs: 25,
+            isWindows: false,
+            spawnImpl: (() => {
+              setTimeout(() => {
+                tunnelStdout.write("https://host-meta-cleanup-test.example.test\n");
+              }, 10);
+              return tunnelChild;
+            }) as unknown as typeof spawn,
+            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+              if (target === -tunnelPid) {
+                if (!tunnelAlive) {
+                  throw makeErrno("ESRCH", "No such process group");
+                }
+                if (signal === 0) {
+                  return true;
+                }
+                tunnelAlive = false;
+                tunnelClosed = true;
+                tunnelExitCode = 0;
+                queueMicrotask(() =>
+                  tunnelChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+                );
+                return true;
+              }
+              throw makeErrno("ESRCH", "No such process group");
+            }) as typeof process.kill,
+          },
+          publishHostMetadataImpl: async (metadata, baseDir, options) => {
+            await publishHostMetadataAsync(metadata, baseDir, options);
+            const failingRemover = async () => {
+              removeMetadataCalled += 1;
+              throw new Error("EACCES: unable to unlink host.json");
+            };
+            options?.onPublished?.({
+              hostMetaPath,
+              removeHostMetadata: failingRemover,
+            });
+            return failingRemover;
+          },
+          exit: (code: number) => {
+            recordedExitCode = code;
+            resolveExit(code);
+          },
+        },
+      );
+
+      expect(existsSync(hostMetaPath)).toBe(true);
+      const startedPayload = JSON.parse(stdoutLogs[0]!) as {
+        localUrl: string;
+        guestLocalUrl: string;
+      };
+
+      process.emit("SIGTERM", "SIGTERM");
+      const exitCode = await exitPromise;
+
+      expect(exitCode).toBe(1);
+      expect(recordedExitCode).toBe(1);
+      expect(removeMetadataCalled).toBe(1);
+      expect(tunnelClosed).toBe(true);
+      expect(tunnelAlive).toBe(false);
+      // Diagnostic must explicitly identify the failed host metadata cleanup and not falsely blame tunnel teardown.
+      expect(
+        errorLogs.some(
+          (line) =>
+            line.includes("host metadata cleanup failed") &&
+            line.includes("EACCES: unable to unlink host.json"),
+        ),
+      ).toBe(true);
+      expect(errorLogs.some((line) => line.includes("tunnel teardown failed"))).toBe(false);
+      // Both local HTTP servers must still have been closed despite host metadata cleanup rejecting.
+      await expect(fetch(startedPayload.localUrl)).rejects.toThrow();
+      await expect(fetch(startedPayload.guestLocalUrl)).rejects.toThrow();
+    } finally {
+      console.error = savedConsoleError;
+      console.log = savedConsoleLog;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra Finding 2: direct runShare shutdown retains TunnelTerminationError.retryClose for bounded pre-URL retry cleanup", async () => {
+    const makeErrno = (code: string, message: string): NodeJS.ErrnoException => {
+      const err = new Error(message) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // Case A: CommandTunnelAdapter pre-URL cancellation fails transiently on 1st attempt,
+    // then runShare invokes retryClose on 2nd attempt -> child terminates cleanly and exits 0.
+    const dirA = makeTempDir("cli-share-preurl-retry-ok");
+    const cmdPid = 545452;
+    let cmdAlive = true;
+    let cmdTermAttempts = 0;
+    let cmdExitCode: number | null = null;
+    const cmdChild = new EventEmitter() as ChildProcess;
+    const cmdStdout = new PassThrough();
+    const cmdStderr = new PassThrough();
+    Object.defineProperty(cmdChild, "pid", { value: cmdPid });
+    Object.defineProperty(cmdChild, "stdout", { value: cmdStdout });
+    Object.defineProperty(cmdChild, "stderr", { value: cmdStderr });
+    Object.defineProperty(cmdChild, "exitCode", { get: () => cmdExitCode });
+    Object.defineProperty(cmdChild, "signalCode", { get: () => null });
+    cmdChild.kill = (() => true) as ChildProcess["kill"];
+
+    let exitCodeA: number | undefined;
+    const savedConsoleError = console.error;
+    const errorLogsA: string[] = [];
+    console.error = (...args: unknown[]) => {
+      errorLogsA.push(args.map(String).join(" "));
+    };
+
+    try {
+      await runShare(
+        {
+          demo: true,
+          workspace: dirA,
+          "tunnel-cmd": "synthetic-cmd-tunnel --port {port}",
+          "no-tui": true,
+          port: "0",
+        },
+        {
+          commandTunnelOptions: {
+            startupTimeoutMs: 5_000,
+            termGraceMs: 25,
+            killWaitMs: 25,
+            isWindows: false,
+            spawnImpl: (() => {
+              setTimeout(() => {
+                process.emit("SIGTERM", "SIGTERM");
+              }, 15);
+              return cmdChild;
+            }) as unknown as typeof spawn,
+            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+              if (target === -cmdPid) {
+                if (signal === "SIGTERM") {
+                  cmdTermAttempts += 1;
+                }
+                if (!cmdAlive) {
+                  throw makeErrno("ESRCH", "No such process group");
+                }
+                if (signal === 0) {
+                  return true;
+                }
+                // 1st attempt (during adapter.start abort) fails transiently with EPERM;
+                // 2nd attempt (via TunnelTerminationError.retryClose in runShare cleanup) succeeds.
+                if (cmdTermAttempts <= 1) {
+                  throw makeErrno("EPERM", `transient kill(${target}, ${String(signal)}) EPERM`);
+                }
+                cmdAlive = false;
+                cmdExitCode = 0;
+                queueMicrotask(() =>
+                  cmdChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+                );
+                return true;
+              }
+              throw makeErrno("ESRCH", "No such process group");
+            }) as typeof process.kill,
+          },
+          tunnelTeardownRetryAttempts: 2,
+          tunnelTeardownRetryDelayMs: 10,
+          exit: (code: number) => {
+            exitCodeA = code;
+          },
+        },
+      );
+
+      expect(exitCodeA).toBe(0);
+      expect(cmdAlive).toBe(false);
+      expect(cmdTermAttempts).toBe(2);
+      expect(errorLogsA.some((line) => line.includes("tunnel teardown failed"))).toBe(false);
+    } finally {
+      console.error = savedConsoleError;
+      rmSync(dirA, { recursive: true, force: true });
+    }
+
+    // Case B: CloudflareTunnelAdapter pre-URL cancellation fails transiently on 1st attempt,
+    // then runShare invokes retryClose on 2nd attempt -> child terminates cleanly and exits 0.
+    const dirB = makeTempDir("cli-share-preurl-cf-retry-ok");
+    const cfPid = 545453;
+    let cfAlive = true;
+    let cfTermAttempts = 0;
+    let cfExitCode: number | null = null;
+    const cfChild = new EventEmitter() as ChildProcess;
+    const cfStdout = new PassThrough();
+    const cfStderr = new PassThrough();
+    Object.defineProperty(cfChild, "pid", { value: cfPid });
+    Object.defineProperty(cfChild, "stdout", { value: cfStdout });
+    Object.defineProperty(cfChild, "stderr", { value: cfStderr });
+    Object.defineProperty(cfChild, "exitCode", { get: () => cfExitCode });
+    Object.defineProperty(cfChild, "signalCode", { get: () => null });
+    cfChild.kill = ((signal?: NodeJS.Signals | number) => {
+      if (cfTermAttempts <= 1) {
+        throw makeErrno("EPERM", `transient child.kill(${String(signal)}) EPERM`);
+      }
+      cfAlive = false;
+      cfExitCode = 0;
+      queueMicrotask(() =>
+        cfChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+      );
+      return true;
+    }) as ChildProcess["kill"];
+
+    let exitCodeB: number | undefined;
+    const errorLogsB: string[] = [];
+    console.error = (...args: unknown[]) => {
+      errorLogsB.push(args.map(String).join(" "));
+    };
+
+    try {
+      await runShare(
+        {
+          demo: true,
+          workspace: dirB,
+          tunnel: "cloudflare",
+          "no-tui": true,
+          port: "0",
+        },
+        {
+          cloudflareTunnelOptions: {
+            binaryPath: "/fake/cloudflared",
+            startupTimeoutMs: 5_000,
+            termGraceMs: 25,
+            killWaitMs: 25,
+            spawnImpl: (() => {
+              setTimeout(() => {
+                process.emit("SIGTERM", "SIGTERM");
+              }, 15);
+              return cfChild;
+            }) as unknown as typeof spawn,
+            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+              if (target === -cfPid || target === cfPid) {
+                if (signal === "SIGTERM") {
+                  cfTermAttempts += 1;
+                }
+                if (!cfAlive) {
+                  throw makeErrno("ESRCH", "No such process");
+                }
+                if (signal === 0) {
+                  return true;
+                }
+                if (cfTermAttempts <= 1) {
+                  throw makeErrno("EPERM", `transient kill(${target}, ${String(signal)}) EPERM`);
+                }
+                cfAlive = false;
+                cfExitCode = 0;
+                queueMicrotask(() =>
+                  cfChild.emit("exit", 0, typeof signal === "string" ? signal : "SIGTERM"),
+                );
+                return true;
+              }
+              throw makeErrno("ESRCH", "No such process");
+            }) as typeof process.kill,
+          },
+          tunnelTeardownRetryAttempts: 2,
+          tunnelTeardownRetryDelayMs: 10,
+          exit: (code: number) => {
+            exitCodeB = code;
+          },
+        },
+      );
+
+      expect(exitCodeB).toBe(0);
+      expect(cfAlive).toBe(false);
+      expect(cfTermAttempts).toBe(2);
+      expect(errorLogsB.some((line) => line.includes("tunnel teardown failed"))).toBe(false);
+    } finally {
+      console.error = savedConsoleError;
+      rmSync(dirB, { recursive: true, force: true });
+    }
+
+    // Case C: Pre-URL cancellation where bounded retryClose attempts ALSO fail ->
+    // runShare stops after bounded attempts, logs diagnostic, and exits 1.
+    const dirC = makeTempDir("cli-share-preurl-retry-fail");
+    const stuckPid = 545454;
+    let stuckTermAttempts = 0;
+    const stuckChild = new EventEmitter() as ChildProcess;
+    const stuckStdout = new PassThrough();
+    const stuckStderr = new PassThrough();
+    Object.defineProperty(stuckChild, "pid", { value: stuckPid });
+    Object.defineProperty(stuckChild, "stdout", { value: stuckStdout });
+    Object.defineProperty(stuckChild, "stderr", { value: stuckStderr });
+    Object.defineProperty(stuckChild, "exitCode", { get: () => null });
+    Object.defineProperty(stuckChild, "signalCode", { get: () => null });
+    stuckChild.kill = (() => true) as ChildProcess["kill"];
+
+    let exitCodeC: number | undefined;
+    const errorLogsC: string[] = [];
+    console.error = (...args: unknown[]) => {
+      errorLogsC.push(args.map(String).join(" "));
+    };
+
+    try {
+      await runShare(
+        {
+          demo: true,
+          workspace: dirC,
+          "tunnel-cmd": "synthetic-stuck-tunnel --port {port}",
+          "no-tui": true,
+          port: "0",
+        },
+        {
+          commandTunnelOptions: {
+            startupTimeoutMs: 5_000,
+            termGraceMs: 20,
+            killWaitMs: 20,
+            isWindows: false,
+            spawnImpl: (() => {
+              setTimeout(() => {
+                process.emit("SIGTERM", "SIGTERM");
+              }, 15);
+              return stuckChild;
+            }) as unknown as typeof spawn,
+            processKillImpl: ((target: number, signal?: NodeJS.Signals | number) => {
+              if (target === -stuckPid) {
+                if (signal === "SIGTERM") {
+                  stuckTermAttempts += 1;
+                }
+                if (signal === 0) {
+                  return true;
+                }
+                throw makeErrno("EPERM", `persistent kill(${target}, ${String(signal)}) EPERM`);
+              }
+              throw makeErrno("ESRCH", "No such process group");
+            }) as typeof process.kill,
+          },
+          tunnelTeardownRetryAttempts: 2,
+          tunnelTeardownRetryDelayMs: 10,
+          exit: (code: number) => {
+            exitCodeC = code;
+          },
+        },
+      );
+
+      expect(exitCodeC).toBe(1);
+      // 1 initial attempt inside CommandTunnelAdapter.start + 2 bounded retries via retryClose.
+      expect(stuckTermAttempts).toBe(3);
+      expect(errorLogsC.some((line) => line.includes("tunnel teardown failed"))).toBe(true);
+    } finally {
+      console.error = savedConsoleError;
+      rmSync(dirC, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("SubagentTracker.getTree() cycle safety", () => {

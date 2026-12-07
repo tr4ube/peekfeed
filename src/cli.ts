@@ -48,6 +48,7 @@ import {
   ensureCloudflaredBinary,
   resolveCloudflaredBinary,
   TunnelTerminationError,
+  type CloudflareTunnelOptions,
   type CommandTunnelOptions,
   type TransportHandle,
 } from "./transport/index.ts";
@@ -335,9 +336,69 @@ async function knockAndWaitForApproval(
   }
 }
 
+const DEFAULT_TUNNEL_TEARDOWN_RETRY_ATTEMPTS = 2;
+const DEFAULT_TUNNEL_TEARDOWN_RETRY_DELAY_MS = 50;
+
+function extractTunnelRetryClose(reason: unknown): (() => Promise<void>) | undefined {
+  let current: unknown = reason;
+  for (let depth = 0; depth < 4 && current != null; depth += 1) {
+    if (current instanceof TunnelTerminationError && typeof current.retryClose === "function") {
+      return current.retryClose;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return undefined;
+}
+
+function findTunnelTerminationError(reason: unknown): TunnelTerminationError | undefined {
+  let current: unknown = reason;
+  for (let depth = 0; depth < 4 && current != null; depth += 1) {
+    if (current instanceof TunnelTerminationError) {
+      return current;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return undefined;
+}
+
+async function retryTunnelClose(
+  retryClose: () => Promise<void>,
+  options?: { maxAttempts?: number; retryDelayMs?: number },
+): Promise<void> {
+  const maxAttempts = Math.max(
+    1,
+    Math.floor(options?.maxAttempts ?? DEFAULT_TUNNEL_TEARDOWN_RETRY_ATTEMPTS),
+  );
+  const retryDelayMs = Math.max(
+    0,
+    Math.floor(options?.retryDelayMs ?? DEFAULT_TUNNEL_TEARDOWN_RETRY_DELAY_MS),
+  );
+  let currentRetryClose = retryClose;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await Promise.resolve().then(() => currentRetryClose());
+      return;
+    } catch (err) {
+      lastError = err;
+      currentRetryClose = extractTunnelRetryClose(err) ?? currentRetryClose;
+      if (attempt < maxAttempts && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+    }
+  }
+  throw lastError;
+}
+
 export interface RunShareInternalDeps {
   publishHostMetadataOptions?: PublishHostMetadataOptions;
+  publishHostMetadataImpl?: (
+    ...args: Parameters<typeof publishHostMetadataAsync>
+  ) => Promise<() => Promise<void> | void>;
   commandTunnelOptions?: Omit<CommandTunnelOptions, "commandTemplate">;
+  cloudflareTunnelOptions?: Partial<CloudflareTunnelOptions>;
+  tunnelTeardownRetryAttempts?: number;
+  tunnelTeardownRetryDelayMs?: number;
   tunnelWorkspaceDir?: string;
   exit?: (code: number) => void;
 }
@@ -569,6 +630,8 @@ export async function runShare(
   const t3IngestUrl = `${ingestUrl}/t3`;
 
   let transportHandle: TransportHandle | undefined;
+  let pendingTunnelRetryClose: (() => Promise<void>) | undefined;
+  let unretryableTunnelTeardownError: TunnelTerminationError | undefined;
   const adapterStops: Array<() => Promise<void> | void> = [];
   let removeHostMetadata: (() => Promise<void> | void) | undefined;
   let stopTui: (() => void) | undefined;
@@ -579,27 +642,87 @@ export async function runShare(
   let inFlightPublish: Promise<unknown> | undefined;
   const shutdownAbortController = new AbortController();
 
-  const cleanupResources = async (): Promise<boolean> => {
-    guestSidecar.stopAndTerminate("stream_stopped");
-    hostServer.stopAndTerminate("stream_stopped");
-    const transportCloseIndex = 1 + adapterStops.length;
-    const results = await Promise.allSettled([
-      Promise.resolve().then(() => removeHostMetadata?.()),
-      ...adapterStops.map((stop) => Promise.resolve().then(() => stop())),
-      Promise.resolve().then(() => transportHandle?.close()),
-      guestSidecar.close(),
-      hostServer.close(),
-    ]);
-    const transportCloseResult = results[transportCloseIndex];
-    if (transportCloseResult?.status === "rejected") {
-      const msg =
-        transportCloseResult.reason instanceof Error
-          ? transportCloseResult.reason.message
-          : String(transportCloseResult.reason);
-      console.error(`[peekfeed] tunnel teardown failed: ${sanitizeTerminalText(msg)}`);
-      return true;
+  const recordPreUrlTunnelStartFailure = (err: unknown): void => {
+    if (transportHandle) {
+      return;
     }
-    return false;
+    const retryClose = extractTunnelRetryClose(err);
+    if (retryClose) {
+      pendingTunnelRetryClose = retryClose;
+      unretryableTunnelTeardownError = undefined;
+      return;
+    }
+    if (!pendingTunnelRetryClose) {
+      const termErr = findTunnelTerminationError(err);
+      if (termErr) {
+        unretryableTunnelTeardownError = termErr;
+      }
+    }
+  };
+
+  const cleanupResources = async (): Promise<boolean> => {
+    let cleanupFailed = false;
+    const reportCleanupError = (label: string, reason: unknown): void => {
+      cleanupFailed = true;
+      const msg = reason instanceof Error ? reason.message : String(reason);
+      console.error(`[peekfeed] ${label} failed: ${sanitizeTerminalText(msg)}`);
+    };
+
+    try {
+      guestSidecar.stopAndTerminate("stream_stopped");
+    } catch (err) {
+      reportCleanupError("guest sidecar stop", err);
+    }
+    try {
+      hostServer.stopAndTerminate("stream_stopped");
+    } catch (err) {
+      reportCleanupError("host server stop", err);
+    }
+
+    const transportCloseFn = transportHandle
+      ? () => transportHandle!.close()
+      : pendingTunnelRetryClose
+        ? () => {
+            const retryFn = pendingTunnelRetryClose!;
+            pendingTunnelRetryClose = undefined;
+            return retryTunnelClose(retryFn, {
+              maxAttempts: internalDeps?.tunnelTeardownRetryAttempts,
+              retryDelayMs: internalDeps?.tunnelTeardownRetryDelayMs,
+            });
+          }
+        : undefined;
+
+    const cleanupTasks: Array<{ label: string; run: () => Promise<unknown> }> = [
+      {
+        label: "host metadata cleanup",
+        run: () => Promise.resolve().then(() => removeHostMetadata?.()),
+      },
+      ...adapterStops.map((stop, idx) => ({
+        label: adapterStops.length === 1 ? "adapter cleanup" : `adapter cleanup #${idx + 1}`,
+        run: () => Promise.resolve().then(() => stop()),
+      })),
+      {
+        label: "tunnel teardown",
+        run: () => Promise.resolve().then(() => transportCloseFn?.()),
+      },
+      {
+        label: "guest sidecar close",
+        run: () => Promise.resolve().then(() => guestSidecar.close()),
+      },
+      {
+        label: "host server close",
+        run: () => Promise.resolve().then(() => hostServer.close()),
+      },
+    ];
+
+    const results = await Promise.allSettled(cleanupTasks.map((task) => task.run()));
+    for (let i = 0; i < results.length; i += 1) {
+      const result = results[i]!;
+      if (result.status === "rejected") {
+        reportCleanupError(cleanupTasks[i]!.label, result.reason);
+      }
+    }
+    return cleanupFailed;
   };
 
   const exitFn = internalDeps?.exit ?? ((code: number) => process.exit(code));
@@ -613,24 +736,37 @@ export async function runShare(
         clearInterval(expiryWatcher);
         expiryWatcher = undefined;
       }
-      stopTui?.();
+      try {
+        stopTui?.();
+      } catch (err) {
+        shutdownExitCode = 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[peekfeed] TUI cleanup failed: ${sanitizeTerminalText(msg)}`);
+      }
       // Wait for any in-flight tunnel startup to cancel and terminate its child process
-      // (or capture a handle that just finished starting so cleanupResources closes it).
+      // (or capture a handle that just finished starting, or retain its retryClose handle
+      // if the initial pre-URL termination attempt failed).
       const settledTunnel = await inFlightTunnelStart?.catch((err) => {
-        if (err instanceof TunnelTerminationError) {
-          shutdownExitCode = 1;
-          console.error(`[peekfeed] tunnel teardown failed: ${sanitizeTerminalText(err.message)}`);
-        }
+        recordPreUrlTunnelStartFailure(err);
         return undefined;
       });
       if (settledTunnel && !transportHandle) {
         transportHandle = settledTunnel;
+        pendingTunnelRetryClose = undefined;
+        unretryableTunnelTeardownError = undefined;
+      }
+      if (!transportHandle && !pendingTunnelRetryClose && unretryableTunnelTeardownError) {
+        shutdownExitCode = 1;
+        console.error(
+          `[peekfeed] tunnel teardown failed: ${sanitizeTerminalText(unretryableTunnelTeardownError.message)}`,
+        );
+        unretryableTunnelTeardownError = undefined;
       }
       // Wait for any in-flight host.json publication to either abort before rename
       // or finish post-rename lock release & staging cleanup before removing host.json.
       await inFlightPublish?.catch(() => undefined);
-      const transportTeardownFailed = await cleanupResources();
-      if (transportTeardownFailed) {
+      const cleanupFailed = await cleanupResources();
+      if (cleanupFailed) {
         shutdownExitCode = 1;
       }
       process.off("SIGINT", onSignal);
@@ -660,12 +796,15 @@ export async function runShare(
       inFlightTunnelStart = tunnelStartPromise;
       try {
         transportHandle = await tunnelStartPromise;
+      } catch (err) {
+        recordPreUrlTunnelStartFailure(err);
+        throw err;
       } finally {
         inFlightTunnelStart = undefined;
       }
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
       // Never auto-execute cloudflared from an untrusted target --workspace directory.
-      if (!explicitTunnelBin) {
+      if (!explicitTunnelBin && !internalDeps?.cloudflareTunnelOptions?.binaryPath) {
         const existingBinary = resolveCloudflaredBinary({ workspaceDir: tunnelWorkspaceDir });
         if (!existingBinary && installTunnel && !shuttingDown) {
           await ensureCloudflaredBinary({
@@ -676,6 +815,7 @@ export async function runShare(
       }
       if (!shuttingDown) {
         const adapter = new CloudflareTunnelAdapter({
+          ...internalDeps?.cloudflareTunnelOptions,
           ...(explicitTunnelBin ? { binaryPath: explicitTunnelBin } : {}),
           workspaceDir: tunnelWorkspaceDir,
           expectedLocalPort: guestStarted.port,
@@ -689,6 +829,9 @@ export async function runShare(
         inFlightTunnelStart = tunnelStartPromise;
         try {
           transportHandle = await tunnelStartPromise;
+        } catch (err) {
+          recordPreUrlTunnelStartFailure(err);
+          throw err;
         } finally {
           inFlightTunnelStart = undefined;
         }
@@ -794,7 +937,8 @@ export async function runShare(
     }
 
     const extraPublishOpts = internalDeps?.publishHostMetadataOptions;
-    const publishPromise = publishHostMetadataAsync(
+    const publishHostMetadataFn = internalDeps?.publishHostMetadataImpl ?? publishHostMetadataAsync;
+    const publishPromise = publishHostMetadataFn(
       {
         localUrl: hostStarted.localUrl,
         hostToken: hostServer.hostToken,
