@@ -538,8 +538,8 @@ describe("Finding 2: Antigravity subdirectory workspace match pins live boundary
     const brainDir = join(root, "brain");
     const configDir = join(root, "config", "peekfeed");
 
-    mkdirSync(join(repoDir, ".git"), { recursive: true });
-    mkdirSync(join(serviceA, "src"), { recursive: true });
+    mkdirSync(join(repoDir, ".git"), { recursive: true, mode: 0o755 });
+    mkdirSync(join(serviceA, "src"), { recursive: true, mode: 0o755 });
     mkdirSync(join(serviceB, "src"), { recursive: true });
     mkdirSync(brainDir, { recursive: true });
 
@@ -1295,8 +1295,8 @@ describe("Astra re-review regressions: first-drain source loss, 64-bit inode pre
     const serviceB = join(repoDir, "service-b");
     const brainDir = join(root, "brain");
 
-    mkdirSync(join(repoDir, ".git"), { recursive: true });
-    mkdirSync(join(serviceA, "src"), { recursive: true });
+    mkdirSync(join(repoDir, ".git"), { recursive: true, mode: 0o755 });
+    mkdirSync(join(serviceA, "src"), { recursive: true, mode: 0o755 });
     mkdirSync(join(serviceB, "src"), { recursive: true });
     mkdirSync(brainDir, { recursive: true });
 
@@ -1793,8 +1793,8 @@ describe("Astra PR #32 review regressions: Codex from-now context, Antigravity r
     const serviceA = join(repoDir, "service-a");
     const serviceB = join(repoDir, "service-b");
     const brainDir = join(root, "brain");
-    mkdirSync(join(repoDir, ".git"), { recursive: true });
-    mkdirSync(join(serviceA, "src"), { recursive: true });
+    mkdirSync(join(repoDir, ".git"), { recursive: true, mode: 0o755 });
+    mkdirSync(join(serviceA, "src"), { recursive: true, mode: 0o755 });
     mkdirSync(join(serviceB, "src"), { recursive: true });
     mkdirSync(brainDir, { recursive: true });
 
@@ -2551,8 +2551,8 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
       const wsB = join(root, "ws-b");
       const codexSessionsDir = join(root, "codex-sessions");
       const rolloutDir = join(codexSessionsDir, "2026", "12", "07");
-      mkdirSync(wsA, { recursive: true });
-      mkdirSync(wsB, { recursive: true });
+      mkdirSync(wsA, { recursive: true, mode: 0o755 });
+      mkdirSync(wsB, { recursive: true, mode: 0o755 });
       mkdirSync(rolloutDir, { recursive: true });
 
       const rolloutPath = join(rolloutDir, `rollout-preview-split-${completeTiming}.jsonl`);
@@ -2786,8 +2786,8 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
       const wsPath = join(root, "workspace");
       const wsDisplaced = join(root, "workspace-old");
       const wsReplacement = join(root, "workspace-replacement");
-      mkdirSync(wsPath, { recursive: true });
-      mkdirSync(wsReplacement, { recursive: true });
+      mkdirSync(wsPath, { recursive: true, mode: 0o755 });
+      mkdirSync(wsReplacement, { recursive: true, mode: 0o755 });
       writeFileSync(join(wsPath, "initial.ts"), "export const v = 1;\n", "utf8");
 
       const origStat = statSync(wsPath, { bigint: true });
@@ -2893,8 +2893,8 @@ describe("Astra re-review regressions (round 2): Codex split offsets/deferred/st
     const wsB = join(root, "ws-b");
     const codexSessionsDir = join(root, "codex-sessions");
     const rolloutDir = join(codexSessionsDir, "2026", "12", "07");
-    mkdirSync(wsA, { recursive: true });
-    mkdirSync(wsB, { recursive: true });
+    mkdirSync(wsA, { recursive: true, mode: 0o755 });
+    mkdirSync(wsB, { recursive: true, mode: 0o755 });
     mkdirSync(rolloutDir, { recursive: true });
 
     const buildLargeCodexTranscript = (targetCwdAtBoundary: string): string => {
@@ -4194,8 +4194,8 @@ describe("Astra re-review regressions (round 3): workspace_live symlink repointi
       const dirA = join(root, "dir-a");
       const dirB = join(root, "dir-b");
       const wsLink = join(root, "ws-link");
-      mkdirSync(dirA, { recursive: true });
-      mkdirSync(dirB, { recursive: true });
+      mkdirSync(dirA, { recursive: true, mode: 0o755 });
+      mkdirSync(dirB, { recursive: true, mode: 0o755 });
       writeFileSync(join(dirA, "a.ts"), "export const a = 1;\n", "utf8");
       writeFileSync(join(dirB, "b-secret.ts"), "export const b = 'synthetic-secret';\n", "utf8");
       symlinkSync(dirA, wsLink, "dir");
@@ -4259,8 +4259,8 @@ describe("Astra re-review regressions (round 3): workspace_live symlink repointi
       const dirA = join(root, "dir-a");
       const dirB = join(root, "dir-b");
       const wsLink = join(root, "ws-link");
-      mkdirSync(dirA, { recursive: true });
-      mkdirSync(dirB, { recursive: true });
+      mkdirSync(dirA, { recursive: true, mode: 0o755 });
+      mkdirSync(dirB, { recursive: true, mode: 0o755 });
       writeFileSync(join(dirA, "initial.ts"), "export const v = 1;\n", "utf8");
       symlinkSync(dirA, wsLink, "dir");
 
@@ -4414,8 +4414,8 @@ describe("Astra re-review regressions (round 3): workspace_live symlink repointi
     const brainDir = join(root, "brain");
     const configDir = join(root, "config");
 
-    mkdirSync(join(repoRoot, ".git"), { recursive: true });
-    mkdirSync(sub, { recursive: true });
+    mkdirSync(join(repoRoot, ".git"), { recursive: true, mode: 0o755 });
+    mkdirSync(sub, { recursive: true, mode: 0o755 });
     mkdirSync(sibling, { recursive: true });
     mkdirSync(outside, { recursive: true });
     mkdirSync(brainDir, { recursive: true });

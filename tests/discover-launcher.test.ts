@@ -59,8 +59,9 @@ function claudeMessage(cwd: string, uuid: string, content: string, gitBranch = "
 function fixture(root: string) {
   const workspaceDir = join(root, "repo");
   const foreignWorkspace = join(root, "repo2");
-  mkdirSync(join(workspaceDir, "subdir"), { recursive: true });
-  mkdirSync(foreignWorkspace, { recursive: true });
+  mkdirSync(workspaceDir, { mode: 0o755 });
+  mkdirSync(join(workspaceDir, "subdir"), { recursive: true, mode: 0o755 });
+  mkdirSync(foreignWorkspace, { recursive: true, mode: 0o755 });
   const claudeProjectsDir = join(root, "claude-projects");
   const codexSessionsDir = join(root, "codex-sessions");
   const genericDirs = [join(root, "generic")];
@@ -897,8 +898,10 @@ describe("launcher HTTP server", () => {
     const aliasParent = join(root, "ws-live-alias-parent");
     const aliasRepo = join(aliasParent, "repo");
 
-    mkdirSync(realRepo, { recursive: true });
-    mkdirSync(evilRepo, { recursive: true });
+    mkdirSync(realParent, { mode: 0o755 });
+    mkdirSync(realRepo, { mode: 0o755 });
+    mkdirSync(evilParent, { mode: 0o755 });
+    mkdirSync(evilRepo, { mode: 0o755 });
     writeFileSync(join(realRepo, "safe.ts"), "export const safe = 1;\n", "utf8");
     writeFileSync(join(evilRepo, "secret.ts"), "export const secret = 1;\n", "utf8");
     symlinkSync(realParent, aliasParent, "dir");
@@ -953,6 +956,40 @@ describe("launcher HTTP server", () => {
       active: boolean;
     };
     expect(activeLater.active).toBe(false);
+  });
+
+  test("keeps the active share when the replacement workspace alias drifts during metadata publication", async () => {
+    if (process.platform === "win32") return;
+
+    const alias = join(root, "workspace-alias");
+    symlinkSync(data.workspaceDir, alias, "dir");
+    let repointBeforePublish = false;
+    const started = await startLauncher({
+      workspaceDir: alias,
+      hostMetaOptions: {
+        onBeforeMetadataPublish: () => {
+          if (!repointBeforePublish) return;
+          rmSync(alias);
+          symlinkSync(data.foreignWorkspace, alias, "dir");
+        },
+      },
+    });
+    const client = await bootstrapClient(started);
+    const body = { target: { kind: "workspace_live" }, admissionMode: "auto" };
+    const first = await launch(started.localUrl, body, client.postHeaders);
+    const metaPath = join(data.workspaceDir, ".peekfeed", "host.json");
+    const originalMeta = readFileSync(metaPath, "utf8");
+
+    repointBeforePublish = true;
+    const rejected = await post(
+      `${started.localUrl}${api}/start`,
+      { clientRequestId: randomUUID(), ...body },
+      client.postHeaders,
+    );
+    expect(rejected.status).toBe(409);
+    expect((await get(`${first.localUrl}/api/info`)).status).toBe(200);
+    expect(readFileSync(metaPath, "utf8")).toBe(originalMeta);
+    expect(existsSync(join(data.foreignWorkspace, ".peekfeed", "host.json"))).toBe(false);
   });
 
   test("releases pinned workspace directory fd on share stop, preview completion, and failed share start", async () => {

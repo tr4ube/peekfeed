@@ -16469,9 +16469,11 @@ describe("Antigravity transcript adapter hardening", () => {
   });
 
   test("Astra Review Finding 1 (P1): launcher binds authorizedRootDev/authorizedRootIno into picker pin and rejects stale pin when explicit brainDir is replaced with same transcript inode", async () => {
-    const fixture = createFixture();
+    const fixture = mkdtempSync(join(tmpdir(), "pf-agy-root-pin-"));
+    fixtureDirs.push(fixture);
     const workspaceDir = join(fixture, "workspace");
-    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true, mode: 0o755 });
     writeFileSync(join(workspaceDir, "README.md"), "# synthetic workspace\n", "utf8");
 
     const brainDir = join(fixture, "brain");

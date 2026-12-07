@@ -728,7 +728,8 @@ describe("Web UI Hardening regressions", () => {
   test("Bug 1 E2E: Live Adjust Drawer sends { mode } and { duration } and succeeds (200) against real PeekfeedLauncherServer", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-web-ui-hardening-"));
     const workspaceDir = join(tmpRoot, "repo-live-adjust");
-    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true, mode: 0o755 });
 
     activeLauncher = new PeekfeedLauncherServer({
       workspaceDir,
@@ -7312,7 +7313,8 @@ describe("Web UI Hardening regressions", () => {
   test("Astra R10-1: timed-out matched bind poll retries against real launcher without 404, while expiring at expiresAt and failing closed on consent/identity change", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-retry-"));
     const workspaceDir = join(tmpRoot, "repo");
-    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true, mode: 0o755 });
     writeFileSync(join(workspaceDir, "README.md"), "# synthetic bind retry fixture\n");
 
     const writeJsonl = (filePath: string, updatedAt: number, ...records: unknown[]) => {
@@ -11351,7 +11353,7 @@ describe("Web UI Hardening regressions", () => {
   test("Astra R19-1: cached bind fails closed with 409 incomplete_bind_scan when original match rolled out of tail and another candidate is unreadable", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-cached-bind-incomplete-"));
     const workspaceDir = join(tmpRoot, "workspace");
-    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
     writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
 
     const claudeDir = join(tmpRoot, "claude-projects");
@@ -12415,7 +12417,7 @@ describe("Web UI Hardening regressions", () => {
   test("Astra R21-2: bind retry after snapshot expiry refreshes to a usable pin and picker refreshes stale local cache before starting share", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-expired-pin-"));
     const workspaceDir = join(tmpRoot, "workspace");
-    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
     writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
 
     const claudeDir = join(tmpRoot, "claude-projects");
@@ -12669,7 +12671,7 @@ describe("Web UI Hardening regressions", () => {
   test("Astra R21-2b: unresolvable expired bind returns 409 stale_selection and picker refreshes sessions without adopting expired cache", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-stale-409-"));
     const workspaceDir = join(tmpRoot, "workspace");
-    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
     writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
 
     const claudeDir = join(tmpRoot, "claude-projects");
@@ -13284,7 +13286,7 @@ describe("Web UI Hardening regressions", () => {
   test("Astra R22-1: bind poll rechecks nonce and pin expiration AFTER candidate scan so expiry during scan never returns 200 matched with an expired pin or nonce", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-scan-expiry-"));
     const workspaceDir = join(tmpRoot, "workspace");
-    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
     writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
 
     const claudeDir = join(tmpRoot, "claude-projects");
@@ -14231,7 +14233,7 @@ describe("Web UI Hardening regressions", () => {
   test("Astra pin-refresh rescan: rejects stale unique-match when a second candidate acquires the nonce or a candidate becomes unreadable during discovery await", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-pin-refresh-rescan-"));
     const workspaceDir = join(tmpRoot, "workspace");
-    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
     writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
 
     const claudeRec = (uuid: string, text: string) => ({
@@ -14528,7 +14530,7 @@ describe("Web UI Hardening regressions", () => {
   test("Astra bind scan TOCTOU: concurrent append to earlier candidate during later candidate read never returns 200 matched", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-bind-scan-toctou-"));
     const workspaceDir = join(tmpRoot, "workspace");
-    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true, mode: 0o755 });
     writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
 
     const claudeRec = (uuid: string, text: string) => ({
