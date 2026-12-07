@@ -12387,7 +12387,7 @@ describe("SubagentTracker.getTree() cycle safety", () => {
 
     const tree = tracker.getTree();
     expect(measureMaxDepth(tree)).toBeLessThanOrEqual(MAX_TREE_DEPTH);
-    expect(tree.length).toBe(Math.ceil(count / MAX_TREE_DEPTH));
+    expect(tree).toHaveLength(1);
 
     const serialized = JSON.stringify(tree);
     expect(typeof serialized).toBe("string");
@@ -12416,7 +12416,7 @@ describe("SubagentTracker.getTree() cycle safety", () => {
 
     const tree = tracker.getTree();
     expect(measureMaxDepth(tree)).toBeLessThanOrEqual(MAX_TREE_DEPTH);
-    expect(tree.length).toBe(Math.ceil(count / MAX_TREE_DEPTH));
+    expect(tree).toHaveLength(1);
 
     const serialized = JSON.stringify(tree);
     const parsed = JSON.parse(serialized) as SubagentTrack[];

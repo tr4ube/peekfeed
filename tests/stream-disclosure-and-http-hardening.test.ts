@@ -110,10 +110,16 @@ describe("Bug 1: attachment revocation under auto_share and lifecycle sync", () 
       expect(revokeRes.status).toBe(200);
       expect(await revokeRes.json()).toEqual({ attachmentId: att.id, shared: false });
 
+      const readRetainedAtt = () => {
+        const ev = session.getHostPreviewEvents({ afterSeq: 0 })[0];
+        if (!ev || ev.kind !== "chat") throw new Error("Expected retained chat event");
+        return ev.payload.attachments![0]!;
+      };
+
       expect(notifications.length).toBe(1);
       expect(session.isAttachmentShared(att.id)).toBe(false);
-      expect(att.shared).toBe(false);
-      expect(att.url).toBeUndefined();
+      expect(readRetainedAtt().shared).toBe(false);
+      expect(readRetainedAtt().url).toBeUndefined();
       expect(session.getAttachmentForGuest(guestId, att.id)).toBeUndefined();
 
       const afterRevoke = await fetch(`${localUrl}/api/stream/attachments/${att.id}`, {
@@ -124,8 +130,8 @@ describe("Bug 1: attachment revocation under auto_share and lifecycle sync", () 
       // Re-applying auto_share does not silently undo explicit per-item revocation.
       session.setAttachmentPolicy("auto_share");
       expect(session.isAttachmentShared(att.id)).toBe(false);
-      expect(att.shared).toBe(false);
-      expect(att.url).toBeUndefined();
+      expect(readRetainedAtt().shared).toBe(false);
+      expect(readRetainedAtt().url).toBeUndefined();
 
       // Re-approving explicitly restores access.
       const approveRes = await fetch(`${localUrl}/api/host/attachments/${att.id}/approve`, {
@@ -135,8 +141,8 @@ describe("Bug 1: attachment revocation under auto_share and lifecycle sync", () 
       });
       expect(approveRes.status).toBe(200);
       expect(session.isAttachmentShared(att.id)).toBe(true);
-      expect(att.shared).toBe(true);
-      expect(att.url).toBe(`/api/stream/attachments/${att.id}`);
+      expect(readRetainedAtt().shared).toBe(true);
+      expect(readRetainedAtt().url).toBe(`/api/stream/attachments/${att.id}`);
 
       const afterReapprove = await fetch(`${localUrl}/api/stream/attachments/${att.id}`, {
         headers: guestHeaders,
@@ -3327,10 +3333,10 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
           limit,
           direction: "forward",
         });
-        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
         if (simulateEvictedGoals) {
           events = events.filter((ev) => ev.kind !== "goal_update");
         }
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
         return {
           ok: true,
           status: 200,

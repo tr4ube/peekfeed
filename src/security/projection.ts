@@ -11,7 +11,7 @@ import {
 } from "../core/model.ts";
 import { PathSourceBlocklist, type BlocklistOptions } from "./blocklist.ts";
 import { EnvLiteralMasker } from "./env-masker.ts";
-import { scrubLocalPaths, scrubSecretsAndPii } from "./scrubber.ts";
+import { scrubSecretsAndPii } from "./scrubber.ts";
 
 export interface RedactionPipelineOptions {
   envLiterals?: readonly string[];
@@ -106,6 +106,7 @@ export class RedactionPipeline {
     input: string,
     disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
     acc?: RedactionAccumulator,
+    options?: { standalonePath?: boolean },
   ): string {
     if (!input) {
       return input;
@@ -122,6 +123,7 @@ export class RedactionPipeline {
       redactPii: disclosure.redactPii,
       redactHighEntropy: this.redactHighEntropy,
       workspaceRoot: this.workspaceRoot,
+      standalonePath: options?.standalonePath,
     });
     if (scrubbed.count > 0) {
       acc?.merge(scrubbed.count, scrubbed.categories);
@@ -213,7 +215,7 @@ export class RedactionPipeline {
     const clean = (value: string | undefined): string | undefined =>
       value === undefined ? undefined : this.redactText(value, disclosure, acc);
     const cleanPath = (filePath: string): string => {
-      return this.redactText(filePath, disclosure, acc);
+      return this.redactText(filePath, disclosure, acc, { standalonePath: true });
     };
 
     switch (rawEvent.kind) {
@@ -403,7 +405,6 @@ export class RedactionPipeline {
             ? undefined
             : this.redactIdentifier(rawEvent.parentChildId, disclosure, acc);
         const safeParentEventId = this.redactIdentifier(rawEvent.parentEventId, disclosure, acc);
-
         const isTrackExpanded =
           disclosure.includeSubagentLogs ||
           (ctx.expandedSubagentIds?.has(rawEvent.childId) ?? false) ||

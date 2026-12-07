@@ -669,7 +669,7 @@ describe("Web UI Viewer (Guest & Host)", () => {
       seq: 6,
       ts: nowMs + 2500,
       kind: "activity",
-      payload: { toolName: "read_file", summary: "Read src/web/ui.ts", filePath: "src/web/ui.ts" },
+      payload: { toolName: "read_file", summary: "Read src/web/ui.ts", filePath: "src/web/ui.ts", suppressedFields: [] },
       redactions: { count: 0, categories: [] },
     });
     expect(api.getUnreadCount()).toBe(1);
