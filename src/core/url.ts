@@ -71,7 +71,7 @@ function mergeRawQuery(baseSearch: string, extraQuery: string): string {
   }
   const extraKeys = new Set(extraSegments.map(decodeRawQueryKey));
   const keptBaseSegments = rawBase
-    ? rawBase.split("&").filter((seg) => seg.length > 0 && !extraKeys.has(decodeRawQueryKey(seg)))
+    ? rawBase.split("&").filter((seg) => seg.length === 0 || !extraKeys.has(decodeRawQueryKey(seg)))
     : [];
   const merged = [...keptBaseSegments, ...extraSegments].join("&");
   return merged ? `?${merged}` : "";

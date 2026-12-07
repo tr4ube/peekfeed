@@ -3151,7 +3151,7 @@ ${SHARED_VIEWER_JS}
             const extraKeys = new Set(extraSegments.map(decodeKey));
             const rawBase = u.search.startsWith("?") ? u.search.slice(1) : "";
             const keptBase = rawBase
-              ? rawBase.split("&").filter((seg) => seg.length > 0 && !extraKeys.has(decodeKey(seg)))
+              ? rawBase.split("&").filter((seg) => seg.length === 0 || !extraKeys.has(decodeKey(seg)))
               : [];
             const combined = keptBase.concat(extraSegments).join("&");
             u.search = combined ? "?" + combined : "";

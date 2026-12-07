@@ -734,24 +734,32 @@ export async function spawnWindowsJobSupervisedCommand(
       terminateRequested = true;
       const timeoutMs = options.terminateTimeoutMs ?? WINDOWS_JOB_TERMINATE_TIMEOUT_MS;
       let supExitCleanup: (() => void) | undefined;
-      const attempt = new Promise<void>((resolveTerm, rejectTerm) => {
+      let settled = false;
+      let attempt: Promise<void> | undefined;
+      const clearInFlight = () => {
+        if (attempt && inFlightTerminate === attempt) {
+          inFlightTerminate = undefined;
+        }
+      };
+      attempt = new Promise<void>((resolveTerm, rejectTerm) => {
         const finishResolve = () => {
+          settled = true;
           clearPendingTerminateTimer();
           supExitCleanup?.();
           supExitCleanup = undefined;
           pendingTerminateResolve = undefined;
           pendingTerminateReject = undefined;
+          clearInFlight();
           resolveTerm();
         };
         const finishReject = (err: Error) => {
+          settled = true;
           clearPendingTerminateTimer();
           supExitCleanup?.();
           supExitCleanup = undefined;
           pendingTerminateResolve = undefined;
           pendingTerminateReject = undefined;
-          if (inFlightTerminate === attempt) {
-            inFlightTerminate = undefined;
-          }
+          clearInFlight();
           rejectTerm(err);
         };
 
@@ -787,7 +795,7 @@ export async function spawnWindowsJobSupervisedCommand(
           return;
         }
 
-        if (!controlSocket || controlSocket.destroyed) {
+        if (!controlSocket || controlSocket.destroyed || !controlSocket.writable) {
           finishReject(
             new Error(
               "Failed to confirm Windows tunnel process tree termination: job supervisor control channel is closed",
@@ -822,7 +830,10 @@ export async function spawnWindowsJobSupervisedCommand(
           }
         }
       });
-      inFlightTerminate = attempt;
+      if (!settled) {
+        inFlightTerminate = attempt;
+        attempt.then(clearInFlight, clearInFlight);
+      }
       return attempt;
     },
   };

@@ -9413,7 +9413,7 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
         cleanup: () =>
           cleanupShareResources({
             abortStartup: () => tracker.abortStartup(),
-            waitForPendingStart: () => tracker.waitForPendingStart(),
+            waitForPendingTransport: () => tracker.waitForPendingStart(),
             getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
             clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
             getRemoveHostMetadata: () => undefined,
@@ -9503,7 +9503,7 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
         cleanup: () =>
           cleanupShareResources({
             abortStartup: () => tracker.abortStartup(),
-            waitForPendingStart: () => tracker.waitForPendingStart(),
+            waitForPendingTransport: () => tracker.waitForPendingStart(),
             getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
             clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
             getRemoveHostMetadata: () => undefined,
@@ -9594,7 +9594,7 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
         cleanup: () =>
           cleanupShareResources({
             abortStartup: () => tracker.abortStartup(),
-            waitForPendingStart: () => tracker.waitForPendingStart(),
+            waitForPendingTransport: () => tracker.waitForPendingStart(),
             getPendingTransportCleanup: () => tracker.getPendingTransportCleanup(),
             clearPendingTransportCleanup: () => tracker.clearPendingTransportCleanup(),
             getRemoveHostMetadata: () => undefined,
@@ -9834,6 +9834,308 @@ describe("Astra PR #26 review regression tests (Windows Job Object teardown and 
       await handle.close();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 1: Windows terminateTree/close after early control socket disconnect rejects with channel error (not ReferenceError) and does not cache the rejection", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "pf-winjob-closed-sock-"));
+    const sockPath1 = join(tempDir, "job-direct.sock");
+    const sockPath2 = join(tempDir, "job-adapter.sock");
+    try {
+      // 1. Direct spawnWindowsJobSupervisedCommand + job.terminateTree()
+      let directSocketClosed!: () => void;
+      const directSocketClosedPromise = new Promise<void>((r) => {
+        directSocketClosed = r;
+      });
+      const fakeDirect = createControlledFakeChild({ pid: 9931, exitOnTermDelayMs: 0 });
+      const directSpawnImpl = ((
+        _bin: string,
+        _args: string[],
+        spawnOpts?: { env?: NodeJS.ProcessEnv },
+      ) => {
+        const pipePath = spawnOpts?.env?.PEEKFEED_JOB_PIPE!;
+        const token = spawnOpts?.env?.PEEKFEED_JOB_TOKEN!;
+        queueMicrotask(() => {
+          const sock = netConnect(pipePath);
+          let buf = "";
+          sock.on("connect", () => {
+            sock.write(`AUTH ${token}\n`);
+          });
+          sock.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            if (buf.includes("GO\n")) {
+              sock.write("READY 9932\n", () => {
+                // Disconnect control socket BEFORE terminateTree() is ever called.
+                sock.destroy();
+              });
+            }
+          });
+          sock.once("close", () => {
+            directSocketClosed();
+          });
+        });
+        return fakeDirect.proc;
+      }) as unknown as typeof spawn;
+
+      const winProc = await spawnWindowsJobSupervisedCommand({
+        command: "synthetic-tunnel --port 4173",
+        spawnImpl: directSpawnImpl,
+        terminateTimeoutMs: 1000,
+        pipePath: sockPath1,
+        powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        cmdPath: "C:\\Windows\\System32\\cmd.exe",
+      });
+
+      await directSocketClosedPromise;
+      // Allow server-side close event to fire before calling terminateTree().
+      await new Promise<void>((r) => setTimeout(r, 40));
+
+      const firstPromise = winProc.job.terminateTree();
+      let firstErr: unknown;
+      try {
+        await firstPromise;
+      } catch (err) {
+        firstErr = err;
+      }
+      expect(firstErr).toBeInstanceOf(Error);
+      expect(firstErr).not.toBeInstanceOf(ReferenceError);
+      expect((firstErr as Error).message).toMatch(/job supervisor control channel is closed/i);
+
+      // Second call must make a fresh attempt rather than returning a cached rejected promise.
+      const secondPromise = winProc.job.terminateTree();
+      expect(secondPromise).not.toBe(firstPromise);
+      let secondErr: unknown;
+      try {
+        await secondPromise;
+      } catch (err) {
+        secondErr = err;
+      }
+      expect(secondErr).toBeInstanceOf(Error);
+      expect(secondErr).not.toBeInstanceOf(ReferenceError);
+      expect(secondErr).not.toBe(firstErr);
+      expect((secondErr as Error).message).toMatch(/job supervisor control channel is closed/i);
+      winProc.dispose?.();
+
+      // 2. End-to-end CommandTunnelAdapter handle.close() after early supervisor disconnect
+      let adapterSocketClosed!: () => void;
+      const adapterSocketClosedPromise = new Promise<void>((r) => {
+        adapterSocketClosed = r;
+      });
+      const fakeAdapter = createControlledFakeChild({ pid: 9933, exitOnTermDelayMs: 0 });
+      const adapterSpawnImpl = ((
+        _bin: string,
+        _args: string[],
+        spawnOpts?: { env?: NodeJS.ProcessEnv },
+      ) => {
+        const pipePath = spawnOpts?.env?.PEEKFEED_JOB_PIPE!;
+        const token = spawnOpts?.env?.PEEKFEED_JOB_TOKEN!;
+        queueMicrotask(() => {
+          const sock = netConnect(pipePath);
+          let buf = "";
+          sock.on("connect", () => {
+            sock.write(`AUTH ${token}\n`);
+          });
+          sock.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            if (buf.includes("GO\n")) {
+              sock.write("READY 9934\n", () => {
+                fakeAdapter.stdout.write("https://win-disconnect-before-close.example.test\n");
+                sock.destroy();
+              });
+            }
+          });
+          sock.once("close", () => {
+            adapterSocketClosed();
+          });
+        });
+        return fakeAdapter.proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "synthetic-tunnel --port {port}",
+        startupTimeoutMs: 3000,
+        terminateOptions: { isWindows: true, termGraceMs: 500 },
+        windowsJobSpawner: ({ command, signal, terminateTimeoutMs }) =>
+          spawnWindowsJobSupervisedCommand({
+            command,
+            spawnImpl: adapterSpawnImpl,
+            signal,
+            terminateTimeoutMs,
+            pipePath: sockPath2,
+            powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            cmdPath: "C:\\Windows\\System32\\cmd.exe",
+          }),
+      });
+
+      const handle = await adapter.start({
+        localPort: 4173,
+        streamId: "s-win-disconnect-before-close",
+      });
+      await adapterSocketClosedPromise;
+      await new Promise<void>((r) => setTimeout(r, 40));
+
+      const firstClose = handle.close();
+      let closeErr1: unknown;
+      try {
+        await firstClose;
+      } catch (err) {
+        closeErr1 = err;
+      }
+      expect(closeErr1).toBeInstanceOf(Error);
+      expect(closeErr1).not.toBeInstanceOf(ReferenceError);
+      expect((closeErr1 as Error).message).toMatch(/job supervisor control channel is closed/i);
+
+      const secondClose = handle.close();
+      expect(secondClose).not.toBe(firstClose);
+      let closeErr2: unknown;
+      try {
+        await secondClose;
+      } catch (err) {
+        closeErr2 = err;
+      }
+      expect(closeErr2).toBeInstanceOf(Error);
+      expect(closeErr2).not.toBeInstanceOf(ReferenceError);
+      expect(closeErr2).not.toBe(closeErr1);
+      expect((closeErr2 as Error).message).toMatch(/job supervisor control channel is closed/i);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Astra re-review Finding 2: appendUrlPath and browser appendSharePath preserve empty routing-query segments verbatim", async () => {
+    // 1. appendUrlPath preserves consecutive, leading, and trailing empty segments.
+    expect(
+      appendUrlPath(
+        "https://demo.example.test/prefix?r=a&&sig=b",
+        "/api/stream/events?limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&sig=b&limit=1");
+
+    expect(
+      appendUrlPath(
+        "https://demo.example.test/prefix?r=a&&afterSeq=0&sig=b",
+        "/api/stream/events?afterSeq=5&limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&sig=b&afterSeq=5&limit=1");
+
+    expect(
+      appendUrlPath(
+        "https://demo.example.test/prefix?&r=a",
+        "/api/stream/events?limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?&r=a&limit=1");
+
+    expect(
+      appendUrlPath(
+        "https://demo.example.test/prefix?r=a&",
+        "/api/stream/events?limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&limit=1");
+
+    expect(
+      appendUrlPath(
+        "https://demo.example.test/prefix?&r=a&",
+        "/api/stream/events?limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?&r=a&&limit=1");
+
+    // 2. Browser inline appendSharePath preserves consecutive, leading, and trailing empty segments.
+    const html = renderGuestUiHtml({
+      shareUrl: "https://demo.example.test/prefix?r=a&&sig=b",
+      pagePath: "/",
+    });
+    const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    const appendMatch = scriptBody.match(
+      /function appendSharePath\(urlStr, suffixPath, extraQuery\) \{[\s\S]*?\n    \}/,
+    );
+    expect(appendMatch).not.toBeNull();
+    const appendSharePath = new Function(`${appendMatch![0]}; return appendSharePath;`)() as (
+      urlStr: string,
+      suffixPath: string,
+      extraQuery?: string,
+    ) => string;
+
+    expect(
+      appendSharePath(
+        "https://demo.example.test/prefix?r=a&&sig=b",
+        "/api/stream/events",
+        "limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&sig=b&limit=1");
+
+    expect(
+      appendSharePath(
+        "https://demo.example.test/prefix?r=a&&afterSeq=0&sig=b",
+        "/api/stream/events?afterSeq=5",
+        "limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&sig=b&afterSeq=5&limit=1");
+
+    expect(
+      appendSharePath(
+        "https://demo.example.test/prefix?&r=a",
+        "/api/stream/events",
+        "limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?&r=a&limit=1");
+
+    expect(
+      appendSharePath(
+        "https://demo.example.test/prefix?r=a&",
+        "/api/stream/events",
+        "limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?r=a&&limit=1");
+
+    expect(
+      appendSharePath(
+        "https://demo.example.test/prefix?&r=a&",
+        "/api/stream/events",
+        "limit=1",
+      ),
+    ).toBe("https://demo.example.test/prefix/api/stream/events?&r=a&&limit=1");
+
+    // 3. End-to-end HTTP gateway enforcing exact `r=a&&sig=b` routing bytes across knock + pagination.
+    const requiredRawPrefix = "r=a&&sig=b";
+    const seenUrls: string[] = [];
+    const gatewayServer = createServer((req, res) => {
+      const rawUrl = req.url ?? "";
+      seenUrls.push(rawUrl);
+      const qIdx = rawUrl.indexOf("?");
+      const rawQuery = qIdx === -1 ? "" : rawUrl.slice(qIdx + 1);
+      if (rawQuery !== requiredRawPrefix && !rawQuery.startsWith(`${requiredRawPrefix}&`)) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: `Raw routing query mismatch: ${rawQuery}` }));
+        return;
+      }
+      const rawPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+      if (rawPath === "/prefix/api/knock") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ guestId: "g-empty-seg", guestToken: "tok-empty-seg", state: "approved" }));
+        return;
+      }
+      if (rawPath === "/prefix/api/stream/events") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ events: [] }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found" }));
+    });
+    await new Promise<void>((r) => gatewayServer.listen(0, "127.0.0.1", () => r()));
+    const addr = gatewayServer.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+    try {
+      const shareUrl = `http://127.0.0.1:${addr.port}/prefix?r=a&&sig=b`;
+      const { guestToken } = await knockAndWaitForApproval(shareUrl, "Guest", "agent", () => {});
+      const client = new RemoteHttpStreamClient(shareUrl, guestToken);
+      await client.getRecentEvents({ limit: 1 });
+      expect(seenUrls).toEqual([
+        "/prefix/api/knock?r=a&&sig=b",
+        "/prefix/api/stream/events?r=a&&sig=b&limit=1",
+      ]);
+    } finally {
+      await new Promise<void>((r) => gatewayServer.close(() => r()));
     }
   });
 });
