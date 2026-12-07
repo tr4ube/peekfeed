@@ -12336,4 +12336,345 @@ describe("Web UI Hardening regressions", () => {
     expect(hFailRefresh.api.getState().explicitlySelectedKey).toBe("");
     expect(hFailRefresh.getEl("btn-ambiguous-start").disabled).toBe(true);
   });
+
+  test("Astra resync ordering: older buffered event matching an existing snapshot ID lowers firstSeq, preserves newer payload, and keeps A before B in feed DOM", async () => {
+    const fullDisclosure = {
+      level: "activity_plus_chat",
+      includeRawStdout: false,
+      includeRawFileContent: false,
+      includeSubagentLogs: false,
+      redactPii: false,
+      attachmentPolicy: "summary_only",
+    };
+
+    // Case 1: Buffered SSE has A@seq1, retained history snapshot has [B@seq2, A_updated@seq3].
+    // Merged feed must keep A's updated payload from seq 3 AND display A (firstSeq 1) before B (firstSeq 2).
+    {
+      const html = renderGuestUiHtml({ shareUrl: "https://example.test/s" });
+      let currentRev = 1;
+      let holdResyncBacklog = false;
+      let backlogHeld = false;
+      let releaseResyncBacklog = () => {};
+      let resyncSnapshotEvents: Array<Record<string, unknown>> = [];
+
+      const h = createGuestHarness({
+        html,
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            const latestSeq = currentRev === 1 ? 0 : 3;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                remainingMs: 3_600_000,
+                viewerCount: 1,
+                disclosure: fullDisclosure,
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                latestSeq,
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const parsed = new URL(url, "https://example.test");
+            const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0");
+            const limit = Number(parsed.searchParams.get("limit") ?? "500");
+            if (holdResyncBacklog) {
+              holdResyncBacklog = false;
+              backlogHeld = true;
+              await new Promise<void>((resolve) => {
+                releaseResyncBacklog = resolve;
+              });
+            }
+            const sourceEvents = currentRev === 1 ? [] : resyncSnapshotEvents;
+            const matching = sourceEvents.filter((ev) => Number(ev.seq) > afterSeq);
+            const slice = matching.slice(0, limit);
+            const nextCursor = slice.length > 0 ? Number(slice[slice.length - 1]!.seq) : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: slice,
+                nextCursor,
+                hasMore: matching.length > slice.length,
+                disclosure: fullDisclosure,
+                disclosureLevel: "activity_plus_chat",
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_resync_order_1", "tok_resync_order_1");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      // Trigger disclosure resync to revision 2 and hold backlog fetch in flight
+      currentRev = 2;
+      holdResyncBacklog = true;
+      resyncSnapshotEvents = [
+        {
+          id: "ev-b",
+          seq: 2,
+          ts: 2002,
+          kind: "chat",
+          payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event B (seq 2)" },
+        },
+        {
+          id: "ev-a",
+          seq: 3,
+          ts: 2003,
+          kind: "chat",
+          payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event A updated (seq 3)" },
+        },
+      ];
+
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      // Buffer older A@seq1 via live SSE while retained history snapshot [B@seq2, A_updated@seq3] is in flight
+      emitSse("stream_event", {
+        id: "ev-a",
+        seq: 1,
+        ts: 2001,
+        kind: "chat",
+        payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event A initial (seq 1)" },
+      });
+
+      releaseResyncBacklog();
+      for (let i = 0; i < 40 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const state = h.api.getState();
+      expect(state.disclosureResyncPending).toBe(false);
+      expect(state.maxSeenSeq).toBe(3);
+      expect(state.received.map((e) => e.id)).toEqual(["ev-a", "ev-b"]);
+
+      const recA = state.received[0] as {
+        id?: string;
+        seq?: number;
+        firstSeq?: number;
+        latestSeq?: number;
+        payload?: { text?: string };
+      };
+      const recB = state.received[1] as {
+        id?: string;
+        seq?: number;
+        firstSeq?: number;
+        latestSeq?: number;
+        payload?: { text?: string };
+      };
+      expect(recA.firstSeq).toBe(1);
+      expect(recA.latestSeq).toBe(3);
+      expect(recA.seq).toBe(3);
+      expect(recA.payload?.text).toBe("Event A updated (seq 3)");
+      expect(recB.firstSeq).toBe(2);
+      expect(recB.latestSeq).toBe(2);
+      expect(recB.seq).toBe(2);
+      expect(recB.payload?.text).toBe("Event B (seq 2)");
+
+      const feedHtml = h.getEl("g-feed").innerHTML;
+      const idxA = feedHtml.indexOf("Event A updated (seq 3)");
+      const idxB = feedHtml.indexOf("Event B (seq 2)");
+      expect(idxA).toBeGreaterThan(-1);
+      expect(idxB).toBeGreaterThan(-1);
+      expect(idxA).toBeLessThan(idxB);
+      expect(feedHtml).not.toContain("Event A initial (seq 1)");
+    }
+
+    // Case 2: Out-of-order & duplicate buffered events (older + newer revisions for A, plus an older goal_update)
+    // must lower firstSeq to minimum, keep the highest-seq payload/goal, and maintain sequence tracking and DOM order.
+    {
+      const html = renderGuestUiHtml({ shareUrl: "https://example.test/s" });
+      let currentRev = 1;
+      let holdResyncBacklog = false;
+      let backlogHeld = false;
+      let releaseResyncBacklog = () => {};
+      let resyncSnapshotEvents: Array<Record<string, unknown>> = [];
+
+      const h = createGuestHarness({
+        html,
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            const latestSeq = currentRev === 1 ? 0 : 5;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                remainingMs: 3_600_000,
+                viewerCount: 1,
+                disclosure: fullDisclosure,
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+                latestSeq,
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const parsed = new URL(url, "https://example.test");
+            const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0");
+            const limit = Number(parsed.searchParams.get("limit") ?? "500");
+            if (holdResyncBacklog) {
+              holdResyncBacklog = false;
+              backlogHeld = true;
+              await new Promise<void>((resolve) => {
+                releaseResyncBacklog = resolve;
+              });
+            }
+            const sourceEvents = currentRev === 1 ? [] : resyncSnapshotEvents;
+            const matching = sourceEvents.filter((ev) => Number(ev.seq) > afterSeq);
+            const slice = matching.slice(0, limit);
+            const nextCursor = slice.length > 0 ? Number(slice[slice.length - 1]!.seq) : afterSeq;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: slice,
+                nextCursor,
+                hasMore: matching.length > slice.length,
+                disclosure: fullDisclosure,
+                disclosureLevel: "activity_plus_chat",
+                disclosureRevision: currentRev,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_resync_order_2", "tok_resync_order_2");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdResyncBacklog = true;
+      resyncSnapshotEvents = [
+        {
+          id: "ev-b",
+          seq: 3,
+          ts: 3003,
+          kind: "chat",
+          payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event B (seq 3)" },
+        },
+        {
+          id: "ev-a",
+          seq: 4,
+          ts: 3004,
+          kind: "chat",
+          payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event A snapshot (seq 4)" },
+        },
+        {
+          id: "ev-goal",
+          seq: 5,
+          ts: 3005,
+          kind: "goal_update",
+          payload: { goal: "Current Goal seq 5" },
+        },
+      ];
+
+      emitSse("disclosure", {
+        level: "activity_plus_chat",
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      // Out-of-order and duplicate buffered events for ev-a, plus an older buffered goal_update
+      emitSse("stream_event", {
+        id: "ev-a",
+        seq: 2,
+        ts: 3002,
+        kind: "chat",
+        payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event A v2 (seq 2)" },
+      });
+      emitSse("stream_event", {
+        id: "ev-a",
+        seq: 1,
+        ts: 3001,
+        kind: "chat",
+        payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event A v1 (seq 1)" },
+      });
+      emitSse("stream_event", {
+        id: "ev-a",
+        seq: 6,
+        ts: 3006,
+        kind: "chat",
+        payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event A final (seq 6)" },
+      });
+      emitSse("stream_event", {
+        id: "ev-a",
+        seq: 1,
+        ts: 3001,
+        kind: "chat",
+        payload: { role: "assistant", speaker: { name: "Assistant", kind: "agent" }, text: "Event A v1 dup (seq 1)" },
+      });
+      emitSse("stream_event", {
+        id: "ev-goal",
+        seq: 2,
+        ts: 3002,
+        kind: "goal_update",
+        payload: { goal: "Stale Goal seq 2" },
+      });
+
+      releaseResyncBacklog();
+      for (let i = 0; i < 40 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const state = h.api.getState();
+      expect(state.disclosureResyncPending).toBe(false);
+      expect(state.maxSeenSeq).toBe(6);
+      expect(state.received.map((e) => e.id)).toEqual(["ev-a", "ev-goal", "ev-b"]);
+
+      const recA = state.received[0] as { firstSeq?: number; latestSeq?: number; seq?: number; payload?: { text?: string } };
+      const recGoal = state.received[1] as { firstSeq?: number; latestSeq?: number; seq?: number; payload?: { goal?: string } };
+      const recB = state.received[2] as { firstSeq?: number; latestSeq?: number; seq?: number; payload?: { text?: string } };
+      expect(recA.firstSeq).toBe(1);
+      expect(recA.latestSeq).toBe(6);
+      expect(recA.seq).toBe(6);
+      expect(recA.payload?.text).toBe("Event A final (seq 6)");
+      expect(recGoal.firstSeq).toBe(2);
+      expect(recGoal.latestSeq).toBe(5);
+      expect(recGoal.payload?.goal).toBe("Current Goal seq 5");
+      expect(recB.firstSeq).toBe(3);
+      expect(recB.latestSeq).toBe(3);
+
+      const feedHtml = h.getEl("g-feed").innerHTML;
+      const idxA = feedHtml.indexOf("Event A final (seq 6)");
+      const idxB = feedHtml.indexOf("Event B (seq 3)");
+      expect(idxA).toBeGreaterThan(-1);
+      expect(idxB).toBeGreaterThan(-1);
+      expect(idxA).toBeLessThan(idxB);
+      expect(feedHtml).not.toContain("Event A v1");
+      expect(feedHtml).not.toContain("Event A v2");
+      expect(feedHtml).not.toContain("Event A snapshot (seq 4)");
+      expect(h.getEl("g-goal").innerHTML).toContain("Current Goal seq 5");
+      expect(h.getEl("g-goal").innerHTML).not.toContain("Stale Goal seq 2");
+    }
+  });
 });

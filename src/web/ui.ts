@@ -1104,7 +1104,7 @@ const SHARED_VIEWER_JS = String.raw`
       return null;
     }
     function upsertEventRecord(list, byId, seenNoIdSeqs, ev, opts) {
-      if (!ev) return { changed: false, isNew: false, latestSeq: null };
+      if (!ev) return { changed: false, isNew: false, latestSeq: null, payloadUpdated: false };
       const replaceSameSeq = Boolean(opts && (opts.replaceSameSeq || opts.authoritative));
       const incomingFirst = typeof ev.firstSeq === "number" && Number.isFinite(ev.firstSeq)
         ? ev.firstSeq
@@ -1126,9 +1126,9 @@ const SHARED_VIEWER_JS = String.raw`
               resorted = true;
             }
             if (resorted) {
-              return { changed: true, isNew: false, latestSeq: existing.latestSeq };
+              return { changed: true, isNew: false, latestSeq: existing.latestSeq, payloadUpdated: false };
             }
-            return { changed: false, isNew: false, latestSeq: incomingLatest };
+            return { changed: false, isNew: false, latestSeq: incomingLatest, payloadUpdated: false };
           }
           if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
             existing.firstSeq = incomingFirst;
@@ -1140,7 +1140,7 @@ const SHARED_VIEWER_JS = String.raw`
           existing.ts = ev.ts;
           existing.payload = ev.payload;
           existing.redactions = ev.redactions;
-          return { changed: true, isNew: false, latestSeq: existing.latestSeq };
+          return { changed: true, isNew: false, latestSeq: existing.latestSeq, payloadUpdated: true };
         }
         const entry = Object.assign({}, ev, {
           firstSeq: incomingFirst,
@@ -1152,20 +1152,21 @@ const SHARED_VIEWER_JS = String.raw`
         if (needsSort) {
           list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
         }
-        return { changed: true, isNew: true, latestSeq: incomingLatest };
+        return { changed: true, isNew: true, latestSeq: incomingLatest, payloadUpdated: true };
       }
 
       if (incomingLatest != null) {
         const seqKey = "s:" + incomingLatest;
         if (seenNoIdSeqs.has(seqKey)) {
           if (!replaceSameSeq) {
-            return { changed: false, isNew: false, latestSeq: incomingLatest };
+            return { changed: false, isNew: false, latestSeq: incomingLatest, payloadUpdated: false };
           }
           for (let i = 0; i < list.length; i += 1) {
             const existing = list[i];
             if (existing && (existing.id == null || existing.id === "") && eventLatestSeq(existing) === incomingLatest) {
               if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
                 existing.firstSeq = incomingFirst;
+                list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
               }
               existing.latestSeq = incomingLatest;
               existing.seq = incomingLatest;
@@ -1173,10 +1174,10 @@ const SHARED_VIEWER_JS = String.raw`
               existing.ts = ev.ts;
               existing.payload = ev.payload;
               existing.redactions = ev.redactions;
-              return { changed: true, isNew: false, latestSeq: incomingLatest };
+              return { changed: true, isNew: false, latestSeq: incomingLatest, payloadUpdated: true };
             }
           }
-          return { changed: false, isNew: false, latestSeq: incomingLatest };
+          return { changed: false, isNew: false, latestSeq: incomingLatest, payloadUpdated: false };
         }
         seenNoIdSeqs.add(seqKey);
       }
@@ -1189,7 +1190,7 @@ const SHARED_VIEWER_JS = String.raw`
       if (needsSort) {
         list.sort((a, b) => eventSortSeq(a) - eventSortSeq(b));
       }
-      return { changed: true, isNew: true, latestSeq: incomingLatest };
+      return { changed: true, isNew: true, latestSeq: incomingLatest, payloadUpdated: true };
     }
     function collapseEventsById(events) {
       const list = [];
@@ -4718,6 +4719,13 @@ ${SHARED_VIEWER_JS}
         const existing = snapshot.byId ? snapshot.byId.get(String(rawEv.id)) : null;
         if (!existing) return false;
         if (evSeq == null) return true;
+        const incomingFirst =
+          typeof rawEv.firstSeq === "number" && Number.isFinite(rawEv.firstSeq)
+            ? rawEv.firstSeq
+            : evSeq;
+        if (incomingFirst != null && (existing.firstSeq == null || incomingFirst < existing.firstSeq)) {
+          return false;
+        }
         return existing.latestSeq != null && evSeq <= existing.latestSeq;
       }
       if (evSeq != null && snapshot.seenNoIdSeqs && snapshot.seenNoIdSeqs.has("s:" + evSeq)) {
@@ -4788,14 +4796,16 @@ ${SHARED_VIEWER_JS}
         const res = upsertEventRecord(snapshot.list, snapshot.byId, snapshot.seenNoIdSeqs, safeEv);
         if (res.changed) {
           mergedCount += 1;
-          if (safeEv.kind === "goal_update" && safeEv.payload && typeof safeEv.payload.goal === "string") {
-            if (safeLatest == null || snapshot.latestGoalSeq == null || safeLatest >= snapshot.latestGoalSeq) {
-              snapshot.latestGoal = safeEv.payload.goal;
-              if (safeLatest != null) snapshot.latestGoalSeq = safeLatest;
+          if (res.payloadUpdated !== false) {
+            if (safeEv.kind === "goal_update" && safeEv.payload && typeof safeEv.payload.goal === "string") {
+              if (safeLatest == null || snapshot.latestGoalSeq == null || safeLatest >= snapshot.latestGoalSeq) {
+                snapshot.latestGoal = safeEv.payload.goal;
+                if (safeLatest != null) snapshot.latestGoalSeq = safeLatest;
+              }
             }
-          }
-          if (safeEv.kind === "goal_update" || safeEv.kind === "file_change" || safeEv.kind === "subagent_summary") {
-            snapshot.needsStatusRefresh = true;
+            if (safeEv.kind === "goal_update" || safeEv.kind === "file_change" || safeEv.kind === "subagent_summary") {
+              snapshot.needsStatusRefresh = true;
+            }
           }
         }
         if (evSeq != null && evSeq > contiguousCursor && evSeq <= contiguousCursor + 1) {
@@ -5176,7 +5186,7 @@ ${SHARED_VIEWER_JS}
               );
               if (res.changed) {
                 totalAdded += 1;
-                if (safeEv.kind === "goal_update" && safeEv.payload && typeof safeEv.payload.goal === "string") {
+                if (res.payloadUpdated !== false && safeEv.kind === "goal_update" && safeEv.payload && typeof safeEv.payload.goal === "string") {
                   if (evLatest == null || latestGoalSeq == null || evLatest >= latestGoalSeq) {
                     latestGoal = safeEv.payload.goal;
                     if (evLatest != null) latestGoalSeq = evLatest;
