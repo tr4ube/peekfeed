@@ -560,6 +560,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const fd = fsOpen(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     let raw: Buffer;
     let fdStat: BigIntStats;
+    let observedByteLength: number;
     try {
       fdStat = fsFstat(fd, { bigint: true });
       if (!sameFile(fdStat, stat)) throw new Error("Antigravity transcript changed before history read");
@@ -568,12 +569,27 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       }
       assertPinnedIdentity(fdStat, session);
       this.assertBrainRootUnchanged(brainRoot, "before history read");
+      const prePathSize = statSizeNumber(stat);
+      const preFdSize = statSizeNumber(fdStat);
+      if (preFdSize < prePathSize) {
+        throw new SourceLostError("Antigravity transcript shrunk before history read");
+      }
+      let highObservedSize = Math.max(prePathSize, preFdSize);
       raw = fsReadFile(fd);
+      if (raw.length < highObservedSize) {
+        throw new SourceLostError("Antigravity transcript shrunk during history read");
+      }
+      highObservedSize = Math.max(highObservedSize, raw.length);
 
       const afterFdStat = fsFstat(fd, { bigint: true });
       if (!sameFile(afterFdStat, fdStat) || statNlinkBigInt(afterFdStat) === 0n) {
         throw new SourceLostError("Antigravity transcript changed or was unlinked during history read");
       }
+      const afterFdSize = statSizeNumber(afterFdStat);
+      if (afterFdSize < highObservedSize) {
+        throw new SourceLostError("Antigravity transcript shrunk during history read");
+      }
+      highObservedSize = Math.max(highObservedSize, afterFdSize);
       this.assertBrainRootUnchanged(brainRoot, "during history read");
       let afterSource: { path: string; stat: BigIntStats };
       try {
@@ -590,6 +606,11 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         throw new SourceLostError("Antigravity transcript changed during history read");
       }
       assertPinnedIdentity(afterSource.stat, session);
+      const afterPathSize = statSizeNumber(afterSource.stat);
+      if (afterPathSize < highObservedSize) {
+        throw new SourceLostError("Antigravity transcript shrunk after history read");
+      }
+      observedByteLength = Math.max(highObservedSize, afterPathSize);
       this.assertBrainRootUnchanged(brainRoot, "after history read");
     } finally {
       fsClose(fd);
@@ -630,7 +651,6 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       }
     }
 
-    const observedByteLength = Math.max(statSizeNumber(fdStat), raw.length);
     const observedFingerprint = computeHistoryObservedFingerprint(raw, handoffOffset);
     const fdDev = statDevBigInt(fdStat);
     const fdIno = statInoBigInt(fdStat);
@@ -702,6 +722,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
         if (statSize < observedByteLength) {
           throw new SourceLostError("Antigravity transcript shrunk after history read");
         }
+        observedByteLength = Math.max(observedByteLength, statSize);
         if (candidate && candidate.requestedStartOffset === session.startOffset) {
           if (candidate.checkpointInvalidated) {
             throw new SourceLostError(
@@ -755,9 +776,16 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const fsLstat = this.fsOps?.lstatSync ?? lstatSync;
     try {
       this.assertBrainRootUnchanged(brainRoot, "before live tailing");
-      if (!sameFile(fsLstat(path, { bigint: true }), stat)) {
+      const recheckStat = fsLstat(path, { bigint: true });
+      if (!sameFile(recheckStat, stat)) {
         throw new SourceLostError("Antigravity transcript changed before live tailing");
       }
+      const recheckSize = statSizeNumber(recheckStat);
+      const minSize = Math.max(observedByteLength ?? 0, statSize);
+      if (recheckSize < minSize) {
+        throw new SourceLostError("Antigravity transcript shrunk before live tailing");
+      }
+      observedByteLength = Math.max(minSize, recheckSize);
       this.beforeTailerStart?.();
     } catch (err) {
       if (err instanceof SourceLostError) throw err;
@@ -857,6 +885,11 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       if (current.path !== path || !sameFile(current.stat, stat)) {
         throw new SourceLostError("Antigravity transcript changed during startup");
       }
+      const currentSize = statSizeNumber(current.stat);
+      if (currentSize < Math.max(observedByteLength ?? 0, tailer.observedByteLength)) {
+        throw new SourceLostError("Antigravity transcript shrunk during startup");
+      }
+      observedByteLength = Math.max(observedByteLength ?? 0, tailer.observedByteLength, currentSize);
     } catch (err) {
       stopped = true;
       stop();

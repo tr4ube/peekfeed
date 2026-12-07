@@ -1587,13 +1587,13 @@ function collectPageDelta(
 
   for (let idx = 0; idx < page.items.length; idx += 1) {
     const item = page.items[idx]!;
+    const effectiveSource = getEffectiveSourceThreadId(item, pageThreadId);
+    if (!effectiveSource.valid) {
+      continue;
+    }
     highWaterMark = Math.max(highWaterMark, item.position);
     if (skipItemIndices?.has(idx)) {
       skipped += 1;
-      continue;
-    }
-    const effectiveSource = getEffectiveSourceThreadId(item, pageThreadId);
-    if (!effectiveSource.valid) {
       continue;
     }
     if (item.textTruncated === true) truncatedItemIds.push(item.itemId);
@@ -2585,9 +2585,9 @@ export function reduceT3ThreadPage(
   let rawHighWaterMark = Math.max(cursor?.afterPosition ?? -1, page.nextPosition ?? -1);
   const filteredItems: T3ThreadItem[] = [];
   for (const item of page.items) {
-    rawHighWaterMark = Math.max(rawHighWaterMark, item.position);
     const eff = getEffectiveSourceThreadId(item, pageThreadId);
     if (!eff.valid) continue;
+    rawHighWaterMark = Math.max(rawHighWaterMark, item.position);
     const key = itemTrackingKey(eff.value, item.itemId);
     if (isStaleItemRevision(item, runningTimestamps.get(key), completedItems.get(key))) {
       staleSkipped += 1;
@@ -2760,11 +2760,11 @@ export class T3IngestState {
     const pageCompletedItems = new Map<string, T3CompletedItemState | null>();
     const promotedEvictedKeys = new Set<string>();
     for (const item of page.items) {
-      rawHighWaterMark = Math.max(rawHighWaterMark, item.position);
       const eff = getEffectiveSourceThreadId(item, threadId);
       if (!eff.valid) {
         continue;
       }
+      rawHighWaterMark = Math.max(rawHighWaterMark, item.position);
       const key = itemTrackingKey(eff.value, item.itemId);
       const incomingTs = parseItemTimestamp(item);
       const pageRunningTs = pageRunningTimestamps.get(key);
@@ -3507,11 +3507,11 @@ export class T3ThreadAdapter implements PublisherAdapter {
       const pageNow = Date.now();
       for (let idx = 0; idx < page.items.length; idx += 1) {
         const item = page.items[idx]!;
-        highWaterMark = Math.max(highWaterMark, item.position);
         const eff = getEffectiveSourceThreadId(item, pageThreadId);
         if (!eff.valid) {
           continue;
         }
+        highWaterMark = Math.max(highWaterMark, item.position);
         const key = itemTrackingKey(eff.value, item.itemId);
         if (
           isStaleItemRevision(

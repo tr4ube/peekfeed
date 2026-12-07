@@ -97,6 +97,7 @@ export function readPinnedFile(
   }
   const pathDev = statDevBigInt(pathStat);
   const pathIno = statInoBigInt(pathStat);
+  const pathSize = statSizeNumber(pathStat);
   if (pinnedDev !== undefined && pathDev !== pinnedDev) {
     throw new SourceLostError("Source file device does not match pin");
   }
@@ -137,8 +138,17 @@ export function readPinnedFile(
     if (statNlinkBigInt(fdStat) === 0n) {
       throw new SourceLostError("Source file has been unlinked");
     }
+    const fdSize = statSizeNumber(fdStat);
+    if (fdSize < pathSize) {
+      throw new SourceLostError("Source file shrunk before history read");
+    }
+    let observedSize = Math.max(pathSize, fdSize);
 
     const raw = fsReadFile(fd);
+    if (raw.length < observedSize) {
+      throw new SourceLostError("Source file shrunk during history read");
+    }
+    observedSize = Math.max(observedSize, raw.length);
 
     let afterStat: BigIntStats;
     try {
@@ -157,8 +167,12 @@ export function readPinnedFile(
     ) {
       throw new SourceLostError("Source file identity changed during history read");
     }
+    const afterSize = statSizeNumber(afterStat);
+    if (afterSize < observedSize) {
+      throw new SourceLostError("Source file shrunk during history read");
+    }
 
-    return { raw, stat: fdStat };
+    return { raw, stat: afterSize > fdSize ? afterStat : fdStat };
   } finally {
     fsClose(fd);
   }
@@ -460,15 +474,20 @@ export class JsonlFileTailer {
     const fsRead = this.fsOps?.readSync ?? readSync;
     try {
       const fdStat = fsFstat(this.fd, { bigint: true });
+      const fdSize = statSizeNumber(fdStat);
       const rangeEnd = fingerprint.offset + fingerprint.length;
       if (
         !fdStat.isFile() ||
         statNlinkBigInt(fdStat) === 0n ||
         statDevBigInt(fdStat) !== this.pinnedDev ||
         statInoBigInt(fdStat) !== this.pinnedIno ||
-        statSizeNumber(fdStat) < rangeEnd
+        fdSize < rangeEnd ||
+        (this.failOnShrink && fdSize < this.observedSize)
       ) {
         return { fingerprint, verified: false };
+      }
+      if (this.failOnShrink && fdSize > this.observedSize) {
+        this.observedSize = fdSize;
       }
       if (fingerprint.offset === 0) {
         const diskHash = hashFdRange(this.fd, 0, fingerprint.length, fsRead);
@@ -553,6 +572,7 @@ export class JsonlFileTailer {
     }
     const pathDev = statDevBigInt(pathStat);
     const pathIno = statInoBigInt(pathStat);
+    const pathSize = statSizeNumber(pathStat);
     const fd = fsOpen(
       this.filePath,
       constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
@@ -574,6 +594,17 @@ export class JsonlFileTailer {
         throw new SourceLostError("Source file has been unlinked");
       }
       const fdSize = statSizeNumber(fdStat);
+      let observed = this.observedSize;
+      if (this.failOnShrink) {
+        if (pathSize < observed) {
+          throw new SourceLostError("Source file shrunk before live tailing started");
+        }
+        observed = Math.max(observed, pathSize);
+        if (fdSize < observed) {
+          throw new SourceLostError("Source file shrunk before live tailing started");
+        }
+        observed = Math.max(observed, fdSize);
+      }
       let nextOffset: number;
       if (this.explicitStartOffset !== undefined) {
         if (this.explicitStartOffset > fdSize) {
@@ -583,10 +614,25 @@ export class JsonlFileTailer {
       } else {
         nextOffset = this.startFrom === "start" ? 0 : fdSize;
       }
-      if (this.failOnShrink && fdSize < this.observedSize) {
-        throw new SourceLostError("Source file shrunk before live tailing started");
-      }
       this.verifyObservedFingerprintOnFd(fd, fdSize, nextOffset);
+      if (this.observedFingerprint !== undefined) {
+        const postVerifyStat = fsFstat(fd, { bigint: true });
+        if (
+          !postVerifyStat.isFile() ||
+          statNlinkBigInt(postVerifyStat) === 0n ||
+          statDevBigInt(postVerifyStat) !== fdDev ||
+          statInoBigInt(postVerifyStat) !== fdIno
+        ) {
+          throw new SourceLostError("Source file changed or was unlinked before live tailing started");
+        }
+        const postVerifySize = statSizeNumber(postVerifyStat);
+        if (this.failOnShrink) {
+          if (postVerifySize < observed) {
+            throw new SourceLostError("Source file shrunk before live tailing started");
+          }
+          observed = Math.max(observed, postVerifySize);
+        }
+      }
       if (this.observedFingerprint === undefined) {
         this.rangeHashOffset = nextOffset;
         this.rangeHash = createHash("sha256");
@@ -596,7 +642,7 @@ export class JsonlFileTailer {
       this.pinnedIno = fdIno;
       this.fd = fd;
       this.offset = nextOffset;
-      this.observedSize = Math.max(this.observedSize, fdSize, nextOffset);
+      this.observedSize = Math.max(observed, fdSize, nextOffset);
     } catch (err) {
       try {
         fsClose(fd);
@@ -642,16 +688,6 @@ export class JsonlFileTailer {
         const fsFstat = this.fsOps?.fstatSync ?? fstatSync;
         const fsRead = this.fsOps?.readSync ?? readSync;
 
-        const fdStat = fsFstat(this.fd!, { bigint: true });
-        if (!fdStat.isFile() || statNlinkBigInt(fdStat) === 0n) {
-          failLost("Source file was unlinked during live tailing");
-          return;
-        }
-        if (statInoBigInt(fdStat) !== this.pinnedIno || statDevBigInt(fdStat) !== this.pinnedDev) {
-          failLost("Source file descriptor identity mismatch during live tailing");
-          return;
-        }
-
         let pathStat: BigIntStats;
         try {
           pathStat = fsLstat(this.filePath, { bigint: true });
@@ -668,6 +704,26 @@ export class JsonlFileTailer {
         }
         if (statInoBigInt(pathStat) !== this.pinnedIno || statDevBigInt(pathStat) !== this.pinnedDev) {
           failLost("Source file identity changed during live tailing; stopped for safety");
+          return;
+        }
+        const pathSize = statSizeNumber(pathStat);
+        if (this.failOnShrink) {
+          if (pathSize < Math.max(this.offset, this.observedSize)) {
+            failLost("Source file shrunk or rotated during live tailing");
+            return;
+          }
+          if (pathSize > this.observedSize) {
+            this.observedSize = pathSize;
+          }
+        }
+
+        const fdStat = fsFstat(this.fd!, { bigint: true });
+        if (!fdStat.isFile() || statNlinkBigInt(fdStat) === 0n) {
+          failLost("Source file was unlinked during live tailing");
+          return;
+        }
+        if (statInoBigInt(fdStat) !== this.pinnedIno || statDevBigInt(fdStat) !== this.pinnedDev) {
+          failLost("Source file descriptor identity mismatch during live tailing");
           return;
         }
 
@@ -702,6 +758,23 @@ export class JsonlFileTailer {
             }
             throw err;
           }
+          if (this.failOnShrink) {
+            const postVerifyStat = fsFstat(this.fd!, { bigint: true });
+            const postVerifySize = statSizeNumber(postVerifyStat);
+            if (
+              !postVerifyStat.isFile() ||
+              statNlinkBigInt(postVerifyStat) === 0n ||
+              statDevBigInt(postVerifyStat) !== this.pinnedDev ||
+              statInoBigInt(postVerifyStat) !== this.pinnedIno ||
+              postVerifySize < Math.max(this.offset, this.observedSize)
+            ) {
+              failLost("Source file shrunk or rotated during live tailing");
+              return;
+            }
+            if (postVerifySize > this.observedSize) {
+              this.observedSize = postVerifySize;
+            }
+          }
           this.pendingFingerprintCheck = false;
         }
         if (fdSize === this.offset) {
@@ -713,9 +786,19 @@ export class JsonlFileTailer {
         const bytesRead = readFdFully(this.fd!, buffer, bytesToRead, this.offset, fsRead);
         if (bytesRead < bytesToRead && this.failOnShrink) {
           const afterReadStat = fsFstat(this.fd!, { bigint: true });
-          if (statSizeNumber(afterReadStat) < Math.max(this.offset, this.observedSize)) {
+          const afterReadSize = statSizeNumber(afterReadStat);
+          if (
+            !afterReadStat.isFile() ||
+            statNlinkBigInt(afterReadStat) === 0n ||
+            statDevBigInt(afterReadStat) !== this.pinnedDev ||
+            statInoBigInt(afterReadStat) !== this.pinnedIno ||
+            afterReadSize < Math.max(this.offset, this.observedSize)
+          ) {
             failLost("Source file shrunk or rotated during live tailing");
             return;
+          }
+          if (afterReadSize > this.observedSize) {
+            this.observedSize = afterReadSize;
           }
         }
         if (bytesRead <= 0) {

@@ -769,11 +769,16 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     const pinnedIno = requestedPinnedIno ?? matchingHistoryPin?.ino;
     const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
 
+    const samePathAndOffsetHandoff =
+      matchingPinHandoff !== undefined &&
+      matchingPinHandoff.requestedStartOffset === session.startOffset
+        ? matchingPinHandoff
+        : undefined;
+
     let currentDev = pinnedDev;
     let currentIno = pinnedIno;
     if (
-      matchingPinHandoff !== undefined &&
-      matchingPinHandoff.requestedStartOffset === session.startOffset &&
+      samePathAndOffsetHandoff !== undefined &&
       (currentDev === undefined || currentIno === undefined)
     ) {
       try {
@@ -788,14 +793,30 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     }
 
     const handoffMatches =
-      matchingPinHandoff !== undefined &&
-      matchingPinHandoff.requestedStartOffset === session.startOffset &&
+      samePathAndOffsetHandoff !== undefined &&
       currentDev !== undefined &&
       currentIno !== undefined &&
-      currentDev === matchingPinHandoff.dev &&
-      currentIno === matchingPinHandoff.ino;
-    let handoff = handoffMatches ? matchingPinHandoff : undefined;
-    if (pendingHandoff !== undefined && !handoffMatches) {
+      currentDev === samePathAndOffsetHandoff.dev &&
+      currentIno === samePathAndOffsetHandoff.ino;
+    let handoff = handoffMatches ? samePathAndOffsetHandoff : undefined;
+    if (samePathAndOffsetHandoff !== undefined && !handoffMatches) {
+      const devChanged = currentDev !== samePathAndOffsetHandoff.dev;
+      const inoChanged = currentIno !== samePathAndOffsetHandoff.ino;
+      const devRefreshed =
+        !devChanged || (requestedPinnedDev !== undefined && requestedPinnedDev === currentDev);
+      const inoRefreshed =
+        !inoChanged || (requestedPinnedIno !== undefined && requestedPinnedIno === currentIno);
+      const callerRepinnedAway =
+        currentDev !== undefined &&
+        currentIno !== undefined &&
+        (devChanged || inoChanged) &&
+        devRefreshed &&
+        inoRefreshed;
+      if (!callerRepinnedAway) {
+        throw new SourceLostError("Claude transcript identity changed before checkpoint resumption");
+      }
+      this.historyHandoffs.delete(session);
+    } else if (pendingHandoff !== undefined && !handoffMatches) {
       this.historyHandoffs.delete(session);
     }
     if (handoff?.checkpointInvalidated) {

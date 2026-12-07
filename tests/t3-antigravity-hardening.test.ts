@@ -59,6 +59,7 @@ import type { RawAgentEvent, StreamScope } from "../src/core/model.ts";
 import { evaluateScope } from "../src/core/scope.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
+import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/launcher.ts";
 
 const POLL_MS = 10;
@@ -16575,6 +16576,49 @@ describe("Antigravity transcript adapter hardening", () => {
       expect(startFreshRes.status).toBe(200);
       const startedShare = (await startFreshRes.json()) as ActiveShareSummary;
 
+      const knockRes = await fetch(`${startedShare.localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "Synthetic root-swap guest" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestToken, state: guestState } = (await knockRes.json()) as {
+        guestToken: string;
+        state: string;
+      };
+      expect(guestState).toBe("approved");
+      const guestHeaders = { Authorization: `Bearer ${guestToken}` };
+
+      // Positive control: append a valid post-start message BEFORE swapping the root and verify
+      // it reaches the guest-visible event list.
+      appendFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          created_at: new Date(Date.now() + 1000).toISOString(),
+          content: "SYNTHETIC-PRE-SWAP-CONTROL-DELIVERED",
+        })}\n`,
+        "utf8",
+      );
+
+      let controlDelivered = false;
+      const controlDeadline = Date.now() + 2000;
+      while (Date.now() < controlDeadline) {
+        const eventsRes = await fetch(
+          `${startedShare.localUrl}/api/stream/events?afterSeq=0&limit=50`,
+          { headers: guestHeaders },
+        );
+        expect(eventsRes.status).toBe(200);
+        const eventsBody = (await eventsRes.json()) as { events: Array<Record<string, unknown>> };
+        if (JSON.stringify(eventsBody.events).includes("SYNTHETIC-PRE-SWAP-CONTROL-DELIVERED")) {
+          controlDelivered = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(controlDelivered).toBe(true);
+
       const movedBrain2 = join(fixture, "brain-replaced-old-2");
       renameSync(brainDir, movedBrain2);
       mkdirSync(brainDir, { recursive: true });
@@ -16584,8 +16628,8 @@ describe("Antigravity transcript adapter hardening", () => {
         transcriptPath,
         `${JSON.stringify({
           type: "PLANNER_RESPONSE",
-          step_index: 2,
-          created_at: "2026-01-01T00:01:00.000Z",
+          step_index: 3,
+          created_at: new Date(Date.now() + 2000).toISOString(),
           content: "SYNTHETIC-POST-ROOT-SWAP-MUST-NOT-DELIVER",
         })}\n`,
         "utf8",
@@ -16608,13 +16652,17 @@ describe("Antigravity transcript adapter hardening", () => {
       expect(paused).toBe(true);
       expect(pauseReason).toBe("source_lost");
 
-      const stateRes = await fetch(
-        `${started.localUrl}/api/host/shares/${encodeURIComponent(startedShare.shareId)}/state`,
-        { headers: getHeaders },
+      const guestEventsRes = await fetch(
+        `${startedShare.localUrl}/api/stream/events?afterSeq=0&limit=50`,
+        { headers: guestHeaders },
       );
-      expect(stateRes.status).toBe(200);
-      const stateText = await stateRes.text();
-      expect(stateText).not.toContain("SYNTHETIC-POST-ROOT-SWAP-MUST-NOT-DELIVER");
+      expect(guestEventsRes.status).toBe(200);
+      const guestEventsBody = (await guestEventsRes.json()) as {
+        events: Array<Record<string, unknown>>;
+      };
+      const guestEventsText = JSON.stringify(guestEventsBody.events);
+      expect(guestEventsText).toContain("SYNTHETIC-PRE-SWAP-CONTROL-DELIVERED");
+      expect(guestEventsText).not.toContain("SYNTHETIC-POST-ROOT-SWAP-MUST-NOT-DELIVER");
     } finally {
       await launcher.close();
     }
@@ -16888,6 +16936,592 @@ describe("Antigravity transcript adapter hardening", () => {
       expect(truncErrors[0]).toBeInstanceOf(SourceLostError);
     } finally {
       stopTrunc();
+    }
+  });
+
+  test("Astra PR25 Finding 1: JsonlFileTailer enforces monotonic size observations even when shrink stays >= handoff offset (open and live drain)", async () => {
+    const fixture = createFixture();
+
+    const line1 = `${JSON.stringify({ id: "l1", text: "history-line-one" })}\n`;
+    const line2 = `${JSON.stringify({ id: "l2", text: "appended-line-two-padding-payload" })}\n`;
+    const line3 = `${JSON.stringify({ id: "l3", text: "appended-line-three-extra-payload" })}\n`;
+    const line1Bytes = Buffer.from(line1, "utf8");
+    const handoffOffset = line1Bytes.length;
+    const fp1 = computeHistoryObservedFingerprint(line1Bytes, handoffOffset)!;
+
+    // 1a. Shrink between lstat and fstat in openPinnedFd(), while staying > handoffOffset.
+    const openShrinkPath = join(fixture, "tailer-open-shrink-above-handoff.jsonl");
+    writeFileSync(openShrinkPath, line1 + line2, "utf8");
+    const shrunkAboveHandoff = handoffOffset + 12;
+    expect(shrunkAboveHandoff).toBeGreaterThan(handoffOffset);
+    expect(shrunkAboveHandoff).toBeLessThan(Buffer.byteLength(line1 + line2, "utf8"));
+    let shrunkOnOpen = false;
+    expect(
+      () =>
+        new JsonlFileTailer(openShrinkPath, {
+          startFrom: "end",
+          pollIntervalMs: POLL_MS,
+          startOffset: handoffOffset,
+          observedByteLength: handoffOffset,
+          observedFingerprint: fp1,
+          fsOps: {
+            openSync: ((p: Parameters<typeof openSync>[0], flags: Parameters<typeof openSync>[1]) => {
+              const fd = openSync(p, flags);
+              if (!shrunkOnOpen) {
+                shrunkOnOpen = true;
+                truncateSync(openShrinkPath, shrunkAboveHandoff);
+              }
+              return fd;
+            }) as typeof openSync,
+          },
+        }),
+    ).toThrow(SourceLostError);
+    expect(shrunkOnOpen).toBe(true);
+
+    // 1b. Shrink during verifyObservedFingerprintOnFd() in openPinnedFd() (post-verify stat catches it),
+    //     while remaining >= fpEnd and > handoffOffset.
+    const postVerifyShrinkPath = join(fixture, "tailer-post-verify-shrink.jsonl");
+    writeFileSync(postVerifyShrinkPath, line1 + line2, "utf8");
+    let shrunkDuringVerify = false;
+    expect(
+      () =>
+        new JsonlFileTailer(postVerifyShrinkPath, {
+          startFrom: "end",
+          pollIntervalMs: POLL_MS,
+          startOffset: handoffOffset,
+          observedByteLength: handoffOffset,
+          observedFingerprint: fp1,
+          fsOps: {
+            readSync: ((fd, buffer, offset, length, position) => {
+              const n = readSync(fd, buffer, offset, length, position);
+              if (!shrunkDuringVerify) {
+                shrunkDuringVerify = true;
+                truncateSync(postVerifyShrinkPath, shrunkAboveHandoff);
+              }
+              return n;
+            }) as typeof readSync,
+          },
+        }),
+    ).toThrow(SourceLostError);
+    expect(shrunkDuringVerify).toBe(true);
+
+    // 1c. Live drain(): same-inode shrink between drain lstat and fstat while staying > current offset.
+    const liveDrainShrinkPath = join(fixture, "tailer-live-drain-shrink.jsonl");
+    writeFileSync(liveDrainShrinkPath, line1, "utf8");
+    let armLiveDrainShrink = false;
+    let didLiveDrainShrink = false;
+    const liveTailer = new JsonlFileTailer(liveDrainShrinkPath, {
+      startFrom: "end",
+      pollIntervalMs: POLL_MS,
+      startOffset: handoffOffset,
+      observedByteLength: handoffOffset,
+      observedFingerprint: fp1,
+      fsOps: {
+        lstatSync: (p, opts) => {
+          const st = lstatSync(p, opts);
+          if (armLiveDrainShrink && !didLiveDrainShrink && Number(st.size) > handoffOffset) {
+            didLiveDrainShrink = true;
+            // Shrink after drain's pathStat observed line1+line2+line3, staying > handoffOffset!
+            truncateSync(liveDrainShrinkPath, Buffer.byteLength(line1 + line2, "utf8"));
+          }
+          return st;
+        },
+      },
+    });
+    const liveLines: string[] = [];
+    const liveErrors: Error[] = [];
+    const stopLive = liveTailer.start(
+      (l) => liveLines.push(l),
+      (err) => liveErrors.push(err),
+    );
+    try {
+      expect(liveLines).toEqual([]);
+      expect(liveErrors).toEqual([]);
+
+      armLiveDrainShrink = true;
+      appendFileSync(liveDrainShrinkPath, line2 + line3, "utf8");
+      await until(() => liveErrors.length >= 1, 1500);
+      expect(didLiveDrainShrink).toBe(true);
+      expect(liveErrors[0]).toBeInstanceOf(SourceLostError);
+      expect(liveLines).toEqual([]);
+    } finally {
+      stopLive();
+    }
+
+    // 1d. Largest verified size from openPinnedFd() carries into initial drain(), catching shrink
+    //     between constructor open and start() even while size stays > handoffOffset.
+    const carryPath = join(fixture, "tailer-carry-size-shrink.jsonl");
+    writeFileSync(carryPath, line1 + line2 + line3, "utf8");
+    const carryTailer = new JsonlFileTailer(carryPath, {
+      startFrom: "end",
+      pollIntervalMs: POLL_MS,
+      startOffset: handoffOffset,
+      observedByteLength: handoffOffset,
+      observedFingerprint: fp1,
+    });
+    expect(carryTailer.observedByteLength).toBe(Buffer.byteLength(line1 + line2 + line3, "utf8"));
+    // Shrink back to line1 + line2 (still strictly above handoffOffset!).
+    truncateSync(carryPath, Buffer.byteLength(line1 + line2, "utf8"));
+    const carryLines: string[] = [];
+    const carryErrors: Error[] = [];
+    const stopCarry = carryTailer.start(
+      (l) => carryLines.push(l),
+      (err) => carryErrors.push(err),
+    );
+    try {
+      expect(carryLines).toEqual([]);
+      expect(carryErrors).toHaveLength(1);
+      expect(carryErrors[0]).toBeInstanceOf(SourceLostError);
+    } finally {
+      stopCarry();
+    }
+  });
+
+  test("Astra PR25 Finding 2: Antigravity readHistory rejects post-read shrink and carries post-read growth into watch() handoff", async () => {
+    const fixture = createFixture();
+    const msg1 = `${JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      created_at: "2026-01-01T00:00:00.000Z",
+      content: "SYNTHETIC-HISTORY-ONE",
+    })}\n`;
+    const msg2 = `${JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 2,
+      created_at: "2026-01-01T00:00:01.000Z",
+      content: "SYNTHETIC-HISTORY-TWO",
+    })}\n`;
+
+    // 2a. Shrink after readFileSync (same inode) MUST reject readHistory() with SourceLostError.
+    const shrinkAfterReadPath = join(fixture, "agy-shrink-after-read.jsonl");
+    writeFileSync(shrinkAfterReadPath, msg1 + msg2, "utf8");
+    let shrankAfterRead = false;
+    const shrinkAdapter = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        readFileSync: (fd) => {
+          const data = readFileSync(fd);
+          if (!shrankAfterRead) {
+            shrankAfterRead = true;
+            truncateSync(shrinkAfterReadPath, Buffer.byteLength(msg1, "utf8"));
+          }
+          return data;
+        },
+      },
+    });
+    const shrinkDesc = AntigravityTranscriptAdapter.descriptorForFile(shrinkAfterReadPath);
+    await expect(shrinkAdapter.readHistory(shrinkDesc)).rejects.toThrow(SourceLostError);
+    expect(shrankAfterRead).toBe(true);
+
+    // 2b. Shrink between post-read fstat and post-read checkedSource MUST also reject readHistory().
+    const shrinkAfterFstatPath = join(fixture, "agy-shrink-after-fstat.jsonl");
+    writeFileSync(shrinkAfterFstatPath, msg1 + msg2, "utf8");
+    let fstatCalls = 0;
+    let shrankAfterFstat = false;
+    const shrinkFstatAdapter = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        fstatSync: (fd, opts) => {
+          const st = fstatSync(fd, opts);
+          fstatCalls += 1;
+          if (fstatCalls === 2 && !shrankAfterFstat) {
+            shrankAfterFstat = true;
+            truncateSync(shrinkAfterFstatPath, Buffer.byteLength(msg1, "utf8"));
+          }
+          return st;
+        },
+      },
+    });
+    const shrinkFstatDesc = AntigravityTranscriptAdapter.descriptorForFile(shrinkAfterFstatPath);
+    await expect(shrinkFstatAdapter.readHistory(shrinkFstatDesc)).rejects.toThrow(SourceLostError);
+    expect(shrankAfterFstat).toBe(true);
+
+    // 2c. Growth observed by post-read stat MUST be carried into handoff observedSize so a later
+    //     shrink back to buffer.length is rejected by watch().
+    const growThenShrinkPath = join(fixture, "agy-grow-then-shrink.jsonl");
+    writeFileSync(growThenShrinkPath, msg1, "utf8");
+    let grewAfterRead = false;
+    const growShrinkAdapter = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        readFileSync: (fd) => {
+          const data = readFileSync(fd);
+          if (!grewAfterRead) {
+            grewAfterRead = true;
+            appendFileSync(growThenShrinkPath, msg2, "utf8");
+          }
+          return data;
+        },
+      },
+    });
+    const growShrinkDesc = AntigravityTranscriptAdapter.descriptorForFile(growThenShrinkPath);
+    const historyEvents = await growShrinkAdapter.readHistory(growShrinkDesc);
+    expect(grewAfterRead).toBe(true);
+    expect(historyEvents).toMatchObject([{ kind: "message", text: "SYNTHETIC-HISTORY-ONE" }]);
+
+    // Truncate back down to exact buffer.length (msg1 only, same inode & identical [0, msg1.length) hash).
+    truncateSync(growThenShrinkPath, Buffer.byteLength(msg1, "utf8"));
+    await expect(growShrinkAdapter.watch(growShrinkDesc, () => {})).rejects.toThrow(SourceLostError);
+
+    // Positive control: without the post-read shrink, watch() succeeds and delivers msg2.
+    const growControlPath = join(fixture, "agy-grow-control.jsonl");
+    writeFileSync(growControlPath, msg1, "utf8");
+    let grewControl = false;
+    const growControlAdapter = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      fsOps: {
+        readFileSync: (fd) => {
+          const data = readFileSync(fd);
+          if (!grewControl) {
+            grewControl = true;
+            appendFileSync(growControlPath, msg2, "utf8");
+          }
+          return data;
+        },
+      },
+    });
+    const growControlDesc = AntigravityTranscriptAdapter.descriptorForFile(growControlPath);
+    const ctrlHist = await growControlAdapter.readHistory(growControlDesc);
+    expect(ctrlHist).toMatchObject([{ kind: "message", text: "SYNTHETIC-HISTORY-ONE" }]);
+    const ctrlLive: RawAgentEvent[] = [];
+    const stopCtrl = await growControlAdapter.watch(growControlDesc, (ev) => ctrlLive.push(ev));
+    try {
+      expect(ctrlLive).toMatchObject([{ kind: "message", text: "SYNTHETIC-HISTORY-TWO" }]);
+    } finally {
+      stopCtrl();
+    }
+  });
+
+  test("Astra PR25 Finding 4: Failed unpinned fresh watch preserves retry checkpoint and fails closed on rotation before lstat across Generic, Claude, and Codex", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    mkdirSync(workspaceDir, { recursive: true });
+
+    const cases = [
+      {
+        name: "generic",
+        initialLine: JSON.stringify({
+          id: "gen-orig-0",
+          ts: 1_700_000_000_000,
+          kind: "message",
+          role: "assistant",
+          text: "Generic original prefix",
+        }),
+        startupLine: JSON.stringify({
+          id: "gen-orig-1",
+          ts: 1_700_000_001_000,
+          kind: "message",
+          role: "assistant",
+          text: "Generic startup undelivered",
+        }),
+        replacementLine: JSON.stringify({
+          id: "gen-rep-1",
+          ts: 1_700_000_002_000,
+          kind: "message",
+          role: "assistant",
+          text: "GENERIC-REPLACEMENT-MUST-NOT-SWITCH",
+        }),
+        expectedReplacementText: "GENERIC-REPLACEMENT-MUST-NOT-SWITCH",
+        createAdapter: (fsOps: PinnedFsOps) =>
+          new GenericJsonlAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDesc: (filePath: string) => GenericJsonlAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "claude",
+        initialLine: JSON.stringify({
+          type: "assistant",
+          uuid: "cl-orig-0",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: "Claude original prefix" }] },
+        }),
+        startupLine: JSON.stringify({
+          type: "assistant",
+          uuid: "cl-orig-1",
+          timestamp: "2026-01-01T00:00:01.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: "Claude startup undelivered" }] },
+        }),
+        replacementLine: JSON.stringify({
+          type: "assistant",
+          uuid: "cl-rep-1",
+          timestamp: "2026-01-01T00:00:02.000Z",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "CLAUDE-REPLACEMENT-MUST-NOT-SWITCH" }],
+          },
+        }),
+        expectedReplacementText: "CLAUDE-REPLACEMENT-MUST-NOT-SWITCH",
+        createAdapter: (fsOps: PinnedFsOps) =>
+          new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDesc: (filePath: string) => ClaudeCodeAdapter.descriptorForFile(filePath),
+      },
+      {
+        name: "codex",
+        initialLine: JSON.stringify({
+          type: "session_meta",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          payload: { id: "codex-orig-sess", cwd: workspaceDir },
+        }),
+        startupLine: JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-01-01T00:00:01.000Z",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Codex startup undelivered" }],
+          },
+        }),
+        replacementLine: JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-01-01T00:00:02.000Z",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "CODEX-REPLACEMENT-MUST-NOT-SWITCH" }],
+          },
+        }),
+        expectedReplacementText: "CODEX-REPLACEMENT-MUST-NOT-SWITCH",
+        createAdapter: (fsOps: PinnedFsOps) =>
+          new CodexCliAdapter({ pollIntervalMs: POLL_MS, fsOps }),
+        createDesc: (filePath: string) => CodexCliAdapter.descriptorForFile(filePath),
+      },
+    ];
+
+    for (const c of cases) {
+      const filePath = join(fixture, `f4-rotate-before-lstat-${c.name}.jsonl`);
+      const replacementPath = join(fixture, `f4-rotate-before-lstat-${c.name}-rep.jsonl`);
+      writeFileSync(filePath, `${c.initialLine}\n`, "utf8");
+      const origStat = statSync(filePath, { bigint: true });
+
+      let injectedStartupAppend = false;
+      const adapter = c.createAdapter({
+        fstatSync: (fd, opts) => {
+          const st = fstatSync(fd, opts);
+          if (!injectedStartupAppend) {
+            injectedStartupAppend = true;
+            appendFileSync(filePath, `${c.startupLine}\n`, "utf8");
+          }
+          return st;
+        },
+      });
+      // Fresh unpinned descriptor (no readHistory(), no pinnedDev, no pinnedIno).
+      const desc = c.createDesc(filePath);
+      expect(desc.pinnedDev).toBeUndefined();
+      expect(desc.pinnedIno).toBeUndefined();
+
+      await expect(
+        adapter.watch(desc, () => {
+          throw new Error(`synthetic ${c.name} startup delivery failure`);
+        }),
+      ).rejects.toThrow(`synthetic ${c.name} startup delivery failure`);
+      expect(injectedStartupAppend).toBe(true);
+
+      // Rotate the file to a distinct larger inode BEFORE the retry's lstatSync runs.
+      writeFileSync(replacementPath, `${c.initialLine}\n${c.startupLine}\n${c.replacementLine}\n`, "utf8");
+      renameSync(replacementPath, filePath);
+      const repStat = statSync(filePath, { bigint: true });
+      expect(repStat.ino).not.toBe(origStat.ino);
+
+      // Retry #1 without explicit repin MUST reject with SourceLostError and NOT switch to replacement.
+      const retry1Events: RawAgentEvent[] = [];
+      await expect(adapter.watch(desc, (ev) => retry1Events.push(ev))).rejects.toThrow(SourceLostError);
+      expect(retry1Events).toEqual([]);
+
+      // Retry #2 without explicit repin MUST STILL reject with SourceLostError (checkpoint preserved!).
+      const retry2Events: RawAgentEvent[] = [];
+      await expect(adapter.watch(desc, (ev) => retry2Events.push(ev))).rejects.toThrow(SourceLostError);
+      expect(retry2Events).toEqual([]);
+
+      // Positive control: explicitly repinning to the replacement inode discards the stale checkpoint
+      // and allows watching the replacement file from startOffset=0.
+      desc.pinnedDev = repStat.dev;
+      desc.pinnedIno = repStat.ino;
+      desc.startOffset = 0;
+      const repEvents: RawAgentEvent[] = [];
+      const stopRep = await adapter.watch(desc, (ev) => repEvents.push(ev));
+      try {
+        expect(repEvents.some((ev) => ev.text === c.expectedReplacementText)).toBe(true);
+      } finally {
+        stopRep();
+      }
+    }
+  });
+
+  test("Astra PR25 Finding 5: Conflicting thread identity item at position 9000 does NOT advance nextAfterPosition across ingestPage, reduceT3ThreadPage, push, and pull", async () => {
+    const liveTs1 = new Date(Date.now() + 1000).toISOString();
+    const liveTs2 = new Date(Date.now() + 2000).toISOString();
+    const conflictingItem: T3ThreadItem = {
+      ...threadItem(9000, {
+        itemId: "conflict-9000",
+        text: "SYNTHETIC-CONFLICTING-IDENTITY-9000",
+        updatedAt: liveTs1,
+      }),
+      sourceThreadId: "thread-alpha",
+      threadId: "thread-beta",
+    };
+    const validItem2 = threadItem(2, {
+      itemId: "valid-2",
+      text: "SYNTHETIC-VALID-POS-2",
+      updatedAt: liveTs2,
+    });
+
+    // 5a. Standalone T3IngestState.ingestPage()
+    const ingestState = new T3IngestState();
+    const ingestRes1 = ingestState.ingestPage({
+      thread: { threadId: "thread-main", title: "Main" },
+      items: [conflictingItem],
+      nextPosition: 1,
+      hasMore: false,
+    });
+    expect(ingestRes1.updates).toEqual([]);
+    expect(ingestRes1.nextAfterPosition).toBe(1);
+
+    const ingestRes2 = ingestState.ingestPage({
+      thread: { threadId: "thread-main", title: "Main" },
+      items: [validItem2],
+      nextPosition: 2,
+      hasMore: false,
+    });
+    expect(ingestRes2.updates).toHaveLength(1);
+    expect(ingestRes2.updates[0]!.text).toBe("SYNTHETIC-VALID-POS-2");
+    expect(ingestRes2.nextAfterPosition).toBe(2);
+
+    // 5b. Standalone reduceT3ThreadPage()
+    const reduced1 = reduceT3ThreadPage(
+      {
+        thread: { threadId: "thread-main", title: "Main" },
+        items: [conflictingItem],
+        nextPosition: 1,
+        hasMore: false,
+      },
+      undefined,
+    );
+    expect(reduced1.updates).toEqual([]);
+    expect(reduced1.nextCursor.afterPosition).toBe(1);
+
+    const reduced2 = reduceT3ThreadPage(
+      {
+        thread: { threadId: "thread-main", title: "Main" },
+        items: [validItem2],
+        nextPosition: 2,
+        hasMore: false,
+      },
+      reduced1.nextCursor,
+    );
+    expect(reduced2.updates).toHaveLength(1);
+    expect(reduced2.updates[0]!.event.text).toBe("SYNTHETIC-VALID-POS-2");
+    expect(reduced2.nextCursor.afterPosition).toBe(2);
+
+    // 5c. HTTP Push path (/api/host/ingest/t3 on PeekfeedSidecarServer)
+    const fixture = createFixture();
+    const session = new SharedStreamSession({
+      redactor: new RedactionPipeline({ workspaceRoot: fixture }),
+      level: "activity_plus_chat",
+      admissionMode: "auto",
+      sessionTitle: "T3 push conflict test",
+      agent: "t3-code",
+    });
+    const sidecar = new PeekfeedSidecarServer({
+      session,
+      host: "127.0.0.1",
+      port: 0,
+      t3ThreadId: "thread-main",
+    });
+    const { localUrl } = await sidecar.start();
+    try {
+      const hostHeaders = {
+        Authorization: `Bearer ${sidecar.hostToken}`,
+        "Content-Type": "application/json",
+      };
+      const pushRes1 = await fetch(`${localUrl}/api/host/ingest/t3`, {
+        method: "POST",
+        headers: hostHeaders,
+        body: JSON.stringify({
+          thread: { threadId: "thread-main", title: "Main" },
+          items: [conflictingItem],
+          nextPosition: 1,
+          hasMore: false,
+        }),
+      });
+      expect(pushRes1.status).toBe(200);
+      const pushBody1 = (await pushRes1.json()) as { accepted: number; nextAfterPosition: number };
+      expect(pushBody1.accepted).toBe(0);
+      expect(pushBody1.nextAfterPosition).toBe(1);
+
+      const pushRes2 = await fetch(`${localUrl}/api/host/ingest/t3`, {
+        method: "POST",
+        headers: hostHeaders,
+        body: JSON.stringify({
+          thread: { threadId: "thread-main", title: "Main" },
+          items: [validItem2],
+          nextPosition: 2,
+          hasMore: false,
+        }),
+      });
+      expect(pushRes2.status).toBe(200);
+      const pushBody2 = (await pushRes2.json()) as { accepted: number; nextAfterPosition: number };
+      expect(pushBody2.accepted).toBe(1);
+      expect(pushBody2.nextAfterPosition).toBe(2);
+    } finally {
+      await sidecar.close();
+    }
+
+    // 5d. Pull path (T3ThreadAdapter watch polling)
+    const seenAfterPositions: number[] = [];
+    let pollStep = 0;
+    const fetcher: T3ThreadFetcher = async ({ afterPosition }) => {
+      seenAfterPositions.push(afterPosition);
+      pollStep += 1;
+      if (pollStep === 1) {
+        return {
+          thread: { threadId: "thread-main", title: "Main" },
+          items: [threadItem(1, { itemId: "hist-1", text: "SYNTHETIC-HIST-1" })],
+          nextPosition: 1,
+          hasMore: false,
+        };
+      }
+      if (pollStep === 2) {
+        return {
+          thread: { threadId: "thread-main", title: "Main" },
+          items: [conflictingItem],
+          nextPosition: 1,
+          hasMore: false,
+        };
+      }
+      return {
+        thread: { threadId: "thread-main", title: "Main" },
+        items: afterPosition < 2 ? [validItem2] : [],
+        nextPosition: Math.max(afterPosition, 2),
+        hasMore: false,
+      };
+    };
+
+    const pullAdapter = new T3ThreadAdapter({
+      threadId: "thread-main",
+      fetcher,
+      pollIntervalMs: POLL_MS,
+    });
+    const [desc] = await pullAdapter.discoverSessions();
+    expect(desc).toBeDefined();
+    const hist = await pullAdapter.readHistory(desc!);
+    expect(hist).toMatchObject([{ text: "SYNTHETIC-HIST-1" }]);
+
+    const pullEvents: RawAgentEvent[] = [];
+    const pullErrors: Error[] = [];
+    const stopPull = await pullAdapter.watch(
+      desc!,
+      (ev) => pullEvents.push(ev),
+      (err) => pullErrors.push(err),
+    );
+    try {
+      await until(() => pullEvents.length >= 1, 1500);
+      expect(pullErrors).toEqual([]);
+      // Poll 1: -1 (readHistory), Poll 2: 1 (gets conflict@9000), Poll 3: MUST STILL BE 1 (NOT 9000)!
+      expect(seenAfterPositions[0]).toBe(-1);
+      expect(seenAfterPositions[1]).toBe(1);
+      expect(seenAfterPositions[2]).toBe(1);
+      expect(pullEvents).toMatchObject([{ text: "SYNTHETIC-VALID-POS-2" }]);
+    } finally {
+      await stopPull();
     }
   });
 });
