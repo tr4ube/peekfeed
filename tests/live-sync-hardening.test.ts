@@ -110,37 +110,79 @@ describe("PollingSyncBridge option validation", () => {
   });
 
   test("snapshots validated numeric bounds at construction time", async () => {
-    const received: RawAgentEvent[] = [];
-    let polls = 0;
+    const received: Array<{ id: string; text: string }> = [];
+    const steps: Array<{ events: RawAgentEvent[]; revisionKeys: Record<string, string> }> = [
+      // Distinct IDs A, A (dup), B, A -> with maxTrackedIds snapshotted at 1 (not mutated 2),
+      // A-dup is suppressed, B evicts A, and the second A is delivered.
+      {
+        events: [
+          makeMessage("A", "A-1"),
+          makeMessage("A", "A-dup"),
+          makeMessage("B", "B-1"),
+          makeMessage("A", "A-2"),
+        ],
+        revisionKeys: { A: "ra", B: "rb" },
+      },
+      // Revisions r1, r1 (dup), r2, r1 on a single ID -> with maxRevisionsPerId snapshotted at 1
+      // (not mutated 2), r1-dup is suppressed, r2 evicts r1, and the replayed r1 is delivered.
+      {
+        events: [makeMessage("C", "C-r1"), makeMessage("C", "C-r1-dup")],
+        revisionKeys: { C: "r1" },
+      },
+      {
+        events: [makeMessage("C", "C-r2")],
+        revisionKeys: { C: "r2" },
+      },
+      {
+        events: [makeMessage("C", "C-r1-reemitted")],
+        revisionKeys: { C: "r1" },
+      },
+    ];
+
+    let stepIdx = 0;
     const opts = baseOptions({
       pollIntervalMs: 25,
       maxTrackedIds: 1,
       maxRevisionsPerId: 1,
       fetchDelta: async (cursor) => {
-        polls++;
+        const step = steps[stepIdx];
+        stepIdx++;
+        if (!step) return { events: [], nextCursor: cursor };
         return {
-          events: [makeMessage("msg-1", `v${cursor}`)],
+          events: step.events,
           nextCursor: cursor + 1,
-          revisionKeys: { "msg-1": "rev-1" },
+          revisionKeys: step.revisionKeys,
         };
       },
-      onEvent: (event) => received.push(event),
+      onEvent: (event) => {
+        if (event.kind === "message") {
+          received.push({ id: event.id, text: event.text });
+        }
+      },
     });
     const bridge = new PollingSyncBridge(opts);
 
-    // Mutate options object after construction to invalid values
+    // Mutate options object after construction: invalid poll interval and larger cache bounds
     opts.pollIntervalMs = Number.NaN;
-    opts.maxTrackedIds = Number.NaN;
-    opts.maxRevisionsPerId = 0;
+    opts.maxTrackedIds = 2;
+    opts.maxRevisionsPerId = 2;
 
+    const startedAt = Date.now();
     const stop = bridge.start();
     try {
-      await delay(60);
-      // With pollIntervalMs = 25ms, polls should stay small (not a 1ms spin-loop)
-      expect(polls).toBeGreaterThanOrEqual(2);
-      expect(polls).toBeLessThan(15);
-      // Deduplication still uses the snapshotted maxTrackedIds = 1
-      expect(received).toHaveLength(1);
+      await until(() => stepIdx > steps.length);
+      const elapsedMs = Date.now() - startedAt;
+      // 5 polls require 4 intervals of 25ms (~100ms), not a NaN 1ms spin-loop
+      expect(elapsedMs).toBeGreaterThanOrEqual(60);
+      expect(stepIdx).toBeLessThan(15);
+      expect(received).toEqual([
+        { id: "A", text: "A-1" },
+        { id: "B", text: "B-1" },
+        { id: "A", text: "A-2" },
+        { id: "C", text: "C-r1" },
+        { id: "C", text: "C-r2" },
+        { id: "C", text: "C-r1-reemitted" },
+      ]);
     } finally {
       stop();
     }
@@ -501,6 +543,20 @@ describe("PollingSyncBridge defensive fetchDelta and revisionKeys handling", () 
             nextCursor: number;
           };
         }
+        if (attempt === 3) {
+          return { events: [makeMessage("dropped", "missing-next-cursor")] } as unknown as {
+            events: RawAgentEvent[];
+            nextCursor: number;
+          };
+        }
+        if (attempt === 4) {
+          const protoWithCursor = Object.create({ nextCursor: cursor + 99 }) as {
+            events: RawAgentEvent[];
+            nextCursor: number;
+          };
+          protoWithCursor.events = [makeMessage("dropped-proto", "inherited-next-cursor")];
+          return protoWithCursor;
+        }
         return {
           events: [makeMessage("ok", "recovered")],
           nextCursor: cursor + 1,
@@ -515,11 +571,55 @@ describe("PollingSyncBridge defensive fetchDelta and revisionKeys handling", () 
     const stop = bridge.start();
     try {
       await until(() => received.length >= 1);
-      expect(cursors.slice(0, 3)).toEqual([10, 10, 10]);
-      expect(errors).toHaveLength(2);
-      expect(errors[0]).toBeInstanceOf(TypeError);
-      expect(errors[1]).toBeInstanceOf(TypeError);
+      expect(cursors.slice(0, 5)).toEqual([10, 10, 10, 10, 10]);
+      expect(errors).toHaveLength(4);
+      for (const err of errors) {
+        expect(err).toBeInstanceOf(TypeError);
+      }
       expect(received).toEqual(["recovered"]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("allows explicit nextCursor: undefined when adapters intentionally reset the cursor", async () => {
+    const errors: Error[] = [];
+    const cursors: Array<number | undefined> = [];
+    const received: string[] = [];
+    let attempt = 0;
+
+    const bridge = new PollingSyncBridge<number | undefined>({
+      initialCursor: 42,
+      pollIntervalMs: POLL_MS,
+      fetchDelta: async (cursor) => {
+        cursors.push(cursor);
+        attempt++;
+        if (attempt === 1) {
+          return {
+            events: [makeMessage("reset-1", "before-reset")],
+            nextCursor: undefined,
+          };
+        }
+        if (attempt === 2) {
+          return {
+            events: [makeMessage("reset-2", "after-reset")],
+            nextCursor: 1,
+          };
+        }
+        return { events: [], nextCursor: cursor };
+      },
+      onEvent: (event) => {
+        if (event.kind === "message") received.push(event.text);
+      },
+      onError: (err) => errors.push(err),
+    });
+
+    const stop = bridge.start();
+    try {
+      await until(() => attempt >= 3);
+      expect(errors).toEqual([]);
+      expect(cursors.slice(0, 3)).toEqual([42, undefined, 1]);
+      expect(received).toEqual(["before-reset", "after-reset"]);
     } finally {
       stop();
     }

@@ -139,8 +139,15 @@ export class PollingSyncBridge<TCursor> {
       try {
         const delta = await fetchDelta(cursor, controller.signal);
         if (stopped || controller.signal.aborted) return;
-        if (!delta || typeof delta !== "object" || !Array.isArray(delta.events)) {
-          throw new TypeError("fetchDelta must return an object with an events array");
+        if (
+          !delta ||
+          typeof delta !== "object" ||
+          !Array.isArray(delta.events) ||
+          !Object.prototype.hasOwnProperty.call(delta, "nextCursor")
+        ) {
+          throw new TypeError(
+            "fetchDelta must return an object with an events array and nextCursor",
+          );
         }
         const { events, nextCursor, revisionKeys } = delta;
         const validRevisionKeys =
