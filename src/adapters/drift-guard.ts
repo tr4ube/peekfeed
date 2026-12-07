@@ -666,7 +666,8 @@ function walkWin32SegmentsContained(
             enteredWorkspace: isWithin(canonicalWorkspaceRoot, targetRootRes.canonicalPath, "win32"),
           },
           parsedTarget.segments,
-          parsedTarget.isVerbatim,
+          // Reparse substitute names use NT-native semantics (no Win32 trailing-dot/space stripping).
+          true,
           canonicalWorkspaceRoot,
           handleOps,
           trackHandle,
@@ -684,7 +685,8 @@ function walkWin32SegmentsContained(
             enteredWorkspace,
           },
           relSegments,
-          false,
+          // Relative NT symlink targets also use NT-native semantics.
+          true,
           canonicalWorkspaceRoot,
           handleOps,
           trackHandle,

@@ -395,7 +395,9 @@ function walkWin32CanonicalHandle(
             missingParts: [],
           },
           parsedTarget.segments,
-          parsedTarget.isVerbatim,
+          // Reparse substitute names are resolved directly by the NT kernel without Win32
+          // trailing-dot/space stripping; always enforce verbatim/fail-closed semantics.
+          true,
           handleOps,
           trackHandle,
           bounds,
@@ -419,7 +421,8 @@ function walkWin32CanonicalHandle(
             missingParts: [],
           },
           relSegments,
-          false,
+          // Relative NT symlink targets are also resolved without Win32 trailing-dot/space stripping.
+          true,
           handleOps,
           trackHandle,
           bounds,

@@ -652,13 +652,13 @@ function walkWin32PathForBlocklist(
           stack = [{ handle: targetRootRes.handle, canonical: targetRootRes.canonicalPath }];
           current = targetRootRes.canonicalPath;
           currentIsFile = false;
-          const targetIsVerbatim = isWin32VerbatimPath(linkTarget);
+          // Reparse substitute names use NT-native semantics (never strip trailing dots/spaces).
           const filteredTargetSegments = targetParts.segments.filter((s) => s !== "" && s !== ".");
           queue = [
             ...filteredTargetSegments.map((targetSeg) => ({
               seg: targetSeg,
               fromSymlink: true,
-              isVerbatim: targetIsVerbatim,
+              isVerbatim: true,
             })),
             ...queue.slice(queueIdx),
           ];
@@ -686,7 +686,7 @@ function walkWin32PathForBlocklist(
             ...filteredRelSegments.map((targetSeg) => ({
               seg: targetSeg,
               fromSymlink: true,
-              isVerbatim: false,
+              isVerbatim: true,
             })),
             ...queue.slice(queueIdx),
           ];
@@ -1148,7 +1148,8 @@ function walkWin32BlocklistCanonicalHandle(
           targetRootRes.canonicalPath,
           false,
           targetParts.segments,
-          isWin32VerbatimPath(linkTarget),
+          // Reparse substitute names use NT-native semantics (never strip trailing dots/spaces).
+          true,
           handleOps,
           trackHandle,
           hops,
@@ -1172,7 +1173,8 @@ function walkWin32BlocklistCanonicalHandle(
           current,
           false,
           relSegments,
-          false,
+          // Relative NT symlink targets also use NT-native semantics.
+          true,
           handleOps,
           trackHandle,
           hops,

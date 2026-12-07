@@ -13,6 +13,11 @@ export const WIN32_CONSTANTS = {
   FILE_SHARE_READ: 0x00000001,
   FILE_SHARE_WRITE: 0x00000002,
   FILE_SHARE_DELETE: 0x00000004,
+  /**
+   * Read + write sharing WITHOUT `FILE_SHARE_DELETE`: prevents concurrent rename or deletion
+   * of opened directory/file handles relied on for Win32 canonical ancestry during traversal.
+   */
+  FILE_SHARE_NO_DELETE: 0x00000003,
   FILE_SHARE_ALL: 0x00000007,
   FILE_DIRECTORY_FILE: 0x00000001,
   FILE_SYNCHRONOUS_IO_NONALERT: 0x00000020,
@@ -254,6 +259,19 @@ function mapWin32NtStatusToRootResult(
   return mapped;
 }
 
+function hasAmbiguousWin32ReparseSegment(rawPath: string): boolean {
+  for (const seg of rawPath.split(/[\\/]/)) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      continue;
+    }
+    const last = seg.charCodeAt(seg.length - 1);
+    if (last === 0x2e || last === 0x20) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeNtAbsoluteReparseTarget(rawSubstitute: string): string | null {
   if (!rawSubstitute || rawSubstitute.includes("\0")) {
     return null;
@@ -263,15 +281,25 @@ function normalizeNtAbsoluteReparseTarget(rawSubstitute: string): string | null 
   if (ntDrive) {
     const drive = ntDrive[1]!.toUpperCase();
     const rest = ntDrive[2] ?? "";
+    if (hasAmbiguousWin32ReparseSegment(rest)) {
+      return null;
+    }
     return `${drive}\\${rest}`;
   }
   // Standard NT UNC target: `\??\UNC\server\share...` -> `\\?\UNC\server\share...`
   const ntUnc = /^\\\?\?\\UNC\\(.*)$/is.exec(rawSubstitute);
   if (ntUnc) {
-    return `\\\\?\\UNC\\${ntUnc[1]!}`;
+    const rest = ntUnc[1]!;
+    if (hasAmbiguousWin32ReparseSegment(rest)) {
+      return null;
+    }
+    return `\\\\?\\UNC\\${rest}`;
   }
   // Already Win32 local drive or extended/device/UNC path starting with `\`.
   if (/^[A-Za-z]:[\\/]/.test(rawSubstitute) || rawSubstitute.startsWith("\\")) {
+    if (hasAmbiguousWin32ReparseSegment(rawSubstitute)) {
+      return null;
+    }
     return rawSubstitute;
   }
   return null;
@@ -329,7 +357,13 @@ export function parseWin32ReparseDataBuffer(
       ) {
         return { kind: "error", code: "MALFORMED_REPARSE_TARGET" };
       }
+      if (hasAmbiguousWin32ReparseSegment(substitute)) {
+        return { kind: "error", code: "AMBIGUOUS_REPARSE_TARGET" };
+      }
       return { kind: "reparse", target: substitute };
+    }
+    if (hasAmbiguousWin32ReparseSegment(substitute)) {
+      return { kind: "error", code: "AMBIGUOUS_REPARSE_TARGET" };
     }
     const normalized = normalizeNtAbsoluteReparseTarget(substitute);
     if (!normalized) {
@@ -354,6 +388,9 @@ export function parseWin32ReparseDataBuffer(
       return { kind: "error", code: "MALFORMED_REPARSE_BUFFER" };
     }
     const substitute = decodeUtf16Le(buf, pathBufStart + subOffset, subLength);
+    if (hasAmbiguousWin32ReparseSegment(substitute)) {
+      return { kind: "error", code: "AMBIGUOUS_REPARSE_TARGET" };
+    }
     const normalized = normalizeNtAbsoluteReparseTarget(substitute);
     if (!normalized) {
       return { kind: "error", code: "MALFORMED_REPARSE_TARGET" };
@@ -407,7 +444,9 @@ export function extractCanonicalDriveRootFromFinalPath(finalPath: string): strin
   return normalized;
 }
 
-export function extractCanonicalSegmentFromFinalPath(finalPath: string): string | null {
+export function extractCanonicalParentAndSegmentFromFinalPath(
+  finalPath: string,
+): { canonicalPath: string; parentPath: string; segment: string } | null {
   const normalized = normalizeDosFinalPath(finalPath);
   if (!normalized) {
     return null;
@@ -419,7 +458,19 @@ export function extractCanonicalSegmentFromFinalPath(finalPath: string): string 
     return null;
   }
   const segment = trimmed.slice(lastSlash + 1);
-  return isValidCanonicalSegment(segment) ? segment : null;
+  if (!isValidCanonicalSegment(segment)) {
+    return null;
+  }
+  const parentPath = lastSlash === 2 ? trimmed.slice(0, 3) : trimmed.slice(0, lastSlash);
+  return {
+    canonicalPath: trimmed,
+    parentPath,
+    segment,
+  };
+}
+
+export function extractCanonicalSegmentFromFinalPath(finalPath: string): string | null {
+  return extractCanonicalParentAndSegmentFromFinalPath(finalPath)?.segment ?? null;
 }
 
 function queryFinalPathFromBackend(backend: Win32NativeBackend, handle: bigint): string | null {
@@ -499,7 +550,7 @@ export function parseSubstDosDeviceTarget(target: string): ParsedSubstDosDeviceT
   }
   const segments = trimmed.split("\\");
   for (const segment of segments) {
-    if (!validateStepSegmentInput(segment)) {
+    if (!validateStepSegmentInput(segment) || hasAmbiguousWin32ReparseSegment(segment)) {
       return null;
     }
   }
@@ -645,6 +696,7 @@ export function createWin32HandleOpsFromNativeBackend(
 ): Win32HandleTraversalOps {
   const { pointerSize } = backend;
   const ioStatusSize = pointerSize * 2;
+  const handlePaths = new Map<bigint, string>();
 
   const parseCallerHandle = (handle: unknown): bigint | null => {
     if (typeof handle === "bigint") {
@@ -694,7 +746,7 @@ export function createWin32HandleOpsFromNativeBackend(
           DESIRED_ACCESS,
           objectAttributesBuf,
           ioStatusBuf,
-          WIN32_CONSTANTS.FILE_SHARE_ALL,
+          WIN32_CONSTANTS.FILE_SHARE_NO_DELETE,
           openOptions,
           encodedName,
         );
@@ -731,6 +783,7 @@ export function createWin32HandleOpsFromNativeBackend(
         return volOpen;
       }
 
+      const pinnedChain: bigint[] = [volOpen.handle];
       let currentHandle = volOpen.handle;
       let transferred = false;
       try {
@@ -738,55 +791,55 @@ export function createWin32HandleOpsFromNativeBackend(
         if (rootErr) {
           return rootErr;
         }
+        const rootFinalPath = queryFinalPathFromBackend(backend, currentHandle);
+        if (!rootFinalPath) {
+          return { kind: "error", code: "GET_FINAL_PATH_FAILED" };
+        }
+        let currentCanonicalPath = extractCanonicalDriveRootFromFinalPath(rootFinalPath);
+        if (!currentCanonicalPath) {
+          return { kind: "error", code: "NON_LOCAL_ROOT" };
+        }
 
         // If the drive was mapped via `subst`, traverse each suffix segment relative to the
-        // pinned volume handle with FILE_OPEN_REPARSE_POINT, failing closed on any reparse
-        // point or non-directory along the suffix.
+        // pinned volume handle with FILE_OPEN_REPARSE_POINT and no FILE_SHARE_DELETE, keeping
+        // the ancestor chain pinned and verifying full final ancestry at each step.
         for (const segment of localCheck.substSegments) {
           const stepOpen = openPinned(currentHandle, segment, STEP_OPEN_OPTIONS);
           if (stepOpen.kind !== "handle") {
             return stepOpen;
           }
           const nextHandle = stepOpen.handle;
-          let advanced = false;
-          try {
-            const segErr = validateNonReparseDir(nextHandle);
-            if (segErr) {
-              return segErr;
-            }
-            const prevHandle = currentHandle;
-            currentHandle = nextHandle;
-            advanced = true;
-            try {
-              backend.closeHandle(prevHandle);
-            } catch {
-              // Best-effort handle cleanup.
-            }
-          } finally {
-            if (!advanced) {
-              try {
-                backend.closeHandle(nextHandle);
-              } catch {
-                // Best-effort handle cleanup.
-              }
-            }
+          pinnedChain.push(nextHandle);
+          const segErr = validateNonReparseDir(nextHandle);
+          if (segErr) {
+            return segErr;
           }
+          const segFinalPath = queryFinalPathFromBackend(backend, nextHandle);
+          if (!segFinalPath) {
+            return { kind: "error", code: "GET_FINAL_PATH_FAILED" };
+          }
+          const extracted = extractCanonicalParentAndSegmentFromFinalPath(segFinalPath);
+          if (!extracted) {
+            return { kind: "error", code: "NON_LOCAL_ROOT" };
+          }
+          if (extracted.parentPath !== currentCanonicalPath) {
+            return { kind: "error", code: "ANCESTRY_CHANGED" };
+          }
+          currentHandle = nextHandle;
+          currentCanonicalPath = extracted.canonicalPath;
         }
 
-        const finalPath = queryFinalPathFromBackend(backend, currentHandle);
-        if (!finalPath) {
-          return { kind: "error", code: "GET_FINAL_PATH_FAILED" };
-        }
-        const canonicalPath = extractCanonicalDriveRootFromFinalPath(finalPath);
-        if (!canonicalPath) {
-          return { kind: "error", code: "NON_LOCAL_ROOT" };
-        }
+        handlePaths.set(currentHandle, currentCanonicalPath);
         transferred = true;
-        return { kind: "dir", handle: currentHandle, canonicalPath };
+        return { kind: "dir", handle: currentHandle, canonicalPath: currentCanonicalPath };
       } finally {
-        if (!transferred) {
+        for (let i = pinnedChain.length - 1; i >= 0; i -= 1) {
+          const h = pinnedChain[i]!;
+          if (transferred && h === currentHandle) {
+            continue;
+          }
           try {
-            backend.closeHandle(currentHandle);
+            backend.closeHandle(h);
           } catch {
             // Best-effort handle cleanup.
           }
@@ -797,6 +850,10 @@ export function createWin32HandleOpsFromNativeBackend(
     stepComponent(dirHandle: unknown, segment: string): Win32HandleStepResult {
       const parentHandle = parseCallerHandle(dirHandle);
       if (parentHandle === null) {
+        return { kind: "error", code: "INVALID_HANDLE" };
+      }
+      const expectedParentPath = handlePaths.get(parentHandle);
+      if (!expectedParentPath) {
         return { kind: "error", code: "INVALID_HANDLE" };
       }
       if (!validateStepSegmentInput(segment)) {
@@ -819,7 +876,7 @@ export function createWin32HandleOpsFromNativeBackend(
         DESIRED_ACCESS,
         objectAttributesBuf,
         ioStatusBuf,
-        WIN32_CONSTANTS.FILE_SHARE_ALL,
+        WIN32_CONSTANTS.FILE_SHARE_NO_DELETE,
         STEP_OPEN_OPTIONS,
         encodedName,
       );
@@ -840,6 +897,14 @@ export function createWin32HandleOpsFromNativeBackend(
         }
         const attrs = new DataView(fileInfoBuf.buffer).getUint32(0, true);
         if ((attrs & WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT) !== 0) {
+          const parentFinalPath = queryFinalPathFromBackend(backend, parentHandle);
+          if (!parentFinalPath) {
+            return { kind: "error", code: "GET_FINAL_PATH_FAILED" };
+          }
+          const actualParentPath = extractCanonicalDriveRootFromFinalPath(parentFinalPath);
+          if (!actualParentPath || actualParentPath !== expectedParentPath) {
+            return { kind: "error", code: "ANCESTRY_CHANGED" };
+          }
           const reparseBuf = new Uint8Array(WIN32_CONSTANTS.MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
           const bytesReturnedBuf = new Uint8Array(4);
           const ok = backend.deviceIoControlGetReparsePoint(
@@ -859,16 +924,20 @@ export function createWin32HandleOpsFromNativeBackend(
         if (!finalPath) {
           return { kind: "error", code: "GET_FINAL_PATH_FAILED" };
         }
-        const canonicalName = extractCanonicalSegmentFromFinalPath(finalPath);
-        if (!canonicalName) {
+        const extracted = extractCanonicalParentAndSegmentFromFinalPath(finalPath);
+        if (!extracted) {
           return { kind: "error", code: "INVALID_CANONICAL_NAME" };
+        }
+        if (extracted.parentPath !== expectedParentPath) {
+          return { kind: "error", code: "ANCESTRY_CHANGED" };
         }
 
         if ((attrs & WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY) !== 0) {
+          handlePaths.set(handle, extracted.canonicalPath);
           transferred = true;
-          return { kind: "dir", handle, canonicalName };
+          return { kind: "dir", handle, canonicalName: extracted.segment };
         }
-        return { kind: "file", canonicalName };
+        return { kind: "file", canonicalName: extracted.segment };
       } finally {
         if (!transferred) {
           try {
@@ -885,6 +954,7 @@ export function createWin32HandleOpsFromNativeBackend(
       if (nativeHandle === null) {
         return;
       }
+      handlePaths.delete(nativeHandle);
       backend.closeHandle(nativeHandle);
     },
   };
@@ -1085,6 +1155,11 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "    if (string.IsNullOrEmpty(seg) || seg == \".\" || seg == \"..\") return false;",
   "    return seg.IndexOf('\\0') < 0 && seg.IndexOf('\\\\') < 0 && seg.IndexOf('/') < 0 && seg.IndexOf(':') < 0;",
   "  }",
+  "  private static bool HasTrailingDotOrSpace(string seg) {",
+  "    if (string.IsNullOrEmpty(seg) || seg == \".\" || seg == \"..\") return false;",
+  "    char last = seg[seg.Length - 1];",
+  "    return last == '.' || last == ' ';",
+  "  }",
   "  private static bool TryParseSubstDriveAndSuffix(string target, out char drive, out List<string> segments) {",
   "    drive = '\\0';",
   "    segments = null;",
@@ -1102,7 +1177,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "      if (end > 0) {",
   "        string[] parts = rest.Substring(0, end).Split('\\\\');",
   "        for (int i = 0; i < parts.Length; i++) {",
-  "          if (!IsValidStepSegment(parts[i])) return false;",
+  "          if (!IsValidStepSegment(parts[i]) || HasTrailingDotOrSpace(parts[i])) return false;",
   "          parsed.Add(parts[i]);",
   "        }",
   "      }",
@@ -1231,7 +1306,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "      Marshal.StructureToPtr(us, usPtr, false);",
   "      var oa = new OBJECT_ATTRIBUTES { Length = (uint)Marshal.SizeOf(typeof(OBJECT_ATTRIBUTES)), RootDirectory = root, ObjectName = usPtr, Attributes = 0x40u, SecurityDescriptor = IntPtr.Zero, SecurityQualityOfService = IntPtr.Zero };",
   "      IO_STATUS_BLOCK iosb;",
-  "      return NtOpenFile(out h, 0x00100080u, ref oa, out iosb, 0x7u, options);",
+  "      return NtOpenFile(out h, 0x00100080u, ref oa, out iosb, 0x3u, options);",
   "    } finally {",
   "      if (usPtr != IntPtr.Zero) Marshal.FreeHGlobal(usPtr);",
   "      Marshal.FreeHGlobal(namePtr);",
@@ -1243,6 +1318,27 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "    if ((info.FileAttributes & 0x400u) != 0) return new Hashtable { {\"ok\", false}, {\"code\", \"REPARSE_ROOT\"} };",
   "    if ((info.FileAttributes & 0x10u) == 0) return new Hashtable { {\"ok\", false}, {\"code\", \"ENOTDIR\"} };",
   "    return null;",
+  "  }",
+  "  private static string NormalizeDosFinalPath(string fp) {",
+  "    if (string.IsNullOrEmpty(fp) || fp.IndexOf('\\0') >= 0) return null;",
+  "    string s = fp;",
+  "    if (s.StartsWith(\"\\\\\\\\?\\\\UNC\\\\\", StringComparison.OrdinalIgnoreCase) || s.StartsWith(\"\\\\\\\\.\\\\UNC\\\\\", StringComparison.OrdinalIgnoreCase)) return null;",
+  "    if ((s.StartsWith(\"\\\\\\\\?\\\\\", StringComparison.Ordinal) || s.StartsWith(\"\\\\\\\\.\\\\\", StringComparison.Ordinal)) && s.Length >= 7 && s[5] == ':' && s[6] == '\\\\') {",
+  "      s = s.Substring(4);",
+  "    } else if (s.StartsWith(\"\\\\\\\\\", StringComparison.Ordinal)) {",
+  "      return null;",
+  "    }",
+  "    if (s.Length < 3 || !((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) || s[1] != ':' || s[2] != '\\\\') return null;",
+  "    if (s.Length > 3 && s.EndsWith(\"\\\\\", StringComparison.Ordinal)) s = s.Substring(0, s.Length - 1);",
+  "    return char.ToUpperInvariant(s[0]) + s.Substring(1);",
+  "  }",
+  "  private static bool HasExactParentPath(string childFinalPath, string expectedParent, out string normalizedChild) {",
+  "    normalizedChild = NormalizeDosFinalPath(childFinalPath);",
+  "    if (normalizedChild == null) return false;",
+  "    int lastSlash = normalizedChild.LastIndexOf('\\\\');",
+  "    if (lastSlash < 2 || lastSlash >= normalizedChild.Length - 1) return false;",
+  "    string actualParent = lastSlash == 2 ? normalizedChild.Substring(0, 3) : normalizedChild.Substring(0, lastSlash);",
+  "    return string.Equals(actualParent, expectedParent, StringComparison.Ordinal);",
   "  }",
   "  public static Hashtable OpenRoot(string ntPath) {",
   "    if (ntPath == null || ntPath.Length != 7 || !ntPath.StartsWith(\"\\\\??\\\\\", StringComparison.Ordinal) || ntPath[5] != ':' || ntPath[6] != '\\\\')",
@@ -1259,32 +1355,43 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "    uint st = OpenRelative(IntPtr.Zero, deviceTarget + \"\\\\\", 0x00204021u, out current);",
   "    if ((int)st < 0) return new Hashtable { {\"ok\", false}, {\"status\", st} };",
   "    if (IsInvalidHandle(current)) return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_HANDLE\"} };",
+  "    var pinnedChain = new List<IntPtr>();",
+  "    pinnedChain.Add(current);",
   "    bool keep = false;",
   "    try {",
   "      Hashtable rootErr = ValidatePinnedDirHandle(current);",
   "      if (rootErr != null) return rootErr;",
+  "      string fp = QueryFinalPath(current);",
+  "      if (fp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
+  "      string currentNorm = NormalizeDosFinalPath(fp);",
+  "      if (currentNorm == null) return new Hashtable { {\"ok\", false}, {\"code\", \"NON_LOCAL_ROOT\"} };",
   "      for (int i = 0; i < substSegments.Count; i++) {",
   "        IntPtr next;",
   "        uint segSt = OpenRelative(current, substSegments[i], 0x00204020u, out next);",
   "        if ((int)segSt < 0) return new Hashtable { {\"ok\", false}, {\"status\", segSt} };",
   "        if (IsInvalidHandle(next)) return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_HANDLE\"} };",
-  "        bool advanced = false;",
-  "        try {",
-  "          Hashtable segErr = ValidatePinnedDirHandle(next);",
-  "          if (segErr != null) return segErr;",
-  "          IntPtr prev = current;",
-  "          current = next;",
-  "          advanced = true;",
-  "          NtClose(prev);",
-  "        } finally { if (!advanced && !IsInvalidHandle(next)) NtClose(next); }",
+  "        pinnedChain.Add(next);",
+  "        Hashtable segErr = ValidatePinnedDirHandle(next);",
+  "        if (segErr != null) return segErr;",
+  "        string segFp = QueryFinalPath(next);",
+  "        if (segFp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
+  "        string nextNorm;",
+  "        if (!HasExactParentPath(segFp, currentNorm, out nextNorm)) return new Hashtable { {\"ok\", false}, {\"code\", \"ANCESTRY_CHANGED\"} };",
+  "        current = next;",
+  "        fp = segFp;",
+  "        currentNorm = nextNorm;",
   "      }",
-  "      string fp = QueryFinalPath(current);",
-  "      if (fp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
   "      long id = NextId++;",
   "      Handles[id] = current;",
   "      keep = true;",
   "      return new Hashtable { {\"ok\", true}, {\"kind\", \"dir\"}, {\"handle\", id}, {\"finalPath\", fp} };",
-  "    } finally { if (!keep && !IsInvalidHandle(current)) NtClose(current); }",
+  "    } finally {",
+  "      for (int i = pinnedChain.Count - 1; i >= 0; i--) {",
+  "        IntPtr h = pinnedChain[i];",
+  "        if (keep && h == current) continue;",
+  "        if (!IsInvalidHandle(h)) NtClose(h);",
+  "      }",
+  "    }",
   "  }",
   "  public static Hashtable Step(long parentId, string seg) {",
   "    IntPtr parent;",
@@ -1298,11 +1405,13 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "      BY_HANDLE_FILE_INFORMATION info;",
   "      if (!GetFileInformationByHandle(h, out info)) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FILE_INFO_FAILED\"} };",
   "      if ((info.FileAttributes & 0x400u) != 0) {",
+  "        string parentFp = QueryFinalPath(parent);",
+  "        if (parentFp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
   "        byte[] buf = new byte[16384];",
   "        uint ret = 0;",
   "        if (!DeviceIoControl(h, 0x000900A8u, IntPtr.Zero, 0, buf, (uint)buf.Length, out ret, IntPtr.Zero))",
   "          return new Hashtable { {\"ok\", false}, {\"code\", \"GET_REPARSE_POINT_FAILED\"} };",
-  "        return new Hashtable { {\"ok\", true}, {\"kind\", \"reparse\"}, {\"reparseBase64\", Convert.ToBase64String(buf, 0, (int)ret)} };",
+  "        return new Hashtable { {\"ok\", true}, {\"kind\", \"reparse\"}, {\"reparseBase64\", Convert.ToBase64String(buf, 0, (int)ret)}, {\"parentFinalPath\", parentFp} };",
   "      }",
   "      string fp = QueryFinalPath(h);",
   "      if (fp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
@@ -1439,16 +1548,45 @@ const launchCwd = workerData.cwd;
 const script = typeof workerData.script === "string" ? workerData.script : "";
 
 let child = null;
+let started = false;
 let ready = false;
 let dead = false;
 let lineBuf = "";
 const pending = new Map();
 
 function closeOrphanedHandle(handle) {
-  if (typeof handle === "number" && Number.isSafeInteger(handle) && handle > 0 && child && child.stdin && child.stdin.writable) {
+  if (typeof handle === "number" && Number.isSafeInteger(handle) && handle > 0 && child && child.stdin && !child.stdin.destroyed && child.stdin.writable) {
     try {
       child.stdin.write(JSON.stringify({ id: -1, op: "close", handle }) + "\\n", "utf8");
     } catch {}
+  }
+}
+
+function handlePipeFailure(sourceProc) {
+  if (sourceProc !== child && dead) {
+    return;
+  }
+  failAllPending(started ? "BRIDGE_EXITED" : "POWERSHELL_UNAVAILABLE");
+  if (sourceProc === child) {
+    terminateChild();
+  }
+}
+
+function writeChildStdin(sourceProc, text) {
+  if (!sourceProc || !sourceProc.stdin || sourceProc.stdin.destroyed || !sourceProc.stdin.writable) {
+    handlePipeFailure(sourceProc);
+    return false;
+  }
+  try {
+    sourceProc.stdin.write(text, "utf8", (err) => {
+      if (err) {
+        handlePipeFailure(sourceProc);
+      }
+    });
+    return true;
+  } catch {
+    handlePipeFailure(sourceProc);
+    return false;
   }
 }
 
@@ -1542,15 +1680,25 @@ function startShell() {
     return;
   }
   child = proc;
-  let started = false;
+  started = false;
   proc.once("error", () => {
-    failAllPending(started ? "BRIDGE_EXITED" : "POWERSHELL_UNAVAILABLE");
+    handlePipeFailure(proc);
   });
   proc.once("exit", () => {
     if (proc === child || !dead) {
       failAllPending("BRIDGE_EXITED");
     }
   });
+  if (proc.stdin) {
+    proc.stdin.on("error", () => {
+      handlePipeFailure(proc);
+    });
+  }
+  if (proc.stdout) {
+    proc.stdout.on("error", () => {
+      handlePipeFailure(proc);
+    });
+  }
   proc.stdout.setEncoding("utf8");
   proc.stdout.on("data", (chunk) => {
     lineBuf += chunk;
@@ -1574,10 +1722,13 @@ function startShell() {
       if (!ready && parsed && parsed.ready === true) {
         started = true;
         ready = true;
-        if (!dead && proc.stdin && proc.stdin.writable) {
-          for (const entry of pending.values()) {
+        if (!dead) {
+          for (const entry of Array.from(pending.values())) {
+            if (dead) break;
             if (Atomics.load(entry.ctrl, 0) === 0) {
-              proc.stdin.write(entry.line + "\\n", "utf8");
+              if (!writeChildStdin(proc, entry.line + "\\n")) {
+                return;
+              }
             }
           }
         }
@@ -1604,8 +1755,8 @@ function startShell() {
       }
     }
   });
-  if (script.length > 0 && proc.stdin && proc.stdin.writable) {
-    proc.stdin.write(script + "\\n", "utf8");
+  if (script.length > 0) {
+    writeChildStdin(proc, script + "\\n");
   }
 }
 
@@ -1618,6 +1769,10 @@ parentPort.on("message", (msg) => {
     try {
       parentPort.close();
     } catch {}
+    return;
+  }
+  if (msg && msg.type === "close_orphan") {
+    closeOrphanedHandle(msg.handle);
     return;
   }
   if (!msg || msg.type !== "request" || typeof msg.reqId !== "number" || !msg.ctrlBuf || !msg.dataBuf) {
@@ -1634,8 +1789,8 @@ parentPort.on("message", (msg) => {
     return;
   }
   pending.set(entry.reqId, entry);
-  if (ready && child && child.stdin && child.stdin.writable) {
-    child.stdin.write(entry.line + "\\n", "utf8");
+  if (ready) {
+    writeChildStdin(child, entry.line + "\\n");
   }
 });
 `;
@@ -1646,6 +1801,7 @@ interface PowerShellBridgeResponse {
   kind?: string;
   handle?: number;
   finalPath?: string;
+  parentFinalPath?: string;
   reparseBase64?: string;
   status?: number;
   code?: string;
@@ -1671,6 +1827,13 @@ function isWorkerBridgeHandle(value: unknown): value is WorkerBridgeHandle {
   );
 }
 
+export interface SyncWorkerBridgeLike {
+  postMessage: (msg: unknown) => void;
+  unref: () => void;
+  terminate: () => Promise<number>;
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+}
+
 export interface SyncWorkerWin32BridgeOptions {
   executablePath: string;
   args: readonly string[];
@@ -1683,18 +1846,57 @@ export interface SyncWorkerWin32BridgeOptions {
    * and child process on timeout so late replies can never leak handles or confuse future calls.
    */
   retireOnTimeout?: boolean;
+  /**
+   * Test-only hook invoked after `Atomics.wait` returns `"timed-out"` and before the caller
+   * executes `Atomics.compareExchange(ctrl, 0, 0, 2)`, allowing deterministic reproduction of
+   * the post-timeout/pre-CAS reply publication race.
+   */
+  onWaitTimedOutBeforeCasForTesting?: (ctrl: Int32Array) => void;
+  /**
+   * Test-only hook to observe or wrap worker creation (e.g. to verify `worker.on("error")` handling).
+   */
+  workerFactoryForTesting?: (
+    code: string,
+    opts: { eval: boolean; workerData: unknown },
+  ) => SyncWorkerBridgeLike;
 }
 
 interface ActiveWorkerBridge {
   generation: number;
-  worker: {
-    postMessage: (msg: unknown) => void;
-    unref: () => void;
-    terminate: () => Promise<number>;
-  };
+  worker: SyncWorkerBridgeLike;
   initialized: boolean;
   retired: boolean;
   nextReqId: number;
+  handlePaths: Map<number, string>;
+}
+
+function isFatalBridgeResponse(parsed: PowerShellBridgeResponse): boolean {
+  return (
+    !parsed.ok &&
+    (parsed.code === "POWERSHELL_UNAVAILABLE" ||
+      parsed.code === "BRIDGE_EXITED" ||
+      parsed.code === "BRIDGE_DEAD" ||
+      parsed.code === "BRIDGE_SHUTDOWN" ||
+      parsed.code === "BRIDGE_PROTOCOL_ERROR" ||
+      parsed.code === "RESPONSE_TOO_LARGE")
+  );
+}
+
+function decodePublishedSlotResponse(
+  ctrl: Int32Array,
+  dataView: Uint8Array,
+): PowerShellBridgeResponse | null {
+  const len = Atomics.load(ctrl, 1);
+  if (len <= 0 || len > dataView.byteLength) {
+    return null;
+  }
+  const copy = new Uint8Array(len);
+  copy.set(dataView.subarray(0, len));
+  try {
+    return JSON.parse(Buffer.from(copy).toString("utf8")) as PowerShellBridgeResponse;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1718,7 +1920,7 @@ export function createSyncWorkerWin32HandleOps(
       Worker: new (
         code: string,
         opts: { eval: boolean; workerData: unknown },
-      ) => ActiveWorkerBridge["worker"];
+      ) => SyncWorkerBridgeLike;
     };
 
     let activeBridge: ActiveWorkerBridge | null = null;
@@ -1729,6 +1931,7 @@ export function createSyncWorkerWin32HandleOps(
         return;
       }
       bridge.retired = true;
+      bridge.handlePaths.clear();
       if (activeBridge === bridge) {
         activeBridge = null;
       }
@@ -1745,9 +1948,29 @@ export function createSyncWorkerWin32HandleOps(
       }
     };
 
+    let exitListenerAttached = false;
+    const onProcessExit = (): void => {
+      exitListenerAttached = false;
+      retireBridge(activeBridge);
+    };
+    const attachExitListener = (): void => {
+      if (!exitListenerAttached) {
+        process.once("exit", onProcessExit);
+        exitListenerAttached = true;
+      }
+    };
+    const detachExitListener = (): void => {
+      if (exitListenerAttached) {
+        process.removeListener("exit", onProcessExit);
+        exitListenerAttached = false;
+      }
+    };
+    attachExitListener();
+
     const startBridge = (): ActiveWorkerBridge => {
+      attachExitListener();
       const generation = ++nextGeneration;
-      const worker = new workerThreads.Worker(NODE_PS_WORKER_SOURCE, {
+      const workerOpts = {
         eval: true,
         workerData: {
           executablePath: options.executablePath,
@@ -1755,7 +1978,10 @@ export function createSyncWorkerWin32HandleOps(
           cwd: options.cwd,
           script: options.script ?? "",
         },
-      });
+      };
+      const worker = options.workerFactoryForTesting
+        ? options.workerFactoryForTesting(NODE_PS_WORKER_SOURCE, workerOpts)
+        : new workerThreads.Worker(NODE_PS_WORKER_SOURCE, workerOpts);
       worker.unref();
       const bridge: ActiveWorkerBridge = {
         generation,
@@ -1763,7 +1989,16 @@ export function createSyncWorkerWin32HandleOps(
         initialized: false,
         retired: false,
         nextReqId: 0,
+        handlePaths: new Map<number, string>(),
       };
+      if (typeof worker.on === "function") {
+        worker.on("error", () => {
+          retireBridge(bridge);
+        });
+        worker.on("exit", () => {
+          retireBridge(bridge);
+        });
+      }
       activeBridge = bridge;
       return bridge;
     };
@@ -1774,10 +2009,6 @@ export function createSyncWorkerWin32HandleOps(
       }
       return startBridge();
     };
-
-    process.once("exit", () => {
-      retireBridge(activeBridge);
-    });
 
     const callBridge = (
       bridge: ActiveWorkerBridge,
@@ -1806,42 +2037,50 @@ export function createSyncWorkerWin32HandleOps(
       const timeoutMs = bridge.initialized ? callTimeoutMs : initTimeoutMs;
       const waitRes = Atomics.wait(ctrl, 0, 0, timeoutMs);
       if (waitRes === "timed-out") {
+        options.onWaitTimedOutBeforeCasForTesting?.(ctrl);
         // Atomically mark slot as TIMED_OUT (2) so any late reply in the worker is discarded
         // and any late directory handle is closed rather than leaked.
-        Atomics.compareExchange(ctrl, 0, 0, 2);
+        const prevState = Atomics.compareExchange(ctrl, 0, 0, 2);
+        if (prevState === 1) {
+          // The worker published a reply between Atomics.wait timing out and our compareExchange.
+          // Because the worker observed 0 -> 1, it considers handle ownership transferred to us.
+          const published = decodePublishedSlotResponse(ctrl, dataView);
+          if (retireOnTimeout) {
+            retireBridge(bridge);
+          } else if (
+            published &&
+            published.id === reqId &&
+            published.ok &&
+            typeof published.handle === "number" &&
+            Number.isSafeInteger(published.handle) &&
+            published.handle > 0
+          ) {
+            try {
+              bridge.worker.postMessage({ type: "close_orphan", handle: published.handle });
+            } catch {
+              retireBridge(bridge);
+            }
+          } else if (!published || published.id !== reqId || isFatalBridgeResponse(published)) {
+            retireBridge(bridge);
+          }
+          return null;
+        }
         if (retireOnTimeout) {
           retireBridge(bridge);
         }
         return null;
       }
       const slotState = Atomics.load(ctrl, 0);
-      const len = Atomics.load(ctrl, 1);
-      if (slotState !== 1 || len <= 0 || len > dataView.byteLength) {
+      if (slotState !== 1) {
         retireBridge(bridge);
         return null;
       }
-      const copy = new Uint8Array(len);
-      copy.set(dataView.subarray(0, len));
-      let parsed: PowerShellBridgeResponse;
-      try {
-        parsed = JSON.parse(Buffer.from(copy).toString("utf8")) as PowerShellBridgeResponse;
-      } catch {
-        retireBridge(bridge);
-        return null;
-      }
+      const parsed = decodePublishedSlotResponse(ctrl, dataView);
       if (!parsed || parsed.id !== reqId) {
         retireBridge(bridge);
         return null;
       }
-      if (
-        !parsed.ok &&
-        (parsed.code === "POWERSHELL_UNAVAILABLE" ||
-          parsed.code === "BRIDGE_EXITED" ||
-          parsed.code === "BRIDGE_DEAD" ||
-          parsed.code === "BRIDGE_SHUTDOWN" ||
-          parsed.code === "BRIDGE_PROTOCOL_ERROR" ||
-          parsed.code === "RESPONSE_TOO_LARGE")
-      ) {
+      if (isFatalBridgeResponse(parsed)) {
         retireBridge(bridge);
         return parsed;
       }
@@ -1881,6 +2120,7 @@ export function createSyncWorkerWin32HandleOps(
           callBridge(bridge, { op: "close", handle: res.handle });
           return { kind: "error", code: "NON_LOCAL_ROOT" };
         }
+        bridge.handlePaths.set(res.handle, canonicalPath);
         const taggedHandle: WorkerBridgeHandle = Object.freeze({
           __win32BridgeGen: bridge.generation,
           id: res.handle,
@@ -1899,6 +2139,10 @@ export function createSyncWorkerWin32HandleOps(
         if (!bridge || bridge.retired || bridge.generation !== dirHandle.__win32BridgeGen) {
           return { kind: "error", code: "INVALID_HANDLE" };
         }
+        const expectedParentPath = bridge.handlePaths.get(dirHandle.id);
+        if (!expectedParentPath) {
+          return { kind: "error", code: "INVALID_HANDLE" };
+        }
         const res = callBridge(bridge, { op: "step", handle: dirHandle.id, segment });
         if (!res) {
           return { kind: "error", code: "BRIDGE_TIMEOUT" };
@@ -1910,18 +2154,36 @@ export function createSyncWorkerWin32HandleOps(
           return { kind: "error", code: res.code ?? "BRIDGE_ERROR" };
         }
         if (res.kind === "reparse" && typeof res.reparseBase64 === "string") {
+          if (res.parentFinalPath !== undefined) {
+            const actualParent =
+              typeof res.parentFinalPath === "string"
+                ? extractCanonicalDriveRootFromFinalPath(res.parentFinalPath)
+                : null;
+            if (!actualParent || actualParent !== expectedParentPath) {
+              return { kind: "error", code: "ANCESTRY_CHANGED" };
+            }
+          }
           const raw = Buffer.from(res.reparseBase64, "base64");
           return parseWin32ReparseDataBuffer(raw, raw.byteLength);
         }
         if (typeof res.finalPath !== "string") {
+          if (res.kind === "dir" && typeof res.handle === "number") {
+            callBridge(bridge, { op: "close", handle: res.handle });
+          }
           return { kind: "error", code: "BRIDGE_PROTOCOL_ERROR" };
         }
-        const canonicalName = extractCanonicalSegmentFromFinalPath(res.finalPath);
-        if (!canonicalName) {
+        const extracted = extractCanonicalParentAndSegmentFromFinalPath(res.finalPath);
+        if (!extracted) {
           if (res.kind === "dir" && typeof res.handle === "number") {
             callBridge(bridge, { op: "close", handle: res.handle });
           }
           return { kind: "error", code: "INVALID_CANONICAL_NAME" };
+        }
+        if (extracted.parentPath !== expectedParentPath) {
+          if (res.kind === "dir" && typeof res.handle === "number") {
+            callBridge(bridge, { op: "close", handle: res.handle });
+          }
+          return { kind: "error", code: "ANCESTRY_CHANGED" };
         }
         if (
           res.kind === "dir" &&
@@ -1929,14 +2191,15 @@ export function createSyncWorkerWin32HandleOps(
           Number.isSafeInteger(res.handle) &&
           res.handle > 0
         ) {
+          bridge.handlePaths.set(res.handle, extracted.canonicalPath);
           const taggedHandle: WorkerBridgeHandle = Object.freeze({
             __win32BridgeGen: bridge.generation,
             id: res.handle,
           });
-          return { kind: "dir", handle: taggedHandle, canonicalName };
+          return { kind: "dir", handle: taggedHandle, canonicalName: extracted.segment };
         }
         if (res.kind === "file") {
-          return { kind: "file", canonicalName };
+          return { kind: "file", canonicalName: extracted.segment };
         }
         return { kind: "error", code: "BRIDGE_PROTOCOL_ERROR" };
       },
@@ -1949,10 +2212,12 @@ export function createSyncWorkerWin32HandleOps(
         if (!bridge || bridge.retired || bridge.generation !== handle.__win32BridgeGen) {
           return;
         }
+        bridge.handlePaths.delete(handle.id);
         callBridge(bridge, { op: "close", handle: handle.id });
       },
 
       shutdown(): void {
+        detachExitListener();
         retireBridge(activeBridge);
       },
     };

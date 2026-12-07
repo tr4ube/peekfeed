@@ -8409,7 +8409,7 @@ describe("Astra security & correctness regression hardening", () => {
         ["\\device\\harddiskvolume4\\", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY | WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\R:\\" }],
         ["c:\\ws", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\C:\\ws" }],
         ["c:\\ws\\readme.md", { attrs: 0x20, finalPath: "\\\\?\\C:\\ws\\README.md" }],
-        ["c:\\ws\\longdir", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: `\\\\?\\C:\\ws\\${"a".repeat(520)}\\LongDir`, requireFinalPathResize: true }],
+        ["c:\\ws\\longdir", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: `\\\\?\\C:\\ws\\LongDir_${"a".repeat(520)}`, requireFinalPathResize: true }],
         ["c:\\ws\\sym-abs", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\C:\\ws\\sym-abs", reparseBuf: absSymlinkBuf }],
         ["c:\\ws\\sym-rel", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\C:\\ws\\sym-rel", reparseBuf: relSymlinkBuf }],
         ["c:\\ws\\junc-unc", { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY | WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT, finalPath: "\\\\?\\C:\\ws\\junc-unc", reparseBuf: uncJunctionBuf }],
@@ -8493,7 +8493,7 @@ describe("Astra security & correctness regression hardening", () => {
         },
         ntOpenFile(outHandleBuf, desiredAccess, oaBuf, _iosb, shareAccess, openOptions, refs) {
           expect(desiredAccess).toBe(WIN32_CONSTANTS.FILE_READ_ATTRIBUTES | WIN32_CONSTANTS.SYNCHRONIZE);
-          expect(shareAccess).toBe(WIN32_CONSTANTS.FILE_SHARE_ALL);
+          expect(shareAccess).toBe(WIN32_CONSTANTS.FILE_SHARE_NO_DELETE);
           expect(openOptions & WIN32_CONSTANTS.FILE_OPEN_REPARSE_POINT).toBe(WIN32_CONSTANTS.FILE_OPEN_REPARSE_POINT);
           expect(openOptions & WIN32_CONSTANTS.FILE_SYNCHRONOUS_IO_NONALERT).toBe(WIN32_CONSTANTS.FILE_SYNCHRONOUS_IO_NONALERT);
           expect(openOptions & WIN32_CONSTANTS.FILE_OPEN_FOR_BACKUP_INTENT).toBe(WIN32_CONSTANTS.FILE_OPEN_FOR_BACKUP_INTENT);
@@ -8629,7 +8629,7 @@ describe("Astra security & correctness regression hardening", () => {
       const longRes = ops.stepComponent(wsRes.handle, "longdir");
       expect(longRes.kind).toBe("dir");
       if (longRes.kind === "dir") {
-        expect(longRes.canonicalName).toBe("LongDir");
+        expect(longRes.canonicalName).toBe(`LongDir_${"a".repeat(520)}`);
         ops.closeHandle(longRes.handle);
       }
       expect(observedResizeRetry).toBe(true);
@@ -9175,7 +9175,7 @@ describe("Astra security & correctness regression hardening", () => {
     let observedDosResize = false;
     const addrMap = new WeakMap<Uint8Array, bigint>();
     let nextAddr = 0x20000n;
-    const openHandles = new Set<bigint>();
+    const openHandles = new Map<bigint, string>();
     let nextHandle = 0x200n;
 
     const readNullTermUtf16 = (buf: Uint8Array): string => {
@@ -9228,12 +9228,22 @@ describe("Astra security & correctness regression hardening", () => {
       getLastError() {
         return lastErr;
       },
-      ntOpenFile(outHandleBuf, _access, _oa, _iosb, _share, _options, refs) {
+      ntOpenFile(outHandleBuf, _access, oaBuf, _iosb, shareAccess, _options, refs) {
+        expect(shareAccess).toBe(WIN32_CONSTANTS.FILE_SHARE_NO_DELETE);
         const name = readNullTermUtf16(refs.nameUtf16Buf);
         ntOpenCalls.push(name);
+        const oaView = new DataView(oaBuf.buffer, oaBuf.byteOffset, oaBuf.byteLength);
+        const rootHandle = oaView.getBigUint64(8, true);
+        let handlePath: string;
+        if (rootHandle === 0n) {
+          handlePath = "\\\\?\\C:\\";
+        } else {
+          const parentPath = openHandles.get(rootHandle) ?? "\\\\?\\C:\\";
+          handlePath = parentPath.endsWith("\\") ? `${parentPath}${name}` : `${parentPath}\\${name}`;
+        }
         const h = nextHandle;
         nextHandle += 4n;
-        openHandles.add(h);
+        openHandles.set(h, handlePath);
         new DataView(outHandleBuf.buffer, outHandleBuf.byteOffset, outHandleBuf.byteLength).setBigUint64(0, h, true);
         return WIN32_CONSTANTS.STATUS_SUCCESS;
       },
@@ -9248,8 +9258,8 @@ describe("Astra security & correctness regression hardening", () => {
       deviceIoControlGetReparsePoint() {
         return 0;
       },
-      getFinalPathNameByHandleW(_handle, outBuf, cch) {
-        const fp = "\\\\?\\C:\\";
+      getFinalPathNameByHandleW(handle, outBuf, cch) {
+        const fp = openHandles.get(handle) ?? "\\\\?\\C:\\";
         if (fp.length >= cch) return fp.length + 1;
         outBuf.set(encodeUtf16LeWithNull(fp), 0);
         return fp.length;
@@ -10456,6 +10466,864 @@ describe("Astra security & correctness regression hardening", () => {
 
     expect(winFs.pathnameCalls).toEqual([]);
     expect(winFs.openHandles.size).toBe(0);
+  });
+
+  test("64. Win32 reparse targets with trailing-dot or trailing-space segments fail closed across parseWin32ReparseDataBuffer and all Win32 walkers (scope, drift-guard, blocklist)", () => {
+    const buildReparseBuffer = (opts: {
+      tag: number;
+      substituteName: string;
+      printName?: string;
+      flags?: number;
+    }): Uint8Array => {
+      const encodeUtf16NoNull = (s: string): Uint8Array => {
+        const b = new Uint8Array(s.length * 2);
+        const v = new DataView(b.buffer);
+        for (let i = 0; i < s.length; i += 1) {
+          v.setUint16(i * 2, s.charCodeAt(i), true);
+        }
+        return b;
+      };
+      const subBytes = encodeUtf16NoNull(opts.substituteName);
+      const printBytes = encodeUtf16NoNull(opts.printName ?? opts.substituteName);
+      const isSymlink = opts.tag === WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK;
+      const pathBufStart = isSymlink ? 20 : 16;
+      const totalSize = pathBufStart + subBytes.byteLength + printBytes.byteLength;
+      const buf = new Uint8Array(totalSize);
+      const view = new DataView(buf.buffer);
+      view.setUint32(0, opts.tag, true);
+      view.setUint16(4, totalSize - 8, true);
+      view.setUint16(8, 0, true);
+      view.setUint16(10, subBytes.byteLength, true);
+      view.setUint16(12, subBytes.byteLength, true);
+      view.setUint16(14, printBytes.byteLength, true);
+      if (isSymlink) {
+        view.setUint32(16, opts.flags ?? 0, true);
+      }
+      buf.set(subBytes, pathBufStart);
+      buf.set(printBytes, pathBufStart + subBytes.byteLength);
+      return buf;
+    };
+
+    // Part A: `parseWin32ReparseDataBuffer` rejects ambiguous trailing-dot/space segments
+    // in absolute symlinks, mount points/junctions, and relative symlinks.
+    const ambiguousAbsoluteTargets = [
+      "\\??\\C:\\ws\\safe.\\secret.txt",
+      "\\??\\C:\\ws\\safe \\secret.txt",
+      "\\??\\C:\\ws\\...\\secret.txt",
+      "\\??\\C:\\ws\\.. \\secret.txt",
+      "\\??\\C:\\ws\\. \\secret.txt",
+      "\\??\\C:\\ws\\   \\secret.txt",
+      "\\??\\C:\\ws\\safe.",
+      "\\??\\C:\\ws\\safe ",
+      "\\??\\UNC\\evil-smb\\share\\dir.",
+      "C:\\ws\\safe.\\secret.txt",
+      "\\\\?\\C:\\ws\\safe.\\secret.txt",
+    ];
+    for (const sub of ambiguousAbsoluteTargets) {
+      const symBuf = buildReparseBuffer({
+        tag: WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK,
+        substituteName: sub,
+        printName: "C:\\ws\\safe\\secret.txt",
+        flags: 0,
+      });
+      expect(parseWin32ReparseDataBuffer(symBuf, symBuf.byteLength), `abs symlink: ${sub}`).toEqual({
+        kind: "error",
+        code: "AMBIGUOUS_REPARSE_TARGET",
+      });
+
+      const juncBuf = buildReparseBuffer({
+        tag: WIN32_CONSTANTS.IO_REPARSE_TAG_MOUNT_POINT,
+        substituteName: sub,
+        printName: "C:\\ws\\safe",
+      });
+      expect(parseWin32ReparseDataBuffer(juncBuf, juncBuf.byteLength), `junction: ${sub}`).toEqual({
+        kind: "error",
+        code: "AMBIGUOUS_REPARSE_TARGET",
+      });
+    }
+
+    const ambiguousRelativeTargets = [
+      "safe.\\secret.txt",
+      "safe \\secret.txt",
+      "..\\ws\\safe.\\secret.txt",
+      "...\\secret.txt",
+      ".. \\secret.txt",
+      ". \\secret.txt",
+      "   \\secret.txt",
+      "safe./secret.txt",
+      "safe.",
+      "safe ",
+    ];
+    for (const sub of ambiguousRelativeTargets) {
+      const relBuf = buildReparseBuffer({
+        tag: WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK,
+        substituteName: sub,
+        printName: "safe\\secret.txt",
+        flags: WIN32_CONSTANTS.SYMLINK_FLAG_RELATIVE,
+      });
+      expect(parseWin32ReparseDataBuffer(relBuf, relBuf.byteLength), `rel symlink: ${sub}`).toEqual({
+        kind: "error",
+        code: "AMBIGUOUS_REPARSE_TARGET",
+      });
+    }
+
+    // Clean absolute and relative reparse targets still decode normally.
+    const cleanAbs = buildReparseBuffer({
+      tag: WIN32_CONSTANTS.IO_REPARSE_TAG_MOUNT_POINT,
+      substituteName: "\\??\\C:\\ws\\safe",
+    });
+    expect(parseWin32ReparseDataBuffer(cleanAbs, cleanAbs.byteLength)).toEqual({
+      kind: "reparse",
+      target: "C:\\ws\\safe",
+    });
+    const cleanRel = buildReparseBuffer({
+      tag: WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK,
+      substituteName: "..\\ws\\safe\\app.ts",
+      flags: WIN32_CONSTANTS.SYMLINK_FLAG_RELATIVE,
+    });
+    expect(parseWin32ReparseDataBuffer(cleanRel, cleanRel.byteLength)).toEqual({
+      kind: "reparse",
+      target: "..\\ws\\safe\\app.ts",
+    });
+
+    // Part B: Even when a custom Win32HandleTraversalOps directly returns a reparse target with
+    // trailing-dot/space segments (as if an NT substitute name was converted to an ordinary drive
+    // path or relative path), scope.ts, drift-guard.ts, and blocklist.ts MUST NOT strip trailing
+    // dots/spaces to approve the ordinary `C:\ws\safe` directory!
+    const winFs = createSyntheticWin32HandleFs({
+      existingDirs: ["C:\\", "C:\\ws", "C:\\ws\\safe", "C:\\ws\\sub"],
+      existingFiles: ["C:\\ws\\safe\\app.ts"],
+      reparsePoints: new Map([
+        ["C:\\ws\\junc-abs-dot", "C:\\ws\\safe."],
+        ["C:\\ws\\junc-abs-space", "C:\\ws\\safe "],
+        ["C:\\ws\\junc-abs-dots", "C:\\ws\\..."],
+        ["C:\\ws\\junc-rel-dot", "safe."],
+        ["C:\\ws\\junc-rel-space", "safe "],
+        ["C:\\ws\\sub\\junc-rel-up-dot", "..\\safe."],
+        ["C:\\ws\\junc-clean", "C:\\ws\\safe"],
+        ["C:\\ws\\junc-rel-clean", "safe"],
+      ]),
+    });
+
+    const winOpts = { platform: "win32" as const, fsOps: winFs.fsOps };
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      platform: "win32",
+      fsOps: winFs.fsOps,
+    });
+
+    const ambiguousReparsePaths = [
+      "C:\\ws\\junc-abs-dot\\app.ts",
+      "C:\\ws\\junc-abs-space\\app.ts",
+      "C:\\ws\\junc-abs-dots\\app.ts",
+      "C:\\ws\\junc-rel-dot\\app.ts",
+      "C:\\ws\\junc-rel-space\\app.ts",
+      "C:\\ws\\sub\\junc-rel-up-dot\\app.ts",
+    ];
+    for (const badPath of ambiguousReparsePaths) {
+      expect(() => canonicalizePath(badPath, winOpts), `canonicalizePath: ${badPath}`).toThrow();
+      expect(isPathWithin(badPath, "C:\\ws", undefined, "C:\\ws", winOpts), `isPathWithin: ${badPath}`).toBe(false);
+      expect(
+        verifyEventWorkspaceContainment(
+          {
+            id: "fc-ambig-reparse",
+            ts: 1_700_000_000_010,
+            kind: "file_change",
+            filePath: badPath,
+            changeType: "modify",
+            context: { repoPath: "C:\\ws" },
+          },
+          "C:\\ws",
+          winOpts,
+        ).allowed,
+        `drift-guard: ${badPath}`,
+      ).toBe(false);
+      expect(blocklist.isBlockedPath(badPath), `blocklist: ${badPath}`).toBe(true);
+    }
+
+    // Clean absolute and relative reparse targets pointing to `C:\ws\safe` remain allowed.
+    for (const okPath of ["C:\\ws\\junc-clean\\app.ts", "C:\\ws\\junc-rel-clean\\app.ts"]) {
+      expect(canonicalizePath(okPath, winOpts)).toBe("C:\\ws\\safe\\app.ts");
+      expect(isPathWithin(okPath, "C:\\ws", undefined, "C:\\ws", winOpts)).toBe(true);
+      expect(
+        verifyEventWorkspaceContainment(
+          {
+            id: "fc-clean-reparse",
+            ts: 1_700_000_000_011,
+            kind: "file_change",
+            filePath: okPath,
+            changeType: "modify",
+            context: { repoPath: "C:\\ws" },
+          },
+          "C:\\ws",
+          winOpts,
+        ),
+      ).toEqual({ allowed: true });
+      expect(blocklist.isBlockedPath(okPath)).toBe(false);
+    }
+
+    expect(winFs.pathnameCalls).toEqual([]);
+    expect(winFs.openHandles.size).toBe(0);
+  });
+
+  test("65. Win32 backends omit FILE_SHARE_DELETE and reject concurrent directory renames invalidating ancestry in both native FFI and PowerShell worker bridges", async () => {
+    // Part A: Native FFI backend opens without FILE_SHARE_DELETE and fails closed with ANCESTRY_CHANGED
+    // when a directory moves between opening parent and stepping into child (dir, file, reparse, or subst).
+    const observedShareFlags: number[] = [];
+    const openHandles = new Map<bigint, { key: string; attrs: number; finalPath: string; reparseBuf?: Uint8Array }>();
+    let nextHandle = 0x400n;
+    const addrMap = new WeakMap<Uint8Array, bigint>();
+    let nextAddr = 0x50000n;
+    let movedSubToOutside = false;
+    let movedSubstDirToOutside = false;
+
+    const buildRelReparse = (target: string): Uint8Array => {
+      const subBytes = new Uint8Array(target.length * 2);
+      const sv = new DataView(subBytes.buffer);
+      for (let i = 0; i < target.length; i += 1) sv.setUint16(i * 2, target.charCodeAt(i), true);
+      const buf = new Uint8Array(20 + subBytes.byteLength);
+      const v = new DataView(buf.buffer);
+      v.setUint32(0, WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK, true);
+      v.setUint16(4, 12 + subBytes.byteLength, true);
+      v.setUint16(8, 0, true);
+      v.setUint16(10, subBytes.byteLength, true);
+      v.setUint16(12, 0, true);
+      v.setUint16(14, 0, true);
+      v.setUint32(16, WIN32_CONSTANTS.SYMLINK_FLAG_RELATIVE, true);
+      buf.set(subBytes, 20);
+      return buf;
+    };
+    const relLinkBuf = buildRelReparse("secret.txt");
+
+    const readNullTermUtf16 = (buf: Uint8Array): string => {
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      let chars = 0;
+      while (chars * 2 + 1 < buf.byteLength && view.getUint16(chars * 2, true) !== 0) chars += 1;
+      return decodeUtf16Le(buf, 0, chars * 2);
+    };
+
+    const nativeBackend: Win32NativeBackend = {
+      pointerSize: 8,
+      addressOf(buf) {
+        let addr = addrMap.get(buf);
+        if (addr === undefined) {
+          addr = nextAddr;
+          nextAddr += 0x1000n;
+          addrMap.set(buf, addr);
+        }
+        return addr;
+      },
+      queryDosDeviceW(deviceNameBuf, targetPathBuf, ucchMax) {
+        const dev = readNullTermUtf16(deviceNameBuf).toUpperCase();
+        const target =
+          dev === "C:"
+            ? "\\Device\\HarddiskVolume3"
+            : dev === "S:"
+              ? "\\??\\C:\\ws\\sub"
+              : undefined;
+        if (!target) return 0;
+        if (target.length + 2 > ucchMax) return 0;
+        const encoded = encodeUtf16LeWithNull(target);
+        targetPathBuf.set(encoded, 0);
+        new DataView(targetPathBuf.buffer, targetPathBuf.byteOffset, targetPathBuf.byteLength).setUint16(
+          encoded.byteLength,
+          0,
+          true,
+        );
+        return target.length + 2;
+      },
+      getDriveTypeW() {
+        return WIN32_CONSTANTS.DRIVE_FIXED;
+      },
+      getLastError() {
+        return 0;
+      },
+      ntOpenFile(outHandleBuf, _access, oaBuf, _iosb, shareAccess, _openOptions, refs) {
+        observedShareFlags.push(shareAccess);
+        expect(shareAccess & WIN32_CONSTANTS.FILE_SHARE_DELETE).toBe(0);
+        expect(shareAccess).toBe(WIN32_CONSTANTS.FILE_SHARE_NO_DELETE);
+
+        const oaView = new DataView(oaBuf.buffer, oaBuf.byteOffset, oaBuf.byteLength);
+        const rootHandle = oaView.getBigUint64(8, true);
+        const name = readNullTermUtf16(refs.nameUtf16Buf);
+
+        let key: string;
+        if (rootHandle === 0n) {
+          key = name.toLowerCase();
+        } else {
+          const parent = openHandles.get(rootHandle);
+          if (!parent) return WIN32_CONSTANTS.STATUS_OBJECT_PATH_INVALID;
+          const base = parent.key === "\\device\\harddiskvolume3\\" ? "c:" : parent.key;
+          key = `${base}\\${name.toLowerCase()}`;
+        }
+
+        const dirAttr = WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY;
+        const fileAttr = 0x20;
+        const reparseAttr = WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let attrs: number;
+        let finalPath: string;
+        let reparseBuf: Uint8Array | undefined;
+
+        if (key === "\\device\\harddiskvolume3\\") {
+          attrs = dirAttr;
+          finalPath = "\\\\?\\C:\\";
+        } else if (key === "c:\\ws") {
+          attrs = dirAttr;
+          finalPath = "\\\\?\\C:\\ws";
+        } else if (key === "c:\\ws\\sub") {
+          attrs = dirAttr;
+          finalPath = movedSubstDirToOutside ? "\\\\?\\C:\\outside\\sub" : "\\\\?\\C:\\ws\\sub";
+        } else if (key === "c:\\ws\\sub\\nested") {
+          attrs = dirAttr;
+          finalPath = movedSubToOutside ? "\\\\?\\C:\\outside\\sub\\nested" : "\\\\?\\C:\\ws\\sub\\nested";
+        } else if (key === "c:\\ws\\sub\\secret.txt") {
+          attrs = fileAttr;
+          finalPath = movedSubToOutside ? "\\\\?\\C:\\outside\\sub\\secret.txt" : "\\\\?\\C:\\ws\\sub\\secret.txt";
+        } else if (key === "c:\\ws\\sub\\link") {
+          attrs = reparseAttr;
+          finalPath = movedSubToOutside ? "\\\\?\\C:\\outside\\sub\\link" : "\\\\?\\C:\\ws\\sub\\link";
+          reparseBuf = relLinkBuf;
+        } else {
+          return WIN32_CONSTANTS.STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+
+        const h = nextHandle;
+        nextHandle += 4n;
+        openHandles.set(h, { key, attrs, finalPath, reparseBuf });
+        new DataView(outHandleBuf.buffer, outHandleBuf.byteOffset, outHandleBuf.byteLength).setBigUint64(0, h, true);
+        return WIN32_CONSTANTS.STATUS_SUCCESS;
+      },
+      getFileInformationByHandle(handle, fileInfoBuf) {
+        const entry = openHandles.get(handle);
+        if (!entry) return 0;
+        new DataView(fileInfoBuf.buffer, fileInfoBuf.byteOffset, fileInfoBuf.byteLength).setUint32(0, entry.attrs, true);
+        return 1;
+      },
+      deviceIoControlGetReparsePoint(handle, _code, outBuf, bytesReturnedBuf) {
+        const entry = openHandles.get(handle);
+        if (!entry?.reparseBuf) return 0;
+        outBuf.set(entry.reparseBuf, 0);
+        new DataView(bytesReturnedBuf.buffer, bytesReturnedBuf.byteOffset, 4).setUint32(0, entry.reparseBuf.byteLength, true);
+        return 1;
+      },
+      getFinalPathNameByHandleW(handle, outBuf, cch) {
+        const entry = openHandles.get(handle);
+        if (!entry) return 0;
+        const fp =
+          entry.key === "c:\\ws\\sub" && movedSubToOutside
+            ? "\\\\?\\C:\\outside\\sub"
+            : entry.finalPath;
+        if (fp.length >= cch) return fp.length + 1;
+        outBuf.set(encodeUtf16LeWithNull(fp), 0);
+        return fp.length;
+      },
+      closeHandle(handle) {
+        expect(openHandles.has(handle)).toBe(true);
+        openHandles.delete(handle);
+      },
+    };
+
+    const nativeOps = createWin32HandleOpsFromNativeBackend(nativeBackend);
+    const rootRes = nativeOps.openRootDir("C:\\");
+    expect(rootRes.kind).toBe("dir");
+    if (rootRes.kind !== "dir") throw new Error("expected root dir");
+    const wsRes = nativeOps.stepComponent(rootRes.handle, "ws");
+    expect(wsRes.kind).toBe("dir");
+    if (wsRes.kind !== "dir") throw new Error("expected ws dir");
+    const subRes = nativeOps.stepComponent(wsRes.handle, "sub");
+    expect(subRes.kind).toBe("dir");
+    if (subRes.kind !== "dir") throw new Error("expected sub dir");
+
+    // Simulate `C:\ws\sub` moving to `C:\outside\sub` while `subRes.handle` is held open.
+    movedSubToOutside = true;
+    expect(nativeOps.stepComponent(subRes.handle, "secret.txt")).toEqual({
+      kind: "error",
+      code: "ANCESTRY_CHANGED",
+    });
+    expect(nativeOps.stepComponent(subRes.handle, "nested")).toEqual({
+      kind: "error",
+      code: "ANCESTRY_CHANGED",
+    });
+    expect(nativeOps.stepComponent(subRes.handle, "link")).toEqual({
+      kind: "error",
+      code: "ANCESTRY_CHANGED",
+    });
+    nativeOps.closeHandle(subRes.handle);
+    nativeOps.closeHandle(wsRes.handle);
+    nativeOps.closeHandle(rootRes.handle);
+    expect(openHandles.size).toBe(0);
+
+    // Subst root open also detects ancestry move during subst suffix traversal and closes all handles.
+    movedSubstDirToOutside = true;
+    expect(nativeOps.openRootDir("S:\\")).toEqual({
+      kind: "error",
+      code: "ANCESTRY_CHANGED",
+    });
+    expect(openHandles.size).toBe(0);
+    movedSubstDirToOutside = false;
+
+    // Walkers (scope, drift-guard, blocklist) all fail closed when ancestry changes mid-walk.
+    let stepCalls = 0;
+    const racingNativeOps: Win32HandleTraversalOps = {
+      openRootDir: (r) => nativeOps.openRootDir(r),
+      stepComponent: (h, seg) => {
+        stepCalls += 1;
+        if (seg === "sub") {
+          movedSubToOutside = false;
+          const res = nativeOps.stepComponent(h, seg);
+          movedSubToOutside = true; // Move `sub` right after opening `sub`!
+          return res;
+        }
+        return nativeOps.stepComponent(h, seg);
+      },
+      closeHandle: (h) => nativeOps.closeHandle(h),
+    };
+    const racingFsOps: Partial<ScopeFsOps> = { win32HandleOps: racingNativeOps };
+    const winOpts = { platform: "win32" as const, fsOps: racingFsOps };
+    expect(isPathWithin("C:\\ws\\sub\\secret.txt", "C:\\ws", undefined, "C:\\ws", winOpts)).toBe(false);
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "fc-moved-dir",
+          ts: 1_700_000_000_020,
+          kind: "file_change",
+          filePath: "C:\\ws\\sub\\secret.txt",
+          changeType: "modify",
+          context: { repoPath: "C:\\ws" },
+        },
+        "C:\\ws",
+        winOpts,
+      ).allowed,
+    ).toBe(false);
+    const racingBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      platform: "win32",
+      fsOps: racingFsOps,
+    });
+    expect(racingBlocklist.isBlockedPath("C:\\ws\\sub\\secret.txt")).toBe(true);
+    expect(stepCalls).toBeGreaterThan(0);
+    expect(openHandles.size).toBe(0);
+    expect(observedShareFlags.length).toBeGreaterThan(0);
+
+    // Part B: PowerShell bridge script omits FILE_SHARE_DELETE (`0x3u`, never `0x7u`), verifies
+    // subst parent ancestry, returns `parentFinalPath` on reparse points, and the sync worker bridge
+    // rejects moved-directory ancestry while closing any leaked child directory handle.
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("NtOpenFile(out h, 0x00100080u, ref oa, out iosb, 0x3u, options)");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("NtOpenFile(out h, 0x00100080u, ref oa, out iosb, 0x7u, options)");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("HasExactParentPath(");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain('{"parentFinalPath", parentFp}');
+
+    const dir = createFixtureDir();
+    const tracePath = join(dir, "ancestry-bridge-trace.jsonl");
+    const childPath = join(dir, "ancestry-bridge-child.cjs");
+    const relReparseB64 = Buffer.from(relLinkBuf).toString("base64");
+    writeFileSync(
+      childPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const tracePath = ${JSON.stringify(tracePath)};`,
+        `const relReparseB64 = ${JSON.stringify(relReparseB64)};`,
+        'const log = (entry) => fs.appendFileSync(tracePath, JSON.stringify(entry) + "\\n");',
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  if (req.op === "openRoot") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 1, finalPath: "\\\\\\\\?\\\\C:\\\\" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 1 && req.segment === "ws") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 2, finalPath: "\\\\\\\\?\\\\C:\\\\ws" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "moved-file.txt") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\outside\\\\ws\\\\moved-file.txt" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "moved-dir") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 99, finalPath: "\\\\\\\\?\\\\C:\\\\outside\\\\ws\\\\moved-dir" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.handle === 2 && req.segment === "moved-reparse") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "reparse", reparseBase64: relReparseB64, parentFinalPath: "\\\\\\\\?\\\\C:\\\\outside\\\\ws" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    log({ closed: req.handle });',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n");',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const bridgeOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [childPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 2_000,
+    });
+    expect(bridgeOps).toBeDefined();
+    try {
+      const bRoot = bridgeOps!.openRootDir("C:\\");
+      expect(bRoot.kind).toBe("dir");
+      if (bRoot.kind !== "dir") throw new Error("expected bridge root");
+      const bWs = bridgeOps!.stepComponent(bRoot.handle, "ws");
+      expect(bWs.kind).toBe("dir");
+      if (bWs.kind !== "dir") throw new Error("expected bridge ws");
+
+      expect(bridgeOps!.stepComponent(bWs.handle, "moved-file.txt")).toEqual({
+        kind: "error",
+        code: "ANCESTRY_CHANGED",
+      });
+      expect(bridgeOps!.stepComponent(bWs.handle, "moved-dir")).toEqual({
+        kind: "error",
+        code: "ANCESTRY_CHANGED",
+      });
+      expect(bridgeOps!.stepComponent(bWs.handle, "moved-reparse")).toEqual({
+        kind: "error",
+        code: "ANCESTRY_CHANGED",
+      });
+      bridgeOps!.closeHandle(bWs.handle);
+      bridgeOps!.closeHandle(bRoot.handle);
+    } finally {
+      bridgeOps!.shutdown();
+    }
+
+    const closedIds = readFileSync(tracePath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => (JSON.parse(l) as { closed?: number }).closed)
+      .filter((h): h is number => typeof h === "number");
+    // Handle 99 from the rejected moved-dir step MUST have been closed automatically!
+    expect(closedIds).toContain(99);
+    expect(closedIds).toContain(2);
+    expect(closedIds).toContain(1);
+  });
+
+  test("66. broken child stdin pipe (EPIPE) and Worker error events retire the bridge generation cleanly without terminating the host", async () => {
+    const dir = createFixtureDir();
+
+    // Part A: Child closes its read end of stdin (fd 0) while staying alive, and a large initial
+    // script write triggers a real kernel EPIPE on `proc.stdin`. The worker MUST catch the pipe
+    // error via `proc.stdin.on("error")` (never crashing the host), fail the pending request
+    // immediately (NOT timing out), and tear down the child process.
+    const epipeTracePath = join(dir, "epipe-trace.jsonl");
+    const epipeChildPath = join(dir, "epipe-child.cjs");
+    writeFileSync(
+      epipeChildPath,
+      [
+        'const fs = require("node:fs");',
+        `const tracePath = ${JSON.stringify(epipeTracePath)};`,
+        'const pid = process.pid;',
+        'fs.appendFileSync(tracePath, JSON.stringify({ started: true, pid }) + "\\n");',
+        'setInterval(() => {}, 1000);',
+      ].join("\n"),
+      "utf8",
+    );
+    const epipeOps = createSyncWorkerWin32HandleOps(
+      process.platform === "win32"
+        ? {
+            executablePath: process.execPath,
+            args: [epipeChildPath],
+            cwd: dir,
+            script: "x".repeat(200_000),
+            initTimeoutMs: 2_000,
+            callTimeoutMs: 500,
+          }
+        : {
+            executablePath: "/bin/sh",
+            args: [
+              "-c",
+              `exec 0<&-; echo '{"started":true,"pid":'$$'}' >> ${JSON.stringify(epipeTracePath)}; sleep 10`,
+            ],
+            cwd: dir,
+            script: "x".repeat(200_000),
+            initTimeoutMs: 2_000,
+            callTimeoutMs: 500,
+          },
+    );
+    expect(epipeOps).toBeDefined();
+    try {
+      const startedAt = Date.now();
+      const res = epipeOps!.openRootDir("C:\\");
+      const elapsedMs = Date.now() - startedAt;
+      expect(res.kind).toBe("error");
+      if (res.kind === "error") {
+        // On POSIX, EPIPE MUST fail immediately via proc.stdin error handling (never timeout).
+        if (process.platform !== "win32") {
+          expect(["POWERSHELL_UNAVAILABLE", "BRIDGE_EXITED", "BRIDGE_DEAD"]).toContain(res.code);
+          expect(elapsedMs).toBeLessThan(1_500);
+        }
+      }
+
+      // Broken child process MUST be torn down by the worker on pipe error.
+      const rows = existsSyncSafe(epipeTracePath)
+        ? readFileSync(epipeTracePath, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as { pid?: number })
+        : [];
+      if (rows.length > 0 && typeof rows[0]?.pid === "number") {
+        expect(await waitForPidExit(rows[0]!.pid, 2_000)).toBe(true);
+      }
+    } finally {
+      epipeOps!.shutdown();
+    }
+
+    // Part B: Direct `Worker` `"error"` event in parent (`startBridge`) MUST be handled without
+    // crashing the host, retire the affected generation (invalidating its handles), and allow
+    // a new generation to start cleanly.
+    const { EventEmitter } = await import("node:events");
+    const createdWorkers: Array<InstanceType<typeof EventEmitter> & { shutdownCount: number; terminated: boolean }> = [];
+    const errOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [],
+      cwd: dir,
+      initTimeoutMs: 2_000,
+      callTimeoutMs: 500,
+      workerFactoryForTesting: () => {
+        const ee = new EventEmitter() as InstanceType<typeof EventEmitter> & {
+          shutdownCount: number;
+          terminated: boolean;
+          postMessage: (msg: unknown) => void;
+          unref: () => void;
+          terminate: () => Promise<number>;
+        };
+        ee.shutdownCount = 0;
+        ee.terminated = false;
+        ee.unref = () => {};
+        ee.terminate = async () => {
+          ee.terminated = true;
+          return 0;
+        };
+        ee.postMessage = (rawMsg: unknown) => {
+          const msg = rawMsg as {
+            type?: string;
+            reqId?: number;
+            payload?: { op?: string; segment?: string };
+            ctrlBuf?: SharedArrayBuffer;
+            dataBuf?: SharedArrayBuffer;
+          };
+          if (msg.type === "shutdown") {
+            ee.shutdownCount += 1;
+            return;
+          }
+          if (msg.type === "request" && msg.ctrlBuf && msg.dataBuf && typeof msg.reqId === "number") {
+            const ctrl = new Int32Array(msg.ctrlBuf);
+            const data = new Uint8Array(msg.dataBuf);
+            const reply =
+              msg.payload?.op === "openRoot"
+                ? { id: msg.reqId, ok: true, kind: "dir", handle: 1, finalPath: "\\\\?\\C:\\" }
+                : msg.payload?.op === "step"
+                  ? { id: msg.reqId, ok: true, kind: "file", finalPath: `\\\\?\\C:\\${msg.payload.segment}` }
+                  : { id: msg.reqId, ok: true };
+            const encoded = Buffer.from(JSON.stringify(reply), "utf8");
+            data.set(encoded, 0);
+            Atomics.store(ctrl, 1, encoded.byteLength);
+            Atomics.store(ctrl, 0, 1);
+            Atomics.notify(ctrl, 0, 1);
+          }
+        };
+        createdWorkers.push(ee);
+        return ee;
+      },
+    });
+    expect(errOps).toBeDefined();
+    try {
+      const gen1Root = errOps!.openRootDir("C:\\");
+      expect(gen1Root.kind).toBe("dir");
+      if (gen1Root.kind !== "dir") throw new Error("expected gen1 dir");
+      expect(createdWorkers.length).toBe(1);
+
+      // Emitting an "error" event on the Worker MUST NOT throw uncaught error; it retires gen 1.
+      expect(() => {
+        createdWorkers[0]!.emit("error", new Error("synthetic worker pipe crash"));
+      }).not.toThrow();
+      expect(createdWorkers[0]!.shutdownCount).toBe(1);
+
+      // Stale handle from retired gen 1 fails closed immediately.
+      expect(errOps!.stepComponent(gen1Root.handle, "after-crash.txt")).toEqual({
+        kind: "error",
+        code: "INVALID_HANDLE",
+      });
+
+      // Next openRootDir transparently spawns generation 2 and succeeds.
+      const gen2Root = errOps!.openRootDir("C:\\");
+      expect(gen2Root.kind).toBe("dir");
+      expect(createdWorkers.length).toBe(2);
+      if (gen2Root.kind === "dir") {
+        expect(errOps!.stepComponent(gen2Root.handle, "healthy.txt")).toEqual({
+          kind: "file",
+          canonicalName: "healthy.txt",
+        });
+        errOps!.closeHandle(gen2Root.handle);
+      }
+    } finally {
+      errOps!.shutdown();
+    }
+  });
+
+  test("67. callBridge timeout checks Atomics.compareExchange return value and closes any directory handle published in the post-timeout/pre-CAS race window", async () => {
+    const dir = createFixtureDir();
+    const tracePath = join(dir, "cas-race-trace.jsonl");
+    const childPath = join(dir, "cas-race-child.cjs");
+    writeFileSync(
+      childPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const tracePath = ${JSON.stringify(tracePath)};`,
+        'const pid = process.pid;',
+        'const log = (entry) => fs.appendFileSync(tracePath, JSON.stringify({ pid, ...entry }) + "\\n");',
+        'log({ started: true });',
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  if (req.op === "openRoot") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 1, finalPath: "\\\\\\\\?\\\\C:\\\\" }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step" && req.segment === "cas-race-dir") {',
+        '    setTimeout(() => {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 77, finalPath: "\\\\\\\\?\\\\C:\\\\cas-race-dir" }) + "\\n");',
+        '    }, 45);',
+        '    return;',
+        '  }',
+        '  if (req.op === "step") {',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\" + req.segment }) + "\\n");',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    log({ closed: req.handle });',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n");',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+
+    let observedPostTimeoutPublishedState = -1;
+    const raceOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [childPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 15,
+      retireOnTimeout: false,
+      onWaitTimedOutBeforeCasForTesting: (ctrl) => {
+        // Deterministically wait for the worker to publish state 0 -> 1 BEFORE callBridge runs
+        // Atomics.compareExchange(ctrl, 0, 0, 2), so the worker believes handle 77 was transferred!
+        Atomics.wait(ctrl, 0, 0, 2_000);
+        observedPostTimeoutPublishedState = Atomics.load(ctrl, 0);
+      },
+    });
+    expect(raceOps).toBeDefined();
+    try {
+      const rootRes = raceOps!.openRootDir("C:\\");
+      expect(rootRes.kind).toBe("dir");
+      if (rootRes.kind !== "dir") throw new Error("expected dir");
+
+      expect(raceOps!.stepComponent(rootRes.handle, "cas-race-dir")).toEqual({
+        kind: "error",
+        code: "BRIDGE_TIMEOUT",
+      });
+      // Confirm we deterministically hit the exact race where state became 1 before CAS.
+      expect(observedPostTimeoutPublishedState).toBe(1);
+
+      // Bridge stays alive (`retireOnTimeout: false`) and subsequent calls still work.
+      expect(raceOps!.stepComponent(rootRes.handle, "after-race.txt")).toEqual({
+        kind: "file",
+        canonicalName: "after-race.txt",
+      });
+
+      raceOps!.closeHandle(rootRes.handle);
+    } finally {
+      raceOps!.shutdown();
+    }
+
+    // Confirm handle 77 was explicitly closed via `close_orphan` rather than leaked!
+    let closedHandles: number[] = [];
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      if (existsSyncSafe(tracePath)) {
+        closedHandles = readFileSync(tracePath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => (JSON.parse(l) as { closed?: number }).closed)
+          .filter((h): h is number => typeof h === "number");
+        if (closedHandles.includes(77)) break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(closedHandles).toContain(77);
+    expect(closedHandles).toContain(1);
+  });
+
+  test("68. shutdown() removes the process exit listener registered by createSyncWorkerWin32HandleOps without leaking closures", () => {
+    const dir = createFixtureDir();
+    const baselineCount = process.listenerCount("exit");
+
+    for (let i = 0; i < 5; i += 1) {
+      const ops = createSyncWorkerWin32HandleOps({
+        executablePath: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        cwd: dir,
+      });
+      expect(ops).toBeDefined();
+      expect(process.listenerCount("exit")).toBe(baselineCount + 1);
+      ops!.shutdown();
+      expect(process.listenerCount("exit")).toBe(baselineCount);
+      // Repeated shutdown is idempotent.
+      ops!.shutdown();
+      expect(process.listenerCount("exit")).toBe(baselineCount);
+    }
+
+    // Reusing an ops instance after shutdown re-attaches once and detaches cleanly on the next shutdown.
+    const reusable = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [],
+      cwd: dir,
+      workerFactoryForTesting: () => ({
+        postMessage(rawMsg: unknown) {
+          const msg = rawMsg as { type?: string; reqId?: number; ctrlBuf?: SharedArrayBuffer; dataBuf?: SharedArrayBuffer };
+          if (msg.type === "request" && msg.ctrlBuf && msg.dataBuf && typeof msg.reqId === "number") {
+            const ctrl = new Int32Array(msg.ctrlBuf);
+            const data = new Uint8Array(msg.dataBuf);
+            const encoded = Buffer.from(
+              JSON.stringify({ id: msg.reqId, ok: true, kind: "dir", handle: 1, finalPath: "\\\\?\\C:\\" }),
+              "utf8",
+            );
+            data.set(encoded, 0);
+            Atomics.store(ctrl, 1, encoded.byteLength);
+            Atomics.store(ctrl, 0, 1);
+            Atomics.notify(ctrl, 0, 1);
+          }
+        },
+        unref() {},
+        terminate: async () => 0,
+      }),
+    });
+    expect(reusable).toBeDefined();
+    expect(process.listenerCount("exit")).toBe(baselineCount + 1);
+    reusable!.shutdown();
+    expect(process.listenerCount("exit")).toBe(baselineCount);
+    const rootRes = reusable!.openRootDir("C:\\");
+    expect(rootRes.kind).toBe("dir");
+    expect(process.listenerCount("exit")).toBe(baselineCount + 1);
+    if (rootRes.kind === "dir") {
+      reusable!.closeHandle(rootRes.handle);
+    }
+    reusable!.shutdown();
+    expect(process.listenerCount("exit")).toBe(baselineCount);
   });
 });
 
