@@ -3304,28 +3304,77 @@ ${SHARED_VIEWER_JS}
       const bar = document.getElementById("g-gap-notice");
       const textEl = document.getElementById("g-gap-notice-text");
       if (!bar || !textEl) return;
-      if (!feedGapNotice) {
+      const clearGapBar = () => {
         textEl.textContent = "";
         bar.classList.add("hidden");
         if (typeof bar.removeAttribute === "function") {
           bar.removeAttribute("data-gap-from");
           bar.removeAttribute("data-gap-to");
           bar.removeAttribute("data-gap-count");
+          bar.removeAttribute("data-gap-min");
+          bar.removeAttribute("data-gap-max");
+          bar.removeAttribute("data-gap-certainty");
         }
+      };
+      if (!feedGapNotice) {
+        clearGapBar();
+        return;
+      }
+      const minLost =
+        typeof feedGapNotice.minLost === "number" && Number.isFinite(feedGapNotice.minLost)
+          ? Math.max(0, Math.floor(feedGapNotice.minLost))
+          : (typeof feedGapNotice.missingCount === "number" && Number.isFinite(feedGapNotice.missingCount)
+              ? Math.max(0, Math.floor(feedGapNotice.missingCount))
+              : 0);
+      const maxLost =
+        typeof feedGapNotice.maxLost === "number" && Number.isFinite(feedGapNotice.maxLost)
+          ? Math.max(minLost, Math.floor(feedGapNotice.maxLost))
+          : minLost;
+      if (maxLost <= 0) {
+        clearGapBar();
         return;
       }
       const rangeLabel = feedGapNotice.fromSeq === feedGapNotice.toSeq
         ? ("seq " + feedGapNotice.fromSeq)
         : ("seq " + feedGapNotice.fromSeq + "〜" + feedGapNotice.toSeq);
-      textEl.textContent =
-        "高負荷により一部のイベントが欠落しました（" +
-        rangeLabel +
-        " / " +
-        feedGapNotice.missingCount +
-        "件・サーバー保持上限超過）";
+      if (minLost === maxLost) {
+        textEl.textContent =
+          "高負荷により一部のイベントが欠落しました（" +
+          rangeLabel +
+          " / " +
+          minLost +
+          "件・サーバー保持上限超過）";
+        bar.setAttribute("data-gap-count", String(minLost));
+        bar.setAttribute("data-gap-certainty", "exact");
+      } else if (minLost > 0) {
+        textEl.textContent =
+          "高負荷により一部のイベントが欠落しました（" +
+          rangeLabel +
+          " / 少なくとも" +
+          minLost +
+          "件・最大" +
+          maxLost +
+          "件・サーバー保持上限超過）";
+        if (typeof bar.removeAttribute === "function") {
+          bar.removeAttribute("data-gap-count");
+        }
+        bar.setAttribute("data-gap-certainty", "bounded");
+      } else {
+        textEl.textContent =
+          "高負荷により一部のイベントが欠落した可能性があります（" +
+          rangeLabel +
+          " / 最大" +
+          maxLost +
+          "件欠落の可能性・サーバー保持上限超過）";
+        if (typeof bar.removeAttribute === "function") {
+          bar.removeAttribute("data-gap-count");
+        }
+        bar.setAttribute("data-gap-certainty", "possible");
+      }
       bar.setAttribute("data-gap-from", String(feedGapNotice.fromSeq));
       bar.setAttribute("data-gap-to", String(feedGapNotice.toSeq));
-      bar.setAttribute("data-gap-count", String(feedGapNotice.missingCount));
+      bar.setAttribute("data-gap-min", String(minLost));
+      bar.setAttribute("data-gap-max", String(maxLost));
       bar.classList.remove("hidden");
     }
 
@@ -5496,75 +5545,175 @@ ${SHARED_VIEWER_JS}
               let catchUpPasses = 0;
               const maxCatchUpPasses = 20;
               let resyncGap = null;
-              const gapIntervals = [];
+              const gapIntervalsByKind = new Map();
+              const gapUnionSlots = [];
               let catchUpFailed = false;
               const rebuildResyncGap = () => {
-                if (gapIntervals.length === 0) {
+                if (gapUnionSlots.length === 0) {
                   resyncGap = null;
                   return;
                 }
-                let totalMissing = 0;
-                for (let i = 0; i < gapIntervals.length; i += 1) {
-                  totalMissing += gapIntervals[i].count;
+                const allIntervals = [];
+                for (const list of gapIntervalsByKind.values()) {
+                  for (let i = 0; i < list.length; i += 1) {
+                    allIntervals.push(list[i]);
+                  }
+                }
+                if (allIntervals.length === 0) {
+                  resyncGap = null;
+                  return;
+                }
+                allIntervals.sort((a, b) => (a.lo - b.lo) || (a.hi - b.hi));
+                let totalMin = 0;
+                let totalMax = 0;
+                let clusterLo = allIntervals[0].lo;
+                let clusterHi = allIntervals[0].hi;
+                let clusterMin = allIntervals[0].minCount;
+                let clusterMax = allIntervals[0].maxCount;
+                const flushCluster = () => {
+                  const clusterSlots = countObservedSeqsInRange(gapUnionSlots, clusterLo, clusterHi);
+                  const cappedMax = Math.min(clusterSlots, clusterMax);
+                  const cappedMin = Math.min(cappedMax, clusterMin);
+                  totalMin += cappedMin;
+                  totalMax += cappedMax;
+                };
+                for (let i = 1; i < allIntervals.length; i += 1) {
+                  const cur = allIntervals[i];
+                  if (cur.lo <= clusterHi) {
+                    if (cur.hi > clusterHi) clusterHi = cur.hi;
+                    clusterMin += cur.minCount;
+                    clusterMax += cur.maxCount;
+                  } else {
+                    flushCluster();
+                    clusterLo = cur.lo;
+                    clusterHi = cur.hi;
+                    clusterMin = cur.minCount;
+                    clusterMax = cur.maxCount;
+                  }
+                }
+                flushCluster();
+                if (totalMax <= 0) {
+                  resyncGap = null;
+                  return;
                 }
                 resyncGap = {
-                  fromSeq: gapIntervals[0].lo,
-                  toSeq: gapIntervals[gapIntervals.length - 1].hi,
-                  missingCount: totalMissing,
+                  fromSeq: gapUnionSlots[0][0],
+                  toSeq: gapUnionSlots[gapUnionSlots.length - 1][1],
+                  missingCount: totalMin === totalMax ? totalMin : null,
+                  minLost: totalMin,
+                  maxLost: totalMax,
                   reason: "resync_overflow_gap",
                 };
               };
-              const recordGapRange = (gapFrom, gapTo, explicitCount, isExact) => {
+              const recordGapRange = (gapFrom, gapTo, minCountArg, maxCountArg, isExact, kindKey, uncoveredSegs) => {
                 const lo = Math.min(gapFrom, gapTo);
                 const hi = Math.max(gapFrom, gapTo);
                 const span = Math.max(1, hi - lo + 1);
-                const exact =
+                const exactInput =
                   isExact !== undefined
                     ? Boolean(isExact)
-                    : (explicitCount === undefined || explicitCount === null);
-                const count = exact
-                  ? span
-                  : Math.max(1, Math.min(span, Math.floor(explicitCount)));
-                gapIntervals.push({ lo, hi, count, exact: exact || count === span });
-                gapIntervals.sort((a, b) => (a.lo - b.lo) || (a.hi - b.hi));
-                const mergedIntervals = [gapIntervals[0]];
-                for (let i = 1; i < gapIntervals.length; i += 1) {
-                  const cur = gapIntervals[i];
+                    : ((minCountArg === undefined || minCountArg === null) &&
+                       (maxCountArg === undefined || maxCountArg === null));
+                let minCount;
+                let maxCount;
+                let exact;
+                if (exactInput) {
+                  minCount = span;
+                  maxCount = span;
+                  exact = true;
+                } else {
+                  const rawMax =
+                    maxCountArg !== undefined && maxCountArg !== null
+                      ? maxCountArg
+                      : minCountArg;
+                  maxCount = Math.max(0, Math.min(span, Math.floor(rawMax || 0)));
+                  if (maxCount <= 0) return;
+                  const rawMin =
+                    minCountArg !== undefined && minCountArg !== null
+                      ? minCountArg
+                      : 0;
+                  minCount = Math.max(0, Math.min(maxCount, Math.floor(rawMin || 0)));
+                  exact = minCount === span && maxCount === span;
+                }
+                if (Array.isArray(uncoveredSegs) && uncoveredSegs.length > 0) {
+                  for (let k = 0; k < uncoveredSegs.length; k += 1) {
+                    addObservedSeqRange(gapUnionSlots, uncoveredSegs[k][0], uncoveredSegs[k][1]);
+                  }
+                } else {
+                  addObservedSeqRange(gapUnionSlots, lo, hi);
+                }
+                const bucketKind = kindKey || "__default__";
+                let intervals = gapIntervalsByKind.get(bucketKind);
+                if (!intervals) {
+                  intervals = [];
+                  gapIntervalsByKind.set(bucketKind, intervals);
+                }
+                intervals.push({ lo, hi, minCount, maxCount, exact });
+                intervals.sort((a, b) => (a.lo - b.lo) || (a.hi - b.hi));
+                const mergedIntervals = [intervals[0]];
+                for (let i = 1; i < intervals.length; i += 1) {
+                  const cur = intervals[i];
                   const prev = mergedIntervals[mergedIntervals.length - 1];
-                  if (cur.lo <= prev.hi + 1) {
+                  if (cur.lo <= prev.hi || (cur.lo === prev.hi + 1 && prev.exact && cur.exact)) {
                     const nextHi = Math.max(prev.hi, cur.hi);
                     const nextSpan = nextHi - prev.lo + 1;
-                    let nextCount;
+                    let nextMin;
+                    let nextMax;
                     let nextExact;
                     if (prev.exact && cur.exact) {
-                      nextCount = nextSpan;
+                      nextMin = nextSpan;
+                      nextMax = nextSpan;
                       nextExact = true;
+                    } else if (prev.exact || cur.exact) {
+                      const ex = prev.exact ? prev : cur;
+                      const un = prev.exact ? cur : prev;
+                      const exSpan = ex.hi - ex.lo + 1;
+                      const unSpan = un.hi - un.lo + 1;
+                      const overlap = Math.max(0, Math.min(ex.hi, un.hi) - Math.max(ex.lo, un.lo) + 1);
+                      const unOutsideEx = Math.max(0, unSpan - overlap);
+                      nextMin = exSpan + Math.max(0, un.minCount - overlap);
+                      nextMax = Math.min(nextSpan, exSpan + Math.min(un.maxCount, unOutsideEx));
+                      nextMin = Math.min(nextMax, nextMin);
+                      nextExact = nextMin === nextSpan && nextMax === nextSpan;
                     } else {
-                      nextCount = Math.min(nextSpan, prev.count + cur.count);
-                      nextExact = nextCount === nextSpan;
+                      const overlap = Math.max(0, Math.min(prev.hi, cur.hi) - cur.lo + 1);
+                      nextMin = Math.max(prev.minCount, cur.minCount, prev.minCount + cur.minCount - overlap);
+                      nextMax = Math.min(nextSpan, prev.maxCount + cur.maxCount);
+                      nextMin = Math.min(nextMax, nextMin);
+                      nextExact = nextMin === nextSpan && nextMax === nextSpan;
                     }
                     prev.hi = nextHi;
-                    prev.count = nextCount;
+                    prev.minCount = nextMin;
+                    prev.maxCount = nextMax;
                     prev.exact = nextExact;
                   } else {
                     mergedIntervals.push(cur);
                   }
                 }
-                gapIntervals.length = 0;
+                intervals.length = 0;
                 for (let i = 0; i < mergedIntervals.length; i += 1) {
-                  gapIntervals.push(mergedIntervals[i]);
+                  intervals.push(mergedIntervals[i]);
                 }
                 rebuildResyncGap();
               };
-              const recordBucketRangesInWindow = (
+              const recordBucketRangesInWindows = (
                 bucket,
-                windowMin,
-                windowMax,
+                windows,
                 snapshotCovered,
                 kindRanges,
                 snapshotMaxSeq,
               ) => {
-                if (!bucket || windowMax < windowMin) return;
+                if (!bucket || !Array.isArray(windows) || windows.length === 0) return;
+                const firstWindowMin = windows[0][0];
+                const lastWindowMax = windows[windows.length - 1][1];
+                if (lastWindowMax < firstWindowMin) return;
+                const seqInWindows = (seq) => {
+                  for (let w = 0; w < windows.length; w += 1) {
+                    if (seq >= windows[w][0] && seq <= windows[w][1]) return true;
+                  }
+                  return false;
+                };
+                const bucketKind = bucket.kind || "__bucket__";
                 const ranges =
                   Array.isArray(bucket.ranges) && bucket.ranges.length > 0
                     ? bucket.ranges
@@ -5576,50 +5725,58 @@ ${SHARED_VIEWER_JS}
                       }];
                 for (let j = 0; j < ranges.length; j += 1) {
                   const r = ranges[j];
-                  if (r.hi < windowMin) continue;
-                  if (r.lo > windowMax) break;
+                  if (r.hi < firstWindowMin) continue;
+                  if (r.lo > lastWindowMax) break;
                   if (r.exact) {
-                    const clippedLo = Math.max(r.lo, windowMin);
-                    const clippedHi = Math.min(r.hi, windowMax);
-                    if (clippedHi < clippedLo) continue;
-                    const uncovered = subtractSeqIntervals(clippedLo, clippedHi, snapshotCovered);
-                    for (let k = 0; k < uncovered.length; k += 1) {
-                      recordGapRange(uncovered[k][0], uncovered[k][1], undefined, true);
+                    for (let w = 0; w < windows.length; w += 1) {
+                      const clippedLo = Math.max(r.lo, windows[w][0]);
+                      const clippedHi = Math.min(r.hi, windows[w][1]);
+                      if (clippedHi < clippedLo) continue;
+                      const uncovered = subtractSeqIntervals(clippedLo, clippedHi, snapshotCovered);
+                      for (let k = 0; k < uncovered.length; k += 1) {
+                        recordGapRange(uncovered[k][0], uncovered[k][1], undefined, undefined, true, bucketKind);
+                      }
                     }
                     continue;
                   }
                   // Compacted range r has r.hi > r.lo and guaranteed bucket events at r.lo and r.hi.
                   // Evaluate endpoints exactly first so retained or out-of-window endpoints are never overcounted.
-                  const loInWindow = r.lo >= windowMin && r.lo <= windowMax;
-                  const hiInWindow = r.hi > r.lo && r.hi >= windowMin && r.hi <= windowMax;
+                  const loInWindow = seqInWindows(r.lo);
+                  const hiInWindow = r.hi > r.lo && seqInWindows(r.hi);
                   const loUncovered = loInWindow && !observedSeqRangesContain(snapshotCovered, r.lo);
                   const hiUncovered = hiInWindow && !observedSeqRangesContain(snapshotCovered, r.hi);
                   if (loUncovered) {
-                    recordGapRange(r.lo, r.lo, 1, true);
+                    recordGapRange(r.lo, r.lo, 1, 1, true, bucketKind);
                   }
                   if (hiUncovered) {
-                    recordGapRange(r.hi, r.hi, 1, true);
+                    recordGapRange(r.hi, r.hi, 1, 1, true, bucketKind);
                   }
                   const endpointCount = r.hi > r.lo ? 2 : 1;
                   const interiorCount = Math.max(0, r.count - endpointCount);
                   const intLo = r.lo + 1;
                   const intHi = r.hi - 1;
                   if (interiorCount <= 0 || intHi < intLo) continue;
-                  const clippedIntLo = Math.max(intLo, windowMin);
-                  const clippedIntHi = Math.min(intHi, windowMax);
-                  if (clippedIntHi < clippedIntLo) continue;
-                  const intUncovered = subtractSeqIntervals(clippedIntLo, clippedIntHi, snapshotCovered);
+                  const intUncovered = [];
+                  for (let w = 0; w < windows.length; w += 1) {
+                    const clippedIntLo = Math.max(intLo, windows[w][0]);
+                    const clippedIntHi = Math.min(intHi, windows[w][1]);
+                    if (clippedIntHi < clippedIntLo) continue;
+                    const segs = subtractSeqIntervals(clippedIntLo, clippedIntHi, snapshotCovered);
+                    for (let k = 0; k < segs.length; k += 1) {
+                      intUncovered.push(segs[k]);
+                    }
+                  }
                   if (intUncovered.length === 0) continue;
                   const interiorSpan = intHi - intLo + 1;
                   let effectiveInteriorCount = interiorCount;
                   let effectiveInteriorSpan = interiorSpan;
-                  if (r.hi > windowMax && Array.isArray(kindRanges)) {
-                    const afterLo = Math.max(intLo, windowMax + 1);
+                  if (r.hi > lastWindowMax && Array.isArray(kindRanges)) {
+                    const afterLo = Math.max(intLo, lastWindowMax + 1);
                     if (afterLo <= intHi) {
                       const retainedAfterWindow = countObservedSeqsInRange(kindRanges, afterLo, intHi);
                       effectiveInteriorCount = Math.max(0, interiorCount - retainedAfterWindow);
                       if (typeof snapshotMaxSeq === "number" && snapshotMaxSeq >= intHi) {
-                        effectiveInteriorSpan = Math.max(0, Math.min(intHi, windowMax) - intLo + 1);
+                        effectiveInteriorSpan = Math.max(0, Math.min(intHi, lastWindowMax) - intLo + 1);
                       } else if (retainedAfterWindow > 0) {
                         effectiveInteriorSpan = Math.max(1, interiorSpan - retainedAfterWindow);
                       }
@@ -5631,42 +5788,24 @@ ${SHARED_VIEWER_JS}
                     intUncoveredSpan += intUncovered[k][1] - intUncovered[k][0] + 1;
                   }
                   const excludedInteriorSpan = Math.max(0, effectiveInteriorSpan - intUncoveredSpan);
-                  const minPossible = Math.max(0, effectiveInteriorCount - excludedInteriorSpan);
                   const maxPossible = Math.min(effectiveInteriorCount, intUncoveredSpan);
-                  const estimatedInterior =
-                    intUncoveredSpan >= effectiveInteriorSpan
-                      ? Math.min(effectiveInteriorCount, intUncoveredSpan)
-                      : Math.max(
-                          minPossible,
-                          Math.min(
-                            maxPossible,
-                            Math.round((effectiveInteriorCount * intUncoveredSpan) / effectiveInteriorSpan),
-                          ),
-                        );
-                  if (estimatedInterior <= 0) continue;
-                  let remaining = estimatedInterior;
-                  let remainingSpan = intUncoveredSpan;
-                  for (let k = 0; k < intUncovered.length && remaining > 0; k += 1) {
-                    const segLo = intUncovered[k][0];
-                    const segHi = intUncovered[k][1];
-                    const segSpan = segHi - segLo + 1;
-                    remainingSpan -= segSpan;
-                    let segCount;
-                    if (k === intUncovered.length - 1) {
-                      segCount = Math.min(segSpan, remaining);
-                    } else {
-                      const segMin = Math.max(0, remaining - remainingSpan);
-                      const segMax = Math.min(segSpan, remaining);
-                      segCount = Math.max(
-                        segMin,
-                        Math.min(segMax, Math.round((estimatedInterior * segSpan) / intUncoveredSpan)),
-                      );
-                    }
-                    if (segCount > 0) {
-                      recordGapRange(segLo, segHi, segCount, segCount === segSpan);
-                      remaining -= segCount;
-                    }
-                  }
+                  if (maxPossible <= 0) continue;
+                  const minPossible = Math.min(
+                    maxPossible,
+                    Math.max(0, effectiveInteriorCount - excludedInteriorSpan),
+                  );
+                  const gapIntLo = intUncovered[0][0];
+                  const gapIntHi = intUncovered[intUncovered.length - 1][1];
+                  const gapIntSpan = gapIntHi - gapIntLo + 1;
+                  recordGapRange(
+                    gapIntLo,
+                    gapIntHi,
+                    minPossible,
+                    maxPossible,
+                    minPossible === gapIntSpan && maxPossible === gapIntSpan,
+                    bucketKind,
+                    intUncovered,
+                  );
                 }
               };
 
@@ -5734,36 +5873,6 @@ ${SHARED_VIEWER_JS}
                       expectedOverflowMaxSeq = b.maxSeq;
                     }
                   }
-                  if (initialFirstReturnedSeq !== null && allowedOverflowBuckets.length > 0) {
-                    const preSnapshotCovered = collectSnapshotSeqIntervals(backlogResult.snapshot);
-                    const preSnapshotKindMap =
-                      backlogResult.snapshot && backlogResult.snapshot.observedSeqsByKind instanceof Map
-                        ? backlogResult.snapshot.observedSeqsByKind
-                        : null;
-                    const preSnapshotCursor =
-                      typeof backlogResult.snapshot.cursor === "number" ? backlogResult.snapshot.cursor : null;
-                    for (let i = 0; i < allowedOverflowBuckets.length; i += 1) {
-                      const b = allowedOverflowBuckets[i];
-                      if (b.minSeq < initialFirstReturnedSeq) {
-                        const preGapTo = Math.min(b.maxSeq, initialFirstReturnedSeq - 1);
-                        if (preGapTo >= b.minSeq) {
-                          const kindRanges =
-                            b.kind && allowedBucketCountByKind.get(b.kind) === 1 && preSnapshotKindMap
-                              ? preSnapshotKindMap.get(b.kind) || []
-                              : null;
-                          recordBucketRangesInWindow(
-                            b,
-                            b.minSeq,
-                            preGapTo,
-                            preSnapshotCovered,
-                            kindRanges,
-                            preSnapshotCursor,
-                          );
-                        }
-                      }
-                    }
-                  }
-
                   const catchUp = await fetchAuthorizedBacklog(activeEpoch, {
                     authoritative: true,
                     rebuildSnapshot: true,
@@ -5798,6 +5907,8 @@ ${SHARED_VIEWER_JS}
                     catchUpFailed = true;
                     break;
                   }
+                  let catchUpWindow = null;
+                  let unseenTailRange = null;
                   if (expectedOverflowMinSeq !== null) {
                     const headMissed =
                       (catchUp.firstReturnedSeq === null || catchUp.firstReturnedSeq > expectedOverflowMinSeq) &&
@@ -5807,34 +5918,9 @@ ${SHARED_VIEWER_JS}
                         catchUp.firstReturnedSeq !== null
                           ? Math.max(expectedOverflowMinSeq, catchUp.firstReturnedSeq - 1)
                           : Math.max(expectedOverflowMinSeq, expectedOverflowMaxSeq);
-                      const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot);
-                      const catchUpKindMap =
-                        catchUp.snapshot && catchUp.snapshot.observedSeqsByKind instanceof Map
-                          ? catchUp.snapshot.observedSeqsByKind
-                          : null;
-                      const catchUpCursor =
-                        typeof catchUp.snapshot.cursor === "number" ? catchUp.snapshot.cursor : null;
-                      for (let i = 0; i < allowedOverflowBuckets.length; i += 1) {
-                        const b = allowedOverflowBuckets[i];
-                        const kindRanges =
-                          b.kind && allowedBucketCountByKind.get(b.kind) === 1 && catchUpKindMap
-                            ? catchUpKindMap.get(b.kind) || []
-                            : null;
-                        recordBucketRangesInWindow(
-                          b,
-                          expectedOverflowMinSeq,
-                          gapTo,
-                          catchUpCovered,
-                          kindRanges,
-                          catchUpCursor,
-                        );
-                      }
+                      catchUpWindow = [expectedOverflowMinSeq, gapTo];
                       if (allOverflowMaxSeq !== null && gapTo > allOverflowMaxSeq) {
-                        const unseenFrom = Math.max(expectedOverflowMinSeq, allOverflowMaxSeq + 1);
-                        const unseenSegs = subtractSeqIntervals(unseenFrom, gapTo, catchUpCovered);
-                        for (let k = 0; k < unseenSegs.length; k += 1) {
-                          recordGapRange(unseenSegs[k][0], unseenSegs[k][1], undefined, true);
-                        }
+                        unseenTailRange = [Math.max(expectedOverflowMinSeq, allOverflowMaxSeq + 1), gapTo];
                       }
                     } else if (
                       expectedOverflowMaxSeq !== null &&
@@ -5842,31 +5928,57 @@ ${SHARED_VIEWER_JS}
                       !snapshotHasSeq(catchUp.snapshot, expectedOverflowMaxSeq)
                     ) {
                       const gapFrom = Math.max(expectedOverflowMinSeq, catchUp.snapshot.cursor + 1);
-                      const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot);
-                      const catchUpKindMap =
-                        catchUp.snapshot && catchUp.snapshot.observedSeqsByKind instanceof Map
-                          ? catchUp.snapshot.observedSeqsByKind
-                          : null;
-                      const catchUpCursor =
-                        typeof catchUp.snapshot.cursor === "number" ? catchUp.snapshot.cursor : null;
-                      for (let i = 0; i < allowedOverflowBuckets.length; i += 1) {
-                        const b = allowedOverflowBuckets[i];
-                        const kindRanges =
-                          b.kind && allowedBucketCountByKind.get(b.kind) === 1 && catchUpKindMap
-                            ? catchUpKindMap.get(b.kind) || []
-                            : null;
-                        recordBucketRangesInWindow(
-                          b,
-                          gapFrom,
-                          expectedOverflowMaxSeq,
-                          catchUpCovered,
-                          kindRanges,
-                          catchUpCursor,
-                        );
-                      }
+                      catchUpWindow = [gapFrom, expectedOverflowMaxSeq];
                     }
                   } else if (overflowUnknownSeqCount > 0 && catchUp.firstReturnedSeq === null) {
-                    recordGapRange(merged.contiguousCursor + 1, merged.contiguousCursor + overflowUnknownSeqCount);
+                    recordGapRange(
+                      merged.contiguousCursor + 1,
+                      merged.contiguousCursor + overflowUnknownSeqCount,
+                      undefined,
+                      undefined,
+                      true,
+                      "__unknown__",
+                    );
+                  }
+                  if (allowedOverflowBuckets.length > 0 && (initialFirstReturnedSeq !== null || catchUpWindow !== null)) {
+                    const catchUpCovered = collectSnapshotSeqIntervals(catchUp.snapshot);
+                    const catchUpKindMap =
+                      catchUp.snapshot && catchUp.snapshot.observedSeqsByKind instanceof Map
+                        ? catchUp.snapshot.observedSeqsByKind
+                        : null;
+                    const catchUpCursor =
+                      typeof catchUp.snapshot.cursor === "number" ? catchUp.snapshot.cursor : null;
+                    for (let i = 0; i < allowedOverflowBuckets.length; i += 1) {
+                      const b = allowedOverflowBuckets[i];
+                      const bucketWindows = [];
+                      if (initialFirstReturnedSeq !== null && b.minSeq < initialFirstReturnedSeq) {
+                        const preGapTo = Math.min(b.maxSeq, initialFirstReturnedSeq - 1);
+                        if (preGapTo >= b.minSeq) {
+                          bucketWindows.push([b.minSeq, preGapTo]);
+                        }
+                      }
+                      if (catchUpWindow !== null) {
+                        bucketWindows.push(catchUpWindow);
+                      }
+                      if (bucketWindows.length === 0) continue;
+                      const kindRanges =
+                        b.kind && allowedBucketCountByKind.get(b.kind) === 1 && catchUpKindMap
+                          ? catchUpKindMap.get(b.kind) || []
+                          : null;
+                      recordBucketRangesInWindows(
+                        b,
+                        bucketWindows,
+                        catchUpCovered,
+                        kindRanges,
+                        catchUpCursor,
+                      );
+                    }
+                    if (unseenTailRange !== null) {
+                      const unseenSegs = subtractSeqIntervals(unseenTailRange[0], unseenTailRange[1], catchUpCovered);
+                      for (let k = 0; k < unseenSegs.length; k += 1) {
+                        recordGapRange(unseenSegs[k][0], unseenSegs[k][1], undefined, undefined, true, "__unseen__");
+                      }
+                    }
                   }
                   backlogResult.snapshot = catchUp.snapshot;
                   if (!catchUp.allPagesVerifiedFullDisclosure) {

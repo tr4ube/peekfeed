@@ -640,7 +640,14 @@ function createGuestHarness(opts: GuestHarnessOptions) {
       disclosureResyncPending: boolean;
       activeResyncLiveBuffer: Array<Record<string, unknown>>;
       activeResyncLiveBufferOverflow: boolean;
-      feedGapNotice: { fromSeq: number; toSeq: number; missingCount: number; reason: string } | null;
+      feedGapNotice: {
+        fromSeq: number;
+        toSeq: number;
+        missingCount: number | null;
+        minLost: number;
+        maxLost: number;
+        reason: string;
+      } | null;
       syncEpoch: number;
       guestId: string | null;
       guestToken: string | null;
@@ -4530,6 +4537,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1003,
         toSeq: 1003,
         missingCount: 1,
+        minLost: 1,
+        maxLost: 1,
         reason: "resync_overflow_gap",
       });
       const gapBar = h.getEl("g-gap-notice");
@@ -4551,6 +4560,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1003,
         toSeq: 1052,
         missingCount: 50,
+        minLost: 50,
+        maxLost: 50,
         reason: "resync_overflow_gap",
       });
       const gapBar = h.getEl("g-gap-notice");
@@ -5021,6 +5032,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1101,
         toSeq: 1200,
         missingCount: 100,
+        minLost: 100,
+        maxLost: 100,
         reason: "resync_overflow_gap",
       });
       expect(h.getEl("g-gap-notice").classList.contains("hidden")).toBe(false);
@@ -5447,6 +5460,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1002,
         toSeq: 1004,
         missingCount: 3,
+        minLost: 3,
+        maxLost: 3,
         reason: "resync_overflow_gap",
       });
       const gapBar = h.getEl("g-gap-notice");
@@ -5474,6 +5489,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1002,
         toSeq: 1004,
         missingCount: 2,
+        minLost: 2,
+        maxLost: 2,
         reason: "resync_overflow_gap",
       });
       expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("2");
@@ -5496,6 +5513,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1002,
         toSeq: 2201,
         missingCount: 1200,
+        minLost: 1200,
+        maxLost: 1200,
         reason: "resync_overflow_gap",
       });
       expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("1200");
@@ -5896,6 +5915,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1003,
         toSeq: 1003,
         missingCount: 1,
+        minLost: 1,
+        maxLost: 1,
         reason: "resync_overflow_gap",
       });
       const gapBar = h.getEl("g-gap-notice");
@@ -6035,6 +6056,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1101,
         toSeq: 1200,
         missingCount: 100,
+        minLost: 100,
+        maxLost: 100,
         reason: "resync_overflow_gap",
       });
       const gapBar = h.getEl("g-gap-notice");
@@ -6170,6 +6193,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1002,
         toSeq: 1002,
         missingCount: 1,
+        minLost: 1,
+        maxLost: 1,
         reason: "resync_overflow_gap",
       });
       expect(h.getEl("g-gap-notice").classList.contains("hidden")).toBe(false);
@@ -6332,6 +6357,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1002,
         toSeq: 1002,
         missingCount: 1,
+        minLost: 1,
+        maxLost: 1,
         reason: "resync_overflow_gap",
       });
       const gapBar = h.getEl("g-gap-notice");
@@ -6355,6 +6382,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1002,
         toSeq: 1002,
         missingCount: 1,
+        minLost: 1,
+        maxLost: 1,
         reason: "resync_overflow_gap",
       });
       expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("1");
@@ -6376,6 +6405,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1002,
         toSeq: 2024,
         missingCount: 512,
+        minLost: 512,
+        maxLost: 512,
         reason: "resync_overflow_gap",
       });
       expect(h.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("512");
@@ -6395,6 +6426,8 @@ describe("Web UI Hardening regressions", () => {
         fromSeq: 1002,
         toSeq: 1002,
         missingCount: 1,
+        minLost: 1,
+        maxLost: 1,
         reason: "resync_overflow_gap",
       });
       expect(h1.getEl("g-gap-notice").getAttribute("data-gap-count")).toBe("1");
@@ -13240,6 +13273,388 @@ describe("Web UI Hardening regressions", () => {
       expect(state.pinnedSessionKey).toBe("pin_2_fresh");
       expect(state.explicitlySelectedKey).toBe("pin_2_fresh");
       expect(state.nonceStatusText).not.toBe("対象セッションを特定しました。");
+    }
+  });
+
+  test("Astra R22-3: compacted overflow gaps report exact [minLost, maxLost] pigeonhole bounds instead of proportional estimates", async () => {
+    const runCompactedBoundsCase = async (opts: {
+      bufferedSeqs: number[];
+      overflowSeqs: number[];
+      minRetainedSeq: number;
+      initialBacklogMaxSeq?: number;
+    }) => {
+      let holdFirstBacklogPage = false;
+      let backlogHeld = false;
+      let releaseFirstBacklogPage!: () => void;
+      const backlogPageHold = new Promise<void>((r) => {
+        releaseFirstBacklogPage = r;
+      });
+      let currentRev = 1;
+      let initialPhaseDone = false;
+
+      const allActivitySet = new Set<number>([...opts.bufferedSeqs, ...opts.overflowSeqs]);
+      let serverMaxSeq = 1;
+      for (const s of allActivitySet) {
+        if (s > serverMaxSeq) serverMaxSeq = s;
+      }
+      const initialCapSeq = opts.initialBacklogMaxSeq ?? serverMaxSeq;
+      const allowedViews = ["activity_only"];
+
+      const makeAct = (seq: number) => ({
+        id: `ev_bounds_${seq}`,
+        seq,
+        kind: "activity",
+        ts: 200_000 + seq,
+        payload: { toolName: "bash", summary: `Activity ${seq}`, suppressedFields: [] },
+        redactions: { count: 0, categories: [] },
+      });
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: { level: "activity_only", includeRawStdout: false },
+                disclosureRevision: currentRev,
+                allowedGuestViews: allowedViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const afterMatch = /afterSeq=(\d+)/.exec(url);
+            const limitMatch = /limit=(\d+)/.exec(url);
+            const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
+            const limit = limitMatch ? Number(limitMatch[1]) : 500;
+            if (currentRev === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: afterSeq < 1 ? [makeAct(1)] : [],
+                  nextCursor: 1,
+                  disclosureLevel: "activity_only",
+                  disclosure: { level: "activity_only", includeRawStdout: false },
+                  disclosureRevision: 1,
+                  allowedGuestViews: allowedViews,
+                }),
+              };
+            }
+            if (holdFirstBacklogPage && !backlogHeld && afterSeq === 0) {
+              backlogHeld = true;
+              await backlogPageHold;
+            }
+            const pageUpper = !initialPhaseDone ? initialCapSeq : serverMaxSeq;
+            const start = Math.max(afterSeq + 1, opts.minRetainedSeq);
+            const events = [];
+            let scanEnd = afterSeq;
+            for (let s = start; s <= pageUpper && events.length < limit; s += 1) {
+              scanEnd = s;
+              if (!allActivitySet.has(s)) {
+                continue;
+              }
+              events.push(makeAct(s));
+            }
+            const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+            const hasMore = scanEnd < pageUpper && events.length === limit;
+            if (!initialPhaseDone && !hasMore) {
+              initialPhaseDone = true;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events,
+                nextCursor,
+                hasMore,
+                disclosureLevel: "activity_only",
+                disclosure: { level: "activity_only", includeRawStdout: false },
+                disclosureRevision: 2,
+                allowedGuestViews: allowedViews,
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r22_bounds", "tok_r22_bounds");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      currentRev = 2;
+      holdFirstBacklogPage = true;
+      emitSse("disclosure", {
+        level: "activity_only",
+        allowedGuestViews: allowedViews,
+        disclosureRevision: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(backlogHeld).toBe(true);
+
+      for (const seq of opts.bufferedSeqs) {
+        emitSse("stream_event", makeAct(seq));
+      }
+      for (const seq of opts.overflowSeqs) {
+        emitSse("stream_event", makeAct(seq));
+      }
+
+      releaseFirstBacklogPage();
+      for (let i = 0; i < 80 && h.api.getState().disclosureResyncPending; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      return h;
+    };
+
+    const makeTailRuns = (startSeq: number, count: number, step: number): number[] => {
+      const out: number[] = [];
+      for (let i = 0; i < count; i += 1) {
+        out.push(startSeq + i * step);
+      }
+      return out;
+    };
+
+    // (a1) Clustered lost events where proportional rounding would have rounded to 0 (Math.round(2 * 9 / 199) = 0)
+    // and completely hidden the gap banner despite 2 actual lost events (1004, 1006).
+    {
+      const bufferedSeqs: number[] = [];
+      for (let s = 2; s <= 809; s += 1) bufferedSeqs.push(s); // 808 events
+      bufferedSeqs.push(1002); // +1 = 809 (endpoint 1002 covered)
+      for (let s = 1012; s <= 1201; s += 1) bufferedSeqs.push(s); // +190 = 999 (190 interior slots covered)
+      bufferedSeqs.push(1202); // +1 = 1,000 (endpoint 1202 covered)
+      // Overflow compacts [1002, 1004, 1006, 1202] -> { lo: 1002, hi: 1202, count: 4 } (interiorCount = 2 in 1003..1201).
+      // Backlog starts at minRetainedSeq=1203 (so 1004, 1006 are permanently lost!).
+      // Uncovered interior is 1003..1011 (9 slots) out of 199 interior slots (190 covered).
+      const overflowSeqs = [1002, 1004, 1006, 1202, ...makeTailRuns(1502, 515, 300)];
+      const h = await runCompactedBoundsCase({
+        bufferedSeqs,
+        overflowSeqs,
+        minRetainedSeq: 1203,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1003,
+        toSeq: 1011,
+        missingCount: null,
+        minLost: 0,
+        maxLost: 2,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-from")).toBe("1003");
+      expect(gapBar.getAttribute("data-gap-to")).toBe("1011");
+      expect(gapBar.getAttribute("data-gap-count")).toBeNull();
+      expect(gapBar.getAttribute("data-gap-min")).toBe("0");
+      expect(gapBar.getAttribute("data-gap-max")).toBe("2");
+      expect(gapBar.getAttribute("data-gap-certainty")).toBe("possible");
+      const text = h.getEl("g-gap-notice-text").textContent;
+      expect(text).toContain("seq 1003〜1011");
+      expect(text).toContain("可能性があります");
+      expect(text).toContain("最大2件欠落の可能性");
+      expect(text).not.toContain("欠落しました");
+    }
+
+    // (a2) Same clustered lost events with uncovered endpoint 1002: proportional rounding would have rounded
+    // the interior to 0 and claimed an exact 1-event loss despite 3 events (1002, 1004, 1006) being lost.
+    // Exact bounds MUST report confirmed minLost=1 and possible maxLost=3.
+    {
+      const bufferedSeqs: number[] = [];
+      for (let s = 2; s <= 810; s += 1) bufferedSeqs.push(s); // 809 events (1002 NOT covered!)
+      for (let s = 1012; s <= 1201; s += 1) bufferedSeqs.push(s); // +190 = 999
+      bufferedSeqs.push(1202); // +1 = 1,000
+      const overflowSeqs = [1002, 1004, 1006, 1202, ...makeTailRuns(1502, 515, 300)];
+      const h = await runCompactedBoundsCase({
+        bufferedSeqs,
+        overflowSeqs,
+        minRetainedSeq: 1203,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1011,
+        missingCount: null,
+        minLost: 1,
+        maxLost: 3,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-count")).toBeNull();
+      expect(gapBar.getAttribute("data-gap-min")).toBe("1");
+      expect(gapBar.getAttribute("data-gap-max")).toBe("3");
+      expect(gapBar.getAttribute("data-gap-certainty")).toBe("bounded");
+      const text = h.getEl("g-gap-notice-text").textContent;
+      expect(text).toContain("seq 1002〜1011");
+      expect(text).toContain("欠落しました");
+      expect(text).toContain("少なくとも1件");
+      expect(text).toContain("最大3件");
+    }
+
+    // (b) Clustered covered events where actual loss is 0 (minLost=0, maxLost=10), yet proportional
+    // rounding (Math.round(10 * 19 / 99) = 2) would have falsely claimed a definite exact loss of 2!
+    {
+      const bufferedSeqs: number[] = [];
+      for (let s = 2; s <= 919; s += 1) bufferedSeqs.push(s); // 918 events
+      bufferedSeqs.push(1002); // +1 = 919 (endpoint 1002 covered)
+      for (let s = 1003; s <= 1082; s += 1) bufferedSeqs.push(s); // +80 = 999 (80 interior slots covered)
+      bufferedSeqs.push(1102); // +1 = 1,000 (endpoint 1102 covered)
+      // All 10 interior events are clustered at 1004, 1006, ..., 1022 (ALL already covered in bufferedSeqs -> 0 actual loss!).
+      // Compaction merges [1002, 1004..1022, 1102] -> { lo: 1002, hi: 1102, count: 12 } (interiorCount = 10 in 1003..1101).
+      // Uncovered interior is 1083..1101 (19 slots) out of 99 interior slots (80 covered).
+      const clusteredCovered = Array.from({ length: 10 }, (_, idx) => 1004 + idx * 2);
+      const overflowSeqs = [1002, ...clusteredCovered, 1102, ...makeTailRuns(1402, 515, 300)];
+      const h = await runCompactedBoundsCase({
+        bufferedSeqs,
+        overflowSeqs,
+        minRetainedSeq: 1103,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1083,
+        toSeq: 1101,
+        missingCount: null,
+        minLost: 0,
+        maxLost: 10,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-count")).toBeNull();
+      expect(gapBar.getAttribute("data-gap-min")).toBe("0");
+      expect(gapBar.getAttribute("data-gap-max")).toBe("10");
+      expect(gapBar.getAttribute("data-gap-certainty")).toBe("possible");
+      const text = h.getEl("g-gap-notice-text").textContent;
+      expect(text).toContain("seq 1083〜1101");
+      expect(text).toContain("可能性があります");
+      expect(text).toContain("最大10件欠落の可能性");
+      expect(text).not.toContain("欠落しました");
+    }
+
+    // (c1) Pigeonhole bounded confirmed+possible loss (0 < minLost < maxLost) with covered endpoints:
+    // Compacted range [1002, 1052] has count=40 (interiorCount=38 across 49 interior slots 1003..1051).
+    // Endpoints 1002, 1052 and 33 interior slots (1003..1035) are covered; 16 slots (1036..1051) are uncovered.
+    // Pigeonhole bounds: minLost = max(0, 38 - 33) = 5, maxLost = min(38, 16) = 16.
+    {
+      const bufferedSeqs: number[] = [];
+      for (let s = 2; s <= 966; s += 1) bufferedSeqs.push(s); // 965 events
+      bufferedSeqs.push(1002); // +1 = 966
+      for (let s = 1003; s <= 1035; s += 1) bufferedSeqs.push(s); // +33 = 999
+      bufferedSeqs.push(1052); // +1 = 1000
+      const interiorRun: number[] = [];
+      for (let s = 1004; s <= 1041; s += 1) interiorRun.push(s); // 38 events
+      const overflowSeqs = [1002, ...interiorRun, 1052, ...makeTailRuns(1352, 515, 300)];
+      const h = await runCompactedBoundsCase({
+        bufferedSeqs,
+        overflowSeqs,
+        minRetainedSeq: 1053,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1036,
+        toSeq: 1051,
+        missingCount: null,
+        minLost: 5,
+        maxLost: 16,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-from")).toBe("1036");
+      expect(gapBar.getAttribute("data-gap-to")).toBe("1051");
+      expect(gapBar.getAttribute("data-gap-count")).toBeNull();
+      expect(gapBar.getAttribute("data-gap-min")).toBe("5");
+      expect(gapBar.getAttribute("data-gap-max")).toBe("16");
+      expect(gapBar.getAttribute("data-gap-certainty")).toBe("bounded");
+      const text = h.getEl("g-gap-notice-text").textContent;
+      expect(text).toContain("seq 1036〜1051");
+      expect(text).toContain("欠落しました");
+      expect(text).toContain("少なくとも5件");
+      expect(text).toContain("最大16件");
+    }
+
+    // (c2) Exact uncompacted loss (minLost === maxLost > 0): keeps exact banner wording and data-gap-count.
+    {
+      const bufferedSeqs: number[] = [];
+      for (let s = 2; s <= 1001; s += 1) bufferedSeqs.push(s);
+      const overflowSeqs = [1002, 1004, 1006, 1020];
+      const h = await runCompactedBoundsCase({
+        bufferedSeqs,
+        overflowSeqs,
+        minRetainedSeq: 1020,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1002,
+        toSeq: 1006,
+        missingCount: 3,
+        minLost: 3,
+        maxLost: 3,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-count")).toBe("3");
+      expect(gapBar.getAttribute("data-gap-min")).toBe("3");
+      expect(gapBar.getAttribute("data-gap-max")).toBe("3");
+      expect(gapBar.getAttribute("data-gap-certainty")).toBe("exact");
+      const text = h.getEl("g-gap-notice-text").textContent;
+      expect(text).toContain("seq 1002〜1006");
+      expect(text).toContain("欠落しました");
+      expect(text).toContain("3件");
+      expect(text).not.toContain("少なくとも");
+      expect(text).not.toContain("可能性");
+    }
+
+    // (d) Compacted range spanning BOTH pre-snapshot gap and catch-up gap must evaluate once without double-counting:
+    // r = [1002, 1202] has count=5 (1002 covered, 1202 fetched in catch-up, interiorCount=3 across 1003..1201,
+    // with 1012 retained in initial backlog). Combined uncovered interior across preGap (1003..1011) and catchUp (1013..1201)
+    // is 198 slots, 1 slot (1012) covered -> minLost = max(0, 3 - 1) = 2, maxLost = min(3, 198) = 3 (NEVER 5!).
+    {
+      const bufferedSeqs: number[] = [];
+      for (let s = 2; s <= 1000; s += 1) bufferedSeqs.push(s);
+      bufferedSeqs.push(1002); // endpoint 1002 covered
+      const overflowSeqs = [1002, 1004, 1006, 1012, 1202, ...makeTailRuns(1502, 515, 300)];
+      const h = await runCompactedBoundsCase({
+        bufferedSeqs,
+        overflowSeqs,
+        minRetainedSeq: 1012,
+        initialBacklogMaxSeq: 1012,
+      });
+      expect(h.api.getState().feedGapNotice).toEqual({
+        fromSeq: 1003,
+        toSeq: 1201,
+        missingCount: null,
+        minLost: 2,
+        maxLost: 3,
+        reason: "resync_overflow_gap",
+      });
+      const gapBar = h.getEl("g-gap-notice");
+      expect(gapBar.classList.contains("hidden")).toBe(false);
+      expect(gapBar.getAttribute("data-gap-count")).toBeNull();
+      expect(gapBar.getAttribute("data-gap-min")).toBe("2");
+      expect(gapBar.getAttribute("data-gap-max")).toBe("3");
+      expect(gapBar.getAttribute("data-gap-certainty")).toBe("bounded");
+    }
+
+    // (e) Control: when all slots of a compacted range are covered (maxLost === 0), no gap banner is shown.
+    {
+      const bufferedSeqs: number[] = [];
+      for (let s = 2; s <= 950; s += 1) bufferedSeqs.push(s); // 949 events
+      for (let s = 1002; s <= 1052; s += 1) bufferedSeqs.push(s); // +51 = 1,000 (entire [1002, 1052] covered)
+      const overflowSeqs = [1002, 1004, 1006, 1052, ...makeTailRuns(1352, 515, 300)];
+      const h = await runCompactedBoundsCase({
+        bufferedSeqs,
+        overflowSeqs,
+        minRetainedSeq: 1053,
+      });
+      expect(h.api.getState().feedGapNotice).toBeNull();
+      expect(h.getEl("g-gap-notice").classList.contains("hidden")).toBe(true);
     }
   });
 });
