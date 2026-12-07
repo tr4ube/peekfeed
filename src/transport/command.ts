@@ -4091,19 +4091,6 @@ export interface TaskkillResult {
   error?: Error;
 }
 
-function parseTrustedWindowsSystemRoot(raw: string | undefined): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("\0") || /[\r\n]/.test(trimmed)) return undefined;
-  if (!/^[A-Za-z]:[\\/]/.test(trimmed)) return undefined;
-  const drive = trimmed.slice(0, 2);
-  const rest = trimmed.slice(2);
-  const segments = rest.split(/[\\/]+/).filter((seg) => seg.length > 0);
-  if (segments.length === 0) return undefined;
-  if (segments.some((seg) => seg === "." || seg === "..")) return undefined;
-  return `${drive}\\${segments.join("\\")}`;
-}
-
 export function resolveWindowsSystemExecutable(
   relativePath: string,
   env: NodeJS.ProcessEnv = process.env,
