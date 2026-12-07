@@ -1054,24 +1054,37 @@ function createGuestUiHarness(
     };
   };
 
-  const makeEl = (id = "") => ({
-    id,
-    className: "",
-    classList: makeClassList(),
-    textContent: "",
-    innerHTML: "",
-    value: "",
-    title: "",
-    disabled: false,
-    style: {} as Record<string, string>,
-    dataset: {} as Record<string, string>,
-    setAttribute: () => {},
-    getAttribute: () => "",
-    addEventListener: () => {},
-    querySelectorAll: () => [],
-    appendChild: () => {},
-    focus: () => {},
-  });
+  const makeEl = (id = "") => {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, Array<(ev?: unknown) => void>>();
+    return {
+      id,
+      className: "",
+      classList: makeClassList(),
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      title: "",
+      disabled: false,
+      style: {} as Record<string, string>,
+      dataset: {} as Record<string, string>,
+      setAttribute: (k: string, v: string) => {
+        attrs.set(k, String(v));
+      },
+      getAttribute: (k: string) => attrs.get(k) ?? "",
+      addEventListener: (type: string, fn: (ev?: unknown) => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      dispatchEvent: (type: string, ev?: unknown) => {
+        for (const fn of listeners.get(type) ?? []) fn(ev);
+      },
+      querySelectorAll: () => [],
+      appendChild: () => {},
+      focus: () => {},
+    };
+  };
 
   const elements = new Map<string, ReturnType<typeof makeEl>>();
   const getEl = (id: string) => {
@@ -1191,6 +1204,8 @@ function createGuestUiHarness(
     getReceived: () => received,
     getMaxSeq: () => maxSeenSeq,
     getSyncEpoch: () => syncEpoch,
+    getSelectedFileFilter: () => selectedFileFilter,
+    toggleFileFilter,
     fetchAuthorizedBacklog,
     resyncAfterDisclosureChange,
     refreshStatus,
@@ -1239,6 +1254,8 @@ function createGuestUiHarness(
     }>;
     getMaxSeq: () => number;
     getSyncEpoch: () => number;
+    getSelectedFileFilter: () => string | null;
+    toggleFileFilter: (filePath: string) => void;
     fetchAuthorizedBacklog: (
       activeEpoch: number,
       opts?: { authoritative?: boolean; maxPages?: number },
@@ -2411,6 +2428,14 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
     expect(getEl("g-files").innerHTML).toContain(dummyEmail);
     expect(getEl("g-session-eyebrow").textContent).toContain(dummyEmail);
 
+    // Select the file chip containing the dummy email and open the files drawer so #g-files-toggle holds its basename.
+    getEl("g-files-toggle").dispatchEvent("click");
+    api.toggleFileFilter(`reports/${dummyEmail}.md`);
+    expect(getEl("g-files-toggle").textContent).toContain(dummyEmail);
+    expect(getEl("g-files-toggle").getAttribute("aria-expanded")).toBe("true");
+    expect(getEl("g-files-toggle").classList.contains("has-filter")).toBe(true);
+    expect(api.getSelectedFileFilter()).toBe(`reports/${dummyEmail}.md`);
+
     // Host enables redactPii: true while BOTH /api/stream/status and /api/stream/events return HTTP 503.
     session.setDisclosure({ redactPii: true });
     outage503 = true;
@@ -2428,6 +2453,12 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
     expect(getEl("g-goal").innerHTML).not.toContain(dummyEmail);
     expect(getEl("g-goal").textContent).not.toContain(dummyEmail);
     expect(getEl("g-files").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-files-toggle").textContent).toBe("0 files ▸");
+    expect(getEl("g-files-toggle").textContent).not.toContain(dummyEmail);
+    expect(getEl("g-files-toggle").getAttribute("aria-expanded")).toBe("false");
+    expect(getEl("g-files-toggle").classList.contains("has-filter")).toBe(false);
+    expect(getEl("g-files-toggle").classList.contains("hidden")).toBe(true);
+    expect(api.getSelectedFileFilter()).toBeNull();
     expect(getEl("g-session-eyebrow").textContent).not.toContain(dummyEmail);
     expect(getEl("g-session-eyebrow").title).not.toContain(dummyEmail);
 
@@ -2438,6 +2469,8 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
     expect(getEl("g-feed").innerHTML).not.toContain(dummyEmail);
     expect(getEl("g-goal").innerHTML).not.toContain(dummyEmail);
     expect(getEl("g-files").innerHTML).not.toContain(dummyEmail);
+    expect(getEl("g-files-toggle").textContent).toBe("0 files ▸");
+    expect(getEl("g-files-toggle").textContent).not.toContain(dummyEmail);
     expect(getEl("g-session-eyebrow").textContent).not.toContain(dummyEmail);
     expect(timers.getPendingTimeouts().some((t) => t.ms === 300)).toBe(true);
 
@@ -2455,6 +2488,7 @@ describe("Astra re-review hardening: PII fail-closed resync, identifier redactio
     expect(getEl("g-goal").innerHTML).toContain("REDACTED:EMAIL");
     expect(getEl("g-files").innerHTML).not.toContain(dummyEmail);
     expect(getEl("g-files").innerHTML).toContain("REDACTED:EMAIL");
+    expect(getEl("g-files-toggle").textContent).not.toContain(dummyEmail);
     expect(getEl("g-session-eyebrow").textContent).not.toContain(dummyEmail);
     expect(getEl("g-session-eyebrow").textContent).toContain("[REDACTED:EMAIL]");
   });
@@ -4256,5 +4290,551 @@ describe("Astra re-review round 2: 9 hardening fixes", () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe("Astra re-review round 3 regression tests", () => {
+  test("Finding 1a: subscriber #1 enabling redactPii during ingest callback prevents subscriber #2 from receiving unredacted PII", () => {
+    const piiEmail = "mid.delivery.pii@example.test";
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+    const guest1 = session.knock({ guestName: "Guest1" });
+    const guest2 = session.knock({ guestName: "Guest2" });
+
+    const seenByGuest1: ProjectedStreamEvent[] = [];
+    const seenByGuest2: ProjectedStreamEvent[] = [];
+
+    session.subscribeGuest(guest1.guestId, (ev) => {
+      seenByGuest1.push(ev);
+      session.setDisclosure({ redactPii: true });
+    });
+    session.subscribeGuest(guest2.guestId, (ev) => {
+      seenByGuest2.push(ev);
+    });
+
+    const result = session.ingest({
+      id: "mid-delivery-pii-1",
+      ts: 1_700_000_001_000,
+      kind: "message",
+      role: "assistant",
+      text: `Reach out to ${piiEmail}`,
+    });
+    expect(result.status).toBe("emitted");
+    expect(seenByGuest1).toHaveLength(1);
+    expect(seenByGuest2).toHaveLength(1);
+    expect(JSON.stringify(seenByGuest2[0])).not.toContain(piiEmail);
+    expect(JSON.stringify(seenByGuest2[0])).toContain("[REDACTED:EMAIL]");
+  });
+
+  test("Finding 1b: subscriber #1 tightening to chat_only or revoking guest #2 during ingest callback drops delivery to subscriber #2", () => {
+    // Part A: tighten to chat_only during tool_call delivery
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeRawStdout: true, redactPii: true },
+    });
+    const guest1 = session.knock({ guestName: "Guest1" });
+    const guest2 = session.knock({ guestName: "Guest2" });
+
+    const seenByGuest1: ProjectedStreamEvent[] = [];
+    const seenByGuest2: ProjectedStreamEvent[] = [];
+
+    session.subscribeGuest(guest1.guestId, (ev) => {
+      seenByGuest1.push(ev);
+      session.setDisclosure({ level: "chat_only" });
+    });
+    session.subscribeGuest(guest2.guestId, (ev) => {
+      seenByGuest2.push(ev);
+    });
+
+    const res1 = session.ingest({
+      id: "mid-delivery-tool-1",
+      ts: 1_700_000_001_000,
+      kind: "tool_call",
+      toolName: "bash",
+      summary: "Run secret audit",
+      rawStdout: "SYNTHETIC_STDOUT_CONTENT",
+    });
+    expect(res1.status).toBe("emitted");
+    if (res1.status === "emitted") {
+      expect(res1.deliveredTo).toEqual([guest1.guestId]);
+    }
+    expect(seenByGuest1).toHaveLength(1);
+    expect(seenByGuest2).toHaveLength(0);
+
+    // Part B: disable includeRawStdout mid-delivery -> guest #2 gets sanitized event without rawStdout
+    session.setDisclosure({ level: "activity_plus_chat", includeRawStdout: true });
+    const session2 = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", includeRawStdout: true, redactPii: true },
+    });
+    const g2a = session2.knock({ guestName: "G2A" });
+    const g2b = session2.knock({ guestName: "G2B" });
+    const g2bSeen: ProjectedStreamEvent[] = [];
+    session2.subscribeGuest(g2a.guestId, () => {
+      session2.setDisclosure({ includeRawStdout: false });
+    });
+    session2.subscribeGuest(g2b.guestId, (ev) => {
+      g2bSeen.push(ev);
+    });
+    session2.ingest({
+      id: "mid-delivery-stdout-1",
+      ts: 1_700_000_002_000,
+      kind: "tool_call",
+      toolName: "bash",
+      summary: "Check stdout stripping",
+      rawStdout: "SYNTHETIC_RAW_STDOUT_ONLY",
+    });
+    expect(g2bSeen).toHaveLength(1);
+    expect(JSON.stringify(g2bSeen[0])).not.toContain("SYNTHETIC_RAW_STDOUT_ONLY");
+    if (g2bSeen[0]?.kind === "activity") {
+      expect(g2bSeen[0].payload.rawStdout).toBeUndefined();
+      expect(g2bSeen[0].payload.suppressedFields).toContain("rawStdout");
+    }
+
+    // Part C: revoke guest #2 or stop session mid-delivery -> guest #2 receives nothing
+    const session3 = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: true },
+    });
+    const g3a = session3.knock({ guestName: "G3A" });
+    const g3b = session3.knock({ guestName: "G3B" });
+    const g3bSeen: ProjectedStreamEvent[] = [];
+    session3.subscribeGuest(g3a.guestId, () => {
+      session3.revokeGuest(g3b.guestId, "revoked mid-fanout");
+    });
+    session3.subscribeGuest(g3b.guestId, (ev) => {
+      g3bSeen.push(ev);
+    });
+    const res3 = session3.ingest({
+      id: "mid-delivery-revoke-1",
+      ts: 1_700_000_003_000,
+      kind: "message",
+      role: "assistant",
+      text: "Revoked guest should never see this",
+    });
+    expect(res3.status).toBe("emitted");
+    if (res3.status === "emitted") {
+      expect(res3.deliveredTo).toEqual([g3a.guestId]);
+    }
+    expect(g3bSeen).toHaveLength(0);
+  });
+
+  test("Finding 2: status, Markdown, and freshness badge redact freshness.label & publisher.agentVersion and clear freshness badge during pending resync", async () => {
+    const versionEmail = "ver.author@example.test";
+    const freshnessEmail = "freshness.owner@example.test";
+    const dummyLiteral = "SYNTH_AGENT_SECRET_LITERAL";
+    const session = new SharedStreamSession({
+      title: "Status & Freshness Test",
+      publisher: {
+        kind: "custom",
+        agentVersion: `cli-2.0-${versionEmail}-${dummyLiteral}`,
+        sessionId: "sess-normal",
+      },
+      freshness: {
+        mode: "workspace_live",
+        label: `Workspace Live (${freshnessEmail} / ${dummyLiteral})`,
+        lastChatSyncAt: 1_700_000_001_000,
+      },
+      envLiterals: [dummyLiteral],
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+    const directGuest = session.knock({ guestName: "DirectGuest" });
+
+    // Even with redactPii: false, env literal is always redacted in status and Markdown
+    const statusBefore = session.getStatusForGuest(directGuest.guestId);
+    expect(statusBefore.publisher.agentVersion).not.toContain(dummyLiteral);
+    expect(statusBefore.publisher.agentVersion).toContain("[REDACTED:ENV]");
+    expect(statusBefore.publisher.agentVersion).toContain(versionEmail);
+    expect(statusBefore.freshness?.label).not.toContain(dummyLiteral);
+    expect(statusBefore.freshness?.label).toContain("[REDACTED:ENV]");
+    expect(statusBefore.freshness?.label).toContain(freshnessEmail);
+
+    const mdBefore = session.renderMarkdownContext();
+    expect(mdBefore).not.toContain(dummyLiteral);
+    expect(mdBefore).toContain(freshnessEmail);
+
+    // Mount guest UI harness before redactPii is enabled
+    let uiGuestId = "";
+    let outage503 = false;
+    const { getEl, eventSources, timers } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "FreshnessViewer" });
+        uiGuestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "tok-freshness",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        if (outage503) {
+          return { ok: false, status: 503, json: async () => ({ error: "503" }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(uiGuestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        if (outage503) {
+          return { ok: false, status: 503, json: async () => ({ error: "503" }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: session.getRecentEventsForGuest(uiGuestId),
+            nextCursor: 0,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews: ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Freshness badge initially shows unredacted email in label and tooltip
+    expect(getEl("g-freshness-label").textContent).toContain(freshnessEmail);
+    expect(getEl("g-freshness-pill").title).toContain(freshnessEmail);
+
+    // Enable redactPii: true -> verify status & Markdown redact both agentVersion and freshness.label
+    session.setDisclosure({ redactPii: true });
+
+    const statusAfter = session.getStatusForGuest(directGuest.guestId);
+    expect(statusAfter.publisher.agentVersion).not.toContain(versionEmail);
+    expect(statusAfter.publisher.agentVersion).not.toContain(dummyLiteral);
+    expect(statusAfter.publisher.agentVersion).toContain("[REDACTED:EMAIL]");
+    expect(statusAfter.freshness?.label).not.toContain(freshnessEmail);
+    expect(statusAfter.freshness?.label).not.toContain(dummyLiteral);
+    expect(statusAfter.freshness?.label).toContain("[REDACTED:EMAIL]");
+
+    const mdAfter = session.renderMarkdownContext();
+    expect(mdAfter).not.toContain(freshnessEmail);
+    expect(mdAfter).not.toContain(dummyLiteral);
+    expect(mdAfter).toContain("[REDACTED:EMAIL]");
+
+    // Simulate failed resync (HTTP 503) in guest UI -> freshness badge text & tooltip cleared immediately
+    outage503 = true;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: session.getDisclosureRevision(),
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+    expect(getEl("g-freshness-label").textContent).toBe("");
+    expect(getEl("g-freshness-label").textContent).not.toContain(freshnessEmail);
+    expect(getEl("g-freshness-pill").title).toBe("");
+    expect(getEl("g-freshness-pill").title).not.toContain(freshnessEmail);
+    expect(getEl("g-freshness-pill").className).toContain("hidden");
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(getEl("g-freshness-label").textContent).not.toContain(freshnessEmail);
+    expect(getEl("g-freshness-pill").title).not.toContain(freshnessEmail);
+
+    // Recover resync -> freshness badge shows redacted label & tooltip
+    outage503 = false;
+    expect(timers.runMatchingTimeout((ms) => ms === 300)).toBe(true);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(getEl("g-freshness-label").textContent).not.toContain(freshnessEmail);
+    expect(getEl("g-freshness-label").textContent).toContain("[REDACTED:EMAIL]");
+    expect(getEl("g-freshness-pill").title).not.toContain(freshnessEmail);
+    expect(getEl("g-freshness-pill").title).toContain("[REDACTED:EMAIL]");
+    expect(getEl("g-freshness-pill").className).not.toContain("hidden");
+  });
+
+  test("Finding 3: mixed env-literal + PII subagent IDs derive from canonical raw identity without double hashing, track splitting, or losing expansion", () => {
+    const dummyLiteral = "SYNTH_SUBAGENT_SECRET_77";
+    const parentEmail = "parent.mix@example.test";
+    const childEmail = "child.mix@example.test";
+    const eventEmail = "event.mix@example.test";
+    const rawParentId = `parent-${dummyLiteral}-${parentEmail}`;
+    const rawChildId = `child-${dummyLiteral}-${childEmail}`;
+    const rawParentEventId = `ev-${dummyLiteral}-${eventEmail}`;
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      envLiterals: [dummyLiteral],
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: {
+        level: "activity_plus_chat",
+        includeSubagentLogs: false,
+        redactPii: false,
+      },
+    });
+    const guest = session.knock({ guestName: "MixViewer" });
+
+    // 1. Ingest running parent and child while redactPii: false
+    const parentRun = session.ingest({
+      id: `sub-parent-run-${dummyLiteral}-${eventEmail}`,
+      ts: 1_700_000_001_000,
+      kind: "subagent_event",
+      parentEventId: rawParentEventId,
+      childId: rawParentId,
+      title: "Parent Worker",
+      status: "running",
+    });
+    expect(parentRun.status).toBe("emitted");
+
+    const childRun = session.ingest({
+      id: `sub-child-run-${dummyLiteral}-${eventEmail}`,
+      ts: 1_700_000_002_000,
+      kind: "subagent_event",
+      parentEventId: rawParentEventId,
+      parentChildId: rawParentId,
+      childId: rawChildId,
+      title: "Child Worker",
+      status: "running",
+      rawToolLog: "SYNTH_TOOL_LOG_RUNNING",
+      rawTranscript: "SYNTH_TRANSCRIPT_RUNNING",
+    });
+    expect(childRun.status).toBe("emitted");
+    const initialProjectedChildId =
+      childRun.status === "emitted" && childRun.event.kind === "subagent_summary"
+        ? childRun.event.payload.childId
+        : "";
+    expect(initialProjectedChildId).toContain("[REDACTED:ENV]");
+    expect(initialProjectedChildId).not.toContain(dummyLiteral);
+
+    // Expand the child using its projected ID before toggling redactPii ON
+    session.expandSubagent(initialProjectedChildId);
+
+    // 2. Enable redactPii: true -> rescrub retained state from canonical raw IDs
+    session.setDisclosure({ redactPii: true });
+
+    // 3. Ingest done events for parent and child under redactPii: true
+    const parentDone = session.ingest({
+      id: `sub-parent-done-${dummyLiteral}-${eventEmail}`,
+      ts: 1_700_000_003_000,
+      kind: "subagent_event",
+      parentEventId: rawParentEventId,
+      childId: rawParentId,
+      title: "Parent Worker",
+      status: "done",
+      summary: "Parent finished",
+    });
+    expect(parentDone.status).toBe("emitted");
+
+    const childDone = session.ingest({
+      id: `sub-child-done-${dummyLiteral}-${eventEmail}`,
+      ts: 1_700_000_004_000,
+      kind: "subagent_event",
+      parentEventId: rawParentEventId,
+      parentChildId: rawParentId,
+      childId: rawChildId,
+      title: "Child Worker",
+      status: "done",
+      summary: "Child finished",
+      rawToolLog: "SYNTH_TOOL_LOG_DONE",
+      rawTranscript: "SYNTH_TRANSCRIPT_DONE",
+    });
+    expect(childDone.status).toBe("emitted");
+
+    // Verify SINGLE parent root with SINGLE completed child track (no split!)
+    const status = session.getStatusForGuest(guest.guestId);
+    expect(status.subagents).toHaveLength(1);
+    const parentTrack = status.subagents[0]!;
+    expect(parentTrack.status).toBe("done");
+    expect(parentTrack.children).toHaveLength(1);
+    const childTrack = parentTrack.children[0]!;
+    expect(childTrack.status).toBe("done");
+    expect(childTrack.parentChildId).toBe(parentTrack.childId);
+
+    // Verify single -id<8hex> suffix (no double-hashing) and zero leaked secrets or PII
+    const singleSuffixRe = /-id[0-9a-f]{8}$/;
+    const doubleSuffixRe = /-id[0-9a-f]{8}-id[0-9a-f]{8}/;
+    expect(parentTrack.childId).toMatch(singleSuffixRe);
+    expect(parentTrack.childId).not.toMatch(doubleSuffixRe);
+    expect(childTrack.childId).toMatch(singleSuffixRe);
+    expect(childTrack.childId).not.toMatch(doubleSuffixRe);
+    expect(childTrack.parentEventId).toMatch(singleSuffixRe);
+    expect(childTrack.parentEventId).not.toMatch(doubleSuffixRe);
+
+    const statusJson = JSON.stringify(status);
+    for (const secret of [dummyLiteral, parentEmail, childEmail, eventEmail]) {
+      expect(statusJson).not.toContain(secret);
+    }
+
+    // Verify expansion state was preserved: completed event has logsHidden: false & matching childId
+    expect(childDone.status === "emitted" && childDone.event.kind === "subagent_summary").toBe(true);
+    if (childDone.status === "emitted" && childDone.event.kind === "subagent_summary") {
+      expect(childDone.event.payload.childId).toBe(childTrack.childId);
+      expect(childDone.event.payload.parentChildId).toBe(parentTrack.childId);
+      expect(childDone.event.payload.parentEventId).toBe(childTrack.parentEventId);
+      expect(childDone.event.payload.logsHidden).toBe(false);
+      expect(childDone.event.payload.toolLog).toBe("SYNTH_TOOL_LOG_DONE");
+      expect(childDone.event.payload.transcript).toBe("SYNTH_TRANSCRIPT_DONE");
+    }
+
+    // Verify retained running and done events for the child share the exact same canonical IDs
+    const events = session.getRecentEventsForGuest(guest.guestId);
+    const childEvents = events.filter(
+      (e): e is Extract<ProjectedStreamEvent, { kind: "subagent_summary" }> =>
+        e.kind === "subagent_summary" && e.payload.title === "Child Worker",
+    );
+    expect(childEvents).toHaveLength(2);
+    expect(childEvents[0]!.payload.childId).toBe(childTrack.childId);
+    expect(childEvents[1]!.payload.childId).toBe(childTrack.childId);
+    expect(childEvents[0]!.payload.parentChildId).toBe(parentTrack.childId);
+    expect(childEvents[1]!.payload.parentChildId).toBe(parentTrack.childId);
+    expect(childEvents[0]!.payload.parentEventId).toBe(childTrack.parentEventId);
+    expect(childEvents[1]!.payload.parentEventId).toBe(childTrack.parentEventId);
+    expect(childEvents[0]!.id).not.toMatch(doubleSuffixRe);
+    expect(childEvents[1]!.id).not.toMatch(doubleSuffixRe);
+    expect(session.getExpandedSubagentIds()).toEqual([childTrack.childId]);
+  });
+
+  test("Finding 4: tightening disclosure to chat_only clears selected email filename from #g-files-toggle as well as #g-files", async () => {
+    const emailFile = "src/invoice-billing@example.test.ts";
+    const session = new SharedStreamSession({
+      title: "Files Toggle Clear Test",
+      publisher: { kind: "custom" },
+      admissionMode: "auto",
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      disclosure: { level: "activity_plus_chat", redactPii: false },
+    });
+    session.ingest({
+      id: "chat-only-file-1",
+      ts: 1_700_000_001_000,
+      kind: "file_change",
+      filePath: emailFile,
+      changeType: "modify",
+      diffSummary: "Updated invoice",
+    });
+    session.ingest({
+      id: "chat-only-msg-1",
+      ts: 1_700_000_002_000,
+      kind: "message",
+      role: "assistant",
+      text: "Public chat reply",
+    });
+
+    let guestId = "";
+    const { api, getEl, eventSources } = createGuestUiHarness(async (url) => {
+      if (url === "/api/info") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ state: "active", admissionMode: "auto", remainingMs: 600_000 }),
+        };
+      }
+      if (url === "/api/knock") {
+        const guest = session.knock({ guestName: "ChatOnlyViewer" });
+        guestId = guest.guestId;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            guestId: guest.guestId,
+            guestToken: "tok-files-toggle",
+            state: guest.state,
+          }),
+        };
+      }
+      if (url === "/api/stream/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => session.getStatusForGuest(guestId),
+        };
+      }
+      if (url.startsWith("/api/stream/events")) {
+        const parsed = new URL(url, "https://guest.example.test");
+        const afterSeq = Number(parsed.searchParams.get("afterSeq") ?? "0") || 0;
+        const limit = Number(parsed.searchParams.get("limit") ?? "500") || 500;
+        const events = session.getRecentEventsForGuest(guestId, { afterSeq, limit, direction: "forward" });
+        const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events,
+            nextCursor,
+            disclosureLevel: session.getStream().disclosure.level,
+            disclosureRevision: session.getDisclosureRevision(),
+            allowedGuestViews:
+              session.getStream().disclosure.level === "chat_only"
+                ? ["chat_only"]
+                : ["all", "chat_only", "activity_only"],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    const es = eventSources[0]!;
+    es.emit("disclosure", {
+      level: "activity_plus_chat",
+      disclosureRevision: 0,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    });
+
+    // Open files drawer and select the file whose basename contains an email
+    getEl("g-files-toggle").dispatchEvent("click");
+    api.toggleFileFilter(emailFile);
+    expect(getEl("g-files-toggle").textContent).toContain("billing@example.test");
+    expect(getEl("g-files-toggle").getAttribute("aria-expanded")).toBe("true");
+    expect(getEl("g-files-toggle").classList.contains("has-filter")).toBe(true);
+    expect(getEl("g-files").innerHTML).toContain("billing@example.test");
+
+    // Host tightens to chat_only -> activeFiles becomes []
+    session.setDisclosure({ level: "chat_only" });
+    es.emit("disclosure", {
+      level: "chat_only",
+      disclosureRevision: session.getDisclosureRevision(),
+      allowedGuestViews: ["chat_only"],
+    });
+
+    // Immediately and after resync settles under chat_only, #g-files-toggle and #g-files must contain NO email
+    expect(getEl("g-files-toggle").textContent).toBe("0 files ▸");
+    expect(getEl("g-files-toggle").textContent).not.toContain("billing@example.test");
+    expect(getEl("g-files-toggle").getAttribute("aria-expanded")).toBe("false");
+    expect(getEl("g-files-toggle").classList.contains("has-filter")).toBe(false);
+    expect(getEl("g-files-toggle").classList.contains("hidden")).toBe(true);
+    expect(getEl("g-files").innerHTML).not.toContain("billing@example.test");
+    expect(api.getSelectedFileFilter()).toBeNull();
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(getEl("g-files-toggle").textContent).toBe("0 files ▸");
+    expect(getEl("g-files-toggle").textContent).not.toContain("billing@example.test");
+    expect(getEl("g-files-toggle").getAttribute("aria-expanded")).toBe("false");
+    expect(getEl("g-files-toggle").classList.contains("has-filter")).toBe(false);
+    expect(getEl("g-files-toggle").classList.contains("hidden")).toBe(true);
+    expect(getEl("g-files").innerHTML).toBe("");
+    expect(api.getSelectedFileFilter()).toBeNull();
   });
 });

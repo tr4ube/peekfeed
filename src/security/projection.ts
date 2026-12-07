@@ -77,6 +77,17 @@ export interface ProjectionContext {
   onAttachment?: (attachment: ProjectedAttachment, bytes: Buffer) => void;
 }
 
+export type ProjectedIdentifierKind = "event" | "subagent" | "speaker";
+
+export interface RedactProjectedEventOptions {
+  /**
+   * Optional canonical raw-identifier resolver (e.g. from a session's alias-to-raw map).
+   * When provided, identifier redaction hashes the canonical raw identity instead of
+   * re-hashing an already-projected identifier.
+   */
+  resolveRawIdentifier?: (id: string, kind: ProjectedIdentifierKind) => string;
+}
+
 export class RedactionPipeline {
   private readonly blocklist: PathSourceBlocklist;
   private readonly envMasker: EnvLiteralMasker;
@@ -434,10 +445,15 @@ export class RedactionPipeline {
   redactProjectedEvent(
     event: ProjectedStreamEvent,
     disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
+    options?: RedactProjectedEventOptions,
   ): ProjectedStreamEvent {
     const acc = new RedactionAccumulator();
     acc.merge(event.redactions.count, event.redactions.categories);
-    const safeEventId = this.redactIdentifier(event.id, disclosure, acc);
+    const redactId = (id: string, kind: ProjectedIdentifierKind): string => {
+      const canonicalRaw = options?.resolveRawIdentifier?.(id, kind) ?? id;
+      return this.redactIdentifier(canonicalRaw, disclosure, acc);
+    };
+    const safeEventId = redactId(event.id, "event");
     const clean = (value: string | undefined): string | undefined =>
       value === undefined ? undefined : this.redactText(value, disclosure, acc);
     const cleanStr = (value: string): string => this.redactText(value, disclosure, acc);
@@ -504,7 +520,7 @@ export class RedactionPipeline {
               id:
                 event.payload.speaker.id === undefined
                   ? undefined
-                  : this.redactIdentifier(event.payload.speaker.id, disclosure, acc),
+                  : redactId(event.payload.speaker.id, "speaker"),
             },
             text: cleanStr(event.payload.text),
             attachments,
@@ -519,12 +535,12 @@ export class RedactionPipeline {
           id: safeEventId,
           payload: {
             ...event.payload,
-            parentEventId: this.redactIdentifier(event.payload.parentEventId, disclosure, acc),
+            parentEventId: redactId(event.payload.parentEventId, "event"),
             parentChildId:
               event.payload.parentChildId === undefined
                 ? undefined
-                : this.redactIdentifier(event.payload.parentChildId, disclosure, acc),
-            childId: this.redactIdentifier(event.payload.childId, disclosure, acc),
+                : redactId(event.payload.parentChildId, "subagent"),
+            childId: redactId(event.payload.childId, "subagent"),
             title: cleanStr(event.payload.title),
             touchedFiles: event.payload.touchedFiles.map(cleanStr),
             summary: clean(event.payload.summary),

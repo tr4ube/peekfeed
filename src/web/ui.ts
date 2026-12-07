@@ -3242,6 +3242,12 @@ ${SHARED_VIEWER_JS}
         toggleBtn.textContent = (activeBase ? countLabel + " · " + activeBase : countLabel) + (filesDrawerOpen ? " ▾" : " ▸");
         toggleBtn.setAttribute("aria-expanded", filesDrawerOpen ? "true" : "false");
         toggleBtn.classList.toggle("has-filter", Boolean(selectedFileFilter));
+      } else {
+        selectedFileFilter = null;
+        filesDrawerOpen = false;
+        toggleBtn.textContent = "0 files ▸";
+        toggleBtn.setAttribute("aria-expanded", "false");
+        toggleBtn.classList.remove("has-filter");
       }
       box.innerHTML = activeFilesList.map((f) => {
         const base = splitFilePath(f).base || f;
@@ -3507,6 +3513,7 @@ ${SHARED_VIEWER_JS}
         lastStatusGoalSeq = null;
         activeFilesList = [];
         selectedFileFilter = null;
+        filesDrawerOpen = false;
         renderActiveFilesChips();
         const goalEl = document.getElementById("g-goal");
         goalEl.innerHTML = "";
@@ -3515,6 +3522,15 @@ ${SHARED_VIEWER_JS}
         eyebrowEl.innerHTML = "";
         eyebrowEl.textContent = "Refreshing view…";
         eyebrowEl.title = "";
+        const freshnessPillEl = document.getElementById("g-freshness-pill");
+        const freshnessLabelEl = document.getElementById("g-freshness-label");
+        if (freshnessPillEl) {
+          freshnessPillEl.className = "freshness-pill hidden";
+          freshnessPillEl.title = "";
+        }
+        if (freshnessLabelEl) {
+          freshnessLabelEl.textContent = "";
+        }
         updateDocumentMetadata(null, "Read-only live agent session");
         received.length = 0;
         byEventId.clear();
@@ -3528,6 +3544,7 @@ ${SHARED_VIEWER_JS}
       if (level === "chat_only") {
         activeFilesList = [];
         selectedFileFilter = null;
+        filesDrawerOpen = false;
         renderActiveFilesChips();
       }
       const prev = received.slice();

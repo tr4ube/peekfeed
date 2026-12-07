@@ -52,6 +52,7 @@ export class SubagentTracker {
   rescrub(
     redact: (text: string) => string,
     redactId: (id: string) => string = redact,
+    redactEventId: (id: string) => string = redactId,
   ): Map<string, string> {
     const idMap = new Map<string, string>();
     const rebuilt = new Map<string, MutableSubagentNode>();
@@ -62,7 +63,14 @@ export class SubagentTracker {
       }
       const nextParentChildId =
         node.parentChildId !== undefined ? redactId(node.parentChildId) : undefined;
-      const nextParentEventId = redactId(node.parentEventId);
+      if (
+        node.parentChildId !== undefined &&
+        nextParentChildId !== undefined &&
+        nextParentChildId !== node.parentChildId
+      ) {
+        idMap.set(node.parentChildId, nextParentChildId);
+      }
+      const nextParentEventId = redactEventId(node.parentEventId);
       const nextTitle = redact(node.title);
       const nextFinalSummary =
         node.finalSummary !== undefined ? redact(node.finalSummary) : undefined;
@@ -93,6 +101,8 @@ export class SubagentTracker {
           existing.title = nextTitle || existing.title;
           existing.status = node.status;
           existing.updatedAt = node.updatedAt;
+          existing.parentChildId = nextParentChildId;
+          existing.parentEventId = nextParentEventId;
           if (nextFinalSummary !== undefined) {
             existing.finalSummary = nextFinalSummary;
           }
