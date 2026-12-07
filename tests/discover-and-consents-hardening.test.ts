@@ -4628,4 +4628,317 @@ describe("consents.ts hardening", () => {
     expect(parseDarwinPlatformUuid(`"IOPlatformUUID" = "00000000-0000-0000-0000-000000000000"`)).toBeUndefined();
     expect(parseDarwinPlatformUuid("no platform uuid here")).toBeUndefined();
   });
+
+  test("preserves LF-aligned Antigravity conflicting cwd record at the exact 1 MiB tail boundary and discards mid-line fragments", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const foreignDir = join(root, "foreign");
+    const brainDir = join(root, "brain");
+    const configDir = join(root, "config", "peekfeed");
+    const claudeDir = join(root, "claude-projects");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+    const wsFile = join(workspaceDir, "src.ts");
+    writeFileSync(wsFile, "export const ok = true;\n");
+
+    const consentStore = createConsentStore({ configDir });
+    consentStore.grant("antigravity", brainDir);
+
+    const TAIL_BYTES = 1024 * 1024;
+    const foreignRecord = planner({ Cwd: foreignDir });
+    const workspaceRecord = planner({ Cwd: workspaceDir, Path: wsFile });
+    const paddingPrefix = "{\"type\":\"NOTE\",\"pad\":\"";
+    const paddingSuffix = "\"}\n";
+    const remaining =
+      TAIL_BYTES -
+      Buffer.byteLength(foreignRecord, "utf8") -
+      Buffer.byteLength(workspaceRecord, "utf8") -
+      Buffer.byteLength(paddingPrefix, "utf8") -
+      Buffer.byteLength(paddingSuffix, "utf8");
+    expect(remaining).toBeGreaterThan(0);
+    const tailChunk = `${foreignRecord}${workspaceRecord}${paddingPrefix}${"a".repeat(remaining)}${paddingSuffix}`;
+    expect(Buffer.byteLength(tailChunk, "utf8")).toBe(TAIL_BYTES);
+
+    // 1. LF-aligned conflicting foreign cwd record starting at the exact 1 MiB tail boundary (tailStart > 0, byte at tailStart - 1 is 0x0a).
+    const lfBoundaryFile = join(brainDir, "lf-boundary-conflict.jsonl");
+    const earlierLine = JSON.stringify({ type: "NOTE", pad: "earlier-line-before-tail" }) + "\n";
+    writeFileSync(lfBoundaryFile, earlierLine + tailChunk);
+    expect(lstatSync(lfBoundaryFile).size).toBe(Buffer.byteLength(earlierLine, "utf8") + TAIL_BYTES);
+
+    // 2. CRLF-aligned conflicting foreign cwd record at the exact 1 MiB tail boundary (byte at tailStart - 1 is still 0x0a).
+    const crlfBoundaryFile = join(brainDir, "crlf-boundary-conflict.jsonl");
+    const earlierCrlf = JSON.stringify({ type: "NOTE", pad: "earlier-crlf-line" }) + "\r\n";
+    writeFileSync(crlfBoundaryFile, earlierCrlf + tailChunk);
+    expect(lstatSync(crlfBoundaryFile).size).toBe(Buffer.byteLength(earlierCrlf, "utf8") + TAIL_BYTES);
+
+    // 3. Mid-line fragment at tailStart (preceding byte is NOT 0x0a): forged foreign JSON suffix inside an earlier line MUST be discarded.
+    const midLineFile = join(brainDir, "midline-fragment-ok.jsonl");
+    const nonLfPrefix = `{"type":"NOTE","junk":"${"b".repeat(128)}`;
+    writeFileSync(midLineFile, nonLfPrefix + tailChunk);
+    expect(lstatSync(midLineFile).size).toBe(Buffer.byteLength(nonLfPrefix, "utf8") + TAIL_BYTES);
+
+    // 4. Exact 64 KiB head boundary in metadataForFile (Claude): complete record ends at byte 65536 with LF at byte 65536.
+    const HEAD_BYTES = 64 * 1024;
+    const claudeHeadBoundaryFile = join(claudeDir, "proj", "exact-64k-head.jsonl");
+    const claudeMetaLine = JSON.stringify({ type: "user", cwd: workspaceDir, gitBranch: "feat/exact-64k" });
+    const headPadPrefix = "{\"type\":\"summary\",\"summary\":\"";
+    const headPadSuffix = "\"}\n";
+    const headPadLen =
+      HEAD_BYTES -
+      Buffer.byteLength(claudeMetaLine, "utf8") -
+      Buffer.byteLength(headPadPrefix, "utf8") -
+      Buffer.byteLength(headPadSuffix, "utf8");
+    expect(headPadLen).toBeGreaterThan(0);
+    const headExactPrefix = `${headPadPrefix}${"p".repeat(headPadLen)}${headPadSuffix}${claudeMetaLine}`;
+    expect(Buffer.byteLength(headExactPrefix, "utf8")).toBe(HEAD_BYTES);
+    writeFileSync(claudeHeadBoundaryFile, `${headExactPrefix}\n{"type":"assistant","note":"trailing-after-64k"}\n`);
+    expect(lstatSync(claudeHeadBoundaryFile).size).toBeGreaterThan(HEAD_BYTES);
+
+    const result = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(result.truncated).toBe(false);
+
+    const lfSession = result.sessions.find((s) => s.sourceLocation === lfBoundaryFile);
+    expect(lfSession).toMatchObject({ resolvable: false, matchesWorkspace: false });
+    expect(lfSession?.resolvedWorkspaceDir).toBeUndefined();
+    await expect(
+      resolveExplicitSourcePath(lfBoundaryFile, { workspaceDir, consentStore, homeDir: root }),
+    ).rejects.toThrow(/verify.*workspace/i);
+
+    const crlfSession = result.sessions.find((s) => s.sourceLocation === crlfBoundaryFile);
+    expect(crlfSession).toMatchObject({ resolvable: false, matchesWorkspace: false });
+    expect(crlfSession?.resolvedWorkspaceDir).toBeUndefined();
+    await expect(
+      resolveExplicitSourcePath(crlfBoundaryFile, { workspaceDir, consentStore, homeDir: root }),
+    ).rejects.toThrow(/verify.*workspace/i);
+
+    const midLineSession = result.sessions.find((s) => s.sourceLocation === midLineFile);
+    expect(midLineSession).toMatchObject({
+      resolvable: true,
+      matchesWorkspace: true,
+      resolvedWorkspaceDir: workspaceDir,
+    });
+    expect(await resolveExplicitSourcePath(midLineFile, { workspaceDir, consentStore, homeDir: root })).toMatchObject({
+      sourceLocation: midLineFile,
+      matchesWorkspace: true,
+      resolvedWorkspaceDir: workspaceDir,
+    });
+
+    const claudeHeadSession = result.sessions.find((s) => s.sourceLocation === claudeHeadBoundaryFile);
+    expect(claudeHeadSession).toMatchObject({
+      resolvable: true,
+      matchesWorkspace: true,
+      resolvedWorkspaceDir: workspaceDir,
+      branch: "feat/exact-64k",
+    });
+  });
+
+  test("fails closed (truncated: true) on unexpected filesystem errors like ETIMEDOUT during candidate verification for agent and generic sources", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const claudeDir = join(root, "claude-projects");
+    const extraGenericDir = join(root, "extra-generic");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(workspaceDir, ".peekfeed"), { recursive: true });
+    mkdirSync(join(claudeDir, "proj"), { recursive: true });
+    mkdirSync(extraGenericDir, { recursive: true });
+
+    const now = Date.now();
+    const nonce = generateBindNonce();
+
+    const claudeCand1 = writeJsonl(join(claudeDir, "proj", "cand-1.jsonl"), now, {
+      type: "assistant",
+      cwd: workspaceDir,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+    const claudeCand2 = writeJsonl(join(claudeDir, "proj", "cand-2.jsonl"), now - 1000, {
+      type: "assistant",
+      cwd: workspaceDir,
+      gitBranch: "main",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", name: "Bash", input: { command: `echo ${nonce}` } }],
+      },
+    });
+    const wsGenericOk = writeJsonl(join(workspaceDir, ".peekfeed", "ws-ok.jsonl"), now, {
+      id: "1",
+      ts: now,
+      kind: "message",
+      role: "assistant",
+      text: "ok",
+    });
+    const wsGenericFail = writeJsonl(join(workspaceDir, ".peekfeed", "ws-fail.jsonl"), now - 1000, {
+      id: "2",
+      ts: now - 1000,
+      kind: "message",
+      role: "assistant",
+      text: "fail",
+    });
+    const extraGenericOk = writeJsonl(join(extraGenericDir, "extra-ok.jsonl"), now, {
+      id: "3",
+      ts: now,
+      kind: "message",
+      role: "assistant",
+      text: "ok",
+    });
+    const extraGenericFail = writeJsonl(join(extraGenericDir, "extra-fail.jsonl"), now - 1000, {
+      id: "4",
+      ts: now - 1000,
+      kind: "message",
+      role: "assistant",
+      text: "fail",
+    });
+
+    const realOpenSync = fs.openSync;
+    const realRealpathNative = fs.realpathSync.native;
+    let failOpenPath: string | null = null;
+    let failOpenCode = "ETIMEDOUT";
+    let failRealpathPath: string | null = null;
+    let failRealpathCode = "EHOSTDOWN";
+
+    const openSpy = spyOn(fs, "openSync").mockImplementation((target, ...rest) => {
+      if (failOpenPath && String(target) === failOpenPath) {
+        const err = new Error(`Synthetic ${failOpenCode} opening ${target}`) as NodeJS.ErrnoException;
+        err.code = failOpenCode;
+        throw err;
+      }
+      return realOpenSync(target, ...(rest as [fs.OpenMode, fs.Mode?]));
+    });
+    const realpathSpy = spyOn(fs.realpathSync, "native").mockImplementation((target, ...rest) => {
+      if (failRealpathPath && String(target) === failRealpathPath) {
+        const err = new Error(`Synthetic ${failRealpathCode} resolving ${target}`) as NodeJS.ErrnoException;
+        err.code = failRealpathCode;
+        throw err;
+      }
+      return realRealpathNative(target, ...(rest as [fs.EncodingOption?]));
+    });
+
+    try {
+      // 1. ETIMEDOUT on openSync for Claude candidate 2 while candidate 1 exists -> truncated: true & auto-selection suppressed.
+      failOpenPath = claudeCand2;
+      failOpenCode = "ETIMEDOUT";
+      const claudeMeta = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(claudeMeta.truncated).toBe(true);
+      expect(claudeMeta.sessions.some((s) => s.sourceLocation === claudeCand1)).toBe(true);
+      expect(claudeMeta.sessions.some((s) => s.sourceLocation === claudeCand2)).toBe(false);
+
+      const claudeDiscovered = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(isDiscoveryTruncated(claudeDiscovered)).toBe(true);
+      expect(pickBestWorkspaceSession(claudeDiscovered)).toBeUndefined();
+      const claudeAnalysis = analyzeDiscoveredSessions(claudeDiscovered);
+      expect(claudeAnalysis.truncated).toBe(true);
+      expect(claudeAnalysis.focusId).toBeNull();
+      await expect(
+        resolveAutoDetectedShareSession({
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+        }),
+      ).rejects.toThrow(/truncated.*automatic session selection was skipped/i);
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+
+      // 2. Unexpected network/storage errors on realpathSync (EHOSTDOWN, ENETUNREACH) during source verification also fail closed.
+      failOpenPath = null;
+      for (const code of ["EHOSTDOWN", "ENETUNREACH"] as const) {
+        failRealpathPath = claudeCand2;
+        failRealpathCode = code;
+        const netMeta = await discoverSessionsWithMeta({
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        });
+        expect(netMeta.truncated).toBe(true);
+        expect(pickBestWorkspaceSession(netMeta.sessions, { truncated: netMeta.truncated })).toBeUndefined();
+      }
+      failRealpathPath = null;
+
+      // 3. Workspace-local generic candidate handler: ETIMEDOUT on openSync marks truncated: true and suppresses auto-selection.
+      failOpenPath = wsGenericFail;
+      failOpenCode = "ETIMEDOUT";
+      const wsGenericMeta = await discoverSessionsWithMeta({
+        workspaceDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(wsGenericMeta.truncated).toBe(true);
+      expect(wsGenericMeta.sessions.map((s) => s.sourceLocation)).toEqual([wsGenericOk]);
+      expect(pickBestWorkspaceSession(wsGenericMeta.sessions, { truncated: wsGenericMeta.truncated })).toBeUndefined();
+      expect(analyzeDiscoveredSessions(wsGenericMeta.sessions, undefined, { truncated: wsGenericMeta.truncated }).focusId).toBeNull();
+
+      // 4. Extra generic candidate handler: ETIMEDOUT on openSync marks truncated: true and suppresses auto-selection.
+      failOpenPath = extraGenericFail;
+      failOpenCode = "ETIMEDOUT";
+      const extraGenericMeta = await discoverSessionsWithMeta({
+        workspaceDir,
+        genericDirs: [extraGenericDir],
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(extraGenericMeta.truncated).toBe(true);
+      expect(extraGenericMeta.sessions.some((s) => s.sourceLocation === wsGenericOk)).toBe(true);
+      expect(extraGenericMeta.sessions.some((s) => s.sourceLocation === extraGenericOk)).toBe(true);
+      expect(extraGenericMeta.sessions.some((s) => s.sourceLocation === extraGenericFail)).toBe(false);
+      expect(
+        pickBestWorkspaceSession(extraGenericMeta.sessions, { truncated: extraGenericMeta.truncated }),
+      ).toBeUndefined();
+
+      // 5. Positive control: benign disappearing/symlink errors (ENOENT, ENOTDIR, ELOOP) on openSync do NOT falsely mark truncated.
+      for (const benignCode of ["ENOENT", "ENOTDIR", "ELOOP"] as const) {
+        failOpenPath = claudeCand2;
+        failOpenCode = benignCode;
+        const benignClaude = await discoverSessionsWithMeta({
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        });
+        expect(benignClaude.truncated).toBe(false);
+        expect(benignClaude.sessions.some((s) => s.sourceLocation === claudeCand1)).toBe(true);
+        expect(benignClaude.sessions.some((s) => s.sourceLocation === claudeCand2)).toBe(false);
+      }
+
+      failOpenPath = wsGenericFail;
+      failOpenCode = "ENOENT";
+      const benignWsGeneric = await discoverSessionsWithMeta({
+        workspaceDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(benignWsGeneric.truncated).toBe(false);
+      expect(benignWsGeneric.sessions.map((s) => s.sourceLocation)).toEqual([wsGenericOk]);
+    } finally {
+      openSpy.mockRestore();
+      realpathSpy.mockRestore();
+    }
+  });
 });

@@ -86,24 +86,22 @@ const EMPTY_CONSENT_SNAPSHOT: DirectoryConsentSnapshot = {
 };
 
 const TRUNCATED_DISCOVERY_RESULTS = new WeakSet<readonly DiscoveredSession[]>();
-const UNREADABLE_IO_ERROR_CODES = new Set([
-  "EIO",
-  "EACCES",
-  "EPERM",
-  "EMFILE",
-  "ENFILE",
-  "EBUSY",
-  "EAGAIN",
-  "ESTALE",
-  "ENOMEM",
-]);
-const NON_IO_PATH_ERROR_CODES = new Set([
+// Benign missing/invalid-path codes when resolving untrusted metadata paths or configured roots.
+const BENIGN_PATH_ERROR_CODES = new Set([
   "ENOENT",
   "ENOTDIR",
   "ELOOP",
   "ENAMETOOLONG",
   "EINVAL",
   "ERR_INVALID_ARG_VALUE",
+]);
+// Benign missing/unsafe-path codes when verifying a discovered candidate source file.
+// Any other error (e.g. EIO, EACCES, ETIMEDOUT, EHOSTDOWN, ENETUNREACH) fails closed as indeterminate.
+const BENIGN_CANDIDATE_SOURCE_ERROR_CODES = new Set([
+  "ENOENT",
+  "ENOTDIR",
+  "ELOOP",
+  "EISDIR",
 ]);
 
 class IndeterminateDiscoveryIoError extends Error {
@@ -113,10 +111,24 @@ class IndeterminateDiscoveryIoError extends Error {
   }
 }
 
-function isUnreadableCandidateIoError(error: unknown): boolean {
-  if (error instanceof IndeterminateDiscoveryIoError) return true;
+class UnsafeSourceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeSourceError";
+  }
+}
+
+function isBenignPathError(error: unknown): boolean {
+  if (error instanceof IndeterminateDiscoveryIoError) return false;
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return typeof code === "string" && UNREADABLE_IO_ERROR_CODES.has(code);
+  return typeof code === "string" && BENIGN_PATH_ERROR_CODES.has(code);
+}
+
+function isBenignCandidateSourceError(error: unknown): boolean {
+  if (error instanceof UnsafeSourceError) return true;
+  if (error instanceof IndeterminateDiscoveryIoError) return false;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && BENIGN_CANDIDATE_SOURCE_ERROR_CODES.has(code);
 }
 
 function safeConsentSnapshot(store?: DirectoryConsentStore): DirectoryConsentSnapshot {
@@ -336,15 +348,19 @@ function withVerifiedSource<T>(
   suppliedPath = path,
 ): T {
   const stat = lstatSync(suppliedPath);
-  if (stat.isSymbolicLink()) throw new Error("Source path must not be a symlink");
-  if (!stat.isFile()) throw new Error("Source path must be a regular file");
-  if (realpathSync.native(suppliedPath) !== path) throw new Error("Source path must not pass through a symlink");
+  if (stat.isSymbolicLink()) throw new UnsafeSourceError("Source path must not be a symlink");
+  if (!stat.isFile()) throw new UnsafeSourceError("Source path must be a regular file");
+  if (realpathSync.native(suppliedPath) !== path) {
+    throw new UnsafeSourceError("Source path must not pass through a symlink");
+  }
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino ||
-        realpathSync.native(path) !== path) {
-      throw new Error("Source file changed during verification");
+    if (!opened.isFile() || realpathSync.native(path) !== path) {
+      throw new UnsafeSourceError("Source file changed during verification");
+    }
+    if (opened.dev !== stat.dev || opened.ino !== stat.ino) {
+      throw new IndeterminateDiscoveryIoError("Source file changed during verification");
     }
     return useSource({ path, stat: opened }, fd);
   } finally {
@@ -384,10 +400,13 @@ function metadataForFile(
 ): { cwd?: string; branch?: string } {
   const targetBytes = Math.min(size, METADATA_BYTES);
   if (targetBytes <= 0) return {};
-  const buffer = Buffer.alloc(targetBytes);
-  const bytesRead = readWindowExact(fd, buffer, targetBytes, 0);
-  const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
-  if (bytesRead < size) lines.pop();
+  const hasFollowingByte = targetBytes < size;
+  const readLength = hasFollowingByte ? targetBytes + 1 : targetBytes;
+  const raw = Buffer.alloc(readLength);
+  readWindowExact(fd, raw, readLength, 0);
+  const endsAtLineBoundary = !hasFollowingByte || raw[targetBytes] === 0x0a;
+  const lines = raw.subarray(0, targetBytes).toString("utf8").split("\n");
+  if (!endsAtLineBoundary) lines.pop();
 
   let cwd: string | undefined;
   let branch: string | undefined;
@@ -416,17 +435,10 @@ function canonicalDirectory(path: string): VerifiedPath | undefined {
     const stat = lstatSync(canonical);
     if (stat.isDirectory()) return { path: canonical, stat };
   } catch (error) {
-    if (isMissingOrNotDir(error)) {
+    if (isBenignPathError(error)) {
       return undefined;
     }
-    if (isUnreadableCandidateIoError(error)) {
-      throw error;
-    }
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (typeof code !== "string" || !NON_IO_PATH_ERROR_CODES.has(code)) {
-      throw new IndeterminateDiscoveryIoError(`Failed resolving directory ${path}`, { cause: error });
-    }
-    // Benign invalid or circular paths resolve as absent.
+    throw new IndeterminateDiscoveryIoError(`Failed resolving directory ${path}`, { cause: error });
   }
 }
 
@@ -434,10 +446,7 @@ function safeLstatOptional(target: string): Stats | undefined {
   try {
     return lstatSync(target);
   } catch (error) {
-    if (isMissingOrNotDir(error)) return undefined;
-    if (isUnreadableCandidateIoError(error)) throw error;
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (typeof code === "string" && NON_IO_PATH_ERROR_CODES.has(code)) {
+    if (isBenignPathError(error)) {
       return undefined;
     }
     throw new IndeterminateDiscoveryIoError(`Failed inspecting path ${target}`, { cause: error });
@@ -474,11 +483,16 @@ function metadataForAntigravity(
   const length = Math.min(size, ANTIGRAVITY_METADATA_BYTES);
   if (length <= 0) return { allPathsInWorkspace: false };
   const start = size - length;
-  const buffer = Buffer.alloc(length);
-  const bytesRead = readWindowExact(fd, buffer, length, start);
-  const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
-  // At a nonzero offset, the first line might be a fragment.
-  if (start > 0) lines.shift();
+  const hasPrecedingByte = start > 0;
+  const readStart = hasPrecedingByte ? start - 1 : 0;
+  const readLength = hasPrecedingByte ? length + 1 : length;
+  const raw = Buffer.alloc(readLength);
+  readWindowExact(fd, raw, readLength, readStart);
+  const startsAtLineBoundary = !hasPrecedingByte || raw[0] === 0x0a;
+  const buffer = hasPrecedingByte ? raw.subarray(1) : raw;
+  const lines = buffer.toString("utf8").split("\n");
+  // At a nonzero offset, discard the first line only when it starts mid-line (preceding byte is not LF).
+  if (!startsAtLineBoundary) lines.shift();
 
   const extracted = new Set<string>();
   for (const line of lines) {
@@ -520,14 +534,13 @@ function metadataForAntigravity(
     // No-Git fallback applies ONLY when ALL extracted paths lack a Git root and every one is contained.
     return { root: allPathsInWorkspace ? workspace : undefined, allPathsInWorkspace };
   } catch (error) {
-    if (isUnreadableCandidateIoError(error)) {
+    if (error instanceof IndeterminateDiscoveryIoError) {
       throw error;
     }
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (typeof code !== "string" || !NON_IO_PATH_ERROR_CODES.has(code)) {
-      throw new IndeterminateDiscoveryIoError("Failed resolving Antigravity workspace paths", { cause: error });
+    if (isBenignPathError(error)) {
+      return { allPathsInWorkspace: false };
     }
-    return { allPathsInWorkspace: false };
+    throw new IndeterminateDiscoveryIoError("Failed resolving Antigravity workspace paths", { cause: error });
   }
 }
 
@@ -871,10 +884,8 @@ export async function discoverSessionsWithMeta(
   const resolveRootDirectory = (path: string): VerifiedPath | undefined => {
     try {
       return canonicalDirectory(path);
-    } catch (error) {
-      if (isUnreadableCandidateIoError(error)) {
-        rootResolutionErrored = true;
-      }
+    } catch {
+      rootResolutionErrored = true;
       return undefined;
     }
   };
@@ -1023,10 +1034,10 @@ export async function discoverSessionsWithMeta(
         candidate.descriptor, "generic", source, true, realWorkspace,
       )));
     } catch (error) {
-      if (isUnreadableCandidateIoError(error)) {
+      if (!isBenignCandidateSourceError(error)) {
         metadataReadErrored = true;
       }
-      // Ignore unsafe or disappearing sources.
+      // Ignore unsafe or disappearing sources; fail closed on unexpected filesystem errors.
     }
   }
 
@@ -1048,10 +1059,10 @@ export async function discoverSessionsWithMeta(
           candidate.descriptor, "generic", source, false, undefined,
         )));
       } catch (error) {
-        if (isUnreadableCandidateIoError(error)) {
+        if (!isBenignCandidateSourceError(error)) {
           metadataReadErrored = true;
         }
-        // Ignore unsafe or disappearing sources.
+        // Ignore unsafe or disappearing sources; fail closed on unexpected filesystem errors.
       }
       continue;
     }
@@ -1096,10 +1107,10 @@ export async function discoverSessionsWithMeta(
         }));
       }
     } catch (error) {
-      if (isUnreadableCandidateIoError(error)) {
+      if (!isBenignCandidateSourceError(error)) {
         metadataReadErrored = true;
       }
-      // Ignore unsafe or unreadable sources.
+      // Ignore unsafe or disappearing sources; fail closed on unexpected filesystem errors.
     }
   }
 
