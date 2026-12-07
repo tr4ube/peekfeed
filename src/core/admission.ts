@@ -53,6 +53,14 @@ function validateMaxGuests(maxGuests: unknown): number {
   return maxGuests;
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as PromiseLike<unknown>).then === "function"
+  );
+}
+
 function detachString(value: string): string {
   if (value.length === 0) {
     return "";
@@ -156,19 +164,26 @@ export class AdmissionController {
     }
     const now = this.clock();
 
-    while (this.guests.size >= this.maxGuests) {
-      if (!this.evictOldestTerminalGuest()) {
+    if (this.guests.size >= this.maxGuests) {
+      if (!this.evictOldestTerminalGuest() || this.guests.size >= this.maxGuests) {
         throw new Error("Maximum guest admission capacity reached");
       }
     }
 
-    rawBeforeInsert?.();
-
-    while (this.guests.size >= this.maxGuests) {
-      if (!this.evictOldestTerminalGuest()) {
-        throw new Error("Maximum guest admission capacity reached");
+    if (rawBeforeInsert !== undefined) {
+      const guardResult: unknown = rawBeforeInsert();
+      if (isPromiseLike(guardResult)) {
+        try {
+          guardResult.then(undefined, () => {});
+        } catch {
+          // Ignore synchronous errors from custom thenables before failing closed.
+        }
+        throw new TypeError("beforeInsert guard must be synchronous");
       }
-      rawBeforeInsert?.();
+    }
+
+    if (this.guests.size >= this.maxGuests) {
+      throw new Error("Maximum guest admission capacity reached");
     }
 
     const autoApprove = this.mode === "auto";
@@ -290,12 +305,8 @@ export class AdmissionController {
       for (const listener of Array.from(this.evictionListeners)) {
         try {
           const result: unknown = listener({ ...evicted });
-          if (
-            (typeof result === "object" || typeof result === "function") &&
-            result !== null &&
-            typeof (result as PromiseLike<unknown>).then === "function"
-          ) {
-            (result as PromiseLike<unknown>).then(undefined, () => {});
+          if (isPromiseLike(result)) {
+            result.then(undefined, () => {});
           }
         } catch {
           // Isolate listener errors so every eviction subscriber runs and admission completes cleanly.

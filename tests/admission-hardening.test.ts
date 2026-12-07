@@ -243,6 +243,149 @@ describe("AdmissionController hardening", () => {
       ).toThrow(TypeError);
     });
 
+    test("bounded eviction fails closed instead of looping when eviction listener or beforeInsert refills and terminates a guest", () => {
+      let now = 500;
+      const controller = new AdmissionController(() => now++, "manual", { maxGuests: 1 });
+
+      // 1. Eviction listener reentrantly calls knock() + deny() on the freed slot
+      const initial = controller.knock({ guestName: "InitialTerminal" });
+      controller.deny(initial.guestId, "make_terminal");
+
+      let evictionCalls = 0;
+      let reentrantReplacement: GuestRecord | undefined;
+      const unsubscribe = controller.onEvict(() => {
+        evictionCalls += 1;
+        reentrantReplacement = controller.knock({ guestName: `EvictRefill-${evictionCalls}` });
+        controller.deny(reentrantReplacement.guestId, "reentrant_deny");
+      });
+
+      try {
+        expect(() => controller.knock({ guestName: "OuterShouldFailClosed" })).toThrow(
+          "Maximum guest admission capacity reached",
+        );
+        expect(evictionCalls).toBe(1);
+        expect(reentrantReplacement?.guestName).toBe("EvictRefill-1");
+        const remaining = controller.listAll();
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0]?.guestId).toBe(reentrantReplacement?.guestId);
+        expect(remaining[0]?.state).toBe("denied");
+      } finally {
+        unsubscribe();
+      }
+
+      // 2. beforeInsert guard refills and immediately denies the freed slot
+      let guardEvictions = 0;
+      const unsubscribeCount = controller.onEvict(() => {
+        guardEvictions += 1;
+      });
+      let guardCalls = 0;
+      let guardReplacement: GuestRecord | undefined;
+
+      try {
+        expect(() =>
+          controller.knock(
+            { guestName: "OuterAfterGuardRefill" },
+            {
+              beforeInsert: () => {
+                guardCalls += 1;
+                guardReplacement = controller.knock({ guestName: "GuardRefill" });
+                controller.deny(guardReplacement.guestId, "guard_deny");
+              },
+            },
+          ),
+        ).toThrow("Maximum guest admission capacity reached");
+        expect(guardEvictions).toBe(1);
+        expect(guardCalls).toBe(1);
+        const remaining = controller.listAll();
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0]?.guestId).toBe(guardReplacement?.guestId);
+        expect(remaining[0]?.state).toBe("denied");
+      } finally {
+        unsubscribeCount();
+      }
+    });
+
+    test("rejects async or thenable beforeInsert guards synchronously without admitting guest or causing unhandledRejection", async () => {
+      let now = 900;
+      const controller = new AdmissionController(() => now++, "auto", { maxGuests: 4 });
+
+      const unhandledRejections: unknown[] = [];
+      const onUnhandledRejection = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandledRejection);
+
+      const assertSyncTypeError = (fn: () => unknown) => {
+        let caught: unknown;
+        try {
+          fn();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(TypeError);
+        expect((caught as Error).message).toBe("beforeInsert guard must be synchronous");
+      };
+
+      try {
+        // 1. Immediate async rejecting guard
+        assertSyncTypeError(() =>
+          controller.knock(
+            { guestName: "ImmediateAsyncReject" },
+            {
+              beforeInsert: async () => {
+                throw new Error("immediate async guard failure");
+              },
+            },
+          ),
+        );
+
+        // 2. Delayed async rejecting guard
+        assertSyncTypeError(() =>
+          controller.knock(
+            { guestName: "DelayedAsyncReject" },
+            {
+              beforeInsert: async () => {
+                await Promise.resolve();
+                throw new Error("delayed async guard failure");
+              },
+            },
+          ),
+        );
+
+        // 3. Async resolving guard is also rejected synchronously
+        assertSyncTypeError(() =>
+          controller.knock(
+            { guestName: "AsyncResolveGuard" },
+            {
+              beforeInsert: async () => {},
+            },
+          ),
+        );
+
+        // 4. Custom rejecting thenable object
+        assertSyncTypeError(() =>
+          controller.knock(
+            { guestName: "CustomThenableGuard" },
+            {
+              beforeInsert: (() => ({
+                then(_onFulfilled?: unknown, onRejected?: (err: unknown) => void) {
+                  queueMicrotask(() => onRejected?.(new Error("custom thenable failure")));
+                },
+              })) as unknown as () => void,
+            },
+          ),
+        );
+
+        // Flush microtasks and a timer turn so any unhandled rejection would surface
+        await new Promise((resolve) => setTimeout(resolve, 25));
+
+        expect(unhandledRejections).toEqual([]);
+        expect(controller.listAll()).toEqual([]);
+      } finally {
+        process.off("unhandledRejection", onUnhandledRejection);
+      }
+    });
+
     test("eviction subscriber stopping or expiring session mid-admission aborts insertion and issues no guest token", async () => {
       // 1. Unit check: eviction subscriber calls session.stop()
       let now = 1_000;
@@ -925,7 +1068,7 @@ describe("AdmissionController hardening", () => {
       const parentBytes = 1024 * 1024;
       const sliceOffset = 512 * 1024;
       const sliceLength = 40;
-      const guestCount = 40; // 40 * 4 fields * 1 MiB = 160 MiB of parent buffers if retained
+      const guestCount = 64; // 64 MiB per single leaked field (256 MiB across all 4 fields)
 
       const makeShortSlice = (index: number, tag: string): { slice: string; expected: string } => {
         const fillByte = 65 + (index % 26);
@@ -995,9 +1138,10 @@ describe("AdmissionController hardening", () => {
       }
 
       // Detached 40-char strings hold ~a few KiB total (delta < 5 MiB);
-      // retaining the 160 * 1 MiB parent backing stores pushes delta above ~150 MiB.
+      // retaining even ONE field's 64 * 1 MiB parent backing stores pushes delta above ~64 MiB
+      // (2x the 32 MiB threshold), while all 4 fields would exceed ~256 MiB.
       const retainedDeltaBytes = heapAfter - heapBefore;
-      expect(retainedDeltaBytes).toBeLessThan(48 * 1024 * 1024);
+      expect(retainedDeltaBytes).toBeLessThan(32 * 1024 * 1024);
     });
   });
 
