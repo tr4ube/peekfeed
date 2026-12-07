@@ -899,24 +899,55 @@ const SHARED_VIEWER_JS = String.raw`
         }
       }
     }
+    function isPlainRecordObject(value) {
+      return (
+        Boolean(value) &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        Object.prototype.toString.call(value) === "[object Object]"
+      );
+    }
+    function hasClientOnlySeqFields(ev) {
+      if (!ev || typeof ev !== "object") return false;
+      return (
+        Object.prototype.hasOwnProperty.call(ev, "firstSeq") ||
+        Object.prototype.hasOwnProperty.call(ev, "latestSeq") ||
+        "firstSeq" in ev ||
+        "latestSeq" in ev
+      );
+    }
+    function normalizeWireEvent(ev) {
+      if (!isPlainRecordObject(ev)) return null;
+      const hasSeqProp = Object.prototype.hasOwnProperty.call(ev, "seq") || "seq" in ev;
+      if (hasSeqProp && ev.seq !== undefined) {
+        if (typeof ev.seq !== "number" || !Number.isSafeInteger(ev.seq) || ev.seq <= 0) {
+          return null;
+        }
+      }
+      if (!hasClientOnlySeqFields(ev)) return ev;
+      const copy = Object.assign({}, ev);
+      delete copy.firstSeq;
+      delete copy.latestSeq;
+      return copy;
+    }
     function eventSortSeq(ev) {
       if (!ev) return 0;
-      if (typeof ev.firstSeq === "number") return ev.firstSeq;
-      if (typeof ev.seq === "number") return ev.seq;
+      if (typeof ev.firstSeq === "number" && Number.isFinite(ev.firstSeq)) return ev.firstSeq;
+      if (typeof ev.seq === "number" && Number.isFinite(ev.seq)) return ev.seq;
       return 0;
     }
     function eventLatestSeq(ev) {
       if (!ev) return null;
-      if (typeof ev.latestSeq === "number") return ev.latestSeq;
-      if (typeof ev.seq === "number") return ev.seq;
+      if (typeof ev.latestSeq === "number" && Number.isFinite(ev.latestSeq)) return ev.latestSeq;
+      if (typeof ev.seq === "number" && Number.isFinite(ev.seq)) return ev.seq;
       return null;
     }
     function upsertEventRecord(list, byId, seenNoIdSeqs, ev, opts) {
       if (!ev) return { changed: false, isNew: false, latestSeq: null };
       const replaceSameSeq = Boolean(opts && (opts.replaceSameSeq || opts.authoritative));
-      const incomingFirst = typeof ev.firstSeq === "number"
+      const incomingFirst = typeof ev.firstSeq === "number" && Number.isFinite(ev.firstSeq)
         ? ev.firstSeq
-        : (typeof ev.seq === "number" ? ev.seq : null);
+        : (typeof ev.seq === "number" && Number.isFinite(ev.seq) ? ev.seq : null);
       const incomingLatest = eventLatestSeq(ev);
       const hasId = ev.id != null && ev.id !== "";
 
@@ -1005,7 +1036,9 @@ const SHARED_VIEWER_JS = String.raw`
       const seenNoIdSeqs = new Set();
       if (!Array.isArray(events)) return list;
       for (let i = 0; i < events.length; i += 1) {
-        upsertEventRecord(list, byId, seenNoIdSeqs, events[i]);
+        const wireEv = normalizeWireEvent(events[i]);
+        if (!wireEv) continue;
+        upsertEventRecord(list, byId, seenNoIdSeqs, wireEv);
       }
       return list;
     }
@@ -3950,25 +3983,27 @@ ${SHARED_VIEWER_JS}
 
     function pushResyncLiveBuffer(buf, ev, revision, rawText) {
       if (!buf) return false;
+      const wireEv = normalizeWireEvent(ev);
+      if (!wireEv) return false;
       const revStr = revision !== null && revision !== undefined ? String(revision) : null;
       if (buf.overflowed) {
         if (!buf.dropOnOverflow) {
-          recordResyncOverflowEvent(ev, revStr);
+          recordResyncOverflowEvent(wireEv, revStr);
         }
         return false;
       }
-      const itemBytes = estimateResyncLiveEventBytes(ev, rawText);
+      const itemBytes = estimateResyncLiveEventBytes(wireEv, rawText);
       if (buf.items.length >= buf.maxCount || buf.bytes + itemBytes > buf.maxBytes) {
         buf.overflowed = true;
         if (buf.dropOnOverflow) {
           buf.items.length = 0;
           buf.bytes = 0;
         } else {
-          recordResyncOverflowEvent(ev, revStr);
+          recordResyncOverflowEvent(wireEv, revStr);
         }
         return false;
       }
-      buf.items.push({ ev, revision });
+      buf.items.push({ ev: wireEv, revision });
       buf.bytes += itemBytes;
       return true;
     }
@@ -4038,8 +4073,9 @@ ${SHARED_VIEWER_JS}
     }
 
     function addEventDedup(ev, outcome, opts) {
-      if (!ev || !isEventAllowedByDisclosure(ev, disclosureLevel)) return false;
-      const safeEv = sanitizeEventForClientDisclosure(ev, disclosureLevel);
+      const wireEv = normalizeWireEvent(ev);
+      if (!wireEv || !isEventAllowedByDisclosure(wireEv, disclosureLevel)) return false;
+      const safeEv = sanitizeEventForClientDisclosure(wireEv, disclosureLevel);
       const incomingLatest = eventLatestSeq(safeEv);
       if (incomingLatest != null && incomingLatest > maxSeenSeq) {
         maxSeenSeq = incomingLatest;
@@ -4278,7 +4314,7 @@ ${SHARED_VIEWER_JS}
       const candidates = [];
       for (let i = 0; i < bufferedItems.length; i += 1) {
         const entry = bufferedItems[i];
-        const rawEv = entry && entry.ev ? entry.ev : entry;
+        const rawEv = normalizeWireEvent(entry && entry.ev ? entry.ev : entry);
         const entryRev = entry && entry.ev !== undefined ? entry.revision : null;
         if (!rawEv || !isEventAllowedByDisclosure(rawEv, effLevel)) continue;
         if (!isSseEventCompatibleWithRevision(rawEv, entryRev, expectedStr)) continue;
@@ -4386,12 +4422,7 @@ ${SHARED_VIEWER_JS}
     }
 
     function isValidStreamEventsPage(payload, requestedCursor) {
-      const isPlainObject =
-        Boolean(payload) &&
-        typeof payload === "object" &&
-        !Array.isArray(payload) &&
-        Object.prototype.toString.call(payload) === "[object Object]";
-      if (!isPlainObject) return false;
+      if (!isPlainRecordObject(payload)) return false;
       if (!Object.prototype.hasOwnProperty.call(payload, "events") || !Array.isArray(payload.events)) {
         return false;
       }
@@ -4412,7 +4443,10 @@ ${SHARED_VIEWER_JS}
       let prevSeq = requestedCursor;
       for (let i = 0; i < payload.events.length; i += 1) {
         const ev = payload.events[i];
-        if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+        if (!isPlainRecordObject(ev)) {
+          return false;
+        }
+        if (hasClientOnlySeqFields(ev)) {
           return false;
         }
         if (typeof ev.seq !== "number" || !Number.isSafeInteger(ev.seq) || ev.seq <= prevSeq) {
@@ -4679,10 +4713,11 @@ ${SHARED_VIEWER_JS}
           for (let i = 0; i < freshEvents.length; i += 1) {
             const ev = freshEvents[i];
             if (isSnapshotMode) {
-              if (!ev || !isEventAllowedByDisclosure(ev, effectiveLevel)) continue;
-              const safeEv = sanitizeEventForClientDisclosure(ev, effectiveLevel, { config: expectedCfg });
+              const wireEv = normalizeWireEvent(ev);
+              if (!wireEv || !isEventAllowedByDisclosure(wireEv, effectiveLevel)) continue;
+              const safeEv = sanitizeEventForClientDisclosure(wireEv, effectiveLevel, { config: expectedCfg });
               const evLatest = eventLatestSeq(safeEv);
-              const evEarliest = typeof safeEv.firstSeq === "number" ? safeEv.firstSeq : evLatest;
+              const evEarliest = evLatest;
               if (evEarliest != null && (firstReturnedSeq === null || evEarliest < firstReturnedSeq)) {
                 firstReturnedSeq = evEarliest;
               }
@@ -6184,6 +6219,13 @@ ${SHARED_VIEWER_JS}
         }
         let ev;
         try { ev = JSON.parse(msg.data); } catch { return; }
+        if (!isPlainRecordObject(ev) || hasClientOnlySeqFields(ev)) {
+          return;
+        }
+        ev = normalizeWireEvent(ev);
+        if (!ev) {
+          return;
+        }
         if (disclosureResyncPending) {
           lastSseMessageAt = Date.now();
           sseErrored = false;

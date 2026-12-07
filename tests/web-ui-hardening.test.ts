@@ -7499,4 +7499,294 @@ describe("Web UI Hardening regressions", () => {
       expect(h.api.getState().received.length, tc.label).toBe(504);
     }
   });
+
+  test("Astra R12-1: forged client-only firstSeq/latestSeq on wire events cannot advance maxSeenSeq or snapshotMaxSeq across polling, backlog pagination, SSE, or direct dedup", async () => {
+    const makeEv = (seq: number, extra: Record<string, unknown> = {}) => ({
+      id: `r12_ev_${seq}`,
+      seq,
+      kind: "activity",
+      ts: 40_000 + seq,
+      payload: { toolName: "bash", summary: `Step ${seq}` },
+      redactions: { count: 0, categories: [] },
+      ...extra,
+    });
+    const validEvents = [1, 2, 3, 4, 5].map((seq) => makeEv(seq));
+    const disclosureMeta = {
+      disclosureLevel: "activity_plus_chat",
+      disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    };
+
+    const forgedRowCases: Array<{ label: string; extra: Record<string, unknown> }> = [
+      { label: "forged latestSeq: 500 on seq: 1 (exact Astra repro)", extra: { latestSeq: 500 } },
+      { label: "forged firstSeq: 500 on seq: 1", extra: { firstSeq: 500 } },
+      { label: "forged firstSeq: 0 and latestSeq: 500 on seq: 1", extra: { firstSeq: 0, latestSeq: 500 } },
+      { label: "matching client-only firstSeq/latestSeq on wire event", extra: { firstSeq: 1, latestSeq: 1 } },
+    ];
+
+    // Part A: pollIncrementalEvents() rejects pages whose wire events carry firstSeq/latestSeq
+    // without advancing maxSeenSeq (0 -> 500) or skipping events 2+.
+    for (const tc of forgedRowCases) {
+      let serveForged = true;
+      const requestedAfterSeqs: number[] = [];
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: disclosureMeta.disclosure,
+                disclosureRevision: disclosureMeta.disclosureRevision,
+                allowedGuestViews: disclosureMeta.allowedGuestViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const m = /afterSeq=(\d+)/.exec(url);
+            const afterSeq = m ? Number(m[1]) : 0;
+            requestedAfterSeqs.push(afterSeq);
+            if (serveForged) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: [makeEv(1, tc.extra)],
+                  nextCursor: 1,
+                  ...disclosureMeta,
+                }),
+              };
+            }
+            const slice = validEvents.filter((ev) => ev.seq > afterSeq);
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: slice,
+                nextCursor: slice.length > 0 ? slice[slice.length - 1]!.seq : afterSeq,
+                ...disclosureMeta,
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r12_poll", "tok_r12_poll");
+      h.api.setDisclosureLevel("activity_plus_chat");
+      h.api.setSseErrored(true);
+      h.scheduledTimeouts.length = 0;
+
+      // Poll #1 receives forged wire row with nextCursor: 1 -> MUST reject and keep maxSeenSeq at 0
+      await h.api.pollIncrementalEvents({ waitMs: 20000 });
+      expect(requestedAfterSeqs, tc.label).toEqual([0]);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(0);
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+      expect(h.scheduledTimeouts.filter((t) => t.ms === 50).length, tc.label).toBe(0);
+
+      // Poll #2 from afterSeq=0 recovers events 1..5 without skipping events 2+
+      serveForged = false;
+      await h.api.pollIncrementalEvents({ waitMs: 20000 });
+      expect(requestedAfterSeqs, tc.label).toEqual([0, 0]);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(5);
+      expect(h.api.getState().received.map((e) => e.seq), tc.label).toEqual([1, 2, 3, 4, 5]);
+    }
+
+    // Part B: fetchAuthorizedBacklog() (snapshot mode, non-snapshot mode, and full resync retry)
+    // rejects pages with client-only firstSeq/latestSeq so snapshotMaxSeq/maxSeenSeq NEVER jumps to 500
+    // and events 2+ are NEVER skipped on retry.
+    for (const tc of forgedRowCases) {
+      let serveForged = true;
+      const requestedAfterSeqs: number[] = [];
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: disclosureMeta.disclosure,
+                disclosureRevision: disclosureMeta.disclosureRevision,
+                allowedGuestViews: disclosureMeta.allowedGuestViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            const m = /afterSeq=(\d+)/.exec(url);
+            const afterSeq = m ? Number(m[1]) : 0;
+            requestedAfterSeqs.push(afterSeq);
+            if (serveForged) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  events: [makeEv(1, tc.extra)],
+                  nextCursor: 1,
+                  ...disclosureMeta,
+                }),
+              };
+            }
+            const slice = validEvents.filter((ev) => ev.seq > afterSeq);
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: slice,
+                nextCursor: slice.length > 0 ? slice[slice.length - 1]!.seq : afterSeq,
+                ...disclosureMeta,
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r12_backlog", "tok_r12_backlog");
+      h.api.setDisclosureLevel("activity_plus_chat");
+
+      // Snapshot mode rejects without committing or jumping snapshotMaxSeq/maxSeenSeq to 500
+      const snapRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch, {
+        rebuildSnapshot: true,
+        replaceSameSeq: true,
+      });
+      expect(snapRes.complete, tc.label).toBe(false);
+      expect(snapRes.failed, tc.label).toBe(true);
+      expect(snapRes.invalidPage, tc.label).toBe(true);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(0);
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+
+      // Non-snapshot mode also rejects without advancing maxSeenSeq
+      const nonSnapRes = await h.api.fetchAuthorizedBacklog(h.api.getState().syncEpoch);
+      expect(nonSnapRes.complete, tc.label).toBe(false);
+      expect(nonSnapRes.failed, tc.label).toBe(true);
+      expect(nonSnapRes.invalidPage, tc.label).toBe(true);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(0);
+      expect(h.api.getState().received.length, tc.label).toBe(0);
+
+      // End-to-end resync retries cleanly once the page is valid and delivers events 1..5
+      h.scheduledTimeouts.length = 0;
+      await h.api.resyncAfterDisclosureChange();
+      expect(h.api.getState().disclosureResyncPending, tc.label).toBe(true);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(0);
+
+      const retryTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 300);
+      expect(retryTimer, tc.label).toBeDefined();
+      serveForged = false;
+      retryTimer!.fn();
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(h.api.getState().disclosureResyncPending, tc.label).toBe(false);
+      expect(h.api.getState().maxSeenSeq, tc.label).toBe(5);
+      expect(h.api.getState().received.map((e) => e.seq), tc.label).toEqual([1, 2, 3, 4, 5]);
+      expect(requestedAfterSeqs.every((seq) => seq <= 5), tc.label).toBe(true);
+    }
+
+    // Part C: SSE stream_event rejects forged client-only firstSeq/latestSeq (both live and buffered),
+    // and direct addEventDedup() strips client-only sequence fields and derives them strictly from seq.
+    {
+      let releaseResyncPage!: () => void;
+      let holdResyncPage = false;
+
+      const h = createGuestHarness({
+        fetchImpl: async (url) => {
+          if (url === "/api/stream/status") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                state: "active",
+                disclosure: disclosureMeta.disclosure,
+                disclosureRevision: disclosureMeta.disclosureRevision,
+                allowedGuestViews: disclosureMeta.allowedGuestViews,
+                activeFiles: [],
+              }),
+            };
+          }
+          if (url.startsWith("/api/stream/events")) {
+            if (holdResyncPage) {
+              await new Promise<void>((resolve) => {
+                releaseResyncPage = resolve;
+              });
+              holdResyncPage = false;
+            }
+            const m = /afterSeq=(\d+)/.exec(url);
+            const afterSeq = m ? Number(m[1]) : 0;
+            const slice = afterSeq === 0 ? [makeEv(1), makeEv(2)] : [];
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                events: slice,
+                nextCursor: slice.length > 0 ? slice[slice.length - 1]!.seq : afterSeq,
+                ...disclosureMeta,
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+
+      h.api.setGuestAuth("g_r12_sse", "tok_r12_sse");
+      h.api.enterLive();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const es = h.createdEventSources[0]!;
+      const emitSse = (type: string, data: unknown) => {
+        const fns = es.listeners.get(type) ?? [];
+        for (const fn of fns) fn({ data: JSON.stringify(data) });
+      };
+
+      emitSse("disclosure", {
+        level: disclosureMeta.disclosureLevel,
+        allowedGuestViews: disclosureMeta.allowedGuestViews,
+        disclosureRevision: disclosureMeta.disclosureRevision,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(h.api.getState().maxSeenSeq).toBe(2);
+
+      // Live SSE frame carrying forged latestSeq/firstSeq is rejected cleanly
+      emitSse("stream_event", makeEv(3, { latestSeq: 500 }));
+      emitSse("stream_event", makeEv(3, { firstSeq: 500 }));
+      expect(h.api.getState().maxSeenSeq).toBe(2);
+      expect(h.api.getState().received.map((e) => e.seq)).toEqual([1, 2]);
+
+      // Valid SSE frame seq 3 is accepted and advances maxSeenSeq strictly to 3
+      emitSse("stream_event", makeEv(3));
+      expect(h.api.getState().maxSeenSeq).toBe(3);
+      expect(h.api.getState().received.map((e) => e.seq)).toEqual([1, 2, 3]);
+
+      // Buffered SSE frame during disclosure resync carrying forged latestSeq is also dropped
+      holdResyncPage = true;
+      const resyncPromise = h.api.resyncAfterDisclosureChange();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(h.api.getState().disclosureResyncPending).toBe(true);
+      emitSse("stream_event", makeEv(4, { latestSeq: 500 }));
+      expect(h.api.getState().activeResyncLiveBuffer.length).toBe(0);
+      emitSse("stream_event", makeEv(4));
+      expect(h.api.getState().activeResyncLiveBuffer.length).toBe(1);
+      releaseResyncPage();
+      await resyncPromise;
+      expect(h.api.getState().disclosureResyncPending).toBe(false);
+      expect(h.api.getState().maxSeenSeq).toBe(4);
+      expect(h.api.getState().received.map((e) => e.seq)).toEqual([1, 2, 4]);
+
+      // Direct addEventDedup() defense-in-depth strips forged firstSeq/latestSeq and derives both from seq
+      const added = h.api.addEventDedup(makeEv(5, { firstSeq: 0, latestSeq: 500 }));
+      expect(added).toBe(true);
+      expect(h.api.getState().maxSeenSeq).toBe(5);
+      const stored5 = h.api.getState().received.find((e) => e.id === "r12_ev_5") as
+        | { seq?: number; firstSeq?: number; latestSeq?: number }
+        | undefined;
+      expect(stored5?.seq).toBe(5);
+      expect(stored5?.firstSeq).toBe(5);
+      expect(stored5?.latestSeq).toBe(5);
+    }
+  });
 });
