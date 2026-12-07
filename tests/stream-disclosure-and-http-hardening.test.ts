@@ -1,12 +1,24 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ProjectedStreamEvent, RawAttachment } from "../src/core/model.ts";
 import {
   sanitizeProjectedEventForDisclosure,
   SharedStreamSession,
 } from "../src/core/stream.ts";
-import { PeekfeedSidecarServer } from "../src/server/http.ts";
+import {
+  isValidRawEvent,
+  isValidRawEventBatch,
+  PeekfeedSidecarServer,
+} from "../src/server/http.ts";
+import {
+  PeekfeedLauncherServer,
+  type ActiveShareSummary,
+} from "../src/server/launcher.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
 import { renderGuestUiHtml } from "../src/index.ts";
 
@@ -4836,5 +4848,226 @@ describe("Astra re-review round 3 regression tests", () => {
     expect(getEl("g-files-toggle").classList.contains("hidden")).toBe(true);
     expect(getEl("g-files").innerHTML).toBe("");
     expect(api.getSelectedFileFilter()).toBeNull();
+  });
+});
+
+describe("Astra round 4 Finding 5: launcher advertised ingest URL enforces strict atomic batch validation", () => {
+  test("shared strict validators reject malformed events, out-of-range timestamps, and sparse arrays", () => {
+    const validGoal = {
+      id: "valid-goal-1",
+      ts: 1_700_000_000_000,
+      kind: "goal_update",
+      goal: "Ship strict validation",
+    };
+    expect(isValidRawEvent(validGoal)).toBe(true);
+    expect(isValidRawEventBatch([validGoal])).toBe(true);
+    expect(isValidRawEventBatch([])).toBe(true);
+
+    // Out-of-range JS Date timestamps
+    expect(isValidRawEvent({ ...validGoal, ts: 1e20 })).toBe(false);
+    expect(isValidRawEvent({ ...validGoal, ts: -8_640_000_000_000_001 })).toBe(false);
+    // Boundary JS Date timestamps are valid
+    expect(isValidRawEvent({ ...validGoal, ts: 8_640_000_000_000_000 })).toBe(true);
+    expect(isValidRawEvent({ ...validGoal, ts: -8_640_000_000_000_000 })).toBe(true);
+
+    // Sparse array with an empty slot must be rejected
+    const sparse: unknown[] = [];
+    sparse[1] = validGoal;
+    expect(isValidRawEventBatch(sparse)).toBe(false);
+  });
+
+  test("launcher POST /api/host/ingest atomically rejects mixed valid + invalid batches with HTTP 400 and zero emitted events", async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-launcher-ingest-"));
+    const workspaceDir = join(tmpRoot, "repo");
+    const consentConfigDir = join(tmpRoot, "config");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(consentConfigDir, { recursive: true });
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      port: 0,
+      consentConfigDir,
+      disableControlFile: true,
+      discoverOptions: {
+        workspaceDir,
+        includeDefaultAgentDirs: false,
+      },
+      renderHtml: () => "<html><body>launcher</body></html>",
+    });
+
+    try {
+      const started = await launcher.start();
+      const bootstrapRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: started.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+      });
+      expect(bootstrapRes.status).toBe(200);
+      const { sessionBearer } = (await bootstrapRes.json()) as { sessionBearer: string };
+
+      const getHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const postHeaders = {
+        Authorization: `Bearer ${sessionBearer}`,
+        "Content-Type": "application/json",
+        Origin: started.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+      };
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          clientRequestId: randomUUID(),
+          target: { kind: "t3_ingest", title: "Strict launcher ingest test" },
+          admissionMode: "auto",
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const share = (await startRes.json()) as ActiveShareSummary;
+      expect(share.ingestUrl).toBe(`${started.localUrl}/api/host/ingest`);
+
+      const hostMeta = JSON.parse(readFileSync(join(workspaceDir, share.hostMetaPath), "utf8")) as {
+        hostToken: string;
+        ingestUrl: string;
+      };
+      expect(hostMeta.ingestUrl).toBe(share.ingestUrl);
+
+      const ingestHeaders = {
+        Authorization: `Bearer ${hostMeta.hostToken}`,
+        "Content-Type": "application/json",
+      };
+
+      const knockRes = await fetch(`${share.localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "StrictIngestObserver" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const { guestToken } = (await knockRes.json()) as { guestToken: string };
+      const guestHeaders = { Authorization: `Bearer ${guestToken}` };
+
+      const validTs = Date.now() + 5_000;
+      const validPrefixEvent = {
+        id: "valid-prefix-must-not-emit",
+        ts: validTs,
+        kind: "goal_update",
+        goal: "Must not emit when sibling is invalid",
+      };
+
+      const invalidEvents: unknown[] = [
+        // Out-of-range Date timestamps
+        { id: "bad-ts-high", ts: 1e20, kind: "goal_update", goal: "Out of range high" },
+        { id: "bad-ts-low", ts: -1e20, kind: "goal_update", goal: "Out of range low" },
+        { id: "bad-ts-max-plus-1", ts: 8_640_000_000_000_001, kind: "goal_update", goal: "Max + 1" },
+        { id: "bad-ts-min-minus-1", ts: -8_640_000_000_000_001, kind: "goal_update", goal: "Min - 1" },
+        // Blank id
+        { id: "   ", ts: validTs + 1000, kind: "goal_update", goal: "Whitespace id" },
+        // Malformed kind-specific payload fields
+        { id: "bad-goal-missing", ts: validTs + 1000, kind: "goal_update" },
+        { id: "bad-goal-blank", ts: validTs + 1000, kind: "goal_update", goal: "   " },
+        { id: "bad-msg-role", ts: validTs + 1000, kind: "message", role: "superadmin", text: "hi" },
+        { id: "bad-msg-text", ts: validTs + 1000, kind: "message", role: "assistant", text: 42 },
+        { id: "bad-msg-speaker", ts: validTs + 1000, kind: "message", role: "user", text: "hi", speaker: { name: "A", kind: "invalid" } },
+        { id: "bad-msg-attachments", ts: validTs + 1000, kind: "message", role: "user", text: "hi", attachments: [{ id: "a1", name: "f.txt", mimeType: "text/plain", kind: "audio" }] },
+        { id: "bad-tool-name", ts: validTs + 1000, kind: "tool_call", toolName: "", summary: "ok" },
+        { id: "bad-tool-stdout", ts: validTs + 1000, kind: "tool_call", toolName: "Bash", summary: "ok", rawStdout: ["not-a-string"] },
+        { id: "bad-fc-type", ts: validTs + 1000, kind: "file_change", filePath: "src/app.ts", changeType: "chmod" },
+        { id: "bad-sub-status", ts: validTs + 1000, kind: "subagent_event", parentEventId: "p1", childId: "c1", title: "Worker", status: "unknown" },
+        { id: "bad-sub-touched", ts: validTs + 1000, kind: "subagent_event", parentEventId: "p1", childId: "c1", title: "Worker", status: "done", touchedFiles: ["ok.ts", 123] },
+        { id: "bad-ctx-overflow", ts: validTs + 1000, kind: "goal_update", goal: "ok", context: { observedPathsOverflowed: false } },
+      ];
+
+      for (const badEvent of invalidEvents) {
+        // Mixed valid + invalid batch must fail atomically with HTTP 400.
+        const batchRes = await fetch(share.ingestUrl, {
+          method: "POST",
+          headers: ingestHeaders,
+          body: JSON.stringify({ events: [validPrefixEvent, badEvent] }),
+        });
+        expect(batchRes.status).toBe(400);
+
+        // Single invalid event must also fail with HTTP 400.
+        const singleRes = await fetch(share.ingestUrl, {
+          method: "POST",
+          headers: ingestHeaders,
+          body: JSON.stringify(badEvent),
+        });
+        expect(singleRes.status).toBe(400);
+      }
+
+      // Zero events were emitted to either host state or guest stream!
+      const stateAfterReject = (await (
+        await fetch(`${started.localUrl}/api/host/shares/${share.shareId}/state`, {
+          headers: getHeaders,
+        })
+      ).json()) as {
+        events: ProjectedStreamEvent[];
+        status: { latestSeq: number; currentGoal?: string };
+      };
+      expect(stateAfterReject.events).toEqual([]);
+      expect(stateAfterReject.status.latestSeq).toBe(0);
+      expect(stateAfterReject.status.currentGoal).toBeUndefined();
+
+      const guestEventsAfterReject = (await (
+        await fetch(`${share.localUrl}/api/stream/events`, { headers: guestHeaders })
+      ).json()) as { events: ProjectedStreamEvent[] };
+      expect(guestEventsAfterReject.events).toEqual([]);
+
+      // /context.md stays healthy with HTTP 200.
+      const contextBeforeValid = await fetch(`${share.localUrl}/context.md`);
+      expect(contextBeforeValid.status).toBe(200);
+
+      // Valid batch (including JS Date boundaries) succeeds cleanly with HTTP 200.
+      const validBatchRes = await fetch(share.ingestUrl, {
+        method: "POST",
+        headers: ingestHeaders,
+        body: JSON.stringify({
+          events: [
+            {
+              id: "ok-launcher-goal",
+              ts: validTs + 5_000,
+              kind: "goal_update",
+              goal: "Valid launcher batch goal",
+            },
+            {
+              id: "ok-launcher-msg",
+              ts: 8_640_000_000_000_000,
+              kind: "message",
+              role: "assistant",
+              text: "Valid launcher batch message",
+            },
+          ],
+        }),
+      });
+      expect(validBatchRes.status).toBe(200);
+      const validBatchBody = (await validBatchRes.json()) as {
+        accepted: number;
+        dropped: number;
+      };
+      expect(validBatchBody.accepted).toBe(2);
+      expect(validBatchBody.dropped).toBe(0);
+
+      const guestEventsAfterValid = (await (
+        await fetch(`${share.localUrl}/api/stream/events`, { headers: guestHeaders })
+      ).json()) as { events: ProjectedStreamEvent[] };
+      expect(guestEventsAfterValid.events.map((e) => e.id)).toEqual([
+        "ok-launcher-goal",
+        "ok-launcher-msg",
+      ]);
+
+      const contextAfterValid = await fetch(`${share.localUrl}/context.md`);
+      expect(contextAfterValid.status).toBe(200);
+      expect(await contextAfterValid.text()).toContain("Valid launcher batch goal");
+    } finally {
+      await launcher.close();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

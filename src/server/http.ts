@@ -394,7 +394,7 @@ function isValidAttachments(value: unknown): boolean {
   return Array.isArray(value) && value.every(isValidAttachment);
 }
 
-function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
+export function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
   if (!isPlainObject(candidate)) {
     return false;
   }
@@ -455,6 +455,18 @@ function isValidRawEvent(candidate: unknown): candidate is RawAgentEvent {
     default:
       return false;
   }
+}
+
+export function isValidRawEventBatch(candidate: unknown): candidate is RawAgentEvent[] {
+  if (!Array.isArray(candidate)) {
+    return false;
+  }
+  for (let i = 0; i < candidate.length; i += 1) {
+    if (!isValidRawEvent(candidate[i])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function hasProxyHeaders(req: IncomingMessage): boolean {
@@ -1168,7 +1180,7 @@ export class PeekfeedSidecarServer {
 
         if (isBatchIngest) {
           const body = await readJsonBody(req);
-          if (!Array.isArray(body.events) || !body.events.every(isValidRawEvent)) {
+          if (!isValidRawEventBatch(body.events)) {
             sendJsonNoCors(res, 400, { error: "events must be an array of valid RawAgentEvent objects" });
             return;
           }
@@ -1274,7 +1286,7 @@ export class PeekfeedSidecarServer {
         if (isGenericIngest) {
           const body = await readJsonBody(req);
           if (Object.hasOwn(body, "events")) {
-            if (!Array.isArray(body.events) || !body.events.every(isValidRawEvent)) {
+            if (!isValidRawEventBatch(body.events)) {
               sendJsonNoCors(res, 400, { error: "events must be an array of valid RawAgentEvent objects" });
               return;
             }
