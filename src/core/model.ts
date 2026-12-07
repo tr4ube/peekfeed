@@ -58,6 +58,16 @@ export interface DisclosureConfig {
 
 export const DEFAULT_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
+/**
+ * Maximum magnitude (in ms from the Unix epoch) representable by JavaScript `Date`
+ * per ECMA-262 Time Values and Time Range (±8,640,000,000,000,000 ms).
+ */
+export const MAX_DATE_TIME_MS = 8_640_000_000_000_000;
+
+export function isValidDateTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_DATE_TIME_MS;
+}
+
 export const DEFAULT_DISCLOSURE_CONFIG: Readonly<DisclosureConfig> = {
   level: "activity_plus_chat",
   includeRawStdout: false,

@@ -4519,4 +4519,347 @@ describe("Astra security & correctness regression hardening", () => {
     expect(markdown).toContain("- [00:00:00] **assistant**: Exact max Date boundary");
     expect(markdown).toContain("- [22:13:20] **assistant**: Normal timestamp");
   });
+
+  test("29. missing project directory beneath an escaping symlink enforces canonical workspace and filter containment in previewEvent and ingest", () => {
+    if (sep !== "/") {
+      return;
+    }
+
+    const ws = createFixtureDir();
+    const outside = createFixtureDir();
+    const outsideSub = join(outside, "sub");
+    const packagesDir = join(ws, "packages");
+    const siblingSub = join(ws, "sibling", "sub");
+    mkdirSync(outsideSub, { recursive: true });
+    mkdirSync(packagesDir, { recursive: true });
+    mkdirSync(siblingSub, { recursive: true });
+
+    // Symlinks pointing outside workspace and to a sibling project inside workspace.
+    symlinkSync(outside, join(ws, "ext-link"));
+    symlinkSync(outside, join(packagesDir, "ext-nested"));
+    symlinkSync(outsideSub, join(ws, "ext-sub-link"));
+    symlinkSync(siblingSub, join(ws, "inws-sub-link"));
+    symlinkSync(join(outside, "does-not-exist"), join(ws, "dangling-link"));
+
+    // 1. Relative project filter whose final directory is missing beneath an escaping symlink.
+    const escapingRelScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "ext-link/missing-proj" },
+    };
+    const escapingNestedRelScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "packages/ext-nested/missing-proj/deep" },
+    };
+    const escapingAbsScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: join(ws, "ext-link/missing-proj") },
+    };
+    const danglingRelScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "dangling-link/missing-proj" },
+    };
+
+    // Direct isPathWithin checks fail closed for relative, workspace-relative, absolute, and // forms.
+    const absEscapingFile = join(ws, "ext-link/missing-proj/src/new.ts");
+    expect(isPathWithin("src/new.ts", "ext-link/missing-proj", "ext-link/missing-proj", ws)).toBe(false);
+    expect(isPathWithin("ext-link/missing-proj/src/new.ts", "ext-link/missing-proj", undefined, ws)).toBe(false);
+    expect(isPathWithin(absEscapingFile, "ext-link/missing-proj", undefined, ws)).toBe(false);
+    expect(isPathWithin(`/${absEscapingFile}`, "ext-link/missing-proj", undefined, ws)).toBe(false);
+    expect(
+      isPathWithin(
+        "src/new.ts",
+        "packages/ext-nested/missing-proj/deep",
+        "packages/ext-nested/missing-proj/deep",
+        ws,
+      ),
+    ).toBe(false);
+    expect(isPathWithin(absEscapingFile, join(ws, "ext-link/missing-proj"), undefined, ws)).toBe(false);
+    expect(isPathWithin("src/new.ts", "dangling-link/missing-proj", "dangling-link/missing-proj", ws)).toBe(false);
+
+    const prospectiveEvents: RawAgentEvent[] = [
+      {
+        id: "missing-proj-prospective-create",
+        ts: 100,
+        kind: "file_change",
+        filePath: "src/prospective.ts",
+        changeType: "create",
+        context: { repoPath: "ext-link/missing-proj" },
+      },
+      {
+        id: "missing-proj-deleted",
+        ts: 101,
+        kind: "file_change",
+        filePath: absEscapingFile,
+        changeType: "delete",
+      },
+      {
+        id: "missing-proj-tool",
+        ts: 102,
+        kind: "tool_call",
+        toolName: "Write",
+        summary: "Create prospective file",
+        filePath: "src/prospective.ts",
+        context: { repoPath: "ext-link/missing-proj" },
+      },
+      {
+        id: "missing-proj-context-only",
+        ts: 103,
+        kind: "goal_update",
+        goal: "Scaffold missing project",
+        context: { repoPath: "ext-link/missing-proj" },
+      },
+    ];
+
+    for (const sessionOpts of [{ workspaceRoot: ws }, { blocklist: { workspaceRoot: ws } }]) {
+      const relSession = new SharedStreamSession({
+        publisher: { kind: "custom", sessionId: "missing-proj-escape-rel" },
+        scope: escapingRelScope,
+        clock: () => 1_000,
+        ...sessionOpts,
+      });
+      for (const ev of prospectiveEvents) {
+        expect(evaluateScope(ev, escapingRelScope, { workspaceRoot: ws })).toEqual({
+          allowed: false,
+          reason: "repo_mismatch",
+        });
+        expect(relSession.previewEvent(ev)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+        expect(relSession.ingest(ev)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+      }
+      expect(relSession.ingestBatch(prospectiveEvents)).toEqual([]);
+      expect(relSession.getHostPreviewEvents()).toEqual([]);
+
+      const absSession = new SharedStreamSession({
+        publisher: { kind: "custom", sessionId: "missing-proj-escape-abs" },
+        scope: escapingAbsScope,
+        clock: () => 1_000,
+        ...sessionOpts,
+      });
+      for (const ev of prospectiveEvents) {
+        expect(absSession.previewEvent(ev)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+        expect(absSession.ingest(ev)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+      }
+    }
+
+    const nestedSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "missing-proj-escape-nested" },
+      scope: escapingNestedRelScope,
+      workspaceRoot: ws,
+      clock: () => 1_000,
+    });
+    const nestedEv: RawAgentEvent = {
+      id: "nested-missing-proj",
+      ts: 104,
+      kind: "file_change",
+      filePath: "src/index.ts",
+      changeType: "create",
+      context: { repoPath: "packages/ext-nested/missing-proj/deep" },
+    };
+    expect(nestedSession.previewEvent(nestedEv)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    expect(nestedSession.ingest(nestedEv)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+
+    const danglingSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "missing-proj-dangling" },
+      scope: danglingRelScope,
+      workspaceRoot: ws,
+      clock: () => 1_000,
+    });
+    const danglingEv: RawAgentEvent = {
+      id: "dangling-missing-proj",
+      ts: 105,
+      kind: "file_change",
+      filePath: "src/index.ts",
+      changeType: "create",
+      context: { repoPath: "dangling-link/missing-proj" },
+    };
+    expect(danglingSession.previewEvent(danglingEv)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+    expect(danglingSession.ingest(danglingEv)).toEqual({ status: "dropped", reason: "repo_mismatch" });
+
+    // 2. Legitimate missing project inside workspace allows prospective/deleted files inside it,
+    //    while still rejecting targets that escape workspace or project filter via symlink + `..`.
+    const legitMissingScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "future-proj" },
+    };
+    const legitSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "missing-proj-legit" },
+      scope: legitMissingScope,
+      workspaceRoot: ws,
+      clock: () => 1_000,
+    });
+
+    const legitProspectiveEv: RawAgentEvent = {
+      id: "legit-future-create",
+      ts: 200,
+      kind: "file_change",
+      filePath: "src/app.ts",
+      changeType: "create",
+      context: { repoPath: "future-proj" },
+    };
+    const legitDeletedEv: RawAgentEvent = {
+      id: "legit-future-delete",
+      ts: 201,
+      kind: "file_change",
+      filePath: join(ws, "future-proj/src/old.ts"),
+      changeType: "delete",
+    };
+    const escapeWsViaDotDotEv: RawAgentEvent = {
+      id: "future-escape-ws-dotdot",
+      ts: 202,
+      kind: "file_change",
+      filePath: "ext-sub-link/../future-proj/secret.ts",
+      changeType: "create",
+    };
+    const escapeFilterInWsEv: RawAgentEvent = {
+      id: "future-escape-filter-inws",
+      ts: 203,
+      kind: "file_change",
+      filePath: "inws-sub-link/../future-proj/secret.ts",
+      changeType: "create",
+    };
+
+    expect(legitSession.previewEvent(legitProspectiveEv).status).toBe("emitted");
+    expect(legitSession.ingest(legitProspectiveEv).status).toBe("emitted");
+    expect(legitSession.previewEvent(legitDeletedEv).status).toBe("emitted");
+    expect(legitSession.ingest(legitDeletedEv).status).toBe("emitted");
+
+    expect(legitSession.previewEvent(escapeWsViaDotDotEv)).toEqual({
+      status: "dropped",
+      reason: "repo_mismatch",
+    });
+    expect(legitSession.ingest(escapeWsViaDotDotEv)).toEqual({
+      status: "dropped",
+      reason: "repo_mismatch",
+    });
+    expect(legitSession.previewEvent(escapeFilterInWsEv)).toEqual({
+      status: "dropped",
+      reason: "repo_mismatch",
+    });
+    expect(legitSession.ingest(escapeFilterInWsEv)).toEqual({
+      status: "dropped",
+      reason: "repo_mismatch",
+    });
+  });
+
+  test("30. generic ingestion rejects out-of-Date-range timestamps (1e20, -1e20) under from_now cutoffs and renders safely in Markdown", async () => {
+    const now = 1_700_000_000_000;
+    const fromNowScope: StreamScope = {
+      kind: "session",
+      cutoff: { mode: "from_now", sinceTs: now },
+    };
+    const windowScope: StreamScope = {
+      kind: "session",
+      cutoff: { mode: "time_window", sinceTs: now - 5_000, untilTs: now + 5_000 },
+    };
+
+    const outOfRangeTimestamps = [1e20, -1e20, 8_640_000_000_000_001, -8_640_000_000_000_001];
+    const parsedOutOfRange: RawAgentEvent[] = [];
+
+    for (const [idx, badTs] of outOfRangeTimestamps.entries()) {
+      const parsed = parseGenericEventLine(
+        JSON.stringify({
+          id: `generic-oor-${idx}`,
+          ts: badTs,
+          kind: "message",
+          role: "assistant",
+          text: `Out-of-range payload ${idx}`,
+        }),
+        idx + 1,
+      );
+      expect(parsed).not.toBeNull();
+      expect(Number.isNaN(parsed!.ts)).toBe(true);
+      expect(evaluateScope(parsed!, fromNowScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+      expect(evaluateScope(parsed!, windowScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+      parsedOutOfRange.push(parsed!);
+
+      // Direct RawAgentEvent bypassing parseGenericEventLine also fails closed under from_now / time_window.
+      const directEv: RawAgentEvent = {
+        id: `direct-oor-${idx}`,
+        ts: badTs,
+        kind: "message",
+        role: "assistant",
+        text: `Direct out-of-range ${idx}`,
+      };
+      expect(evaluateScope(directEv, fromNowScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+      expect(evaluateScope(directEv, windowScope)).toEqual({ allowed: false, reason: "before_cutoff" });
+    }
+
+    // Omitted ts with an out-of-range fallbackTs also normalizes to NaN.
+    const badFallback = parseGenericEventLine(
+      JSON.stringify({ id: "bad-fallback", kind: "goal_update", goal: "Fallback check" }),
+      1,
+      1e20,
+    );
+    expect(badFallback).not.toBeNull();
+    expect(Number.isNaN(badFallback!.ts)).toBe(true);
+
+    // Exact ECMA-262 Date boundary values (±8,640,000,000,000,000 ms) remain representable.
+    const exactMax = parseGenericEventLine(
+      JSON.stringify({ id: "exact-max", ts: 8_640_000_000_000_000, kind: "goal_update", goal: "Max boundary" }),
+      1,
+    );
+    const exactMin = parseGenericEventLine(
+      JSON.stringify({ id: "exact-min", ts: -8_640_000_000_000_000, kind: "goal_update", goal: "Min boundary" }),
+      2,
+    );
+    expect(exactMax?.ts).toBe(8_640_000_000_000_000);
+    expect(exactMin?.ts).toBe(-8_640_000_000_000_000);
+
+    // End-to-end GenericJsonlAdapter.readHistory + SharedStreamSession with from_now cutoff.
+    const dir = createFixtureDir();
+    const jsonlPath = join(dir, "out-of-range.jsonl");
+    writeFileSync(
+      jsonlPath,
+      [
+        JSON.stringify({ id: "jsonl-future-1e20", ts: 1e20, kind: "message", role: "assistant", text: "Spoofed future" }),
+        JSON.stringify({ id: "jsonl-past-neg-1e20", ts: -1e20, kind: "message", role: "assistant", text: "Spoofed past" }),
+        JSON.stringify({ id: "jsonl-live-ok", ts: now + 500, kind: "message", role: "assistant", text: "Valid live note" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const adapter = new GenericJsonlAdapter({ filePath: jsonlPath });
+    const [desc] = await adapter.discoverSessions();
+    const history = await adapter.readHistory(desc!);
+    expect(history).toHaveLength(3);
+    expect(Number.isNaN(history[0]!.ts)).toBe(true);
+    expect(Number.isNaN(history[1]!.ts)).toBe(true);
+    expect(history[2]!.ts).toBe(now + 500);
+
+    const fromNowSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "generic-oor-from-now" },
+      scope: fromNowScope,
+      clock: () => now,
+    });
+    expect(fromNowSession.previewEvent(history[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowSession.ingest(history[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowSession.previewEvent(history[1]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    expect(fromNowSession.ingest(history[1]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+    const batchResults = fromNowSession.ingestBatch(history);
+    expect(batchResults).toHaveLength(1);
+    expect(batchResults[0]!.status).toBe("emitted");
+    expect(fromNowSession.getHostPreviewEvents().map((e) => e.id)).toEqual(["jsonl-live-ok"]);
+
+    // Under cutoff mode "all", ingested generic out-of-range events render safely in renderMarkdownContext().
+    const allSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "generic-oor-all" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      clock: () => now,
+    });
+    for (const ev of [...parsedOutOfRange, history[2]!]) {
+      expect(allSession.ingest(ev).status).toBe("emitted");
+    }
+
+    let markdown = "";
+    expect(() => {
+      markdown = allSession.renderMarkdownContext();
+    }).not.toThrow();
+    expect(markdown).toContain("- [--:--:--] **assistant**: Out-of-range payload 0");
+    expect(markdown).toContain("- [--:--:--] **assistant**: Out-of-range payload 1");
+    expect(markdown).toContain("- [22:13:20] **assistant**: Valid live note");
+  });
 });

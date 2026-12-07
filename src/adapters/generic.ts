@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import type { RawAgentEvent } from "../core/model.ts";
+import { isValidDateTimestamp, type RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
 import { JsonlFileTailer } from "./jsonl-tailer.ts";
 
@@ -17,10 +17,11 @@ const VALID_KINDS = new Set([
  * Any agent (Cursor, OpenCode, Gemini CLI, custom bot, or shell wrapper) can emit
  * standard JSONL lines matching `RawAgentEvent` and plug straight into peekfeed.
  *
- * When `ts` is omitted (`undefined`), `fallbackTs` (default `Date.now()`) is used.
- * When `ts` is explicitly defined but not a finite number (e.g. `"unknown"` or `null`),
- * `NaN` is preserved so cutoff checks (`from_now`, `time_window`) fail closed instead of
- * fabricating a fresh timestamp.
+ * When `ts` is omitted (`undefined`), `fallbackTs` (default `Date.now()`) is used when it is a
+ * valid JavaScript `Date`-representable timestamp (`|ts| <= 8_640_000_000_000_000`).
+ * When `ts` is explicitly defined but not a finite `Date`-representable number (e.g. `"unknown"`,
+ * `null`, `1e20`, or `-1e20`), `NaN` is preserved so cutoff checks (`from_now`, `time_window`)
+ * fail closed instead of fabricating a fresh timestamp or passing out-of-range future values.
  */
 export function parseGenericEventLine(
   rawLine: string,
@@ -45,8 +46,8 @@ export function parseGenericEventLine(
   const id = typeof obj.id === "string" && obj.id ? obj.id : `generic-${fallbackSeq}`;
   let ts: number;
   if (obj.ts === undefined) {
-    ts = fallbackTs;
-  } else if (typeof obj.ts === "number" && Number.isFinite(obj.ts)) {
+    ts = isValidDateTimestamp(fallbackTs) ? fallbackTs : Number.NaN;
+  } else if (isValidDateTimestamp(obj.ts)) {
     ts = obj.ts;
   } else {
     ts = Number.NaN;
