@@ -103,6 +103,8 @@ export interface LauncherServerOptions {
   bindTtlMs?: number;
   /** Optional filesystem ops override for bind tail scans in deterministic synthetic tests. */
   bindScanFsOps?: BindScanFsOps;
+  /** Optional session discovery override for deterministic synthetic tests. */
+  discoverSessionsFn?: (opts: DiscoverSessionsOptions) => Promise<DiscoveredSession[]>;
   /** Optional clock override for deterministic synthetic tests (default Date.now). */
   now?: () => number;
   /** Optional override for max history preview byte limit (default 8 MiB). */
@@ -846,7 +848,7 @@ export class PeekfeedLauncherServer {
 
   private async refreshSessionsSnapshot() {
     this.pruneExpiredState();
-    const rawSessions = await discoverSessions({
+    const rawSessions = await (this.options.discoverSessionsFn ?? discoverSessions)({
       ...this.options.discoverOptions,
       workspaceDir: this.workspaceDir,
       consentStore: this.consentStore,
@@ -960,14 +962,18 @@ export class PeekfeedLauncherServer {
     | { status: "ok"; candidate: PinnedCandidate; pinRefreshed: boolean }
     | { status: "consent_revoked" }
     | { status: "ambiguous" }
+    | { status: "incomplete_scan" }
     | { status: "expired" }
     | { status: "stale" }
   > {
+    const evictRecord = () => {
+      if (this.activeBinds.get(nonce) === record) {
+        this.activeBinds.delete(nonce);
+      }
+    };
     const checkNonceValid = (now: number): "ok" | "expired" | "stale" => {
       if (record.expiresAt <= now) {
-        if (this.activeBinds.get(nonce) === record) {
-          this.activeBinds.delete(nonce);
-        }
+        evictRecord();
         this.pruneExpiredState(now);
         return "expired";
       }
@@ -1004,17 +1010,13 @@ export class PeekfeedLauncherServer {
       if (checkNonceValid(errNow) === "expired") {
         return { status: "expired" };
       }
-      if (this.activeBinds.get(nonce) === record) {
-        this.activeBinds.delete(nonce);
-      }
+      evictRecord();
       return { status: "stale" };
     }
 
     for (const c of record.candidates) {
       if (c.session.agent === "antigravity" && !this.isAntigravitySourceAuthorized(c.session.sourceLocation)) {
-        if (this.activeBinds.get(nonce) === record) {
-          this.activeBinds.delete(nonce);
-        }
+        evictRecord();
         return { status: "consent_revoked" };
       }
     }
@@ -1024,20 +1026,79 @@ export class PeekfeedLauncherServer {
       return { status: postRefreshNonceStatus };
     }
     if (record.matched && record.matched !== target) {
-      this.activeBinds.delete(nonce);
+      evictRecord();
       return { status: "ambiguous" };
     }
 
-    const refreshed = this.findActiveBindCandidate(target, postRefreshNow);
+    // Re-scan the original candidate set after the discovery await so transcript changes
+    // during discovery (e.g. a second candidate acquiring the nonce or any candidate
+    // becoming unreadable/changed) cannot produce a stale unique-match decision.
+    let postRefreshScan: ReturnType<
+      typeof scanCandidatesForBindNonceReport<{
+        sourceLocation: string;
+        agent: DiscoveredAgentKind;
+        dev?: number;
+        ino?: number;
+        candidate: PinnedCandidate;
+      }>
+    >;
+    try {
+      postRefreshScan = scanCandidatesForBindNonceReport(
+        nonce,
+        record.candidates.map((c) => ({
+          sourceLocation: c.session.sourceLocation,
+          agent: c.session.agent,
+          dev: c.session.dev,
+          ino: c.session.ino,
+          candidate: c,
+        })),
+        undefined,
+        this.options.bindScanFsOps,
+      );
+    } catch (err) {
+      if (err instanceof AmbiguousBindNonceError) {
+        evictRecord();
+        return { status: "ambiguous" };
+      }
+      if (err instanceof IncompleteBindScanError) {
+        evictRecord();
+        return { status: "incomplete_scan" };
+      }
+      throw err;
+    }
+
+    const postRescanNow = this.now();
+    const postRescanNonceStatus = checkNonceValid(postRescanNow);
+    if (postRescanNonceStatus !== "ok") {
+      return { status: postRescanNonceStatus };
+    }
+    if (postRefreshScan.match && postRefreshScan.match.candidate !== target) {
+      evictRecord();
+      return { status: "ambiguous" };
+    }
+    if (postRefreshScan.unreadableCandidates > 0) {
+      evictRecord();
+      return { status: "incomplete_scan" };
+    }
+    if (!postRefreshScan.match && record.matched !== target) {
+      evictRecord();
+      return { status: "incomplete_scan" };
+    }
+    if (!record.candidates.every((c) => this.verifyBindCandidateIdentity(c))) {
+      evictRecord();
+      return { status: "incomplete_scan" };
+    }
+
+    const refreshed = this.findActiveBindCandidate(target, postRescanNow);
     if (!refreshed) {
-      this.activeBinds.delete(nonce);
+      evictRecord();
       return { status: "stale" };
     }
     if (
       refreshed.candidate.session.agent === "antigravity" &&
       !this.isAntigravitySourceAuthorized(refreshed.candidate.session.sourceLocation)
     ) {
-      this.activeBinds.delete(nonce);
+      evictRecord();
       return { status: "consent_revoked" };
     }
 
@@ -1047,9 +1108,7 @@ export class PeekfeedLauncherServer {
       return { status: finalNonceStatus };
     }
     if (!this.isSnapshotPinActive(refreshed.candidate.pin, finalNow)) {
-      if (this.activeBinds.get(nonce) === record) {
-        this.activeBinds.delete(nonce);
-      }
+      evictRecord();
       return { status: "stale" };
     }
     return { status: "ok", ...refreshed };
@@ -2285,6 +2344,10 @@ export class PeekfeedLauncherServer {
               sendJson(res, 409, { error: "ambiguous_bind_nonce" });
               return;
             }
+            if (resolved.status === "incomplete_scan") {
+              sendJson(res, 409, { error: "incomplete_bind_scan" });
+              return;
+            }
             if (resolved.status === "expired") {
               sendJson(res, 410, { error: "Bind nonce expired" });
               return;
@@ -2325,6 +2388,10 @@ export class PeekfeedLauncherServer {
           }
           if (resolved.status === "ambiguous") {
             sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+            return;
+          }
+          if (resolved.status === "incomplete_scan") {
+            sendJson(res, 409, { error: "incomplete_bind_scan" });
             return;
           }
           if (resolved.status === "expired") {

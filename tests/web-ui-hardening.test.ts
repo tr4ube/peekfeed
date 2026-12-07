@@ -9,12 +9,14 @@ import {
   readSync,
   renameSync,
   rmSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
+import { discoverSessions } from "../src/adapters/discover.ts";
 import type { SubagentStatus } from "../src/core/model.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { MAX_SUBAGENT_TREE_DEPTH, SubagentTracker } from "../src/core/subagent.ts";
@@ -14125,6 +14127,303 @@ describe("Web UI Hardening regressions", () => {
       });
       expect(h.api.getState().feedGapNotice).toBeNull();
       expect(h.getEl("g-gap-notice").classList.contains("hidden")).toBe(true);
+    }
+  });
+
+  test("Astra pin-refresh rescan: rejects stale unique-match when a second candidate acquires the nonce or a candidate becomes unreadable during discovery await", async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-pin-refresh-rescan-"));
+    const workspaceDir = join(tmpRoot, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
+
+    const claudeRec = (uuid: string, text: string) => ({
+      type: "assistant",
+      uuid,
+      cwd: workspaceDir,
+      timestamp: new Date().toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+    const writeJsonl = (filePath: string, mtimeMs: number, ...records: unknown[]) => {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      const t = new Date(mtimeMs);
+      utimesSync(filePath, t, t);
+      return filePath;
+    };
+    const appendBindExec = (filePath: string, idPrefix: string, nonce: string, command: string) => {
+      appendFileSync(
+        filePath,
+        JSON.stringify({
+          type: "assistant",
+          uuid: `${idPrefix}-call`,
+          cwd: workspaceDir,
+          timestamp: new Date().toISOString(),
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: `${idPrefix}-tu`, name: "Bash", input: { command } }],
+          },
+        }) +
+          "\n" +
+          JSON.stringify({
+            type: "user",
+            uuid: `${idPrefix}-res`,
+            cwd: workspaceDir,
+            timestamp: new Date().toISOString(),
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: `${idPrefix}-tu`, content: nonce }],
+            },
+          }) +
+          "\n",
+      );
+    };
+
+    let fakeNow = Date.now();
+    let onDiscover: (() => void) | null = null;
+    let discoverHookCalls = 0;
+
+    const discoverOptions = {
+      claudeProjectsDir: join(tmpRoot, "claude-case-a"),
+      codexSessionsDir: join(tmpRoot, "empty-codex"),
+      antigravityBrainDir: join(tmpRoot, "empty-ag"),
+      includeDefaultAgentDirs: false,
+    };
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentConfigDir: join(tmpRoot, "consents"),
+      pinTtlMs: 200,
+      bindTtlMs: 500,
+      now: () => fakeNow,
+      discoverOptions,
+      discoverSessionsFn: async (opts) => {
+        const result = await discoverSessions(opts);
+        const hook = onDiscover;
+        onDiscover = null;
+        if (hook) {
+          discoverHookCalls += 1;
+          hook();
+        }
+        return result;
+      },
+    });
+    activeLauncher = launcher;
+    const addr = await launcher.start();
+
+    const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+      method: "POST",
+      headers: {
+        Origin: addr.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+    });
+    const boot = (await bootRes.json()) as { sessionBearer: string };
+    const getHeaders = {
+      Origin: addr.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+      Authorization: `Bearer ${boot.sessionBearer}`,
+    };
+    const postHeaders = { ...getHeaders, "Content-Type": "application/json" };
+
+    const setupPair = (caseName: string) => {
+      const dir = join(tmpRoot!, `claude-${caseName}`);
+      discoverOptions.claudeProjectsDir = dir;
+      const s1 = writeJsonl(join(dir, "proj", "s1.jsonl"), fakeNow, claudeRec(`${caseName}-1`, `${caseName} Session One`));
+      const s2 = writeJsonl(join(dir, "proj", "s2.jsonl"), fakeNow - 2_000, claudeRec(`${caseName}-2`, `${caseName} Session Two`));
+      return { s1, s2 };
+    };
+
+    // Case A: First-match pin refresh where second original candidate acquires the same nonce DURING discovery await
+    {
+      const { s1, s2 } = setupPair("case-a");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "case-a-s1", bind.nonce, bind.command);
+
+      // Expire the snapshot pin while keeping the bind nonce valid so the poll awaits refreshSessionsSnapshot().
+      fakeNow += 250;
+      const beforeCalls = discoverHookCalls;
+      onDiscover = () => {
+        appendBindExec(s2, "case-a-s2", bind.nonce, bind.command);
+      };
+
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(discoverHookCalls).toBe(beforeCalls + 1);
+      expect(pollRes.status).toBe(409);
+      expect(await pollRes.json()).toMatchObject({ error: "ambiguous_bind_nonce" });
+
+      // Nonce must be evicted (never cached as matched).
+      const followUp = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(followUp.status).toBe(404);
+    }
+
+    // Case B: First-match pin refresh where an original candidate becomes unreadable DURING discovery await
+    {
+      const { s1, s2 } = setupPair("case-b");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "case-b-s1", bind.nonce, bind.command);
+
+      fakeNow += 250;
+      const beforeCalls = discoverHookCalls;
+      onDiscover = () => {
+        unlinkSync(s2);
+      };
+
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(discoverHookCalls).toBe(beforeCalls + 1);
+      expect(pollRes.status).toBe(409);
+      expect(await pollRes.json()).toMatchObject({ error: "incomplete_bind_scan" });
+
+      const followUp = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(followUp.status).toBe(404);
+    }
+
+    // Case C: Cached-match retry pin refresh where second original candidate acquires the same nonce DURING discovery await
+    {
+      const { s1, s2 } = setupPair("case-c");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "case-c-s1", bind.nonce, bind.command);
+
+      // First poll succeeds and caches record.matched
+      const firstPoll = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(firstPoll.status).toBe(200);
+      expect(await firstPoll.json()).toMatchObject({ status: "matched", matched: true });
+
+      // Expire pin before retry poll so retry awaits refreshSessionsSnapshot()
+      fakeNow += 250;
+      const beforeCalls = discoverHookCalls;
+      onDiscover = () => {
+        appendBindExec(s2, "case-c-s2", bind.nonce, bind.command);
+      };
+
+      const retryRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(discoverHookCalls).toBe(beforeCalls + 1);
+      expect(retryRes.status).toBe(409);
+      expect(await retryRes.json()).toMatchObject({ error: "ambiguous_bind_nonce" });
+
+      const followUp = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(followUp.status).toBe(404);
+    }
+
+    // Case D: Cached-match retry pin refresh where an original candidate becomes unreadable DURING discovery await
+    {
+      const { s1, s2 } = setupPair("case-d");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "case-d-s1", bind.nonce, bind.command);
+
+      const firstPoll = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(firstPoll.status).toBe(200);
+      expect(await firstPoll.json()).toMatchObject({ status: "matched", matched: true });
+
+      fakeNow += 250;
+      const beforeCalls = discoverHookCalls;
+      onDiscover = () => {
+        unlinkSync(s2);
+      };
+
+      const retryRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(discoverHookCalls).toBe(beforeCalls + 1);
+      expect(retryRes.status).toBe(409);
+      expect(await retryRes.json()).toMatchObject({ error: "incomplete_bind_scan" });
+
+      const followUp = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(followUp.status).toBe(404);
+    }
+
+    // Case E: Control — clean pin refresh during discovery await still returns 200 matched with refreshed pin
+    {
+      const { s1 } = setupPair("case-e");
+      const sessRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+      expect(sessRes.status).toBe(200);
+      const snap = (await sessRes.json()) as {
+        snapshotId: string;
+        sessions: Array<{ pin: string; title: string }>;
+      };
+      const oldPin = (snap.sessions.find((s) => s.title.includes("case-e Session One")) ?? snap.sessions[0]!).pin;
+
+      const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(bindRes.status).toBe(200);
+      const bind = (await bindRes.json()) as { nonce: string; command: string };
+      appendBindExec(s1, "case-e-s1", bind.nonce, bind.command);
+
+      fakeNow += 250;
+      const beforeCalls = discoverHookCalls;
+      onDiscover = () => {};
+
+      const pollRes = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+        headers: getHeaders,
+      });
+      expect(discoverHookCalls).toBe(beforeCalls + 1);
+      expect(pollRes.status).toBe(200);
+      const pollBody = (await pollRes.json()) as {
+        status: string;
+        matched: boolean;
+        pin: string;
+        pinRefreshed?: boolean;
+      };
+      expect(pollBody.status).toBe("matched");
+      expect(pollBody.matched).toBe(true);
+      expect(pollBody.pinRefreshed).toBe(true);
+      expect(pollBody.pin).not.toBe(oldPin);
     }
   });
 });
