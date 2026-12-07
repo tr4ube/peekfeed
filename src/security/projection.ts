@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
   DEFAULT_DISCLOSURE_CONFIG,
+  isValidDateTimestamp,
   type DisclosureConfig,
   type EventSpeaker,
   type ProjectedAttachment,
@@ -288,6 +289,7 @@ export class RedactionPipeline {
       return this.redactText(filePath, disclosure, acc);
     };
 
+    const eventTs = isValidDateTimestamp(rawEvent.ts) ? rawEvent.ts : Number.NaN;
     switch (rawEvent.kind) {
       case "goal_update": {
         return {
@@ -295,7 +297,7 @@ export class RedactionPipeline {
           event: {
             seq,
             id: safeEventId,
-            ts: rawEvent.ts,
+            ts: eventTs,
             kind: "goal_update",
             payload: {
               goal: cleanRequired(rawEvent.goal, ""),
@@ -331,7 +333,7 @@ export class RedactionPipeline {
           event: {
             seq,
             id: safeEventId,
-            ts: rawEvent.ts,
+            ts: eventTs,
             kind: "activity",
             payload: {
               toolName: cleanRequired(rawEvent.toolName, "tool"),
@@ -366,7 +368,7 @@ export class RedactionPipeline {
           event: {
             seq,
             id: safeEventId,
-            ts: rawEvent.ts,
+            ts: eventTs,
             kind: "file_change",
             payload: {
               filePath: cleanRequired(rawEvent.filePath, ""),
@@ -467,7 +469,7 @@ export class RedactionPipeline {
           event: {
             seq,
             id: safeEventId,
-            ts: rawEvent.ts,
+            ts: eventTs,
             kind: "chat",
             payload: {
               role: safeRole,
@@ -531,7 +533,7 @@ export class RedactionPipeline {
           event: {
             seq,
             id: safeEventId,
-            ts: rawEvent.ts,
+            ts: eventTs,
             kind: "subagent_summary",
             payload: {
               parentEventId: safeParentEventId,

@@ -1,32 +1,293 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { posix, win32 } from "node:path";
 import { isValidDateTimestamp, type RawAgentEvent, type StreamScope } from "./model.ts";
 
 export const MAX_ATTACHMENTS_PER_EVENT = 16;
 
-export function isWithin(root: string, path: string): boolean {
-  const remainder = relative(root, path);
-  return remainder !== ".." && !remainder.startsWith(`..${sep}`) && !isAbsolute(remainder);
+const MAX_SYMLINK_HOPS = 40;
+
+export interface ScopeFsOps {
+  realpathSync: (path: string) => string;
+  lstatSync: (path: string) => { isSymbolicLink(): boolean } | undefined;
+  readlinkSync: (path: string) => string;
 }
 
-export function joinPreservingSegments(base: string, rel: string): string {
-  const endsWithSep = base.endsWith(sep) || (sep !== "/" && base.endsWith("/"));
-  return endsWithSep ? `${base}${rel}` : `${base}${sep}${rel}`;
+export interface ScopeRuntimeOptions {
+  /** Optional filesystem hooks for deterministic testing (defaults to `node:fs`). */
+  fsOps?: Partial<ScopeFsOps>;
+  /** Optional platform override for deterministic cross-platform testing (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+}
+
+const DEFAULT_SCOPE_FS_OPS: ScopeFsOps = {
+  realpathSync: (path) => realpathSync.native(path),
+  lstatSync: (path) => lstatSync(path, { throwIfNoEntry: false }),
+  readlinkSync: (path) => readlinkSync(path, "utf8"),
+};
+
+function resolveScopeFsOps(overrides?: Partial<ScopeFsOps>): ScopeFsOps {
+  if (!overrides) {
+    return DEFAULT_SCOPE_FS_OPS;
+  }
+  return {
+    realpathSync: overrides.realpathSync ?? DEFAULT_SCOPE_FS_OPS.realpathSync,
+    lstatSync: overrides.lstatSync ?? DEFAULT_SCOPE_FS_OPS.lstatSync,
+    readlinkSync: overrides.readlinkSync ?? DEFAULT_SCOPE_FS_OPS.readlinkSync,
+  };
+}
+
+function getPathApi(platform: NodeJS.Platform) {
+  return platform === "win32" ? win32 : posix;
+}
+
+/**
+ * On Win32, only local drive-letter paths (`C:\...`, `C:/...`, `\\?\C:\...`, `\\.\C:\...`)
+ * are safe to pass to filesystem syscalls. UNC paths (`\\server\...`, `//server/...`,
+ * `\\?\UNC\...`, `\\.\UNC\...`) and other device namespaces (`\\?\GLOBALROOT\...`,
+ * `\\.\pipe\...`, `\??\...`) must never reach `realpathSync`/`lstatSync`/`readlinkSync`
+ * because Win32 can initiate outbound SMB/NTLM network connections or device I/O.
+ */
+export function isWin32LocalDrivePath(rawPath: string): boolean {
+  return /^(?:[\\/]{2}[?.][\\/])?[A-Za-z]:[\\/]/.test(rawPath);
+}
+
+export function isWin32UncOrDevicePath(rawPath: string): boolean {
+  return /^[\\/]{2}/.test(rawPath) && !isWin32LocalDrivePath(rawPath);
+}
+
+function parseWin32LocalDrivePath(rawPath: string): { root: string; segments: string[] } | null {
+  if (!rawPath || rawPath.includes("\0") || !isWin32LocalDrivePath(rawPath)) {
+    return null;
+  }
+  let winPath = rawPath.replaceAll("/", "\\");
+  const device = /^\\\\[?.]\\(.*)$/s.exec(winPath);
+  if (device) {
+    winPath = device[1]!;
+  }
+  const drive = /^([A-Za-z]:)\\(.*)$/s.exec(winPath);
+  if (!drive) {
+    return null;
+  }
+  return {
+    root: `${drive[1]!.toUpperCase()}\\`,
+    segments: drive[2]!.split("\\"),
+  };
+}
+
+export function isWithin(
+  root: string,
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathApi = getPathApi(platform);
+  const remainder = pathApi.relative(root, path);
+  return (
+    remainder !== ".." &&
+    !remainder.startsWith(`..${pathApi.sep}`) &&
+    !pathApi.isAbsolute(remainder)
+  );
+}
+
+export function joinPreservingSegments(
+  base: string,
+  rel: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathSep = platform === "win32" ? "\\" : "/";
+  const endsWithSep = base.endsWith(pathSep) || (pathSep !== "/" && base.endsWith("/"));
+  return endsWithSep ? `${base}${rel}` : `${base}${pathSep}${rel}`;
+}
+
+function walkWin32Canonical(
+  initialCanonical: string,
+  initialRootExists: boolean,
+  segments: readonly string[],
+  fsOps: ScopeFsOps,
+  hops: { count: number },
+  allowMissing: boolean,
+  rejectDotDotAfterMissing: boolean,
+): CanonicalLocalPathResult {
+  let currentCanonical = initialCanonical;
+  const rootExists = initialRootExists;
+  const missingParts: string[] = [];
+
+  for (const segment of segments) {
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (missingParts.length > 0) {
+        if (rejectDotDotAfterMissing) {
+          return { status: "error" };
+        }
+        missingParts.pop();
+        continue;
+      }
+      if (!rootExists || win32.dirname(currentCanonical) === currentCanonical) {
+        return { status: "error" };
+      }
+      const parentCanonical = win32.dirname(currentCanonical);
+      if (!isWin32LocalDrivePath(parentCanonical)) {
+        return { status: "error" };
+      }
+      currentCanonical = parentCanonical;
+      continue;
+    }
+
+    if (!rootExists || missingParts.length > 0) {
+      if (!allowMissing) {
+        return { status: "error" };
+      }
+      missingParts.push(segment);
+      continue;
+    }
+
+    const nextCandidate = win32.join(currentCanonical, segment);
+    let stat: { isSymbolicLink(): boolean } | undefined;
+    try {
+      stat = fsOps.lstatSync(nextCandidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        stat = undefined;
+      } else {
+        return { status: "error" };
+      }
+    }
+
+    if (!stat) {
+      if (!allowMissing) {
+        return { status: "error" };
+      }
+      missingParts.push(segment);
+      continue;
+    }
+
+    if (stat.isSymbolicLink()) {
+      hops.count += 1;
+      if (hops.count > MAX_SYMLINK_HOPS) {
+        return { status: "error" };
+      }
+      let linkTarget: string;
+      try {
+        linkTarget = fsOps.readlinkSync(nextCandidate);
+      } catch {
+        return { status: "error" };
+      }
+      if (!linkTarget || linkTarget.includes("\0")) {
+        return { status: "error" };
+      }
+
+      const isTargetAbs =
+        linkTarget.startsWith("/") ||
+        linkTarget.startsWith("\\") ||
+        /^[A-Za-z]:/.test(linkTarget) ||
+        win32.isAbsolute(linkTarget);
+
+      if (isTargetAbs) {
+        const parsedTarget = parseWin32LocalDrivePath(linkTarget);
+        if (!parsedTarget) {
+          // Symlink targets a UNC/device/ambiguous path: fail closed with zero further FS calls.
+          return { status: "error" };
+        }
+        let targetRootCanonical: string;
+        try {
+          targetRootCanonical = fsOps.realpathSync(parsedTarget.root);
+        } catch {
+          return { status: "error" };
+        }
+        if (!isWin32LocalDrivePath(targetRootCanonical)) {
+          return { status: "error" };
+        }
+        const resolved = walkWin32Canonical(
+          targetRootCanonical,
+          true,
+          parsedTarget.segments,
+          fsOps,
+          hops,
+          false,
+          true,
+        );
+        if (resolved.status === "error" || !resolved.exists) {
+          return { status: "error" };
+        }
+        currentCanonical = resolved.canonical;
+      } else {
+        const relSegments = linkTarget.split(/[\\/]+/);
+        const resolved = walkWin32Canonical(
+          currentCanonical,
+          true,
+          relSegments,
+          fsOps,
+          hops,
+          false,
+          true,
+        );
+        if (resolved.status === "error" || !resolved.exists) {
+          return { status: "error" };
+        }
+        currentCanonical = resolved.canonical;
+      }
+      continue;
+    }
+
+    // Verified non-symlink local component on a symlink-free local ancestor: safe to canonicalize.
+    let resolvedNext: string;
+    try {
+      resolvedNext = fsOps.realpathSync(nextCandidate);
+    } catch {
+      return { status: "error" };
+    }
+    if (!isWin32LocalDrivePath(resolvedNext)) {
+      return { status: "error" };
+    }
+    currentCanonical = resolvedNext;
+  }
+
+  const canonical =
+    missingParts.length === 0 ? currentCanonical : win32.join(currentCanonical, ...missingParts);
+  return { status: "ok", canonical, exists: rootExists && missingParts.length === 0 };
 }
 
 /** Resolve a prospective or deleted path without hiding dangling symlinks or inaccessible ancestors. */
-export function canonicalizePath(path: string): string {
+export function canonicalizePath(path: string, options?: ScopeRuntimeOptions): string {
+  const platform = options?.platform ?? process.platform;
+  const fsOps = resolveScopeFsOps(options?.fsOps);
+
+  if (platform === "win32") {
+    const parsed = parseWin32LocalDrivePath(path);
+    if (!parsed) {
+      throw new Error(`Unsafe or non-local Win32 path: ${path}`);
+    }
+    const rootCanonical = fsOps.realpathSync(parsed.root);
+    if (!isWin32LocalDrivePath(rootCanonical)) {
+      throw new Error(`Unsafe canonical Win32 root: ${rootCanonical}`);
+    }
+    const result = walkWin32Canonical(
+      rootCanonical,
+      true,
+      parsed.segments,
+      fsOps,
+      { count: 0 },
+      true,
+      true,
+    );
+    if (result.status === "error") {
+      throw new Error(`Failed to canonicalize Win32 path: ${path}`);
+    }
+    return result.canonical;
+  }
+
   const missingParts: string[] = [];
   let ancestor = path;
   while (true) {
     try {
-      const canonical = realpathSync.native(ancestor);
-      return join(canonical, ...missingParts.reverse());
+      const canonical = fsOps.realpathSync(ancestor);
+      return posix.join(canonical, ...missingParts.reverse());
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      const parent = dirname(ancestor);
-      const name = basename(ancestor);
-      if (parent === ancestor || name === ".." || lstatSync(ancestor, { throwIfNoEntry: false })) {
+      const parent = posix.dirname(ancestor);
+      const name = posix.basename(ancestor);
+      if (parent === ancestor || name === ".." || fsOps.lstatSync(ancestor)) {
         throw error;
       }
       if (name !== ".") {
@@ -37,7 +298,7 @@ export function canonicalizePath(path: string): string {
   }
 }
 
-export interface EvaluateScopeOptions {
+export interface EvaluateScopeOptions extends ScopeRuntimeOptions {
   /**
    * Optional trusted local workspace root used to anchor relative `filter.repoPath`
    * (and relative event paths) for canonical on-disk symlink containment checks.
@@ -245,18 +506,25 @@ export function resolvePathForMatch(input: string, relativeTo?: string): string 
   return anchored ? formatResolvedPath(anchored) : null;
 }
 
-function normalizeLocalFsPath(rawPath: string): string {
-  if (process.platform !== "win32" && rawPath.startsWith("//")) {
+function normalizeLocalFsPath(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== "win32" && rawPath.startsWith("//")) {
     return rawPath.replace(/^\/+/, "/");
   }
   return rawPath;
 }
 
-function isLocalAbsolutePath(resolved: ResolvedPath, rawPath: string): boolean {
+function isLocalAbsolutePath(
+  resolved: ResolvedPath,
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (resolved.root === "") {
     return false;
   }
-  if (process.platform !== "win32") {
+  if (platform !== "win32") {
     // On POSIX, any `/`-prefixed absolute path (including `//...`, which lexical parsing
     // may treat as forward-slash UNC for cross-platform matching) addresses the local
     // filesystem and must undergo canonical on-disk containment checks whenever it exists.
@@ -272,61 +540,73 @@ type CanonicalLocalPathResult =
 /**
  * Resolve a local absolute filesystem path to its canonical form by resolving the nearest
  * existing ancestor with `realpathSync.native` and preserving the remaining missing tail.
+ * On Win32, walks components and validates every symlink target before calling `realpathSync`
+ * so a local path containing a UNC/device-targeting link never triggers outbound SMB/device I/O.
  * Fails closed (`"error"`) on dangling symlinks, symlink loops, non-directory prefixes,
  * permission errors, or climbing above the filesystem root.
  */
-function canonicalizeLocalPath(rawFsPath: string): CanonicalLocalPathResult {
+function canonicalizeLocalPath(
+  rawFsPath: string,
+  options?: ScopeRuntimeOptions,
+): CanonicalLocalPathResult {
   if (!rawFsPath || rawFsPath.includes("\0")) {
     return { status: "error" };
   }
 
-  const candidate = normalizeLocalFsPath(rawFsPath);
+  const platform = options?.platform ?? process.platform;
+  const fsOps = resolveScopeFsOps(options?.fsOps);
+
+  if (platform === "win32") {
+    const parsed = parseWin32LocalDrivePath(rawFsPath);
+    if (!parsed) {
+      return { status: "error" };
+    }
+    let currentCanonical: string;
+    let rootExists = true;
+    try {
+      currentCanonical = fsOps.realpathSync(parsed.root);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        currentCanonical = parsed.root;
+        rootExists = false;
+      } else {
+        return { status: "error" };
+      }
+    }
+    if (!isWin32LocalDrivePath(currentCanonical)) {
+      return { status: "error" };
+    }
+    return walkWin32Canonical(
+      currentCanonical,
+      rootExists,
+      parsed.segments,
+      fsOps,
+      { count: 0 },
+      true,
+      false,
+    );
+  }
+
+  const candidate = normalizeLocalFsPath(rawFsPath, platform);
   try {
-    return { status: "ok", canonical: realpathSync.native(candidate), exists: true };
+    return { status: "ok", canonical: fsOps.realpathSync(candidate), exists: true };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
       return { status: "error" };
     }
   }
 
-  let root: string;
-  let segments: string[];
-  if (process.platform === "win32") {
-    let winPath = candidate.replaceAll("/", "\\");
-    const device = /^\\\\[?.]\\(.*)$/s.exec(winPath);
-    if (device) {
-      const body = device[1]!;
-      if (/^[A-Za-z]:(?:\\|$)/.test(body)) {
-        winPath = body;
-      } else {
-        return { status: "error" };
-      }
-    }
-    const drive = /^([A-Za-z]:)\\(.*)$/s.exec(winPath);
-    if (!drive) {
-      return { status: "error" };
-    }
-    root = `${drive[1]!.toUpperCase()}\\`;
-    segments = drive[2]!.split("\\");
-  } else {
-    if (!candidate.startsWith("/")) {
-      return { status: "error" };
-    }
-    root = "/";
-    segments = candidate.split("/");
+  if (!candidate.startsWith("/")) {
+    return { status: "error" };
   }
+  const root = "/";
+  const segments = candidate.split("/");
 
   let currentCanonical: string;
-  let rootExists = true;
   try {
-    currentCanonical = realpathSync.native(root);
-  } catch (error) {
-    if (process.platform === "win32" && (error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      currentCanonical = root;
-      rootExists = false;
-    } else {
-      return { status: "error" };
-    }
+    currentCanonical = fsOps.realpathSync(root);
+  } catch {
+    return { status: "error" };
   }
 
   const missingParts: string[] = [];
@@ -339,61 +619,68 @@ function canonicalizeLocalPath(rawFsPath: string): CanonicalLocalPathResult {
         missingParts.pop();
         continue;
       }
-      if (!rootExists || dirname(currentCanonical) === currentCanonical) {
+      if (posix.dirname(currentCanonical) === currentCanonical) {
         return { status: "error" };
       }
       try {
-        currentCanonical = realpathSync.native(join(currentCanonical, ".."));
+        currentCanonical = fsOps.realpathSync(posix.join(currentCanonical, ".."));
       } catch {
         return { status: "error" };
       }
       continue;
     }
 
-    if (!rootExists || missingParts.length > 0) {
+    if (missingParts.length > 0) {
       missingParts.push(segment);
       continue;
     }
 
-    const nextCandidate = join(currentCanonical, segment);
+    const nextCandidate = posix.join(currentCanonical, segment);
+    let stat: { isSymbolicLink(): boolean } | undefined;
     try {
-      lstatSync(nextCandidate);
+      stat = fsOps.lstatSync(nextCandidate);
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-        missingParts.push(segment);
-        continue;
+        stat = undefined;
+      } else {
+        return { status: "error" };
       }
-      return { status: "error" };
+    }
+    if (!stat) {
+      missingParts.push(segment);
+      continue;
     }
 
     try {
-      currentCanonical = realpathSync.native(nextCandidate);
+      currentCanonical = fsOps.realpathSync(nextCandidate);
     } catch {
       return { status: "error" };
     }
   }
 
   const canonical =
-    missingParts.length === 0 ? currentCanonical : join(currentCanonical, ...missingParts);
-  return { status: "ok", canonical, exists: rootExists && missingParts.length === 0 };
+    missingParts.length === 0 ? currentCanonical : posix.join(currentCanonical, ...missingParts);
+  return { status: "ok", canonical, exists: missingParts.length === 0 };
 }
 
 function checkLocalPosixPath(
   rawPath: string,
+  options?: ScopeRuntimeOptions,
 ):
   | { status: "exists"; canonical: string; normalized: string }
   | { status: "missing"; canonical: string; normalized: string }
   | { status: "error" } {
+  const platform = options?.platform ?? process.platform;
   if (
-    process.platform === "win32" ||
+    platform === "win32" ||
     typeof rawPath !== "string" ||
     !rawPath.startsWith("/") ||
     rawPath.includes("\0")
   ) {
     return { status: "error" };
   }
-  const normalized = normalizeLocalFsPath(rawPath);
-  const check = canonicalizeLocalPath(normalized);
+  const normalized = normalizeLocalFsPath(rawPath, platform);
+  const check = canonicalizeLocalPath(normalized, options);
   if (check.status === "error") {
     return { status: "error" };
   }
@@ -421,19 +708,25 @@ export function isPathWithin(
   baseDir: string,
   relativeTo?: string,
   workspaceRoot?: string,
+  options?: ScopeRuntimeOptions,
 ): boolean {
+  const platform = options?.platform ?? process.platform;
+  const pathApi = getPathApi(platform);
+  const isSingleSlashPosix = (value: unknown): boolean =>
+    typeof value === "string" && value.startsWith("/") && !value.startsWith("//");
+
   let effectiveWorkspaceRoot = workspaceRoot;
   let precomputedWsCanonical: string | null = null;
   if (
-    process.platform !== "win32" &&
+    platform !== "win32" &&
     typeof workspaceRoot === "string" &&
     workspaceRoot.startsWith("/")
   ) {
-    const wsPosix = checkLocalPosixPath(workspaceRoot);
+    const wsPosix = checkLocalPosixPath(workspaceRoot, options);
     if (wsPosix.status === "error") {
       return false;
     }
-    if (wsPosix.status === "exists") {
+    if (wsPosix.status === "exists" || isSingleSlashPosix(workspaceRoot)) {
       effectiveWorkspaceRoot = wsPosix.normalized;
       precomputedWsCanonical = wsPosix.canonical;
     }
@@ -444,23 +737,33 @@ export function isPathWithin(
   let effectiveRelativeTo = relativeTo;
   let precomputedBaseCheck: { exists: boolean; canonical: string } | null = null;
 
-  if (process.platform !== "win32" && typeof baseDir === "string" && baseDir.startsWith("/")) {
-    const basePosix = checkLocalPosixPath(baseDir);
+  if (platform !== "win32" && typeof baseDir === "string" && baseDir.startsWith("/")) {
+    const basePosix = checkLocalPosixPath(baseDir, options);
     if (basePosix.status === "error") {
       return false;
     }
-    if (basePosix.status === "exists") {
-      // On POSIX, once the local base directory exists on disk, normalize leading `//...`
-      // consistently on both sides before root/segment comparison so mixed `/` and `//`
-      // spellings (e.g. `//ws/app` vs `/ws/app/README.md`) match while still enforcing
-      // on-disk canonical symlink containment.
+    const hasTrustedPosixAnchor =
+      basePosix.status === "exists" ||
+      precomputedWsCanonical !== null ||
+      isSingleSlashPosix(baseDir) ||
+      isSingleSlashPosix(effectiveTargetPath) ||
+      isSingleSlashPosix(effectiveRelativeTo);
+    if (hasTrustedPosixAnchor) {
+      // On POSIX, whenever the local base directory exists, a trusted local POSIX workspace
+      // anchor is active, or either operand is an unambiguous single-slash POSIX path,
+      // normalize leading `//...` consistently on both sides before root/segment comparison
+      // so mixed `/` and `//` spellings (including prospective/missing project directories)
+      // match while still enforcing on-disk canonical symlink containment.
       effectiveBaseDirInput = basePosix.normalized;
-      precomputedBaseCheck = { exists: true, canonical: basePosix.canonical };
+      precomputedBaseCheck = {
+        exists: basePosix.status === "exists",
+        canonical: basePosix.canonical,
+      };
       if (typeof effectiveTargetPath === "string" && effectiveTargetPath.startsWith("//")) {
-        effectiveTargetPath = normalizeLocalFsPath(effectiveTargetPath);
+        effectiveTargetPath = normalizeLocalFsPath(effectiveTargetPath, platform);
       }
       if (typeof effectiveRelativeTo === "string" && effectiveRelativeTo.startsWith("//")) {
-        effectiveRelativeTo = normalizeLocalFsPath(effectiveRelativeTo);
+        effectiveRelativeTo = normalizeLocalFsPath(effectiveRelativeTo, platform);
       }
     } else {
       precomputedBaseCheck = { exists: false, canonical: basePosix.canonical };
@@ -486,21 +789,23 @@ export function isPathWithin(
     if (parsedTargetAbs && parsedTargetAbs.root !== "") {
       return {
         target: parsedTargetAbs,
-        rawTargetFs: isAbsolute(effectiveTargetPath) ? effectiveTargetPath : null,
+        rawTargetFs: pathApi.isAbsolute(effectiveTargetPath) ? effectiveTargetPath : null,
       };
     }
     if (effectiveRelativeTo === undefined) {
       return {
         target: resolveAnchored(effectiveTargetPath, wsRoot),
-        rawTargetFs: isAbsolute(wsRoot) ? joinPreservingSegments(wsRoot, effectiveTargetPath) : null,
+        rawTargetFs: pathApi.isAbsolute(wsRoot)
+          ? joinPreservingSegments(wsRoot, effectiveTargetPath, platform)
+          : null,
       };
     }
     const parsedRelAnchorAbs = parseAndResolvePath(effectiveRelativeTo, "posix");
     if (parsedRelAnchorAbs && parsedRelAnchorAbs.root !== "") {
       return {
         target: resolveAnchored(effectiveTargetPath, effectiveRelativeTo),
-        rawTargetFs: isAbsolute(effectiveRelativeTo)
-          ? joinPreservingSegments(effectiveRelativeTo, effectiveTargetPath)
+        rawTargetFs: pathApi.isAbsolute(effectiveRelativeTo)
+          ? joinPreservingSegments(effectiveRelativeTo, effectiveTargetPath, platform)
           : null,
       };
     }
@@ -512,8 +817,8 @@ export function isPathWithin(
     if (!relTarget || relTarget.root !== "") {
       return null;
     }
-    const anchoredRelativeToRawFs = isAbsolute(wsRoot)
-      ? joinPreservingSegments(wsRoot, effectiveRelativeTo)
+    const anchoredRelativeToRawFs = pathApi.isAbsolute(wsRoot)
+      ? joinPreservingSegments(wsRoot, effectiveRelativeTo, platform)
       : null;
     return {
       target: {
@@ -523,7 +828,7 @@ export function isPathWithin(
       },
       rawTargetFs:
         anchoredRelativeToRawFs !== null
-          ? joinPreservingSegments(anchoredRelativeToRawFs, effectiveTargetPath)
+          ? joinPreservingSegments(anchoredRelativeToRawFs, effectiveTargetPath, platform)
           : null,
     };
   };
@@ -542,10 +847,14 @@ export function isPathWithin(
       segments: [...parsedWs.segments, ...relBase.segments],
       flavor: parsedWs.flavor,
     };
-    effectiveBaseRawFs = joinPreservingSegments(effectiveWorkspaceRoot, effectiveBaseDirInput);
+    effectiveBaseRawFs = joinPreservingSegments(
+      effectiveWorkspaceRoot,
+      effectiveBaseDirInput,
+      platform,
+    );
 
-    if (process.platform !== "win32" && precomputedWsCanonical !== null) {
-      const relBasePosix = checkLocalPosixPath(effectiveBaseRawFs);
+    if (platform !== "win32" && precomputedWsCanonical !== null) {
+      const relBasePosix = checkLocalPosixPath(effectiveBaseRawFs, options);
       if (relBasePosix.status === "error") {
         return false;
       }
@@ -554,10 +863,10 @@ export function isPathWithin(
         canonical: relBasePosix.canonical,
       };
       if (typeof effectiveTargetPath === "string" && effectiveTargetPath.startsWith("//")) {
-        effectiveTargetPath = normalizeLocalFsPath(effectiveTargetPath);
+        effectiveTargetPath = normalizeLocalFsPath(effectiveTargetPath, platform);
       }
       if (typeof effectiveRelativeTo === "string" && effectiveRelativeTo.startsWith("//")) {
-        effectiveRelativeTo = normalizeLocalFsPath(effectiveRelativeTo);
+        effectiveRelativeTo = normalizeLocalFsPath(effectiveRelativeTo, platform);
       }
     }
 
@@ -568,8 +877,8 @@ export function isPathWithin(
     target = resolvedTarget.target;
     rawTargetFs = resolvedTarget.rawTargetFs;
 
-    if (wsCheckCanonical === null && isLocalAbsolutePath(parsedWs, effectiveWorkspaceRoot)) {
-      const wsCheck = canonicalizeLocalPath(effectiveWorkspaceRoot);
+    if (wsCheckCanonical === null && isLocalAbsolutePath(parsedWs, effectiveWorkspaceRoot, platform)) {
+      const wsCheck = canonicalizeLocalPath(effectiveWorkspaceRoot, options);
       if (wsCheck.status === "error") {
         return false;
       }
@@ -611,8 +920,8 @@ export function isPathWithin(
     target = resolvedTarget.target;
     rawTargetFs = resolvedTarget.rawTargetFs;
 
-    if (wsCheckCanonical === null && isLocalAbsolutePath(parsedWs, effectiveWorkspaceRoot)) {
-      const wsCheck = canonicalizeLocalPath(effectiveWorkspaceRoot);
+    if (wsCheckCanonical === null && isLocalAbsolutePath(parsedWs, effectiveWorkspaceRoot, platform)) {
+      const wsCheck = canonicalizeLocalPath(effectiveWorkspaceRoot, options);
       if (wsCheck.status === "error") {
         return false;
       }
@@ -622,10 +931,10 @@ export function isPathWithin(
     }
   } else {
     target = resolveAnchored(effectiveTargetPath, effectiveRelativeTo);
-    rawTargetFs = isAbsolute(effectiveTargetPath)
+    rawTargetFs = pathApi.isAbsolute(effectiveTargetPath)
       ? effectiveTargetPath
-      : effectiveRelativeTo !== undefined && isAbsolute(effectiveRelativeTo)
-        ? joinPreservingSegments(effectiveRelativeTo, effectiveTargetPath)
+      : effectiveRelativeTo !== undefined && pathApi.isAbsolute(effectiveRelativeTo)
+        ? joinPreservingSegments(effectiveRelativeTo, effectiveTargetPath, platform)
         : null;
   }
 
@@ -642,26 +951,26 @@ export function isPathWithin(
   // For local absolute paths (including prospective or deleted directories beneath an existing
   // ancestor), resolve the nearest existing ancestor of both the filter base and the target path
   // and enforce canonical containment against both the workspace root and the project filter.
-  if (isLocalAbsolutePath(effectiveBase, effectiveBaseRawFs)) {
+  if (isLocalAbsolutePath(effectiveBase, effectiveBaseRawFs, platform)) {
     const baseCanon: CanonicalLocalPathResult =
       precomputedBaseCheck !== null
         ? { status: "ok", canonical: precomputedBaseCheck.canonical, exists: precomputedBaseCheck.exists }
-        : canonicalizeLocalPath(effectiveBaseRawFs);
+        : canonicalizeLocalPath(effectiveBaseRawFs, options);
     if (baseCanon.status === "error") {
       return false;
     }
-    if (wsCheckCanonical !== null && !isWithin(wsCheckCanonical, baseCanon.canonical)) {
+    if (wsCheckCanonical !== null && !isWithin(wsCheckCanonical, baseCanon.canonical, platform)) {
       return false;
     }
     if (rawTargetFs !== null) {
-      const targetCanon = canonicalizeLocalPath(rawTargetFs);
+      const targetCanon = canonicalizeLocalPath(rawTargetFs, options);
       if (targetCanon.status === "error") {
         return false;
       }
-      if (wsCheckCanonical !== null && !isWithin(wsCheckCanonical, targetCanon.canonical)) {
+      if (wsCheckCanonical !== null && !isWithin(wsCheckCanonical, targetCanon.canonical, platform)) {
         return false;
       }
-      if (!isWithin(baseCanon.canonical, targetCanon.canonical)) {
+      if (!isWithin(baseCanon.canonical, targetCanon.canonical, platform)) {
         return false;
       }
     } else if (baseCanon.exists || wsCheckCanonical !== null || effectiveBase.flavor === "posix") {
@@ -826,7 +1135,7 @@ export function evaluateScope(
       }
       for (let i = 0; i < extraPaths.length; i += 1) {
         const p = extraPaths[i];
-        if (typeof p !== "string" || !isPathWithin(p, repoFilter, eventRoot, workspaceRoot)) {
+        if (typeof p !== "string" || !isPathWithin(p, repoFilter, eventRoot, workspaceRoot, options)) {
           return { allowed: false, reason: "repo_mismatch" };
         }
       }
@@ -840,7 +1149,8 @@ export function evaluateScope(
         const sourcePath = att.sourcePath;
         if (
           sourcePath !== undefined &&
-          (typeof sourcePath !== "string" || !isPathWithin(sourcePath, repoFilter, eventRoot, workspaceRoot))
+          (typeof sourcePath !== "string" ||
+            !isPathWithin(sourcePath, repoFilter, eventRoot, workspaceRoot, options))
         ) {
           return { allowed: false, reason: "repo_mismatch" };
         }
@@ -848,9 +1158,9 @@ export function evaluateScope(
     }
     const matched =
       explicitTargets.length > 0
-        ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot, workspaceRoot))
+        ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot, workspaceRoot, options))
         : contextPaths.some(({ path, relativeTo }) =>
-            isPathWithin(path, repoFilter, relativeTo, workspaceRoot),
+            isPathWithin(path, repoFilter, relativeTo, workspaceRoot, options),
           );
     if (!matched) {
       return { allowed: false, reason: "repo_mismatch" };

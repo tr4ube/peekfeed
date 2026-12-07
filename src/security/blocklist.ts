@@ -2,6 +2,8 @@ import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
+  isWin32LocalDrivePath,
+  isWin32UncOrDevicePath,
   normalizePathForMatch,
   resolvePathForMatch,
 } from "../core/scope.ts";
@@ -213,21 +215,6 @@ function isAbsolutePathSpelling(rawPath: string): boolean {
   return rawPath.startsWith("/") || rawPath.startsWith("\\") || /^[A-Za-z]:/.test(rawPath);
 }
 
-/**
- * On Win32, only local drive-letter paths (`C:\...`, `C:/...`, `\\?\C:\...`, `\\.\C:\...`)
- * are safe to pass to filesystem syscalls. UNC paths (`\\server\...`, `//server/...`,
- * `\\?\UNC\...`, `\\.\UNC\...`) and other device namespaces (`\\?\GLOBALROOT\...`,
- * `\\.\pipe\...`) must never reach `realpathSync`/`lstatSync`/`readlinkSync` because Win32
- * can initiate outbound SMB/NTLM network connections or device I/O.
- */
-function isWin32LocalDrivePath(rawPath: string): boolean {
-  return /^(?:[\\/]{2}[?.][\\/])?[A-Za-z]:[\\/]/.test(rawPath);
-}
-
-function isWin32UncOrDevicePath(rawPath: string): boolean {
-  return /^[\\/]{2}/.test(rawPath) && !isWin32LocalDrivePath(rawPath);
-}
-
 function isLocalAbsoluteFsPath(
   rawPath: string,
   platform: NodeJS.Platform = process.platform,
@@ -269,12 +256,12 @@ function splitRootAndSegments(
       segments: fsPath.slice(1).split("/").filter((seg) => seg.length > 0),
     };
   }
-  const match = /^((?:[\\/]{2}[?.][\\/])?[A-Za-z]:[\\/])(.*)$/s.exec(fsPath);
+  const match = /^(?:[\\/]{2}[?.][\\/])?([A-Za-z]:)[\\/](.*)$/s.exec(fsPath);
   if (!match) {
     return null;
   }
   return {
-    root: match[1]!,
+    root: `${match[1]!.toUpperCase()}\\`,
     segments: match[2]!.split(/[\\/]+/).filter((seg) => seg.length > 0),
   };
 }
@@ -309,6 +296,16 @@ interface TraversedCandidate {
   fullPath: string;
 }
 
+interface BlocklistWalkOptions {
+  /**
+   * When true (freeform command token resolution), treat `ENAMETOOLONG` on literal non-symlink
+   * components as non-existent instead of failing closed so long literal arguments (e.g. a
+   * 300-char string passed to `printf`) are not dropped while lexical checks and real symlinks
+   * remain fully enforced.
+   */
+  ignoreNameTooLong?: boolean;
+}
+
 /**
  * Walks a local absolute filesystem path component-by-component with bounded symlink expansion,
  * recording every intermediate traversed path and resolved symlink target so workspace-relative
@@ -318,6 +315,7 @@ function walkPathForBlocklist(
   fsPath: string,
   fsOps: BlocklistFsOps,
   platform: NodeJS.Platform,
+  options?: BlocklistWalkOptions,
 ): { traversed: TraversedCandidate[]; blockedByError: boolean } {
   if (!isLocalAbsoluteFsPath(fsPath, platform)) {
     return { traversed: [], blockedByError: false };
@@ -330,7 +328,10 @@ function walkPathForBlocklist(
   }
 
   let current = parsedRoot.root;
-  let queue = [...parsedRoot.segments];
+  let queue: Array<{ seg: string; fromSymlink: boolean }> = parsedRoot.segments.map((seg) => ({
+    seg,
+    fromSymlink: false,
+  }));
   const traversed: TraversedCandidate[] = [];
   const seen = new Set<string>();
   const record = (candidatePath: string, fullPath: string): void => {
@@ -340,17 +341,26 @@ function walkPathForBlocklist(
       traversed.push({ path: candidatePath, fullPath });
     }
   };
-  const joinRemaining = (base: string, rest: readonly string[]): string => {
+  const joinRemaining = (
+    base: string,
+    rest: ReadonlyArray<{ seg: string; fromSymlink: boolean }>,
+  ): string => {
     if (rest.length === 0) {
       return base;
     }
-    return joinPreservingSegmentsForPlatform(base, rest.join(pathApi.sep), platform);
+    return joinPreservingSegmentsForPlatform(
+      base,
+      rest.map((item) => item.seg).join(pathApi.sep),
+      platform,
+    );
   };
 
   let symlinkHops = 0;
+  const ignoreNameTooLong = options?.ignoreNameTooLong === true;
 
   while (queue.length > 0) {
-    const seg = queue.shift()!;
+    const item = queue.shift()!;
+    const seg = item.seg;
     if (seg === "" || seg === ".") {
       continue;
     }
@@ -374,6 +384,9 @@ function walkPathForBlocklist(
         stat = undefined;
       } else if (code === "ENOTDIR") {
         record(current, current);
+        record(fullNext, fullNext);
+        break;
+      } else if (code === "ENAMETOOLONG" && ignoreNameTooLong && !item.fromSymlink) {
         record(fullNext, fullNext);
         break;
       } else {
@@ -428,7 +441,10 @@ function walkPathForBlocklist(
           return { traversed: [], blockedByError: true };
         }
         current = targetParts.root;
-        queue = [...targetParts.segments, ...queue];
+        queue = [
+          ...targetParts.segments.map((targetSeg) => ({ seg: targetSeg, fromSymlink: true })),
+          ...queue,
+        ];
       } else {
         const rawTarget = joinPreservingSegmentsForPlatform(current, linkTarget, platform);
         const fullTarget = joinRemaining(rawTarget, queue);
@@ -436,7 +452,13 @@ function walkPathForBlocklist(
         if (fullTarget !== rawTarget) {
           record(fullTarget, fullTarget);
         }
-        queue = [...splitRelativeSegments(linkTarget, platform), ...queue];
+        queue = [
+          ...splitRelativeSegments(linkTarget, platform).map((targetSeg) => ({
+            seg: targetSeg,
+            fromSymlink: true,
+          })),
+          ...queue,
+        ];
       }
       continue;
     }
@@ -448,14 +470,192 @@ function walkPathForBlocklist(
   return { traversed, blockedByError: false };
 }
 
+function walkWin32BlocklistCanonical(
+  initialCanonical: string,
+  segments: readonly string[],
+  fsOps: BlocklistFsOps,
+  hops: { count: number },
+  allowMissing: boolean,
+  ignoreNameTooLong: boolean,
+): { canonicalPaths: string[]; blockedByError: boolean } {
+  let current = initialCanonical;
+  const missingParts: string[] = [];
+  let sawNotDir = false;
+
+  for (const seg of segments) {
+    if (seg === "" || seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      if (missingParts.length > 0) {
+        missingParts.pop();
+        continue;
+      }
+      const parent = win32.dirname(current);
+      if (parent !== current) {
+        if (!isWin32LocalDrivePath(parent)) {
+          return { canonicalPaths: [], blockedByError: true };
+        }
+        current = parent;
+      }
+      continue;
+    }
+
+    if (missingParts.length > 0) {
+      if (!allowMissing) {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+      missingParts.push(seg);
+      continue;
+    }
+
+    const next = win32.join(current, seg);
+    let stat: { isSymbolicLink(): boolean } | undefined;
+    try {
+      stat = fsOps.lstatSync(next);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        stat = undefined;
+      } else if (code === "ENOTDIR") {
+        if (!allowMissing) {
+          return { canonicalPaths: [], blockedByError: true };
+        }
+        sawNotDir = true;
+        missingParts.push(seg);
+        continue;
+      } else if (code === "ENAMETOOLONG" && ignoreNameTooLong && allowMissing) {
+        missingParts.push(seg);
+        continue;
+      } else {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+    }
+
+    if (!stat) {
+      if (!allowMissing) {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+      missingParts.push(seg);
+      continue;
+    }
+
+    if (stat.isSymbolicLink()) {
+      hops.count += 1;
+      if (hops.count > MAX_SYMLINK_HOPS) {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+      let linkTarget: string;
+      try {
+        linkTarget = fsOps.readlinkSync(next);
+      } catch {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+      if (!linkTarget || linkTarget.includes("\0")) {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+
+      const isTargetAbs = isAbsolutePathSpelling(linkTarget) || win32.isAbsolute(linkTarget);
+      if (isTargetAbs) {
+        if (!isWin32LocalDrivePath(linkTarget)) {
+          // Local symlink targets a UNC/device/ambiguous path: fail closed with zero further FS calls.
+          return { canonicalPaths: [], blockedByError: true };
+        }
+        const targetParts = splitRootAndSegments(linkTarget, "win32");
+        if (!targetParts) {
+          return { canonicalPaths: [], blockedByError: true };
+        }
+        let targetRootCanonical: string;
+        try {
+          targetRootCanonical = fsOps.realpathSync(targetParts.root);
+        } catch {
+          return { canonicalPaths: [], blockedByError: true };
+        }
+        if (!isWin32LocalDrivePath(targetRootCanonical)) {
+          return { canonicalPaths: [], blockedByError: true };
+        }
+        const resolved = walkWin32BlocklistCanonical(
+          targetRootCanonical,
+          targetParts.segments,
+          fsOps,
+          hops,
+          false,
+          false,
+        );
+        if (resolved.blockedByError || resolved.canonicalPaths.length === 0) {
+          return { canonicalPaths: [], blockedByError: true };
+        }
+        current = resolved.canonicalPaths[0]!;
+      } else {
+        const resolved = walkWin32BlocklistCanonical(
+          current,
+          splitRelativeSegments(linkTarget, "win32"),
+          fsOps,
+          hops,
+          false,
+          false,
+        );
+        if (resolved.blockedByError || resolved.canonicalPaths.length === 0) {
+          return { canonicalPaths: [], blockedByError: true };
+        }
+        current = resolved.canonicalPaths[0]!;
+      }
+      continue;
+    }
+
+    // Verified non-symlink local component on a symlink-free ancestor: safe to canonicalize.
+    let resolvedNext: string;
+    try {
+      resolvedNext = fsOps.realpathSync(next);
+    } catch {
+      return { canonicalPaths: [], blockedByError: true };
+    }
+    if (!isWin32LocalDrivePath(resolvedNext)) {
+      return { canonicalPaths: [], blockedByError: true };
+    }
+    current = resolvedNext;
+  }
+
+  const full = missingParts.length === 0 ? current : win32.join(current, ...missingParts);
+  const canonicalPaths = sawNotDir && full !== current ? [current, full] : [full];
+  return { canonicalPaths, blockedByError: false };
+}
+
 function tryCanonicalizeForBlocklist(
   fsPath: string,
   fsOps: BlocklistFsOps,
   platform: NodeJS.Platform,
+  options?: BlocklistWalkOptions,
 ): { canonicalPaths: string[]; blockedByError: boolean } {
   if (!isLocalAbsoluteFsPath(fsPath, platform)) {
     return { canonicalPaths: [], blockedByError: false };
   }
+  const ignoreNameTooLong = options?.ignoreNameTooLong === true;
+
+  if (platform === "win32") {
+    const parsedRoot = splitRootAndSegments(fsPath, "win32");
+    if (!parsedRoot) {
+      return { canonicalPaths: [], blockedByError: true };
+    }
+    let rootCanonical: string;
+    try {
+      rootCanonical = fsOps.realpathSync(parsedRoot.root);
+    } catch {
+      return { canonicalPaths: [], blockedByError: true };
+    }
+    if (!isWin32LocalDrivePath(rootCanonical)) {
+      return { canonicalPaths: [], blockedByError: true };
+    }
+    return walkWin32BlocklistCanonical(
+      rootCanonical,
+      parsedRoot.segments,
+      fsOps,
+      { count: 0 },
+      true,
+      ignoreNameTooLong,
+    );
+  }
+
   const pathApi = getPathApi(platform);
   const missingParts: string[] = [];
   let ancestor = normalizeLocalFsPath(fsPath, platform);
@@ -469,8 +669,12 @@ function tryCanonicalizeForBlocklist(
       return { canonicalPaths, blockedByError: false };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") {
-        // EACCES, EPERM, ELOOP, ENAMETOOLONG, EIO, or any other unverifiable fs error: fail closed.
+      if (
+        code !== "ENOENT" &&
+        code !== "ENOTDIR" &&
+        !(ignoreNameTooLong && code === "ENAMETOOLONG")
+      ) {
+        // EACCES, EPERM, ELOOP, ENAMETOOLONG (for structured paths), EIO, or any other unverifiable fs error: fail closed.
         return { canonicalPaths: [], blockedByError: true };
       }
       if (code === "ENOTDIR") {
@@ -480,12 +684,16 @@ function tryCanonicalizeForBlocklist(
       const name = pathApi.basename(ancestor);
       try {
         if (fsOps.lstatSync(ancestor)) {
-          // Dangling symlink (lstat finds entry, realpath gets ENOENT/ENOTDIR): fail closed.
+          // Dangling symlink or symlink with overlong target (lstat finds entry, realpath fails): fail closed.
           return { canonicalPaths: [], blockedByError: true };
         }
       } catch (lstatError) {
         const lstatCode = (lstatError as NodeJS.ErrnoException)?.code;
-        if (lstatCode !== "ENOENT" && !(code === "ENOTDIR" && lstatCode === "ENOTDIR")) {
+        if (
+          lstatCode !== "ENOENT" &&
+          !(code === "ENOTDIR" && lstatCode === "ENOTDIR") &&
+          !(ignoreNameTooLong && code === "ENAMETOOLONG" && lstatCode === "ENAMETOOLONG")
+        ) {
           return { canonicalPaths: [], blockedByError: true };
         }
       }
@@ -499,7 +707,11 @@ function tryCanonicalizeForBlocklist(
           }
         } catch (parentError) {
           const parentCode = (parentError as NodeJS.ErrnoException)?.code;
-          if (parentCode !== "ENOENT" && parentCode !== "ENOTDIR") {
+          if (
+            parentCode !== "ENOENT" &&
+            parentCode !== "ENOTDIR" &&
+            !(ignoreNameTooLong && parentCode === "ENAMETOOLONG")
+          ) {
             return { canonicalPaths: [], blockedByError: true };
           }
         }
@@ -626,6 +838,14 @@ export class PathSourceBlocklist {
    *     targets and failing closed on unverifiable filesystem errors such as EACCES/ELOOP).
    */
   isBlockedPath(filePath: string, basePath?: string): boolean {
+    return this.isBlockedPathInternal(filePath, basePath, false);
+  }
+
+  private isBlockedPathInternal(
+    filePath: string,
+    basePath: string | undefined,
+    fromCommandToken: boolean,
+  ): boolean {
     if (typeof filePath !== "string" || filePath.includes("\0")) {
       return true;
     }
@@ -777,6 +997,13 @@ export class PathSourceBlocklist {
       }
       const resolved: string[] = [];
       for (const anchor of anchorCandidates) {
+        // Validate every component and symlink target along the anchor BEFORE canonicalization
+        // so a local-looking event-derived anchor containing a UNC/device symlink fails closed
+        // with zero unsafe filesystem/network lookups.
+        const anchorWalk = walkPathForBlocklist(anchor, this.fsOps, this.platform);
+        if (anchorWalk.blockedByError) {
+          return { anchors: [], blockedByError: true };
+        }
         const anchorResult = tryCanonicalizeForBlocklist(anchor, this.fsOps, this.platform);
         if (anchorResult.blockedByError) {
           return { anchors: [], blockedByError: true };
@@ -827,7 +1054,8 @@ export class PathSourceBlocklist {
       // Walk component-by-component with bounded symlink expansion so every intermediate
       // traversed path and symlink target (e.g. `alias -> private`, `private/exit -> public`)
       // is checked against both global and workspace-relative deny rules.
-      const walkResult = walkPathForBlocklist(fsTarget, this.fsOps, this.platform);
+      const walkOptions = fromCommandToken ? { ignoreNameTooLong: true } : undefined;
+      const walkResult = walkPathForBlocklist(fsTarget, this.fsOps, this.platform, walkOptions);
       if (walkResult.blockedByError) {
         return true;
       }
@@ -852,6 +1080,7 @@ export class PathSourceBlocklist {
         fsTarget,
         this.fsOps,
         this.platform,
+        walkOptions,
       );
       if (blockedByError) {
         return true;
@@ -883,13 +1112,13 @@ export class PathSourceBlocklist {
     const tokens = text.match(/[^\s"'`<>|;&()]+/g) ?? [];
     for (const rawToken of tokens) {
       const cleaned = rawToken.replace(/^[([{]+|[)\]},:;]+$/g, "");
-      if (cleaned && this.isBlockedPath(cleaned, basePath)) {
+      if (cleaned && this.isBlockedPathInternal(cleaned, basePath, true)) {
         return true;
       }
       const eqIdx = cleaned.indexOf("=");
       if (eqIdx > 0 && eqIdx < cleaned.length - 1) {
         const rhs = cleaned.slice(eqIdx + 1);
-        if (rhs && this.isBlockedPath(rhs, basePath)) {
+        if (rhs && this.isBlockedPathInternal(rhs, basePath, true)) {
           return true;
         }
       }
@@ -900,7 +1129,7 @@ export class PathSourceBlocklist {
     let match: RegExpExecArray | null;
     while ((match = quotedRe.exec(text)) !== null) {
       const quoted = match[1] ?? match[2] ?? "";
-      if (quoted.length > 0 && this.isBlockedPath(quoted, basePath)) {
+      if (quoted.length > 0 && this.isBlockedPathInternal(quoted, basePath, true)) {
         return true;
       }
     }

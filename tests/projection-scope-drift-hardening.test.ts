@@ -24,6 +24,7 @@ import {
 import { SharedStreamSession } from "../src/core/stream.ts";
 import { PathSourceBlocklist } from "../src/security/blocklist.ts";
 import { RedactionPipeline } from "../src/security/projection.ts";
+import { PeekfeedSidecarServer } from "../src/server/http.ts";
 
 const tempDirs: string[] = [];
 
@@ -4861,5 +4862,554 @@ describe("Astra security & correctness regression hardening", () => {
     expect(markdown).toContain("- [--:--:--] **assistant**: Out-of-range payload 0");
     expect(markdown).toContain("- [--:--:--] **assistant**: Out-of-range payload 1");
     expect(markdown).toContain("- [22:13:20] **assistant**: Valid live note");
+  });
+
+  test("31. RedactionPipeline and HTTP /api/host/ingest-batch normalize invalid rawEvent.ts so strings/objects/out-of-range values never leak to guests", async () => {
+    const syntheticApiKey = "sk-proj-syntheticTsLeakKey1234567890";
+    const syntheticEnvSecret = "SYNTHETIC_TS_ENV_SECRET_999";
+    const syntheticNestedMarker = "SYNTHETIC_OBJECT_TS_LEAK_MARKER";
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "ts-normalization-batch" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      envLiterals: [syntheticEnvSecret],
+      clock: () => 1_700_000_000_000,
+    });
+
+    const hostToken = "synthetic-host-token-ts-test";
+    const sidecar = new PeekfeedSidecarServer({ session, hostToken });
+    const { localUrl } = await sidecar.start();
+    try {
+      const knockRes = await fetch(`${localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "guest-ts-check" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const knockBody = (await knockRes.json()) as { guestId: string; guestToken: string };
+      expect(knockBody.guestToken).toBeTruthy();
+
+      const validTs = 1_700_000_000_500;
+      const batchPayload = {
+        events: [
+          {
+            id: "ts-goal-str",
+            ts: `${syntheticApiKey} ${syntheticEnvSecret}`,
+            kind: "goal_update",
+            goal: "Goal with string ts",
+          },
+          {
+            id: "ts-tool-obj",
+            ts: { secret: syntheticNestedMarker, raw: syntheticApiKey },
+            kind: "tool_call",
+            toolName: "Read",
+            summary: "Tool with object ts",
+          },
+          {
+            id: "ts-fc-arr",
+            ts: [syntheticNestedMarker],
+            kind: "file_change",
+            filePath: "src/app.ts",
+            changeType: "modify",
+          },
+          {
+            id: "ts-msg-oor",
+            ts: 1e20,
+            kind: "message",
+            role: "assistant",
+            text: "Message with out-of-range ts",
+          },
+          {
+            id: "ts-sub-null",
+            ts: null,
+            kind: "subagent_event",
+            parentEventId: "ts-goal-str",
+            childId: "child-ts-1",
+            title: "Subagent with null ts",
+            status: "done",
+          },
+          {
+            id: "ts-valid-msg",
+            ts: validTs,
+            kind: "message",
+            role: "assistant",
+            text: "Message with valid ts",
+          },
+        ],
+      };
+
+      const ingestRes = await fetch(`${localUrl}/api/host/ingest-batch`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${hostToken}`,
+        },
+        body: JSON.stringify(batchPayload),
+      });
+      expect(ingestRes.status).toBe(200);
+      const ingestJson = (await ingestRes.json()) as { count: number };
+      expect(ingestJson.count).toBe(6);
+
+      // Inspect in-memory guest-visible events directly: invalid ts values normalize to NaN sentinel.
+      const guestMemoryEvents = session.getRecentEventsForGuest(knockBody.guestId);
+      expect(guestMemoryEvents).toHaveLength(6);
+      for (const ev of guestMemoryEvents.slice(0, 5)) {
+        expect(typeof ev.ts).toBe("number");
+        expect(Number.isNaN(ev.ts)).toBe(true);
+      }
+      expect(guestMemoryEvents[5]!.ts).toBe(validTs);
+
+      // Inspect HTTP guest-visible JSON payload directly: no raw string/object/secret leaks in `ts`.
+      const eventsRes = await fetch(`${localUrl}/api/stream/events`, {
+        headers: { authorization: `Bearer ${knockBody.guestToken}` },
+      });
+      expect(eventsRes.status).toBe(200);
+      const eventsText = await eventsRes.text();
+      expect(eventsText).not.toContain(syntheticApiKey);
+      expect(eventsText).not.toContain(syntheticEnvSecret);
+      expect(eventsText).not.toContain(syntheticNestedMarker);
+
+      const eventsBody = JSON.parse(eventsText) as { events: Array<{ id: string; ts: unknown }> };
+      expect(eventsBody.events).toHaveLength(6);
+      for (const ev of eventsBody.events.slice(0, 5)) {
+        expect(ev.ts).toBeNull();
+      }
+      expect(eventsBody.events[5]!.ts).toBe(validTs);
+
+      // Markdown rendering also handles all normalized events cleanly without throwing.
+      const md = session.renderMarkdownContext();
+      expect(md).toContain("[--:--:--]");
+      expect(md).not.toContain(syntheticApiKey);
+      expect(md).not.toContain(syntheticNestedMarker);
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("32. Win32 drift guard, scope, and blocklist reject UNC/device inputs and UNC-targeting symlinks (including anchors) with zero unsafe FS/network lookups", () => {
+    const calls: string[] = [];
+    const resetCalls = (): void => {
+      calls.length = 0;
+    };
+    const assertNoUnsafeFsCalls = (label: string): void => {
+      for (const call of calls) {
+        const lower = call.toLowerCase();
+        expect(
+          lower.includes("server") ||
+            lower.includes("pipe") ||
+            lower.includes("globalroot") ||
+            lower.includes("\\\\?\\unc") ||
+            lower.includes("//?/unc") ||
+            lower.includes("realpath:c:\\ws\\net-link") ||
+            lower.includes("realpath:c:\\ws\\hop1") ||
+            lower.includes("realpath:c:\\ws\\hop2"),
+          `unsafe Win32 FS call during ${label}: ${call}`,
+        ).toBe(false);
+      }
+    };
+
+    const winFsOps = {
+      realpathSync: (p: string): string => {
+        calls.push(`realpath:${p}`);
+        const lower = p.toLowerCase();
+        if (
+          lower.includes("server") ||
+          lower.includes("pipe") ||
+          lower.includes("globalroot") ||
+          lower.startsWith("c:\\ws\\net-link") ||
+          lower.startsWith("c:\\ws\\hop1") ||
+          lower.startsWith("c:\\ws\\hop2")
+        ) {
+          throw new Error(`unsafe realpathSync invoked: ${p}`);
+        }
+        return p;
+      },
+      lstatSync: (p: string) => {
+        calls.push(`lstat:${p}`);
+        const lower = p.toLowerCase();
+        if (lower.includes("server") || lower.includes("pipe") || lower.includes("globalroot")) {
+          throw new Error(`unsafe lstatSync invoked: ${p}`);
+        }
+        if (
+          lower === "c:\\ws\\net-link" ||
+          lower === "c:\\ws\\hop1" ||
+          lower === "c:\\ws\\hop2" ||
+          lower === "c:\\ws\\local-link"
+        ) {
+          return { isSymbolicLink: () => true };
+        }
+        return { isSymbolicLink: () => false };
+      },
+      readlinkSync: (p: string): string => {
+        calls.push(`readlink:${p}`);
+        const lower = p.toLowerCase();
+        if (lower === "c:\\ws\\net-link") {
+          return "\\\\server\\share\\remote-dir";
+        }
+        if (lower === "c:\\ws\\hop1") {
+          return "C:\\ws\\hop2";
+        }
+        if (lower === "c:\\ws\\hop2") {
+          return "\\\\?\\UNC\\server\\share\\remote-dir";
+        }
+        if (lower === "c:\\ws\\local-link") {
+          return "C:\\ws\\real-sub";
+        }
+        throw new Error(`unexpected readlinkSync: ${p}`);
+      },
+    };
+    const winOpts = { platform: "win32" as const, fsOps: winFsOps };
+
+    // A. Drift guard: direct UNC/device paths across filePath, context, and attachment sourcePath perform ZERO FS calls.
+    const unsafeWinPaths = [
+      "\\\\server\\share\\file.ts",
+      "//server/share/file.ts",
+      "/\\server\\share\\file.ts",
+      "\\/server/share/file.ts",
+      "\\\\?\\UNC\\server\\share\\file.ts",
+      "\\\\.\\UNC\\server\\share\\file.ts",
+      "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share\\file.ts",
+      "\\\\.\\pipe\\peekfeed-synthetic",
+      "\\rooted\\file.ts",
+      "C:relative\\file.ts",
+    ];
+
+    for (const unsafePath of unsafeWinPaths) {
+      resetCalls();
+      const fcEv: RawAgentEvent = {
+        id: "win-drift-fc",
+        ts: 100,
+        kind: "file_change",
+        filePath: unsafePath,
+        changeType: "modify",
+      };
+      expect(verifyEventWorkspaceContainment(fcEv, "C:\\ws", winOpts)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: unsafePath,
+      });
+      expect(calls).toEqual([]);
+
+      const attEv: RawMessageEvent = {
+        id: "win-drift-att",
+        ts: 101,
+        kind: "message",
+        role: "assistant",
+        text: "Attachment check",
+        attachments: [
+          {
+            id: "a1",
+            name: "img.png",
+            mimeType: "image/png",
+            kind: "image",
+            sourcePath: unsafePath,
+          },
+        ],
+      };
+      expect(verifyEventWorkspaceContainment(attEv, "C:\\ws", winOpts)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: unsafePath,
+      });
+      expect(calls).toEqual([]);
+    }
+
+    // Drift guard: local path traversing a UNC-targeting symlink (direct or 2-hop, including attachment sourcePath)
+    // fails closed without calling realpathSync on the symlink or touching the UNC target.
+    for (const symEvent of [
+      {
+        id: "win-drift-netlink-fc",
+        ts: 102,
+        kind: "file_change" as const,
+        filePath: "C:\\ws\\net-link\\file.ts",
+        changeType: "modify" as const,
+      },
+      {
+        id: "win-drift-hop-att",
+        ts: 103,
+        kind: "message" as const,
+        role: "assistant" as const,
+        text: "Attachment via hop symlink",
+        attachments: [
+          {
+            id: "a2",
+            name: "shot.png",
+            mimeType: "image/png",
+            kind: "image" as const,
+            sourcePath: "hop1\\shot.png",
+          },
+        ],
+      },
+    ]) {
+      resetCalls();
+      expect(verifyEventWorkspaceContainment(symEvent, "C:\\ws", winOpts).allowed).toBe(false);
+      assertNoUnsafeFsCalls("drift-guard symlink-to-UNC");
+    }
+
+    // Non-vacuous drift guard control: legitimate local Win32 path passes containment.
+    resetCalls();
+    expect(
+      verifyEventWorkspaceContainment(
+        {
+          id: "win-drift-ok",
+          ts: 104,
+          kind: "file_change",
+          filePath: "C:\\ws\\src\\app.ts",
+          changeType: "modify",
+        },
+        "C:\\ws",
+        winOpts,
+      ),
+    ).toEqual({ allowed: true });
+    expect(calls.length).toBeGreaterThan(0);
+
+    // B. Scope: drive-letter paths traversing a UNC-targeting symlink never invoke realpathSync on the full path or link.
+    resetCalls();
+    expect(isPathWithin("C:\\ws\\net-link\\app.ts", "C:\\ws", undefined, "C:\\ws", winOpts)).toBe(false);
+    assertNoUnsafeFsCalls("scope direct net-link");
+
+    resetCalls();
+    expect(isPathWithin("C:\\ws\\hop1\\app.ts", "C:\\ws", undefined, "C:\\ws", winOpts)).toBe(false);
+    assertNoUnsafeFsCalls("scope chained hop1->hop2->UNC");
+
+    resetCalls();
+    expect(isPathWithin("app.ts", "C:\\ws\\net-link", "C:\\ws\\net-link", "C:\\ws", winOpts)).toBe(false);
+    assertNoUnsafeFsCalls("scope baseDir net-link");
+
+    resetCalls();
+    expect(isPathWithin("C:\\ws\\src\\app.ts", "C:\\ws", undefined, "C:\\ws", winOpts)).toBe(true);
+    expect(calls.length).toBeGreaterThan(0);
+
+    // C. Blocklist: local-looking event-derived anchor containing a UNC-targeting symlink fails closed
+    // before any canonicalization can trigger SMB lookups.
+    const winBlocklist = new PathSourceBlocklist({
+      workspaceRoot: "C:\\ws",
+      extraDenyPatterns: ["private/**"],
+      platform: "win32",
+      fsOps: winFsOps,
+    });
+
+    resetCalls();
+    expect(winBlocklist.isBlockedPath("readme.md", "C:\\ws\\net-link")).toBe(true);
+    assertNoUnsafeFsCalls("blocklist anchor C:\\ws\\net-link");
+
+    resetCalls();
+    expect(winBlocklist.isBlockedPath("readme.md", "net-link")).toBe(true);
+    assertNoUnsafeFsCalls("blocklist relative anchor net-link");
+
+    resetCalls();
+    expect(winBlocklist.isBlockedPath("C:\\ws\\src\\app.ts", "C:\\ws\\hop1")).toBe(true);
+    assertNoUnsafeFsCalls("blocklist chained anchor C:\\ws\\hop1");
+
+    resetCalls();
+    expect(
+      winBlocklist.checkEvent({
+        id: "win-bl-anchor-ev",
+        ts: 105,
+        kind: "file_change",
+        filePath: "readme.md",
+        changeType: "modify",
+        context: { repoPath: "C:\\ws\\net-link" },
+      }),
+    ).toEqual({ blocked: true, reason: "blocked_path" });
+    assertNoUnsafeFsCalls("blocklist checkEvent anchor net-link");
+
+    // Non-vacuous blocklist control: local symlink to local directory stays allowed without unsafe calls.
+    resetCalls();
+    expect(winBlocklist.isBlockedPath("readme.md", "C:\\ws\\local-link")).toBe(false);
+    assertNoUnsafeFsCalls("blocklist local-link control");
+  });
+
+  test("33. missing POSIX project accepts mixed single-slash and double-slash spellings in both directions while retaining canonical containment", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+
+    const ws = createFixtureDir();
+    const outside = createFixtureDir();
+    const outsideSub = join(outside, "sub");
+    mkdirSync(outsideSub, { recursive: true });
+    symlinkSync(outside, join(ws, "ext-link"));
+    symlinkSync(outsideSub, join(ws, "ext-sub-link"));
+
+    const missingProj = join(ws, "future-proj");
+    const dblMissingProj = `/${missingProj}`;
+    const singleFile = join(missingProj, "src", "app.ts");
+    const dblFile = `/${singleFile}`;
+
+    expect(dblMissingProj.startsWith("//")).toBe(true);
+    expect(dblFile.startsWith("//")).toBe(true);
+
+    // Direction 1: `//proj` filter vs `/proj/file` (with and without workspaceRoot).
+    expect(isPathWithin(singleFile, dblMissingProj, undefined, ws)).toBe(true);
+    expect(isPathWithin(singleFile, dblMissingProj)).toBe(true);
+    expect(isPathWithin("src/app.ts", dblMissingProj, missingProj, ws)).toBe(true);
+    expect(isPathWithin("src/app.ts", dblMissingProj, missingProj)).toBe(true);
+    expect(isPathWithin("/missing-root-proj/file.ts", "//missing-root-proj")).toBe(true);
+
+    // Direction 2: `/proj` filter vs `//proj/file` (with and without workspaceRoot).
+    expect(isPathWithin(dblFile, missingProj, undefined, ws)).toBe(true);
+    expect(isPathWithin(dblFile, missingProj)).toBe(true);
+    expect(isPathWithin("src/app.ts", missingProj, dblMissingProj, ws)).toBe(true);
+    expect(isPathWithin("src/app.ts", missingProj, dblMissingProj)).toBe(true);
+    expect(isPathWithin("//missing-root-proj/file.ts", "/missing-root-proj")).toBe(true);
+
+    // Canonical symlink containment is still strictly enforced for missing projects in both directions.
+    const escapingProj = join(ws, "ext-link", "future-proj");
+    const dblEscapingProj = `/${escapingProj}`;
+    const escapingFile = join(escapingProj, "src", "app.ts");
+    const dblEscapingFile = `/${escapingFile}`;
+    expect(isPathWithin(escapingFile, dblEscapingProj, undefined, ws)).toBe(false);
+    expect(isPathWithin(dblEscapingFile, escapingProj, undefined, ws)).toBe(false);
+
+    const dotDotEscapeFile = `${ws}/ext-sub-link/../future-proj/src/app.ts`;
+    const dblDotDotEscapeFile = `/${dotDotEscapeFile}`;
+    expect(dotDotEscapeFile).toContain("/ext-sub-link/../");
+    expect(isPathWithin(dblDotDotEscapeFile, missingProj, undefined, ws)).toBe(false);
+    expect(isPathWithin(dotDotEscapeFile, dblMissingProj, undefined, ws)).toBe(false);
+
+    // Backslash UNC spelling against a missing POSIX project still fails closed.
+    expect(isPathWithin(`\\\\${singleFile.slice(1).replaceAll("/", "\\")}`, missingProj, undefined, ws)).toBe(false);
+
+    // End-to-end SharedStreamSession (previewEvent + ingest) in both directions.
+    const dblScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: dblMissingProj },
+    };
+    const singleScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: missingProj },
+    };
+
+    const singleEv: RawAgentEvent = {
+      id: "missing-mixed-1",
+      ts: 100,
+      kind: "file_change",
+      filePath: singleFile,
+      changeType: "create",
+    };
+    const dblEv: RawAgentEvent = {
+      id: "missing-mixed-2",
+      ts: 101,
+      kind: "file_change",
+      filePath: dblFile,
+      changeType: "create",
+    };
+
+    const dblSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "missing-proj-dbl-filter" },
+      scope: dblScope,
+      workspaceRoot: ws,
+      clock: () => 1_000,
+    });
+    expect(dblSession.previewEvent(singleEv).status).toBe("emitted");
+    expect(dblSession.ingest(singleEv).status).toBe("emitted");
+
+    const singleSession = new SharedStreamSession({
+      publisher: { kind: "custom", sessionId: "missing-proj-single-filter" },
+      scope: singleScope,
+      workspaceRoot: ws,
+      clock: () => 1_000,
+    });
+    expect(singleSession.previewEvent(dblEv).status).toBe("emitted");
+    expect(singleSession.ingest(dblEv).status).toBe("emitted");
+  });
+
+  test("34. command tokens exceeding component length limits (ENAMETOOLONG) do not drop benign commands while keeping lexical denies and relative symlink detection intact", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+
+    const ws = createFixtureDir();
+    const srcDir = join(ws, "src");
+    const privateDir = join(ws, "private");
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(privateDir, { recursive: true });
+    writeFileSync(join(ws, ".env"), "DUMMY_TOKEN=synthetic_value\n", "utf8");
+    writeFileSync(join(privateDir, "secret.txt"), "synthetic_private\n", "utf8");
+    writeFileSync(join(srcDir, "ok.ts"), "export const ok = true;\n", "utf8");
+
+    // Real relative symlinks to denied targets and a benign directory.
+    symlinkSync(".env", join(ws, "env-alias"));
+    symlinkSync("private", join(ws, "priv-dir-alias"));
+    symlinkSync("src", join(ws, "src-alias"));
+
+    const blocklist = new PathSourceBlocklist({
+      workspaceRoot: ws,
+      extraDenyPatterns: ["private/**"],
+    });
+    const pipeline = new RedactionPipeline({
+      workspaceRoot: ws,
+      blocklist: { extraDenyPatterns: ["private/**"] },
+    });
+
+    const longLiteral = "x".repeat(300);
+
+    // 1. Benign commands with 300-char unquoted, quoted, and key=value literal arguments are emitted.
+    const benignCommands = [
+      `printf '%s\\n' ${longLiteral}`,
+      `printf '%s\\n' "${longLiteral}"`,
+      `PAYLOAD=${longLiteral} echo done`,
+      `ls src-alias/${longLiteral}`,
+    ];
+    for (const [idx, cmd] of benignCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd)).toBe(false);
+      const res = pipeline.project(
+        {
+          id: `long-lit-ok-${idx}`,
+          ts: 100 + idx,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Run printf with long literal",
+          command: cmd,
+        },
+        idx + 1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(res.status).toBe("emitted");
+    }
+
+    // 2. Real relative symlink to a denied target alongside the 300-char literal MUST still be blocked.
+    const blockedCommands = [
+      `printf '%s\\n' "${longLiteral}" && cat env-alias`,
+      `ARG=${longLiteral} cat env-alias`,
+      `cat priv-dir-alias/${longLiteral}`,
+      `printf '%s\\n' "${longLiteral}/.env"`,
+      `printf '%s\\n' ".env.${longLiteral}"`,
+    ];
+    for (const [idx, cmd] of blockedCommands.entries()) {
+      expect(blocklist.containsBlockedPathReference(cmd)).toBe(true);
+      const res = pipeline.project(
+        {
+          id: `long-lit-blocked-${idx}`,
+          ts: 200 + idx,
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Blocked command with long literal",
+          command: cmd,
+        },
+        idx + 1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      );
+      expect(res).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // 3. Structured path fields (non-command-token) STILL fail closed on ENAMETOOLONG.
+    expect(
+      pipeline.project(
+        {
+          id: "structured-long-fc",
+          ts: 300,
+          kind: "file_change",
+          filePath: longLiteral,
+          changeType: "modify",
+        },
+        1,
+        DEFAULT_DISCLOSURE_CONFIG,
+      ),
+    ).toEqual({ status: "dropped", reason: "blocked_path" });
   });
 });

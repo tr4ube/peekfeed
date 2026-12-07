@@ -1,10 +1,12 @@
-import { isAbsolute, sep } from "node:path";
+import { posix, win32 } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
   canonicalizePath,
+  isWin32LocalDrivePath,
   isWithin,
   joinPreservingSegments,
   MAX_ATTACHMENTS_PER_EVENT,
+  type ScopeRuntimeOptions,
 } from "../core/scope.ts";
 
 export { canonicalizePath, isWithin };
@@ -19,9 +21,9 @@ export const OVERFLOW_OFFENDING_PATH = "(observed paths overflow)";
 /** Placeholder offending path reported when a message's attachment list exceeds the bound. */
 export const ATTACHMENTS_OVERFLOW_OFFENDING_PATH = "(attachments overflow)";
 
-function escapesRelativeRoot(path: string): boolean {
+function escapesRelativeRoot(path: string, platform: NodeJS.Platform): boolean {
   let depth = 0;
-  for (const part of path.split(sep === "/" ? "/" : /[/\\]/)) {
+  for (const part of path.split(platform === "win32" ? /[/\\]/ : "/")) {
     if (part === "" || part === ".") continue;
     depth += part === ".." ? -1 : 1;
     if (depth < 0) return true;
@@ -29,10 +31,26 @@ function escapesRelativeRoot(path: string): boolean {
   return false;
 }
 
-function isUnsafeOrCrossPlatformPath(path: string): boolean {
+function isUnsafeOrCrossPlatformPath(path: string, platform: NodeJS.Platform): boolean {
   if (path === "" || path.includes("\0")) return true;
-  if (sep === "/" && (/^[A-Za-z]:/.test(path) || path.startsWith("\\") || /^\/\/[^/]/.test(path))) {
+  if (platform !== "win32") {
+    if (/^[A-Za-z]:/.test(path) || path.startsWith("\\") || /^\/\/[^/]/.test(path)) {
+      return true;
+    }
+    return false;
+  }
+  // On Win32, reject UNC (`\\server\share`, `//server/share`, `/\server\share`, `\/server/share`),
+  // non-drive device namespaces (`\\?\UNC\...`, `\\.\pipe\...`, `\\?\GLOBALROOT\...`, ...),
+  // current-drive-rooted paths (`\foo`, `/foo`), and drive-relative paths (`C:`, `C:foo`)
+  // BEFORE any filesystem syscall.
+  if (/^[\\/]{2}/.test(path)) {
+    return !isWin32LocalDrivePath(path);
+  }
+  if (/^[\\/]/.test(path)) {
     return true;
+  }
+  if (/^[A-Za-z]:/.test(path)) {
+    return !/^[A-Za-z]:[\\/]/.test(path);
   }
   return false;
 }
@@ -58,15 +76,26 @@ function resolveContainedPath(
   path: unknown,
   relativeBase: string,
   canonicalWorkspaceRoot: string,
+  options?: ScopeRuntimeOptions,
 ): string | null {
-  if (typeof path !== "string" || isUnsafeOrCrossPlatformPath(path)) return null;
+  const platform = options?.platform ?? process.platform;
+  if (
+    typeof path !== "string" ||
+    isUnsafeOrCrossPlatformPath(path, platform) ||
+    typeof canonicalWorkspaceRoot !== "string" ||
+    isUnsafeOrCrossPlatformPath(canonicalWorkspaceRoot, platform)
+  ) {
+    return null;
+  }
   try {
-    const absolute = isAbsolute(path);
-    if (!absolute && escapesRelativeRoot(path)) return null;
+    const pathApi = platform === "win32" ? win32 : posix;
+    const absolute = pathApi.isAbsolute(path);
+    if (!absolute && escapesRelativeRoot(path, platform)) return null;
     // Preserve intermediate symlinks and dot segments for the filesystem lookup.
-    const target = absolute ? path : joinPreservingSegments(relativeBase, path);
-    const canonical = canonicalizePath(target);
-    return isWithin(canonicalWorkspaceRoot, canonical) ? canonical : null;
+    const target = absolute ? path : joinPreservingSegments(relativeBase, path, platform);
+    if (isUnsafeOrCrossPlatformPath(target, platform)) return null;
+    const canonical = canonicalizePath(target, options);
+    return isWithin(canonicalWorkspaceRoot, canonical, platform) ? canonical : null;
   } catch {
     // Unverifiable paths fail closed.
     return null;
@@ -76,6 +105,7 @@ function resolveContainedPath(
 export function verifyEventWorkspaceContainment(
   event: RawAgentEvent,
   canonicalWorkspaceRoot: string,
+  options?: ScopeRuntimeOptions,
 ): DriftCheckResult {
   const rawContext = event.context as unknown;
   if (rawContext !== undefined && (rawContext === null || typeof rawContext !== "object" || Array.isArray(rawContext))) {
@@ -105,6 +135,7 @@ export function verifyEventWorkspaceContainment(
       eventContext.repoPath,
       canonicalWorkspaceRoot,
       canonicalWorkspaceRoot,
+      options,
     );
     if (canonicalRepoPath === null) {
       return driftResult(eventContext.repoPath);
@@ -151,7 +182,7 @@ export function verifyEventWorkspaceContainment(
   }
 
   for (const path of paths) {
-    if (resolveContainedPath(path, relativeBase, canonicalWorkspaceRoot) === null) {
+    if (resolveContainedPath(path, relativeBase, canonicalWorkspaceRoot, options) === null) {
       return driftResult(path);
     }
   }
