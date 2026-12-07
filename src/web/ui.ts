@@ -738,12 +738,18 @@ const T3_MARKDOWN_OVERRIDES_CSS = `
 
 const SHARED_VIEWER_JS = String.raw`
     function esc(s) {
-      return String(s ?? "")
+      return safeString(s)
         .replaceAll("&", "&amp;")
         .replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;")
         .replaceAll('"', "&quot;")
         .replaceAll("'", "&#39;");
+    }
+    function safeString(s) {
+      if (typeof s === "string") return s;
+      if (s === null || s === undefined) return "";
+      if (typeof s === "number" || typeof s === "boolean") return String(s);
+      return "";
     }
     function hl(s) {
       return esc(s).replace(/\[REDACTED:[A-Z_]+\]/g, (m) => '<span class="redact" title="' + esc(m) + '">REDACTED</span>');
@@ -816,7 +822,7 @@ const SHARED_VIEWER_JS = String.raw`
       pillEl.title = info.tooltip;
     }
     function splitFilePath(path) {
-      const s = String(path ?? "");
+      const s = safeString(path);
       const idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
       if (idx < 0) return { dir: "", base: s };
       return { dir: s.slice(0, idx + 1), base: s.slice(idx + 1) };
@@ -839,20 +845,22 @@ const SHARED_VIEWER_JS = String.raw`
       }
     }
     function renderMd(text) {
+      const str = safeString(text);
       const api = window.peekfeedMarkdown;
       if (api && typeof api.renderSafeMarkdown === "function") {
-        const html = api.renderSafeMarkdown(String(text ?? ""));
+        const html = api.renderSafeMarkdown(str);
         if (html) return html;
       }
-      const trimmed = String(text ?? "").trim();
+      const trimmed = str.trim();
       return trimmed ? '<div class="md-body"><p>' + hl(trimmed) + '</p></div>' : "";
     }
     function renderDiff(diffPatch) {
+      const str = safeString(diffPatch);
       const api = window.peekfeedMarkdown;
       if (api && typeof api.renderSafeDiff === "function") {
-        return api.renderSafeDiff(String(diffPatch ?? ""));
+        return api.renderSafeDiff(str);
       }
-      return '<pre class="diff-block"><code>' + esc(diffPatch) + '</code></pre>';
+      return '<pre class="diff-block"><code>' + esc(str) + '</code></pre>';
     }
     function decorateRedactions(root) {
       if (!root || typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") {
@@ -906,6 +914,9 @@ const SHARED_VIEWER_JS = String.raw`
       "chat",
       "subagent_summary",
     ]);
+    const VALID_WIRE_CHAT_ROLES = new Set(["user", "assistant"]);
+    const VALID_WIRE_FILE_CHANGE_TYPES = new Set(["create", "modify", "delete", "rename"]);
+    const SAFE_ATTACHMENT_ID_RE = /^[A-Za-z0-9._-]+$/;
     function isPlainRecordObject(value) {
       return (
         Boolean(value) &&
@@ -913,6 +924,9 @@ const SHARED_VIEWER_JS = String.raw`
         !Array.isArray(value) &&
         Object.prototype.toString.call(value) === "[object Object]"
       );
+    }
+    function isNonEmptyString(value) {
+      return typeof value === "string" && value.trim().length > 0;
     }
     function isOptionalString(value) {
       return value === undefined || typeof value === "string";
@@ -928,17 +942,47 @@ const SHARED_VIEWER_JS = String.raw`
       }
       return true;
     }
+    function isValidAttachmentId(value) {
+      return (
+        typeof value === "string" &&
+        value.length > 0 &&
+        value.length <= 256 &&
+        SAFE_ATTACHMENT_ID_RE.test(value) &&
+        value !== "." &&
+        value !== ".." &&
+        value.indexOf("..") === -1
+      );
+    }
+    function buildGuestAttachmentPath(attId) {
+      if (!isValidAttachmentId(attId)) return null;
+      return "/api/stream/attachments/" + encodeURIComponent(attId);
+    }
     function isValidWireAttachment(att) {
       if (!isPlainRecordObject(att)) return false;
-      return (
-        isOptionalString(att.id) &&
-        isOptionalString(att.name) &&
-        isOptionalString(att.mimeType) &&
-        isOptionalString(att.kind) &&
-        isOptionalString(att.summary) &&
-        isOptionalBoolean(att.shared) &&
-        isOptionalString(att.url)
-      );
+      if (!isValidAttachmentId(att.id)) return false;
+      if (
+        !isOptionalString(att.name) ||
+        !isOptionalString(att.mimeType) ||
+        !isOptionalString(att.kind) ||
+        !isOptionalString(att.summary) ||
+        !isOptionalBoolean(att.shared) ||
+        !isOptionalString(att.url)
+      ) {
+        return false;
+      }
+      if (att.kind !== undefined && att.kind !== "image" && att.kind !== "file") {
+        return false;
+      }
+      const expectedUrl = buildGuestAttachmentPath(att.id);
+      if (!expectedUrl) return false;
+      if (att.shared === true) {
+        if (att.url !== expectedUrl) return false;
+      } else if (att.shared === false) {
+        if (att.url !== undefined) return false;
+      } else if (att.url !== undefined && att.url !== expectedUrl) {
+        return false;
+      }
+      return true;
     }
     function isValidWireEventPayload(ev) {
       if (!isPlainRecordObject(ev)) return false;
@@ -952,7 +996,8 @@ const SHARED_VIEWER_JS = String.raw`
       if (!isPlainRecordObject(ev.payload)) return false;
       const p = ev.payload;
       if (ev.kind === "chat") {
-        if (!isOptionalString(p.role) || !isOptionalString(p.text)) return false;
+        if (typeof p.role !== "string" || !VALID_WIRE_CHAT_ROLES.has(p.role)) return false;
+        if (typeof p.text !== "string") return false;
         if (p.speaker !== undefined) {
           if (
             !isPlainRecordObject(p.speaker) ||
@@ -972,6 +1017,7 @@ const SHARED_VIEWER_JS = String.raw`
         return true;
       }
       if (ev.kind === "activity") {
+        if (!isNonEmptyString(p.toolName) && !isNonEmptyString(p.summary)) return false;
         return (
           isOptionalString(p.toolName) &&
           isOptionalString(p.summary) &&
@@ -986,9 +1032,11 @@ const SHARED_VIEWER_JS = String.raw`
         );
       }
       if (ev.kind === "file_change") {
+        if (!isNonEmptyString(p.filePath)) return false;
+        if (typeof p.changeType !== "string" || !VALID_WIRE_FILE_CHANGE_TYPES.has(p.changeType)) {
+          return false;
+        }
         return (
-          isOptionalString(p.filePath) &&
-          isOptionalString(p.changeType) &&
           isOptionalString(p.diffSummary) &&
           isOptionalString(p.diffPatch) &&
           isOptionalString(p.rawFileContent) &&
@@ -997,6 +1045,8 @@ const SHARED_VIEWER_JS = String.raw`
         );
       }
       if (ev.kind === "subagent_summary") {
+        if (!isNonEmptyString(p.title)) return false;
+        if (p.status !== undefined && !isNonEmptyString(p.status)) return false;
         return (
           isOptionalString(p.parentEventId) &&
           isOptionalString(p.parentChildId) &&
@@ -1011,7 +1061,7 @@ const SHARED_VIEWER_JS = String.raw`
         );
       }
       if (ev.kind === "goal_update") {
-        return isOptionalString(p.goal);
+        return isNonEmptyString(p.goal);
       }
       return false;
     }
@@ -1177,7 +1227,7 @@ const SHARED_VIEWER_JS = String.raw`
       return blocks;
     }
     function stripMcpPrefix(name) {
-      let s = String(name || "").trim();
+      let s = safeString(name).trim();
       s = s.replace(/^Run\s+/i, "");
       if (/^mcp_t3-code_/i.test(s)) {
         s = s.replace(/^mcp_t3-code_/i, "");
@@ -1192,10 +1242,10 @@ const SHARED_VIEWER_JS = String.raw`
     }
     function humanizeToolEvent(ev) {
       const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
-      const rawTool = String(p.toolName || "").trim();
-      const rawSummary = String(p.summary || "").trim();
-      const rawCmd = String(p.command || "").trim();
-      const rawFile = String(p.filePath || "").trim();
+      const rawTool = typeof p.toolName === "string" ? p.toolName.trim() : "";
+      const rawSummary = typeof p.summary === "string" ? p.summary.trim() : "";
+      const rawCmd = typeof p.command === "string" ? p.command.trim() : "";
+      const rawFile = typeof p.filePath === "string" ? p.filePath.trim() : "";
       const lowerTool = rawTool.toLowerCase();
 
       if (
@@ -1325,13 +1375,13 @@ const SHARED_VIEWER_JS = String.raw`
     }
     function renderFileChangeCard(ev, expandedDiffs) {
       const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
-      const chg = String(p.changeType || "modify").toLowerCase();
+      const chg = (typeof p.changeType === "string" && p.changeType ? p.changeType : "modify").toLowerCase();
       const chgClass = chg === "create" || chg === "modify" || chg === "delete" || chg === "rename" ? "chg-" + chg : "chg-modify";
       const chgVerb = chg === "create" ? "Created" : chg === "delete" ? "Deleted" : chg === "rename" ? "Renamed" : "Edited";
       const stableSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
-      const diffKey = "diff:" + String(stableSeq != null ? stableSeq : ev.id || p.filePath);
+      const diffKey = "diff:" + safeString(stableSeq != null ? stableSeq : (ev.id || p.filePath));
       const diffOpen = expandedDiffs && expandedDiffs.has(diffKey) ? " open" : "";
-      const diffHtml = p.diffPatch
+      const diffHtml = typeof p.diffPatch === "string" && p.diffPatch
         ? '<details class="diff-details" data-diff-key="' + esc(diffKey) + '"' + diffOpen + '>' +
             '<summary class="diff-summary-toggle">Diff を表示</summary>' +
             renderDiff(p.diffPatch) +
@@ -1342,12 +1392,12 @@ const SHARED_VIEWER_JS = String.raw`
           '<div class="event-head-left">' +
             '<span class="step-icon" aria-hidden="true">✎</span>' +
             '<span class="tool-label">' + esc(chgVerb) + '</span>' +
-            renderFilePathHtml(p.filePath || "") +
+            renderFilePathHtml(typeof p.filePath === "string" ? p.filePath : "") +
             '<span class="chg-badge ' + chgClass + '">' + esc(chg) + '</span>' +
           '</div>' +
           '<span class="step-tag">' + fmtTime(ev.ts) + '</span>' +
         '</div>' +
-        (p.diffSummary ? '<div class="event-summary" style="margin-left:22px;">' + hl(p.diffSummary) + '</div>' : '') +
+        (typeof p.diffSummary === "string" && p.diffSummary ? '<div class="event-summary" style="margin-left:22px;">' + hl(p.diffSummary) + '</div>' : '') +
         diffHtml +
       '</div>';
     }
@@ -1355,9 +1405,9 @@ const SHARED_VIEWER_JS = String.raw`
       const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
       const info = humanizeToolEvent(ev);
       const stableSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
-      const diffKey = "diff:" + String(stableSeq != null ? stableSeq : ev.id || p.toolName);
+      const diffKey = "diff:" + safeString(stableSeq != null ? stableSeq : (ev.id || p.toolName));
       const diffOpen = expandedDiffs && expandedDiffs.has(diffKey) ? " open" : "";
-      const diffHtml = p.diffPatch
+      const diffHtml = typeof p.diffPatch === "string" && p.diffPatch
         ? '<details class="diff-details" data-diff-key="' + esc(diffKey) + '"' + diffOpen + '>' +
             '<summary class="diff-summary-toggle">Diff を表示</summary>' +
             renderDiff(p.diffPatch) +
@@ -1384,7 +1434,7 @@ const SHARED_VIEWER_JS = String.raw`
           '<span class="step-tag">' + fmtTime(ev.ts) + '</span>' +
         '</div>' +
         cmdBlock +
-        (p.diffSummary ? '<div class="event-summary" style="margin-left:22px;">' + hl(p.diffSummary) + '</div>' : '') +
+        (typeof p.diffSummary === "string" && p.diffSummary ? '<div class="event-summary" style="margin-left:22px;">' + hl(p.diffSummary) + '</div>' : '') +
         diffHtml +
       '</div>';
     }
@@ -1393,7 +1443,7 @@ const SHARED_VIEWER_JS = String.raw`
       const status = p.status === "done" || p.status === "failed" ? p.status : "running";
       const cardMod = status === "done" ? " sub-done" : status === "failed" ? " sub-failed" : "";
       const stableSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
-      const subKey = "sub:" + String(p.childId || (stableSeq != null ? stableSeq : ev.id));
+      const subKey = "sub:" + safeString((typeof p.childId === "string" && p.childId) ? p.childId : (stableSeq != null ? stableSeq : ev.id));
       const subOpen = expandedSubagents && expandedSubagents.has(subKey) ? " open" : "";
       const clickableFiles = Boolean(opts && opts.clickableFiles);
       const touched = Array.isArray(p.touchedFiles)
@@ -1409,23 +1459,26 @@ const SHARED_VIEWER_JS = String.raw`
             return '<span class="file-chip" title="' + esc(f) + '">' + esc(base) + '</span>';
           }).join("") + '</div>'
         : "";
-      const hasDetails = Boolean(p.transcript || p.toolLog);
+      const transcriptText = typeof p.transcript === "string" && p.transcript ? p.transcript : "";
+      const toolLogText = typeof p.toolLog === "string" && p.toolLog ? p.toolLog : "";
+      const hasDetails = Boolean(transcriptText || toolLogText);
       const detailsHtml = hasDetails
         ? '<details class="diff-details" data-sub-key="' + esc(subKey) + '"' + subOpen + '>' +
             '<summary class="diff-summary-toggle">サブエージェント詳細ログ</summary>' +
-            (p.transcript ? '<pre class="sub-raw-pre">' + hl(p.transcript) + '</pre>' : '') +
-            (p.toolLog ? '<pre class="sub-raw-pre">' + hl(p.toolLog) + '</pre>' : '') +
+            (transcriptText ? '<pre class="sub-raw-pre">' + hl(transcriptText) + '</pre>' : '') +
+            (toolLogText ? '<pre class="sub-raw-pre">' + hl(toolLogText) + '</pre>' : '') +
           '</details>'
         : (p.logsHidden ? '<div class="meta-mono">詳細ログはホスト設定により非公開</div>' : '');
+      const subTitle = typeof p.title === "string" && p.title ? p.title : "Subagent";
       return '<section class="subagent-card' + cardMod + '">' +
         '<div class="sub-head">' +
           '<div class="sub-head-left">' +
             '<span class="sub-pill ' + status + '"><span class="sub-dot"></span>' + esc(status) + '</span>' +
-            '<span class="sub-title">' + hl(p.title || "Subagent") + '</span>' +
+            '<span class="sub-title">' + hl(subTitle) + '</span>' +
           '</div>' +
           '<span class="step-tag">' + fmtTime(ev.ts) + '</span>' +
         '</div>' +
-        (p.summary ? renderMd(p.summary) : '') +
+        (typeof p.summary === "string" && p.summary ? renderMd(p.summary) : '') +
         filesHtml +
         detailsHtml +
       '</section>';
@@ -1496,22 +1549,26 @@ const SHARED_VIEWER_JS = String.raw`
       const attachments = Array.isArray(p.attachments) ? p.attachments : [];
       const attHtml = attachments.map((a, aIdx) => {
         if (!isPlainRecordObject(a)) return "";
+        const attName = typeof a.name === "string" ? a.name : "";
+        const attSummary = typeof a.summary === "string" ? a.summary : "";
         if (mode === "host") {
-          const imgSlot = (a.shared && a.kind === "image")
+          const hasSafeHostId = isValidAttachmentId(a.id);
+          const imgSlot = (a.shared && a.kind === "image" && hasSafeHostId)
             ? '<div data-host-img-slot="' + idx + ':' + aIdx + '" style="margin-top:8px;"></div>'
             : "";
           return '<div class="step-row" style="margin-top:8px;"><div class="step-main"><span class="step-dot ' +
-            (a.shared ? "done" : "") + '"></span><span><code>' + esc(a.name) + '</code>' +
-            (a.summary ? ' — ' + hl(a.summary) : '') +
+            (a.shared ? "done" : "") + '"></span><span><code>' + esc(attName) + '</code>' +
+            (attSummary ? ' — ' + hl(attSummary) : '') +
             ' <span class="meta-mono">(' + (a.shared ? "画像公開中" : "概要のみ") + ')</span></span></div>' +
             '<button type="button" class="btn-pill-no" style="border:1px solid var(--line-strong);border-radius:999px;padding:2px 9px;" data-att-id="' +
-            esc(a.id) + '" data-att-share="' + (!a.shared ? "true" : "false") + '">' + (a.shared ? "隠す" : "見せる") + '</button></div>' + imgSlot;
+            esc(typeof a.id === "string" ? a.id : "") + '" data-att-share="' + (!a.shared ? "true" : "false") + '">' + (a.shared ? "隠す" : "見せる") + '</button></div>' + imgSlot;
         }
-        if (a.shared && a.url && a.kind === "image") {
+        const safeGuestAttPath = buildGuestAttachmentPath(a.id);
+        if (a.shared === true && safeGuestAttPath && a.url === safeGuestAttPath && a.kind === "image") {
           return '<div data-img-slot="' + idx + ':' + aIdx + '" style="margin-top:10px;"></div>';
         }
         return '<div class="step-row" style="margin-top:8px;"><div class="step-main"><span class="step-dot"></span><span><code>' +
-          esc(a.name) + '</code>' + (a.summary ? ' — ' + hl(a.summary) : '（概要のみ共有）') + '</span></div><span class="step-tag">attachment</span></div>';
+          esc(attName) + '</code>' + (attSummary ? ' — ' + hl(attSummary) : '（概要のみ共有）') + '</span></div><span class="step-tag">attachment</span></div>';
       }).join("");
 
       if (isUser) {
@@ -2244,9 +2301,11 @@ ${SHARED_VIEWER_JS}
         const att = ev && isPlainRecordObject(ev.payload) && Array.isArray(ev.payload.attachments)
           ? ev.payload.attachments[Number(parts[1])]
           : null;
-        if (!isPlainRecordObject(att) || !att.id) return;
+        if (!isPlainRecordObject(att) || !isValidAttachmentId(att.id)) return;
         const img = document.createElement("img");
-        img.alt = String(att.summary || att.name || "");
+        img.alt = typeof att.summary === "string" && att.summary
+          ? att.summary
+          : (typeof att.name === "string" ? att.name : "");
         img.style.maxWidth = "100%";
         img.style.borderRadius = "10px";
         img.style.border = "1px solid var(--line-strong)";
@@ -2283,17 +2342,17 @@ ${SHARED_VIEWER_JS}
       return level + revPart + "|" + events.map((ev) => {
         const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
         const attSig = Array.isArray(p.attachments)
-          ? p.attachments.map((a) => isPlainRecordObject(a) ? String(a.id) + ":" + (a.shared ? "1" : "0") : "").join(",")
+          ? p.attachments.map((a) => isPlainRecordObject(a) ? safeString(a.id) + ":" + (a.shared ? "1" : "0") : "").join(",")
           : "";
         const discSig =
           (p.logsHidden ? "1" : "0") +
-          ":" + (p.toolLog ? String(p.toolLog.length) : "0") +
-          ":" + (p.transcript ? String(p.transcript.length) : "0") +
-          ":" + (p.rawStdout ? String(p.rawStdout.length) : "0") +
-          ":" + (p.rawFileContent ? String(p.rawFileContent.length) : "0");
+          ":" + (typeof p.toolLog === "string" ? String(p.toolLog.length) : "0") +
+          ":" + (typeof p.transcript === "string" ? String(p.transcript.length) : "0") +
+          ":" + (typeof p.rawStdout === "string" ? String(p.rawStdout.length) : "0") +
+          ":" + (typeof p.rawFileContent === "string" ? String(p.rawFileContent.length) : "0");
         const fSeq = ev.firstSeq != null ? ev.firstSeq : ev.seq;
         const lSeq = ev.latestSeq != null ? ev.latestSeq : ev.seq;
-        return String(fSeq) + "/" + String(lSeq) + ":" + String(ev.id || "") + ":" + ev.kind + ":" + String(p.status || "") + ":" + attSig + ":" + discSig;
+        return safeString(fSeq) + "/" + safeString(lSeq) + ":" + safeString(ev.id) + ":" + safeString(ev.kind) + ":" + (typeof p.status === "string" ? p.status : "") + ":" + attSig + ":" + discSig;
       }).join(";");
     }
 
@@ -3814,12 +3873,14 @@ ${SHARED_VIEWER_JS}
     }
 
     function eventMatchesFile(ev, targetFile) {
-      if (!targetFile) return true;
+      if (!targetFile || typeof targetFile !== "string") return true;
       const p = isPlainRecordObject(ev && ev.payload) ? ev.payload : {};
-      if (p.filePath === targetFile) return true;
+      if (typeof p.filePath === "string" && p.filePath === targetFile) return true;
       if (Array.isArray(p.touchedFiles) && p.touchedFiles.includes(targetFile)) return true;
       const base = splitFilePath(targetFile).base;
-      const hay = [p.text, p.summary, p.command, p.title, p.diffSummary].filter(Boolean).join(" ");
+      const hay = [p.text, p.summary, p.command, p.title, p.diffSummary]
+        .filter((v) => typeof v === "string" && v.length > 0)
+        .join(" ");
       if (!hay) return false;
       return hay.indexOf(targetFile) !== -1 || (base && hay.indexOf(base) !== -1);
     }
@@ -3843,10 +3904,14 @@ ${SHARED_VIEWER_JS}
       } else if (ev.kind === "subagent_summary") {
         parts.push(p.title, p.summary, p.status);
         if (Array.isArray(p.touchedFiles)) {
-          parts.push(p.touchedFiles.filter((f) => typeof f === "string").join(" "));
+          parts.push(p.touchedFiles.filter((f) => typeof f === "string" && f.length > 0).join(" "));
         }
       }
-      return parts.filter(Boolean).join(" ").toLowerCase().indexOf(qLower) !== -1;
+      return parts
+        .filter((v) => typeof v === "string" && v.length > 0)
+        .join(" ")
+        .toLowerCase()
+        .indexOf(qLower) !== -1;
     }
 
     function stableJson(val) {
@@ -5777,7 +5842,9 @@ ${SHARED_VIEWER_JS}
       activeFilesList =
         disclosureLevel === "chat_only"
           ? []
-          : (Array.isArray(st.activeFiles) ? st.activeFiles : []);
+          : (Array.isArray(st.activeFiles)
+              ? st.activeFiles.filter((f) => typeof f === "string" && f.length > 0)
+              : []);
       renderActiveFilesChips();
       updateAgentSheet();
 
@@ -6050,10 +6117,14 @@ ${SHARED_VIEWER_JS}
         const att = ev && isPlainRecordObject(ev.payload) && Array.isArray(ev.payload.attachments)
           ? ev.payload.attachments[Number(parts[1])]
           : null;
-        if (!isPlainRecordObject(att) || !att.url) return;
+        if (!isPlainRecordObject(att) || att.shared !== true) return;
+        const safeAttPath = buildGuestAttachmentPath(att.id);
+        if (!safeAttPath || att.url !== safeAttPath) return;
         const img = document.createElement("img");
-        img.src = att.url + "?token=" + encodeURIComponent(guestToken || "");
-        img.alt = String(att.summary || att.name || "");
+        img.src = safeAttPath + "?token=" + encodeURIComponent(guestToken || "");
+        img.alt = typeof att.summary === "string" && att.summary
+          ? att.summary
+          : (typeof att.name === "string" ? att.name : "");
         img.style.maxWidth = "100%";
         img.style.borderRadius = "10px";
         img.style.border = "1px solid var(--line-strong)";

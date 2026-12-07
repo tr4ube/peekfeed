@@ -26,6 +26,9 @@ interface FakeEl {
   value: string;
   title: string;
   href: string;
+  src: string;
+  alt: string;
+  style: Record<string, string>;
   disabled: boolean;
   dataset: Record<string, string>;
   attrs: Record<string, string>;
@@ -66,6 +69,9 @@ function makeFakeEl(tagName = "div", id = ""): FakeEl {
     value: "",
     title: "",
     href: "",
+    src: "",
+    alt: "",
+    style: {},
     disabled: false,
     dataset: {},
     attrs,
@@ -155,6 +161,23 @@ function createPickerHarness(opts: PickerHarnessOptions) {
   getEl("live-view").classList.add("hidden");
   getEl("g-gap-notice").classList.add("hidden");
 
+  const createdImages: FakeEl[] = [];
+  const feedEl = getEl("g-feed");
+  feedEl.querySelectorAll = (sel: string) => {
+    if (sel === "[data-img-slot]") {
+      const slots: FakeEl[] = [];
+      const re = /data-img-slot="([^"]+)"/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(feedEl.innerHTML)) !== null) {
+        const slot = makeFakeEl("div");
+        slot.setAttribute("data-img-slot", m[1]!);
+        slots.push(slot);
+      }
+      return slots;
+    }
+    return [];
+  };
+
   const bodyTagMatch = /<body\b([^>]*)>/i.exec(opts.html);
   const bodyAttrsStr = bodyTagMatch?.[1] ?? "";
   const dataset: Record<string, string> = {};
@@ -174,7 +197,11 @@ function createPickerHarness(opts: PickerHarnessOptions) {
     body: { dataset },
     getElementById: (id: string) => getEl(id),
     querySelectorAll: () => [],
-    createElement: (tag: string) => makeFakeEl(tag),
+    createElement: (tag: string) => {
+      const el = makeFakeEl(tag);
+      if (tag.toLowerCase() === "img") createdImages.push(el);
+      return el;
+    },
     addEventListener: (type: string, fn: (e: unknown) => void) => {
       const list = docListeners.get(type) ?? [];
       list.push(fn);
@@ -337,6 +364,23 @@ function createGuestHarness(opts: GuestHarnessOptions) {
   getEl("live-view").classList.add("hidden");
   getEl("g-gap-notice").classList.add("hidden");
 
+  const createdImages: FakeEl[] = [];
+  const feedEl = getEl("g-feed");
+  feedEl.querySelectorAll = (sel: string) => {
+    if (sel === "[data-img-slot]") {
+      const slots: FakeEl[] = [];
+      const re = /data-img-slot="([^"]+)"/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(feedEl.innerHTML)) !== null) {
+        const slot = makeFakeEl("div");
+        slot.setAttribute("data-img-slot", m[1]!);
+        slots.push(slot);
+      }
+      return slots;
+    }
+    return [];
+  };
+
   const docListeners = new Map<string, Array<(e: unknown) => void>>();
   const scheduledTimeouts: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
   const scheduledIntervals: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
@@ -348,7 +392,11 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     documentElement: { scrollHeight: 800 },
     getElementById: (id: string) => getEl(id),
     querySelectorAll: () => [],
-    createElement: (tag: string) => makeFakeEl(tag),
+    createElement: (tag: string) => {
+      const el = makeFakeEl(tag);
+      if (tag.toLowerCase() === "img") createdImages.push(el);
+      return el;
+    },
     createTreeWalker: () => ({ nextNode: () => null }),
     createDocumentFragment: () => makeFakeEl("fragment"),
     createTextNode: (t: string) => ({ nodeValue: t }),
@@ -419,6 +467,11 @@ function createGuestHarness(opts: GuestHarnessOptions) {
       upsertEventRecord,
       renderChatCard,
       renderFeed,
+      toggleFileFilter,
+      eventMatchesFile,
+      eventMatchesQuery,
+      isValidWireAttachment,
+      isValidWireEventPayload,
       enterLive,
       setGuestAuth: (id, tok) => { guestId = id; guestToken = tok; },
       setSseErrored: (v) => { sseErrored = v; },
@@ -501,6 +554,11 @@ function createGuestHarness(opts: GuestHarnessOptions) {
     ) => { changed: boolean; isNew: boolean; latestSeq: number | null };
     renderChatCard: (ev: unknown, idx: number, mode: "guest" | "host") => string;
     renderFeed: () => void;
+    toggleFileFilter: (filePath: string) => void;
+    eventMatchesFile: (ev: unknown, targetFile: string) => boolean;
+    eventMatchesQuery: (ev: unknown, qLower: string) => boolean;
+    isValidWireAttachment: (att: unknown) => boolean;
+    isValidWireEventPayload: (ev: unknown) => boolean;
     enterLive: () => void;
     setGuestAuth: (id: string, tok: string) => void;
     setSseErrored: (v: boolean) => void;
@@ -530,6 +588,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
   return {
     api,
     getEl,
+    createdImages,
     scheduledTimeouts,
     scheduledIntervals,
     createdEventSources,
@@ -7946,6 +8005,179 @@ describe("Web UI Hardening regressions", () => {
           redactions: { count: 0, categories: [] },
         },
       },
+      {
+        label: "chat row with empty payload: {} (Astra R14 Finding 2)",
+        badRow: {
+          id: "r14_empty_chat",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {},
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row missing text",
+        badRow: {
+          id: "r14_chat_missing_text",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: { role: "assistant" },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with non-projected role",
+        badRow: {
+          id: "r14_chat_bad_role",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: { role: "system", text: "System prompt" },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "activity row with empty payload: {}",
+        badRow: {
+          id: "r14_empty_activity",
+          seq: 2,
+          kind: "activity",
+          ts: 50_002,
+          payload: {},
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "file_change row with empty payload: {}",
+        badRow: {
+          id: "r14_empty_fc",
+          seq: 2,
+          kind: "file_change",
+          ts: 50_002,
+          payload: {},
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "subagent_summary row with empty payload: {}",
+        badRow: {
+          id: "r14_empty_sub",
+          seq: 2,
+          kind: "subagent_summary",
+          ts: 50_002,
+          payload: {},
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "goal_update row with empty payload: {}",
+        badRow: {
+          id: "r14_empty_goal",
+          seq: 2,
+          kind: "goal_update",
+          ts: 50_002,
+          payload: {},
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with off-origin attachment url (Astra R14 Finding 1)",
+        badRow: {
+          id: "r14_off_origin_att",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            text: "Image",
+            attachments: [
+              {
+                id: "att_evil_1",
+                name: "pixel.png",
+                mimeType: "image/png",
+                kind: "image",
+                shared: true,
+                url: "https://attacker.invalid/pixel.png",
+              },
+            ],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with protocol-relative attachment url",
+        badRow: {
+          id: "r14_proto_rel_att",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            text: "Image",
+            attachments: [
+              {
+                id: "att_evil_2",
+                name: "pixel.png",
+                mimeType: "image/png",
+                kind: "image",
+                shared: true,
+                url: "//attacker.invalid/pixel.png",
+              },
+            ],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with mismatched attachment url",
+        badRow: {
+          id: "r14_mismatched_att",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            text: "Image",
+            attachments: [
+              {
+                id: "att_1",
+                name: "pixel.png",
+                mimeType: "image/png",
+                kind: "image",
+                shared: true,
+                url: "/api/stream/attachments/other_id",
+              },
+            ],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
+      {
+        label: "chat row with path-traversal attachment id",
+        badRow: {
+          id: "r14_bad_att_id",
+          seq: 2,
+          kind: "chat",
+          ts: 50_002,
+          payload: {
+            role: "assistant",
+            text: "Image",
+            attachments: [
+              {
+                id: "../secret",
+                name: "pixel.png",
+                mimeType: "image/png",
+                kind: "image",
+                shared: true,
+                url: "/api/stream/attachments/..%2Fsecret",
+              },
+            ],
+          },
+          redactions: { count: 0, categories: [] },
+        },
+      },
     ];
 
     // Part A: Polling rejects malformed pages without advancing maxSeenSeq or polluting feed,
@@ -8216,5 +8448,263 @@ describe("Web UI Hardening regressions", () => {
       expect(hostHtml).toContain("Host fallback render");
       expect(hostHtml).toContain("ok.png");
     }
+  });
+
+  test("Astra R14-1: off-origin, protocol-relative, mismatched, or unsafe attachment URLs/IDs are rejected before ingestion and never receive guestToken in img.src", async () => {
+    const disclosureMeta = {
+      disclosureLevel: "activity_plus_chat",
+      disclosure: {
+        level: "activity_plus_chat",
+        includeRawStdout: false,
+        attachmentPolicy: "auto_share",
+      },
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+    };
+
+    const guestToken = "tok_r14_synthetic_guest_secret";
+    const maliciousAttachments = [
+      {
+        label: "off-origin https url",
+        att: {
+          id: "att_1",
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: true,
+          url: "https://attacker.invalid/pixel.png",
+        },
+      },
+      {
+        label: "protocol-relative url",
+        att: {
+          id: "att_2",
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: true,
+          url: "//attacker.invalid/pixel.png",
+        },
+      },
+      {
+        label: "mismatched same-origin attachment id in url",
+        att: {
+          id: "att_3",
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: true,
+          url: "/api/stream/attachments/att_other",
+        },
+      },
+      {
+        label: "query injection in attachment url",
+        att: {
+          id: "att_4",
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: true,
+          url: "/api/stream/attachments/att_4?extra=1",
+        },
+      },
+      {
+        label: "fragment injection in attachment url",
+        att: {
+          id: "att_5",
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: true,
+          url: "/api/stream/attachments/att_5#frag",
+        },
+      },
+      {
+        label: "off-origin url even when shared is false",
+        att: {
+          id: "att_6",
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: false,
+          url: "https://attacker.invalid/pixel.png",
+        },
+      },
+      {
+        label: "unsafe slash in attachment id",
+        att: {
+          id: "sub/att_7",
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: true,
+          url: "/api/stream/attachments/sub%2Fatt_7",
+        },
+      },
+      {
+        label: "missing attachment id",
+        att: {
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: true,
+          url: "https://attacker.invalid/pixel.png",
+        },
+      },
+      {
+        label: "shared true with omitted url",
+        att: {
+          id: "att_9",
+          name: "pixel.png",
+          mimeType: "image/png",
+          kind: "image",
+          shared: true,
+        },
+      },
+    ];
+
+    const h = createGuestHarness({
+      fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+    });
+    h.api.setGuestAuth("g_r14_att", guestToken);
+    h.api.setDisclosureLevel("activity_plus_chat");
+    h.api.applyStatusSnapshot({
+      state: "active",
+      ...disclosureMeta,
+      activeFiles: [],
+    });
+
+    for (const tc of maliciousAttachments) {
+      expect(h.api.isValidWireAttachment(tc.att), tc.label).toBe(false);
+      const added = h.api.addEventDedup({
+        id: `ev_${tc.label}`,
+        seq: 1,
+        kind: "chat",
+        ts: 60_001,
+        payload: {
+          role: "assistant",
+          text: "Should be rejected",
+          attachments: [tc.att],
+        },
+        redactions: { count: 0, categories: [] },
+      });
+      expect(added, tc.label).toBe(false);
+    }
+    expect(h.api.getState().received.length).toBe(0);
+    expect(h.api.getState().maxSeenSeq).toBe(0);
+    h.api.renderFeed();
+    expect(h.createdImages.length).toBe(0);
+
+    // Valid shared image attachment hydrates ONLY via fixed same-origin route derived from validated att.id
+    const validAtt = {
+      id: "att_safe-123",
+      name: "diagram.png",
+      mimeType: "image/png",
+      kind: "image",
+      summary: "Architecture diagram",
+      shared: true,
+      url: "/api/stream/attachments/att_safe-123",
+    };
+    expect(h.api.isValidWireAttachment(validAtt)).toBe(true);
+    expect(
+      h.api.addEventDedup({
+        id: "ev_valid_att",
+        seq: 2,
+        kind: "chat",
+        ts: 60_002,
+        payload: {
+          role: "assistant",
+          text: "Clean shared image",
+          attachments: [validAtt],
+        },
+        redactions: { count: 0, categories: [] },
+      }),
+    ).toBe(true);
+    h.api.renderFeed();
+    expect(h.createdImages.length).toBe(1);
+    expect(h.createdImages[0]!.src).toBe(`/api/stream/attachments/att_safe-123?token=${encodeURIComponent(guestToken)}`);
+    expect(h.createdImages[0]!.alt).toBe("Architecture diagram");
+
+    // Defense-in-depth: even if stored attachment url is mutated post-ingestion to off-origin,
+    // renderFeed refuses to hydrate or leak guestToken to img.src.
+    const storedEv = h.api.getState().received[0] as {
+      payload: { attachments: Array<{ url?: string }> };
+    };
+    storedEv.payload.attachments[0]!.url = "https://attacker.invalid/leak.png";
+    h.createdImages.length = 0;
+    h.api.renderFeed();
+    expect(h.createdImages.length).toBe(0);
+    expect(h.getEl("g-feed").innerHTML).not.toContain("data-img-slot");
+    expect(h.getEl("g-feed").innerHTML).not.toContain("attacker.invalid");
+    expect(h.getEl("g-feed").innerHTML).not.toContain(guestToken);
+  });
+
+  test("Astra R14-2: chat row with extra non-string summary/command/title/diffSummary ({ toString: null } / null-proto) never throws during file filtering, search, or rendering", async () => {
+    const h = createGuestHarness({
+      fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+    });
+    h.api.setGuestAuth("g_r14_filter", "tok_r14_filter");
+    h.api.setDisclosureLevel("activity_plus_chat");
+    h.api.applyStatusSnapshot({
+      state: "active",
+      disclosureLevel: "activity_plus_chat",
+      disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+      disclosureRevision: 1,
+      allowedGuestViews: ["all", "chat_only", "activity_only"],
+      activeFiles: ["src/app.ts", "src/other.ts"],
+    });
+
+    const nullProtoPoison = Object.assign(Object.create(null), { toString: null });
+    const plainPoison = { toString: null };
+
+    const matchingChat = {
+      id: "r14_chat_match",
+      seq: 1,
+      kind: "chat",
+      ts: 70_001,
+      payload: {
+        role: "assistant",
+        text: "Updated src/app.ts cleanly",
+        summary: nullProtoPoison,
+        command: plainPoison,
+        title: Object.create(null),
+        diffSummary: plainPoison,
+      },
+      redactions: { count: 0, categories: [] },
+    };
+    const nonMatchingChat = {
+      id: "r14_chat_nomatch",
+      seq: 2,
+      kind: "chat",
+      ts: 70_002,
+      payload: {
+        role: "user",
+        text: "Unrelated question",
+        summary: plainPoison,
+        command: nullProtoPoison,
+        title: plainPoison,
+        diffSummary: nullProtoPoison,
+      },
+      redactions: { count: 0, categories: [] },
+    };
+
+    expect(h.api.addEventDedup(matchingChat)).toBe(true);
+    expect(h.api.addEventDedup(nonMatchingChat)).toBe(true);
+
+    // Activate file filter and verify rendering & filter predicates never throw
+    expect(() => h.api.toggleFileFilter("src/app.ts")).not.toThrow();
+    expect(h.api.eventMatchesFile(matchingChat, "src/app.ts")).toBe(true);
+    expect(h.api.eventMatchesFile(nonMatchingChat, "src/app.ts")).toBe(false);
+    expect(h.api.eventMatchesQuery(matchingChat, "app.ts")).toBe(true);
+    expect(h.api.eventMatchesQuery(nonMatchingChat, "app.ts")).toBe(false);
+
+    expect(() => h.api.renderFeed()).not.toThrow();
+    expect(h.getEl("g-feed").innerHTML).toContain("Updated src/app.ts cleanly");
+    expect(h.getEl("g-feed").innerHTML).not.toContain("Unrelated question");
+
+    // Switch to a non-matching file filter and verify empty-state render also succeeds
+    expect(() => h.api.toggleFileFilter("src/other.ts")).not.toThrow();
+    expect(() => h.api.renderFeed()).not.toThrow();
+    expect(h.getEl("g-feed").innerHTML).not.toContain("Updated src/app.ts cleanly");
   });
 });
