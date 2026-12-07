@@ -24,6 +24,7 @@ const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_STALE_LOCK_MS = 2_000;
 const MAX_LOCK_BACKOFF_MS = 50;
 const MAX_IMMEDIATE_STALE_RECOVERIES = 8;
+const MAX_RECLAIM_DEPTH = 4;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export interface HostMetadata {
@@ -38,6 +39,8 @@ export interface HostMetadata {
 export interface PublishHostMetadataOptions {
   lockTimeoutMs?: number;
   staleLockMs?: number;
+  /** @internal Test hook invoked after detecting a stale lockfile and before per-inode reclamation. */
+  onBeforeStaleReclaim?: (staleLock: { dev: number; ino: number }) => void;
 }
 
 interface LockFilePayload {
@@ -160,6 +163,226 @@ function releaseOwnedLockFile(
   }
 }
 
+interface InspectedLockFile {
+  dev: number;
+  ino: number;
+  pid: number | undefined;
+  token: string | undefined;
+  isStale: boolean;
+}
+
+interface OwnedLockHandle {
+  dev: number;
+  ino: number;
+  token: string;
+  release: () => void;
+}
+
+function inspectLockFile(
+  lockPath: string,
+  staleLockMs: number,
+  expectedStat?: { dev: number; ino: number },
+): InspectedLockFile | null {
+  let pathStat;
+  try {
+    pathStat = lstatSync(lockPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+  if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+    throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+  }
+  if (expectedStat && (pathStat.dev !== expectedStat.dev || pathStat.ino !== expectedStat.ino)) {
+    return null;
+  }
+
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      lockPath,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+      return null;
+    }
+    const parsed = readLockPayloadSync(fd);
+    const rawPid = parsed?.pid;
+    const pid =
+      typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : undefined;
+    const token = typeof parsed?.token === "string" ? parsed.token : undefined;
+    const ageMs = Date.now() - fdStat.mtimeMs;
+    const isStale =
+      (pid !== undefined && !isPidAlive(pid)) || (pid === undefined && ageMs >= staleLockMs);
+    return {
+      dev: fdStat.dev,
+      ino: fdStat.ino,
+      pid,
+      token,
+      isStale,
+    };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "EISDIR") {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    if (code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function tryCreateOwnedLockFile(directory: string, lockPath: string): OwnedLockHandle | null {
+  assertRealDirectory(directory);
+  const lockToken = randomBytes(16).toString("hex");
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      lockPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      return null;
+    }
+    if (code === "ELOOP") {
+      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
+    }
+    throw err;
+  }
+
+  let lockDev: number | undefined;
+  let lockIno: number | undefined;
+  let written = false;
+  try {
+    const st = fstatSync(fd);
+    lockDev = st.dev;
+    lockIno = st.ino;
+    const payload = Buffer.from(
+      `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`,
+      "utf8",
+    );
+    writeAllSync(fd, payload, "host metadata lockfile");
+    fchmodSync(fd, 0o600);
+    written = true;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close errors.
+    }
+    if (!written && lockDev !== undefined && lockIno !== undefined) {
+      try {
+        const pathStat = lstatSync(lockPath);
+        if (
+          !pathStat.isSymbolicLink() &&
+          pathStat.isFile() &&
+          pathStat.dev === lockDev &&
+          pathStat.ino === lockIno
+        ) {
+          unlinkSync(lockPath);
+        }
+      } catch {
+        // Ignore cleanup errors on partial lockfile creation failure.
+      }
+    }
+  }
+
+  if (lockDev === undefined || lockIno === undefined) {
+    throw new Error(`Failed to stat created host metadata lockfile: ${lockPath}`);
+  }
+  const ownedDev = lockDev;
+  const ownedIno = lockIno;
+  return {
+    dev: ownedDev,
+    ino: ownedIno,
+    token: lockToken,
+    release: () => {
+      releaseOwnedLockFile(directory, lockPath, ownedDev, ownedIno, lockToken);
+    },
+  };
+}
+
+function tryReclaimStaleLockFile(
+  directory: string,
+  baseLockPath: string,
+  targetLockPath: string,
+  stale: InspectedLockFile,
+  staleLockMs: number,
+  depth = 0,
+): boolean {
+  const reclaimLockPath = `${baseLockPath}.reclaim.${stale.dev}.${stale.ino}`;
+  if (reclaimLockPath === targetLockPath) {
+    return false;
+  }
+  const reclaimHandle = tryCreateOwnedLockFile(directory, reclaimLockPath);
+  if (!reclaimHandle) {
+    // Another reclaimer already holds the per-inode reclaim lock for (stale.dev, stale.ino).
+    // Never unlink targetLockPath; only recover the reclaim lock itself if it is stale.
+    const existingReclaim = inspectLockFile(reclaimLockPath, staleLockMs);
+    if (existingReclaim?.isStale && depth < MAX_RECLAIM_DEPTH) {
+      return tryReclaimStaleLockFile(
+        directory,
+        baseLockPath,
+        reclaimLockPath,
+        existingReclaim,
+        staleLockMs,
+        depth + 1,
+      );
+    }
+    return false;
+  }
+
+  try {
+    assertRealDirectory(directory);
+    const current = inspectLockFile(targetLockPath, staleLockMs, {
+      dev: stale.dev,
+      ino: stale.ino,
+    });
+    if (!current || !current.isStale) {
+      return false;
+    }
+    if (stale.pid !== undefined && current.pid !== stale.pid) {
+      return false;
+    }
+    if (stale.token !== undefined && !tokensMatch(current.token, stale.token)) {
+      return false;
+    }
+    const reStat = lstatSync(targetLockPath);
+    if (
+      reStat.isSymbolicLink() ||
+      !reStat.isFile() ||
+      reStat.dev !== stale.dev ||
+      reStat.ino !== stale.ino
+    ) {
+      return false;
+    }
+    unlinkSync(targetLockPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return true;
+    }
+    throw err;
+  } finally {
+    reclaimHandle.release();
+  }
+}
+
 function acquireHostMetadataLock(
   directory: string,
   options?: PublishHostMetadataOptions,
@@ -172,124 +395,22 @@ function acquireHostMetadataLock(
   let staleRecoveries = 0;
 
   while (true) {
-    assertRealDirectory(directory);
-    const lockToken = randomBytes(16).toString("hex");
-    let fd: number | undefined;
-    try {
-      fd = openSync(
+    const ownedLock = tryCreateOwnedLockFile(directory, lockPath);
+    if (ownedLock) {
+      return ownedLock.release;
+    }
+
+    const existing = inspectLockFile(lockPath, staleLockMs);
+    let recoveredStale = existing === null;
+    if (existing?.isStale) {
+      options?.onBeforeStaleReclaim?.({ dev: existing.dev, ino: existing.ino });
+      recoveredStale = tryReclaimStaleLockFile(
+        directory,
         lockPath,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-        0o600,
-      );
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-        throw err;
-      }
-    }
-
-    if (fd !== undefined) {
-      let lockDev: number | undefined;
-      let lockIno: number | undefined;
-      let written = false;
-      try {
-        const st = fstatSync(fd);
-        lockDev = st.dev;
-        lockIno = st.ino;
-        const payload = Buffer.from(
-          `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`,
-          "utf8",
-        );
-        writeAllSync(fd, payload, "host metadata lockfile");
-        fchmodSync(fd, 0o600);
-        written = true;
-      } finally {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close errors.
-        }
-        if (!written && lockDev !== undefined && lockIno !== undefined) {
-          try {
-            const pathStat = lstatSync(lockPath);
-            if (
-              !pathStat.isSymbolicLink() &&
-              pathStat.isFile() &&
-              pathStat.dev === lockDev &&
-              pathStat.ino === lockIno
-            ) {
-              unlinkSync(lockPath);
-            }
-          } catch {
-            // Ignore cleanup errors on partial lockfile creation failure.
-          }
-        }
-      }
-      return () => {
-        if (lockDev === undefined || lockIno === undefined) {
-          return;
-        }
-        releaseOwnedLockFile(directory, lockPath, lockDev, lockIno, lockToken);
-      };
-    }
-
-    let existingStat;
-    try {
-      existingStat = lstatSync(lockPath);
-    } catch (statErr) {
-      if ((statErr as NodeJS.ErrnoException)?.code === "ENOENT") {
-        continue;
-      }
-      throw statErr;
-    }
-
-    if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-      throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
-    }
-
-    let inspectFd: number | undefined;
-    let recoveredStale = false;
-    try {
-      const openedFd = openSync(
         lockPath,
-        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+        existing,
+        staleLockMs,
       );
-      inspectFd = openedFd;
-      const fdStat = fstatSync(openedFd);
-      if (fdStat.isFile() && fdStat.dev === existingStat.dev && fdStat.ino === existingStat.ino) {
-        const parsed = readLockPayloadSync(openedFd);
-        const pid = parsed?.pid;
-        const hasValidPid = typeof pid === "number" && Number.isInteger(pid) && pid > 0;
-        const ageMs = Date.now() - fdStat.mtimeMs;
-        const isStale = (hasValidPid && !isPidAlive(pid)) || (!hasValidPid && ageMs >= staleLockMs);
-        if (isStale) {
-          const reStat = lstatSync(lockPath);
-          if (
-            !reStat.isSymbolicLink() &&
-            reStat.isFile() &&
-            reStat.dev === fdStat.dev &&
-            reStat.ino === fdStat.ino
-          ) {
-            unlinkSync(lockPath);
-            recoveredStale = true;
-          }
-        }
-      }
-    } catch (inspectErr) {
-      const code = (inspectErr as NodeJS.ErrnoException)?.code;
-      if (code === "ELOOP") {
-        throw new Error(`Refusing to use non-regular host metadata lockfile: ${lockPath}`);
-      }
-      if (code === "ENOENT") {
-        recoveredStale = true;
-      }
-    } finally {
-      if (inspectFd !== undefined) {
-        try {
-          closeSync(inspectFd);
-        } catch {
-          // Ignore close errors.
-        }
-      }
     }
 
     if (recoveredStale && staleRecoveries < MAX_IMMEDIATE_STALE_RECOVERIES) {

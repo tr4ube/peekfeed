@@ -4,6 +4,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -705,6 +706,224 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       cleanup();
       expect(existsSync(hostMetaPath)).toBe(false);
       expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  test("serializes concurrent stale-lock reclamation per inode so a losing reclaimer never deletes the winner's fresh lock", async () => {
+    const dir = makeTempDir("host-meta-reclaim-race");
+    const targetDir = makeTempDir("host-meta-reclaim-target");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(dir, ".peekfeed/host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+
+    const getDeadPid = async (): Promise<number> => {
+      const deadProc = Bun.spawn([process.execPath, "-e", "process.exit(0)"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const deadPid = deadProc.pid;
+      await deadProc.exited;
+      return deadPid;
+    };
+
+    try {
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+      const deadPid = await getDeadPid();
+
+      // Case 1: Deterministic interleaving — Reclaimer B observes stale (dev, ino) and pauses right before
+      // reclaiming while Reclaimer A unlinks the stale inode and acquires a fresh live host.lock.
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: deadPid, token: "stale-owner-interleave", createdAt: Date.now() - 10_000 })}\n`,
+        { mode: 0o600 },
+      );
+      const staleStat = lstatSync(lockPath);
+      const liveLockPayload = `${JSON.stringify({ pid: process.pid, token: "winner-live-lock", createdAt: Date.now() })}\n`;
+      let freshLiveStat: { dev: number; ino: number } | undefined;
+      let hookCalls = 0;
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-loser-b", 44001), dir, {
+          lockTimeoutMs: 80,
+          onBeforeStaleReclaim: (observedStale) => {
+            hookCalls += 1;
+            if (hookCalls === 1) {
+              expect(observedStale.dev).toBe(staleStat.dev);
+              expect(observedStale.ino).toBe(staleStat.ino);
+              // Reclaimer A finishes unlinking the stale lock and acquires a fresh live lock.
+              unlinkSync(lockPath);
+              writeFileSync(lockPath, liveLockPayload, { mode: 0o600 });
+              const st = lstatSync(lockPath);
+              freshLiveStat = { dev: st.dev, ino: st.ino };
+            }
+          },
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+
+      expect(hookCalls).toBe(1);
+      expect(freshLiveStat).toBeDefined();
+      // Reclaimer B must NOT have deleted Reclaimer A's live lockfile or written host.json.
+      expect(existsSync(lockPath)).toBe(true);
+      const afterRaceStat = lstatSync(lockPath);
+      expect(afterRaceStat.dev).toBe(freshLiveStat!.dev);
+      expect(afterRaceStat.ino).toBe(freshLiveStat!.ino);
+      expect(readFileSync(lockPath, "utf8")).toBe(liveLockPayload);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      // Reclaimer B must have cleaned up its per-inode reclaim lockfile in finally.
+      expect(readdirSync(peekfeedDir)).toEqual(["host.lock"]);
+      unlinkSync(lockPath);
+
+      // Case 2: Active per-inode reclaim lock blocks a concurrent reclaimer from unlinking host.lock,
+      // and mutual exclusion holds across the handoff to Reclaimer A's fresh live host.lock.
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: deadPid, token: "stale-owner-contended", createdAt: Date.now() - 10_000 })}\n`,
+        { mode: 0o600 },
+      );
+      const contendedStaleStat = lstatSync(lockPath);
+      const reclaimLockPath = `${lockPath}.reclaim.${contendedStaleStat.dev}.${contendedStaleStat.ino}`;
+      writeFileSync(
+        reclaimLockPath,
+        `${JSON.stringify({ pid: process.pid, token: "reclaimer-a-reclaim-lock", createdAt: Date.now() })}\n`,
+        { mode: 0o600 },
+      );
+
+      const metaB = sampleMeta("dummy-token-contender-b", 44003);
+      const contenderScript = `
+        import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+        publishHostMetadata(${JSON.stringify(metaB)}, ${JSON.stringify(dir)}, { lockTimeoutMs: 3000 });
+        process.exit(0);
+      `;
+      const contenderProc = Bun.spawn([process.execPath, "-e", contenderScript], {
+        cwd: dir,
+        env: {},
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      try {
+        // While Reclaimer A holds host.lock.reclaim.<dev>.<ino>, Reclaimer B must NOT unlink stale host.lock.
+        await Bun.sleep(80);
+        expect(existsSync(lockPath)).toBe(true);
+        const stillStaleStat = lstatSync(lockPath);
+        expect(stillStaleStat.dev).toBe(contendedStaleStat.dev);
+        expect(stillStaleStat.ino).toBe(contendedStaleStat.ino);
+        expect(existsSync(hostMetaPath)).toBe(false);
+
+        // Reclaimer A unlinks the stale inode, acquires a fresh live lock, and releases the reclaim lock.
+        const freshWinnerPayload = `${JSON.stringify({ pid: process.pid, token: "reclaimer-a-fresh-lock", createdAt: Date.now() })}\n`;
+        unlinkSync(lockPath);
+        writeFileSync(lockPath, freshWinnerPayload, { mode: 0o600 });
+        const freshWinnerStat = lstatSync(lockPath);
+        unlinkSync(reclaimLockPath);
+
+        // Reclaimer B must NOT unlink Reclaimer A's fresh live host.lock while A is in its critical section.
+        await Bun.sleep(80);
+        expect(existsSync(lockPath)).toBe(true);
+        const preservedWinnerStat = lstatSync(lockPath);
+        expect(preservedWinnerStat.dev).toBe(freshWinnerStat.dev);
+        expect(preservedWinnerStat.ino).toBe(freshWinnerStat.ino);
+        expect(readFileSync(lockPath, "utf8")).toBe(freshWinnerPayload);
+        expect(existsSync(hostMetaPath)).toBe(false);
+
+        // Reclaimer A finishes and releases its live lock; Reclaimer B now acquires and publishes cleanly.
+        unlinkSync(lockPath);
+        const contenderStderr = await new Response(contenderProc.stderr).text();
+        expect(await contenderProc.exited).toBe(0);
+        expect(contenderStderr).toBe("");
+        expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(metaB.hostToken);
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+      } finally {
+        contenderProc.kill();
+        await contenderProc.exited;
+      }
+
+      // Case 3: Stale per-inode reclaim lock left by a crashed reclaimer is recovered cleanly,
+      // and a symlinked per-inode reclaim lock is refused without touching its target.
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: deadPid, token: "stale-owner-crashed-reclaimer", createdAt: Date.now() - 10_000 })}\n`,
+        { mode: 0o600 },
+      );
+      const crashedTargetStat = lstatSync(lockPath);
+      const staleReclaimPath = `${lockPath}.reclaim.${crashedTargetStat.dev}.${crashedTargetStat.ino}`;
+      writeFileSync(
+        staleReclaimPath,
+        `${JSON.stringify({ pid: deadPid, token: "dead-reclaimer", createdAt: Date.now() - 10_000 })}\n`,
+        { mode: 0o600 },
+      );
+      publishHostMetadata(sampleMeta("dummy-token-after-crashed-reclaimer", 44005), dir, {
+        lockTimeoutMs: 500,
+      });
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-after-crashed-reclaimer",
+      );
+      expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+
+      // Symlink planted at the per-inode reclaim lock path must be refused fail-closed.
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: deadPid, token: "stale-owner-sym-reclaim", createdAt: Date.now() - 10_000 })}\n`,
+        { mode: 0o600 },
+      );
+      const symTargetStat = lstatSync(lockPath);
+      const symReclaimPath = `${lockPath}.reclaim.${symTargetStat.dev}.${symTargetStat.ino}`;
+      const victimReclaim = resolve(targetDir, "victim-reclaim.lock");
+      writeFileSync(victimReclaim, "keep-me\n", { mode: 0o600 });
+      symlinkSync(victimReclaim, symReclaimPath);
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-sym-reclaim", 44007), dir, {
+          lockTimeoutMs: 100,
+        }),
+      ).toThrow(/non-regular host metadata lockfile/);
+      expect(lstatSync(symReclaimPath).isSymbolicLink()).toBe(true);
+      expect(readFileSync(victimReclaim, "utf8")).toBe("keep-me\n");
+      unlinkSync(symReclaimPath);
+      unlinkSync(lockPath);
+
+      // Case 4: Multi-process concurrent stale-lock race — 6 processes contend over the same stale lockfile.
+      writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: deadPid, token: "stale-owner-multiproc", createdAt: Date.now() - 10_000 })}\n`,
+        { mode: 0o600 },
+      );
+      const tokens = Array.from({ length: 6 }, (_, i) => `dummy-token-multiproc-${i}`);
+      const racers = tokens.map((token, i) => {
+        const meta = sampleMeta(token, 44100 + i * 2);
+        const racerScript = `
+          import { publishHostMetadata } from ${JSON.stringify(HOST_META_MODULE_PATH)};
+          publishHostMetadata(${JSON.stringify(meta)}, ${JSON.stringify(dir)}, { lockTimeoutMs: 5000 });
+          process.exit(0);
+        `;
+        return Bun.spawn([process.execPath, "-e", racerScript], {
+          cwd: dir,
+          env: {},
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+      });
+      try {
+        const results = await Promise.all(
+          racers.map(async (proc) => ({
+            exitCode: await proc.exited,
+            stderr: await new Response(proc.stderr).text(),
+          })),
+        );
+        for (const res of results) {
+          expect(res.exitCode).toBe(0);
+          expect(res.stderr).toBe("");
+        }
+        const finalMeta = JSON.parse(readFileSync(hostMetaPath, "utf8")) as HostMetadata;
+        expect(tokens).toContain(finalMeta.hostToken);
+        expect(readdirSync(peekfeedDir)).toEqual(["host.json"]);
+      } finally {
+        for (const proc of racers) {
+          proc.kill();
+          await proc.exited;
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(targetDir, { recursive: true, force: true });
