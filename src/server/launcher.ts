@@ -445,6 +445,24 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function indexClaudeResultBlocks(events: readonly RawAgentEvent[]): {
+  subdoneBlocks: Set<number>;
+  toolResBlocks: Set<number>;
+} {
+  const subdoneBlocks = new Set<number>();
+  const toolResBlocks = new Set<number>();
+  for (const ev of events) {
+    if (ev.kind === "subagent_event") {
+      const match = /:subdone:(\d+)$/.exec(ev.id);
+      if (match) subdoneBlocks.add(Number.parseInt(match[1]!, 10));
+    } else if (ev.kind === "tool_call") {
+      const match = /:res:(\d+)$/.exec(ev.id);
+      if (match) toolResBlocks.add(Number.parseInt(match[1]!, 10));
+    }
+  }
+  return { subdoneBlocks, toolResBlocks };
+}
+
 /**
  * Tracks tool calls and subagents that were started BEFORE a `from_now` cutoff so that when they
  * complete live after sharing starts:
@@ -515,7 +533,7 @@ class PreCutoffPendingTracker {
           }
         } else if (payloadType === "function_call_output" || payloadType === "custom_tool_call_output") {
           const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-          if (!events.some((ev) => ev.kind === "subagent_event")) {
+          if (events.some((ev) => ev.kind === "tool_call")) {
             this.pendingToolIds.delete(callId);
           }
         }
@@ -526,7 +544,7 @@ class PreCutoffPendingTracker {
             this.pendingToolIds.add(callId);
           }
         } else if (payloadType === "exec_command_end") {
-          if (typeof payload.call_id === "string") {
+          if (typeof payload.call_id === "string" && events.some((ev) => ev.kind === "tool_call")) {
             this.pendingToolIds.delete(payload.call_id);
           }
         }
@@ -566,16 +584,18 @@ class PreCutoffPendingTracker {
         }
       }
     } else if (record.type === "user") {
+      const { subdoneBlocks, toolResBlocks } = indexClaudeResultBlocks(events);
+      let blockIdx = 0;
       for (const block of message.content) {
+        blockIdx += 1;
         const rec = asRecord(block);
         if (rec?.type === "tool_result") {
           const toolUseId = pickNonEmptyString(rec.tool_use_id);
           if (toolUseId !== undefined) {
-            // Match ClaudeSessionParser precedence: consume pending subagent first and keep
-            // any same-ID pending tool tracked until a subsequent tool_result retires it.
-            if (this.pendingSubagentIds.has(toolUseId)) {
+            // Retire only the tracker entry matching the completion kind the parser actually emitted.
+            if (subdoneBlocks.has(blockIdx)) {
               this.pendingSubagentIds.delete(toolUseId);
-            } else {
+            } else if (toolResBlocks.has(blockIdx)) {
               this.pendingToolIds.delete(toolUseId);
             }
           }
@@ -657,13 +677,19 @@ class PreCutoffPendingTracker {
         (payloadType === "function_call_output" || payloadType === "custom_tool_call_output")
       ) {
         const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-        if (this.pendingSubagentIds.has(callId)) {
-          this.pendingSubagentIds.delete(callId);
-          return events.map((ev) =>
-            ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
-          );
+        // Retire only the tracker entry matching the completion event kind the parser actually
+        // emitted: a live subagent reusing a pre-cutoff tool's call_id completes as a
+        // subagent_event while leaving the historical tool pending in the parser.
+        if (events.some((ev) => ev.kind === "subagent_event")) {
+          if (this.pendingSubagentIds.has(callId)) {
+            this.pendingSubagentIds.delete(callId);
+            return events.map((ev) =>
+              ev.kind === "subagent_event" ? this.sanitizePreCutoffSubagentEvent(ev) : ev,
+            );
+          }
+          return [...events];
         }
-        if (this.pendingToolIds.has(callId)) {
+        if (events.some((ev) => ev.kind === "tool_call") && this.pendingToolIds.has(callId)) {
           this.pendingToolIds.delete(callId);
           const out: RawAgentEvent[] = [];
           for (const ev of events) {
@@ -681,7 +707,11 @@ class PreCutoffPendingTracker {
 
       if (record.type === "event_msg" && payloadType === "exec_command_end") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
-        if (callId !== undefined && this.pendingToolIds.has(callId)) {
+        if (
+          callId !== undefined &&
+          events.some((ev) => ev.kind === "tool_call") &&
+          this.pendingToolIds.has(callId)
+        ) {
           this.pendingToolIds.delete(callId);
           const out: RawAgentEvent[] = [];
           for (const ev of events) {
@@ -728,6 +758,7 @@ class PreCutoffPendingTracker {
     if (this.agent === "claude" && record.type === "user" && !record.isSidechain) {
       const message = asRecord(record.message);
       if (!Array.isArray(message?.content)) return [...events];
+      const { subdoneBlocks, toolResBlocks } = indexClaudeResultBlocks(events);
       const toolSuffixes = new Map<string, "completed" | "error">();
       const subagentSuffixes = new Set<string>();
       let blockIdx = 0;
@@ -741,12 +772,16 @@ class PreCutoffPendingTracker {
             // malformed non-string or empty tool_use_id completions.
             subagentSuffixes.add(`:subdone:${blockIdx}`);
             toolSuffixes.set(`:res:${blockIdx}`, rec.is_error ? "error" : "completed");
-          } else if (this.pendingSubagentIds.has(toolUseId)) {
-            this.pendingSubagentIds.delete(toolUseId);
-            subagentSuffixes.add(`:subdone:${blockIdx}`);
-          } else if (this.pendingToolIds.has(toolUseId)) {
-            this.pendingToolIds.delete(toolUseId);
-            toolSuffixes.set(`:res:${blockIdx}`, rec.is_error ? "error" : "completed");
+          } else if (subdoneBlocks.has(blockIdx)) {
+            if (this.pendingSubagentIds.has(toolUseId)) {
+              this.pendingSubagentIds.delete(toolUseId);
+              subagentSuffixes.add(`:subdone:${blockIdx}`);
+            }
+          } else if (toolResBlocks.has(blockIdx)) {
+            if (this.pendingToolIds.has(toolUseId)) {
+              this.pendingToolIds.delete(toolUseId);
+              toolSuffixes.set(`:res:${blockIdx}`, rec.is_error ? "error" : "completed");
+            }
           }
         }
       }
@@ -1776,7 +1811,13 @@ export class PeekfeedLauncherServer {
               minObservedSize,
             });
           } catch (err) {
-            if (err instanceof SourceLostError) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (
+              err instanceof SourceLostError ||
+              code === "ENOENT" ||
+              code === "ENOTDIR" ||
+              code === "ELOOP"
+            ) {
               throw new HttpError(409, "stale_selection", "source_lost");
             }
             throw err;

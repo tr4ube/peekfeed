@@ -283,14 +283,35 @@ export class JsonlFileTailer {
   }
 
   private openPinnedFd(): void {
-    const pathStat = this.lstatFn(this.filePath);
+    let pathStat: Stats;
+    try {
+      pathStat = this.lstatFn(this.filePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (this.strictPin && (code === "ENOENT" || code === "ENOTDIR")) {
+        throw new SourceLostError("Source file disappeared before live tailing started");
+      }
+      throw err;
+    }
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError("Source file is a symlink or non-file");
     }
-    const fd = openSync(
-      this.filePath,
-      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
-    );
+    let fd: number;
+    try {
+      fd = openSync(
+        this.filePath,
+        constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP") {
+        throw new SourceLostError("Source file is a symlink or non-file");
+      }
+      if (this.strictPin && (code === "ENOENT" || code === "ENOTDIR")) {
+        throw new SourceLostError("Source file disappeared during open");
+      }
+      throw err;
+    }
     try {
       const fdStat = this.fstatFn(fd);
       if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
@@ -306,7 +327,10 @@ export class JsonlFileTailer {
         throw new SourceLostError("Source file has been unlinked");
       }
       const minRequiredSize = Math.max(0, this.explicitStartOffset ?? 0, this.minObservedSize);
-      if ((this.explicitStartOffset !== undefined || this.minObservedSize > 0) && fdStat.size < minRequiredSize) {
+      if (
+        (this.explicitStartOffset !== undefined || this.minObservedSize > 0) &&
+        (pathStat.size < minRequiredSize || fdStat.size < minRequiredSize)
+      ) {
         throw new SourceLostError("Source file shrunk before live tailing started");
       }
       if (this.failOnShrink && fdStat.size < pathStat.size) {
@@ -374,7 +398,8 @@ export class JsonlFileTailer {
         try {
           pathStat = this.lstatFn(this.filePath);
         } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT" || code === "ENOTDIR") {
             failLost("Source file disappeared during live tailing");
             return;
           }

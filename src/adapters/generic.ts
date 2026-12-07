@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, statSync, type Stats } from "node:fs";
 import { basename } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
@@ -73,6 +73,8 @@ export class GenericJsonlAdapter implements PublisherAdapter {
   private readonly filePath?: string;
   private readonly pollIntervalMs: number;
   private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
+  private readonly historyLstatFn: (path: string) => Stats;
+  private readonly historyFstatFn: (fd: number) => Stats;
   private readonly historyStates = new WeakMap<SessionDescriptor, GenericHistoryState>();
 
   constructor(
@@ -80,11 +82,15 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       filePath?: string;
       pollIntervalMs?: number;
       historyReadChunk?: StreamJsonlOptions["readChunk"];
+      historyLstatSync?: (path: string) => Stats;
+      historyFstatSync?: (fd: number) => Stats;
     } = {},
   ) {
     this.filePath = options.filePath;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
     this.historyReadChunk = options.historyReadChunk;
+    this.historyLstatFn = options.historyLstatSync ?? ((path) => lstatSync(path));
+    this.historyFstatFn = options.historyFstatSync ?? ((fd) => fstatSync(fd));
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -113,7 +119,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     this.historyStates.delete(session);
-    const pathStat = lstatSync(session.sourceLocation);
+    const pathStat = this.historyLstatFn(session.sourceLocation);
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError(`Session source is a symlink or non-file: ${session.sourceLocation}`);
     }
@@ -128,7 +134,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     let consumedOffset = 0;
     let minObservedSize = 0;
     try {
-      const st = fstatSync(fd);
+      const st = this.historyFstatFn(fd);
       if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
         throw new SourceLostError(`Session source identity changed during open: ${session.sourceLocation}`);
       }
@@ -140,6 +146,9 @@ export class GenericJsonlAdapter implements PublisherAdapter {
       }
       if (session.pinnedIno !== undefined && st.ino !== session.pinnedIno) {
         throw new SourceLostError("Source file inode does not match pin");
+      }
+      if (st.size < pathStat.size) {
+        throw new SourceLostError(`Session source shrunk during open: ${session.sourceLocation}`);
       }
       dev = st.dev;
       ino = st.ino;
@@ -159,7 +168,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
         throw new SourceLostError(`Session source truncated during read: ${session.sourceLocation}`);
       }
       consumedOffset = result.consumedOffset;
-      minObservedSize = Math.max(targetSize, result.bytesRead);
+      minObservedSize = Math.max(targetSize, pathStat.size, result.bytesRead);
     } finally {
       try {
         closeSync(fd);

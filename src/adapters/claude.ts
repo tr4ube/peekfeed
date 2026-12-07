@@ -1,4 +1,13 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  statSync,
+  type Stats,
+} from "node:fs";
 import { basename, isAbsolute, join, sep } from "node:path";
 import type { EventContext, RawAgentEvent, SubagentStatus } from "../core/model.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./types.ts";
@@ -20,6 +29,10 @@ export interface ClaudeAdapterOptions {
   pollIntervalMs?: number;
   /** Optional custom fd chunk reader for `readHistory()` (defaults to `fs.readSync`). */
   historyReadChunk?: StreamJsonlOptions["readChunk"];
+  /** Optional custom `lstatSync` hook for `readHistory()` (defaults to `fs.lstatSync`). */
+  historyLstatSync?: (path: string) => Stats;
+  /** Optional custom `fstatSync` hook for `readHistory()` (defaults to `fs.fstatSync`). */
+  historyFstatSync?: (fd: number) => Stats;
 }
 
 interface ClaudeContentBlock {
@@ -281,7 +294,10 @@ function extractToolResultText(
   );
 }
 
-function pickString(obj: Record<string, unknown> | undefined, keys: string[]): string | undefined {
+const CLAUDE_DIR_KEYS = ["cwd", "workdir", "working_directory"] as const;
+const CLAUDE_FILE_KEYS = ["file_path", "path", "notebook_path"] as const;
+
+function pickString(obj: Record<string, unknown> | undefined, keys: readonly string[]): string | undefined {
   if (!obj) {
     return undefined;
   }
@@ -292,6 +308,73 @@ function pickString(obj: Record<string, unknown> | undefined, keys: string[]): s
     }
   }
   return undefined;
+}
+
+function pickAllStrings(obj: Record<string, unknown> | undefined, keys: readonly string[]): string[] {
+  if (!obj) {
+    return [];
+  }
+  const values: string[] = [];
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim() && !values.includes(val)) {
+      values.push(val);
+    }
+  }
+  return values;
+}
+
+function extractAnchoredInputPaths(
+  input: Record<string, unknown> | undefined,
+  recordCwd: string | undefined,
+): {
+  primaryFilePath?: string;
+  anchoredFiles: string[];
+  extraPaths: string[];
+} {
+  const anchoredDirs: string[] = [];
+  for (const rawDir of pickAllStrings(input, CLAUDE_DIR_KEYS)) {
+    const anchoredDir = anchorPathToCwd(rawDir, recordCwd);
+    if (anchoredDir !== undefined && !anchoredDirs.includes(anchoredDir)) {
+      anchoredDirs.push(anchoredDir);
+    }
+  }
+
+  const primaryBaseDir = anchoredDirs[0] ?? recordCwd;
+  const rawFiles = pickAllStrings(input, CLAUDE_FILE_KEYS);
+  const anchoredFiles: string[] = [];
+  const allAnchoredFiles: string[] = [];
+  let primaryFilePath: string | undefined;
+
+  for (const rawFile of rawFiles) {
+    const primaryAnchored = anchorPathToCwd(rawFile, primaryBaseDir) ?? rawFile;
+    if (primaryFilePath === undefined) {
+      primaryFilePath = primaryAnchored;
+    }
+    if (!anchoredFiles.includes(primaryAnchored)) {
+      anchoredFiles.push(primaryAnchored);
+    }
+    if (!allAnchoredFiles.includes(primaryAnchored)) {
+      allAnchoredFiles.push(primaryAnchored);
+    }
+    if (!isAbsolute(rawFile)) {
+      for (const baseDir of anchoredDirs) {
+        const altAnchored = anchorPathToCwd(rawFile, baseDir);
+        if (altAnchored !== undefined && !allAnchoredFiles.includes(altAnchored)) {
+          allAnchoredFiles.push(altAnchored);
+        }
+      }
+    }
+  }
+
+  const extraPaths: string[] = [];
+  for (const p of [...anchoredDirs, ...allAnchoredFiles]) {
+    if (!extraPaths.includes(p)) {
+      extraPaths.push(p);
+    }
+  }
+
+  return { primaryFilePath, anchoredFiles, extraPaths };
 }
 
 function buildToolSummary(toolName: string, input: Record<string, unknown> | undefined): string {
@@ -381,16 +464,16 @@ export class ClaudeSessionParser {
       if (Array.isArray(parsed.message?.content)) {
         for (const block of parsed.message.content) {
           if (block?.type === "tool_use") {
-            const inputCwd = anchorPathToCwd(pickString(block.input, ["cwd", "workdir"]), sidechainCwd);
-            const effectiveCwd = inputCwd ?? sidechainCwd;
-            if (inputCwd !== undefined) {
-              sidechainExtraPaths.push(inputCwd);
+            const { anchoredFiles, extraPaths } = extractAnchoredInputPaths(block.input, sidechainCwd);
+            for (const f of anchoredFiles) {
+              if (!touchedFiles.includes(f)) {
+                touchedFiles.push(f);
+              }
             }
-            const fp = pickString(block.input, ["file_path", "path", "notebook_path"]);
-            if (fp) {
-              const anchored = anchorPathToCwd(fp, effectiveCwd) ?? fp;
-              touchedFiles.push(anchored);
-              sidechainExtraPaths.push(anchored);
+            for (const p of extraPaths) {
+              if (!sidechainExtraPaths.includes(p)) {
+                sidechainExtraPaths.push(p);
+              }
             }
           }
         }
@@ -558,8 +641,10 @@ export class ClaudeSessionParser {
             const childId = validToolUseId ?? `${baseId}:tool:${blockIdx}`;
 
             const startCwd = asNonEmptyString(parsed.cwd);
-            const inputCwd = anchorPathToCwd(pickString(input, ["cwd", "workdir"]), startCwd);
-            const effectiveStartCwd = inputCwd ?? startCwd;
+            const { primaryFilePath, extraPaths: inputExtraPaths } = extractAnchoredInputPaths(
+              input,
+              startCwd,
+            );
 
             if (SUBAGENT_TOOLS.has(toolName)) {
               // Strip reminders BEFORE truncating so a cut can never leave a half-open reminder.
@@ -567,11 +652,7 @@ export class ClaudeSessionParser {
                 pickScrubbedString(input, ["description", "role", "subagent_type", "prompt"]) ??
                 "Subagent task";
               const shortTitle = title.length > 80 ? `${title.slice(0, 77)}...` : title;
-              const subFilePath = anchorPathToCwd(
-                pickString(input, ["file_path", "path", "notebook_path"]),
-                effectiveStartCwd,
-              );
-              const subExtraPaths = [inputCwd, subFilePath].filter((p): p is string => p !== undefined);
+              const subExtraPaths = inputExtraPaths;
               if (validToolUseId !== undefined) {
                 this.pendingSubagents.set(validToolUseId, {
                   parentEventId: baseId,
@@ -595,11 +676,10 @@ export class ClaudeSessionParser {
               continue;
             }
 
-            const rawFilePath = pickString(input, ["file_path", "path", "notebook_path"]);
-            const filePath = anchorPathToCwd(rawFilePath, effectiveStartCwd);
+            const filePath = primaryFilePath;
             const command = pickString(input, ["command", "cmd"]);
             const summary = buildToolSummary(toolName, input);
-            const toolExtraPaths = [inputCwd, filePath].filter((p): p is string => p !== undefined);
+            const toolExtraPaths = inputExtraPaths;
 
             if (FILE_MODIFY_TOOLS.has(toolName) && filePath) {
               const newContent = pickString(input, ["content", "new_string"]);
@@ -688,12 +768,16 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
   private readonly projectsDir?: string;
   private readonly pollIntervalMs: number;
   private readonly historyReadChunk?: StreamJsonlOptions["readChunk"];
+  private readonly historyLstatFn: (path: string) => Stats;
+  private readonly historyFstatFn: (fd: number) => Stats;
   private readonly historyStates = new WeakMap<SessionDescriptor, ClaudeHistoryState>();
 
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
     this.historyReadChunk = options.historyReadChunk;
+    this.historyLstatFn = options.historyLstatSync ?? ((path) => lstatSync(path));
+    this.historyFstatFn = options.historyFstatSync ?? ((fd) => fstatSync(fd));
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -741,7 +825,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
 
   async readHistory(session: SessionDescriptor): Promise<RawAgentEvent[]> {
     this.historyStates.delete(session);
-    const pathStat = lstatSync(session.sourceLocation);
+    const pathStat = this.historyLstatFn(session.sourceLocation);
     if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
       throw new SourceLostError(`Session source is a symlink or non-file: ${session.sourceLocation}`);
     }
@@ -756,7 +840,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     let consumedOffset = 0;
     let minObservedSize = 0;
     try {
-      const st = fstatSync(fd);
+      const st = this.historyFstatFn(fd);
       if (!st.isFile() || st.dev !== pathStat.dev || st.ino !== pathStat.ino) {
         throw new SourceLostError(`Session source identity changed during open: ${session.sourceLocation}`);
       }
@@ -768,6 +852,9 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
       }
       if (session.pinnedIno !== undefined && st.ino !== session.pinnedIno) {
         throw new SourceLostError("Source file inode does not match pin");
+      }
+      if (st.size < pathStat.size) {
+        throw new SourceLostError(`Session source shrunk during open: ${session.sourceLocation}`);
       }
       dev = st.dev;
       ino = st.ino;
@@ -783,7 +870,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
         throw new SourceLostError(`Session source truncated during read: ${session.sourceLocation}`);
       }
       consumedOffset = result.consumedOffset;
-      minObservedSize = Math.max(targetSize, result.bytesRead);
+      minObservedSize = Math.max(targetSize, pathStat.size, result.bytesRead);
     } finally {
       try {
         closeSync(fd);

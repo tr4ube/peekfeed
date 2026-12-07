@@ -16,6 +16,7 @@ import {
   statSync,
   symlinkSync,
   truncateSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -4569,5 +4570,855 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
     } finally {
       stopB();
     }
+  });
+
+  test("Finding 1: live subagent reusing a pre-cutoff tool ID does not retire historical tool sanitization in Codex or Claude", async () => {
+    const now = Date.now();
+
+    // 1. Codex end-to-end: pre-cutoff tool call "shared-codex-id", live spawn_agent reuses "shared-codex-id"
+    // and completes first, then the pre-cutoff tool completes second -> historical command/path MUST stay sanitized.
+    const codexPreFile = join(workspaceDir, "codex-pre-cutoff-secret-file.txt");
+    const codexPath = writeJsonl(
+      join(codexDir, "2026", "12", "07", "rollout-codex-live-subagent-reuse.jsonl"),
+      now,
+      {
+        timestamp: now - 10_000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      },
+      {
+        timestamp: now - 8_000,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "shell",
+          call_id: "shared-codex-id",
+          arguments: JSON.stringify({
+            cmd: "echo SYNTHETIC_PRE_CUTOFF_CODEX_SECRET_CMD",
+            path: codexPreFile,
+          }),
+        },
+      },
+    );
+
+    const startedCodex = await createLauncher().start();
+    const { getHeaders: codexGet, postHeaders: codexPost } = await bootstrapLauncher(startedCodex);
+    const { sessions: codexSessions } = (await (
+      await fetch(`${startedCodex.localUrl}/api/launcher/sessions`, { headers: codexGet })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+    const codexSess = codexSessions.find((s) => s.title.includes("rollout-codex-live-subagent-reuse"));
+    expect(codexSess).toBeDefined();
+
+    const codexStartRes = await fetch(`${startedCodex.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: codexPost,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: codexSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(codexStartRes.status).toBe(200);
+    const codexShare = (await codexStartRes.json()) as ActiveShareSummary;
+    const codexGuest = await knockGuest(codexShare.localUrl);
+
+    // Live: spawn_agent reuses the pre-cutoff tool's call_id and finishes first, followed by the
+    // historical tool's completion using the same call_id.
+    appendFileSync(
+      codexPath,
+      [
+        {
+          timestamp: Date.now() + 500,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "spawn_agent",
+            call_id: "shared-codex-id",
+            arguments: JSON.stringify({ role: "Live reused Codex subagent" }),
+          },
+        },
+        {
+          timestamp: Date.now() + 600,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "shared-codex-id",
+            output: "Live Codex subagent completed cleanly",
+          },
+        },
+        {
+          timestamp: Date.now() + 700,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "shared-codex-id",
+            output: "Historical Codex tool finished after live subagent",
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let codexEvents: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      codexEvents = await fetchGuestEvents(codexShare.localUrl, codexGuest);
+      return (
+        codexEvents.some((e) => e.kind === "subagent_summary" && e.payload.status === "done") &&
+        codexEvents.some((e) => e.kind === "activity" && e.payload.summary === "shell (completed)")
+      );
+    });
+    const codexSerialized = JSON.stringify(codexEvents);
+    expect(codexSerialized).toContain("Live reused Codex subagent");
+    expect(codexSerialized).toContain("shell (completed)");
+    expect(codexSerialized).not.toContain("SYNTHETIC_PRE_CUTOFF_CODEX_SECRET_CMD");
+    expect(codexSerialized).not.toContain("codex-pre-cutoff-secret-file.txt");
+
+    // 2. Claude end-to-end: test BOTH separate-message completion AND same-message dual tool_result
+    // when a live subagent reuses a pre-cutoff tool_use.id.
+    const claudePreFileA = join(workspaceDir, "claude-pre-cutoff-secret-a.txt");
+    const claudePreFileB = join(workspaceDir, "claude-pre-cutoff-secret-b.txt");
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj-live-subagent-reuse", "claude-live-subagent-reuse.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "cl-pre-1",
+        cwd: workspaceDir,
+        timestamp: now - 9_000,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "shared-claude-sep",
+              name: "Bash",
+              input: {
+                command: "echo SYNTHETIC_PRE_CUTOFF_CLAUDE_SECRET_SEP",
+                file_path: claudePreFileA,
+              },
+            },
+            {
+              type: "tool_use",
+              id: "shared-claude-same",
+              name: "Bash",
+              input: {
+                command: "echo SYNTHETIC_PRE_CUTOFF_CLAUDE_SECRET_SAME",
+                file_path: claudePreFileB,
+              },
+            },
+          ],
+        },
+      },
+    );
+
+    const startedClaude = await createLauncher().start();
+    const { getHeaders: claudeGet, postHeaders: claudePost } = await bootstrapLauncher(startedClaude);
+    const { sessions: claudeSessions } = (await (
+      await fetch(`${startedClaude.localUrl}/api/launcher/sessions`, { headers: claudeGet })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+    const claudeSess = claudeSessions.find((s) => s.title.includes("claude-live-subagent-reuse"));
+    expect(claudeSess).toBeDefined();
+
+    const claudeStartRes = await fetch(`${startedClaude.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: claudePost,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: claudeSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(claudeStartRes.status).toBe(200);
+    const claudeShare = (await claudeStartRes.json()) as ActiveShareSummary;
+    const claudeGuest = await knockGuest(claudeShare.localUrl);
+
+    appendFileSync(
+      claudePath,
+      [
+        {
+          type: "assistant",
+          uuid: "cl-live-substart",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 500,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "shared-claude-sep",
+                name: "Task",
+                input: { description: "Live Claude subagent sep" },
+              },
+              {
+                type: "tool_use",
+                id: "shared-claude-same",
+                name: "Task",
+                input: { description: "Live Claude subagent same" },
+              },
+            ],
+          },
+        },
+        // Separate user messages: first completes live subagent, second completes historical tool
+        {
+          type: "user",
+          uuid: "cl-live-sep-1",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 600,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "shared-claude-sep",
+                content: "Live Claude sep subagent done",
+              },
+            ],
+          },
+        },
+        {
+          type: "user",
+          uuid: "cl-live-sep-2",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 700,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "shared-claude-sep",
+                content: "Historical Claude sep tool done",
+              },
+            ],
+          },
+        },
+        // Single user message containing BOTH tool_result blocks for the same ID
+        {
+          type: "user",
+          uuid: "cl-live-same-both",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 800,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "shared-claude-same",
+                content: "Live Claude same subagent done",
+              },
+              {
+                type: "tool_result",
+                tool_use_id: "shared-claude-same",
+                content: "Historical Claude same tool done",
+              },
+            ],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    let claudeEvents: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      claudeEvents = await fetchGuestEvents(claudeShare.localUrl, claudeGuest);
+      const completedBashCount = claudeEvents.filter(
+        (e) => e.kind === "activity" && e.payload.summary === "Bash (completed)",
+      ).length;
+      const doneSubCount = claudeEvents.filter(
+        (e) => e.kind === "subagent_summary" && e.payload.status === "done",
+      ).length;
+      return completedBashCount >= 2 && doneSubCount >= 2;
+    });
+    const claudeSerialized = JSON.stringify(claudeEvents);
+    expect(claudeSerialized).toContain("Live Claude subagent sep");
+    expect(claudeSerialized).toContain("Live Claude subagent same");
+    expect(claudeSerialized).not.toContain("SYNTHETIC_PRE_CUTOFF_CLAUDE_SECRET_SEP");
+    expect(claudeSerialized).not.toContain("SYNTHETIC_PRE_CUTOFF_CLAUDE_SECRET_SAME");
+    expect(claudeSerialized).not.toContain("claude-pre-cutoff-secret-a.txt");
+    expect(claudeSerialized).not.toContain("claude-pre-cutoff-secret-b.txt");
+  });
+
+  test("Finding 2: Claude parser validates every supplied directory and file path alias for sidechain, subagent, and ordinary tools", async () => {
+    const outsideDir = join(root, "outside-alias-target");
+    const deepSubDir = join(workspaceDir, "nested-a", "nested-b");
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(deepSubDir, { recursive: true });
+    const insidePath = join(workspaceDir, "safe.ipynb");
+    const outsideNotebook = join(outsideDir, "escaped.ipynb");
+    writeFileSync(insidePath, "{}", "utf8");
+    writeFileSync(outsideNotebook, "{}", "utf8");
+
+    const parser = new ClaudeSessionParser();
+
+    // 1. Sidechain NotebookEdit with BOTH in-workspace `path` AND out-of-workspace `notebook_path`
+    const scBothFiles = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "alias-sc-nb",
+        isSidechain: true,
+        agentId: "sub-nb",
+        cwd: workspaceDir,
+        timestamp: Date.now(),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-alias-sc-nb",
+              name: "NotebookEdit",
+              input: { path: insidePath, notebook_path: outsideNotebook },
+            },
+          ],
+        },
+      }),
+    );
+    expect(scBothFiles).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(scBothFiles[0]!, workspaceDir).allowed).toBe(false);
+    if (scBothFiles[0]!.kind === "subagent_event") {
+      expect(scBothFiles[0]!.touchedFiles).toContain(outsideNotebook);
+      expect(scBothFiles[0]!.context?.extraPaths).toContain(outsideNotebook);
+    }
+
+    // 2. Sidechain tool_use with BOTH in-workspace `cwd` AND out-of-workspace `workdir`
+    const scBothDirs = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "alias-sc-dirs",
+        isSidechain: true,
+        agentId: "sub-dirs",
+        cwd: workspaceDir,
+        timestamp: Date.now(),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-alias-sc-dirs",
+              name: "Bash",
+              input: { cwd: deepSubDir, workdir: outsideDir, command: "ls" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(scBothDirs).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(scBothDirs[0]!, workspaceDir).allowed).toBe(false);
+    expect(scBothDirs[0]!.context?.extraPaths).toContain(outsideDir);
+
+    // 3. Sidechain tool_use with two in-workspace dirs (`cwd: nested-a/nested-b`, `workdir: .`)
+    // and relative `path: "../outside.txt"` (inside under `cwd`, outside under `workdir`)
+    const scAmbiguousRel = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "alias-sc-rel",
+        isSidechain: true,
+        agentId: "sub-rel",
+        cwd: workspaceDir,
+        timestamp: Date.now(),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-alias-sc-rel",
+              name: "Read",
+              input: { cwd: "nested-a/nested-b", workdir: ".", path: "../outside.txt" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(scAmbiguousRel).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(scAmbiguousRel[0]!, workspaceDir).allowed).toBe(false);
+
+    // 4. Ordinary NotebookEdit (`FILE_MODIFY_TOOLS`) with in-workspace `path` + out-of-workspace `notebook_path`
+    const ordNotebook = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "alias-ord-nb",
+        cwd: workspaceDir,
+        timestamp: Date.now(),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-alias-ord-nb",
+              name: "NotebookEdit",
+              input: { path: insidePath, notebook_path: outsideNotebook, new_source: "1+1" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(ordNotebook).toHaveLength(1);
+    expect(ordNotebook[0]!.kind).toBe("file_change");
+    expect(ordNotebook[0]!.context?.extraPaths).toContain(outsideNotebook);
+    expect(verifyEventWorkspaceContainment(ordNotebook[0]!, workspaceDir).allowed).toBe(false);
+
+    // 5. Ordinary Read tool_use with in-workspace `file_path` + out-of-workspace `notebook_path`
+    // AND in-workspace `cwd` + out-of-workspace `workdir` -> BOTH start and completion fail containment
+    const ordToolStart = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "alias-ord-tool-start",
+        cwd: workspaceDir,
+        timestamp: Date.now(),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-alias-ord-tool",
+              name: "Read",
+              input: {
+                cwd: deepSubDir,
+                workdir: outsideDir,
+                file_path: insidePath,
+                notebook_path: outsideNotebook,
+              },
+            },
+          ],
+        },
+      }),
+    );
+    expect(ordToolStart).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(ordToolStart[0]!, workspaceDir).allowed).toBe(false);
+    expect(ordToolStart[0]!.context?.extraPaths).toContain(outsideDir);
+    expect(ordToolStart[0]!.context?.extraPaths).toContain(outsideNotebook);
+
+    const ordToolDone = parser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "alias-ord-tool-done",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 100,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu-alias-ord-tool", content: "ok" }],
+        },
+      }),
+    );
+    expect(ordToolDone).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(ordToolDone[0]!, workspaceDir).allowed).toBe(false);
+
+    // 6. Subagent Task tool_use with in-workspace `path` + out-of-workspace `notebook_path`
+    const subStart = parser.parseLine(
+      JSON.stringify({
+        type: "assistant",
+        uuid: "alias-sub-start",
+        cwd: workspaceDir,
+        timestamp: Date.now(),
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu-alias-sub",
+              name: "Task",
+              input: {
+                description: "Inspect notebook",
+                cwd: deepSubDir,
+                workdir: outsideDir,
+                path: insidePath,
+                notebook_path: outsideNotebook,
+              },
+            },
+          ],
+        },
+      }),
+    );
+    expect(subStart).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(subStart[0]!, workspaceDir).allowed).toBe(false);
+
+    const subDone = parser.parseLine(
+      JSON.stringify({
+        type: "user",
+        uuid: "alias-sub-done",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 100,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu-alias-sub", content: "done" }],
+        },
+      }),
+    );
+    expect(subDone).toHaveLength(1);
+    expect(verifyEventWorkspaceContainment(subDone[0]!, workspaceDir).allowed).toBe(false);
+
+    // 7. End-to-end launcher drift pause when a live sidechain NotebookEdit hides an out-of-workspace
+    // `notebook_path` behind an in-workspace `path`.
+    const now = Date.now();
+    const transcriptPath = writeJsonl(
+      join(claudeDir, "proj-alias-drift", "claude-alias-drift.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "alias-drift-pre",
+        cwd: workspaceDir,
+        timestamp: now - 5_000,
+        message: { role: "assistant", content: "Pre-cutoff baseline" },
+      },
+    );
+    const started = await createLauncher().start();
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+    const sess = sessions.find((s) => s.title.includes("claude-alias-drift"));
+    expect(sess).toBeDefined();
+
+    const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: sess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const share = (await startRes.json()) as ActiveShareSummary;
+    const guestToken = await knockGuest(share.localUrl);
+
+    appendFileSync(
+      transcriptPath,
+      [
+        {
+          type: "assistant",
+          uuid: "alias-drift-live-sc",
+          isSidechain: true,
+          agentId: "sub-nb-alias",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 500,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "tu-live-alias-nb",
+                name: "NotebookEdit",
+                input: { path: insidePath, notebook_path: outsideNotebook },
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "alias-drift-after",
+          cwd: workspaceDir,
+          timestamp: Date.now() + 600,
+          message: { role: "assistant", content: "Must not publish after hidden notebook_path drift" },
+        },
+      ]
+        .map((r) => JSON.stringify(r) + "\n")
+        .join(""),
+      "utf8",
+    );
+
+    await waitFor(async () => {
+      const active = (await (
+        await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+      ).json()) as { share?: { paused?: boolean; pauseReason?: string | null } };
+      return active.share?.paused === true && active.share?.pauseReason === "workspace_drift";
+    });
+    const guestEvents = await fetchGuestEvents(share.localUrl, guestToken);
+    expect(JSON.stringify(guestEvents)).not.toContain("Must not publish after hidden notebook_path drift");
+  });
+
+  test("Finding 3: verified shrink during open is rejected by JsonlFileTailer, ClaudeCodeAdapter.readHistory, and GenericJsonlAdapter.readHistory", async () => {
+    // 1. JsonlFileTailer: lstat sees pinned inode shrunk below minObservedSize/startOffset, then
+    // the same inode regrows >= floor before fstat -> MUST throw SourceLostError.
+    const tailerPath = join(root, "tailer-lstat-below-floor-regrow.jsonl");
+    const baseline =
+      JSON.stringify({ id: "t-1", text: "first line long enough to set a clear floor" }) +
+      "\n" +
+      JSON.stringify({ id: "t-2", text: "second line for floor" }) +
+      "\n";
+    writeFileSync(tailerPath, baseline, "utf8");
+    const baselineStat = lstatSync(tailerPath);
+    const floorSize = baselineStat.size;
+
+    // Truncate in-place below floor BEFORE openPinnedFd's lstat runs
+    truncateSync(tailerPath, 10);
+    let sawLstatBelowFloor = false;
+    let regrewBeforeFstat = false;
+
+    expect(
+      () =>
+        new JsonlFileTailer(tailerPath, {
+          startFrom: "end",
+          pinnedDev: baselineStat.dev,
+          pinnedIno: baselineStat.ino,
+          startOffset: floorSize - 20,
+          minObservedSize: floorSize,
+          lstatSync: (p) => {
+            const st = lstatSync(p);
+            if (st.size < floorSize) sawLstatBelowFloor = true;
+            return st;
+          },
+          fstatSync: (fd) => {
+            if (!regrewBeforeFstat) {
+              regrewBeforeFstat = true;
+              // Regrow same inode past floorSize before fstat executes
+              appendFileSync(tailerPath, "x".repeat(floorSize + 40) + "\n", "utf8");
+            }
+            return fstatSync(fd);
+          },
+        }),
+    ).toThrow(SourceLostError);
+    expect(sawLstatBelowFloor).toBe(true);
+    expect(regrewBeforeFstat).toBe(true);
+
+    // 2. ClaudeCodeAdapter.readHistory: same inode shrinks between lstat and fstat -> SourceLostError
+    const claudeShrinkPath = writeJsonl(
+      join(claudeDir, "proj-open-shrink", "claude-open-shrink.jsonl"),
+      Date.now(),
+      {
+        type: "assistant",
+        uuid: "open-shrink-1",
+        cwd: workspaceDir,
+        timestamp: Date.now() - 2_000,
+        message: { role: "assistant", content: "Line one before shrink" },
+      },
+      {
+        type: "assistant",
+        uuid: "open-shrink-2",
+        cwd: workspaceDir,
+        timestamp: Date.now() - 1_000,
+        message: { role: "assistant", content: "Line two truncated between lstat and fstat" },
+      },
+    );
+    const claudeBeforeSize = lstatSync(claudeShrinkPath).size;
+    let claudeShrankDuringOpen = false;
+    const claudeAdapter = new ClaudeCodeAdapter({
+      historyFstatSync: (fd) => {
+        if (!claudeShrankDuringOpen) {
+          claudeShrankDuringOpen = true;
+          truncateSync(claudeShrinkPath, Math.floor(claudeBeforeSize / 2));
+        }
+        return fstatSync(fd);
+      },
+    });
+    const claudeDesc = ClaudeCodeAdapter.descriptorForFile(claudeShrinkPath);
+    await expect(claudeAdapter.readHistory(claudeDesc)).rejects.toThrow(SourceLostError);
+    expect(claudeShrankDuringOpen).toBe(true);
+
+    // 3. GenericJsonlAdapter.readHistory: same inode shrinks between lstat and fstat -> SourceLostError
+    const genericShrinkPath = writeJsonl(
+      join(root, "generic-open-shrink.jsonl"),
+      Date.now(),
+      { kind: "message", role: "assistant", text: "Generic line one before shrink", ts: Date.now() - 2_000 },
+      { kind: "message", role: "assistant", text: "Generic line two truncated during open", ts: Date.now() - 1_000 },
+    );
+    const genericBeforeSize = lstatSync(genericShrinkPath).size;
+    let genericShrankDuringOpen = false;
+    const genericAdapter = new GenericJsonlAdapter({
+      filePath: genericShrinkPath,
+      historyFstatSync: (fd) => {
+        if (!genericShrankDuringOpen) {
+          genericShrankDuringOpen = true;
+          truncateSync(genericShrinkPath, Math.floor(genericBeforeSize / 2));
+        }
+        return fstatSync(fd);
+      },
+    });
+    const genericDesc = GenericJsonlAdapter.descriptorForFile(genericShrinkPath);
+    await expect(genericAdapter.readHistory(genericDesc)).rejects.toThrow(SourceLostError);
+    expect(genericShrankDuringOpen).toBe(true);
+  });
+
+  test("Finding 4: source disappearance during pinned tailer construction maps ENOENT/ENOTDIR/ELOOP to SourceLostError and returns HTTP 409 source_lost without disturbing active share", async () => {
+    // 1. Direct JsonlFileTailer strict-pin error mapping tests
+    const missingPath = join(root, "never-existed-pinned.jsonl");
+    expect(
+      () => new JsonlFileTailer(missingPath, { pinnedDev: 1, pinnedIno: 1, startOffset: 0 }),
+    ).toThrow(SourceLostError);
+
+    // ENOTDIR: parent path is a regular file
+    const fileAsParent = join(root, "not-a-dir-file");
+    writeFileSync(fileAsParent, "plain-file", "utf8");
+    expect(
+      () =>
+        new JsonlFileTailer(join(fileAsParent, "child.jsonl"), {
+          pinnedDev: 1,
+          pinnedIno: 1,
+          startOffset: 0,
+        }),
+    ).toThrow(SourceLostError);
+
+    // Disappearance between lstatSync and openSync (openSync throws ENOENT)
+    const vanishBetweenPath = join(root, "vanish-between-lstat-open.jsonl");
+    writeFileSync(vanishBetweenPath, '{"a":1}\n', "utf8");
+    const vanishStat = lstatSync(vanishBetweenPath);
+    expect(
+      () =>
+        new JsonlFileTailer(vanishBetweenPath, {
+          pinnedDev: vanishStat.dev,
+          pinnedIno: vanishStat.ino,
+          startOffset: 0,
+          lstatSync: (p) => {
+            const st = lstatSync(p);
+            unlinkSync(p);
+            return st;
+          },
+        }),
+    ).toThrow(SourceLostError);
+
+    // Symlink swap between lstatSync and openSync (openSync with O_NOFOLLOW throws ELOOP)
+    const swapTarget = join(root, "swap-symlink-target.jsonl");
+    const swapPath = join(root, "swap-between-lstat-open.jsonl");
+    writeFileSync(swapTarget, '{"target":1}\n', "utf8");
+    writeFileSync(swapPath, '{"orig":1}\n', "utf8");
+    const swapStat = lstatSync(swapPath);
+    expect(
+      () =>
+        new JsonlFileTailer(swapPath, {
+          pinnedDev: swapStat.dev,
+          pinnedIno: swapStat.ino,
+          startOffset: 0,
+          lstatSync: (p) => {
+            const st = lstatSync(p);
+            unlinkSync(p);
+            symlinkSync(swapTarget, p);
+            return st;
+          },
+        }),
+    ).toThrow(SourceLostError);
+
+    // Unpinned deferred tailer still allows ENOENT before file creation
+    const deferredPath = join(root, "deferred-unpinned.jsonl");
+    const deferredTailer = new JsonlFileTailer(deferredPath, { startFrom: "start", pollIntervalMs: 15 });
+    const deferredLines: string[] = [];
+    const stopDeferred = deferredTailer.start((line) => deferredLines.push(line));
+    try {
+      writeFileSync(deferredPath, '{"deferred":true}\n', "utf8");
+      await waitFor(() => deferredLines.includes('{"deferred":true}'));
+    } finally {
+      stopDeferred();
+    }
+
+    // 2. End-to-end launcher test: healthy share A is active; replacement share B vanishes right
+    // after priming completes (before new JsonlFileTailer reopens it) -> HTTP 409 stale_selection /
+    // source_lost (NOT 500) and healthy share A stays live!
+    const now = Date.now();
+    const healthyPath = writeJsonl(
+      join(claudeDir, "proj-healthy-enoent", "claude-healthy-enoent.jsonl"),
+      now,
+      {
+        type: "assistant",
+        uuid: "healthy-enoent-pre",
+        cwd: workspaceDir,
+        timestamp: now - 8_000,
+        message: { role: "assistant", content: "Healthy share A baseline" },
+      },
+    );
+    const vanishingPath = writeJsonl(
+      join(claudeDir, "proj-vanish-enoent", "claude-vanish-enoent.jsonl"),
+      now - 100,
+      {
+        type: "assistant",
+        uuid: "vanish-enoent-pre",
+        cwd: workspaceDir,
+        timestamp: now - 4_000,
+        message: { role: "assistant", content: "Replacement B record that vanishes before tailer open" },
+      },
+    );
+    const vanishSize = lstatSync(vanishingPath).size;
+
+    let armVanish = false;
+    let unlinkedBeforeTailer = false;
+    let stopNotifications = 0;
+    const started = await createLauncher({
+      onShareStopped: () => {
+        stopNotifications += 1;
+      },
+      primeReadChunk: (fd, buffer, offset, length, position) => {
+        const n = readSync(fd, buffer, offset, length, position);
+        if (armVanish && !unlinkedBeforeTailer && position + n >= vanishSize) {
+          unlinkedBeforeTailer = true;
+          unlinkSync(vanishingPath);
+        }
+        return n;
+      },
+    }).start();
+
+    const { getHeaders, postHeaders } = await bootstrapLauncher(started);
+    const { sessions } = (await (
+      await fetch(`${started.localUrl}/api/launcher/sessions`, { headers: getHeaders })
+    ).json()) as { sessions: Array<{ pin: string; agent: string; title: string }> };
+
+    const healthySess = sessions.find((s) => s.title.includes("claude-healthy-enoent"));
+    const vanishSess = sessions.find((s) => s.title.includes("claude-vanish-enoent"));
+    expect(healthySess).toBeDefined();
+    expect(vanishSess).toBeDefined();
+
+    // Start healthy active share A
+    const startARes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: healthySess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(startARes.status).toBe(200);
+    const shareA = (await startARes.json()) as ActiveShareSummary;
+    const guestA = await knockGuest(shareA.localUrl);
+
+    // Attempt replacement share B which disappears right before JsonlFileTailer construction
+    armVanish = true;
+    const startBRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({
+        clientRequestId: randomUUID(),
+        target: { kind: "discovered", pin: vanishSess!.pin },
+        admissionMode: "auto",
+        shareAll: false,
+      }),
+    });
+    expect(unlinkedBeforeTailer).toBe(true);
+    expect(startBRes.status).toBe(409);
+    expect(await startBRes.json()).toEqual({ error: "stale_selection", code: "source_lost" });
+
+    // Healthy share A must remain untouched and streaming live
+    expect(stopNotifications).toBe(0);
+    const activeAfter = (await (
+      await fetch(`${started.localUrl}/api/launcher/active`, { headers: getHeaders })
+    ).json()) as { active: boolean; share?: ActiveShareSummary };
+    expect(activeAfter.active).toBe(true);
+    expect(activeAfter.share?.shareId).toBe(shareA.shareId);
+    expect(activeAfter.share?.paused).toBe(false);
+
+    appendFileSync(
+      healthyPath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "healthy-enoent-live",
+        cwd: workspaceDir,
+        timestamp: Date.now() + 1_000,
+        message: { role: "assistant", content: "Share A still live after replacement ENOENT 409" },
+      }) + "\n",
+      "utf8",
+    );
+    let eventsA: ProjectedStreamEvent[] = [];
+    await waitFor(async () => {
+      eventsA = await fetchGuestEvents(shareA.localUrl, guestA);
+      return eventsA.some(
+        (e) => e.kind === "chat" && e.payload.text === "Share A still live after replacement ENOENT 409",
+      );
+    });
+    expect(
+      eventsA.some((e) => e.kind === "chat" && e.payload.text === "Share A still live after replacement ENOENT 409"),
+    ).toBe(true);
   });
 });
