@@ -11706,4 +11706,562 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       }),
     ).toHaveLength(0);
   });
+
+  test("CodexSessionParser suppresses reverse-order function_call mirror and completion after exec_command_begin eviction", () => {
+    const parser = new CodexSessionParser({
+      maxPendingCalls: 1,
+      maxTrackedCallIds: 1,
+    });
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { includeRawStdout: true },
+    });
+    const guest = session.knock({ guestName: "Synthetic Reverse Mirror Viewer" });
+    expect(guest.state).toBe("approved");
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      const feedLine = (record: unknown): RawAgentEvent[] => {
+        const events = parser.parseLine(JSON.stringify(record));
+        for (const ev of events) {
+          session.ingest(ev);
+        }
+        return events;
+      };
+
+      feedLine({
+        timestamp: 5000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+
+      // 1. Start call A via exec_command_begin naming a blocked key file.
+      const startA = feedLine({
+        timestamp: 5001,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "call-rev-a",
+          command: ["cat", "fake.key"],
+          cwd: workspaceDir,
+        },
+      });
+      expect(startA).toHaveLength(1);
+      expect(parser.getStats().hasEvictedCalls).toBe(false);
+      expect(parser.getStats().evictedCallIdsSize).toBe(0);
+
+      // 2. Start call B, evicting incomplete call A from both pendingCalls and startedCalls.
+      const startB = feedLine({
+        timestamp: 5002,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "call-rev-b",
+          command: ["echo", "safe-b"],
+          cwd: workspaceDir,
+        },
+      });
+      expect(startB).toHaveLength(1);
+      expect(parser.getStats().hasEvictedCalls).toBe(true);
+      expect(parser.getStats().evictedCallIdsSize).toBe(1);
+
+      // 3. Deliver call A's late function_call mirror omitting `cat fake.key` (workspace only),
+      //    plus custom_tool_call and local_shell_call variants — all must fail closed.
+      expect(
+        feedLine({
+          timestamp: 5003,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-rev-a",
+            name: "shell",
+            arguments: JSON.stringify({ workdir: workspaceDir }),
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 5004,
+          type: "response_item",
+          payload: {
+            type: "local_shell_call",
+            call_id: "call-rev-a",
+            action: { working_directory: workspaceDir },
+          },
+        }),
+      ).toHaveLength(0);
+
+      // 4. Deliver call A's exec_command_end and function_call_output — neither may leak stdout.
+      expect(
+        feedLine({
+          timestamp: 5005,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-rev-a",
+            stdout: "SYNTHETIC_REVERSE_ORDER_KEY_STDOUT_1",
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 5006,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-rev-a",
+            output: "SYNTHETIC_REVERSE_ORDER_KEY_STDOUT_2",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // 5. Call B and a fresh call C both continue emitting cleanly.
+      const endB = feedLine({
+        timestamp: 5007,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "call-rev-b",
+          stdout: "SYNTHETIC_REV_SAFE_B_OUT",
+        },
+      });
+      expect(endB).toHaveLength(1);
+
+      const startC = feedLine({
+        timestamp: 5008,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "call-rev-c",
+          command: ["echo", "fresh-c"],
+          cwd: workspaceDir,
+        },
+      });
+      expect(startC).toHaveLength(1);
+      const endC = feedLine({
+        timestamp: 5009,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "call-rev-c",
+          stdout: "SYNTHETIC_REV_FRESH_C_OUT",
+        },
+      });
+      expect(endC).toHaveLength(1);
+
+      const serialized = JSON.stringify({
+        delivered,
+        history: session.getRecentEventsForGuest(guest.guestId),
+      });
+      expect(serialized).not.toContain("SYNTHETIC_REVERSE_ORDER_KEY_STDOUT_1");
+      expect(serialized).not.toContain("SYNTHETIC_REVERSE_ORDER_KEY_STDOUT_2");
+      expect(serialized).toContain("SYNTHETIC_REV_SAFE_B_OUT");
+      expect(serialized).toContain("SYNTHETIC_REV_FRESH_C_OUT");
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
+  });
+
+  test("CodexSessionParser suppresses late mirrors after completed-call rollover while fresh calls still emit", () => {
+    const parser = new CodexSessionParser({
+      maxPendingCalls: 1,
+      maxTrackedCallIds: 1,
+    });
+    const session = new SharedStreamSession({
+      publisher: { kind: "codex" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+      admissionMode: "auto",
+      disclosure: { includeRawStdout: true },
+    });
+    const guest = session.knock({ guestName: "Synthetic Rollover Mirror Viewer" });
+    expect(guest.state).toBe("approved");
+    const delivered: ProjectedStreamEvent[] = [];
+    const unsubscribe = session.subscribeGuest(guest.guestId, (ev) => delivered.push(ev));
+
+    try {
+      const feedLine = (record: unknown): RawAgentEvent[] => {
+        const events = parser.parseLine(JSON.stringify(record));
+        for (const ev of events) {
+          session.ingest(ev);
+        }
+        return events;
+      };
+
+      feedLine({
+        timestamp: 6000,
+        type: "session_meta",
+        payload: { cwd: workspaceDir, git: { branch: "main" } },
+      });
+
+      // 1. Complete call A (`function_call` `cat fake.key` + `function_call_output`).
+      //    Downstream blocklist suppresses its stdout because `fake.key` is present on the completion.
+      expect(
+        feedLine({
+          timestamp: 6001,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-rollover-a",
+            name: "shell",
+            arguments: JSON.stringify({ command: "cat fake.key" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 6002,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-rollover-a",
+            output: "SYNTHETIC_COMPLETED_KEY_SECRET_PRIMARY",
+          },
+        }),
+      ).toHaveLength(1);
+      expect(parser.getStats().hasEvictedCalls).toBe(false);
+
+      // 2. Start & complete call B, rolling completed call A out of `startedCalls` into `evictedCallIds`.
+      expect(
+        feedLine({
+          timestamp: 6003,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-rollover-b",
+            name: "shell",
+            arguments: JSON.stringify({ command: "echo safe-b" }),
+          },
+        }),
+      ).toHaveLength(1);
+      expect(parser.getStats().hasEvictedCalls).toBe(false);
+      expect(parser.getStats().evictedCallIdsSize).toBe(1);
+      expect(
+        feedLine({
+          timestamp: 6004,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-rollover-b",
+            output: "SYNTHETIC_ROLLOVER_B_OUT",
+          },
+        }),
+      ).toHaveLength(1);
+
+      // 3. Deliver call A's late `exec_command_begin` (omitting `fake.key`) and `exec_command_end`
+      //    — must fail closed and NEVER reopen call A or emit its stdout.
+      expect(
+        feedLine({
+          timestamp: 6005,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-rollover-a",
+            command: ["sh", "-c", "true"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 6006,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-rollover-a",
+            stdout: "SYNTHETIC_COMPLETED_KEY_SECRET_LATE_MIRROR",
+          },
+        }),
+      ).toHaveLength(0);
+
+      // 4. Fresh call C (`exec_command_begin` + `exec_command_end`) succeeds cleanly across the same rollover.
+      expect(
+        feedLine({
+          timestamp: 6007,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-rollover-c",
+            command: ["echo", "fresh-c"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(1);
+      const endC = feedLine({
+        timestamp: 6008,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "call-rollover-c",
+          stdout: "SYNTHETIC_ROLLOVER_FRESH_C_OUT",
+        },
+      });
+      expect(endC).toHaveLength(1);
+
+      // 5. Reverse completed-call rollover: complete D via `exec_command_begin`/`exec_command_end`
+      //    (`cat fake.key`), roll D out with fresh call E, then deliver D's late `function_call` +
+      //    `function_call_output` omitting `fake.key` — must also fail closed.
+      expect(
+        feedLine({
+          timestamp: 6009,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-rollover-d",
+            command: ["cat", "fake.key"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 6010,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-rollover-d",
+            stdout: "SYNTHETIC_COMPLETED_D_KEY_PRIMARY",
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 6011,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-rollover-e",
+            command: ["echo", "fresh-e"],
+            cwd: workspaceDir,
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 6012,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-rollover-e",
+            stdout: "SYNTHETIC_ROLLOVER_FRESH_E_OUT",
+          },
+        }),
+      ).toHaveLength(1);
+      expect(
+        feedLine({
+          timestamp: 6013,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-rollover-d",
+            name: "shell",
+            arguments: JSON.stringify({ workdir: workspaceDir }),
+          },
+        }),
+      ).toHaveLength(0);
+      expect(
+        feedLine({
+          timestamp: 6014,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-rollover-d",
+            output: "SYNTHETIC_COMPLETED_D_KEY_LATE_MIRROR",
+          },
+        }),
+      ).toHaveLength(0);
+
+      const serialized = JSON.stringify({
+        delivered,
+        history: session.getRecentEventsForGuest(guest.guestId),
+      });
+      expect(serialized).not.toContain("SYNTHETIC_COMPLETED_KEY_SECRET_PRIMARY");
+      expect(serialized).not.toContain("SYNTHETIC_COMPLETED_KEY_SECRET_LATE_MIRROR");
+      expect(serialized).not.toContain("SYNTHETIC_COMPLETED_D_KEY_PRIMARY");
+      expect(serialized).not.toContain("SYNTHETIC_COMPLETED_D_KEY_LATE_MIRROR");
+      expect(serialized).toContain("SYNTHETIC_ROLLOVER_B_OUT");
+      expect(serialized).toContain("SYNTHETIC_ROLLOVER_FRESH_C_OUT");
+      expect(serialized).toContain("SYNTHETIC_ROLLOVER_FRESH_E_OUT");
+    } finally {
+      unsubscribe();
+      session.stop();
+    }
+  });
+
+  test("CodexSessionParser fails closed on both start forms once maxEvictedCallIds overflows", () => {
+    const parser = new CodexSessionParser({
+      maxPendingCalls: 1,
+      maxTrackedCallIds: 1,
+      maxEvictedCallIds: 1,
+    });
+    const parse = (record: unknown): RawAgentEvent[] => parser.parseLine(JSON.stringify(record));
+
+    parse({
+      timestamp: 7000,
+      type: "session_meta",
+      payload: { cwd: workspaceDir, git: { branch: "main" } },
+    });
+
+    // Call 1 completes and stays in startedCalls (no evictions yet).
+    expect(
+      parse({
+        timestamp: 7001,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "ovf-1",
+          command: ["echo", "1"],
+          cwd: workspaceDir,
+        },
+      }),
+    ).toHaveLength(1);
+    expect(
+      parse({
+        timestamp: 7002,
+        type: "event_msg",
+        payload: { type: "exec_command_end", call_id: "ovf-1", stdout: "out-1" },
+      }),
+    ).toHaveLength(1);
+    expect(parser.getStats().evictedCallIdsSize).toBe(0);
+    expect(parser.getStats().hasEvictedCallIdOverflow).toBe(false);
+
+    // Call 2 evicts completed ovf-1 -> evictedCallIds reaches cap=1 without overflowing yet.
+    expect(
+      parse({
+        timestamp: 7003,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "ovf-2",
+          name: "shell",
+          arguments: JSON.stringify({ command: "cat fake.key" }),
+        },
+      }),
+    ).toHaveLength(1);
+    expect(
+      parse({
+        timestamp: 7004,
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "ovf-2", output: "SYNTHETIC_OVF_2_SECRET" },
+      }),
+    ).toHaveLength(1);
+    expect(parser.getStats().evictedCallIdsSize).toBe(1);
+    expect(parser.getStats().hasEvictedCallIdOverflow).toBe(false);
+
+    // Call 3 evicts completed ovf-2 -> evictedCallIds is already at cap=1, tripping overflow!
+    expect(
+      parse({
+        timestamp: 7005,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "ovf-3",
+          command: ["echo", "3"],
+          cwd: workspaceDir,
+        },
+      }),
+    ).toHaveLength(1);
+    expect(parser.getStats().evictedCallIdsSize).toBe(1);
+    expect(parser.getStats().hasEvictedCallIdOverflow).toBe(true);
+
+    // Call 3 itself was tracked before overflow, so it finishes cleanly.
+    expect(
+      parse({
+        timestamp: 7006,
+        type: "event_msg",
+        payload: { type: "exec_command_end", call_id: "ovf-3", stdout: "out-3" },
+      }),
+    ).toHaveLength(1);
+
+    // After evictedCallIds overflow, BOTH start forms fail closed for untracked IDs
+    // (including the overflowed evicted call `ovf-2` AND any subsequent untracked ID).
+    expect(
+      parse({
+        timestamp: 7007,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "ovf-2",
+          command: ["sh", "-c", "true"],
+          cwd: workspaceDir,
+        },
+      }),
+    ).toHaveLength(0);
+    expect(
+      parse({
+        timestamp: 7008,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "ovf-2",
+          stdout: "SYNTHETIC_OVF_2_LEAK_EXEC",
+        },
+      }),
+    ).toHaveLength(0);
+
+    expect(
+      parse({
+        timestamp: 7009,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "ovf-2",
+          name: "shell",
+          arguments: JSON.stringify({ workdir: workspaceDir }),
+        },
+      }),
+    ).toHaveLength(0);
+    expect(
+      parse({
+        timestamp: 7010,
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "ovf-2",
+          output: "SYNTHETIC_OVF_2_LEAK_FN",
+        },
+      }),
+    ).toHaveLength(0);
+
+    expect(
+      parse({
+        timestamp: 7011,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "ovf-4-exec",
+          command: ["echo", "blocked-after-overflow"],
+          cwd: workspaceDir,
+        },
+      }),
+    ).toHaveLength(0);
+    expect(
+      parse({
+        timestamp: 7012,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "ovf-4-fn",
+          name: "shell",
+          arguments: JSON.stringify({ command: "echo blocked-after-overflow" }),
+        },
+      }),
+    ).toHaveLength(0);
+    expect(
+      parse({
+        timestamp: 7013,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "ovf-4-sub",
+          name: "spawn_agent",
+          arguments: JSON.stringify({ role: "Blocked after overflow" }),
+        },
+      }),
+    ).toHaveLength(0);
+    expect(parser.getStats().evictedCallIdsSize).toBe(1);
+  });
 });

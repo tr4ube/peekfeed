@@ -202,6 +202,7 @@ interface PendingCall {
 type MessageSource = "event_msg" | "response_item";
 const MAX_TRACKED_CALL_IDS = 4096;
 export const DEFAULT_MAX_CODEX_PENDING_ENTRIES = 4_096;
+export const DEFAULT_MAX_EVICTED_CALL_IDS = 65_536;
 /** Cap on distinct observed directories + files retained per call; beyond it the call fails closed. */
 const MAX_OBSERVED_PATHS_PER_CALL = 64;
 
@@ -212,13 +213,17 @@ export interface CodexSessionParserOptions {
   maxPendingSubagents?: number;
   /** Maximum number of started call IDs retained for mirrored-start deduplication (default 4096). */
   maxTrackedCallIds?: number;
+  /** Maximum number of evicted call IDs retained to fail closed on late mirrors (default 65536). */
+  maxEvictedCallIds?: number;
 }
 
 export interface CodexSessionParserStats {
   pendingCallsSize: number;
   pendingSubagentsSize: number;
   startedCallsSize: number;
+  evictedCallIdsSize: number;
   hasEvictedCalls: boolean;
+  hasEvictedCallIdOverflow: boolean;
 }
 
 function normalizeCodexCap(value: number | undefined, fallback: number): number {
@@ -352,6 +357,7 @@ export class CodexSessionParser {
   private readonly maxPendingCalls: number;
   private readonly maxPendingSubagents: number;
   private readonly maxTrackedCallIds: number;
+  private readonly maxEvictedCallIds: number;
   private context: EventContext = {};
   private readonly pendingCalls = new Map<string, PendingCall>();
   private readonly pendingSubagents = new Map<
@@ -361,14 +367,27 @@ export class CodexSessionParser {
   /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
   private readonly startedCalls = new Map<string, CallTrack>();
   /**
+   * Bounded set of call_ids that were evicted from `pendingCalls`, `pendingSubagents`, or
+   * `startedCalls` (whether incomplete OR completed). Stores ONLY tiny call_id strings — never
+   * payloads/args/outputs — so any late mirrored start (in either mirror order:
+   * `exec_command_begin` -> `function_call` or `function_call` -> `exec_command_begin`) or late
+   * completion for an evicted call fails closed without reopening it, while fresh call_ids continue
+   * working normally across rollover.
+   */
+  private readonly evictedCallIds = new Set<string>();
+  /**
    * Sticky bounded indicator that at least one incomplete/pending tool call was evicted (or
-   * zero-cap dropped) before completing. Ordinary eviction of a completed call from `startedCalls`
-   * does NOT trip this flag so fresh `exec_command_begin`/`exec_command_end` pairs continue to
-   * emit after tracking-cap rollover. Once true, an untracked mirrored `exec_command_begin`
-   * cannot be distinguished from a late mirror of an evicted incomplete `function_call` whose
-   * blocked path/arguments were dropped, so it fails closed.
+   * zero-cap dropped) before completing. Ordinary eviction of a cleanly completed call from
+   * `startedCalls` records its ID in `evictedCallIds` without tripping this flag.
    */
   private hasEvictedCalls = false;
+  /**
+   * Sticky fail-closed latch set if `evictedCallIds` itself ever overflows its bound (or has
+   * cap 0). Once true, any untracked start of any form (`exec_command_begin`, `function_call`,
+   * `custom_tool_call`, `local_shell_call`, or `spawn_agent`) fails closed because we can no
+   * longer prove it is not a late mirror of a forgotten evicted call.
+   */
+  private hasEvictedCallIdOverflow = false;
   /**
    * The current run of identical emitted messages still awaiting their mirror from the other
    * record source. Scoped to the current turn: cleared by any turn/tool boundary or other message.
@@ -389,6 +408,10 @@ export class CodexSessionParser {
       options.maxTrackedCallIds,
       MAX_TRACKED_CALL_IDS,
     );
+    this.maxEvictedCallIds = normalizeCodexCap(
+      options.maxEvictedCallIds,
+      DEFAULT_MAX_EVICTED_CALL_IDS,
+    );
   }
 
   getStats(): CodexSessionParserStats {
@@ -396,8 +419,21 @@ export class CodexSessionParser {
       pendingCallsSize: this.pendingCalls.size,
       pendingSubagentsSize: this.pendingSubagents.size,
       startedCallsSize: this.startedCalls.size,
+      evictedCallIdsSize: this.evictedCallIds.size,
       hasEvictedCalls: this.hasEvictedCalls,
+      hasEvictedCallIdOverflow: this.hasEvictedCallIdOverflow,
     };
+  }
+
+  private recordEvictedCallId(callId: string): void {
+    if (this.evictedCallIds.has(callId)) {
+      return;
+    }
+    if (this.maxEvictedCallIds <= 0 || this.evictedCallIds.size >= this.maxEvictedCallIds) {
+      this.hasEvictedCallIdOverflow = true;
+      return;
+    }
+    this.evictedCallIds.add(callId);
   }
 
   private setPendingCall(callId: string, call: PendingCall): void {
@@ -407,6 +443,8 @@ export class CodexSessionParser {
     if (this.maxPendingCalls <= 0) {
       this.hasEvictedCalls = true;
       this.pendingSubagents.delete(callId);
+      this.startedCalls.delete(callId);
+      this.recordEvictedCallId(callId);
       return;
     }
     while (this.pendingCalls.size >= this.maxPendingCalls) {
@@ -415,6 +453,8 @@ export class CodexSessionParser {
       this.pendingCalls.delete(oldest);
       this.hasEvictedCalls = true;
       this.pendingSubagents.delete(oldest);
+      this.startedCalls.delete(oldest);
+      this.recordEvictedCallId(oldest);
     }
     this.pendingCalls.set(callId, call);
   }
@@ -430,6 +470,8 @@ export class CodexSessionParser {
       if (this.pendingCalls.delete(callId)) {
         this.hasEvictedCalls = true;
       }
+      this.startedCalls.delete(callId);
+      this.recordEvictedCallId(callId);
       return;
     }
     while (this.pendingSubagents.size >= this.maxPendingSubagents) {
@@ -438,11 +480,13 @@ export class CodexSessionParser {
       this.pendingSubagents.delete(oldest);
       // Evicting a subagent must also invalidate any colliding pending tool call with the same ID
       // so the evicted subagent's completion cannot fall through to `finishToolCall` and leak its
-      // output under the tool's metadata. Keep `startedCalls` intact so a late mirrored start
-      // cannot reopen the invalidated call.
+      // output under the tool's metadata. Tombstoning `oldest` in `evictedCallIds` ensures a late
+      // mirrored start of any form cannot reopen the invalidated call either.
       if (this.pendingCalls.delete(oldest)) {
         this.hasEvictedCalls = true;
       }
+      this.startedCalls.delete(oldest);
+      this.recordEvictedCallId(oldest);
     }
     this.pendingSubagents.set(callId, entry);
   }
@@ -458,6 +502,10 @@ export class CodexSessionParser {
     this.startedCalls.delete(callId);
     if (this.maxTrackedCallIds <= 0) {
       this.hasEvictedCalls = true;
+      if (!this.pendingCalls.has(callId)) {
+        this.pendingSubagents.delete(callId);
+        this.recordEvictedCallId(callId);
+      }
       return;
     }
     while (this.startedCalls.size >= this.maxTrackedCallIds) {
@@ -481,10 +529,18 @@ export class CodexSessionParser {
           ? victim
           : (nonPendingFallback ?? victim);
       const selectedTrack = this.startedCalls.get(selected);
+      const stillPending = this.pendingCalls.has(selected);
       this.startedCalls.delete(selected);
-      // Only flag unsafe eviction when evicting a still-pending or incomplete/invalidated call;
-      // ordinary rollover of a cleanly completed call must not suppress future fresh shell calls.
-      if (this.pendingCalls.has(selected) || !selectedTrack?.completed) {
+      if (!stillPending) {
+        // Tombstone every call that leaves `startedCalls` while not in `pendingCalls` — including
+        // cleanly completed calls — so a late mirror arriving after rollover can never reopen the
+        // call without its original blocked command/path metadata.
+        this.pendingSubagents.delete(selected);
+        this.recordEvictedCallId(selected);
+      }
+      // Only flag unsafe incomplete eviction when evicting a still-pending or incomplete call;
+      // ordinary rollover of a cleanly completed call must not trip `hasEvictedCalls`.
+      if (stillPending || !selectedTrack?.completed) {
         this.hasEvictedCalls = true;
       }
     }
@@ -538,8 +594,12 @@ export class CodexSessionParser {
     command: string | undefined,
     filePath: string | undefined,
     call: { context: EventContext; explicitDir: boolean },
-    isMirroredStart = false,
   ): RawAgentEvent[] {
+    if (this.evictedCallIds.has(callId)) {
+      // Fail closed symmetrically for all start forms (`exec_command_begin`, `function_call`,
+      // `custom_tool_call`, `local_shell_call`) when this call_id was previously evicted.
+      return [];
+    }
     const { context, explicitDir } = call;
     const dir = context.repoPath;
     // A relative file belongs to THIS start's directory: resolve it there (keeping dot segments and
@@ -548,10 +608,9 @@ export class CodexSessionParser {
     const absFile = filePath !== undefined ? (resolveCallDir(filePath, dir) ?? filePath) : undefined;
     const pending = this.pendingCalls.get(callId);
     const prior = pending?.track ?? this.startedCalls.get(callId);
-    if (!prior && isMirroredStart && this.hasEvictedCalls) {
-      // After call eviction, an untracked mirrored `exec_command_begin` may belong to a previously
-      // evicted `function_call` whose blocked path/arguments were dropped. Fail closed so neither
-      // the mirror nor its completion (`exec_command_end` / `function_call_output`) is published.
+    if (!prior && this.hasEvictedCallIdOverflow) {
+      // Once the bounded evicted-ID set itself overflows, any untracked start of any form could
+      // belong to a forgotten evicted call whose blocked command/path was dropped. Fail closed.
       return [];
     }
     const track: CallTrack = prior ?? {
@@ -583,19 +642,24 @@ export class CodexSessionParser {
     // A start arriving after its call already completed is still emitted but opens no new call.
     if (!prior) {
       this.setPendingCall(callId, { name, command, filePath: absFile, summary, context: { ...context }, track });
-    } else if (pending) {
-      this.pendingCalls.delete(callId);
-      this.pendingCalls.set(callId, pending);
-      if (command && !pending.command) {
-        pending.command = command;
-        pending.summary = summary;
+      if (this.pendingCalls.has(callId)) {
+        this.markCallStarted(callId, track);
       }
-      if (absFile !== undefined && track.primaryFile === undefined) {
-        track.primaryFile = absFile;
-        pending.filePath = absFile;
+    } else {
+      if (pending) {
+        this.pendingCalls.delete(callId);
+        this.pendingCalls.set(callId, pending);
+        if (command && !pending.command) {
+          pending.command = command;
+          pending.summary = summary;
+        }
+        if (absFile !== undefined && track.primaryFile === undefined) {
+          track.primaryFile = absFile;
+          pending.filePath = absFile;
+        }
       }
+      this.markCallStarted(callId, track);
     }
-    this.markCallStarted(callId, track);
     // The emitted start carries only its own directory and file (O(1)); the completion carries the
     // call's full observed set, built once from the track.
     const eventContext = cloneContext(context);
@@ -615,10 +679,18 @@ export class CodexSessionParser {
   }
 
   private finishToolCall(id: string, ts: number, callId: string, output: string): RawAgentEvent[] {
+    if (this.evictedCallIds.has(callId)) return [];
     const call = this.pendingCalls.get(callId);
     if (!call) return [];
     this.pendingCalls.delete(callId);
     call.track.completed = true;
+    if (!this.startedCalls.has(callId)) {
+      // If this call was previously evicted from `startedCalls` while still pending (e.g.
+      // `maxTrackedCallIds < maxPendingCalls`), tombstone it upon completion so a late mirror
+      // cannot reopen it after it leaves `pendingCalls`.
+      this.pendingSubagents.delete(callId);
+      this.recordEvictedCallId(callId);
+    }
     const context = cloneContext(call.context);
     const { track } = call;
     // The completion is attributed to the first explicit directory any start named (else the first
@@ -719,7 +791,6 @@ export class CodexSessionParser {
         return this.startToolCall(
           id, ts, callId, "exec_command", command, undefined,
           this.callContext(payload.workdir, payload.cwd),
-          true,
         );
       }
       if (msgType === "exec_command_end" && typeof payload.call_id === "string") {
@@ -761,6 +832,12 @@ export class CodexSessionParser {
         const context = call.context;
 
         if (name === "spawn_agent" || name === "subagent") {
+          if (
+            this.evictedCallIds.has(callId) ||
+            (this.hasEvictedCallIdOverflow && !this.pendingSubagents.has(callId))
+          ) {
+            return [];
+          }
           const title =
             (typeof args?.role === "string" && args.role) ||
             (typeof args?.title === "string" && args.title) ||
@@ -819,6 +896,10 @@ export class CodexSessionParser {
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : "";
         const output = typeof payload.output === "string" ? payload.output : "";
+
+        if (this.evictedCallIds.has(callId)) {
+          return [];
+        }
 
         const sub = this.pendingSubagents.get(callId);
         if (sub) {
