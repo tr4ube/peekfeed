@@ -5,7 +5,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -864,5 +866,152 @@ describe("launcher HTTP server", () => {
     const serialized = JSON.stringify(postSwapEvents);
     expect(serialized).toContain("Legitimate pre-swap message");
     expect(serialized).not.toContain("SYNTHETIC_REPLACEMENT_DIR_LEAK");
+  });
+
+  test("rejects workspace_live share creation when configured workspace alias is repointed after launcher startup and never watches repointed directory", async () => {
+    if (process.platform === "win32") return;
+
+    const realParent = join(root, "ws-live-real-parent");
+    const realRepo = join(realParent, "repo");
+    const evilParent = join(root, "ws-live-evil-parent");
+    const evilRepo = join(evilParent, "repo");
+    const aliasParent = join(root, "ws-live-alias-parent");
+    const aliasRepo = join(aliasParent, "repo");
+
+    mkdirSync(realRepo, { recursive: true });
+    mkdirSync(evilRepo, { recursive: true });
+    writeFileSync(join(realRepo, "safe.ts"), "export const safe = 1;\n", "utf8");
+    writeFileSync(join(evilRepo, "secret.ts"), "export const secret = 1;\n", "utf8");
+    symlinkSync(realParent, aliasParent, "dir");
+
+    // Start launcher pointing at the lexical workspace alias `<root>/ws-live-alias-parent/repo`.
+    const started = await startLauncher({ workspaceDir: aliasRepo });
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    // Sanity check: before repointing, workspace_live succeeds and watches the canonical root.
+    const initialShare = await launch(
+      localUrl,
+      { target: { kind: "workspace_live" }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
+    expect(initialShare.paused).toBe(false);
+    expect(
+      (await post(`${localUrl}/api/host/shares/${initialShare.shareId}/stop`, {}, client.postHeaders)).status,
+    ).toBe(200);
+
+    // Repoint the configured workspace alias parent to a different directory BEFORE share creation.
+    rmSync(aliasParent, { force: true });
+    symlinkSync(evilParent, aliasParent, "dir");
+
+    // Attempting to start workspace_live must fail closed (HTTP 409 workspace_drift) and NEVER
+    // watch or publish metadata into the repointed directory.
+    const rejectedRes = await post(
+      `${localUrl}${api}/start`,
+      {
+        clientRequestId: randomUUID(),
+        target: { kind: "workspace_live" },
+        admissionMode: "auto",
+        shareAll: false,
+      },
+      client.postHeaders,
+    );
+    expect(rejectedRes.status).toBe(409);
+    const rejectedBody = (await rejectedRes.json()) as { code?: string; error?: string };
+    expect(rejectedBody.code).toBe("workspace_drift");
+
+    // Confirm no active share was started and no host metadata was written into evilRepo.
+    const activeAfterReject = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+      active: boolean;
+    };
+    expect(activeAfterReject.active).toBe(false);
+    expect(existsSync(join(evilRepo, ".peekfeed", "host.json"))).toBe(false);
+
+    // Mutate evilRepo and verify still nothing is watching or sharing it.
+    writeFileSync(join(evilRepo, "repointed-edit.ts"), "export const leak = true;\n", "utf8");
+    await Bun.sleep(150);
+    const activeLater = (await (await get(`${localUrl}${api}/active`, client.getHeaders)).json()) as {
+      active: boolean;
+    };
+    expect(activeLater.active).toBe(false);
+  });
+
+  test("releases pinned workspace directory fd on share stop, preview completion, and failed share start", async () => {
+    if (process.platform !== "linux") return;
+
+    const canonicalWs = realpathSync(data.workspaceDir);
+    const countOpenFdsToTarget = (target: string): number => {
+      let count = 0;
+      for (const entry of readdirSync("/proc/self/fd")) {
+        try {
+          if (readlinkSync(`/proc/self/fd/${entry}`) === target) {
+            count += 1;
+          }
+        } catch {
+          // fd closed concurrently
+        }
+      }
+      return count;
+    };
+
+    const started = await startLauncher();
+    const { localUrl } = started;
+    const client = await bootstrapClient(started);
+
+    const baselineFds = countOpenFdsToTarget(canonicalWs);
+
+    // 1. History preview (both success and drift rejection) must not leak the pinned dir fd.
+    const rawSessions = await discoverSessions(data.discoverOptions);
+    const listRes = (await (await get(`${localUrl}${api}/sessions`, client.getHeaders)).json()) as {
+      sessions: Array<{ id: string; pin: string }>;
+    };
+    const claudeId = rawSessions.find((session) => session.sourceLocation === data.claudePath)!.id;
+    const pin = listRes.sessions.find((s) => s.id === claudeId)!.pin;
+
+    const previewRes = await post(
+      `${localUrl}${api}/preview`,
+      { pin, disclosure: "activity_plus_chat" },
+      client.postHeaders,
+    );
+    expect(previewRes.status).toBe(200);
+    expect(countOpenFdsToTarget(canonicalWs)).toBe(baselineFds);
+
+    // 2. Active share holds a pinned dir fd; stopping the share releases it.
+    const share = await launch(
+      localUrl,
+      { target: { kind: "discovered", pin }, admissionMode: "auto", shareAll: false },
+      client.postHeaders,
+    );
+    expect(countOpenFdsToTarget(canonicalWs)).toBeGreaterThan(baselineFds);
+
+    const stopRes = await post(`${localUrl}/api/host/shares/${share.shareId}/stop`, {}, client.postHeaders);
+    expect(stopRes.status).toBe(200);
+    expect(countOpenFdsToTarget(canonicalWs)).toBe(baselineFds);
+
+    // 3. Failed startup (tunnel launch failure) also releases the pinned dir fd.
+    await launcher!.close();
+    launcher = undefined;
+    let tunnelFactoryCalled = false;
+    const failingStarted = await startLauncher({
+      tunnelFactory: async () => {
+        tunnelFactoryCalled = true;
+        throw new Error("synthetic tunnel failure");
+      },
+    });
+    const failingClient = await bootstrapClient(failingStarted);
+    const failRes = await post(
+      `${failingStarted.localUrl}${api}/start`,
+      {
+        clientRequestId: randomUUID(),
+        target: { kind: "demo" },
+        online: true,
+        admissionMode: "auto",
+        shareAll: false,
+      },
+      failingClient.postHeaders,
+    );
+    expect(tunnelFactoryCalled).toBe(true);
+    expect(failRes.status).toBeGreaterThanOrEqual(500);
+    expect(countOpenFdsToTarget(canonicalWs)).toBe(baselineFds);
   });
 });

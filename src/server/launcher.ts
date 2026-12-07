@@ -25,6 +25,7 @@ import {
 import {
   createWorkspaceDriftGuard,
   isWithin,
+  type PosixWorkspaceIdentity,
   type WorkspaceDriftGuard,
 } from "../adapters/drift-guard.ts";
 import { parseGenericEventLine } from "../adapters/generic.ts";
@@ -543,6 +544,11 @@ async function disposeShare(
     Promise.resolve().then(() => share.transport?.close()),
     share.sidecar.close(),
   ]);
+  try {
+    share.driftGuard.close();
+  } catch {
+    // ignore
+  }
 }
 
 function canonicalDir(dirPath: string): string {
@@ -553,10 +559,23 @@ function canonicalDir(dirPath: string): string {
   }
 }
 
+function readWorkspaceIdentity(dirPath: string): PosixWorkspaceIdentity | undefined {
+  try {
+    const st = statSync(dirPath);
+    if (st.isDirectory()) {
+      return { dev: st.dev, ino: st.ino };
+    }
+  } catch {
+    // Directory may not exist at launcher construction time.
+  }
+  return undefined;
+}
+
 export class PeekfeedLauncherServer {
   readonly controlSecret: string;
   private readonly workspaceDir: string;
   private readonly canonicalWorkspaceDir: string;
+  private readonly workspaceIdentity?: PosixWorkspaceIdentity;
   private readonly options: LauncherServerOptions;
   private readonly consentStore: DirectoryConsentStore;
   private readonly pinSecret: Buffer;
@@ -612,6 +631,7 @@ export class PeekfeedLauncherServer {
     this.options = options;
     this.workspaceDir = resolve(options.workspaceDir);
     this.canonicalWorkspaceDir = canonicalDir(this.workspaceDir);
+    this.workspaceIdentity = readWorkspaceIdentity(this.canonicalWorkspaceDir);
     this.consentStore =
       options.consentStore ?? new DirectoryConsentStore({ configDir: options.consentConfigDir });
     this.controlSecret = randomBytes(32).toString("hex");
@@ -1172,84 +1192,100 @@ export class PeekfeedLauncherServer {
       workspaceAliases,
       workspaceIdentity: verifiedInfo
         ? { dev: verifiedInfo.wsDev, ino: verifiedInfo.wsIno }
-        : undefined,
+        : this.workspaceIdentity,
+      requirePinnedAliases: target.kind === "workspace_live",
     });
-    const freshness: StreamFreshness =
-      target.kind === "discovered"
-        ? {
-            mode: "transcript_live",
-            label: "ライブ · トランスクリプト",
-            workspaceLive: false,
-            chatLive: true,
-          }
-        : target.kind === "workspace_live"
+
+    let prepared: RunningShare | undefined;
+    try {
+      if (target.kind === "workspace_live") {
+        if (
+          driftGuard.canonicalWorkspaceRoot !== redactionWorkspace ||
+          !driftGuard.verifyBatch([]).allowed
+        ) {
+          throw new HttpError(409, "workspace_drift", "workspace_drift");
+        }
+      }
+
+      const pinnedWorkspaceRoot =
+        target.kind === "workspace_live" ? driftGuard.canonicalWorkspaceRoot : redactionWorkspace;
+
+      const freshness: StreamFreshness =
+        target.kind === "discovered"
           ? {
-              mode: "workspace_live",
-              label:
-                target.includePaths === false
-                  ? "Workspace ライブ (件数のみ) · 会話は手動同期"
-                  : "Workspace ライブ · 会話は手動同期",
-              workspaceLive: true,
-              chatLive: false,
+              mode: "transcript_live",
+              label: "ライブ · トランスクリプト",
+              workspaceLive: false,
+              chatLive: true,
             }
-          : target.kind === "t3_ingest"
+          : target.kind === "workspace_live"
             ? {
-                mode: "snapshot_push",
-                label: "Push / スナップショット同期",
-                workspaceLive: false,
+                mode: "workspace_live",
+                label:
+                  target.includePaths === false
+                    ? "Workspace ライブ (件数のみ) · 会話は手動同期"
+                    : "Workspace ライブ · 会話は手動同期",
+                workspaceLive: true,
                 chatLive: false,
               }
-            : {
-                mode: "demo",
-                label: "安全デモ",
-                workspaceLive: false,
-                chatLive: false,
-              };
+            : target.kind === "t3_ingest"
+              ? {
+                  mode: "snapshot_push",
+                  label: "Push / スナップショット同期",
+                  workspaceLive: false,
+                  chatLive: false,
+                }
+              : {
+                  mode: "demo",
+                  label: "安全デモ",
+                  workspaceLive: false,
+                  chatLive: false,
+                };
 
-    const envLiteralSet = new Set<string>([
-      ...loadEnvLiteralsFromDirectory(redactionWorkspace),
-      ...loadEnvLiteralsFromDirectory(this.workspaceDir),
-      this.controlSecret,
-      hostToken,
-    ]);
+      const envLiteralSet = new Set<string>([
+        ...loadEnvLiteralsFromDirectory(pinnedWorkspaceRoot),
+        ...(target.kind === "workspace_live" ? [] : loadEnvLiteralsFromDirectory(this.workspaceDir)),
+        this.controlSecret,
+        hostToken,
+      ]);
 
-    const session = new SharedStreamSession({
-      title,
-      publisher: { kind, sessionId: discovered?.sessionId },
-      scope: {
-        kind: target.kind === "workspace_live" ? "project" : "session",
-        cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
-      },
-      disclosure: { level },
-      admissionMode,
-      freshness,
-      ttlMs,
-      envLiterals: Array.from(envLiteralSet),
-      workspaceRoot: redactionWorkspace,
-    });
+      const session = new SharedStreamSession({
+        title,
+        publisher: { kind, sessionId: discovered?.sessionId },
+        scope: {
+          kind: target.kind === "workspace_live" ? "project" : "session",
+          cutoff: shareAll ? { mode: "all" } : { mode: "from_now", sinceTs: now },
+        },
+        disclosure: { level },
+        admissionMode,
+        freshness,
+        ttlMs,
+        envLiterals: Array.from(envLiteralSet),
+        workspaceRoot: pinnedWorkspaceRoot,
+      });
 
-    // Physical L2 guest-only listener: /host, /api/host/*, /api/launcher/* return 404 before auth.
-    const sidecar = new PeekfeedSidecarServer({
-      session,
-      hostToken,
-      listenerMode: "guest_only",
-    });
+      // Physical L2 guest-only listener: /host, /api/host/*, /api/launcher/* return 404 before auth.
+      const sidecar = new PeekfeedSidecarServer({
+        session,
+        hostToken,
+        listenerMode: "guest_only",
+      });
 
-    const prepared: RunningShare = {
-      shareId: session.id,
-      sidecar,
-      hostToken,
-      t3IngestState: new T3IngestState(),
-      agent,
-      sourceLocation: discovered?.sourceLocation,
-      canonicalWorkspaceRoot: redactionWorkspace,
-      workspaceAliases,
-      driftGuard,
-      paused: false,
-      pauseReason: null,
-    };
+      prepared = {
+        shareId: session.id,
+        sidecar,
+        hostToken,
+        t3IngestState: new T3IngestState(),
+        agent,
+        sourceLocation: discovered?.sourceLocation,
+        canonicalWorkspaceRoot: pinnedWorkspaceRoot,
+        workspaceAliases: [...driftGuard.workspaceAliases],
+        driftGuard,
+        paused: false,
+        pauseReason: null,
+      };
+      const share = prepared;
 
-    try {
       if (discovered && verifiedInfo && openFd !== undefined) {
         let initialOffset = verifiedInfo.size;
         try {
@@ -1274,8 +1310,8 @@ export class PeekfeedLauncherServer {
               // Record-level drift guard BEFORE emitting any event from this record (H3).
               const batchCheck = checkRecordBatchContainment(recordEvents, driftGuard);
               if (!batchCheck.allowed) {
-                prepared.paused = true;
-                prepared.pauseReason = "workspace_drift";
+                share.paused = true;
+                share.pauseReason = "workspace_drift";
                 break;
               }
               for (const ev of recordEvents) {
@@ -1292,7 +1328,7 @@ export class PeekfeedLauncherServer {
           closeOpenFd();
         }
 
-        if (!prepared.paused) {
+        if (!share.paused) {
           const liveParser = createRecordParser(discovered.agent);
           const tailer = new JsonlFileTailer(discovered.sourceLocation, {
             startFrom: "end",
@@ -1303,44 +1339,44 @@ export class PeekfeedLauncherServer {
           });
           const stopTailer = tailer.start(
             (line) => {
-              if (prepared.paused) return;
+              if (share.paused) return;
               const recordEvents = liveParser(line);
               if (recordEvents.length === 0) return;
               // Validate ALL events from the complete record BEFORE emitting its first event (H3).
               const batchCheck = checkRecordBatchContainment(recordEvents, driftGuard);
               if (!batchCheck.allowed) {
-                prepared.paused = true;
-                prepared.pauseReason = "workspace_drift";
+                share.paused = true;
+                share.pauseReason = "workspace_drift";
                 tailer.stop();
                 return;
               }
               for (const ev of recordEvents) {
-                if (prepared.paused) break;
+                if (share.paused) break;
                 session.ingest(ev);
               }
             },
             (err) => {
-              if (prepared.paused) return;
-              prepared.paused = true;
-              prepared.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
+              if (share.paused) return;
+              share.paused = true;
+              share.pauseReason = err instanceof SourceLostError ? "source_lost" : "source_lost";
               tailer.stop();
             },
           );
-          prepared.stopAdapter = stopTailer;
+          share.stopAdapter = stopTailer;
         }
       } else if (target.kind === "workspace_live") {
         const sensor = new WorkspaceSensorAdapter({
-          workspaceDir: this.workspaceDir,
+          workspaceDir: pinnedWorkspaceRoot,
           includePaths: target.includePaths,
         });
-        const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(this.workspaceDir, title);
-        prepared.stopAdapter = await sensor.watch(descriptor, (event) => {
-          if (prepared.paused) return;
+        const descriptor = WorkspaceSensorAdapter.descriptorForWorkspace(pinnedWorkspaceRoot, title);
+        share.stopAdapter = await sensor.watch(descriptor, (event) => {
+          if (share.paused) return;
           const check = driftGuard.verifyEvent(event);
           if (!check.allowed) {
-            prepared.paused = true;
-            prepared.pauseReason = "workspace_drift";
-            void Promise.resolve().then(() => prepared.stopAdapter?.());
+            share.paused = true;
+            share.pauseReason = "workspace_drift";
+            void Promise.resolve().then(() => share.stopAdapter?.());
             return;
           }
           session.ingest(event);
@@ -1355,7 +1391,7 @@ export class PeekfeedLauncherServer {
       const { port } = await sidecar.start();
       if (online) {
         if (useCustomTunnelFactory) {
-          prepared.transport = await this.options.tunnelFactory!({
+          share.transport = await this.options.tunnelFactory!({
             localPort: port,
             streamId: session.id,
             expectedLocalPort: port,
@@ -1366,18 +1402,18 @@ export class PeekfeedLauncherServer {
             workspaceDir: TRUSTED_PEEKFEED_ROOT,
             expectedLocalPort: port,
           });
-          prepared.transport = await tunnel.start({
+          share.transport = await tunnel.start({
             localPort: port,
             streamId: session.id,
             expectedLocalPort: port,
           });
         }
 
-        const verified = await this.verifyPublicInfo(prepared.transport.publicUrl, session.id);
+        const verified = await this.verifyPublicInfo(share.transport.publicUrl, session.id);
         if (!verified) {
           throw new HttpError(502, "tunnel_unverified", "tunnel_unverified");
         }
-        sidecar.setPublicBaseUrl(prepared.transport.publicUrl);
+        sidecar.setPublicBaseUrl(share.transport.publicUrl);
       }
 
       // Synchronous atomic commit inside runExclusive (Spec §6 step 3 + H4 + H7).
@@ -1392,10 +1428,13 @@ export class PeekfeedLauncherServer {
         ) {
           throw new HttpError(409, "consent_revoked", "consent_revoked");
         }
+        if (target.kind === "workspace_live" && !driftGuard.verifyBatch([]).allowed) {
+          throw new HttpError(409, "workspace_drift", "workspace_drift");
+        }
 
         // H7: Complete fallible metadata publication BEFORE stopping active share A.
         const ingestUrl = `${this.localUrl}/api/host/ingest`;
-        prepared.removeHostMetadata = publishHostMetadata(
+        share.removeHostMetadata = publishHostMetadata(
           {
             localUrl: this.localUrl,
             hostToken,
@@ -1404,17 +1443,17 @@ export class PeekfeedLauncherServer {
             shareUrl: sidecar.shareUrl,
             startedAt: now,
           },
-          this.workspaceDir,
+          target.kind === "workspace_live" ? pinnedWorkspaceRoot : this.workspaceDir,
         );
-        prepared.hostMetaPath = DEFAULT_HOST_FILE;
+        share.hostMetaPath = DEFAULT_HOST_FILE;
 
         // Now zero fallible steps remain: synchronously terminate A and commit B.
         const previous = this.active;
         if (previous) {
           previous.sidecar.stopAndTerminate("share_replaced");
         }
-        this.active = prepared;
-        const summary = summarizeShare(prepared, this.localUrl);
+        this.active = share;
+        const summary = summarizeShare(share, this.localUrl);
 
         if (previous) {
           void disposeShare(previous, {
@@ -1438,7 +1477,15 @@ export class PeekfeedLauncherServer {
       });
     } catch (error) {
       closeOpenFd();
-      await disposeShare(prepared, { removeHostMeta: false });
+      if (prepared) {
+        await disposeShare(prepared, { removeHostMeta: false });
+      } else {
+        try {
+          driftGuard.close();
+        } catch {
+          // ignore
+        }
+      }
       throw error;
     }
   }
@@ -1505,23 +1552,27 @@ export class PeekfeedLauncherServer {
     });
     const parseLine = createRecordParser(candidate.session.agent);
     let safeEventCount = 0;
-    for (const rawLine of raw.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      const recordEvents = parseLine(trimmed);
-      if (recordEvents.length === 0) continue;
-      const batchCheck = checkRecordBatchContainment(recordEvents, previewDriftGuard);
-      if (!batchCheck.allowed) {
-        throw new HttpError(
-          422,
-          "Transcript contains paths outside the verified workspace; history opt-in rejected",
-          "workspace_drift",
-        );
+    try {
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        const recordEvents = parseLine(trimmed);
+        if (recordEvents.length === 0) continue;
+        const batchCheck = checkRecordBatchContainment(recordEvents, previewDriftGuard);
+        if (!batchCheck.allowed) {
+          throw new HttpError(
+            422,
+            "Transcript contains paths outside the verified workspace; history opt-in rejected",
+            "workspace_drift",
+          );
+        }
+        for (const ev of recordEvents) {
+          tempSession.ingest(ev);
+          safeEventCount += 1;
+        }
       }
-      for (const ev of recordEvents) {
-        tempSession.ingest(ev);
-        safeEventCount += 1;
-      }
+    } finally {
+      previewDriftGuard.close();
     }
 
     const redactedEvents = tempSession.getHostPreviewEvents({ limit: 500 });

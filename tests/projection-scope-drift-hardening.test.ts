@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import {
@@ -27,6 +27,7 @@ import {
   normalizeWin32LookupSegment,
   sliceEventsForScope,
   type ScopeFsOps,
+  type Win32FileIdentity,
   type Win32HandleStepResult,
   type Win32HandleTraversalOps,
   type Win32RootOpenResult,
@@ -9951,7 +9952,7 @@ describe("Astra security & correctness regression hardening", () => {
     expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("[Console]::InputEncoding");
     expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("[Console]::OutputEncoding");
 
-    const utf8NewIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("[System.Text.UTF8Encoding]::new($false)");
+    const utf8NewIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("[System.Text.UTF8Encoding]::new($false, $true)");
     const psOutEncIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("$OutputEncoding = $utf8NoBom");
     const streamReaderIdx = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf(
       "[System.IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8NoBom, $false)",
@@ -12157,57 +12158,61 @@ parentPort.on("message", (m) => {
     // ONCE at creation time and accepts both the lexical alias and canonical spellings, while
     // stateless verifyEventWorkspaceContainment never adopts a symlinked root on the fly:
     const lexicalGuard = createWorkspaceDriftGuard(aliasProject);
-    expect(lexicalGuard.canonicalWorkspaceRoot).toBe(canonicalProject);
-    expect(lexicalGuard.workspaceAliases).toContain(aliasProject);
-    expect(lexicalGuard.verifyEvent(makeFc(join(aliasProject, "a.txt")))).toEqual({
-      allowed: true,
-    });
-    expect(lexicalGuard.verifyEvent(makeFc(join(canonicalProject, "a.txt")))).toEqual({
-      allowed: true,
-    });
-    expect(lexicalGuard.verifyEvent(makeFc("a.txt"))).toEqual({
-      allowed: true,
-    });
-    expect(lexicalGuard.verifyEvent(makeFc("a.txt", aliasProject))).toEqual({
-      allowed: true,
-    });
-    expect(verifyEventWorkspaceContainment(makeFc(join(aliasProject, "a.txt")), aliasProject)).toEqual({
-      allowed: false,
-      reason: "workspace_drift",
-      offendingPath: aliasProject,
-    });
+    try {
+      expect(lexicalGuard.canonicalWorkspaceRoot).toBe(canonicalProject);
+      expect(lexicalGuard.workspaceAliases).toContain(aliasProject);
+      expect(lexicalGuard.verifyEvent(makeFc(join(aliasProject, "a.txt")))).toEqual({
+        allowed: true,
+      });
+      expect(lexicalGuard.verifyEvent(makeFc(join(canonicalProject, "a.txt")))).toEqual({
+        allowed: true,
+      });
+      expect(lexicalGuard.verifyEvent(makeFc("a.txt"))).toEqual({
+        allowed: true,
+      });
+      expect(lexicalGuard.verifyEvent(makeFc("a.txt", aliasProject))).toEqual({
+        allowed: true,
+      });
+      expect(verifyEventWorkspaceContainment(makeFc(join(aliasProject, "a.txt")), aliasProject)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: aliasProject,
+      });
 
-    // C. Descendant symlink escapes, dot-dot escapes, sibling directories under the same
-    // symlinked parent, prefix collisions, and parent bounces MUST STILL be rejected as drift.
-    const rejectedCases: Array<{ filePath: string; repoPath?: string; label: string }> = [
-      { filePath: join(aliasProject, "escape.txt"), label: "descendant file symlink escape" },
-      { filePath: join(aliasProject, "escape-dir", "secret.txt"), label: "descendant dir symlink escape" },
-      { filePath: "escape.txt", repoPath: aliasProject, label: "relative descendant symlink escape" },
-      { filePath: "escape-dir/secret.txt", repoPath: aliasProject, label: "relative dir symlink escape" },
-      { filePath: `${aliasProject}/../other/other.txt`, label: "dot-dot escape from alias root" },
-      { filePath: `${aliasProject}/sub/../../other/other.txt`, label: "nested dot-dot escape from alias" },
-      { filePath: `${aliasProject}/../project/a.txt`, label: "dot-dot bounce out and back from alias" },
-      { filePath: join(aliasParent, "other", "other.txt"), label: "sibling under symlinked parent" },
-      { filePath: join(aliasParent, "project-evil", "evil.txt"), label: "prefix-collision sibling" },
-      { filePath: join(aliasProject, "bounce-link"), label: "parent-symlink bounce via alias" },
-    ];
-    for (const c of rejectedCases) {
-      expect(
-        verifyEventWorkspaceContainment(makeFc(c.filePath, c.repoPath), canonicalProject, aliasOpts),
-        `canonical+aliasOpts reject: ${c.label}`,
-      ).toEqual({
-        allowed: false,
-        reason: "workspace_drift",
-        offendingPath: c.filePath,
-      });
-      expect(
-        lexicalGuard.verifyEvent(makeFc(c.filePath, c.repoPath)),
-        `pinned lexical guard reject: ${c.label}`,
-      ).toEqual({
-        allowed: false,
-        reason: "workspace_drift",
-        offendingPath: c.filePath,
-      });
+      // C. Descendant symlink escapes, dot-dot escapes, sibling directories under the same
+      // symlinked parent, prefix collisions, and parent bounces MUST STILL be rejected as drift.
+      const rejectedCases: Array<{ filePath: string; repoPath?: string; label: string }> = [
+        { filePath: join(aliasProject, "escape.txt"), label: "descendant file symlink escape" },
+        { filePath: join(aliasProject, "escape-dir", "secret.txt"), label: "descendant dir symlink escape" },
+        { filePath: "escape.txt", repoPath: aliasProject, label: "relative descendant symlink escape" },
+        { filePath: "escape-dir/secret.txt", repoPath: aliasProject, label: "relative dir symlink escape" },
+        { filePath: `${aliasProject}/../other/other.txt`, label: "dot-dot escape from alias root" },
+        { filePath: `${aliasProject}/sub/../../other/other.txt`, label: "nested dot-dot escape from alias" },
+        { filePath: `${aliasProject}/../project/a.txt`, label: "dot-dot bounce out and back from alias" },
+        { filePath: join(aliasParent, "other", "other.txt"), label: "sibling under symlinked parent" },
+        { filePath: join(aliasParent, "project-evil", "evil.txt"), label: "prefix-collision sibling" },
+        { filePath: join(aliasProject, "bounce-link"), label: "parent-symlink bounce via alias" },
+      ];
+      for (const c of rejectedCases) {
+        expect(
+          verifyEventWorkspaceContainment(makeFc(c.filePath, c.repoPath), canonicalProject, aliasOpts),
+          `canonical+aliasOpts reject: ${c.label}`,
+        ).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: c.filePath,
+        });
+        expect(
+          lexicalGuard.verifyEvent(makeFc(c.filePath, c.repoPath)),
+          `pinned lexical guard reject: ${c.label}`,
+        ).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: c.filePath,
+        });
+      }
+    } finally {
+      lexicalGuard.close();
     }
 
     // D. Spoofed / unverified alias pointing outside the canonical workspace is ignored and rejected.
@@ -12265,81 +12270,85 @@ parentPort.on("message", (m) => {
       workspaceAliases: [aliasProject],
     });
     const aliasGuard = createWorkspaceDriftGuard(aliasProject);
+    try {
+      // Before swap: both canonical and alias paths pass containment.
+      expect(pinnedGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({ allowed: true });
+      expect(pinnedGuard.verifyEvent(makeFc(join(aliasProject, "safe.txt")))).toEqual({ allowed: true });
+      expect(aliasGuard.verifyEvent(makeFc(join(aliasProject, "safe.txt")))).toEqual({ allowed: true });
+      expect(pinnedGuard.verifyEvent(pathlessMsg)).toEqual({ allowed: true });
 
-    // Before swap: both canonical and alias paths pass containment.
-    expect(pinnedGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({ allowed: true });
-    expect(pinnedGuard.verifyEvent(makeFc(join(aliasProject, "safe.txt")))).toEqual({ allowed: true });
-    expect(aliasGuard.verifyEvent(makeFc(join(aliasProject, "safe.txt")))).toEqual({ allowed: true });
-    expect(pinnedGuard.verifyEvent(pathlessMsg)).toEqual({ allowed: true });
+      // Swap 1: move original workspace away and replace its path with a symlink to another directory.
+      renameSync(realProject, movedProject);
+      symlinkSync(replacementDir, realProject, "dir");
 
-    // Swap 1: move original workspace away and replace its path with a symlink to another directory.
-    renameSync(realProject, movedProject);
-    symlinkSync(replacementDir, realProject, "dir");
+      for (const ev of [
+        makeFc(join(replacementDir, "secret.txt")),
+        makeFc(join(realProject, "secret.txt")),
+        makeFc(join(aliasProject, "secret.txt")),
+        makeFc("secret.txt"),
+        makeFc("secret.txt", realProject),
+        pathlessMsg,
+      ]) {
+        expect(pinnedGuard.verifyEvent(ev)).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: canonicalProject,
+        });
+        expect(aliasGuard.verifyEvent(ev)).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: canonicalProject,
+        });
+        // Stateless check MUST NOT adopt realpathSync(canonicalProject) either.
+        expect(verifyEventWorkspaceContainment(ev, canonicalProject)).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: canonicalProject,
+        });
+      }
 
-    for (const ev of [
-      makeFc(join(replacementDir, "secret.txt")),
-      makeFc(join(realProject, "secret.txt")),
-      makeFc(join(aliasProject, "secret.txt")),
-      makeFc("secret.txt"),
-      makeFc("secret.txt", realProject),
-      pathlessMsg,
-    ]) {
-      expect(pinnedGuard.verifyEvent(ev)).toEqual({
+      // Swap 2: replace the pathname with a brand-new real directory (different inode).
+      rmSync(realProject, { force: true });
+      mkdirSync(realProject, { recursive: true });
+      writeFileSync(join(realProject, "new-dir-secret.txt"), "new inode dir\n", "utf8");
+      expect(pinnedGuard.verifyEvent(makeFc(join(realProject, "new-dir-secret.txt")))).toEqual({
         allowed: false,
         reason: "workspace_drift",
         offendingPath: canonicalProject,
       });
-      expect(aliasGuard.verifyEvent(ev)).toEqual({
+      expect(pinnedGuard.verifyEvent(pathlessMsg)).toEqual({
         allowed: false,
         reason: "workspace_drift",
         offendingPath: canonicalProject,
       });
-      // Stateless check MUST NOT adopt realpathSync(canonicalProject) either.
-      expect(verifyEventWorkspaceContainment(ev, canonicalProject)).toEqual({
+
+      // Swap 3: remove workspace completely (ENOENT) -> pinned guard fails closed.
+      rmSync(realProject, { recursive: true, force: true });
+      expect(pinnedGuard.verifyEvent(makeFc(join(realProject, "safe.txt")))).toEqual({
         allowed: false,
         reason: "workspace_drift",
         offendingPath: canonicalProject,
       });
+
+      // Swap 4: restore original directory (same inode!), then repoint the pinned alias elsewhere.
+      renameSync(movedProject, realProject);
+      expect(pinnedGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({ allowed: true });
+      rmSync(aliasParent, { force: true });
+      symlinkSync(otherParent, aliasParent, "dir");
+      expect(pinnedGuard.verifyEvent(makeFc(join(aliasProject, "foreign.txt")))).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: aliasProject,
+      });
+      expect(aliasGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: aliasProject,
+      });
+    } finally {
+      pinnedGuard.close();
+      aliasGuard.close();
     }
-
-    // Swap 2: replace the pathname with a brand-new real directory (different inode).
-    rmSync(realProject, { force: true });
-    mkdirSync(realProject, { recursive: true });
-    writeFileSync(join(realProject, "new-dir-secret.txt"), "new inode dir\n", "utf8");
-    expect(pinnedGuard.verifyEvent(makeFc(join(realProject, "new-dir-secret.txt")))).toEqual({
-      allowed: false,
-      reason: "workspace_drift",
-      offendingPath: canonicalProject,
-    });
-    expect(pinnedGuard.verifyEvent(pathlessMsg)).toEqual({
-      allowed: false,
-      reason: "workspace_drift",
-      offendingPath: canonicalProject,
-    });
-
-    // Swap 3: remove workspace completely (ENOENT) -> pinned guard fails closed.
-    rmSync(realProject, { recursive: true, force: true });
-    expect(pinnedGuard.verifyEvent(makeFc(join(realProject, "safe.txt")))).toEqual({
-      allowed: false,
-      reason: "workspace_drift",
-      offendingPath: canonicalProject,
-    });
-
-    // Swap 4: restore original directory (same inode!), then repoint the pinned alias elsewhere.
-    renameSync(movedProject, realProject);
-    expect(pinnedGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({ allowed: true });
-    rmSync(aliasParent, { force: true });
-    symlinkSync(otherParent, aliasParent, "dir");
-    expect(pinnedGuard.verifyEvent(makeFc(join(aliasProject, "foreign.txt")))).toEqual({
-      allowed: false,
-      reason: "workspace_drift",
-      offendingPath: aliasProject,
-    });
-    expect(aliasGuard.verifyEvent(makeFc(join(canonicalProject, "safe.txt")))).toEqual({
-      allowed: false,
-      reason: "workspace_drift",
-      offendingPath: aliasProject,
-    });
   });
 
   test("74. Win32 unpaired UTF-16 surrogates fail closed consistently in shared validators, native backend, and PowerShell sync-worker backend", () => {
@@ -12681,6 +12690,787 @@ parentPort.on("message", (m) => {
         expect(blocklist.checkEvent(okEv), `${label} valid blocklist`).toEqual({ blocked: false });
         expect(evaluateScope(okEv, winScope, winOpts), `${label} valid scope`).toEqual({ allowed: true });
       }
+    } finally {
+      psOps!.shutdown();
+    }
+  });
+
+  test("75. createWorkspaceDriftGuard with requirePinnedAliases fails closed on repointed aliases and leaks zero fds", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const root = createFixtureDir();
+    const realParent = join(root, "real-parent");
+    const otherParent = join(root, "other-parent");
+    const realProject = join(realParent, "project");
+    const otherProject = join(otherParent, "project");
+    const aliasParent = join(root, "alias-parent");
+    const aliasProject = join(aliasParent, "project");
+    mkdirSync(realProject, { recursive: true });
+    mkdirSync(otherProject, { recursive: true });
+    symlinkSync(otherParent, aliasParent, "dir");
+
+    const canonicalProject = realpathSync(realProject);
+    const openedFds = new Set<number>();
+    const trackedFsOps: Partial<ScopeFsOps> = {
+      openDirFdSync: (p) => {
+        const fd = openSync(
+          p,
+          constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0),
+        );
+        openedFds.add(fd);
+        return fd;
+      },
+      fstatSync: (fd) => fstatSync(fd),
+      closeSync: (fd) => {
+        openedFds.delete(fd);
+        closeSync(fd);
+      },
+    };
+
+    const guard = createWorkspaceDriftGuard(canonicalProject, {
+      workspaceAliases: [aliasProject],
+      requirePinnedAliases: true,
+      fsOps: trackedFsOps,
+    });
+    // Failing closed on mismatched required alias must NOT leak the opened directory fd.
+    expect(openedFds.size).toBe(0);
+    expect(guard.verifyBatch([])).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: aliasProject,
+    });
+    expect(
+      guard.verifyEvent({
+        id: "rel-ev",
+        ts: 1,
+        kind: "file_change",
+        filePath: "safe.txt",
+        changeType: "modify",
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: aliasProject,
+    });
+    guard.close();
+  });
+
+  test("76. Win32 drift guard pins directory handle and identity, rejecting same-path replacements on both pathful and pathless messages", () => {
+    const openHandles = new Set<number>();
+    let nextHandle = 1;
+    let repoIdentity: Win32FileIdentity = {
+      volumeSerialNumber: 0x1a2b3c4d,
+      fileIndexHigh: 0x00000001,
+      fileIndexLow: 0x00000100,
+    };
+    const rootIdentity: Win32FileIdentity = {
+      volumeSerialNumber: 0x1a2b3c4d,
+      fileIndexHigh: 0x00000000,
+      fileIndexLow: 0x00000005,
+    };
+    const workIdentity: Win32FileIdentity = {
+      volumeSerialNumber: 0x1a2b3c4d,
+      fileIndexHigh: 0x00000000,
+      fileIndexLow: 0x00000050,
+    };
+    const handleMeta = new Map<number, { path: string; fileIdentity: Win32FileIdentity }>();
+
+    const makeWin32Ops = (opts?: { omitRepoIdentity?: boolean }): Win32HandleTraversalOps => ({
+      openRootDir(driveRoot) {
+        if (driveRoot.toUpperCase() !== "C:\\") return { kind: "missing" };
+        const h = nextHandle++;
+        openHandles.add(h);
+        handleMeta.set(h, { path: "C:\\", fileIdentity: rootIdentity });
+        return { kind: "dir", handle: h, canonicalPath: "C:\\", fileIdentity: rootIdentity };
+      },
+      stepComponent(dirHandle, segment) {
+        const meta = handleMeta.get(dirHandle as number);
+        if (!meta || !openHandles.has(dirHandle as number)) {
+          return { kind: "error", code: "INVALID_HANDLE" };
+        }
+        const segLower = segment.toLowerCase();
+        if (meta.path === "C:\\" && segLower === "work") {
+          const h = nextHandle++;
+          openHandles.add(h);
+          handleMeta.set(h, { path: "C:\\work", fileIdentity: workIdentity });
+          return { kind: "dir", handle: h, canonicalName: "work", fileIdentity: workIdentity };
+        }
+        if (meta.path === "C:\\work" && segLower === "repo") {
+          const h = nextHandle++;
+          openHandles.add(h);
+          const id = { ...repoIdentity };
+          handleMeta.set(h, { path: "C:\\work\\repo", fileIdentity: id });
+          return opts?.omitRepoIdentity
+            ? { kind: "dir", handle: h, canonicalName: "repo" }
+            : { kind: "dir", handle: h, canonicalName: "repo", fileIdentity: id };
+        }
+        if (meta.path === "C:\\work\\repo" && segLower === "src") {
+          const h = nextHandle++;
+          openHandles.add(h);
+          const srcId: Win32FileIdentity = {
+            volumeSerialNumber: repoIdentity.volumeSerialNumber,
+            fileIndexHigh: 0,
+            fileIndexLow: 0x200,
+          };
+          handleMeta.set(h, { path: "C:\\work\\repo\\src", fileIdentity: srcId });
+          return { kind: "dir", handle: h, canonicalName: "src", fileIdentity: srcId };
+        }
+        if (meta.path === "C:\\work\\repo\\src" && segLower === "main.ts") {
+          return { kind: "file", canonicalName: "main.ts" };
+        }
+        return { kind: "missing" };
+      },
+      closeHandle(handle) {
+        openHandles.delete(handle as number);
+        handleMeta.delete(handle as number);
+      },
+    });
+
+    const pathfulAbs: RawAgentEvent = {
+      id: "w-abs",
+      ts: 1,
+      kind: "file_change",
+      filePath: "C:\\work\\repo\\src\\main.ts",
+      changeType: "modify",
+    };
+    const pathfulRel: RawAgentEvent = {
+      id: "w-rel",
+      ts: 2,
+      kind: "file_change",
+      filePath: "src\\main.ts",
+      changeType: "modify",
+    };
+    const pathlessMsg: RawAgentEvent = {
+      id: "w-msg",
+      ts: 3,
+      kind: "message",
+      role: "assistant",
+      text: "synthetic win32 pathless message",
+    };
+
+    // 1. Missing fileIdentity fails closed and leaks zero handles.
+    const noIdGuard = createWorkspaceDriftGuard("C:\\work\\repo", {
+      platform: "win32",
+      fsOps: { win32HandleOps: makeWin32Ops({ omitRepoIdentity: true }) },
+    });
+    expect(openHandles.size).toBe(0);
+    expect(noIdGuard.verifyEvent(pathlessMsg)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "C:\\work\\repo",
+    });
+    noIdGuard.close();
+
+    // 2. Mismatched caller-supplied workspaceIdentity fails closed and leaks zero handles.
+    const ops = makeWin32Ops();
+    const badLauncherIdGuard = createWorkspaceDriftGuard("C:\\work\\repo", {
+      platform: "win32",
+      fsOps: { win32HandleOps: ops },
+      workspaceIdentity: { dev: 0x1a2b3c4d, ino: 0xdeadbeefn },
+    });
+    expect(openHandles.size).toBe(0);
+    expect(badLauncherIdGuard.verifyEvent(pathfulAbs)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "C:\\work\\repo",
+    });
+    badLauncherIdGuard.close();
+
+    // 3. Matching workspaceIdentity pins the directory handle (1 open handle) and admits events.
+    const expectedIno =
+      (BigInt(repoIdentity.fileIndexHigh) << 32n) | BigInt(repoIdentity.fileIndexLow);
+    const guard = createWorkspaceDriftGuard("C:\\work\\repo", {
+      platform: "win32",
+      fsOps: { win32HandleOps: ops },
+      workspaceIdentity: { dev: repoIdentity.volumeSerialNumber, ino: expectedIno },
+    });
+    try {
+      expect(guard.canonicalWorkspaceRoot).toBe("C:\\work\\repo");
+      expect(openHandles.size).toBe(1);
+      expect(guard.verifyEvent(pathfulAbs)).toEqual({ allowed: true });
+      expect(guard.verifyEvent(pathfulRel)).toEqual({ allowed: true });
+      expect(guard.verifyEvent(pathlessMsg)).toEqual({ allowed: true });
+      expect(guard.verifyBatch([pathlessMsg, pathfulAbs])).toEqual({ allowed: true });
+      expect(guard.verifyBatch([])).toEqual({ allowed: true });
+      // Transient verification walks must not leak handles; only the pinned workspace handle remains.
+      expect(openHandles.size).toBe(1);
+
+      // 4. Same-path replacement directory (different fileIndexLow at identical `C:\work\repo` path):
+      // BOTH pathful AND pathless messages (and batches) MUST fail closed with workspace_drift!
+      repoIdentity = {
+        volumeSerialNumber: 0x1a2b3c4d,
+        fileIndexHigh: 0x00000001,
+        fileIndexLow: 0x00000999,
+      };
+      for (const ev of [pathfulAbs, pathfulRel, pathlessMsg]) {
+        expect(guard.verifyEvent(ev)).toEqual({
+          allowed: false,
+          reason: "workspace_drift",
+          offendingPath: "C:\\work\\repo",
+        });
+      }
+      expect(guard.verifyBatch([pathlessMsg])).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "C:\\work\\repo",
+      });
+      expect(guard.verifyBatch([])).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "C:\\work\\repo",
+      });
+
+      // Volume serial change at same path also fails closed.
+      repoIdentity = {
+        volumeSerialNumber: 0x99887766,
+        fileIndexHigh: 0x00000001,
+        fileIndexLow: 0x00000100,
+      };
+      expect(guard.verifyEvent(pathlessMsg)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "C:\\work\\repo",
+      });
+    } finally {
+      guard.close();
+    }
+    // close() releases the pinned handle and makes future calls fail closed.
+    expect(openHandles.size).toBe(0);
+    expect(guard.verifyEvent(pathlessMsg)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: "C:\\work\\repo",
+    });
+
+    // 5. Native ABI backend (`createWin32HandleOpsFromNativeBackend`) extracts BY_HANDLE_FILE_INFORMATION
+    // volumeSerialNumber / fileIndexHigh / fileIndexLow into fileIdentity for drift guard pinning.
+    type NativeEntry = {
+      attrs: number;
+      finalPath: string;
+      vol: number;
+      idxHi: number;
+      idxLo: number;
+    };
+    const nativeEntries = new Map<string, NativeEntry>([
+      [
+        "\\device\\harddiskvolume2\\",
+        { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\C:\\", vol: 0x2222, idxHi: 0, idxLo: 5 },
+      ],
+      [
+        "c:\\repo",
+        { attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY, finalPath: "\\\\?\\C:\\repo", vol: 0x2222, idxHi: 1, idxLo: 42 },
+      ],
+    ]);
+    const nativeOpen = new Map<bigint, { key: string; entry: NativeEntry }>();
+    let nativeNextH = 0x200n;
+    let nativeNextAddr = 0x200000n;
+    const nativeBufToAddr = new WeakMap<Uint8Array, bigint>();
+    const nativeBackend: Win32NativeBackend = {
+      pointerSize: 8,
+      addressOf(buf) {
+        let a = nativeBufToAddr.get(buf);
+        if (a === undefined) {
+          a = nativeNextAddr;
+          nativeNextAddr += 0x1000n;
+          nativeBufToAddr.set(buf, a);
+        }
+        return a;
+      },
+      queryDosDeviceW(devBuf, targetBuf, cch) {
+        const dev = decodeUtf16Le(devBuf, 0, devBuf.byteLength - 2);
+        if (dev !== "C:") return 0;
+        const encoded = encodeUtf16LeWithNull("\\Device\\HarddiskVolume2");
+        if (encoded.byteLength / 2 > cch) return 0;
+        targetBuf.set(encoded, 0);
+        return encoded.byteLength / 2;
+      },
+      getDriveTypeW() {
+        return WIN32_CONSTANTS.DRIVE_FIXED;
+      },
+      ntOpenFile(outHandleBuf, _access, oaBuf, _iosb, _share, _options, refs) {
+        const oaView = new DataView(oaBuf.buffer, oaBuf.byteOffset, oaBuf.byteLength);
+        const rootH = oaView.getBigUint64(8, true);
+        const usView = new DataView(refs.unicodeStringBuf.buffer, refs.unicodeStringBuf.byteOffset, refs.unicodeStringBuf.byteLength);
+        const nameLen = usView.getUint16(0, true);
+        const name = decodeUtf16Le(refs.nameUtf16Buf, 0, nameLen);
+        let key: string;
+        if (rootH === 0n) {
+          key = name.toLowerCase();
+        } else {
+          const parent = nativeOpen.get(rootH);
+          if (!parent) return WIN32_CONSTANTS.STATUS_OBJECT_PATH_INVALID;
+          const base = parent.key === "\\device\\harddiskvolume2\\" ? "c:" : parent.key;
+          key = `${base}\\${name.toLowerCase()}`;
+        }
+        const entry = nativeEntries.get(key);
+        if (!entry) return WIN32_CONSTANTS.STATUS_OBJECT_NAME_NOT_FOUND;
+        const h = nativeNextH;
+        nativeNextH += 4n;
+        nativeOpen.set(h, { key, entry: { ...entry } });
+        new DataView(outHandleBuf.buffer, outHandleBuf.byteOffset, outHandleBuf.byteLength).setBigUint64(0, h, true);
+        return WIN32_CONSTANTS.STATUS_SUCCESS;
+      },
+      getFileInformationByHandle(handle, buf) {
+        const rec = nativeOpen.get(handle);
+        if (!rec) return 0;
+        const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        view.setUint32(0, rec.entry.attrs, true);
+        view.setUint32(28, rec.entry.vol, true);
+        view.setUint32(44, rec.entry.idxHi, true);
+        view.setUint32(48, rec.entry.idxLo, true);
+        return 1;
+      },
+      deviceIoControlGetReparsePoint() {
+        return 0;
+      },
+      getFinalPathNameByHandleW(handle, outBuf, cch) {
+        const rec = nativeOpen.get(handle);
+        if (!rec) return 0;
+        if (rec.entry.finalPath.length >= cch) return rec.entry.finalPath.length + 1;
+        outBuf.set(encodeUtf16LeWithNull(rec.entry.finalPath), 0);
+        return rec.entry.finalPath.length;
+      },
+      closeHandle(handle) {
+        nativeOpen.delete(handle);
+      },
+    };
+    const nativeOps = createWin32HandleOpsFromNativeBackend(nativeBackend);
+    const nativeGuard = createWorkspaceDriftGuard("C:\\repo", {
+      platform: "win32",
+      fsOps: { win32HandleOps: nativeOps },
+    });
+    try {
+      expect(nativeOpen.size).toBe(1);
+      expect(nativeGuard.verifyEvent(pathlessMsg)).toEqual({ allowed: true });
+      // Replace C:\repo in place with a different fileIndexLow.
+      nativeEntries.set("c:\\repo", {
+        attrs: WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY,
+        finalPath: "\\\\?\\C:\\repo",
+        vol: 0x2222,
+        idxHi: 1,
+        idxLo: 99,
+      });
+      expect(nativeGuard.verifyEvent(pathlessMsg)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "C:\\repo",
+      });
+    } finally {
+      nativeGuard.close();
+    }
+    expect(nativeOpen.size).toBe(0);
+  });
+
+  test("77. POSIX drift guard holds an open directory fd, defeats simulated inode reuse via nlink===0, and releases fd on close()", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+
+    // Part A: Real OS directory fd held open across delete+recreate and closed cleanly by close().
+    const root = createFixtureDir();
+    const projectDir = join(root, "pinned-project");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, "a.txt"), "hello\n", "utf8");
+    const canonicalProject = realpathSync(projectDir);
+
+    const openedFds: number[] = [];
+    const closedFds: number[] = [];
+    const realTrackedFsOps: Partial<ScopeFsOps> = {
+      openDirFdSync: (p) => {
+        const fd = openSync(
+          p,
+          constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0),
+        );
+        openedFds.push(fd);
+        return fd;
+      },
+      fstatSync: (fd) => fstatSync(fd),
+      closeSync: (fd) => {
+        closedFds.push(fd);
+        closeSync(fd);
+      },
+    };
+
+    const pathlessMsg: RawAgentEvent = {
+      id: "posix-fd-msg",
+      ts: 1,
+      kind: "message",
+      role: "assistant",
+      text: "synthetic posix message",
+    };
+    const pathfulEv: RawAgentEvent = {
+      id: "posix-fd-fc",
+      ts: 2,
+      kind: "file_change",
+      filePath: join(canonicalProject, "a.txt"),
+      changeType: "modify",
+    };
+
+    const realGuard = createWorkspaceDriftGuard(canonicalProject, { fsOps: realTrackedFsOps });
+    expect(openedFds.length).toBe(1);
+    const heldFd = openedFds[0]!;
+    expect(closedFds.length).toBe(0);
+    expect(fstatSync(heldFd).isDirectory()).toBe(true);
+    expect(realGuard.verifyEvent(pathfulEv)).toEqual({ allowed: true });
+    expect(realGuard.verifyEvent(pathlessMsg)).toEqual({ allowed: true });
+
+    // Remove the original directory while the guard holds heldFd open, then recreate a brand-new
+    // directory at the exact same pathname. Because heldFd stays open, the OS cannot reuse the
+    // unlinked inode and heldFd's nlink drops to 0.
+    rmSync(projectDir, { recursive: true, force: true });
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, "a.txt"), "replaced\n", "utf8");
+    expect(fstatSync(heldFd).nlink).toBe(0);
+    expect(realGuard.verifyEvent(pathfulEv)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: canonicalProject,
+    });
+    expect(realGuard.verifyEvent(pathlessMsg)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: canonicalProject,
+    });
+
+    // close() releases the held fd (and is idempotent); fstatSync(heldFd) now throws EBADF.
+    realGuard.close();
+    realGuard.close();
+    expect(closedFds).toEqual([heldFd]);
+    expect(() => fstatSync(heldFd)).toThrow();
+    expect(realGuard.verifyEvent(pathlessMsg)).toEqual({
+      allowed: false,
+      reason: "workspace_drift",
+      offendingPath: canonicalProject,
+    });
+
+    // Part B: Simulated inode reuse — lstatSync returns the EXACT SAME (dev, ino) at the same
+    // canonical path after replacement, while fstatSync(pinnedDirFd) reports nlink === 0.
+    // The guard MUST detect the unlinked original directory and fail closed!
+    let simulatedUnlinked = false;
+    let simFdClosed = false;
+    const SIM_FD = 9876;
+    const SIM_ROOT = "/sim/workspace";
+    const simFsOps: ScopeFsOps = {
+      realpathSync: (p) => {
+        if (p === "/" || p === "/sim" || p === SIM_ROOT || p === `${SIM_ROOT}/a.txt`) return p;
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      lstatSync: (p) => {
+        if (p === SIM_ROOT || p === "/sim" || p === "/") {
+          // Even after replacement, lstatSync returns the exact same (dev, ino) to simulate OS inode reuse!
+          return {
+            isSymbolicLink: () => false,
+            isDirectory: () => true,
+            dev: 42,
+            ino: 1337,
+            nlink: 2,
+          };
+        }
+        if (p === `${SIM_ROOT}/a.txt`) {
+          return {
+            isSymbolicLink: () => false,
+            isDirectory: () => false,
+            dev: 42,
+            ino: 1338,
+            nlink: 1,
+          };
+        }
+        return undefined;
+      },
+      readlinkSync: () => {
+        throw new Error("no symlinks");
+      },
+      openDirFdSync: (p) => {
+        if (p !== SIM_ROOT) throw new Error("unexpected open");
+        return SIM_FD;
+      },
+      fstatSync: (fd) => {
+        if (fd !== SIM_FD || simFdClosed) {
+          throw Object.assign(new Error("EBADF"), { code: "EBADF" });
+        }
+        return {
+          isSymbolicLink: () => false,
+          isDirectory: () => true,
+          dev: 42,
+          ino: 1337,
+          nlink: simulatedUnlinked ? 0 : 2,
+        };
+      },
+      closeSync: (fd) => {
+        if (fd === SIM_FD) simFdClosed = true;
+      },
+    };
+
+    const simGuard = createWorkspaceDriftGuard(SIM_ROOT, { platform: "linux", fsOps: simFsOps });
+    try {
+      expect(
+        simGuard.verifyEvent({
+          id: "sim-fc",
+          ts: 1,
+          kind: "file_change",
+          filePath: `${SIM_ROOT}/a.txt`,
+          changeType: "modify",
+        }),
+      ).toEqual({ allowed: true });
+      expect(simGuard.verifyEvent(pathlessMsg)).toEqual({ allowed: true });
+
+      // Original directory is unlinked and replaced by a new directory that reuses (dev=42, ino=1337).
+      simulatedUnlinked = true;
+      expect(
+        simGuard.verifyEvent({
+          id: "sim-fc-after",
+          ts: 2,
+          kind: "file_change",
+          filePath: `${SIM_ROOT}/a.txt`,
+          changeType: "modify",
+        }),
+      ).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: SIM_ROOT,
+      });
+      expect(simGuard.verifyEvent(pathlessMsg)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: SIM_ROOT,
+      });
+      expect(simGuard.verifyBatch([])).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: SIM_ROOT,
+      });
+    } finally {
+      simGuard.close();
+    }
+    expect(simFdClosed).toBe(true);
+  });
+
+  test("78. PowerShell bridge rejects OS-returned malformed UTF-16 on return path and enforces strict throwOnInvalidBytes UTF-8", () => {
+    // Part A: Static verification of WIN32_POWERSHELL_BRIDGE_SCRIPT return-path hardening.
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("[System.Text.UTF8Encoding]::new($false, $true)");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).not.toContain("[System.Text.UTF8Encoding]::new($false)");
+
+    const queryFpStart = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("private static string QueryFinalPath(");
+    const queryFpEnd = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("private static uint OpenRelative(", queryFpStart);
+    expect(queryFpStart).toBeGreaterThan(-1);
+    expect(queryFpEnd).toBeGreaterThan(queryFpStart);
+    const queryFpBody = WIN32_POWERSHELL_BRIDGE_SCRIPT.slice(queryFpStart, queryFpEnd);
+    expect(queryFpBody).toContain("HasUnpairedSurrogate(");
+    expect(queryFpBody).toContain("IndexOf('\\0')");
+
+    const queryDosStart = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("private static int QueryFirstDosDeviceTarget(");
+    const queryDosEnd = WIN32_POWERSHELL_BRIDGE_SCRIPT.indexOf("private static int ValidateLocalDrive(", queryDosStart);
+    expect(queryDosStart).toBeGreaterThan(-1);
+    expect(queryDosEnd).toBeGreaterThan(queryDosStart);
+    const queryDosBody = WIN32_POWERSHELL_BRIDGE_SCRIPT.slice(queryDosStart, queryDosEnd);
+    expect(queryDosBody).toContain("HasUnpairedSurrogate(target)");
+
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain("BRIDGE_ENCODING_ERROR");
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain('{"volumeSerialNumber",');
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain('{"fileIndexHigh",');
+    expect(WIN32_POWERSHELL_BRIDGE_SCRIPT).toContain('{"fileIndexLow",');
+
+    // Part B: End-to-end sync-worker PowerShell backend exercising OS-returned malformed UTF-16
+    // on stepComponent (finalPath, parentFinalPath, reparseBase64), openRootDir (finalPath), and
+    // raw invalid UTF-8 bytes on stdout.
+    const dir = createFixtureDir();
+    const closedLogPath = join(dir, "closed-handles.jsonl");
+    const bridgeChildPath = join(dir, "ps-return-malformed-child.cjs");
+
+    const badReparseSubUtf16 = encodeUtf16LeWithNull("\\??\\C:\\work\\repo\\bad\uD800.txt");
+    const badReparseSubBytes = badReparseSubUtf16.subarray(0, badReparseSubUtf16.byteLength - 2);
+    const badReparseBuf = new Uint8Array(20 + badReparseSubBytes.byteLength);
+    const badReparseView = new DataView(badReparseBuf.buffer);
+    badReparseView.setUint32(0, WIN32_CONSTANTS.IO_REPARSE_TAG_SYMLINK, true);
+    badReparseView.setUint16(4, 12 + badReparseSubBytes.byteLength, true);
+    badReparseView.setUint16(8, 0, true);
+    badReparseView.setUint16(10, badReparseSubBytes.byteLength, true);
+    badReparseView.setUint32(16, 0, true);
+    badReparseBuf.set(badReparseSubBytes, 20);
+    const badReparseBase64 = Buffer.from(badReparseBuf).toString("base64");
+
+    writeFileSync(
+      bridgeChildPath,
+      [
+        'const fs = require("node:fs");',
+        'const readline = require("node:readline");',
+        `const closedLog = ${JSON.stringify(closedLogPath)};`,
+        `const badReparseB64 = ${JSON.stringify(badReparseBase64)};`,
+        'process.stdout.write(JSON.stringify({ ready: true }) + "\\n", "utf8");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  if (req.op === "openRoot") {',
+        '    if (req.ntPath === "\\\\??\\\\D:\\\\") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 99, finalPath: "\\\\\\\\?\\\\D:\\\\bad\\uD800" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 1, finalPath: "\\\\\\\\?\\\\C:\\\\", volumeSerialNumber: 1001, fileIndexHigh: 0, fileIndexLow: 5 }) + "\\n", "utf8");',
+        '    return;',
+        '  }',
+        '  if (req.op === "step") {',
+        '    if (req.handle === 1 && req.segment === "work") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 2, finalPath: "\\\\\\\\?\\\\C:\\\\work", volumeSerialNumber: 1001, fileIndexHigh: 0, fileIndexLow: 50 }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (req.handle === 2 && req.segment === "repo") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "dir", handle: 3, finalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo", volumeSerialNumber: 1001, fileIndexHigh: 0, fileIndexLow: 100 }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (req.handle === 3 && req.segment === "corrupt-final-escaped") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo\\\\bad\\uD800.txt" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (req.handle === 3 && req.segment === "corrupt-final-rejected-in-cs") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: false, code: "GET_FINAL_PATH_FAILED" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (req.handle === 3 && req.segment === "corrupt-parent-missing") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034, parentFinalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo\\uDC00" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (req.handle === 3 && req.segment === "corrupt-reparse-target") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "reparse", reparseBase64: badReparseB64, parentFinalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    if (req.handle === 3 && req.segment === "corrupt-raw-utf8") {',
+        '      const prefix = JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo\\\\X" }).split("X");',
+        '      process.stdout.write(Buffer.concat([Buffer.from(prefix[0], "utf8"), Buffer.from([0xff, 0xfe]), Buffer.from(prefix[1] + "\\n", "utf8")]));',
+        '      return;',
+        '    }',
+        '    if (req.handle === 3 && req.segment === "safe.txt") {',
+        '      process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: "file", finalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo\\\\safe.txt" }) + "\\n", "utf8");',
+        '      return;',
+        '    }',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: false, status: 0xC0000034, parentFinalPath: "\\\\\\\\?\\\\C:\\\\work\\\\repo" }) + "\\n", "utf8");',
+        '    return;',
+        '  }',
+        '  if (req.op === "close") {',
+        '    fs.appendFileSync(closedLog, JSON.stringify({ handle: req.handle }) + "\\n");',
+        '    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n", "utf8");',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const psOps = createSyncWorkerWin32HandleOps({
+      executablePath: process.execPath,
+      args: [bridgeChildPath],
+      cwd: dir,
+      initTimeoutMs: 5_000,
+      callTimeoutMs: 2_000,
+    });
+    expect(psOps).toBeDefined();
+    try {
+      // 1. Malformed UTF-16 finalPath from openRootDir fails closed and closes handle 99.
+      expect(psOps!.openRootDir("D:\\")).toEqual({ kind: "error", code: "NON_LOCAL_ROOT" });
+      const closedIds = readFileSync(closedLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => (JSON.parse(l) as { handle: number }).handle);
+      expect(closedIds).toContain(99);
+
+      // 2. Direct stepComponent checks on PowerShell backend return paths.
+      const rootRes = psOps!.openRootDir("C:\\");
+      if (rootRes.kind !== "dir") throw new Error("expected C:\\ dir");
+      expect(rootRes.fileIdentity).toEqual({ volumeSerialNumber: 1001, fileIndexHigh: 0, fileIndexLow: 5 });
+      const workRes = psOps!.stepComponent(rootRes.handle, "work");
+      if (workRes.kind !== "dir") throw new Error("expected work dir");
+      const repoRes = psOps!.stepComponent(workRes.handle, "repo");
+      if (repoRes.kind !== "dir") throw new Error("expected repo dir");
+      expect(repoRes.fileIdentity).toEqual({ volumeSerialNumber: 1001, fileIndexHigh: 0, fileIndexLow: 100 });
+
+      expect(psOps!.stepComponent(repoRes.handle, "corrupt-final-escaped")).toEqual({
+        kind: "error",
+        code: "INVALID_CANONICAL_NAME",
+      });
+      expect(psOps!.stepComponent(repoRes.handle, "corrupt-final-rejected-in-cs")).toEqual({
+        kind: "error",
+        code: "GET_FINAL_PATH_FAILED",
+      });
+      expect(psOps!.stepComponent(repoRes.handle, "corrupt-parent-missing")).toEqual({
+        kind: "error",
+        code: "ANCESTRY_CHANGED",
+      });
+      expect(psOps!.stepComponent(repoRes.handle, "corrupt-reparse-target")).toEqual({
+        kind: "error",
+        code: "MALFORMED_REPARSE_TARGET",
+      });
+
+      psOps!.closeHandle(repoRes.handle);
+      psOps!.closeHandle(workRes.handle);
+      psOps!.closeHandle(rootRes.handle);
+
+      // 3. End-to-end Win32 drift guard + scope + blocklist on PowerShell backend reject OS-returned
+      // malformed UTF-16 final paths fail-closed while admitting valid files.
+      const winWorkspace = "C:\\work\\repo";
+      const winOpts = { platform: "win32" as const, fsOps: { win32HandleOps: psOps! } };
+      const winScope: StreamScope = {
+        kind: "project",
+        filter: { repoPath: winWorkspace },
+        cutoff: { mode: "all" },
+      };
+      const blocklist = new PathSourceBlocklist({
+        workspaceRoot: winWorkspace,
+        platform: "win32",
+        fsOps: { win32HandleOps: psOps! },
+      });
+      const psGuard = createWorkspaceDriftGuard(winWorkspace, winOpts);
+      try {
+        const makeEv = (filePath: string): RawAgentEvent => ({
+          id: "ps-ret-ev",
+          ts: 1,
+          kind: "file_change",
+          filePath,
+          changeType: "modify",
+        });
+
+        expect(psGuard.verifyEvent(makeEv("C:\\work\\repo\\safe.txt"))).toEqual({ allowed: true });
+
+        for (const corruptSeg of [
+          "corrupt-final-escaped",
+          "corrupt-final-rejected-in-cs",
+          "corrupt-parent-missing",
+          "corrupt-reparse-target",
+        ]) {
+          const p = `C:\\work\\repo\\${corruptSeg}`;
+          const ev = makeEv(p);
+          expect(psGuard.verifyEvent(ev), `guard reject ${corruptSeg}`).toEqual({
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: p,
+          });
+          expect(verifyEventWorkspaceContainment(ev, winWorkspace, winOpts), `stateless reject ${corruptSeg}`).toEqual({
+            allowed: false,
+            reason: "workspace_drift",
+            offendingPath: p,
+          });
+          expect(evaluateScope(ev, winScope, winOpts).allowed, `scope reject ${corruptSeg}`).toBe(false);
+          expect(blocklist.checkEvent(ev), `blocklist reject ${corruptSeg}`).toEqual({
+            blocked: true,
+            reason: "blocked_path",
+          });
+        }
+      } finally {
+        psGuard.close();
+      }
+
+      // 4. Raw invalid UTF-8 bytes from bridge stdout trigger fatal TextDecoder rejection
+      // (`BRIDGE_PROTOCOL_ERROR`) rather than U+FFFD replacement.
+      const r2 = psOps!.openRootDir("C:\\");
+      if (r2.kind !== "dir") throw new Error("expected C:\\ dir");
+      const w2 = psOps!.stepComponent(r2.handle, "work");
+      if (w2.kind !== "dir") throw new Error("expected work dir");
+      const rep2 = psOps!.stepComponent(w2.handle, "repo");
+      if (rep2.kind !== "dir") throw new Error("expected repo dir");
+      expect(psOps!.stepComponent(rep2.handle, "corrupt-raw-utf8")).toEqual({
+        kind: "error",
+        code: "BRIDGE_PROTOCOL_ERROR",
+      });
     } finally {
       psOps!.shutdown();
     }

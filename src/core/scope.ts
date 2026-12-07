@@ -8,13 +8,19 @@ export const MAX_ATTACHMENTS_PER_EVENT = 16;
 const MAX_SYMLINK_HOPS = 40;
 const MAX_WIN32_WALK_STEPS = 4096;
 
+export interface Win32FileIdentity {
+  volumeSerialNumber: number;
+  fileIndexHigh: number;
+  fileIndexLow: number;
+}
+
 export type Win32RootOpenResult =
-  | { kind: "dir"; handle: unknown; canonicalPath: string }
+  | { kind: "dir"; handle: unknown; canonicalPath: string; fileIdentity?: Win32FileIdentity }
   | { kind: "missing" }
   | { kind: "error"; code?: string };
 
 export type Win32HandleStepResult =
-  | { kind: "dir"; handle: unknown; canonicalName: string }
+  | { kind: "dir"; handle: unknown; canonicalName: string; fileIdentity?: Win32FileIdentity }
   | { kind: "file"; canonicalName: string }
   | { kind: "reparse"; target: string }
   | { kind: "missing" }
@@ -41,6 +47,7 @@ export interface ScopeLstatResult {
   isDirectory?: () => boolean;
   dev?: number | bigint;
   ino?: number | bigint;
+  nlink?: number | bigint;
 }
 
 export interface ScopeFsOps {
@@ -49,6 +56,10 @@ export interface ScopeFsOps {
   readlinkSync: (path: string) => string;
   /** Optional handle-relative no-reparse traversal ops for Win32 (fails closed when absent). */
   win32HandleOps?: Win32HandleTraversalOps;
+  /** Optional POSIX directory-fd pinning hooks (default to `node:fs` `openSync`/`fstatSync`/`closeSync`). */
+  openDirFdSync?: (path: string) => number;
+  fstatSync?: (fd: number) => ScopeLstatResult;
+  closeSync?: (fd: number) => void;
 }
 
 export interface ScopeRuntimeOptions {

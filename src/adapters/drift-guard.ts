@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readlinkSync, realpathSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import type { RawAgentEvent } from "../core/model.ts";
 import {
@@ -14,6 +14,7 @@ import {
   type ScopeFsOps,
   type ScopeLstatResult,
   type ScopeRuntimeOptions,
+  type Win32FileIdentity,
   type Win32HandleStepResult,
   type Win32HandleTraversalOps,
   type Win32RootOpenResult,
@@ -25,10 +26,19 @@ export { canonicalizePath, isWithin };
 const MAX_SYMLINK_HOPS = 40;
 const MAX_WALK_STEPS = 4096;
 
+const POSIX_OPEN_DIR_FLAGS =
+  constants.O_RDONLY |
+  (constants.O_DIRECTORY ?? 0) |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_CLOEXEC ?? 0);
+
 const DEFAULT_DRIFT_FS_OPS: ScopeFsOps = {
   realpathSync: (path) => realpathSync.native(path),
   lstatSync: (path) => lstatSync(path, { throwIfNoEntry: false }),
   readlinkSync: (path) => readlinkSync(path, "utf8"),
+  openDirFdSync: (path) => openSync(path, POSIX_OPEN_DIR_FLAGS),
+  fstatSync: (fd) => fstatSync(fd),
+  closeSync: (fd) => closeSync(fd),
 };
 
 function resolveDriftFsOps(
@@ -49,6 +59,9 @@ function resolveDriftFsOps(
     lstatSync: overrides.lstatSync ?? DEFAULT_DRIFT_FS_OPS.lstatSync,
     readlinkSync: overrides.readlinkSync ?? DEFAULT_DRIFT_FS_OPS.readlinkSync,
     win32HandleOps: overrides.win32HandleOps,
+    openDirFdSync: overrides.openDirFdSync ?? DEFAULT_DRIFT_FS_OPS.openDirFdSync,
+    fstatSync: overrides.fstatSync ?? DEFAULT_DRIFT_FS_OPS.fstatSync,
+    closeSync: overrides.closeSync ?? DEFAULT_DRIFT_FS_OPS.closeSync,
   };
 }
 
@@ -70,20 +83,26 @@ export interface DriftGuardOptions extends ScopeRuntimeOptions {
    */
   workspaceAliases?: readonly string[];
   /**
-   * Optional pinned POSIX directory identity (`dev`, `ino`) captured once at share / guard
+   * Optional pinned directory stat identity (`dev`, `ino`) captured once at share / guard
    * creation time. When provided, containment fails closed if the canonical workspace root
-   * disappears, becomes a symlink or non-directory, or changes device/inode identity.
+   * disappears, becomes a symlink/reparse point or non-directory, or changes identity.
    */
   workspaceIdentity?: PosixWorkspaceIdentity;
   /**
-   * When true, the pinned POSIX canonical workspace root must continue to exist on disk; `ENOENT`
+   * Optional pinned Win32 directory handle identity (`volumeSerialNumber`, `fileIndexHigh`,
+   * `fileIndexLow`). When provided on Win32, containment fails closed if the live workspace
+   * directory does not match this exact identity.
+   */
+  win32WorkspaceIdentity?: Win32FileIdentity;
+  /**
+   * When true, the pinned canonical workspace root must continue to exist on disk; `ENOENT`
    * fails closed as `workspace_drift` instead of allowing virtual path checks.
    */
   requireExistingWorkspace?: boolean;
   /**
-   * When true, every alias in `workspaceAliases` was verified at guard creation time and must
-   * continue to resolve to the fixed canonical workspace root; if any pinned alias disappears or
-   * resolves elsewhere, containment fails closed as `workspace_drift`.
+   * When true, every alias in `workspaceAliases` must resolve to the fixed canonical workspace
+   * root both at guard creation time and on every subsequent check; if any alias is invalid,
+   * disappears, or resolves elsewhere, containment fails closed as `workspace_drift`.
    */
   requirePinnedAliases?: boolean;
 }
@@ -93,6 +112,8 @@ export interface WorkspaceDriftGuard {
   readonly workspaceAliases: readonly string[];
   verifyEvent(event: RawAgentEvent): DriftCheckResult;
   verifyBatch(events: readonly RawAgentEvent[]): DriftCheckResult;
+  /** Releases any pinned OS directory fd/handle held by this guard. Idempotent. */
+  close(): void;
 }
 
 /** Placeholder offending path reported when a call's observed-path list overflowed. */
@@ -740,6 +761,7 @@ function walkPosixSegmentsContained(
 interface Win32HandleFrame {
   handle: unknown;
   canonical: string;
+  fileIdentity?: Win32FileIdentity;
 }
 
 interface Win32WalkState {
@@ -748,6 +770,268 @@ interface Win32WalkState {
   currentIsFile: boolean;
   missingParts: string[];
   enteredWorkspace: boolean;
+}
+
+function isValidWin32FileIdentity(id: unknown): id is Win32FileIdentity {
+  if (!id || typeof id !== "object") {
+    return false;
+  }
+  const rec = id as Record<string, unknown>;
+  const isUint32 = (v: unknown): v is number =>
+    typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
+  if (
+    !isUint32(rec.volumeSerialNumber) ||
+    !isUint32(rec.fileIndexHigh) ||
+    !isUint32(rec.fileIndexLow)
+  ) {
+    return false;
+  }
+  return rec.fileIndexHigh !== 0 || rec.fileIndexLow !== 0;
+}
+
+function win32FileIdentityEquals(a: Win32FileIdentity, b: Win32FileIdentity): boolean {
+  return (
+    a.volumeSerialNumber === b.volumeSerialNumber &&
+    a.fileIndexHigh === b.fileIndexHigh &&
+    a.fileIndexLow === b.fileIndexLow
+  );
+}
+
+function win32IdentityMatchesStatIdentity(
+  handleId: Win32FileIdentity,
+  statId: PosixWorkspaceIdentity,
+): boolean {
+  const vol = BigInt(handleId.volumeSerialNumber >>> 0);
+  const fileIndex =
+    (BigInt(handleId.fileIndexHigh >>> 0) << 32n) | BigInt(handleId.fileIndexLow >>> 0);
+  let statDev: bigint;
+  if (typeof statId.dev === "bigint") {
+    statDev = statId.dev;
+  } else if (typeof statId.dev === "number" && Number.isFinite(statId.dev) && statId.dev >= 0) {
+    statDev = BigInt(Math.trunc(statId.dev));
+  } else {
+    return false;
+  }
+  if (statDev !== vol) {
+    return false;
+  }
+  if (typeof statId.ino === "bigint") {
+    return statId.ino === fileIndex;
+  }
+  if (typeof statId.ino !== "number" || !Number.isFinite(statId.ino) || statId.ino < 0) {
+    return false;
+  }
+  if (fileIndex <= BigInt(Number.MAX_SAFE_INTEGER)) {
+    return Number.isSafeInteger(statId.ino) && BigInt(statId.ino) === fileIndex;
+  }
+  return statId.ino === Number(fileIndex);
+}
+
+function walkWin32DirectorySegments(
+  initialStack: Win32HandleFrame[],
+  segments: readonly string[],
+  isVerbatim: boolean,
+  handleOps: Win32HandleTraversalOps,
+  trackHandle: (handle: unknown) => unknown,
+  bounds: WalkBounds,
+  allowReparse: boolean,
+): Win32HandleFrame[] | null {
+  let stack = [...initialStack];
+  for (const segment of segments) {
+    bounds.steps += 1;
+    if (bounds.steps > MAX_WALK_STEPS) {
+      return null;
+    }
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (stack.length <= 1) {
+        return null;
+      }
+      stack.pop();
+      continue;
+    }
+    const lookupSegment = normalizeWin32LookupSegment(segment, isVerbatim);
+    if (lookupSegment === null || stack.length === 0) {
+      return null;
+    }
+    const parent = stack[stack.length - 1]!;
+    let step: Win32HandleStepResult;
+    try {
+      step = handleOps.stepComponent(parent.handle, lookupSegment);
+    } catch {
+      return null;
+    }
+    if (step.kind === "dir") {
+      trackHandle(step.handle);
+      if (!isValidWin32CanonicalSegment(step.canonicalName)) {
+        return null;
+      }
+      const nextCanonical = win32.join(parent.canonical, step.canonicalName);
+      if (!isWin32LocalDrivePath(nextCanonical)) {
+        return null;
+      }
+      stack.push({
+        handle: step.handle,
+        canonical: nextCanonical,
+        fileIdentity: step.fileIdentity,
+      });
+      continue;
+    }
+    if (step.kind === "reparse") {
+      if (!allowReparse) {
+        return null;
+      }
+      bounds.hops += 1;
+      if (bounds.hops > MAX_SYMLINK_HOPS) {
+        return null;
+      }
+      const linkTarget = step.target;
+      if (typeof linkTarget !== "string" || !linkTarget || linkTarget.includes("\0")) {
+        return null;
+      }
+      const isTargetAbs =
+        linkTarget.startsWith("/") ||
+        linkTarget.startsWith("\\") ||
+        /^[A-Za-z]:/.test(linkTarget) ||
+        win32.isAbsolute(linkTarget);
+      let resolvedStack: Win32HandleFrame[] | null;
+      if (isTargetAbs) {
+        const parsedTarget = parseWin32LocalDrivePath(linkTarget);
+        if (!parsedTarget) {
+          return null;
+        }
+        let targetRootRes: Win32RootOpenResult;
+        try {
+          targetRootRes = handleOps.openRootDir(parsedTarget.root);
+        } catch {
+          return null;
+        }
+        if (targetRootRes.kind !== "dir") {
+          return null;
+        }
+        trackHandle(targetRootRes.handle);
+        if (!isWin32LocalDrivePath(targetRootRes.canonicalPath)) {
+          return null;
+        }
+        resolvedStack = walkWin32DirectorySegments(
+          [
+            {
+              handle: targetRootRes.handle,
+              canonical: targetRootRes.canonicalPath,
+              fileIdentity: targetRootRes.fileIdentity,
+            },
+          ],
+          parsedTarget.segments,
+          true,
+          handleOps,
+          trackHandle,
+          bounds,
+          allowReparse,
+        );
+      } else {
+        const relSegments = linkTarget.split(/[\\/]+/);
+        resolvedStack = walkWin32DirectorySegments(
+          [...stack],
+          relSegments,
+          true,
+          handleOps,
+          trackHandle,
+          bounds,
+          allowReparse,
+        );
+      }
+      if (!resolvedStack || resolvedStack.length === 0) {
+        return null;
+      }
+      stack = resolvedStack;
+      continue;
+    }
+    return null;
+  }
+  return stack;
+}
+
+function resolveWin32DirectoryByHandle(
+  rawPath: string,
+  handleOps: Win32HandleTraversalOps,
+  opts: { allowReparse: boolean; keepFinalHandle: boolean },
+): { canonicalPath: string; fileIdentity: Win32FileIdentity; handle?: unknown } | null {
+  const parsed = parseWin32LocalDrivePath(rawPath);
+  if (!parsed) {
+    return null;
+  }
+  const openedHandles: unknown[] = [];
+  const trackHandle = (handle: unknown): unknown => {
+    openedHandles.push(handle);
+    return handle;
+  };
+  let keptHandle: unknown = undefined;
+  let hasKeptHandle = false;
+  try {
+    let rootRes: Win32RootOpenResult;
+    try {
+      rootRes = handleOps.openRootDir(parsed.root);
+    } catch {
+      return null;
+    }
+    if (rootRes.kind !== "dir") {
+      return null;
+    }
+    trackHandle(rootRes.handle);
+    if (!isWin32LocalDrivePath(rootRes.canonicalPath)) {
+      return null;
+    }
+    const bounds: WalkBounds = { hops: 0, steps: 0 };
+    const stack = walkWin32DirectorySegments(
+      [
+        {
+          handle: rootRes.handle,
+          canonical: rootRes.canonicalPath,
+          fileIdentity: rootRes.fileIdentity,
+        },
+      ],
+      parsed.segments,
+      parsed.isVerbatim,
+      handleOps,
+      trackHandle,
+      bounds,
+      opts.allowReparse,
+    );
+    if (!stack || stack.length === 0) {
+      return null;
+    }
+    const top = stack[stack.length - 1]!;
+    if (!isValidWin32FileIdentity(top.fileIdentity)) {
+      return null;
+    }
+    const canonicalPath = normalizeWorkspaceRootForCheck(top.canonical, "win32");
+    if (!canonicalPath) {
+      return null;
+    }
+    if (opts.keepFinalHandle) {
+      keptHandle = top.handle;
+      hasKeptHandle = true;
+    }
+    return {
+      canonicalPath,
+      fileIdentity: top.fileIdentity,
+      handle: opts.keepFinalHandle ? top.handle : undefined,
+    };
+  } finally {
+    for (let i = openedHandles.length - 1; i >= 0; i -= 1) {
+      const h = openedHandles[i];
+      if (hasKeptHandle && h === keptHandle) {
+        continue;
+      }
+      try {
+        handleOps.closeHandle(h);
+      } catch {
+        // Best-effort cleanup of remaining handles.
+      }
+    }
+  }
 }
 
 function walkWin32SegmentsContained(
@@ -759,6 +1043,7 @@ function walkWin32SegmentsContained(
   trackHandle: (handle: unknown) => unknown,
   bounds: WalkBounds,
   allowMissing: boolean,
+  expectedWin32WorkspaceIdentity?: Win32FileIdentity,
 ): { canonical: string; exists: boolean; state: Win32WalkState } | null {
   let stack = [...initial.stack];
   let currentCanonical = initial.currentCanonical;
@@ -777,6 +1062,20 @@ function walkWin32SegmentsContained(
     );
     if (!check.allowed) {
       return false;
+    }
+    if (
+      expectedWin32WorkspaceIdentity &&
+      !currentIsFile &&
+      missingParts.length === 0 &&
+      currentCanonical === canonicalWorkspaceRoot
+    ) {
+      const top = stack[stack.length - 1];
+      if (
+        !top?.fileIdentity ||
+        !win32FileIdentityEquals(top.fileIdentity, expectedWin32WorkspaceIdentity)
+      ) {
+        return false;
+      }
     }
     if (check.insideWorkspace) {
       enteredWorkspace = true;
@@ -870,7 +1169,11 @@ function walkWin32SegmentsContained(
       if (!isWin32LocalDrivePath(nextCanonical)) {
         return null;
       }
-      stack.push({ handle: step.handle, canonical: nextCanonical });
+      stack.push({
+        handle: step.handle,
+        canonical: nextCanonical,
+        fileIdentity: step.fileIdentity,
+      });
       currentCanonical = nextCanonical;
       currentIsFile = false;
       if (!checkCurrentPosition()) {
@@ -932,7 +1235,13 @@ function walkWin32SegmentsContained(
         }
         resolvedTarget = walkWin32SegmentsContained(
           {
-            stack: [{ handle: targetRootRes.handle, canonical: targetRootRes.canonicalPath }],
+            stack: [
+              {
+                handle: targetRootRes.handle,
+                canonical: targetRootRes.canonicalPath,
+                fileIdentity: targetRootRes.fileIdentity,
+              },
+            ],
             currentCanonical: targetRootRes.canonicalPath,
             currentIsFile: false,
             missingParts: [],
@@ -946,6 +1255,7 @@ function walkWin32SegmentsContained(
           trackHandle,
           bounds,
           false,
+          expectedWin32WorkspaceIdentity,
         );
       } else {
         const relSegments = linkTarget.split(/[\\/]+/);
@@ -965,6 +1275,7 @@ function walkWin32SegmentsContained(
           trackHandle,
           bounds,
           false,
+          expectedWin32WorkspaceIdentity,
         );
       }
 
@@ -1000,6 +1311,7 @@ function resolveWin32ContainedPath(
   relativeBase: string,
   normalizedWorkspaceRoot: string,
   handleOps: Win32HandleTraversalOps | undefined,
+  expectedWin32WorkspaceIdentity?: Win32FileIdentity,
 ): string | null {
   if (!handleOps) {
     // Handle-relative no-reparse traversal is unavailable on Win32: fail closed without
@@ -1043,7 +1355,13 @@ function resolveWin32ContainedPath(
       }
       const baseWalk = walkWin32SegmentsContained(
         {
-          stack: [{ handle: rootRes.handle, canonical: rootRes.canonicalPath }],
+          stack: [
+            {
+              handle: rootRes.handle,
+              canonical: rootRes.canonicalPath,
+              fileIdentity: rootRes.fileIdentity,
+            },
+          ],
           currentCanonical: rootRes.canonicalPath,
           currentIsFile: false,
           missingParts: [],
@@ -1056,6 +1374,7 @@ function resolveWin32ContainedPath(
         trackHandle,
         bounds,
         true,
+        expectedWin32WorkspaceIdentity,
       );
       if (!baseWalk || !isWithin(normalizedWorkspaceRoot, baseWalk.canonical, "win32")) {
         return null;
@@ -1071,6 +1390,7 @@ function resolveWin32ContainedPath(
         trackHandle,
         bounds,
         true,
+        expectedWin32WorkspaceIdentity,
       );
       if (!walked || !isWithin(normalizedWorkspaceRoot, walked.canonical, "win32")) {
         return null;
@@ -1092,7 +1412,13 @@ function resolveWin32ContainedPath(
     }
     const walked = walkWin32SegmentsContained(
       {
-        stack: [{ handle: rootRes.handle, canonical: rootRes.canonicalPath }],
+        stack: [
+          {
+            handle: rootRes.handle,
+            canonical: rootRes.canonicalPath,
+            fileIdentity: rootRes.fileIdentity,
+          },
+        ],
         currentCanonical: rootRes.canonicalPath,
         currentIsFile: false,
         missingParts: [],
@@ -1105,6 +1431,7 @@ function resolveWin32ContainedPath(
       trackHandle,
       bounds,
       true,
+      expectedWin32WorkspaceIdentity,
     );
     if (!walked || !isWithin(normalizedWorkspaceRoot, walked.canonical, "win32")) {
       return null;
@@ -1146,7 +1473,13 @@ function resolveContainedPath(
     }
     const fsOps = resolveDriftFsOps(options?.fsOps, platform);
     if (platform === "win32") {
-      return resolveWin32ContainedPath(path, relativeBase, normalizedWorkspaceRoot, fsOps.win32HandleOps);
+      return resolveWin32ContainedPath(
+        path,
+        relativeBase,
+        normalizedWorkspaceRoot,
+        fsOps.win32HandleOps,
+        options?.win32WorkspaceIdentity,
+      );
     }
 
     const posixWorkspace =
@@ -1290,7 +1623,48 @@ export function verifyEventWorkspaceContainment(
   const platform = options?.platform ?? process.platform;
   let verifiedPosixWorkspace: { canonicalRoot: string; verifiedAliases: VerifiedPosixAlias[] } | undefined;
   let effectiveCanonicalWorkspaceRoot = canonicalWorkspaceRoot;
-  if (platform !== "win32") {
+  if (platform === "win32") {
+    if (
+      options?.win32WorkspaceIdentity !== undefined ||
+      options?.workspaceIdentity !== undefined ||
+      options?.requireExistingWorkspace === true
+    ) {
+      if (
+        typeof canonicalWorkspaceRoot !== "string" ||
+        isUnsafeOrCrossPlatformPath(canonicalWorkspaceRoot, "win32")
+      ) {
+        return driftResult(canonicalWorkspaceRoot);
+      }
+      const normalizedWorkspaceRoot = normalizeWorkspaceRootForCheck(canonicalWorkspaceRoot, "win32");
+      if (!normalizedWorkspaceRoot) {
+        return driftResult(canonicalWorkspaceRoot);
+      }
+      const fsOps = resolveDriftFsOps(options?.fsOps, "win32");
+      if (!fsOps.win32HandleOps) {
+        return driftResult(normalizedWorkspaceRoot);
+      }
+      const liveDir = resolveWin32DirectoryByHandle(normalizedWorkspaceRoot, fsOps.win32HandleOps, {
+        allowReparse: false,
+        keepFinalHandle: false,
+      });
+      if (!liveDir || liveDir.canonicalPath !== normalizedWorkspaceRoot) {
+        return driftResult(normalizedWorkspaceRoot);
+      }
+      if (
+        options.win32WorkspaceIdentity &&
+        !win32FileIdentityEquals(liveDir.fileIdentity, options.win32WorkspaceIdentity)
+      ) {
+        return driftResult(normalizedWorkspaceRoot);
+      }
+      if (
+        options.workspaceIdentity &&
+        !win32IdentityMatchesStatIdentity(liveDir.fileIdentity, options.workspaceIdentity)
+      ) {
+        return driftResult(normalizedWorkspaceRoot);
+      }
+      effectiveCanonicalWorkspaceRoot = normalizedWorkspaceRoot;
+    }
+  } else {
     if (
       typeof canonicalWorkspaceRoot !== "string" ||
       isUnsafeOrCrossPlatformPath(canonicalWorkspaceRoot, platform)
@@ -1389,18 +1763,20 @@ function createFailClosedDriftGuard(
     workspaceAliases: [],
     verifyEvent: () => failure,
     verifyBatch: () => failure,
+    close: () => {},
   };
 }
 
 /**
- * Captures and pins the canonical workspace root (and on POSIX, its directory stat identity and
- * initially verified lexical aliases) ONCE at drift-guard / share creation time.
+ * Captures and pins the canonical workspace root, its live OS directory handle/fd + identity,
+ * and verified lexical aliases ONCE at drift-guard / share creation time.
  *
- * The pinned canonical root stays fixed for the entire lifetime of the guard. On every subsequent
- * verification, if the pinned workspace path disappears, changes stat identity, or resolves
- * elsewhere (e.g. moved and replaced with a symlink to another directory), or if any pinned alias
- * disappears or resolves outside the fixed canonical root, containment fails closed with
- * `workspace_drift`.
+ * The pinned canonical root and open OS directory handle/fd stay fixed for the lifetime of the
+ * guard until `close()` is called. On every subsequent verification (including pathless events
+ * and empty batches), if the guard is closed, if the pinned workspace path disappears, is
+ * unlinked, changes identity, or resolves elsewhere (e.g. moved and replaced with a symlink/
+ * junction or same-path replacement directory), or if any pinned alias disappears or resolves
+ * outside the fixed canonical root, containment fails closed with `workspace_drift`.
  */
 export function createWorkspaceDriftGuard(
   workspaceRoot: string,
@@ -1410,30 +1786,179 @@ export function createWorkspaceDriftGuard(
   if (typeof workspaceRoot !== "string" || isUnsafeOrCrossPlatformPath(workspaceRoot, platform)) {
     return createFailClosedDriftGuard(describeInvalidPath(workspaceRoot));
   }
+  const requirePinnedAliasesAtCreation = options?.requirePinnedAliases === true;
 
   if (platform === "win32") {
-    const normalizedRoot = normalizeWorkspaceRootForCheck(workspaceRoot, "win32");
-    if (!normalizedRoot) {
+    const normalizedInputRoot = normalizeWorkspaceRootForCheck(workspaceRoot, "win32");
+    if (!normalizedInputRoot) {
       return createFailClosedDriftGuard(workspaceRoot);
     }
-    const winOpts: DriftGuardOptions = {
-      fsOps: options?.fsOps,
-      platform: "win32",
+    const fsOps = resolveDriftFsOps(options?.fsOps, "win32");
+    const handleOps = fsOps.win32HandleOps;
+    if (!handleOps) {
+      return createFailClosedDriftGuard(workspaceRoot);
+    }
+    const resolvedRoot = resolveWin32DirectoryByHandle(normalizedInputRoot, handleOps, {
+      allowReparse: true,
+      keepFinalHandle: true,
+    });
+    if (!resolvedRoot || resolvedRoot.handle === undefined) {
+      return createFailClosedDriftGuard(workspaceRoot);
+    }
+
+    const canonicalRoot = resolvedRoot.canonicalPath;
+    const pinnedIdentity = resolvedRoot.fileIdentity;
+    let pinnedDirHandle: unknown = resolvedRoot.handle;
+    let hasPinnedDirHandle = true;
+    let keepPinnedHandle = false;
+    const closePinnedWin32Handle = (): void => {
+      if (!hasPinnedDirHandle) {
+        return;
+      }
+      hasPinnedDirHandle = false;
+      const h = pinnedDirHandle;
+      pinnedDirHandle = undefined;
+      try {
+        handleOps.closeHandle(h);
+      } catch {
+        // Best-effort handle release.
+      }
     };
-    return {
-      canonicalWorkspaceRoot: normalizedRoot,
-      workspaceAliases: [],
-      verifyEvent: (event) => verifyEventWorkspaceContainment(event, normalizedRoot, winOpts),
-      verifyBatch: (events) => {
-        for (const ev of events) {
-          const check = verifyEventWorkspaceContainment(ev, normalizedRoot, winOpts);
-          if (!check.allowed) {
-            return check;
+
+    try {
+      if (
+        options?.workspaceIdentity &&
+        !win32IdentityMatchesStatIdentity(pinnedIdentity, options.workspaceIdentity)
+      ) {
+        return createFailClosedDriftGuard(canonicalRoot);
+      }
+      if (
+        options?.win32WorkspaceIdentity &&
+        !win32FileIdentityEquals(pinnedIdentity, options.win32WorkspaceIdentity)
+      ) {
+        return createFailClosedDriftGuard(canonicalRoot);
+      }
+
+      const pinnedAliases: string[] = [];
+      const seenAliases = new Set<string>();
+      const tryPinWin32Alias = (rawAlias: string, alreadyVerified: boolean): boolean => {
+        if (typeof rawAlias !== "string" || isUnsafeOrCrossPlatformPath(rawAlias, "win32")) {
+          return false;
+        }
+        const normalizedAlias = normalizeWorkspaceRootForCheck(rawAlias, "win32");
+        if (!normalizedAlias) {
+          return false;
+        }
+        if (normalizedAlias === canonicalRoot || seenAliases.has(normalizedAlias)) {
+          return true;
+        }
+        if (!alreadyVerified) {
+          const resolvedAlias = resolveWin32DirectoryByHandle(normalizedAlias, handleOps, {
+            allowReparse: true,
+            keepFinalHandle: false,
+          });
+          if (
+            !resolvedAlias ||
+            resolvedAlias.canonicalPath !== canonicalRoot ||
+            !win32FileIdentityEquals(resolvedAlias.fileIdentity, pinnedIdentity)
+          ) {
+            return false;
+          }
+        }
+        seenAliases.add(normalizedAlias);
+        pinnedAliases.push(normalizedAlias);
+        return true;
+      };
+
+      if (normalizedInputRoot !== canonicalRoot) {
+        if (!tryPinWin32Alias(normalizedInputRoot, true)) {
+          return createFailClosedDriftGuard(normalizedInputRoot);
+        }
+      }
+      if (options?.workspaceAliases) {
+        for (const rawAlias of options.workspaceAliases) {
+          if (!tryPinWin32Alias(rawAlias, false)) {
+            if (requirePinnedAliasesAtCreation) {
+              return createFailClosedDriftGuard(describeInvalidPath(rawAlias));
+            }
+          }
+        }
+      }
+
+      const frozenAliases = Object.freeze([...pinnedAliases]);
+      const pinnedWinOpts: DriftGuardOptions = {
+        fsOps: options?.fsOps,
+        platform: "win32",
+        win32WorkspaceIdentity: pinnedIdentity,
+      };
+      let closed = false;
+
+      const verifyWin32WorkspaceStillPinned = (): DriftCheckResult => {
+        if (closed || !hasPinnedDirHandle) {
+          return driftResult(canonicalRoot);
+        }
+        const liveDir = resolveWin32DirectoryByHandle(canonicalRoot, handleOps, {
+          allowReparse: false,
+          keepFinalHandle: false,
+        });
+        if (
+          !liveDir ||
+          liveDir.canonicalPath !== canonicalRoot ||
+          !win32FileIdentityEquals(liveDir.fileIdentity, pinnedIdentity)
+        ) {
+          return driftResult(canonicalRoot);
+        }
+        for (const alias of frozenAliases) {
+          const liveAlias = resolveWin32DirectoryByHandle(alias, handleOps, {
+            allowReparse: true,
+            keepFinalHandle: false,
+          });
+          if (
+            !liveAlias ||
+            liveAlias.canonicalPath !== canonicalRoot ||
+            !win32FileIdentityEquals(liveAlias.fileIdentity, pinnedIdentity)
+          ) {
+            return driftResult(alias);
           }
         }
         return { allowed: true };
-      },
-    };
+      };
+
+      const verifyWin32Event = (event: RawAgentEvent): DriftCheckResult => {
+        const pinCheck = verifyWin32WorkspaceStillPinned();
+        if (!pinCheck.allowed) {
+          return pinCheck;
+        }
+        return verifyEventWorkspaceContainment(event, canonicalRoot, pinnedWinOpts);
+      };
+
+      keepPinnedHandle = true;
+      return {
+        canonicalWorkspaceRoot: canonicalRoot,
+        workspaceAliases: frozenAliases,
+        verifyEvent: verifyWin32Event,
+        verifyBatch: (events) => {
+          if (events.length === 0) {
+            return verifyWin32WorkspaceStillPinned();
+          }
+          for (const ev of events) {
+            const check = verifyWin32Event(ev);
+            if (!check.allowed) {
+              return check;
+            }
+          }
+          return { allowed: true };
+        },
+        close: () => {
+          closed = true;
+          closePinnedWin32Handle();
+        },
+      };
+    } finally {
+      if (!keepPinnedHandle) {
+        closePinnedWin32Handle();
+      }
+    }
   }
 
   const normalizedInputRoot = normalizeWorkspaceRootForCheck(workspaceRoot, platform);
@@ -1441,6 +1966,12 @@ export function createWorkspaceDriftGuard(
     return createFailClosedDriftGuard(workspaceRoot);
   }
   const fsOps = resolveDriftFsOps(options?.fsOps, platform);
+  const openDirFdSync = fsOps.openDirFdSync;
+  const fstatDirFdSync = fsOps.fstatSync;
+  const closeDirFdSync = fsOps.closeSync;
+  if (!openDirFdSync || !fstatDirFdSync || !closeDirFdSync) {
+    return createFailClosedDriftGuard(workspaceRoot);
+  }
 
   let canonicalRoot: string;
   try {
@@ -1461,92 +1992,204 @@ export function createWorkspaceDriftGuard(
     return createFailClosedDriftGuard(workspaceRoot);
   }
 
-  let stat: ScopeLstatResult | undefined;
+  let pinnedDirFd: number | null;
   try {
-    stat = fsOps.lstatSync(canonicalRoot);
+    const fd = openDirFdSync(canonicalRoot);
+    if (typeof fd !== "number" || !Number.isInteger(fd) || fd < 0) {
+      return createFailClosedDriftGuard(canonicalRoot);
+    }
+    pinnedDirFd = fd;
   } catch {
     return createFailClosedDriftGuard(canonicalRoot);
   }
-  if (!stat || stat.isSymbolicLink()) {
-    return createFailClosedDriftGuard(canonicalRoot);
-  }
-  if (typeof stat.isDirectory === "function" && !stat.isDirectory()) {
-    return createFailClosedDriftGuard(canonicalRoot);
-  }
 
-  let pinnedIdentity: PosixWorkspaceIdentity | undefined = options?.workspaceIdentity;
-  if (pinnedIdentity) {
+  let keepFd = false;
+  const closePinnedPosixFd = (): void => {
+    if (pinnedDirFd === null) {
+      return;
+    }
+    const fd = pinnedDirFd;
+    pinnedDirFd = null;
+    try {
+      closeDirFdSync(fd);
+    } catch {
+      // Best-effort fd release.
+    }
+  };
+
+  try {
+    let fdStat: ScopeLstatResult;
+    try {
+      fdStat = fstatDirFdSync(pinnedDirFd);
+    } catch {
+      return createFailClosedDriftGuard(canonicalRoot);
+    }
     if (
-      stat.dev === undefined ||
-      stat.ino === undefined ||
-      stat.dev !== pinnedIdentity.dev ||
-      stat.ino !== pinnedIdentity.ino
+      !fdStat ||
+      fdStat.isSymbolicLink() ||
+      typeof fdStat.isDirectory !== "function" ||
+      !fdStat.isDirectory() ||
+      fdStat.dev === undefined ||
+      fdStat.ino === undefined
     ) {
       return createFailClosedDriftGuard(canonicalRoot);
     }
-  } else if (stat.dev !== undefined && stat.ino !== undefined) {
-    pinnedIdentity = { dev: stat.dev, ino: stat.ino };
-  }
-
-  const pinnedAliases: string[] = [];
-  const seenAliases = new Set<string>();
-  const tryPinAlias = (rawAlias: string, alreadyVerified: boolean): void => {
-    const normalized = normalizePosixWorkspaceAlias(rawAlias);
-    if (!normalized || normalized.path === canonicalRoot || seenAliases.has(normalized.path)) {
-      return;
+    if (fdStat.nlink !== undefined && BigInt(fdStat.nlink) === 0n) {
+      return createFailClosedDriftGuard(canonicalRoot);
     }
-    if (!alreadyVerified) {
+
+    // Re-verify canonical path after opening fd to close any realpath->open TOCTOU race.
+    try {
+      if (fsOps.realpathSync(canonicalRoot) !== canonicalRoot) {
+        return createFailClosedDriftGuard(canonicalRoot);
+      }
+    } catch {
+      return createFailClosedDriftGuard(canonicalRoot);
+    }
+    let liveStat: ScopeLstatResult | undefined;
+    try {
+      liveStat = fsOps.lstatSync(canonicalRoot);
+    } catch {
+      return createFailClosedDriftGuard(canonicalRoot);
+    }
+    if (
+      !liveStat ||
+      liveStat.isSymbolicLink() ||
+      (typeof liveStat.isDirectory === "function" && !liveStat.isDirectory()) ||
+      liveStat.dev !== fdStat.dev ||
+      liveStat.ino !== fdStat.ino
+    ) {
+      return createFailClosedDriftGuard(canonicalRoot);
+    }
+
+    if (options?.workspaceIdentity) {
+      if (
+        fdStat.dev !== options.workspaceIdentity.dev ||
+        fdStat.ino !== options.workspaceIdentity.ino
+      ) {
+        return createFailClosedDriftGuard(canonicalRoot);
+      }
+    }
+    const pinnedIdentity: PosixWorkspaceIdentity = { dev: fdStat.dev, ino: fdStat.ino };
+
+    const pinnedAliases: string[] = [];
+    const seenAliases = new Set<string>();
+    const tryPinAlias = (rawAlias: string, alreadyVerified: boolean): boolean => {
+      const normalized = normalizePosixWorkspaceAlias(rawAlias);
+      if (!normalized) {
+        return false;
+      }
+      if (normalized.path === canonicalRoot || seenAliases.has(normalized.path)) {
+        return true;
+      }
+      if (!alreadyVerified) {
+        try {
+          if (fsOps.realpathSync(normalized.path) !== canonicalRoot) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      seenAliases.add(normalized.path);
+      pinnedAliases.push(normalized.path);
+      return true;
+    };
+
+    if (normalizedInputRoot !== canonicalRoot) {
+      if (!tryPinAlias(normalizedInputRoot, true)) {
+        return createFailClosedDriftGuard(normalizedInputRoot);
+      }
+    }
+    if (options?.workspaceAliases) {
+      for (const rawAlias of options.workspaceAliases) {
+        if (!tryPinAlias(rawAlias, false)) {
+          if (requirePinnedAliasesAtCreation) {
+            return createFailClosedDriftGuard(describeInvalidPath(rawAlias));
+          }
+        }
+      }
+    }
+
+    const frozenAliases = Object.freeze([...pinnedAliases]);
+    const pinnedOptions: DriftGuardOptions = {
+      fsOps: options?.fsOps,
+      platform,
+      workspaceAliases: frozenAliases,
+      workspaceIdentity: pinnedIdentity,
+      requireExistingWorkspace: true,
+      requirePinnedAliases: true,
+    };
+    let closed = false;
+
+    const verifyPinnedPosixFd = (): DriftCheckResult | null => {
+      if (closed || pinnedDirFd === null) {
+        return driftResult(canonicalRoot);
+      }
+      let currentFdStat: ScopeLstatResult;
       try {
-        if (fsOps.realpathSync(normalized.path) !== canonicalRoot) {
-          return;
-        }
+        currentFdStat = fstatDirFdSync(pinnedDirFd);
       } catch {
-        return;
+        return driftResult(canonicalRoot);
       }
-    }
-    seenAliases.add(normalized.path);
-    pinnedAliases.push(normalized.path);
-  };
-
-  if (normalizedInputRoot !== canonicalRoot) {
-    tryPinAlias(normalizedInputRoot, true);
-  }
-  if (options?.workspaceAliases) {
-    for (const rawAlias of options.workspaceAliases) {
-      tryPinAlias(rawAlias, false);
-    }
-  }
-
-  const frozenAliases = Object.freeze([...pinnedAliases]);
-  const pinnedOptions: DriftGuardOptions = {
-    fsOps: options?.fsOps,
-    platform,
-    workspaceAliases: frozenAliases,
-    workspaceIdentity: pinnedIdentity,
-    requireExistingWorkspace: true,
-    requirePinnedAliases: true,
-  };
-
-  const verifyRootStillPinned = (): DriftCheckResult => {
-    const ctx = resolvePosixWorkspaceContext(canonicalRoot, fsOps, pinnedOptions);
-    return ctx.ok ? { allowed: true } : driftResult(ctx.offendingPath);
-  };
-
-  return {
-    canonicalWorkspaceRoot: canonicalRoot,
-    workspaceAliases: frozenAliases,
-    verifyEvent: (event) => verifyEventWorkspaceContainment(event, canonicalRoot, pinnedOptions),
-    verifyBatch: (events) => {
-      if (events.length === 0) {
-        return verifyRootStillPinned();
+      if (
+        !currentFdStat ||
+        currentFdStat.isSymbolicLink() ||
+        typeof currentFdStat.isDirectory !== "function" ||
+        !currentFdStat.isDirectory() ||
+        currentFdStat.dev !== pinnedIdentity.dev ||
+        currentFdStat.ino !== pinnedIdentity.ino
+      ) {
+        return driftResult(canonicalRoot);
       }
-      for (const ev of events) {
-        const check = verifyEventWorkspaceContainment(ev, canonicalRoot, pinnedOptions);
-        if (!check.allowed) {
-          return check;
+      if (currentFdStat.nlink !== undefined && BigInt(currentFdStat.nlink) === 0n) {
+        return driftResult(canonicalRoot);
+      }
+      return null;
+    };
+
+    const verifyRootStillPinned = (): DriftCheckResult => {
+      const fdFailure = verifyPinnedPosixFd();
+      if (fdFailure) {
+        return fdFailure;
+      }
+      const ctx = resolvePosixWorkspaceContext(canonicalRoot, fsOps, pinnedOptions);
+      return ctx.ok ? { allowed: true } : driftResult(ctx.offendingPath);
+    };
+
+    const verifyPosixEvent = (event: RawAgentEvent): DriftCheckResult => {
+      const fdFailure = verifyPinnedPosixFd();
+      if (fdFailure) {
+        return fdFailure;
+      }
+      return verifyEventWorkspaceContainment(event, canonicalRoot, pinnedOptions);
+    };
+
+    keepFd = true;
+    return {
+      canonicalWorkspaceRoot: canonicalRoot,
+      workspaceAliases: frozenAliases,
+      verifyEvent: verifyPosixEvent,
+      verifyBatch: (events) => {
+        if (events.length === 0) {
+          return verifyRootStillPinned();
         }
-      }
-      return { allowed: true };
-    },
-  };
+        for (const ev of events) {
+          const check = verifyPosixEvent(ev);
+          if (!check.allowed) {
+            return check;
+          }
+        }
+        return { allowed: true };
+      },
+      close: () => {
+        closed = true;
+        closePinnedPosixFd();
+      },
+    };
+  } finally {
+    if (!keepFd) {
+      closePinnedPosixFd();
+    }
+  }
 }

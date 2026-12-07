@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
   hasUnpairedUtf16Surrogate,
+  type Win32FileIdentity,
   type Win32HandleStepResult,
   type Win32HandleTraversalOps,
   type Win32RootOpenResult,
@@ -706,6 +707,15 @@ function verifyLocalDriveBeforeOpen(
   return { kind: "ok", deviceTarget, substSegments };
 }
 
+function readWin32FileIdentityFromFileInfoBuf(fileInfoBuf: Uint8Array): Win32FileIdentity {
+  const view = new DataView(fileInfoBuf.buffer, fileInfoBuf.byteOffset, fileInfoBuf.byteLength);
+  return {
+    volumeSerialNumber: view.getUint32(28, true),
+    fileIndexHigh: view.getUint32(44, true),
+    fileIndexLow: view.getUint32(48, true),
+  };
+}
+
 /**
  * Builds a `Win32HandleTraversalOps` implementation over a low-level `Win32NativeBackend`
  * using handle-relative `NtOpenFile(..., FILE_OPEN_REPARSE_POINT)` traversal.
@@ -781,19 +791,21 @@ export function createWin32HandleOpsFromNativeBackend(
 
       const validateNonReparseDir = (
         handle: bigint,
-      ): Extract<Win32RootOpenResult, { kind: "error" }> | null => {
+      ):
+        | { ok: true; fileIdentity: Win32FileIdentity }
+        | { ok: false; error: Extract<Win32RootOpenResult, { kind: "error" }> } => {
         const fileInfoBuf = new Uint8Array(BY_HANDLE_FILE_INFORMATION_SIZE);
         if (backend.getFileInformationByHandle(handle, fileInfoBuf) === 0) {
-          return { kind: "error", code: "GET_FILE_INFO_FAILED" };
+          return { ok: false, error: { kind: "error", code: "GET_FILE_INFO_FAILED" } };
         }
         const attrs = new DataView(fileInfoBuf.buffer).getUint32(0, true);
         if ((attrs & WIN32_CONSTANTS.FILE_ATTRIBUTE_REPARSE_POINT) !== 0) {
-          return { kind: "error", code: "REPARSE_ROOT" };
+          return { ok: false, error: { kind: "error", code: "REPARSE_ROOT" } };
         }
         if ((attrs & WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY) === 0) {
-          return { kind: "error", code: "ENOTDIR" };
+          return { ok: false, error: { kind: "error", code: "ENOTDIR" } };
         }
-        return null;
+        return { ok: true, fileIdentity: readWin32FileIdentityFromFileInfoBuf(fileInfoBuf) };
       };
 
       const ntVolumeRoot = `${localCheck.deviceTarget}\\`;
@@ -806,10 +818,11 @@ export function createWin32HandleOpsFromNativeBackend(
       let currentHandle = volOpen.handle;
       let transferred = false;
       try {
-        const rootErr = validateNonReparseDir(currentHandle);
-        if (rootErr) {
-          return rootErr;
+        const rootCheck = validateNonReparseDir(currentHandle);
+        if (!rootCheck.ok) {
+          return rootCheck.error;
         }
+        let currentFileIdentity = rootCheck.fileIdentity;
         const rootFinalPath = queryFinalPathFromBackend(backend, currentHandle);
         if (!rootFinalPath) {
           return { kind: "error", code: "GET_FINAL_PATH_FAILED" };
@@ -839,9 +852,9 @@ export function createWin32HandleOpsFromNativeBackend(
           }
           const nextHandle = stepOpen.handle;
           pinnedChain.push(nextHandle);
-          const segErr = validateNonReparseDir(nextHandle);
-          if (segErr) {
-            return segErr;
+          const segCheck = validateNonReparseDir(nextHandle);
+          if (!segCheck.ok) {
+            return segCheck.error;
           }
           const segFinalPath = queryFinalPathFromBackend(backend, nextHandle);
           if (!segFinalPath) {
@@ -856,11 +869,17 @@ export function createWin32HandleOpsFromNativeBackend(
           }
           currentHandle = nextHandle;
           currentCanonicalPath = extracted.canonicalPath;
+          currentFileIdentity = segCheck.fileIdentity;
         }
 
         handlePaths.set(currentHandle, currentCanonicalPath);
         transferred = true;
-        return { kind: "dir", handle: currentHandle, canonicalPath: currentCanonicalPath };
+        return {
+          kind: "dir",
+          handle: currentHandle,
+          canonicalPath: currentCanonicalPath,
+          fileIdentity: currentFileIdentity,
+        };
       } finally {
         for (let i = pinnedChain.length - 1; i >= 0; i -= 1) {
           const h = pinnedChain[i]!;
@@ -973,9 +992,10 @@ export function createWin32HandleOpsFromNativeBackend(
         }
 
         if ((attrs & WIN32_CONSTANTS.FILE_ATTRIBUTE_DIRECTORY) !== 0) {
+          const fileIdentity = readWin32FileIdentityFromFileInfoBuf(fileInfoBuf);
           handlePaths.set(handle, extracted.canonicalPath);
           transferred = true;
-          return { kind: "dir", handle, canonicalName: extracted.segment };
+          return { kind: "dir", handle, canonicalName: extracted.segment, fileIdentity };
         }
         return { kind: "file", canonicalName: extracted.segment };
       } finally {
@@ -1148,7 +1168,7 @@ function createBunFfiWin32Backend(): Win32NativeBackend | undefined {
 export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "& {",
   "$ErrorActionPreference = 'Stop'",
-  "$utf8NoBom = [System.Text.UTF8Encoding]::new($false)",
+  "$utf8NoBom = [System.Text.UTF8Encoding]::new($false, $true)",
   "$OutputEncoding = $utf8NoBom",
   "$code = @'",
   "using System;",
@@ -1291,6 +1311,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "        while (len < limit && buf[len] != '\\0') len++;",
   "        if (len == 0) return -1;",
   "        target = new string(buf, 0, len);",
+  "        if (HasUnpairedSurrogate(target)) return -1;",
   "        return 0;",
   "      }",
   "      int err = Marshal.GetLastWin32Error();",
@@ -1341,7 +1362,11 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "      var sb = new StringBuilder(cch);",
   "      uint n = GetFinalPathNameByHandleW(h, sb, (uint)cch, 0);",
   "      if (n == 0) return null;",
-  "      if (n < (uint)cch) return sb.ToString();",
+  "      if (n < (uint)cch) {",
+  "        string s = sb.ToString();",
+  "        if (s.IndexOf('\\0') >= 0 || HasUnpairedSurrogate(s)) return null;",
+  "        return s;",
+  "      }",
   "      if (n >= 32768) return null;",
   "      cch = (int)n + 1;",
   "    }",
@@ -1368,8 +1393,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "      Marshal.FreeHGlobal(namePtr);",
   "    }",
   "  }",
-  "  private static Hashtable ValidatePinnedDirHandle(IntPtr h) {",
-  "    BY_HANDLE_FILE_INFORMATION info;",
+  "  private static Hashtable ValidatePinnedDirHandle(IntPtr h, out BY_HANDLE_FILE_INFORMATION info) {",
   "    if (!GetFileInformationByHandle(h, out info)) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FILE_INFO_FAILED\"} };",
   "    if ((info.FileAttributes & 0x400u) != 0) return new Hashtable { {\"ok\", false}, {\"code\", \"REPARSE_ROOT\"} };",
   "    if ((info.FileAttributes & 0x10u) == 0) return new Hashtable { {\"ok\", false}, {\"code\", \"ENOTDIR\"} };",
@@ -1415,7 +1439,8 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "    pinnedChain.Add(current);",
   "    bool keep = false;",
   "    try {",
-  "      Hashtable rootErr = ValidatePinnedDirHandle(current);",
+  "      BY_HANDLE_FILE_INFORMATION currentInfo;",
+  "      Hashtable rootErr = ValidatePinnedDirHandle(current, out currentInfo);",
   "      if (rootErr != null) return rootErr;",
   "      string fp = QueryFinalPath(current);",
   "      if (fp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
@@ -1436,7 +1461,8 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "        }",
   "        if (IsInvalidHandle(next)) return new Hashtable { {\"ok\", false}, {\"code\", \"INVALID_HANDLE\"} };",
   "        pinnedChain.Add(next);",
-  "        Hashtable segErr = ValidatePinnedDirHandle(next);",
+  "        BY_HANDLE_FILE_INFORMATION segInfo;",
+  "        Hashtable segErr = ValidatePinnedDirHandle(next, out segInfo);",
   "        if (segErr != null) return segErr;",
   "        string segFp = QueryFinalPath(next);",
   "        if (segFp == null) return new Hashtable { {\"ok\", false}, {\"code\", \"GET_FINAL_PATH_FAILED\"} };",
@@ -1445,11 +1471,12 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "        current = next;",
   "        fp = segFp;",
   "        currentNorm = nextNorm;",
+  "        currentInfo = segInfo;",
   "      }",
   "      long id = NextId++;",
   "      Handles[id] = current;",
   "      keep = true;",
-  "      return new Hashtable { {\"ok\", true}, {\"kind\", \"dir\"}, {\"handle\", id}, {\"finalPath\", fp} };",
+  "      return new Hashtable { {\"ok\", true}, {\"kind\", \"dir\"}, {\"handle\", id}, {\"finalPath\", fp}, {\"volumeSerialNumber\", currentInfo.VolumeSerialNumber}, {\"fileIndexHigh\", currentInfo.FileIndexHigh}, {\"fileIndexLow\", currentInfo.FileIndexLow} };",
   "    } finally {",
   "      for (int i = pinnedChain.Count - 1; i >= 0; i--) {",
   "        IntPtr h = pinnedChain[i];",
@@ -1492,7 +1519,7 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "        long id = NextId++;",
   "        Handles[id] = h;",
   "        keep = true;",
-  "        return new Hashtable { {\"ok\", true}, {\"kind\", \"dir\"}, {\"handle\", id}, {\"finalPath\", fp} };",
+  "        return new Hashtable { {\"ok\", true}, {\"kind\", \"dir\"}, {\"handle\", id}, {\"finalPath\", fp}, {\"volumeSerialNumber\", info.VolumeSerialNumber}, {\"fileIndexHigh\", info.FileIndexHigh}, {\"fileIndexLow\", info.FileIndexLow} };",
   "      }",
   "      return new Hashtable { {\"ok\", true}, {\"kind\", \"file\"}, {\"finalPath\", fp} };",
   "    } finally { if (!keep && !IsInvalidHandle(h)) NtClose(h); }",
@@ -1530,7 +1557,13 @@ export const WIN32_POWERSHELL_BRIDGE_SCRIPT = [
   "      $res = @{ ok = $false; code = 'BRIDGE_EXCEPTION' }",
   "    }",
   "    if ($null -ne $reqId) { $res['id'] = $reqId }",
-  "    $bridgeOut.WriteLine((ConvertTo-Json -InputObject $res -Compress))",
+  "    try {",
+  "      $bridgeOut.WriteLine((ConvertTo-Json -InputObject $res -Compress))",
+  "    } catch {",
+  "      $errRes = @{ ok = $false; code = 'BRIDGE_ENCODING_ERROR' }",
+  "      if ($null -ne $reqId) { $errRes['id'] = $reqId }",
+  "      $bridgeOut.WriteLine((ConvertTo-Json -InputObject $errRes -Compress))",
+  "    }",
   "  }",
   "} finally { [PeekfeedWin32HandleBridge]::CloseAll(); $bridgeOut.Flush() }",
   "}",
@@ -1772,9 +1805,18 @@ function startShell() {
       handlePipeFailure(proc);
     });
   }
-  proc.stdout.setEncoding("utf8");
+  const stdoutDecoder = new TextDecoder("utf-8", { fatal: true });
   proc.stdout.on("data", (chunk) => {
-    lineBuf += chunk;
+    let decodedChunk;
+    try {
+      decodedChunk = stdoutDecoder.decode(chunk, { stream: true });
+    } catch {
+      lineBuf = "";
+      failAllPending("BRIDGE_PROTOCOL_ERROR");
+      terminateChild();
+      return;
+    }
+    lineBuf += decodedChunk;
     if (lineBuf.length > MAX_RAW_LINE_CHARS) {
       lineBuf = "";
       failAllPending("RESPONSE_TOO_LARGE");
@@ -1886,8 +1928,28 @@ interface PowerShellBridgeResponse {
   finalPath?: string;
   parentFinalPath?: string;
   reparseBase64?: string;
+  volumeSerialNumber?: number;
+  fileIndexHigh?: number;
+  fileIndexLow?: number;
   status?: number;
   code?: string;
+}
+
+function extractBridgeFileIdentity(res: PowerShellBridgeResponse): Win32FileIdentity | undefined {
+  const isUint32 = (v: unknown): v is number =>
+    typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
+  if (
+    isUint32(res.volumeSerialNumber) &&
+    isUint32(res.fileIndexHigh) &&
+    isUint32(res.fileIndexLow)
+  ) {
+    return {
+      volumeSerialNumber: res.volumeSerialNumber,
+      fileIndexHigh: res.fileIndexHigh,
+      fileIndexLow: res.fileIndexLow,
+    };
+  }
+  return undefined;
 }
 
 interface WorkerBridgeHandle {
@@ -1976,7 +2038,8 @@ function decodePublishedSlotResponse(
   const copy = new Uint8Array(len);
   copy.set(dataView.subarray(0, len));
   try {
-    return JSON.parse(Buffer.from(copy).toString("utf8")) as PowerShellBridgeResponse;
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(copy);
+    return JSON.parse(decoded) as PowerShellBridgeResponse;
   } catch {
     return null;
   }
@@ -2210,11 +2273,14 @@ export function createSyncWorkerWin32HandleOps(
           return { kind: "error", code: "NON_LOCAL_ROOT" };
         }
         bridge.handlePaths.set(res.handle, canonicalPath);
+        const fileIdentity = extractBridgeFileIdentity(res);
         const taggedHandle: WorkerBridgeHandle = Object.freeze({
           __win32BridgeGen: bridge.generation,
           id: res.handle,
         });
-        return { kind: "dir", handle: taggedHandle, canonicalPath };
+        return fileIdentity
+          ? { kind: "dir", handle: taggedHandle, canonicalPath, fileIdentity }
+          : { kind: "dir", handle: taggedHandle, canonicalPath };
       },
 
       stepComponent(dirHandle: unknown, segment: string): Win32HandleStepResult {
@@ -2293,11 +2359,14 @@ export function createSyncWorkerWin32HandleOps(
           res.handle > 0
         ) {
           bridge.handlePaths.set(res.handle, extracted.canonicalPath);
+          const fileIdentity = extractBridgeFileIdentity(res);
           const taggedHandle: WorkerBridgeHandle = Object.freeze({
             __win32BridgeGen: bridge.generation,
             id: res.handle,
           });
-          return { kind: "dir", handle: taggedHandle, canonicalName: extracted.segment };
+          return fileIdentity
+            ? { kind: "dir", handle: taggedHandle, canonicalName: extracted.segment, fileIdentity }
+            : { kind: "dir", handle: taggedHandle, canonicalName: extracted.segment };
         }
         if (res.kind === "file") {
           return { kind: "file", canonicalName: extracted.segment };
