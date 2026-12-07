@@ -4736,11 +4736,13 @@ describe("consents.ts hardening", () => {
     const workspaceDir = join(root, "repo");
     const foreignDir = join(root, "foreign");
     const brainDir = join(root, "brain");
+    const midLineBrainDir = join(root, "brain-midline");
     const configDir = join(root, "config", "peekfeed");
     const claudeDir = join(root, "claude-projects");
     mkdirSync(join(workspaceDir, ".git"), { recursive: true });
     mkdirSync(join(foreignDir, ".git"), { recursive: true });
     mkdirSync(brainDir, { recursive: true });
+    mkdirSync(midLineBrainDir, { recursive: true });
     mkdirSync(join(claudeDir, "proj"), { recursive: true });
 
     const wsFile = join(workspaceDir, "src.ts");
@@ -4777,7 +4779,7 @@ describe("consents.ts hardening", () => {
     expect(lstatSync(crlfBoundaryFile).size).toBe(Buffer.byteLength(earlierCrlf, "utf8") + TAIL_BYTES);
 
     // 3. Mid-line fragment at tailStart (preceding byte is NOT 0x0a): forged foreign JSON suffix inside an earlier line MUST be discarded.
-    const midLineFile = join(brainDir, "midline-fragment-ok.jsonl");
+    const midLineFile = join(midLineBrainDir, "midline-fragment-ok.jsonl");
     const nonLfPrefix = `{"type":"NOTE","junk":"${"b".repeat(128)}`;
     writeFileSync(midLineFile, nonLfPrefix + tailChunk);
     expect(lstatSync(midLineFile).size).toBe(Buffer.byteLength(nonLfPrefix, "utf8") + TAIL_BYTES);
@@ -4799,6 +4801,7 @@ describe("consents.ts hardening", () => {
     writeFileSync(claudeHeadBoundaryFile, `${headExactPrefix}\n{"type":"assistant","note":"trailing-after-64k"}\n`);
     expect(lstatSync(claudeHeadBoundaryFile).size).toBeGreaterThan(HEAD_BYTES);
 
+    // LF/CRLF-aligned tail conflicts already prove mixed roots without needing earlier bytes (truncated: false).
     const result = await discoverSessionsWithMeta({
       workspaceDir,
       claudeProjectsDir: claudeDir,
@@ -4822,7 +4825,27 @@ describe("consents.ts hardening", () => {
       resolveExplicitSourcePath(crlfBoundaryFile, { workspaceDir, consentStore, homeDir: root }),
     ).rejects.toThrow(/verify.*workspace/i);
 
-    const midLineSession = result.sessions.find((s) => s.sourceLocation === midLineFile);
+    const claudeHeadSession = result.sessions.find((s) => s.sourceLocation === claudeHeadBoundaryFile);
+    expect(claudeHeadSession).toMatchObject({
+      resolvable: true,
+      matchesWorkspace: true,
+      resolvedWorkspaceDir: workspaceDir,
+      branch: "feat/exact-64k",
+    });
+
+    // Mid-line fragment is discarded so the tail contains only workspaceRecord, and because earlier
+    // bytes before the 1 MiB tail were skipped, discovery marks truncated: true (blocking auto-selection).
+    consentStore.grant("antigravity", midLineBrainDir);
+    const midLineResult = await discoverSessionsWithMeta({
+      workspaceDir,
+      antigravityBrainDir: midLineBrainDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(midLineResult.truncated).toBe(true);
+    expect(pickBestWorkspaceSession(midLineResult.sessions, { truncated: midLineResult.truncated })).toBeUndefined();
+    const midLineSession = midLineResult.sessions.find((s) => s.sourceLocation === midLineFile);
     expect(midLineSession).toMatchObject({
       resolvable: true,
       matchesWorkspace: true,
@@ -4832,14 +4855,6 @@ describe("consents.ts hardening", () => {
       sourceLocation: midLineFile,
       matchesWorkspace: true,
       resolvedWorkspaceDir: workspaceDir,
-    });
-
-    const claudeHeadSession = result.sessions.find((s) => s.sourceLocation === claudeHeadBoundaryFile);
-    expect(claudeHeadSession).toMatchObject({
-      resolvable: true,
-      matchesWorkspace: true,
-      resolvedWorkspaceDir: workspaceDir,
-      branch: "feat/exact-64k",
     });
   });
 
@@ -6434,5 +6449,415 @@ describe("consents.ts hardening", () => {
     const parsedChild = JSON.parse(childRes.stdout.trim()) as { constructed: boolean; listErr: string | null };
     expect(parsedChild.constructed).toBe(true);
     expect(parsedChild.listErr).toMatch(/agent config/i);
+  });
+
+  test("revoking a matched Antigravity candidate's consent during a later candidate's scan discards the match in findSessionByBindNonce", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-bind-late-revoke");
+    const brainDir = join(root, "ag-brain-late-revoke");
+    const claudeDir = join(root, "claude-late-revoke");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    const nonce = generateBindNonce();
+    const now = Date.now();
+    // Candidate 1 (newer mtime -> scanned FIRST): Antigravity session that matches the nonce.
+    const agPath = writeJsonl(
+      join(brainDir, "conv-first-match", ".system_generated", "logs", "transcript.jsonl"),
+      now,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          {
+            id: "ag-late-1",
+            name: "run_command",
+            args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(`echo ${nonce}`) },
+          },
+        ],
+      },
+      {
+        type: "TOOL_RESPONSE",
+        step_index: 2,
+        tool_call_id: "ag-late-1",
+        name: "run_command",
+        output: `${nonce}\n`,
+      },
+    );
+    // Candidate 2 (older mtime -> scanned SECOND): Claude session with no bind execution.
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj", "second-claude.jsonl"),
+      now - 5_000,
+      { type: "assistant", uuid: "c-later-1", cwd: workspaceDir, message: { content: "idle" } },
+    );
+
+    const storeA = createConsentStore({ configDir });
+    const storeB = createConsentStore({ configDir });
+    const grant1 = storeA.grant("antigravity", brainDir);
+
+    // Positive control: without revocation during candidate 2's scan, candidate 1 matches.
+    const positive = await findSessionByBindNonce(nonce, {
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      consentStore: storeA,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(positive?.agent).toBe("antigravity");
+    expect(positive?.sourceLocation).toBe(agPath);
+
+    // Case 1: revoke candidate 1's grant while candidate 2 (Claude) is being read -> final revalidation discards the revoked match.
+    const claudeStat = lstatSync(claudePath);
+    const openedOrder: string[] = [];
+    let revokedDuringLaterScan = false;
+    const afterLaterRevoke = await findSessionByBindNonce(nonce, {
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      consentStore: storeA,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+      fsOps: {
+        openSync: ((path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+          openedOrder.push(String(path));
+          return fs.openSync(path, flags as fs.OpenMode, mode);
+        }) as typeof fs.openSync,
+        readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+          const st = fs.fstatSync(fd);
+          if (!revokedDuringLaterScan && st.ino === claudeStat.ino && st.dev === claudeStat.dev) {
+            revokedDuringLaterScan = true;
+            expect(storeB.revoke(grant1.id)?.id).toBe(grant1.id);
+          }
+          return fs.readSync(fd, buffer, offset, length, position);
+        }) as typeof fs.readSync,
+      },
+    });
+    expect(openedOrder).toEqual([agPath, claudePath]);
+    expect(revokedDuringLaterScan).toBe(true);
+    expect(afterLaterRevoke).toBeUndefined();
+
+    // Case 2: consent store becomes unreadable/corrupt (io_error) during candidate 2's scan -> fails closed with IncompleteBindScanError.
+    storeA.grant("antigravity", brainDir);
+    const consentsFile = join(configDir, "consents.json");
+    let brokeConsentDuringLaterScan = false;
+    try {
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          consentStore: storeA,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+          fsOps: {
+            readSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+              const st = fs.fstatSync(fd);
+              if (!brokeConsentDuringLaterScan && st.ino === claudeStat.ino && st.dev === claudeStat.dev) {
+                brokeConsentDuringLaterScan = true;
+                chmodSync(consentsFile, 0o644);
+              }
+              return fs.readSync(fd, buffer, offset, length, position);
+            }) as typeof fs.readSync,
+          },
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+      expect(brokeConsentDuringLaterScan).toBe(true);
+    } finally {
+      chmodSync(consentsFile, 0o600);
+    }
+  });
+
+  test("launcher GET /api/launcher/bind/:nonce revalidates Antigravity consent before reading each candidate and before returning a match", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-launcher-bind-revoke");
+    const brainDir = join(root, "ag-brain-launcher-revoke");
+    const claudeDir = join(root, "claude-launcher-revoke");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    const now = Date.now();
+    // Case A setup: Claude candidate is newer (scanned 1st); Antigravity candidate is older (scanned 2nd).
+    const claudePath = writeJsonl(
+      join(claudeDir, "proj", "cand-claude.jsonl"),
+      now,
+      { type: "assistant", uuid: "lc-1", cwd: workspaceDir, message: { content: "idle" } },
+    );
+    const agPath = writeJsonl(
+      join(brainDir, "conv-launcher-ag", ".system_generated", "logs", "transcript.jsonl"),
+      now - 2_000,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [{ id: "init-1", name: "run_command", args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify("pwd") } }],
+      },
+    );
+
+    const launcherConsentStore = createConsentStore({ configDir });
+    const externalConsentStore = createConsentStore({ configDir });
+    const grant1 = launcherConsentStore.grant("antigravity", brainDir);
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      discoverOptions: {
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      },
+      consentStore: launcherConsentStore,
+      controlFilePath: join(root, "launcher-runtime", "launcher.json"),
+      renderHtml: () => "<html><body>ok</body></html>",
+      tunnelBinaryPath: join(root, "absent-cloudflared"),
+    });
+
+    const realOpenSync = fs.openSync;
+    const realReadSync = fs.readSync;
+    const appendAgBindExecution = (targetPath: string, bindNonce: string, id: string) => {
+      fs.appendFileSync(
+        targetPath,
+        [
+          {
+            type: "PLANNER_RESPONSE",
+            step_index: 2,
+            tool_calls: [
+              {
+                id,
+                name: "run_command",
+                args: { Cwd: JSON.stringify(workspaceDir), CommandLine: JSON.stringify(`echo ${bindNonce}`) },
+              },
+            ],
+          },
+          { type: "TOOL_RESPONSE", step_index: 3, tool_call_id: id, name: "run_command", output: `${bindNonce}\n` },
+        ]
+          .map((record) => JSON.stringify(record) + "\n")
+          .join(""),
+      );
+    };
+
+    try {
+      const started = await launcher.start();
+      const { sessionBearer } = (await (
+        await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        })
+      ).json()) as { sessionBearer: string };
+
+      const createAmbiguousBind = async () => {
+        const snapRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(snapRes.status).toBe(200);
+        const snap = (await snapRes.json()) as { snapshotId: string; ambiguous: boolean; ambiguousPins: string[] };
+        expect(snap.ambiguous).toBe(true);
+        expect(snap.ambiguousPins).toHaveLength(2);
+        const bindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ snapshotId: snap.snapshotId, pins: snap.ambiguousPins }),
+        });
+        expect(bindRes.status).toBe(200);
+        return (await bindRes.json()) as { nonce: string };
+      };
+
+      // Subcase 1: Revoking the LATER Antigravity candidate's grant while scanning the EARLIER Claude candidate
+      // must abort with 409 consent_revoked WITHOUT ever opening or reading the revoked Antigravity transcript.
+      const bind1 = await createAmbiguousBind();
+      appendAgBindExecution(agPath, bind1.nonce, "ag-bind-1");
+      utimesSync(claudePath, now / 1000, now / 1000);
+      utimesSync(agPath, (now - 2_000) / 1000, (now - 2_000) / 1000);
+
+      const claudeStat = lstatSync(claudePath);
+      const openedPaths1: string[] = [];
+      let revokedDuringClaudeRead = false;
+      const openSpy1 = spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+        openedPaths1.push(String(path));
+        return realOpenSync(path, flags as fs.OpenMode, mode);
+      });
+      const readSpy1 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        if (!revokedDuringClaudeRead && typeof position === "number") {
+          const st = fs.fstatSync(fd);
+          if (st.ino === claudeStat.ino && st.dev === claudeStat.dev) {
+            revokedDuringClaudeRead = true;
+            expect(externalConsentStore.revoke(grant1.id)?.id).toBe(grant1.id);
+          }
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      });
+      try {
+        const poll1 = await fetch(`${started.localUrl}/api/launcher/bind/${encodeURIComponent(bind1.nonce)}`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(poll1.status).toBe(409);
+        expect(await poll1.json()).toEqual({ error: "consent_revoked" });
+      } finally {
+        openSpy1.mockRestore();
+        readSpy1.mockRestore();
+      }
+      expect(revokedDuringClaudeRead).toBe(true);
+      expect(openedPaths1).toContain(claudePath);
+      expect(openedPaths1).not.toContain(agPath);
+
+      // Subcase 2: Antigravity candidate is newer (scanned 1st and matches), and its grant is revoked while
+      // scanning the LATER Claude candidate -> final pre-return check rejects with 409 consent_revoked.
+      const grant2 = launcherConsentStore.grant("antigravity", brainDir);
+      const laterNow = Date.now() + 10_000;
+      utimesSync(agPath, laterNow / 1000, laterNow / 1000);
+      utimesSync(claudePath, (laterNow - 2_000) / 1000, (laterNow - 2_000) / 1000);
+
+      const bind2 = await createAmbiguousBind();
+      appendAgBindExecution(agPath, bind2.nonce, "ag-bind-2");
+      utimesSync(agPath, laterNow / 1000, laterNow / 1000);
+
+      let revokedAfterAgMatch = false;
+      const readSpy2 = spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+        if (!revokedAfterAgMatch && typeof position === "number") {
+          const st = fs.fstatSync(fd);
+          if (st.ino === claudeStat.ino && st.dev === claudeStat.dev) {
+            revokedAfterAgMatch = true;
+            expect(externalConsentStore.revoke(grant2.id)?.id).toBe(grant2.id);
+          }
+        }
+        return realReadSync(fd, buffer, offset, length, position);
+      });
+      try {
+        const poll2 = await fetch(`${started.localUrl}/api/launcher/bind/${encodeURIComponent(bind2.nonce)}`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(poll2.status).toBe(409);
+        expect(await poll2.json()).toEqual({ error: "consent_revoked" });
+      } finally {
+        readSpy2.mockRestore();
+      }
+      expect(revokedAfterAgMatch).toBe(true);
+    } finally {
+      await launcher.close();
+    }
+  });
+
+  test("marks >1 MiB Antigravity transcript with foreign prefix and workspace-only tail as truncated so auto-selection and bind fail closed", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo-mixed-prefix");
+    const foreignDir = join(root, "repo-foreign-prefix");
+    const brainDir = join(root, "ag-brain-mixed-prefix");
+    const foreignOnlyBrainDir = join(root, "ag-brain-foreign-tail");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(foreignDir, ".git"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(foreignOnlyBrainDir, { recursive: true });
+
+    const wsFile = join(workspaceDir, "app.ts");
+    writeFileSync(wsFile, "export const v = 1;\n");
+
+    const nonce = generateBindNonce();
+    const mixedTranscriptPath = join(brainDir, "conv-mixed-over-1mib", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(mixedTranscriptPath), { recursive: true });
+    // Uninspected prefix names a different repository before >1 MiB of padding; final 1 MiB tail names ONLY workspaceDir.
+    writeFileSync(
+      mixedTranscriptPath,
+      planner({ Cwd: foreignDir }) +
+        JSON.stringify({ type: "NOTE", pad: "m".repeat(1024 * 1024 + 4096) }) +
+        "\n" +
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 10,
+          tool_calls: [
+            {
+              id: "ag-mixed-bind-1",
+              name: "run_command",
+              args: { Cwd: JSON.stringify(workspaceDir), Path: JSON.stringify(wsFile), CommandLine: JSON.stringify(`echo ${nonce}`) },
+            },
+          ],
+        }) +
+        "\n" +
+        JSON.stringify({ type: "TOOL_RESPONSE", step_index: 11, tool_call_id: "ag-mixed-bind-1", name: "run_command", output: `${nonce}\n` }) +
+        "\n",
+    );
+    expect(lstatSync(mixedTranscriptPath).size).toBeGreaterThan(1024 * 1024);
+
+    const consentStore = createConsentStore({ configDir });
+    consentStore.grant("antigravity", brainDir);
+
+    const meta = await discoverSessionsWithMeta({
+      workspaceDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(meta.truncated).toBe(true);
+    expect(pickBestWorkspaceSession(meta.sessions, { truncated: meta.truncated })).toBeUndefined();
+    expect(analyzeDiscoveredSessions(meta.sessions, undefined, { truncated: meta.truncated })).toMatchObject({
+      truncated: true,
+      focusId: null,
+    });
+
+    const discovered = await discoverSessions({
+      workspaceDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(isDiscoveryTruncated(discovered)).toBe(true);
+    expect(pickBestWorkspaceSession(discovered)).toBeUndefined();
+    expect(analyzeDiscoveredSessions(discovered)).toMatchObject({
+      truncated: true,
+      focusId: null,
+    });
+
+    await expect(
+      resolveAutoDetectedShareSession({
+        workspaceDir,
+        antigravityBrainDir: brainDir,
+        includeDefaultAgentDirs: false,
+      }),
+    ).rejects.toThrow(/truncated/i);
+
+    await expect(
+      findSessionByBindNonce(nonce, {
+        workspaceDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      }),
+    ).rejects.toThrow(IncompleteBindScanError);
+
+    // Control: a >1 MiB Antigravity transcript whose tail ALREADY proves it is out-of-workspace (foreignDir only)
+    // does NOT falsely poison discovery truncation for workspaceDir.
+    const foreignTailPath = join(foreignOnlyBrainDir, "conv-foreign-tail", ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(foreignTailPath), { recursive: true });
+    writeFileSync(
+      foreignTailPath,
+      JSON.stringify({ type: "NOTE", pad: "f".repeat(1024 * 1024 + 4096) }) +
+        "\n" +
+        planner({ Cwd: foreignDir }),
+    );
+    const foreignConsentStore = createConsentStore({ configDir: join(root, "config-foreign", "peekfeed") });
+    foreignConsentStore.grant("antigravity", foreignOnlyBrainDir);
+    const foreignMeta = await discoverSessionsWithMeta({
+      workspaceDir,
+      consentStore: foreignConsentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(foreignMeta.truncated).toBe(false);
+    expect(foreignMeta.sessions).toHaveLength(1);
+    expect(foreignMeta.sessions[0]).toMatchObject({
+      sourceLocation: foreignTailPath,
+      matchesWorkspace: false,
+      resolvedWorkspaceDir: foreignDir,
+    });
   });
 });

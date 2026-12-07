@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { AntigravitySessionParser } from "../adapters/antigravity.ts";
 import {
   AmbiguousBindNonceError,
+  BindConsentRevokedError,
   formatBindCommand,
   generateBindNonce,
   IncompleteBindScanError,
@@ -2037,6 +2038,12 @@ export class PeekfeedLauncherServer {
               ino: c.session.ino,
               candidate: c,
             })),
+            undefined,
+            undefined,
+            {
+              consentStore: this.consentStore,
+              onRevokedConsent: "throw",
+            },
           );
           if (!matched) {
             sendJson(res, 200, { status: "pending", matched: false });
@@ -2051,6 +2058,11 @@ export class PeekfeedLauncherServer {
           });
           return;
         } catch (err) {
+          if (err instanceof BindConsentRevokedError) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "consent_revoked" });
+            return;
+          }
           if (err instanceof AmbiguousBindNonceError) {
             this.activeBinds.delete(nonce);
             sendJson(res, 409, { error: "ambiguous_bind_nonce" });

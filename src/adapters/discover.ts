@@ -549,14 +549,21 @@ function metadataForAntigravity(
     if (hasSomeGitRoot && hasMissingGitRoot) {
       return { allPathsInWorkspace: false };
     }
+    let project: VerifiedPath | undefined;
     if (hasSomeGitRoot) {
       const roots = new Set(resolvedRoots.filter((root): root is string => root !== undefined));
       if (roots.size !== 1) return { allPathsInWorkspace };
       const [root] = roots;
-      return { root: root ? canonicalDirectory(root) : undefined, allPathsInWorkspace };
+      project = root ? canonicalDirectory(root) : undefined;
+    } else {
+      // No-Git fallback applies ONLY when ALL extracted paths lack a Git root and every one is contained.
+      project = allPathsInWorkspace ? workspace : undefined;
     }
-    // No-Git fallback applies ONLY when ALL extracted paths lack a Git root and every one is contained.
-    return { root: allPathsInWorkspace ? workspace : undefined, allPathsInWorkspace };
+    // When earlier bytes before the 1 MiB tail were skipped, tail-only paths cannot establish
+    // workspace exclusivity across the full transcript — mark indeterminate unless the tail
+    // already proves the transcript is out-of-workspace / non-matching.
+    const indeterminate = hasPrecedingByte && matchesAntigravityWorkspace(workspace, project, allPathsInWorkspace);
+    return { root: project, allPathsInWorkspace, indeterminate };
   } catch (error) {
     if (error instanceof IndeterminateDiscoveryIoError) {
       throw error;

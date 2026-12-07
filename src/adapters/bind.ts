@@ -122,6 +122,30 @@ export class IncompleteBindScanError extends Error {
   }
 }
 
+/**
+ * Thrown when a bind-nonce scan configured to abort on revocation detects that an Antigravity
+ * candidate's directory consent was revoked before or during scanning.
+ */
+export class BindConsentRevokedError extends Error {
+  constructor() {
+    super("Bind nonce scan aborted: Antigravity directory consent was revoked");
+    this.name = "BindConsentRevokedError";
+  }
+}
+
+export interface BindScanConsentOptions {
+  /** Consent store used to revalidate Antigravity candidates before read, after match, and before return. */
+  consentStore?: DirectoryConsentStore;
+  /** Optional explicit Antigravity brain directory override matching discovery options. */
+  antigravityBrainDir?: string;
+  /**
+   * How to handle revoked/invalid Antigravity consent during candidate scanning:
+   * - `"skip"` (default): skip/discard unauthorized candidates without reading them.
+   * - `"throw"`: throw {@link BindConsentRevokedError} immediately without reading the revoked candidate.
+   */
+  onRevokedConsent?: "skip" | "throw";
+}
+
 export interface BindScanFsOps {
   realpathSync?: typeof realpathSync;
   lstatSync?: typeof lstatSync;
@@ -1919,8 +1943,11 @@ function scanFileTailForBindExecution(
 /**
  * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
  * Returns the single matching candidate, `undefined` when none match, throws
- * {@link AmbiguousBindNonceError} when more than one candidate matched, and throws
- * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate.
+ * {@link AmbiguousBindNonceError} when more than one candidate matched, throws
+ * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate
+ * or when Antigravity consent verification encounters an I/O error, and throws
+ * {@link BindConsentRevokedError} when `consentOptions.onRevokedConsent === "throw"` and an
+ * Antigravity candidate's consent is revoked before reading, after matching, or before returning.
  */
 export function scanCandidatesForBindNonce<
   T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
@@ -1929,40 +1956,21 @@ export function scanCandidatesForBindNonce<
   candidates: readonly T[],
   maxScanBytes?: number,
   fsOps?: BindScanFsOps,
+  consentOptions?: BindScanConsentOptions,
 ): T | undefined {
   assertBindNonce(nonce);
   const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
-  const matches = new Map<string, T>();
-  let unreadableCandidates = 0;
-  for (const candidate of candidates) {
-    const outcome = scanFileTailForBindExecution(
-      candidate.sourceLocation,
-      candidate.agent,
-      nonce,
-      scanBytes,
-      {
-        dev: candidate.dev,
-        ino: candidate.ino,
-      },
-      fsOps,
-    );
-    if (outcome === "match") {
-      matches.set(candidate.sourceLocation, candidate);
-    } else if (outcome === "unreadable") {
-      unreadableCandidates += 1;
-    }
-  }
-  if (matches.size > 1) throw new AmbiguousBindNonceError();
-  if (matches.size === 1 && unreadableCandidates > 0) {
-    throw new IncompleteBindScanError({
-      scannedCandidates: candidates.length,
-      omittedCandidates: 0,
-      discoveryTruncated: false,
-      unreadableCandidates,
-    });
-  }
-  const [match] = matches.values();
-  return match;
+  return scanCandidateListForBindNonce({
+    nonce,
+    candidates,
+    scanBytes,
+    fsOps,
+    consentStore: consentOptions?.consentStore,
+    antigravityBrainDir: consentOptions?.antigravityBrainDir,
+    onRevokedConsent: consentOptions?.onRevokedConsent ?? "skip",
+    omittedCandidates: 0,
+    discoveryTruncated: false,
+  });
 }
 
 function checkSnapshotConsent(
@@ -2021,6 +2029,106 @@ function checkAntigravityCandidateConsent(
   return { snapshot, status: sawIoError ? "io_error" : "invalid" };
 }
 
+function scanCandidateListForBindNonce<
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
+>(options: {
+  nonce: string;
+  candidates: readonly T[];
+  scanBytes: number;
+  fsOps?: BindScanFsOps;
+  consentStore?: DirectoryConsentStore;
+  antigravityBrainDir?: string;
+  onRevokedConsent: "skip" | "throw";
+  omittedCandidates: number;
+  discoveryTruncated: boolean;
+}): T | undefined {
+  const {
+    nonce,
+    candidates,
+    scanBytes,
+    fsOps,
+    consentStore,
+    antigravityBrainDir,
+    onRevokedConsent,
+    omittedCandidates,
+  } = options;
+  // Scan every candidate (no early return) so a second match or unreadable candidate is detected and binding fails closed.
+  const matches = new Map<string, T>();
+  let unreadableCandidates = 0;
+  let consentSnapshot: DirectoryConsentSnapshot | undefined;
+  let consentSnapshotErrored = false;
+
+  const verifyAntigravityConsent = (sourceLocation: string): boolean => {
+    if (!consentStore) return true;
+    const checked = checkAntigravityCandidateConsent(
+      consentStore,
+      consentSnapshot,
+      sourceLocation,
+      antigravityBrainDir,
+    );
+    consentSnapshot = checked.snapshot;
+    if (checked.status === "io_error") {
+      consentSnapshotErrored = true;
+      return false;
+    }
+    if (checked.status !== "valid") {
+      if (onRevokedConsent === "throw") {
+        throw new BindConsentRevokedError();
+      }
+      return false;
+    }
+    return true;
+  };
+
+  for (const candidate of candidates) {
+    if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
+      continue;
+    }
+    const outcome = scanFileTailForBindExecution(
+      candidate.sourceLocation,
+      candidate.agent,
+      nonce,
+      scanBytes,
+      {
+        dev: candidate.dev,
+        ino: candidate.ino,
+      },
+      fsOps,
+    );
+    if (outcome === "match") {
+      if (candidate.agent === "antigravity" && !verifyAntigravityConsent(candidate.sourceLocation)) {
+        continue;
+      }
+      matches.set(candidate.sourceLocation, candidate);
+    } else if (outcome === "unreadable") {
+      unreadableCandidates += 1;
+    }
+  }
+  if (matches.size > 1) throw new AmbiguousBindNonceError();
+
+  // Revalidate the final matched Antigravity session after all candidates finish scanning so a
+  // revocation occurring during a later candidate's scan can never return a revoked match.
+  let [match] = matches.values();
+  if (match && match.agent === "antigravity" && !verifyAntigravityConsent(match.sourceLocation)) {
+    matches.delete(match.sourceLocation);
+    match = undefined;
+  }
+
+  const discoveryTruncated = options.discoveryTruncated || consentSnapshotErrored;
+  if (
+    discoveryTruncated ||
+    (matches.size === 1 && (omittedCandidates > 0 || unreadableCandidates > 0))
+  ) {
+    throw new IncompleteBindScanError({
+      scannedCandidates: candidates.length,
+      omittedCandidates,
+      discoveryTruncated,
+      unreadableCandidates,
+    });
+  }
+  return match;
+}
+
 /**
  * Find the single session that executed `echo <nonce>`. Returns `undefined` when none did,
  * throws {@link AmbiguousBindNonceError} when several did, and throws
@@ -2077,76 +2185,17 @@ export async function findSessionByBindNonce(
 
   await onCandidatesDiscovered?.(candidates);
 
-  // Scan every candidate (no early return) so a second match or unreadable candidate is detected and binding fails closed.
-  const matches = new Map<string, DiscoveredSession>();
-  let unreadableCandidates = 0;
-  let consentSnapshot: DirectoryConsentSnapshot | undefined;
-  let consentSnapshotErrored = false;
-  for (const session of candidates) {
-    if (session.agent === "antigravity" && discoverOptions.consentStore) {
-      const checked = checkAntigravityCandidateConsent(
-        discoverOptions.consentStore,
-        consentSnapshot,
-        session.sourceLocation,
-        discoverOptions.antigravityBrainDir,
-      );
-      consentSnapshot = checked.snapshot;
-      if (checked.status === "io_error") {
-        consentSnapshotErrored = true;
-        continue;
-      }
-      if (checked.status !== "valid") {
-        continue;
-      }
-    }
-    const outcome = scanFileTailForBindExecution(
-      session.sourceLocation,
-      session.agent,
-      nonce,
-      scanBytes,
-      {
-        dev: session.dev,
-        ino: session.ino,
-      },
-      fsOps,
-    );
-    if (outcome === "match") {
-      if (session.agent === "antigravity" && discoverOptions.consentStore) {
-        const rechecked = checkAntigravityCandidateConsent(
-          discoverOptions.consentStore,
-          consentSnapshot,
-          session.sourceLocation,
-          discoverOptions.antigravityBrainDir,
-        );
-        consentSnapshot = rechecked.snapshot;
-        if (rechecked.status === "io_error") {
-          consentSnapshotErrored = true;
-          continue;
-        }
-        if (rechecked.status !== "valid") {
-          continue;
-        }
-      }
-      matches.set(session.sourceLocation, session);
-    } else if (outcome === "unreadable") {
-      unreadableCandidates += 1;
-    }
-  }
-  if (matches.size > 1) throw new AmbiguousBindNonceError();
-  const discoveryTruncated = truncated || limitTruncated || consentSnapshotErrored;
-  if (
-    discoveryTruncated ||
-    (matches.size === 1 && (omittedCandidates > 0 || unreadableCandidates > 0))
-  ) {
-    throw new IncompleteBindScanError({
-      scannedCandidates: candidates.length,
-      omittedCandidates,
-      discoveryTruncated,
-      unreadableCandidates,
-    });
-  }
-  const [match] = matches.values();
-  return match;
+  return scanCandidateListForBindNonce({
+    nonce,
+    candidates,
+    scanBytes,
+    fsOps,
+    consentStore: discoverOptions.consentStore,
+    antigravityBrainDir: discoverOptions.antigravityBrainDir,
+    onRevokedConsent: "skip",
+    omittedCandidates,
+    discoveryTruncated: truncated || limitTruncated,
+  });
 }
 
 function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
