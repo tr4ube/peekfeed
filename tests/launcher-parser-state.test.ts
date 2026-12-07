@@ -11555,4 +11555,155 @@ describe("Astra re-review regressions (anchored Claude paths, strict tool IDs, a
       codexSession.stop();
     }
   });
+
+  test("CodexSessionParser keeps emitting fresh exec_command_begin/end pairs across completed-call tracking rollover", () => {
+    const parser = new CodexSessionParser({
+      maxPendingCalls: 1,
+      maxTrackedCallIds: 1,
+    });
+
+    const parse = (record: unknown): RawAgentEvent[] => parser.parseLine(JSON.stringify(record));
+
+    parse({
+      timestamp: 4000,
+      type: "session_meta",
+      payload: { cwd: workspaceDir, git: { branch: "main" } },
+    });
+
+    // Sequential exec_command_begin/exec_command_end pairs beyond capacity=1 must all emit cleanly
+    // because each prior call finished cleanly before rolling out of `startedCalls`.
+    for (let i = 1; i <= 4; i += 1) {
+      const callId = `seq-exec-${i}`;
+      const start = parse({
+        timestamp: 4000 + i * 2,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: callId,
+          command: ["echo", `step-${i}`],
+          cwd: workspaceDir,
+        },
+      });
+      expect(start).toHaveLength(1);
+      expect(start[0]!.kind).toBe("tool_call");
+      expect(parser.getStats().hasEvictedCalls).toBe(false);
+
+      const end = parse({
+        timestamp: 4001 + i * 2,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: callId,
+          stdout: `SYNTHETIC_SEQ_OUT_${i}`,
+        },
+      });
+      expect(end).toHaveLength(1);
+      expect(end[0]!.kind).toBe("tool_call");
+      if (end[0]!.kind === "tool_call") {
+        expect(end[0]!.rawStdout).toBe(`SYNTHETIC_SEQ_OUT_${i}`);
+      }
+      expect(parser.getStats().hasEvictedCalls).toBe(false);
+    }
+
+    // A completed function_call followed by fresh exec_command_begin/end pairs also continues to emit.
+    const completedFnStart = parse({
+      timestamp: 4020,
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        call_id: "completed-fn-1",
+        name: "read_file",
+        arguments: JSON.stringify({ file_path: "src/safe.ts" }),
+      },
+    });
+    expect(completedFnStart).toHaveLength(1);
+    const completedFnOut = parse({
+      timestamp: 4021,
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "completed-fn-1",
+        output: "safe file contents",
+      },
+    });
+    expect(completedFnOut).toHaveLength(1);
+    expect(parser.getStats().hasEvictedCalls).toBe(false);
+
+    const postFnExecBegin = parse({
+      timestamp: 4022,
+      type: "event_msg",
+      payload: {
+        type: "exec_command_begin",
+        call_id: "seq-exec-post-fn",
+        command: ["echo", "post-fn"],
+        cwd: workspaceDir,
+      },
+    });
+    expect(postFnExecBegin).toHaveLength(1);
+    const postFnExecEnd = parse({
+      timestamp: 4023,
+      type: "event_msg",
+      payload: {
+        type: "exec_command_end",
+        call_id: "seq-exec-post-fn",
+        stdout: "SYNTHETIC_POST_FN_OUT",
+      },
+    });
+    expect(postFnExecEnd).toHaveLength(1);
+    if (postFnExecEnd[0]!.kind === "tool_call") {
+      expect(postFnExecEnd[0]!.rawStdout).toBe("SYNTHETIC_POST_FN_OUT");
+    }
+    expect(parser.getStats().hasEvictedCalls).toBe(false);
+
+    // Once an INCOMPLETE pending call IS evicted before finishing, fail-closed suppression engages.
+    expect(
+      parse({
+        timestamp: 4030,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "incomplete-blocked-1",
+          name: "read_file",
+          arguments: JSON.stringify({ file_path: ".env" }),
+        },
+      }),
+    ).toHaveLength(1);
+    expect(
+      parse({
+        timestamp: 4031,
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "evictor-2",
+          name: "read_file",
+          arguments: JSON.stringify({ file_path: "src/safe.ts" }),
+        },
+      }),
+    ).toHaveLength(1);
+    expect(parser.getStats().hasEvictedCalls).toBe(true);
+
+    expect(
+      parse({
+        timestamp: 4032,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_begin",
+          call_id: "incomplete-blocked-1",
+          command: ["sh", "-c", "true"],
+          cwd: workspaceDir,
+        },
+      }),
+    ).toHaveLength(0);
+    expect(
+      parse({
+        timestamp: 4033,
+        type: "event_msg",
+        payload: {
+          type: "exec_command_end",
+          call_id: "incomplete-blocked-1",
+          stdout: "SYNTHETIC_EVICTED_INCOMPLETE_SECRET",
+        },
+      }),
+    ).toHaveLength(0);
+  });
 });

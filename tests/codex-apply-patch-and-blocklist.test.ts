@@ -301,10 +301,11 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
       }
       expect(moveDirEv!.context?.repoPath).toBe(sub);
       expect(moveDirEv!.context?.extraPaths).toContain(join(sub, "escape-dir/moved.ts"));
+      // Relative `escape-dir/moved.ts` resolves directly against verified `context.repoPath` (`sub`).
       expect(verifyEventWorkspaceContainment(moveDirEv!, ws)).toEqual({
         allowed: false,
         reason: "workspace_drift",
-        offendingPath: join(sub, "escape-dir/moved.ts"),
+        offendingPath: "escape-dir/moved.ts",
       });
 
       const symlinkMoveFilePatch = [
@@ -323,10 +324,11 @@ describe("Codex apply_patch multi-file & Move to: security hardening", () => {
         customApplyPatch(symlinkMoveFilePatch),
       );
       expect(moveFileEv!.context?.extraPaths).toContain(join(sub, "link.ts"));
+      // Relative `link.ts` resolves directly against verified `context.repoPath` (`sub`).
       expect(verifyEventWorkspaceContainment(moveFileEv!, ws)).toEqual({
         allowed: false,
         reason: "workspace_drift",
-        offendingPath: join(sub, "link.ts"),
+        offendingPath: "link.ts",
       });
     } finally {
       rmSync(root, { recursive: true, force: true });

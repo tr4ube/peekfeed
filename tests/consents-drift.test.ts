@@ -227,6 +227,152 @@ describe("workspace drift", () => {
       expect(verifyEventWorkspaceContainment(badSubEv!, workspace).allowed).toBe(false);
     }
   });
+
+  test("resolves relative generic event targets against verified context.repoPath subdirectory", () => {
+    const root = fixture();
+    const workspace = join(root, "repo");
+    const sub = join(workspace, "sub");
+    const outside = join(root, "outside");
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    // Benign file at workspace root with the same relative name as the escaping symlink in `sub/`.
+    writeFileSync(join(workspace, "target.txt"), "safe root file\n");
+    writeFileSync(join(outside, "secret.txt"), "SYNTHETIC_OUTSIDE_SECRET\n");
+    symlinkSync(join(outside, "secret.txt"), join(sub, "target.txt"), "file");
+    writeFileSync(join(sub, "safe.txt"), "safe subdir file\n");
+    symlinkSync(outside, join(workspace, "escape-dir"), "dir");
+
+    for (const repoPath of [sub, "sub"]) {
+      // Relative `filePath` on `file_change` resolves inside `sub/`, catching the escaping symlink.
+      const fileChangeEv = parseGenericEventLine(JSON.stringify({
+        id: "gen-fc-symlink",
+        ts: 2000,
+        kind: "file_change",
+        filePath: "target.txt",
+        changeType: "modify",
+        diffSummary: "modify target.txt",
+        context: { repoPath },
+      }));
+      expect(fileChangeEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(fileChangeEv!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "target.txt",
+      });
+
+      // Relative `filePath` on `tool_call`, `touchedFiles` on `subagent_event`, and `extraPaths` also resolve inside `sub/`.
+      const toolCallEv = parseGenericEventLine(JSON.stringify({
+        id: "gen-tc-symlink",
+        ts: 2001,
+        kind: "tool_call",
+        toolName: "read_file",
+        summary: "read target.txt",
+        filePath: "target.txt",
+        context: { repoPath },
+      }));
+      expect(toolCallEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(toolCallEv!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "target.txt",
+      });
+
+      const subagentEv = parseGenericEventLine(JSON.stringify({
+        id: "gen-sub-symlink",
+        ts: 2002,
+        kind: "subagent_event",
+        parentEventId: "p1",
+        childId: "c1",
+        title: "Worker",
+        status: "done",
+        touchedFiles: ["safe.txt", "target.txt"],
+        context: { repoPath },
+      }));
+      expect(subagentEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(subagentEv!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "target.txt",
+      });
+
+      const extraPathsEv = parseGenericEventLine(JSON.stringify({
+        id: "gen-extra-symlink",
+        ts: 2003,
+        kind: "message",
+        role: "assistant",
+        text: "checked",
+        context: { repoPath, extraPaths: ["target.txt"] },
+      }));
+      expect(extraPathsEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(extraPathsEv!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "target.txt",
+      });
+
+      // Positive control: a real file inside `sub/` is allowed.
+      const safeEv = parseGenericEventLine(JSON.stringify({
+        id: "gen-fc-safe",
+        ts: 2004,
+        kind: "file_change",
+        filePath: "safe.txt",
+        changeType: "modify",
+        diffSummary: "modify safe.txt",
+        context: { repoPath },
+      }));
+      expect(safeEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(safeEv!, workspace)).toEqual({ allowed: true });
+
+      // Relative parent-traversal escaping `repoPath` is rejected.
+      const parentEscapeEv = parseGenericEventLine(JSON.stringify({
+        id: "gen-fc-parent",
+        ts: 2005,
+        kind: "file_change",
+        filePath: "../target.txt",
+        changeType: "modify",
+        diffSummary: "escape sub",
+        context: { repoPath },
+      }));
+      expect(parentEscapeEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(parentEscapeEv!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "../target.txt",
+      });
+    }
+
+    // Absent `context.repoPath` falls back to workspace root (`workspace/target.txt` is safe).
+    const rootFallbackEv = parseGenericEventLine(JSON.stringify({
+      id: "gen-fc-root",
+      ts: 2006,
+      kind: "file_change",
+      filePath: "target.txt",
+      changeType: "modify",
+      diffSummary: "modify root target.txt",
+    }));
+    expect(rootFallbackEv).not.toBeNull();
+    expect(verifyEventWorkspaceContainment(rootFallbackEv!, workspace)).toEqual({ allowed: true });
+
+    // Outside or symlink-escaping `context.repoPath` is rejected.
+    for (const badRepoPath of [outside, "../outside", join(workspace, "escape-dir"), "escape-dir"]) {
+      const outsideRepoEv = parseGenericEventLine(JSON.stringify({
+        id: "gen-bad-repo",
+        ts: 2007,
+        kind: "file_change",
+        filePath: "safe.txt",
+        changeType: "modify",
+        diffSummary: "outside repo",
+        context: { repoPath: badRepoPath },
+      }));
+      expect(outsideRepoEv).not.toBeNull();
+      expect(verifyEventWorkspaceContainment(outsideRepoEv!, workspace)).toEqual({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: badRepoPath,
+      });
+    }
+  });
 });
 
 describe("Antigravity discovery", () => {

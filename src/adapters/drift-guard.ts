@@ -72,7 +72,39 @@ export function verifyEventWorkspaceContainment(
     }
   }
 
-  const paths: unknown[] = [event.context?.repoPath, event.context?.sourcePath];
+  let relativeBase = canonicalWorkspaceRoot;
+  const rawRepoPath: unknown = event.context?.repoPath;
+  if (rawRepoPath !== undefined) {
+    if (typeof rawRepoPath !== "string" || rawRepoPath.length === 0) {
+      return {
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: formatMalformedPath(rawRepoPath),
+      };
+    }
+    try {
+      const absolute = isAbsolute(rawRepoPath);
+      // Preserve intermediate symlinks and dot segments for the filesystem lookup.
+      const target = absolute
+        ? rawRepoPath
+        : `${canonicalWorkspaceRoot}${canonicalWorkspaceRoot.endsWith(sep) ? "" : sep}${rawRepoPath}`;
+      if (absolute || !escapesRelativeRoot(rawRepoPath)) {
+        const canonicalRepoPath = canonicalizePath(target);
+        if (isWithin(canonicalWorkspaceRoot, canonicalRepoPath)) {
+          relativeBase = canonicalRepoPath;
+        } else {
+          return { allowed: false, reason: "workspace_drift", offendingPath: rawRepoPath };
+        }
+      } else {
+        return { allowed: false, reason: "workspace_drift", offendingPath: rawRepoPath };
+      }
+    } catch {
+      // Unverifiable paths fail closed.
+      return { allowed: false, reason: "workspace_drift", offendingPath: rawRepoPath };
+    }
+  }
+
+  const paths: unknown[] = [event.context?.sourcePath];
 
   const rawExtraPaths: unknown = event.context?.extraPaths;
   if (rawExtraPaths !== undefined) {
@@ -134,7 +166,9 @@ export function verifyEventWorkspaceContainment(
     try {
       const absolute = isAbsolute(path);
       // Preserve intermediate symlinks and dot segments for the filesystem lookup.
-      const target = absolute ? path : `${canonicalWorkspaceRoot}${sep}${path}`;
+      const target = absolute
+        ? path
+        : `${relativeBase}${relativeBase.endsWith(sep) ? "" : sep}${path}`;
       if ((absolute || !escapesRelativeRoot(path)) &&
           isWithin(canonicalWorkspaceRoot, canonicalizePath(target))) continue;
     } catch {

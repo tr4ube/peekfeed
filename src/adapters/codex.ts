@@ -186,6 +186,8 @@ interface CallTrack {
   observedFiles: string[];
   /** More than MAX_OBSERVED_PATHS_PER_CALL distinct paths were named; the lists are incomplete. */
   overflowed: boolean;
+  /** True once `finishToolCall` completed this call cleanly (distinguishes ordinary rollover from incomplete eviction). */
+  completed: boolean;
 }
 
 interface PendingCall {
@@ -359,10 +361,12 @@ export class CodexSessionParser {
   /** call_ids that already produced a tool_call start (function_call vs. exec_command_begin). */
   private readonly startedCalls = new Map<string, CallTrack>();
   /**
-   * Sticky bounded indicator that at least one tool call was evicted (or zero-cap dropped) from
-   * `pendingCalls` or `startedCalls`. Once true, a mirrored `exec_command_begin` for an untracked
-   * call_id cannot be distinguished from a mirror whose original `function_call` (and its blocked
-   * path/arguments) was evicted, so it fails closed.
+   * Sticky bounded indicator that at least one incomplete/pending tool call was evicted (or
+   * zero-cap dropped) before completing. Ordinary eviction of a completed call from `startedCalls`
+   * does NOT trip this flag so fresh `exec_command_begin`/`exec_command_end` pairs continue to
+   * emit after tracking-cap rollover. Once true, an untracked mirrored `exec_command_begin`
+   * cannot be distinguished from a late mirror of an evicted incomplete `function_call` whose
+   * blocked path/arguments were dropped, so it fails closed.
    */
   private hasEvictedCalls = false;
   /**
@@ -457,18 +461,32 @@ export class CodexSessionParser {
       return;
     }
     while (this.startedCalls.size >= this.maxTrackedCallIds) {
-      // Prefer evicting a completed/evicted call; a pending call keeps its own track regardless.
+      // Prefer evicting a completed call (ordinary rollover) over an already-evicted non-pending
+      // call, and prefer both over a still-pending call (a pending call keeps its own track regardless).
       let victim: string | undefined;
-      for (const key of this.startedCalls.keys()) {
+      let nonPendingFallback: string | undefined;
+      for (const [key, entry] of this.startedCalls.entries()) {
         victim ??= key;
         if (!this.pendingCalls.has(key)) {
-          victim = key;
-          break;
+          if (entry.completed) {
+            victim = key;
+            break;
+          }
+          nonPendingFallback ??= key;
         }
       }
       if (victim === undefined) break;
-      this.startedCalls.delete(victim);
-      this.hasEvictedCalls = true;
+      const selected =
+        !this.pendingCalls.has(victim) && this.startedCalls.get(victim)?.completed
+          ? victim
+          : (nonPendingFallback ?? victim);
+      const selectedTrack = this.startedCalls.get(selected);
+      this.startedCalls.delete(selected);
+      // Only flag unsafe eviction when evicting a still-pending or incomplete/invalidated call;
+      // ordinary rollover of a cleanly completed call must not suppress future fresh shell calls.
+      if (this.pendingCalls.has(selected) || !selectedTrack?.completed) {
+        this.hasEvictedCalls = true;
+      }
     }
     this.startedCalls.set(callId, track);
   }
@@ -542,6 +560,7 @@ export class CodexSessionParser {
       observedDirs: [],
       observedFiles: [],
       overflowed: false,
+      completed: false,
     };
 
     // A mirrored start (function_call vs. exec_command_begin) is dropped only when its effective
@@ -599,6 +618,7 @@ export class CodexSessionParser {
     const call = this.pendingCalls.get(callId);
     if (!call) return [];
     this.pendingCalls.delete(callId);
+    call.track.completed = true;
     const context = cloneContext(call.context);
     const { track } = call;
     // The completion is attributed to the first explicit directory any start named (else the first
