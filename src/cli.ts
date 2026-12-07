@@ -11,6 +11,7 @@ import { ClaudeCodeAdapter } from "./adapters/claude.ts";
 import { CodexCliAdapter } from "./adapters/codex.ts";
 import { discoverSessions, pickBestWorkspaceSession } from "./adapters/discover.ts";
 import { GenericJsonlAdapter } from "./adapters/generic.ts";
+import { normalizeFileIdentityId, type FileIdentityId } from "./adapters/jsonl-tailer.ts";
 import { T3ThreadAdapter } from "./adapters/t3-thread.ts";
 import type { PublisherAdapter, SessionDescriptor } from "./adapters/types.ts";
 import { WorkspaceSensorAdapter } from "./adapters/workspace-sensor.ts";
@@ -313,7 +314,73 @@ async function knockAndWaitForApproval(
   }
 }
 
-async function runShare(flags: Record<string, string | boolean>): Promise<void> {
+export interface PinnedFileIdentity {
+  pinnedDev: bigint;
+  pinnedIno: bigint;
+}
+
+export interface ShareCommandDeps {
+  waitForBindNonce?: typeof waitForBindNonce;
+  discoverSessions?: typeof discoverSessions;
+}
+
+function extractVerifiedFileIdentity(
+  selected: { dev?: FileIdentityId; ino?: FileIdentityId },
+  sourceLabel: string,
+): PinnedFileIdentity {
+  const pinnedDev = selected.dev !== undefined ? normalizeFileIdentityId(selected.dev) : null;
+  const pinnedIno = selected.ino !== undefined ? normalizeFileIdentityId(selected.ino) : null;
+  if (pinnedDev === null || pinnedIno === null) {
+    throw new Error(`Selected ${sourceLabel} session is missing a verified file identity`);
+  }
+  return { pinnedDev, pinnedIno };
+}
+
+export function createTranscriptAdapter(
+  agent: string,
+  sessionPath: string,
+  pinnedIdentity?: { pinnedDev?: FileIdentityId; pinnedIno?: FileIdentityId },
+): { adapter: PublisherAdapter; descriptor: SessionDescriptor } {
+  let adapter: PublisherAdapter;
+  let descriptor: SessionDescriptor;
+  if (agent === "claude") {
+    adapter = new ClaudeCodeAdapter();
+    descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
+  } else if (agent === "codex") {
+    adapter = new CodexCliAdapter();
+    descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
+  } else if (agent === "antigravity") {
+    adapter = new AntigravityTranscriptAdapter();
+    descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath);
+  } else {
+    adapter = new GenericJsonlAdapter({ filePath: sessionPath });
+    descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
+  }
+  if (pinnedIdentity?.pinnedDev !== undefined || pinnedIdentity?.pinnedIno !== undefined) {
+    const pinnedDev =
+      pinnedIdentity.pinnedDev !== undefined
+        ? normalizeFileIdentityId(pinnedIdentity.pinnedDev)
+        : null;
+    const pinnedIno =
+      pinnedIdentity.pinnedIno !== undefined
+        ? normalizeFileIdentityId(pinnedIdentity.pinnedIno)
+        : null;
+    if (pinnedDev === null || pinnedIno === null) {
+      throw new Error("Pinned transcript identity must include valid device and inode IDs");
+    }
+    descriptor = {
+      ...descriptor,
+      pinnedDev,
+      pinnedIno,
+    };
+  }
+  return { adapter, descriptor };
+}
+
+export async function runShare(
+  flags: Record<string, string | boolean>,
+  deps: ShareCommandDeps = {},
+): Promise<void> {
   const explicitAgent = getStringFlag(flags, "agent");
   let agent = explicitAgent ?? "claude";
   const levelFlag = getStringFlag(flags, "level") ?? "all";
@@ -357,6 +424,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   let sessionPath = sessionFlag ? resolve(sessionFlag) : undefined;
   let autoTitle: string | undefined;
   let boundWorkspaceDir: string | undefined;
+  let pinnedIdentity: PinnedFileIdentity | undefined;
   const threadId = getStringFlag(flags, "thread");
   const titleFlag = getStringFlag(flags, "title");
   const environmentId = getStringFlag(flags, "env");
@@ -386,13 +454,16 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     );
   }
 
+  const waitForBindNonceFn = deps.waitForBindNonce ?? waitForBindNonce;
+  const discoverSessionsFn = deps.discoverSessions ?? discoverSessions;
+
   // Zero-Patch Nonce Bind: let the host agent echo a random nonce once to auto-pin its exact session log.
   if (bindMode && !sessionPath && !isDemo && !workspaceLiveOnly) {
     const nonce = generateBindNonce();
     const bindCommand = formatBindCommand(nonce);
     console.error(`[peekfeed] Zero-patch Nonce Bind active (timeout ${Math.ceil(bindTimeoutMs / 1000)}s).`);
     console.error(`[peekfeed] Ask your agent to run once: ${bindCommand}`);
-    const bound = await waitForBindNonce(nonce, {
+    const bound = await waitForBindNonceFn(nonce, {
       workspaceDir,
       antigravityBrainDir,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
@@ -407,12 +478,13 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
     sessionPath = bound.sourceLocation;
     autoTitle = bound.title;
     boundWorkspaceDir = bound.resolvedWorkspaceDir;
+    pinnedIdentity = extractVerifiedFileIdentity(bound, "bound");
     console.error(formatBindAnnouncement(bound));
   }
 
   // Zero-arg workspace auto-detection when no explicit session/thread/demo/workspace-live is given.
   if (!isDemo && !workspaceLiveOnly && !sessionPath && !threadId && !t3Push && agent !== "t3") {
-    const discovered = await discoverSessions({
+    const discovered = await discoverSessionsFn({
       workspaceDir,
       antigravityBrainDir,
       includeDefaultAgentDirs: flags["no-default-dirs"] !== true,
@@ -426,6 +498,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       sessionPath = best.sourceLocation;
       autoTitle = best.title;
       boundWorkspaceDir = best.resolvedWorkspaceDir;
+      pinnedIdentity = extractVerifiedFileIdentity(best, "discovered");
     } else if (!explicitAgent) {
       throw new Error(
         `No active session found for workspace "${sanitizeTerminalText(basename(workspaceDir))}". Run \`bun run src/cli.ts\` for the 1-click Picker, \`bun run src/cli.ts share --workspace-live\`, or pass --session <path> / --demo.`,
@@ -608,21 +681,7 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         adapterStops.push(stopT3);
       }
     } else if (!workspaceLiveOnly && agent !== "t3" && sessionPath) {
-      let adapter: PublisherAdapter;
-      let descriptor: SessionDescriptor;
-      if (agent === "claude") {
-        adapter = new ClaudeCodeAdapter();
-        descriptor = ClaudeCodeAdapter.descriptorForFile(sessionPath);
-      } else if (agent === "codex") {
-        adapter = new CodexCliAdapter();
-        descriptor = CodexCliAdapter.descriptorForFile(sessionPath);
-      } else if (agent === "antigravity") {
-        adapter = new AntigravityTranscriptAdapter();
-        descriptor = AntigravityTranscriptAdapter.descriptorForFile(sessionPath);
-      } else {
-        adapter = new GenericJsonlAdapter({ filePath: sessionPath });
-        descriptor = GenericJsonlAdapter.descriptorForFile(sessionPath);
-      }
+      const { adapter, descriptor } = createTranscriptAdapter(agent, sessionPath, pinnedIdentity);
 
       if (shareAll) {
         const history = await adapter.readHistory(descriptor);

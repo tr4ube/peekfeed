@@ -1,12 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClaudeCodeAdapter } from "../src/adapters/claude.ts";
-import { CodexCliAdapter } from "../src/adapters/codex.ts";
+import { CodexCliAdapter, CodexSessionParser } from "../src/adapters/codex.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
 import { SharedStreamSession } from "../src/core/stream.ts";
-import type { ProjectedStreamEvent } from "../src/core/model.ts";
+import type { ProjectedStreamEvent, RawAgentEvent } from "../src/core/model.ts";
 
 describe("Publisher adapters (Claude Code, Codex CLI, Generic JSONL)", () => {
   test("ClaudeCodeAdapter parses history and tails live JSONL into SharedStreamSession safely", async () => {
@@ -261,6 +261,52 @@ describe("Publisher adapters (Claude Code, Codex CLI, Generic JSONL)", () => {
       const history = await adapter.readHistory(desc!);
       expect(history).toHaveLength(1);
       expect(history[0]!.kind).toBe("goal_update");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ClaudeCodeAdapter and CodexCliAdapter readHistory handle >100,000 events from a single line without RangeError", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "peekfeed-large-line-"));
+    const count = 100_000;
+
+    try {
+      const claudeFile = join(tempDir, "claude-large-line.jsonl");
+      const claudeBlocks = Array.from({ length: count }, () => '{"type":"tool_use","name":"Read"}').join(",");
+      writeFileSync(
+        claudeFile,
+        `{"type":"assistant","uuid":"big-1","timestamp":"2026-12-06T02:00:00.000Z","message":{"role":"assistant","content":[${claudeBlocks}]}}\n`,
+        "utf8",
+      );
+      const claudeAdapter = new ClaudeCodeAdapter({ projectsDir: tempDir });
+      const claudeHistory = await claudeAdapter.readHistory(ClaudeCodeAdapter.descriptorForFile(claudeFile));
+      expect(claudeHistory).toHaveLength(count);
+
+      const codexFile = join(tempDir, "codex-large-line.jsonl");
+      writeFileSync(
+        codexFile,
+        `${JSON.stringify({
+          timestamp: "2026-12-06T02:10:00.000Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "large batch trigger" },
+        })}\n`,
+        "utf8",
+      );
+      const syntheticBatch: RawAgentEvent[] = Array.from({ length: count }, (_, i) => ({
+        id: `codex-big-${i}`,
+        ts: 1000 + i,
+        kind: "tool_call",
+        toolName: "read_file",
+        summary: `call ${i}`,
+      }));
+      const parseSpy = spyOn(CodexSessionParser.prototype, "parseLine").mockReturnValue(syntheticBatch);
+      try {
+        const codexAdapter = new CodexCliAdapter({ sessionsDir: tempDir });
+        const codexHistory = await codexAdapter.readHistory(CodexCliAdapter.descriptorForFile(codexFile));
+        expect(codexHistory).toHaveLength(count);
+      } finally {
+        parseSpy.mockRestore();
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

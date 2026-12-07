@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
+  symlinkSync, writeFileSync, type BigIntStats,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -43,7 +44,7 @@ describe("directory consents", () => {
 
     expect(store.list()).toEqual([]);
     const grant = store.grant("antigravity", transcripts);
-    const { dev, ino } = lstatSync(transcripts);
+    const { dev, ino } = lstatSync(transcripts, { bigint: true });
     expect(grant).toMatchObject({ agent: "antigravity", realpath: transcripts, dev, ino });
     expect(lstatSync(configDir).mode & 0o777).toBe(0o700);
     expect(lstatSync(join(configDir, "consents.json")).mode & 0o777).toBe(0o600);
@@ -89,6 +90,134 @@ describe("directory consents", () => {
     expect(() => store.grant("antigravity", target)).toThrow(/symlink/);
     expect(store.hasValidConsent("antigravity", target)).toBe(false);
     expect(lstatSync(storeFile).isSymbolicLink()).toBe(true);
+  });
+
+  test("distinguishes 64-bit colliding directory inodes losslessly and requires fresh consent for unsafe legacy numbers", async () => {
+    const root = fixture();
+    const configDir = join(root, "config", "peekfeed");
+    const workspaceDir = join(root, "repo");
+    const brain = join(root, "brain");
+    mkdirSync(workspaceDir);
+    mkdirSync(brain);
+    writeFileSync(join(brain, "session.jsonl"), planner({ Cwd: workspaceDir, Path: join(workspaceDir, "app.ts") }));
+
+    // 2^53 and 2^53 + 1 both round to the exact same IEEE-754 JS number (9007199254740992).
+    const inoA = 9007199254740992n;
+    const inoB = 9007199254740993n;
+    expect(Number(inoA)).toBe(Number(inoB));
+    const dev64 = 9007199254740995n;
+
+    let currentIno = inoA;
+    const fakeDirectoryLstat = (path: string): BigIntStats => {
+      const real = lstatSync(path, { bigint: true });
+      return Object.assign(Object.create(Object.getPrototypeOf(real)), real, {
+        dev: dev64,
+        ino: currentIno,
+      });
+    };
+
+    const store = new DirectoryConsentStore({ configDir, directoryLstatSync: fakeDirectoryLstat });
+    const grant = store.grant("antigravity", brain);
+    expect(grant.dev).toBe(dev64);
+    expect(grant.ino).toBe(inoA);
+
+    // Persisted JSON must encode 64-bit IDs losslessly as decimal strings.
+    const persistedRaw = JSON.parse(readFileSync(join(configDir, "consents.json"), "utf8"));
+    expect(persistedRaw).toHaveLength(1);
+    expect(persistedRaw[0].dev).toBe(dev64.toString());
+    expect(persistedRaw[0].ino).toBe(inoA.toString());
+
+    expect(store.hasValidConsent("antigravity", brain)).toBe(true);
+    expect(
+      await discoverSessions({ workspaceDir, consentStore: store, includeDefaultAgentDirs: false }),
+    ).toHaveLength(1);
+
+    // A replacement directory with a colliding 64-bit inode must NOT inherit consent.
+    currentIno = inoB;
+    expect(store.hasValidConsent("antigravity", brain)).toBe(false);
+    expect(
+      await discoverSessions({ workspaceDir, consentStore: store, includeDefaultAgentDirs: false }),
+    ).toEqual([]);
+
+    // Legacy safe-integer numeric entries remain valid for backward compatibility.
+    const legacyConfigDir = join(root, "legacy-config", "peekfeed");
+    mkdirSync(legacyConfigDir, { recursive: true, mode: 0o700 });
+    chmodSync(legacyConfigDir, 0o700);
+    const realStat = lstatSync(brain, { bigint: true });
+    const legacyFile = join(legacyConfigDir, "consents.json");
+    writeFileSync(
+      legacyFile,
+      JSON.stringify([
+        {
+          id: "legacy-safe",
+          agent: "antigravity",
+          realpath: brain,
+          dev: Number(realStat.dev),
+          ino: Number(realStat.ino),
+          grantedAt: 1_700_000_000_000,
+        },
+      ]) + "\n",
+      { mode: 0o600 },
+    );
+    chmodSync(legacyFile, 0o600);
+    const legacySafeStore = new DirectoryConsentStore({ configDir: legacyConfigDir });
+    expect(legacySafeStore.hasValidConsent("antigravity", brain)).toBe(true);
+    expect(legacySafeStore.list()).toEqual([
+      {
+        id: "legacy-safe",
+        agent: "antigravity",
+        realpath: brain,
+        dev: realStat.dev,
+        ino: realStat.ino,
+        grantedAt: 1_700_000_000_000,
+      },
+    ]);
+
+    // Legacy unsafe numeric IDs outside Number.isSafeInteger(...) must require fresh consent,
+    // even if the directory's current bigint inode numerically equals the rounded JS number.
+    const unsafeConfigDir = join(root, "unsafe-legacy-config", "peekfeed");
+    mkdirSync(unsafeConfigDir, { recursive: true, mode: 0o700 });
+    chmodSync(unsafeConfigDir, 0o700);
+    const unsafeFile = join(unsafeConfigDir, "consents.json");
+    writeFileSync(
+      unsafeFile,
+      JSON.stringify([
+        {
+          id: "legacy-unsafe",
+          agent: "antigravity",
+          realpath: brain,
+          dev: 1,
+          ino: Number(inoA), // 9007199254740992 -> !Number.isSafeInteger(...)
+          grantedAt: 1_700_000_000_000,
+        },
+      ]) + "\n",
+      { mode: 0o600 },
+    );
+    chmodSync(unsafeFile, 0o600);
+    currentIno = inoA;
+    const unsafeStore = new DirectoryConsentStore({
+      configDir: unsafeConfigDir,
+      directoryLstatSync: (path: string): BigIntStats => {
+        const real = lstatSync(path, { bigint: true });
+        return Object.assign(Object.create(Object.getPrototypeOf(real)), real, {
+          dev: 1n,
+          ino: currentIno,
+        });
+      },
+    });
+    expect(unsafeStore.list()).toEqual([]);
+    expect(unsafeStore.hasValidConsent("antigravity", brain)).toBe(false);
+    expect(
+      await discoverSessions({ workspaceDir, consentStore: unsafeStore, includeDefaultAgentDirs: false }),
+    ).toEqual([]);
+
+    // Re-granting fresh consent succeeds and upgrades the store to lossless string persistence.
+    const refreshed = unsafeStore.grant("antigravity", brain);
+    expect(refreshed.ino).toBe(inoA);
+    expect(unsafeStore.hasValidConsent("antigravity", brain)).toBe(true);
+    const upgradedRaw = JSON.parse(readFileSync(unsafeFile, "utf8"));
+    expect(upgradedRaw).toHaveLength(1);
+    expect(upgradedRaw[0].ino).toBe(inoA.toString());
   });
 });
 

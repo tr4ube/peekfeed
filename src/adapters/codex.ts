@@ -1941,7 +1941,9 @@ export class CodexCliAdapter implements PublisherAdapter {
       const result = streamCompleteJsonlLinesFromFd(
         fd,
         (trimmed) => {
-          events.push(...parser.parseLine(trimmed, Date.now(), { preserveOmittedTimestamp: true }));
+          for (const ev of parser.parseLine(trimmed, Date.now(), { preserveOmittedTimestamp: true })) {
+            events.push(ev);
+          }
         },
         { maxBytes: targetSize, readChunk: this.historyReadChunk, parseCompleteFinalLine: true },
       );

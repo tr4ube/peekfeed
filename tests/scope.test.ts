@@ -923,6 +923,7 @@ describe("scope & cutoff evaluation", () => {
           ],
         });
         expect(droppedPrivate).toEqual({ status: "dropped", reason: "repo_mismatch" });
+        expect(session.listStoredAttachmentIdsForHost()).toEqual([]);
 
         const droppedOutAtt = session.ingest({
           id: "stream-pub-msg-priv-att",
@@ -938,10 +939,12 @@ describe("scope & cutoff evaluation", () => {
               mimeType: "text/plain",
               kind: "file",
               sourcePath: "/private/secret.txt",
+              dataBase64: Buffer.from("synthetic secret note").toString("base64"),
             },
           ],
         });
         expect(droppedOutAtt).toEqual({ status: "dropped", reason: "repo_mismatch" });
+        expect(session.listStoredAttachmentIdsForHost()).toEqual([]);
 
         const emittedPublic = session.ingest({
           id: "stream-pub-msg-ok",
@@ -957,6 +960,7 @@ describe("scope & cutoff evaluation", () => {
               mimeType: "text/plain",
               kind: "file",
               sourcePath: "/public/notes.txt",
+              dataBase64: Buffer.from("synthetic allowed public note").toString("base64"),
             },
           ],
         });
@@ -967,7 +971,16 @@ describe("scope & cutoff evaluation", () => {
         expect(JSON.stringify(events)).toContain("SYNTHETIC_PUBLIC_MESSAGE_OK");
         expect(JSON.stringify(events)).not.toContain("SYNTHETIC_PRIVATE_CONVERSATION_SHOULD_NOT_LEAK");
         expect(JSON.stringify(events)).not.toContain("SYNTHETIC_IN_SCOPE_WITH_PRIVATE_ATT");
-        expect(session.getAttachmentForGuest(guest.guestId, "att-pub-on-priv")).toBeUndefined();
+
+        const projectedAttachments =
+          events[0]?.kind === "chat" ? (events[0].payload.attachments ?? []) : [];
+        expect(projectedAttachments).toHaveLength(1);
+        const projectedId = projectedAttachments[0]!.id;
+        expect(projectedId).not.toBe("att-pub-ok");
+        expect(session.listStoredAttachmentIdsForHost()).toEqual([projectedId]);
+        expect(session.getAttachmentForGuest(guest.guestId, projectedId)?.bytes.toString("utf8")).toBe(
+          "synthetic allowed public note",
+        );
       } finally {
         session.stop();
       }
@@ -981,8 +994,8 @@ describe("scope & cutoff evaluation", () => {
       { id: "h-3", ts: 3_000, kind: "message", role: "assistant", text: "Historical 3" },
     ];
 
-    test("from_now rejects NaN, Infinity, -Infinity, and out-of-range sinceTs", () => {
-      for (const badSince of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 9e15, -9e15]) {
+    test("from_now rejects negative, NaN, Infinity, -Infinity, and out-of-range sinceTs", () => {
+      for (const badSince of [-1, -1_000, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 9e15, -9e15]) {
         const scope: StreamScope = { kind: "session", cutoff: { mode: "from_now", sinceTs: badSince } };
         for (const ev of batch) {
           expect(evaluateScope(ev, scope)).toEqual({ allowed: false, reason: "before_cutoff" });
@@ -1043,22 +1056,50 @@ describe("scope & cutoff evaluation", () => {
       ).toEqual(["h-2", "h-3"]);
     });
 
-    test("time_window rejects non-finite sinceTs and untilTs", () => {
-      for (const badSince of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    test("time_window rejects negative, non-finite, and out-of-range sinceTs and untilTs", () => {
+      for (const badSince of [-1, -1_000, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 9e15, -9e15]) {
         const scope: StreamScope = {
           kind: "session",
           cutoff: { mode: "time_window", sinceTs: badSince, untilTs: 5_000 },
         };
         expect(evaluateScope(batch[1]!, scope)).toEqual({ allowed: false, reason: "before_cutoff" });
         expect(sliceEventsForScope(batch, scope)).toEqual([]);
+
+        const session = new SharedStreamSession({
+          publisher: { kind: "custom", sessionId: "invalid-time-window-since" },
+          scope,
+        });
+        try {
+          const guest = session.knock({ guestName: "Guest" });
+          session.approveGuest(guest.guestId);
+          expect(session.ingestBatch(batch)).toEqual([]);
+          expect(session.ingest(batch[1]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+          expect(session.getRecentEventsForGuest(guest.guestId)).toEqual([]);
+        } finally {
+          session.stop();
+        }
       }
-      for (const badUntil of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      for (const badUntil of [-1, -1_000, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 9e15, -9e15]) {
         const scope: StreamScope = {
           kind: "session",
           cutoff: { mode: "time_window", sinceTs: 0, untilTs: badUntil },
         };
         expect(evaluateScope(batch[1]!, scope)).toEqual({ allowed: false, reason: "after_cutoff" });
         expect(sliceEventsForScope(batch, scope)).toEqual([]);
+
+        const session = new SharedStreamSession({
+          publisher: { kind: "custom", sessionId: "invalid-time-window-until" },
+          scope,
+        });
+        try {
+          const guest = session.knock({ guestName: "Guest" });
+          session.approveGuest(guest.guestId);
+          expect(session.ingestBatch(batch)).toEqual([]);
+          expect(session.ingest(batch[1]!)).toEqual({ status: "dropped", reason: "after_cutoff" });
+          expect(session.getRecentEventsForGuest(guest.guestId)).toEqual([]);
+        } finally {
+          session.stop();
+        }
       }
     });
   });

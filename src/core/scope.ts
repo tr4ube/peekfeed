@@ -307,8 +307,12 @@ function collectExplicitTargets(event: RawAgentEvent): ExplicitTargetsResult {
 
 const MAX_VALID_SCOPE_DATE_MS = 8_640_000_000_000_000;
 
-function isValidCutoffTimestamp(ts: unknown): ts is number {
+function isValidEventTimestamp(ts: unknown): ts is number {
   return typeof ts === "number" && Number.isFinite(ts) && Math.abs(ts) <= MAX_VALID_SCOPE_DATE_MS;
+}
+
+function isValidCutoffBound(ts: unknown): ts is number {
+  return typeof ts === "number" && Number.isFinite(ts) && ts >= 0 && ts <= MAX_VALID_SCOPE_DATE_MS;
 }
 
 function isValidLastNCount(count: unknown): count is number {
@@ -316,7 +320,7 @@ function isValidLastNCount(count: unknown): count is number {
 }
 
 function hasUnusableCutoffTimestamp(event: RawAgentEvent): boolean {
-  return event.timestampOmitted === true || !isValidCutoffTimestamp(event.ts);
+  return event.timestampOmitted === true || !isValidEventTimestamp(event.ts);
 }
 
 export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEvaluation {
@@ -327,7 +331,7 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
 
   if (cutoff.mode === "from_now") {
     if (
-      !isValidCutoffTimestamp(cutoff.sinceTs) ||
+      !isValidCutoffBound(cutoff.sinceTs) ||
       hasUnusableCutoffTimestamp(event) ||
       event.ts < cutoff.sinceTs
     ) {
@@ -335,14 +339,14 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     }
   } else if (cutoff.mode === "time_window") {
     if (
-      !isValidCutoffTimestamp(cutoff.sinceTs) ||
+      !isValidCutoffBound(cutoff.sinceTs) ||
       hasUnusableCutoffTimestamp(event) ||
       event.ts < cutoff.sinceTs
     ) {
       return { allowed: false, reason: "before_cutoff" };
     }
     if (cutoff.untilTs !== undefined) {
-      if (!isValidCutoffTimestamp(cutoff.untilTs) || event.ts > cutoff.untilTs) {
+      if (!isValidCutoffBound(cutoff.untilTs) || event.ts > cutoff.untilTs) {
         return { allowed: false, reason: "after_cutoff" };
       }
     }

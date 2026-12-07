@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -24,7 +25,8 @@ import {
   type DiscoveredSession,
 } from "../src/adapters/discover.ts";
 import { GenericJsonlAdapter } from "../src/adapters/generic.ts";
-import { parseCliArgs } from "../src/cli.ts";
+import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
+import { createTranscriptAdapter, parseCliArgs, runShare } from "../src/cli.ts";
 import { loadEnvLiteralsFromDirectory } from "../src/security/env-masker.ts";
 import {
   PeekfeedLauncherServer,
@@ -794,5 +796,157 @@ describe("launcher HTTP server", () => {
     const countsPayload = JSON.stringify(await countsRes.json());
     expect(countsPayload).toContain("workspace_activity");
     expect(countsPayload).not.toContain("secret-named-file.ts");
+  });
+
+  test("CLI carries verified bigint pinnedDev/pinnedIno from selection into readHistory() and watch() and fails closed on rotation", async () => {
+    const cliRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-cli-pin-")));
+    const workspaceDir = join(cliRoot, "repo");
+    const claudeDir = join(cliRoot, "claude");
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    try {
+      // Unit check: createTranscriptAdapter preserves exact 64-bit bigint IDs on descriptors across adapters.
+      const dummyPath = join(claudeDir, "unit.jsonl");
+      writeJsonl(dummyPath, Date.now(), {
+        type: "assistant",
+        uuid: "u-unit",
+        timestamp: "2026-12-06T02:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: [{ type: "text", text: "unit" }] },
+      });
+      const bigDev = 9007199254740995n;
+      const bigIno = 9007199254740993n;
+      for (const agentKind of ["claude", "codex", "antigravity", "generic"] as const) {
+        const { descriptor } = createTranscriptAdapter(agentKind, dummyPath, {
+          pinnedDev: bigDev,
+          pinnedIno: bigIno,
+        });
+        expect(descriptor.pinnedDev).toBe(bigDev);
+        expect(descriptor.pinnedIno).toBe(bigIno);
+      }
+
+      const rotateFile = (targetPath: string, replacementText: string) => {
+        const originalIno = statSync(targetPath, { bigint: true }).ino;
+        const replacementPath = `${targetPath}.replacement`;
+        writeJsonl(replacementPath, Date.now(), {
+          type: "assistant",
+          uuid: "u-rotated",
+          timestamp: "2026-12-06T02:05:00.000Z",
+          cwd: workspaceDir,
+          message: { role: "assistant", content: [{ type: "text", text: replacementText }] },
+        });
+        renameSync(replacementPath, targetPath);
+        expect(statSync(targetPath, { bigint: true }).ino).not.toBe(originalIno);
+      };
+
+      // Case 1: --bind --all rotates between nonce bind selection and readHistory() -> rejects with SourceLostError.
+      const bindFile = join(claudeDir, "bind-session.jsonl");
+      writeJsonl(bindFile, Date.now(), {
+        type: "assistant",
+        uuid: "u-bind",
+        timestamp: "2026-12-06T02:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: [{ type: "text", text: "Original bound history" }] },
+      });
+      const [boundCandidate] = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+      });
+      expect(boundCandidate).toBeDefined();
+      expect(typeof boundCandidate!.dev).toBe("bigint");
+      expect(typeof boundCandidate!.ino).toBe("bigint");
+
+      await expect(
+        runShare(
+          {
+            bind: true,
+            all: true,
+            workspace: workspaceDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+          },
+          {
+            waitForBindNonce: async () => {
+              rotateFile(bindFile, "REPLACEMENT_SENSITIVE_HISTORY");
+              return boundCandidate;
+            },
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      // Case 2: automatic discovery with --all rotates between selection and readHistory() -> rejects with SourceLostError.
+      const autoAllFile = join(claudeDir, "auto-all-session.jsonl");
+      writeJsonl(autoAllFile, Date.now() + 1_000, {
+        type: "assistant",
+        uuid: "u-auto-all",
+        timestamp: "2026-12-06T02:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: [{ type: "text", text: "Original auto-discovered history" }] },
+      });
+      const discoveredForAll = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+      });
+      const bestForAll = pickBestWorkspaceSession(discoveredForAll);
+      expect(bestForAll?.sourceLocation).toBe(realpathSync(autoAllFile));
+
+      await expect(
+        runShare(
+          {
+            all: true,
+            workspace: workspaceDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+          },
+          {
+            discoverSessions: async () => {
+              rotateFile(autoAllFile, "REPLACEMENT_AUTO_ALL_HISTORY");
+              return discoveredForAll;
+            },
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+
+      // Case 3: automatic discovery without --all rotates between selection and watch() -> rejects with SourceLostError.
+      const autoWatchFile = join(claudeDir, "auto-watch-session.jsonl");
+      writeJsonl(autoWatchFile, Date.now() + 2_000, {
+        type: "assistant",
+        uuid: "u-auto-watch",
+        timestamp: "2026-12-06T02:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "assistant", content: [{ type: "text", text: "Original auto-watch session" }] },
+      });
+      const discoveredForWatch = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        includeDefaultAgentDirs: false,
+      });
+      const bestForWatch = pickBestWorkspaceSession(discoveredForWatch);
+      expect(bestForWatch?.sourceLocation).toBe(realpathSync(autoWatchFile));
+
+      await expect(
+        runShare(
+          {
+            workspace: workspaceDir,
+            "no-default-dirs": true,
+            "no-tui": true,
+            port: "0",
+          },
+          {
+            discoverSessions: async () => {
+              rotateFile(autoWatchFile, "REPLACEMENT_WATCH_ONLY");
+              return discoveredForWatch;
+            },
+          },
+        ),
+      ).rejects.toThrow(SourceLostError);
+    } finally {
+      rmSync(cliRoot, { recursive: true, force: true });
+    }
   });
 });

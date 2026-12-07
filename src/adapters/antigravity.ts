@@ -21,6 +21,8 @@ export interface AntigravityAdapterOptions {
   /** Opt-in directory of conversation folders and/or direct JSONL transcript files. */
   brainDir?: string;
   pollIntervalMs?: number;
+  /** Optional post-open lstat hook for testing watch() handoff validation failures. */
+  watchPostOpenLstatSync?: (path: string) => BigIntStats;
 }
 
 // Capture recognized tag prefixes even when their attributes or closing ">" are truncated.
@@ -329,11 +331,14 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly brainDir?: string;
   private readonly pollIntervalMs: number;
+  private readonly watchPostOpenLstatFn: (path: string) => BigIntStats;
   private readonly historyStates = new WeakMap<SessionDescriptor, AntigravityHistoryState>();
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.brainDir = options.brainDir ? resolve(options.brainDir) : undefined;
     this.pollIntervalMs = options.pollIntervalMs ?? 200;
+    this.watchPostOpenLstatFn =
+      options.watchPostOpenLstatSync ?? ((path) => lstatSync(path, { bigint: true }));
   }
 
   static descriptorForFile(filePath: string, title?: string): SessionDescriptor {
@@ -419,7 +424,9 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       const result = streamCompleteJsonlLinesFromFd(
         fd,
         (trimmed) => {
-          events.push(...parser.parseLine(trimmed, Date.now(), { preserveOmittedTimestamp: true }));
+          for (const ev of parser.parseLine(trimmed, Date.now(), { preserveOmittedTimestamp: true })) {
+            events.push(ev);
+          }
         },
         {
           maxBytes: openedSize,
@@ -500,43 +507,60 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       expectedPrefixBytes: session.startOffset === undefined ? handoff?.offset : undefined,
       initialPendingBytes: session.startOffset === undefined ? handoff?.trailingPendingBytes : undefined,
     });
-    if (!sameFile(lstatSync(path, { bigint: true }), stat)) {
-      tailer.stop();
-      throw new SourceLostError("Antigravity transcript changed before live tailing");
-    }
-    // Consume the handoff only after pinned open/validation succeeds, and strictly before
-    // tailer.start() synchronously drains records and invokes onEvent.
-    if (handoff) {
-      this.historyStates.delete(session);
-    }
-    let stopped = false;
-    const fail = (error: Error) => {
-      if (stopped) return;
-      stopped = true;
-      tailer.stop();
-      onError?.(error);
-    };
-    const stop = tailer.start((line) => {
-      if (stopped) return;
+    let returnedHandle = false;
+    try {
+      let postOpenStat: BigIntStats;
       try {
-        const current = checkedSource(source, root);
-        if (current.path !== path || !sameFile(current.stat, stat)) {
-          throw new Error("Antigravity transcript changed during live tailing");
-        }
+        postOpenStat = this.watchPostOpenLstatFn(path);
       } catch (error) {
-        fail(error instanceof Error ? error : new Error(String(error)));
-        return;
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+          throw new SourceLostError("Antigravity transcript disappeared before live tailing");
+        }
+        throw error;
       }
-      for (const event of parser.parseLine(line)) {
-        if (stopped) break;
-        onEvent(event);
+      if (!sameFile(postOpenStat, stat)) {
+        throw new SourceLostError("Antigravity transcript changed before live tailing");
       }
-    }, fail);
-    // start() may detect a change in its synchronous first drain.
-    if (stopped) stop();
-    return () => {
-      stopped = true;
-      stop();
-    };
+      // Consume the handoff only after pinned open/validation succeeds, and strictly before
+      // tailer.start() synchronously drains records and invokes onEvent.
+      if (handoff) {
+        this.historyStates.delete(session);
+      }
+      let stopped = false;
+      const fail = (error: Error) => {
+        if (stopped) return;
+        stopped = true;
+        tailer.stop();
+        onError?.(error);
+      };
+      const stop = tailer.start((line) => {
+        if (stopped) return;
+        try {
+          const current = checkedSource(source, root);
+          if (current.path !== path || !sameFile(current.stat, stat)) {
+            throw new Error("Antigravity transcript changed during live tailing");
+          }
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+          return;
+        }
+        for (const event of parser.parseLine(line)) {
+          if (stopped) break;
+          onEvent(event);
+        }
+      }, fail);
+      // start() may detect a change in its synchronous first drain.
+      if (stopped) stop();
+      returnedHandle = true;
+      return () => {
+        stopped = true;
+        stop();
+      };
+    } finally {
+      if (!returnedHandle) {
+        tailer.stop();
+      }
+    }
   }
 }

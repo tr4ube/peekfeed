@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, symlinkSync, utimesSync,
-  writeFileSync, writeSync,
+  appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
+  readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -653,5 +653,82 @@ describe("AntigravityTranscriptAdapter", () => {
     appendFileSync(tamperPath, partialSuffix, "utf8");
 
     await expect(adapter.watch(tamperDesc, () => {})).rejects.toThrow(SourceLostError);
+  });
+
+  test("closes tailer fd on every post-open watch() validation failure and reports disappearance as SourceLostError", async () => {
+    const fixture = createFixture();
+    const listOpenFdsForPath = (targetPath: string): string[] => {
+      if (!existsSync("/proc/self/fd")) return [];
+      const matches: string[] = [];
+      for (const entry of readdirSync("/proc/self/fd")) {
+        try {
+          const target = readlinkSync(`/proc/self/fd/${entry}`);
+          if (target === targetPath || target === `${targetPath} (deleted)`) {
+            matches.push(`${entry}->${target}`);
+          }
+        } catch {
+          // Ignore transient fd entries that closed while enumerating /proc/self/fd.
+        }
+      }
+      return matches;
+    };
+
+    // Case 1: transcript disappears right before post-open lstatSync() -> SourceLostError and no leaked fd.
+    const disappearedPath = join(fixture, "disappeared.jsonl");
+    writeFileSync(
+      disappearedPath,
+      jsonl({ type: "PLANNER_RESPONSE", step_index: 1, created_at: 1000, content: "Initial line" }),
+      "utf8",
+    );
+    const disappearAdapter = new AntigravityTranscriptAdapter({
+      brainDir: fixture,
+      pollIntervalMs: 25,
+      watchPostOpenLstatSync: (p) => {
+        unlinkSync(p);
+        return lstatSync(p, { bigint: true });
+      },
+    });
+    const disappearDesc = AntigravityTranscriptAdapter.descriptorForFile(disappearedPath);
+    await disappearAdapter.readHistory(disappearDesc);
+    await expect(disappearAdapter.watch(disappearDesc, () => {})).rejects.toThrow(SourceLostError);
+    expect(listOpenFdsForPath(disappearedPath)).toEqual([]);
+
+    // Case 2: unexpected post-open lstat error (e.g. EACCES) also stops tailer and closes its fd.
+    const errorPath = join(fixture, "post-open-eacces.jsonl");
+    writeFileSync(
+      errorPath,
+      jsonl({ type: "PLANNER_RESPONSE", step_index: 1, created_at: 1000, content: "Initial line" }),
+      "utf8",
+    );
+    const errorAdapter = new AntigravityTranscriptAdapter({
+      brainDir: fixture,
+      pollIntervalMs: 25,
+      watchPostOpenLstatSync: () => {
+        const err = new Error("Synthetic permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      },
+    });
+    const errorDesc = AntigravityTranscriptAdapter.descriptorForFile(errorPath);
+    await errorAdapter.readHistory(errorDesc);
+    await expect(errorAdapter.watch(errorDesc, () => {})).rejects.toThrow("Synthetic permission denied");
+    expect(listOpenFdsForPath(errorPath)).toEqual([]);
+  });
+
+  test("readHistory handles a single line with >100,000 tool_calls without hitting JS argument-count limits", async () => {
+    const fixture = createFixture();
+    const transcriptPath = join(fixture, "large-tool-batch.jsonl");
+    const count = 100_000;
+    const toolCallsJson = Array.from({ length: count }, () => '{"name":"r"}').join(",");
+    writeFileSync(
+      transcriptPath,
+      `{"type":"PLANNER_RESPONSE","step_index":1,"created_at":1000,"tool_calls":[${toolCallsJson}]}\n`,
+      "utf8",
+    );
+
+    const adapter = new AntigravityTranscriptAdapter({ brainDir: fixture });
+    const desc = AntigravityTranscriptAdapter.descriptorForFile(transcriptPath);
+    const history = await adapter.readHistory(desc);
+    expect(history).toHaveLength(count);
   });
 });
