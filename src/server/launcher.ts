@@ -9,7 +9,8 @@ import {
   IncompleteBindScanError,
   formatBindCommand,
   generateBindNonce,
-  scanCandidatesForBindNonce,
+  scanCandidatesForBindNonceReport,
+  type BindScanFsOps,
 } from "../adapters/bind.ts";
 import { ClaudeSessionParser } from "../adapters/claude.ts";
 import { CodexSessionParser } from "../adapters/codex.ts";
@@ -98,6 +99,8 @@ export interface LauncherServerOptions {
   bootstrapTtlMs?: number;
   /** Optional override for nonce bind TTL in ms (default 60_000). */
   bindTtlMs?: number;
+  /** Optional filesystem ops override for bind tail scans in deterministic synthetic tests. */
+  bindScanFsOps?: BindScanFsOps;
   /** Optional override for max history preview byte limit (default 8 MiB). */
   maxPreviewBytes?: number;
   onShareStarted?: (info: ActiveShareSummary) => void;
@@ -2087,7 +2090,7 @@ export class PeekfeedLauncherServer {
           }
         }
         try {
-          const matched = scanCandidatesForBindNonce(
+          const scanReport = scanCandidatesForBindNonceReport(
             nonce,
             record.candidates.map((c) => ({
               sourceLocation: c.session.sourceLocation,
@@ -2096,11 +2099,19 @@ export class PeekfeedLauncherServer {
               ino: c.session.ino,
               candidate: c,
             })),
+            undefined,
+            this.options.bindScanFsOps,
           );
+          const matched = scanReport.match;
           if (record.matched) {
             if (matched && matched.candidate !== record.matched) {
               this.activeBinds.delete(nonce);
               sendJson(res, 409, { error: "ambiguous_bind_nonce" });
+              return;
+            }
+            if (scanReport.unreadableCandidates > 0) {
+              this.activeBinds.delete(nonce);
+              sendJson(res, 409, { error: "incomplete_bind_scan" });
               return;
             }
             sendJson(res, 200, {
@@ -2110,6 +2121,11 @@ export class PeekfeedLauncherServer {
               id: record.matched.session.id,
               identityHash: record.matched.identityHash,
             });
+            return;
+          }
+          if (matched && scanReport.unreadableCandidates > 0) {
+            this.activeBinds.delete(nonce);
+            sendJson(res, 409, { error: "incomplete_bind_scan" });
             return;
           }
           if (!matched) {

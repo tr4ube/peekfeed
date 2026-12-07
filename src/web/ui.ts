@@ -4392,8 +4392,7 @@ ${SHARED_VIEWER_JS}
           !ev ||
           ev.kind !== "goal_update" ||
           !ev.payload ||
-          typeof ev.payload.goal !== "string" ||
-          !ev.payload.goal
+          typeof ev.payload.goal !== "string"
         ) {
           continue;
         }
@@ -4413,8 +4412,8 @@ ${SHARED_VIEWER_JS}
       const newestGoal = newestGoalEv ? newestGoalEv.payload.goal : null;
       const newestGoalSeq = newestGoalEv ? eventLatestSeq(newestGoalEv) : null;
 
-      if (newestGoal) {
-        if (!lastStatusGoal) return newestGoal;
+      if (newestGoal !== null) {
+        if (lastStatusGoal === null) return newestGoal;
         if (newestGoalSeq !== null && lastStatusGoalSeq !== null) {
           if (preferReceived ? newestGoalSeq >= lastStatusGoalSeq : newestGoalSeq > lastStatusGoalSeq) {
             return newestGoal;
@@ -4448,7 +4447,7 @@ ${SHARED_VIEWER_JS}
       if (disclosureResyncPending) return;
       const resolvedGoal = resolveDisplayedGoal(opts);
       const showPlaceholder = Boolean(opts && opts.showPlaceholder);
-      if (!resolvedGoal && !showPlaceholder) return;
+      if (resolvedGoal === null && !showPlaceholder) return;
       const goalEl = document.getElementById("g-goal");
       goalEl.textContent = "";
       goalEl.innerHTML = resolvedGoal ? hl(resolvedGoal) : "セッションを待機中...";
@@ -4613,7 +4612,7 @@ ${SHARED_VIEWER_JS}
         const res = upsertEventRecord(snapshot.list, snapshot.byId, snapshot.seenNoIdSeqs, safeEv);
         if (res.changed) {
           mergedCount += 1;
-          if (safeEv.kind === "goal_update" && safeEv.payload && safeEv.payload.goal) {
+          if (safeEv.kind === "goal_update" && safeEv.payload && typeof safeEv.payload.goal === "string") {
             if (safeLatest == null || snapshot.latestGoalSeq == null || safeLatest >= snapshot.latestGoalSeq) {
               snapshot.latestGoal = safeEv.payload.goal;
               if (safeLatest != null) snapshot.latestGoalSeq = safeLatest;
@@ -4762,7 +4761,7 @@ ${SHARED_VIEWER_JS}
       let cursor = typeof options.startCursor === "number" && options.startCursor > 0 ? options.startCursor : 0;
       const pageLimit = 500;
       const baseSnap = isSnapshotMode && options.baseSnapshot ? options.baseSnapshot : null;
-      let latestGoal = baseSnap ? (baseSnap.latestGoal || null) : null;
+      let latestGoal = baseSnap && typeof baseSnap.latestGoal === "string" ? baseSnap.latestGoal : null;
       let latestGoalSeq = baseSnap && typeof baseSnap.latestGoalSeq === "number" ? baseSnap.latestGoalSeq : null;
       let needsStatusRefresh = Boolean(baseSnap && baseSnap.needsStatusRefresh);
       let totalAdded = 0;
@@ -5001,7 +5000,7 @@ ${SHARED_VIEWER_JS}
               );
               if (res.changed) {
                 totalAdded += 1;
-                if (safeEv.kind === "goal_update" && safeEv.payload && safeEv.payload.goal) {
+                if (safeEv.kind === "goal_update" && safeEv.payload && typeof safeEv.payload.goal === "string") {
                   if (evLatest == null || latestGoalSeq == null || evLatest >= latestGoalSeq) {
                     latestGoal = safeEv.payload.goal;
                     if (evLatest != null) latestGoalSeq = evLatest;
@@ -5011,7 +5010,7 @@ ${SHARED_VIEWER_JS}
             } else {
               if (addEventDedup(ev, null, { replaceSameSeq: true, fromBacklog: true })) {
                 totalAdded += 1;
-                if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
+                if (ev.kind === "goal_update" && ev.payload && typeof ev.payload.goal === "string") {
                   latestGoal = ev.payload.goal;
                 }
               }
@@ -5115,7 +5114,7 @@ ${SHARED_VIEWER_JS}
       }
       const newestGoalEv = findNewestGoalEvent(received);
       const finalLatestGoal = newestGoalEv ? newestGoalEv.payload.goal : latestGoal;
-      if (finalLatestGoal && !disclosureResyncPending) {
+      if (finalLatestGoal !== null && !disclosureResyncPending) {
         renderDisplayedGoal({ preferReceived: false });
       }
       return {
@@ -5896,7 +5895,7 @@ ${SHARED_VIEWER_JS}
         document.getElementById("g-freshness-label"),
         st,
       );
-      const nextStatusGoal = typeof st.currentGoal === "string" && st.currentGoal ? st.currentGoal : null;
+      const nextStatusGoal = typeof st.currentGoal === "string" ? st.currentGoal : null;
       const nextStatusSeq =
         typeof st.latestSeq === "number" && Number.isFinite(st.latestSeq) && st.latestSeq >= 0
           ? Math.floor(st.latestSeq)
@@ -6121,7 +6120,7 @@ ${SHARED_VIEWER_JS}
           const outcome = { isNew: false, updated: false };
           if (!addEventDedup(ev, outcome)) continue;
           addedAny = true;
-          if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
+          if (ev.kind === "goal_update" && ev.payload && typeof ev.payload.goal === "string") {
             renderDisplayedGoal({ preferReceived: true });
           }
           if (ev.kind === "goal_update" || ev.kind === "file_change" || ev.kind === "subagent_summary") {
@@ -6560,7 +6559,7 @@ ${SHARED_VIEWER_JS}
         const outcome = { isNew: false, updated: false };
         const added = addEventDedup(ev, outcome);
         if (!added) return;
-        if (ev.kind === "goal_update" && ev.payload && ev.payload.goal) {
+        if (ev.kind === "goal_update" && ev.payload && typeof ev.payload.goal === "string") {
           renderDisplayedGoal({ preferReceived: true });
         }
         syncViewTabs();

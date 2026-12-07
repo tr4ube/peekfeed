@@ -1909,20 +1909,33 @@ function scanFileTailForBindExecution(
   }
 }
 
+export interface BindCandidateScanReport<T> {
+  match: T | undefined;
+  scannedCandidates: number;
+  unreadableCandidates: number;
+}
+
+export interface ScanCandidatesForBindNonceOptions {
+  /**
+   * When true, throw {@link IncompleteBindScanError} if ANY candidate was unreadable,
+   * even when no candidate matched in the scanned tail (e.g. revalidating a cached bind match).
+   */
+  failOnUnreadable?: boolean;
+}
+
 /**
- * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
- * Returns the single matching candidate, `undefined` when none match, throws
- * {@link AmbiguousBindNonceError} when more than one candidate matched, and throws
- * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate.
+ * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`, returning both the
+ * unique match (if any) and the unreadable candidate count. Throws {@link AmbiguousBindNonceError}
+ * when more than one candidate matched.
  */
-export function scanCandidatesForBindNonce<
+export function scanCandidatesForBindNonceReport<
   T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
 >(
   nonce: string,
   candidates: readonly T[],
   maxScanBytes?: number,
   fsOps?: BindScanFsOps,
-): T | undefined {
+): BindCandidateScanReport<T> {
   assertBindNonce(nonce);
   const scanBytes = positiveInt(maxScanBytes, DEFAULT_MAX_SCAN_BYTES);
   const matches = new Map<string, T>();
@@ -1946,16 +1959,40 @@ export function scanCandidatesForBindNonce<
     }
   }
   if (matches.size > 1) throw new AmbiguousBindNonceError();
-  if (matches.size === 1 && unreadableCandidates > 0) {
+  const [match] = matches.values();
+  return {
+    match,
+    scannedCandidates: candidates.length,
+    unreadableCandidates,
+  };
+}
+
+/**
+ * Scan ONLY the explicitly supplied candidate sessions for `echo <nonce>`.
+ * Returns the single matching candidate, `undefined` when none match, throws
+ * {@link AmbiguousBindNonceError} when more than one candidate matched, and throws
+ * {@link IncompleteBindScanError} when a match coexists with any unreadable/uninspected candidate
+ * (or whenever `options.failOnUnreadable` is true and any candidate is unreadable).
+ */
+export function scanCandidatesForBindNonce<
+  T extends { sourceLocation: string; agent: DiscoveredAgentKind; dev?: number; ino?: number },
+>(
+  nonce: string,
+  candidates: readonly T[],
+  maxScanBytes?: number,
+  fsOps?: BindScanFsOps,
+  options?: ScanCandidatesForBindNonceOptions,
+): T | undefined {
+  const report = scanCandidatesForBindNonceReport(nonce, candidates, maxScanBytes, fsOps);
+  if (report.unreadableCandidates > 0 && (report.match !== undefined || options?.failOnUnreadable)) {
     throw new IncompleteBindScanError({
-      scannedCandidates: candidates.length,
+      scannedCandidates: report.scannedCandidates,
       omittedCandidates: 0,
       discoveryTruncated: false,
-      unreadableCandidates,
+      unreadableCandidates: report.unreadableCandidates,
     });
   }
-  const [match] = matches.values();
-  return match;
+  return report.match;
 }
 
 /**

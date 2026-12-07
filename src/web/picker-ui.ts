@@ -1230,6 +1230,8 @@ const PICKER_SCRIPT = `
     let activeShareRequestSeq = 0;
     const sessionsReadTimeouts = new Set();
     let sessionsRequestSeq = 0;
+    const consentsReadTimeouts = new Set();
+    let consentsRequestSeq = 0;
     let sessionBearer = "";
     let bearerExpiresAt = 0;
     let bearerGeneration = 0;
@@ -1576,10 +1578,22 @@ const PICKER_SCRIPT = `
       return sessionsRequestSeq;
     }
 
+    function invalidateConsentReads(reason) {
+      consentsRequestSeq += 1;
+      for (const reqTimeout of Array.from(consentsReadTimeouts)) {
+        consentsReadTimeouts.delete(reqTimeout);
+        activeReadTimeouts.delete(reqTimeout);
+        try { reqTimeout.abort(new Error(reason || "Consents read superseded")); } catch {}
+        reqTimeout.cleanup();
+      }
+      return consentsRequestSeq;
+    }
+
     function enterReauthState() {
       stopNoncePolling();
       invalidateActiveShareReads("Reauth required");
       invalidateSessionReads("Reauth required");
+      invalidateConsentReads("Reauth required");
       for (const reqTimeout of Array.from(activeReadTimeouts)) {
         activeReadTimeouts.delete(reqTimeout);
         try { reqTimeout.abort(new Error("Reauth required")); } catch {}
@@ -2606,15 +2620,17 @@ const PICKER_SCRIPT = `
 
     async function fetchConsents() {
       if (authState !== "ready") return false;
+      const reqSeq = invalidateConsentReads("Superseded by newer consents read");
       const reqTimeout = createRequestTimeout(LAUNCHER_READ_TIMEOUT_MS, "Consents fetch");
       activeReadTimeouts.add(reqTimeout);
+      consentsReadTimeouts.add(reqTimeout);
       try {
         const fetchOpts = reqTimeout.signal ? { signal: reqTimeout.signal } : {};
         const res = await reqTimeout.race(authenticatedFetch("/api/launcher/consents", fetchOpts, false));
-        if (!res || authState !== "ready" || reqTimeout.isAborted()) return false;
+        if (!res || authState !== "ready" || reqTimeout.isAborted() || reqSeq !== consentsRequestSeq) return false;
         if (!res.ok) return false;
         const data = await reqTimeout.race(res.json());
-        if (authState !== "ready" || reqTimeout.isAborted()) return false;
+        if (authState !== "ready" || reqTimeout.isAborted() || reqSeq !== consentsRequestSeq) return false;
         consentsList = Array.isArray(data && data.consents) ? data.consents : [];
         consentSuggestions = Array.isArray(data && data.suggestions) ? data.suggestions : [];
         renderConsentsSection();
@@ -2622,6 +2638,7 @@ const PICKER_SCRIPT = `
       } catch {
         return false;
       } finally {
+        consentsReadTimeouts.delete(reqTimeout);
         activeReadTimeouts.delete(reqTimeout);
         reqTimeout.cleanup();
       }
@@ -3144,6 +3161,8 @@ const PICKER_SCRIPT = `
       const trimmed = String(dirPath || "").trim();
       if (!trimmed || isBusy || authState !== "ready") return;
       isBusy = true;
+      invalidateConsentReads("Consent grant started");
+      invalidateSessionReads("Consent grant started");
       busyActionLabel = "許可中...";
       busyTargetKey = "consent";
       renderAll();
@@ -3162,6 +3181,8 @@ const PICKER_SCRIPT = `
           }
           return;
         }
+        invalidateConsentReads("Consent grant succeeded");
+        invalidateSessionReads("Consent grant succeeded");
         const input = document.getElementById("consent-path-input");
         if (input) input.value = "";
         if (fb) {
@@ -3186,6 +3207,8 @@ const PICKER_SCRIPT = `
       const fb = document.getElementById("consent-feedback");
       if (!consentId || isBusy || authState !== "ready") return;
       isBusy = true;
+      invalidateConsentReads("Consent revoke started");
+      invalidateSessionReads("Consent revoke started");
       busyActionLabel = "解除中...";
       busyTargetKey = "consent";
       renderAll();
@@ -3202,6 +3225,8 @@ const PICKER_SCRIPT = `
           }
           return;
         }
+        invalidateConsentReads("Consent revoke succeeded");
+        invalidateSessionReads("Consent revoke succeeded");
         if (fb) {
           fb.textContent = "フォルダ許可を解除しました";
           fb.className = "inline-feedback ok";

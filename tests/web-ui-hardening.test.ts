@@ -1,5 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  renameSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
@@ -231,6 +243,9 @@ function createPickerHarness(opts: PickerHarnessOptions) {
     return {
       fetchSessions,
       fetchActiveShare,
+      fetchConsents,
+      grantConsent,
+      revokeConsent,
       refreshAll,
       maybeRefreshBearer,
       pollNonceBind,
@@ -252,6 +267,9 @@ function createPickerHarness(opts: PickerHarnessOptions) {
         activeShare,
         activeShareRequestSeq,
         sessionsRequestSeq,
+        consentsRequestSeq,
+        consentsList: consentsList.slice(),
+        consentSuggestions: consentSuggestions.slice(),
         currentSnapshotId,
         pinnedSessionKey,
         explicitlySelectedKey,
@@ -296,6 +314,9 @@ function createPickerHarness(opts: PickerHarnessOptions) {
   ) as {
     fetchSessions: () => Promise<boolean>;
     fetchActiveShare: () => Promise<boolean>;
+    fetchConsents: () => Promise<boolean>;
+    grantConsent: (dirPath: string) => Promise<void>;
+    revokeConsent: (consentId: string) => Promise<void>;
     refreshAll: () => Promise<void>;
     maybeRefreshBearer: () => Promise<void>;
     pollNonceBind: () => Promise<void>;
@@ -317,6 +338,9 @@ function createPickerHarness(opts: PickerHarnessOptions) {
       activeShare: Record<string, unknown> | null;
       activeShareRequestSeq: number;
       sessionsRequestSeq: number;
+      consentsRequestSeq: number;
+      consentsList: Array<Record<string, unknown>>;
+      consentSuggestions: Array<Record<string, unknown>>;
       currentSnapshotId: string;
       pinnedSessionKey: string;
       explicitlySelectedKey: string;
@@ -397,11 +421,31 @@ function createGuestHarness(opts: GuestHarnessOptions) {
   const scheduledIntervals: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
   let nextTimerId = 1;
 
+  const metaTags = new Map<string, FakeEl>();
+  const ensureMeta = (prop: string, initialContent = "") => {
+    let el = metaTags.get(prop);
+    if (!el) {
+      el = makeFakeEl("meta");
+      el.setAttribute("property", prop);
+      el.setAttribute("content", initialContent);
+      metaTags.set(prop, el);
+    }
+    return el;
+  };
+  ensureMeta("og:title", "peekfeed — Shared Session");
+  ensureMeta("og:description", "Read-only live agent session");
+
   const fakeDoc = {
+    title: "peekfeed — Shared Session",
     visibilityState: "visible",
     body: { dataset: { shareUrl: "https://guest.example.test" } },
     documentElement: { scrollHeight: 800 },
     getElementById: (id: string) => getEl(id),
+    querySelector: (sel: string) => {
+      const m = /^meta\[property="([^"]+)"\]$/.exec(sel);
+      if (m) return ensureMeta(m[1]!);
+      return null;
+    },
     querySelectorAll: () => [],
     createElement: (tag: string) => {
       const el = makeFakeEl(tag);
@@ -605,6 +649,7 @@ function createGuestHarness(opts: GuestHarnessOptions) {
   return {
     api,
     getEl,
+    getMeta: (prop: string) => ensureMeta(prop).getAttribute("content") ?? "",
     createdImages,
     scheduledTimeouts,
     scheduledIntervals,
@@ -9782,8 +9827,12 @@ describe("Web UI Hardening regressions", () => {
     expect(h.getEl("banner").textContent).toBe("");
   });
 
-  test("Astra R17-1: valid empty goal_update ('') does not block polling advancement or disclosure resync and renders following chat messages", async () => {
-    // Project a real two-event page via SharedStreamSession: empty goal_update + valid chat message
+  test("Astra R17-1 / R19-2: valid empty goal_update ('') clears previous visible goal & Open Graph description across polling and resync without blocking advancement", async () => {
+    // Project real events via SharedStreamSession:
+    //   seq 1: non-empty goal_update ("Ship release v2")
+    //   seq 2: clearing empty goal_update ("")
+    //   seq 3: chat message ("Visible after empty goal")
+    //   seq 4: chat message ("Second page chat")
     const session = new SharedStreamSession({
       publisher: { kind: "custom" },
       scope: { kind: "session", cutoff: { mode: "all" } },
@@ -9792,37 +9841,54 @@ describe("Web UI Hardening regressions", () => {
     });
     const guest = session.knock({ guestName: "EmptyGoalGuest" });
     const now = Date.now();
-    session.ingest({ id: "g_empty", ts: now, kind: "goal_update", goal: "" });
+    session.ingest({ id: "g_initial", ts: now, kind: "goal_update", goal: "Ship release v2" });
+    session.ingest({ id: "g_empty", ts: now + 1, kind: "goal_update", goal: "" });
     session.ingest({
       id: "m_after_empty",
-      ts: now + 1,
+      ts: now + 2,
       kind: "message",
       role: "assistant",
       text: "Visible after empty goal",
     });
     session.ingest({
       id: "m_next_page",
-      ts: now + 2,
+      ts: now + 3,
       kind: "message",
       role: "assistant",
       text: "Second page chat",
     });
 
-    const page1Events = session.getRecentEventsForGuest(guest.guestId, {
+    const page0Events = session.getRecentEventsForGuest(guest.guestId, {
       afterSeq: 0,
+      limit: 1,
+      direction: "forward",
+    });
+    const page1Events = session.getRecentEventsForGuest(guest.guestId, {
+      afterSeq: 1,
       limit: 2,
       direction: "forward",
     });
     const page2Events = session.getRecentEventsForGuest(guest.guestId, {
-      afterSeq: 2,
+      afterSeq: 3,
       limit: 10,
       direction: "forward",
     });
+    const allResyncEvents = session.getRecentEventsForGuest(guest.guestId, {
+      afterSeq: 0,
+      limit: 10,
+      direction: "forward",
+    });
+    expect(page0Events.map((e) => e.kind)).toEqual(["goal_update"]);
+    expect((page0Events[0]!.payload as { goal: string }).goal).toBe("Ship release v2");
     expect(page1Events.map((e) => e.kind)).toEqual(["goal_update", "chat"]);
     expect((page1Events[0]!.payload as { goal: string }).goal).toBe("");
     expect(page2Events.map((e) => e.kind)).toEqual(["chat"]);
+    expect(session.getHostPreviewStatus().currentGoal).toBe("");
 
-    // Part A: Polling advances past the two-event page with empty goal and renders both chat messages
+    // Part A: Start with visible non-empty goal, then poll the empty goal_update + following chat pages.
+    // Both #g-goal and og:description MUST clear cleanly and polling MUST advance past the empty goal page.
+    let statusGoal: string = "Ship release v2";
+    let statusLatestSeq = 1;
     const pollRequestedCursors: number[] = [];
     const hPoll = createGuestHarness({
       fetchImpl: async (url) => {
@@ -9832,7 +9898,8 @@ describe("Web UI Hardening regressions", () => {
             status: 200,
             json: async () => ({
               state: "active",
-              currentGoal: "",
+              currentGoal: statusGoal,
+              latestSeq: statusLatestSeq,
               disclosure: { level: "activity_plus_chat", includeRawStdout: false },
               disclosureRevision: 1,
               allowedGuestViews: ["all", "chat_only", "activity_only"],
@@ -9849,8 +9916,23 @@ describe("Web UI Hardening regressions", () => {
               ok: true,
               status: 200,
               json: async () => ({
+                events: page0Events,
+                nextCursor: 1,
+                hasMore: false,
+                disclosureLevel: "activity_plus_chat",
+                disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+                disclosureRevision: 1,
+                allowedGuestViews: ["all", "chat_only", "activity_only"],
+              }),
+            };
+          }
+          if (afterSeq === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
                 events: page1Events,
-                nextCursor: 2,
+                nextCursor: 3,
                 hasMore: true,
                 disclosureLevel: "activity_plus_chat",
                 disclosure: { level: "activity_plus_chat", includeRawStdout: false },
@@ -9859,13 +9941,13 @@ describe("Web UI Hardening regressions", () => {
               }),
             };
           }
-          if (afterSeq === 2) {
+          if (afterSeq === 3) {
             return {
               ok: true,
               status: 200,
               json: async () => ({
                 events: page2Events,
-                nextCursor: 3,
+                nextCursor: 4,
                 hasMore: false,
                 disclosureLevel: "activity_plus_chat",
                 disclosure: { level: "activity_plus_chat", includeRawStdout: false },
@@ -9894,7 +9976,7 @@ describe("Web UI Hardening regressions", () => {
 
     // Direct schema checks: empty string goal passes; missing/non-string goal still fails
     expect(hPoll.api.isValidWireEventPayload(page1Events[0])).toBe(true);
-    expect(hPoll.api.isValidStreamEventsPage({ events: page1Events, nextCursor: 2 }, 0)).toBe(true);
+    expect(hPoll.api.isValidStreamEventsPage({ events: page1Events, nextCursor: 3 }, 1)).toBe(true);
     expect(
       hPoll.api.isValidWireEventPayload({
         id: "g_bad",
@@ -9918,18 +10000,41 @@ describe("Web UI Hardening regressions", () => {
     hPoll.api.setDisclosureLevel("activity_plus_chat");
     hPoll.api.setSseErrored(true);
 
+    // Step 1: Load initial non-empty goal via status + poll and verify BOTH header and Open Graph description
+    await hPoll.api.refreshStatus();
     await hPoll.api.pollIncrementalEvents();
-    expect(hPoll.api.getState().maxSeenSeq).toBe(2);
+    expect(hPoll.api.getState().maxSeenSeq).toBe(1);
+    expect(hPoll.getEl("g-goal").innerHTML).toContain("Ship release v2");
+    expect(hPoll.getMeta("og:description")).toBe("Ship release v2");
+
+    // Step 2: Poll page with clearing empty goal_update (seq 2) + chat (seq 3) -> clears header & OG immediately
+    statusGoal = "";
+    statusLatestSeq = 4;
+    await hPoll.api.pollIncrementalEvents();
+    expect(hPoll.api.getState().maxSeenSeq).toBe(3);
+    expect(hPoll.getEl("g-goal").innerHTML).toContain("セッションを待機中");
+    expect(hPoll.getEl("g-goal").innerHTML).not.toContain("Ship release v2");
+    expect(hPoll.getMeta("og:description")).toBe("Read-only live agent session");
     expect(hPoll.getEl("g-feed").innerHTML).toContain("Visible after empty goal");
 
+    // Step 3: Refresh status and poll next page -> cleared goal & OG stay cleared, second page renders
+    await hPoll.api.refreshStatus();
+    expect(hPoll.getEl("g-goal").innerHTML).toContain("セッションを待機中");
+    expect(hPoll.getEl("g-goal").innerHTML).not.toContain("Ship release v2");
+    expect(hPoll.getMeta("og:description")).toBe("Read-only live agent session");
+
     await hPoll.api.pollIncrementalEvents();
-    expect(pollRequestedCursors).toEqual([0, 2]);
-    expect(hPoll.api.getState().maxSeenSeq).toBe(3);
+    expect(pollRequestedCursors).toEqual([0, 1, 3]);
+    expect(hPoll.api.getState().maxSeenSeq).toBe(4);
+    expect(hPoll.getEl("g-goal").innerHTML).toContain("セッションを待機中");
+    expect(hPoll.getEl("g-goal").innerHTML).not.toContain("Ship release v2");
+    expect(hPoll.getMeta("og:description")).toBe("Read-only live agent session");
     expect(hPoll.getEl("g-feed").innerHTML).toContain("Visible after empty goal");
     expect(hPoll.getEl("g-feed").innerHTML).toContain("Second page chat");
 
-    // Part B: Disclosure resync rebuilds cleanly over the two-event page with empty goal
-    const hResync = createGuestHarness({
+    // Part A2: Even if only the older non-empty goal is in received (clearing event evicted/not fetched yet),
+    // a newer status confirming currentGoal: "" MUST clear both #g-goal and og:description.
+    const hStatusClear = createGuestHarness({
       fetchImpl: async (url) => {
         if (url === "/api/stream/status") {
           return {
@@ -9939,6 +10044,50 @@ describe("Web UI Hardening regressions", () => {
               state: "active",
               currentGoal: "",
               latestSeq: 2,
+              disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+              disclosureRevision: 1,
+              allowedGuestViews: ["all", "chat_only", "activity_only"],
+              activeFiles: [],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+    hStatusClear.api.setGuestAuth("g_status_clear", "tok_status_clear");
+    hStatusClear.api.setDisclosureLevel("activity_plus_chat");
+    hStatusClear.api.applyStatusSnapshot(
+      {
+        state: "active",
+        currentGoal: "Ship release v2",
+        latestSeq: 1,
+        disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+        disclosureRevision: 1,
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        activeFiles: [],
+      },
+      { fromResync: false },
+    );
+    expect(hStatusClear.getEl("g-goal").innerHTML).toContain("Ship release v2");
+    expect(hStatusClear.getMeta("og:description")).toBe("Ship release v2");
+
+    await hStatusClear.api.refreshStatus();
+    expect(hStatusClear.getEl("g-goal").innerHTML).toContain("セッションを待機中");
+    expect(hStatusClear.getEl("g-goal").innerHTML).not.toContain("Ship release v2");
+    expect(hStatusClear.getMeta("og:description")).toBe("Read-only live agent session");
+
+    // Part B: Disclosure resync starts with visible non-empty goal, then rebuilds over history containing
+    // BOTH the older non-empty goal (seq 1) and the newer empty goal (seq 2). Both header & OG MUST clear!
+    const hResync = createGuestHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/stream/status") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              state: "active",
+              currentGoal: "",
+              latestSeq: 4,
               disclosure: { level: "chat_only", includeRawStdout: false },
               disclosureRevision: 2,
               allowedGuestViews: ["chat_only"],
@@ -9954,8 +10103,8 @@ describe("Web UI Hardening regressions", () => {
               ok: true,
               status: 200,
               json: async () => ({
-                events: page1Events,
-                nextCursor: 2,
+                events: allResyncEvents,
+                nextCursor: 4,
                 hasMore: false,
                 disclosureLevel: "chat_only",
                 disclosure: { level: "chat_only", includeRawStdout: false },
@@ -9984,12 +10133,28 @@ describe("Web UI Hardening regressions", () => {
 
     hResync.api.setGuestAuth("g_empty_resync", "tok_empty_resync");
     hResync.api.setDisclosureLevel("activity_plus_chat");
+    hResync.api.applyStatusSnapshot(
+      {
+        state: "active",
+        currentGoal: "Ship release v2",
+        latestSeq: 1,
+        disclosure: { level: "activity_plus_chat", includeRawStdout: false },
+        disclosureRevision: 1,
+        allowedGuestViews: ["all", "chat_only", "activity_only"],
+        activeFiles: [],
+      },
+      { fromResync: false },
+    );
+    expect(hResync.getEl("g-goal").innerHTML).toContain("Ship release v2");
+    expect(hResync.getMeta("og:description")).toBe("Ship release v2");
 
     await hResync.api.resyncAfterDisclosureChange();
     expect(hResync.api.getState().disclosureResyncPending).toBe(false);
-    expect(hResync.api.getState().maxSeenSeq).toBe(2);
+    expect(hResync.api.getState().maxSeenSeq).toBe(4);
     expect(hResync.getEl("g-feed").innerHTML).toContain("Visible after empty goal");
     expect(hResync.getEl("g-goal").innerHTML).toContain("セッションを待機中");
+    expect(hResync.getEl("g-goal").innerHTML).not.toContain("Ship release v2");
+    expect(hResync.getMeta("og:description")).toBe("Read-only live agent session");
   });
 
   test("Astra R17-2: unclassified 403 immediately stops the viewer (not LIVE) while /api/info is still pending/stalled, and refines cleanly to expired when /api/info responds", async () => {
@@ -10572,5 +10737,314 @@ describe("Web UI Hardening regressions", () => {
     expect(hResync.api.getState().disclosureResyncPending).toBe(false);
     expect(hResync.api.getState().maxSeenSeq).toBe(5);
     expect(hResync.getEl("g-feed").innerHTML).toContain("Hello from empty-name agent");
+  });
+
+  test("Astra R19-1: cached bind fails closed with 409 incomplete_bind_scan when original match rolled out of tail and another candidate is unreadable", async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "peekfeed-cached-bind-incomplete-"));
+    const workspaceDir = join(tmpRoot, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, "README.md"), "# synthetic\n");
+
+    const claudeDir = join(tmpRoot, "claude-projects");
+    const claudeRec = (uuid: string, text: string) => ({
+      type: "assistant",
+      uuid,
+      cwd: workspaceDir,
+      timestamp: new Date().toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+    const writeJsonl = (filePath: string, mtimeMs: number, ...records: unknown[]) => {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      const t = new Date(mtimeMs);
+      utimesSync(filePath, t, t);
+      return filePath;
+    };
+    const s1 = writeJsonl(
+      join(claudeDir, "proj", "bind-1.jsonl"),
+      Date.now(),
+      claudeRec("a1", "Session 1"),
+    );
+    const s2 = writeJsonl(
+      join(claudeDir, "proj", "bind-2.jsonl"),
+      Date.now() - 4_000,
+      claudeRec("b1", "Session 2"),
+    );
+
+    // Track fds opened for s2 so we can inject a deterministic read I/O error on s2
+    // AFTER s1's original bind execution has rolled out of the 64KB scan tail, while
+    // s2's file path and (dev, ino) remain completely intact for verifyBindCandidateIdentity.
+    let failReadOnS2 = false;
+    const s2Fds = new Set<number>();
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      renderHtml: renderLauncherPickerHtml,
+      disableControlFile: true,
+      consentConfigDir: join(tmpRoot, "consents"),
+      bindTtlMs: 30_000,
+      bindScanFsOps: {
+        openSync: (path, flags) => {
+          const fd = openSync(path, flags);
+          if (String(path) === s2) s2Fds.add(fd);
+          return fd;
+        },
+        readSync: (fd, buffer, offset, length, position) => {
+          if (failReadOnS2 && s2Fds.has(fd)) {
+            throw new Error("EIO: synthetic unreadable candidate");
+          }
+          return readSync(fd, buffer, offset, length, position);
+        },
+        fstatSync: (fd) => fstatSync(fd),
+        closeSync: (fd) => {
+          s2Fds.delete(fd);
+          closeSync(fd);
+        },
+      },
+      discoverOptions: {
+        claudeProjectsDir: claudeDir,
+        codexSessionsDir: join(tmpRoot, "empty-codex"),
+        antigravityBrainDir: join(tmpRoot, "empty-ag"),
+        includeDefaultAgentDirs: false,
+      },
+    });
+    activeLauncher = launcher;
+    const addr = await launcher.start();
+
+    const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+      method: "POST",
+      headers: {
+        Origin: addr.localUrl,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+    });
+    expect(bootRes.status).toBe(200);
+    const boot = (await bootRes.json()) as { sessionBearer: string };
+    const getHeaders = {
+      Origin: addr.localUrl,
+      "Sec-Fetch-Site": "same-origin",
+      Authorization: `Bearer ${boot.sessionBearer}`,
+    };
+    const postHeaders = {
+      ...getHeaders,
+      "Content-Type": "application/json",
+    };
+
+    // Populate ambiguous snapshot containing both s1 and s2
+    const sessionsRes = await fetch(`${addr.localUrl}/api/launcher/sessions`, { headers: getHeaders });
+    expect(sessionsRes.status).toBe(200);
+    const sessionsBody = (await sessionsRes.json()) as { ambiguous: boolean; sessions: unknown[] };
+    expect(sessionsBody.ambiguous).toBe(true);
+    expect(sessionsBody.sessions.length).toBe(2);
+
+    // Issue bind nonce
+    const bindRes = await fetch(`${addr.localUrl}/api/launcher/bind`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(bindRes.status).toBe(200);
+    const bind = (await bindRes.json()) as { nonce: string; command: string };
+
+    // Execute bind command in s1 -> poll #1 matches and caches record.matched
+    appendFileSync(
+      s1,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-bind-call",
+        cwd: workspaceDir,
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "call-r19-1", name: "Bash", input: { command: bind.command } }],
+        },
+      }) +
+        "\n" +
+        JSON.stringify({
+          type: "user",
+          uuid: "u-bind-res",
+          cwd: workspaceDir,
+          timestamp: new Date().toISOString(),
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "call-r19-1", content: bind.nonce }],
+          },
+        }) +
+        "\n",
+    );
+
+    const match1 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(match1.status).toBe(200);
+    expect(await match1.json()).toMatchObject({ status: "matched", matched: true });
+
+    // Append >64KB to s1 so the original execution rolls out of the scanned tail (no current tail match),
+    // and make s2 fail tail reads (incomplete read while s2's (dev, ino) stays intact).
+    appendFileSync(s1, JSON.stringify(claudeRec("pad-rollout", "z".repeat(70 * 1024))) + "\n");
+    failReadOnS2 = true;
+
+    const match2 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(match2.status).toBe(409);
+    expect(await match2.json()).toMatchObject({ error: "incomplete_bind_scan" });
+
+    // Nonce must also be evicted after failing closed
+    const match3 = await fetch(`${addr.localUrl}/api/launcher/bind/${encodeURIComponent(bind.nonce)}`, {
+      headers: getHeaders,
+    });
+    expect(match3.status).toBe(404);
+  });
+
+  test("Astra R19-3: older in-flight fetchConsents response cannot overwrite confirmed grant or revocation state", async () => {
+    const dirA = "/synthetic/antigravity/brain-a";
+    const initialConsent = { id: "c-1", agent: "antigravity", path: dirA, grantedAt: 1000 };
+    const initialSuggestion = { agent: "antigravity", path: dirA, reason: "detected" };
+
+    let consentsCalls = 0;
+    let resolveStaleGrantRead!: (v: unknown) => void;
+    let staleGrantSignal: AbortSignal | undefined;
+    let resolveStaleRevokeRead!: (v: unknown) => void;
+    let staleRevokeSignal: AbortSignal | undefined;
+
+    const html = renderLauncherPickerHtml({
+      workspaceName: "synthetic-ws",
+      tunnelAvailable: true,
+    });
+    const h = createPickerHarness({
+      html,
+      hash: "#bootstrap=boot_r19_3",
+      fetchImpl: async (url, init) => {
+        if (url === "/api/launcher/bootstrap") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sessionBearer: "bearer_r19_3",
+              expiresAt: Date.now() + 600_000,
+            }),
+          };
+        }
+        if (url === "/api/launcher/active") {
+          return { ok: true, status: 200, json: async () => ({ active: false, share: null, pendingKnocks: [] }) };
+        }
+        if (url === "/api/launcher/sessions") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ snapshotId: "snap-1", focus: "none", ambiguous: false, sessions: [] }),
+          };
+        }
+        if (url === "/api/launcher/consents" && init?.method === "POST") {
+          return { ok: true, status: 200, json: async () => ({ ok: true, consent: initialConsent }) };
+        }
+        if (url === "/api/launcher/consents/c-1" && init?.method === "DELETE") {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url === "/api/launcher/consents") {
+          consentsCalls += 1;
+          if (consentsCalls === 1) {
+            // Boot read: no consents yet, one suggestion
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ consents: [], suggestions: [initialSuggestion] }),
+            };
+          }
+          if (consentsCalls === 2) {
+            // Stale pre-grant refresh: deliberately ignores AbortSignal and resolves LATE with pre-grant state
+            staleGrantSignal = init?.signal ?? undefined;
+            return await new Promise((resolve) => {
+              resolveStaleGrantRead = resolve;
+            });
+          }
+          if (consentsCalls === 3) {
+            // Post-grant reload: confirmed grant in consents, suggestions now empty
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ consents: [initialConsent], suggestions: [] }),
+            };
+          }
+          if (consentsCalls === 4) {
+            // Stale pre-revoke refresh: deliberately ignores AbortSignal and resolves LATE with pre-revoke state
+            staleRevokeSignal = init?.signal ?? undefined;
+            return await new Promise((resolve) => {
+              resolveStaleRevokeRead = resolve;
+            });
+          }
+          // Call #5: Post-revoke reload: consents empty again, suggestion restored
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ consents: [], suggestions: [initialSuggestion] }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(consentsCalls).toBe(1);
+    expect(h.api.getState().consentsList).toEqual([]);
+    expect(h.api.getState().consentSuggestions).toEqual([initialSuggestion]);
+
+    // --- Part A: Pre-grant fetchConsents (#2) resolves AFTER post-grant fetchConsents (#3) ---
+    const staleGrantPromise = h.api.fetchConsents();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(consentsCalls).toBe(2);
+    expect(staleGrantSignal?.aborted).toBe(false);
+
+    await h.api.grantConsent(dirA);
+    expect(consentsCalls).toBe(3);
+    expect(staleGrantSignal?.aborted).toBe(true);
+    expect(await staleGrantPromise).toBe(false);
+    expect(h.api.getState().consentsList).toEqual([initialConsent]);
+    expect(h.api.getState().consentSuggestions).toEqual([]);
+    expect(h.getEl("consents-list").children.length).toBe(1);
+    expect(h.getEl("consents-list").children[0]!.children[0]!.textContent).toBe(dirA);
+
+    // Now resolve the older pre-grant response with stale empty consents & old suggestion -> MUST be ignored!
+    resolveStaleGrantRead({
+      ok: true,
+      status: 200,
+      json: async () => ({ consents: [], suggestions: [initialSuggestion] }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(h.api.getState().consentsList).toEqual([initialConsent]);
+    expect(h.api.getState().consentSuggestions).toEqual([]);
+    expect(h.getEl("consents-list").children.length).toBe(1);
+    expect(h.getEl("consents-list").children[0]!.children[0]!.textContent).toBe(dirA);
+    expect(h.getEl("consent-suggestions").children.length).toBe(0);
+
+    // --- Part B: Pre-revoke fetchConsents (#4) resolves AFTER post-revoke fetchConsents (#5) ---
+    const staleRevokePromise = h.api.fetchConsents();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(consentsCalls).toBe(4);
+    expect(staleRevokeSignal?.aborted).toBe(false);
+
+    await h.api.revokeConsent("c-1");
+    expect(consentsCalls).toBe(5);
+    expect(staleRevokeSignal?.aborted).toBe(true);
+    expect(await staleRevokePromise).toBe(false);
+    expect(h.api.getState().consentsList).toEqual([]);
+    expect(h.api.getState().consentSuggestions).toEqual([initialSuggestion]);
+
+    // Now resolve the older pre-revoke response carrying the revoked consent -> MUST be ignored!
+    resolveStaleRevokeRead({
+      ok: true,
+      status: 200,
+      json: async () => ({ consents: [initialConsent], suggestions: [] }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(h.api.getState().consentsList).toEqual([]);
+    expect(h.api.getState().consentSuggestions).toEqual([initialSuggestion]);
+    expect(h.getEl("consents-list").children.length).toBe(0);
+    expect(h.getEl("consent-suggestions").children.length).toBe(1);
+    expect(h.getEl("consent-suggestions").children[0]!.children[0]!.textContent).toBe(dirA);
   });
 });
