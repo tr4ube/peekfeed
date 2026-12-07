@@ -121,23 +121,6 @@ export class RedactionPipeline {
     this.workspaceRoot = options.workspaceRoot;
   }
 
-  private sanitizeMimeType(rawMimeType: unknown, acc: RedactionAccumulator): string {
-    if (typeof rawMimeType !== "string") {
-      return "application/octet-stream";
-    }
-    const semiIdx = rawMimeType.indexOf(";");
-    const rawBase = (semiIdx === -1 ? rawMimeType : rawMimeType.slice(0, semiIdx)).trim();
-    const normalized = rawBase.toLowerCase();
-    if (!MIME_TYPE_RE.test(normalized)) {
-      return "application/octet-stream";
-    }
-    if (this.envMasker.mask(rawBase).count > 0 || this.envMasker.mask(normalized).count > 0) {
-      acc.add("env_literal");
-      return "application/octet-stream";
-    }
-    return normalized;
-  }
-
   redactText(
     input: string,
     disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
@@ -189,7 +172,7 @@ export class RedactionPipeline {
   }
 
   sanitizeMimeType(
-    input: string,
+    input: unknown,
     disclosure: DisclosureConfig = DEFAULT_DISCLOSURE_CONFIG,
     acc?: RedactionAccumulator,
   ): string {
@@ -394,7 +377,9 @@ export class RedactionPipeline {
                 typeof rawName !== "string" ||
                 this.blocklist.isBlockedPath(rawName, rawSourcePath === undefined ? eventBasePath : undefined) ||
                 (rawSourcePath !== undefined &&
-                  (typeof rawSourcePath !== "string" || this.blocklist.isBlockedPath(rawSourcePath, eventBasePath)))
+                  (typeof rawSourcePath !== "string" ||
+                    rawSourcePath.length === 0 ||
+                    this.blocklist.isBlockedPath(rawSourcePath, eventBasePath)))
               ) {
                 acc.add("blocked_path");
                 continue;
@@ -458,7 +443,11 @@ export class RedactionPipeline {
           } else {
             for (let i = 0; i < rawTouchedFiles.length; i += 1) {
               const filePath = rawTouchedFiles[i];
-              if (typeof filePath !== "string" || this.blocklist.isBlockedPath(filePath, eventBasePath)) {
+              if (
+                typeof filePath !== "string" ||
+                filePath.length === 0 ||
+                this.blocklist.isBlockedPath(filePath, eventBasePath)
+              ) {
                 acc.add("blocked_path");
               } else {
                 safeTouchedFiles.push(cleanPath(filePath));

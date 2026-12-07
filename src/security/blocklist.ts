@@ -7,6 +7,11 @@ import {
   resolvePathForMatch,
 } from "../core/scope.ts";
 
+export interface BlocklistFsOps {
+  realpathSync: (path: string) => string;
+  lstatSync: (path: string) => { isSymbolicLink(): boolean } | undefined;
+}
+
 export interface BlocklistOptions {
   extraDenyPatterns?: string[];
   /**
@@ -19,7 +24,16 @@ export interface BlocklistOptions {
    * for anchored/canonical blocklist checks.
    */
   workspaceRoot?: string;
+  /**
+   * Optional filesystem hooks for deterministic testing (defaults to `node:fs`).
+   */
+  fsOps?: Partial<BlocklistFsOps>;
 }
+
+const DEFAULT_BLOCKLIST_FS_OPS: BlocklistFsOps = {
+  realpathSync: (path) => realpathSync.native(path),
+  lstatSync: (path) => lstatSync(path, { throwIfNoEntry: false }),
+};
 
 const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
 
@@ -118,8 +132,16 @@ function collapseSingleDotSegments(path: string): string {
   return leadingSlash ? `/${parts.join("/")}` : parts.join("/");
 }
 
-function normalizeCandidatePath(rawPath: string): string {
-  let normalized = normalizePathForMatch(rawPath.trim());
+function normalizeLiteralCandidate(rawPath: string): string {
+  return collapseSingleDotSegments(normalizePathForMatch(rawPath));
+}
+
+function normalizeTrimmedTildeCandidate(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let normalized = normalizePathForMatch(trimmed);
   if (normalized.startsWith("~/")) {
     normalized = `home/${normalized.slice(2)}`;
   }
@@ -156,15 +178,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isAbsoluteOrHomePath(rawPath: string): boolean {
-  const trimmed = rawPath.trim();
-  return (
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("\\") ||
-    /^[A-Za-z]:/.test(trimmed) ||
-    trimmed.startsWith("~/") ||
-    trimmed.startsWith("~\\")
-  );
+function isAbsolutePathSpelling(rawPath: string): boolean {
+  return rawPath.startsWith("/") || rawPath.startsWith("\\") || /^[A-Za-z]:/.test(rawPath);
 }
 
 function isLocalAbsoluteFsPath(rawPath: string): boolean {
@@ -184,39 +199,58 @@ function joinLexicalForBlocklist(basePath: string, relPath: string): string {
 
 function tryCanonicalizeForBlocklist(
   fsPath: string,
-): { canonical: string | null; blockedBySymlinkError: boolean } {
+  fsOps: BlocklistFsOps,
+): { canonicalPaths: string[]; blockedByError: boolean } {
   if (!isLocalAbsoluteFsPath(fsPath)) {
-    return { canonical: null, blockedBySymlinkError: false };
+    return { canonicalPaths: [], blockedByError: false };
   }
   const missingParts: string[] = [];
   let ancestor = fsPath;
+  let sawNotDir = false;
   while (true) {
     try {
-      const canonical = realpathSync.native(ancestor);
-      return {
-        canonical: join(canonical, ...missingParts.reverse()),
-        blockedBySymlinkError: false,
-      };
+      const canonical = fsOps.realpathSync(ancestor);
+      const full =
+        missingParts.length === 0 ? canonical : join(canonical, ...[...missingParts].reverse());
+      const canonicalPaths = sawNotDir && full !== canonical ? [canonical, full] : [full];
+      return { canonicalPaths, blockedByError: false };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === "ELOOP") {
-        return { canonical: null, blockedBySymlinkError: true };
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        // EACCES, EPERM, ELOOP, ENAMETOOLONG, EIO, or any other unverifiable fs error: fail closed.
+        return { canonicalPaths: [], blockedByError: true };
       }
-      if (code !== "ENOENT") {
-        return { canonical: null, blockedBySymlinkError: false };
+      if (code === "ENOTDIR") {
+        sawNotDir = true;
       }
       const parent = dirname(ancestor);
       const name = basename(ancestor);
       try {
-        if (lstatSync(ancestor, { throwIfNoEntry: false })) {
-          // Dangling symlink (lstat finds entry, realpath gets ENOENT): fail closed.
-          return { canonical: null, blockedBySymlinkError: true };
+        if (fsOps.lstatSync(ancestor)) {
+          // Dangling symlink (lstat finds entry, realpath gets ENOENT/ENOTDIR): fail closed.
+          return { canonicalPaths: [], blockedByError: true };
         }
-      } catch {
-        return { canonical: null, blockedBySymlinkError: true };
+      } catch (lstatError) {
+        const lstatCode = (lstatError as NodeJS.ErrnoException)?.code;
+        if (lstatCode !== "ENOENT" && !(code === "ENOTDIR" && lstatCode === "ENOTDIR")) {
+          return { canonicalPaths: [], blockedByError: true };
+        }
       }
-      if (parent === ancestor || name === "..") {
-        return { canonical: null, blockedBySymlinkError: false };
+      if (parent === ancestor) {
+        return { canonicalPaths: [], blockedByError: true };
+      }
+      if (name === "..") {
+        try {
+          if (fsOps.lstatSync(parent)) {
+            return { canonicalPaths: [], blockedByError: true };
+          }
+        } catch (parentError) {
+          const parentCode = (parentError as NodeJS.ErrnoException)?.code;
+          if (parentCode !== "ENOENT" && parentCode !== "ENOTDIR") {
+            return { canonicalPaths: [], blockedByError: true };
+          }
+        }
+        return { canonicalPaths: [], blockedByError: false };
       }
       if (name !== ".") {
         missingParts.push(name);
@@ -231,13 +265,18 @@ export class PathSourceBlocklist {
   private readonly compiledStrictPatterns: RegExp[];
   private readonly allowEnvTemplates: boolean;
   private readonly workspaceRoot?: string;
+  private readonly fsOps: BlocklistFsOps;
 
   constructor(options: BlocklistOptions = {}) {
     this.allowEnvTemplates = options.allowEnvTemplates ?? false;
     this.workspaceRoot =
-      typeof options.workspaceRoot === "string" && options.workspaceRoot.trim() !== ""
+      typeof options.workspaceRoot === "string" && options.workspaceRoot.length > 0
         ? options.workspaceRoot
         : undefined;
+    this.fsOps = {
+      realpathSync: options.fsOps?.realpathSync ?? DEFAULT_BLOCKLIST_FS_OPS.realpathSync,
+      lstatSync: options.fsOps?.lstatSync ?? DEFAULT_BLOCKLIST_FS_OPS.lstatSync,
+    };
     this.compiledEnvPatterns = ENV_DENY_PATTERNS.map(globToRegExp);
     this.compiledStrictPatterns = [
       ...NON_ENV_DENY_PATTERNS,
@@ -245,12 +284,12 @@ export class PathSourceBlocklist {
     ].map(globToRegExp);
   }
 
-  private isBlockedRawPath(filePath: string): boolean {
-    if (!filePath.trim()) {
+  private isBlockedNormalizedCandidate(normalized: string): boolean {
+    if (!normalized) {
       return false;
     }
-    const candidates = expandT3WorktreeCandidates(normalizeCandidatePath(filePath));
-    const basename = getBasename(candidates[0]!).toLowerCase();
+    const candidates = expandT3WorktreeCandidates(normalized);
+    const base = getBasename(candidates[0]!).toLowerCase();
     const matchForms = candidates.flatMap((candidate) =>
       candidate.startsWith("/") ? [candidate] : [candidate, `/${candidate}`],
     );
@@ -260,11 +299,26 @@ export class PathSourceBlocklist {
       return true;
     }
 
-    if (this.allowEnvTemplates && ENV_TEMPLATE_BASENAMES.has(basename)) {
+    if (this.allowEnvTemplates && ENV_TEMPLATE_BASENAMES.has(base)) {
       return false;
     }
 
     return this.compiledEnvPatterns.some((regex) => matchForms.some((form) => regex.test(form)));
+  }
+
+  private isBlockedRawPath(filePath: string): boolean {
+    if (filePath.length === 0) {
+      return false;
+    }
+    const literal = normalizeLiteralCandidate(filePath);
+    if (this.isBlockedNormalizedCandidate(literal)) {
+      return true;
+    }
+    const trimmedTilde = normalizeTrimmedTildeCandidate(filePath);
+    if (trimmedTilde !== null && trimmedTilde !== literal && this.isBlockedNormalizedCandidate(trimmedTilde)) {
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -273,9 +327,9 @@ export class PathSourceBlocklist {
    */
   resolveEventBasePath(event: RawAgentEvent): string | undefined {
     const rawContext = event.context as unknown;
-    if (isRecord(rawContext) && typeof rawContext.repoPath === "string" && rawContext.repoPath.trim() !== "") {
+    if (isRecord(rawContext) && typeof rawContext.repoPath === "string" && rawContext.repoPath.length > 0) {
       const repoPath = rawContext.repoPath;
-      if (!isAbsoluteOrHomePath(repoPath) && this.workspaceRoot) {
+      if (!isAbsolutePathSpelling(repoPath) && this.workspaceRoot) {
         return isLocalAbsoluteFsPath(this.workspaceRoot)
           ? joinPreservingSegments(this.workspaceRoot, repoPath)
           : joinLexicalForBlocklist(this.workspaceRoot, repoPath);
@@ -287,39 +341,55 @@ export class PathSourceBlocklist {
 
   /**
    * Checks a path against deny rules across three representations:
-   * (a) original spelling (preserving traversal like `../.env` or `.ssh/../foo`),
-   * (b) `basePath`-anchored & lexically resolved path (e.g. `repoPath: "/ws/.aws"` + `"credentials"`),
-   * (c) canonical destination on disk via realpath/ancestor resolution (catching symlinks to denied targets).
+   * (a) original spelling (both raw literal and trimmed/tilde-expanded, preserving traversal),
+   * (b) `basePath`-anchored & lexically resolved path (e.g. `repoPath: "/ws/.aws"` + `"credentials"`,
+   *     including literal relative `~/...` and whitespace-only filenames without trimming),
+   * (c) canonical destination on disk via realpath/ancestor resolution (catching symlinks to denied
+   *     targets and failing closed on unverifiable filesystem errors such as EACCES/ELOOP).
    */
   isBlockedPath(filePath: string, basePath?: string): boolean {
-    if (typeof filePath !== "string") {
+    if (typeof filePath !== "string" || filePath.includes("\0")) {
       return true;
     }
-    if (!filePath.trim()) {
+    if (filePath.length === 0) {
       return false;
     }
 
-    // (a) Original spelling.
+    // (a) Original spelling (both untrimmed literal and trimmed/tilde-expanded forms).
     if (this.isBlockedRawPath(filePath)) {
       return true;
     }
 
-    // (b) Anchored & lexically resolved path.
-    const hasBase = typeof basePath === "string" && basePath.trim() !== "";
-    const isAbsOrHome = isAbsoluteOrHomePath(filePath);
+    const trimmed = filePath.trim();
+    if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+      const tildeExpanded = `home/${normalizePathForMatch(trimmed).slice(2)}`;
+      const resolvedTilde = resolvePathForMatch(tildeExpanded);
+      if (resolvedTilde && this.isBlockedRawPath(resolvedTilde)) {
+        return true;
+      }
+    }
+
+    // (b) Anchored & lexically resolved path (preserve exact raw spelling; never trim away filenames).
+    const hasBase = typeof basePath === "string" && basePath.length > 0;
+    const isAbs = isAbsolutePathSpelling(filePath);
     let lexicalCandidate: string | null = null;
-    if (!isAbsOrHome && hasBase) {
-      const anchored = joinLexicalForBlocklist(basePath.trim(), filePath.trim());
+    if (!isAbs && hasBase) {
+      const anchored = joinLexicalForBlocklist(basePath, filePath);
       lexicalCandidate = resolvePathForMatch(anchored) ?? anchored;
       if (this.isBlockedRawPath(lexicalCandidate)) {
         return true;
       }
     } else {
-      const trimmedPath = filePath.trim();
-      const resolved = resolvePathForMatch(trimmedPath);
-      if (resolved && resolved !== trimmedPath) {
+      const resolved = resolvePathForMatch(filePath);
+      if (resolved && resolved !== filePath) {
         lexicalCandidate = resolved;
         if (this.isBlockedRawPath(resolved)) {
+          return true;
+        }
+      }
+      if (trimmed.length > 0 && trimmed !== filePath) {
+        const resolvedTrimmed = resolvePathForMatch(trimmed);
+        if (resolvedTrimmed && this.isBlockedRawPath(resolvedTrimmed)) {
           return true;
         }
       }
@@ -329,20 +399,32 @@ export class PathSourceBlocklist {
     const fsTargets: string[] = [];
     if (isLocalAbsoluteFsPath(filePath)) {
       fsTargets.push(filePath);
-    } else if (!isAbsOrHome && hasBase && isLocalAbsoluteFsPath(basePath)) {
+    } else if (!isAbs && hasBase && isLocalAbsoluteFsPath(basePath)) {
       fsTargets.push(joinPreservingSegments(basePath, filePath));
+    }
+    if (trimmed.length > 0 && trimmed !== filePath) {
+      if (isLocalAbsoluteFsPath(trimmed) && !fsTargets.includes(trimmed)) {
+        fsTargets.push(trimmed);
+      } else if (!isAbsolutePathSpelling(trimmed) && hasBase && isLocalAbsoluteFsPath(basePath)) {
+        const trimmedAnchored = joinPreservingSegments(basePath, trimmed);
+        if (!fsTargets.includes(trimmedAnchored)) {
+          fsTargets.push(trimmedAnchored);
+        }
+      }
     }
     if (lexicalCandidate && isLocalAbsoluteFsPath(lexicalCandidate) && !fsTargets.includes(lexicalCandidate)) {
       fsTargets.push(lexicalCandidate);
     }
 
     for (const fsTarget of fsTargets) {
-      const { canonical, blockedBySymlinkError } = tryCanonicalizeForBlocklist(fsTarget);
-      if (blockedBySymlinkError) {
+      const { canonicalPaths, blockedByError } = tryCanonicalizeForBlocklist(fsTarget, this.fsOps);
+      if (blockedByError) {
         return true;
       }
-      if (canonical !== null && this.isBlockedRawPath(canonical)) {
-        return true;
+      for (const canonical of canonicalPaths) {
+        if (this.isBlockedRawPath(canonical)) {
+          return true;
+        }
       }
     }
 
@@ -374,7 +456,24 @@ export class PathSourceBlocklist {
         }
       }
     }
+    // Also inspect quoted arguments so whitespace-only or space-bearing filenames (e.g. `cat " "`)
+    // are canonicalized and checked against deny rules.
+    const quotedRe = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'/g;
+    let match: RegExpExecArray | null;
+    while ((match = quotedRe.exec(text)) !== null) {
+      const quoted = match[1] ?? match[2] ?? "";
+      if (quoted.length > 0 && this.isBlockedPath(quoted, basePath)) {
+        return true;
+      }
+    }
     return false;
+  }
+
+  private isBlockedStructuredPath(value: unknown, basePath?: string): boolean {
+    if (typeof value !== "string" || value.length === 0) {
+      return true;
+    }
+    return this.isBlockedPath(value, basePath);
   }
 
   checkEvent(event: RawAgentEvent): { blocked: boolean; reason?: "blocked_path" | "blocked_source" } {
@@ -391,7 +490,7 @@ export class PathSourceBlocklist {
     if (
       event.context &&
       event.context.repoPath !== undefined &&
-      this.isBlockedPath(event.context.repoPath, this.workspaceRoot)
+      this.isBlockedStructuredPath(event.context.repoPath, this.workspaceRoot)
     ) {
       return { blocked: true, reason: "blocked_path" };
     }
@@ -399,7 +498,7 @@ export class PathSourceBlocklist {
     if (
       event.context &&
       event.context.sourcePath !== undefined &&
-      this.isBlockedPath(event.context.sourcePath, eventBasePath)
+      this.isBlockedStructuredPath(event.context.sourcePath, eventBasePath)
     ) {
       return { blocked: true, reason: "blocked_path" };
     }
@@ -409,7 +508,7 @@ export class PathSourceBlocklist {
         return { blocked: true, reason: "blocked_path" };
       }
       for (let i = 0; i < extraPaths.length; i += 1) {
-        if (this.isBlockedPath(extraPaths[i] as string, eventBasePath)) {
+        if (this.isBlockedStructuredPath(extraPaths[i], eventBasePath)) {
           return { blocked: true, reason: "blocked_path" };
         }
       }
@@ -423,14 +522,14 @@ export class PathSourceBlocklist {
     }
 
     if (event.kind === "file_change") {
-      if (this.isBlockedPath(event.filePath, eventBasePath)) {
+      if (this.isBlockedStructuredPath(event.filePath, eventBasePath)) {
         return { blocked: true, reason: "blocked_path" };
       }
       return { blocked: false };
     }
 
     if (event.kind === "tool_call") {
-      if (event.filePath !== undefined && this.isBlockedPath(event.filePath, eventBasePath)) {
+      if (event.filePath !== undefined && this.isBlockedStructuredPath(event.filePath, eventBasePath)) {
         return { blocked: true, reason: "blocked_path" };
       }
       if (

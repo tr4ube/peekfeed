@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import {
@@ -2165,5 +2165,462 @@ describe("Astra security & correctness regression hardening", () => {
         absScope,
       ),
     ).toEqual({ allowed: false, reason: "repo_mismatch" });
+  });
+
+  test("7. relative project filters with workspaceRoot reject cross-project symlinks while preserving virtual relative checks", () => {
+    if (sep !== "/") {
+      return;
+    }
+    const ws = mkdtempSync(join(realpathSync(tmpdir()), "peekfeed-rel-scope-ws-"));
+    tempDirs.push(ws);
+    const appDir = join(ws, "app");
+    const realAssetsDir = join(appDir, "real-assets");
+    const privateDir = join(ws, "private");
+    mkdirSync(realAssetsDir, { recursive: true });
+    mkdirSync(privateDir, { recursive: true });
+    writeFileSync(join(realAssetsDir, "ok.png"), "ok");
+    writeFileSync(join(privateDir, "report.png"), "private-secret");
+    symlinkSync(privateDir, join(appDir, "assets"));
+    symlinkSync(privateDir, join(ws, "outside-app"));
+
+    const relScope: StreamScope = {
+      kind: "project",
+      cutoff: { mode: "all" },
+      filter: { repoPath: "app" },
+    };
+
+    // Attachment traversing symlink /ws/app/assets -> /ws/private is REJECTED when workspaceRoot is supplied.
+    const symlinkAttachmentEvent: RawAgentEvent = {
+      id: "rel-symlink-att",
+      ts: 1,
+      kind: "message",
+      role: "assistant",
+      text: "Here is the report",
+      context: { repoPath: "app" },
+      attachments: [
+        { id: "a1", name: "report.png", mimeType: "image/png", kind: "image", sourcePath: "assets/report.png" },
+      ],
+    };
+    expect(evaluateScope(symlinkAttachmentEvent, relScope, { workspaceRoot: ws })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+    expect(isPathWithin("assets/report.png", "app", "app", ws)).toBe(false);
+
+    // Explicit file_change, extraPaths, and context-only symlink escapes are also REJECTED.
+    const symlinkFileChange: RawAgentEvent = {
+      id: "rel-symlink-fc",
+      ts: 2,
+      kind: "file_change",
+      filePath: "assets/report.png",
+      changeType: "modify",
+      context: { repoPath: "app" },
+    };
+    const symlinkExtraPath: RawAgentEvent = {
+      id: "rel-symlink-extra",
+      ts: 3,
+      kind: "tool_call",
+      toolName: "Read",
+      summary: "Read",
+      filePath: "real-assets/ok.png",
+      context: { repoPath: "app", extraPaths: ["assets/report.png"] },
+    };
+    const symlinkContextOnly: RawAgentEvent = {
+      id: "rel-symlink-ctx",
+      ts: 4,
+      kind: "goal_update",
+      goal: "Check report",
+      context: { repoPath: "app/assets" },
+    };
+    for (const ev of [symlinkFileChange, symlinkExtraPath, symlinkContextOnly]) {
+      expect(evaluateScope(ev, relScope, { workspaceRoot: ws })).toEqual({
+        allowed: false,
+        reason: "repo_mismatch",
+      });
+    }
+
+    // Legitimate non-escaping file inside /ws/app is ALLOWED.
+    const okAttachmentEvent: RawAgentEvent = {
+      id: "rel-real-att",
+      ts: 5,
+      kind: "message",
+      role: "assistant",
+      text: "Real asset",
+      context: { repoPath: "app" },
+      attachments: [
+        { id: "a2", name: "ok.png", mimeType: "image/png", kind: "image", sourcePath: "real-assets/ok.png" },
+      ],
+    };
+    expect(evaluateScope(okAttachmentEvent, relScope, { workspaceRoot: ws })).toEqual({ allowed: true });
+    expect(isPathWithin("real-assets/ok.png", "app", "app", ws)).toBe(true);
+
+    // sliceEventsForScope forwards workspaceRoot options and drops symlink escapes.
+    expect(
+      sliceEventsForScope([symlinkAttachmentEvent, okAttachmentEvent], relScope, { workspaceRoot: ws }).map(
+        (e) => e.id,
+      ),
+    ).toEqual(["rel-real-att"]);
+
+    // Purely virtual relative checks remain supported when workspaceRoot is omitted or does not exist on disk.
+    expect(evaluateScope(symlinkAttachmentEvent, relScope)).toEqual({ allowed: true });
+    expect(
+      evaluateScope(symlinkAttachmentEvent, relScope, {
+        workspaceRoot: join(ws, "nonexistent-virtual-workspace"),
+      }),
+    ).toEqual({ allowed: true });
+
+    // Malformed / relative workspaceRoot fails closed.
+    expect(isPathWithin("real-assets/ok.png", "app", "app", "relative-ws")).toBe(false);
+    expect(isPathWithin("real-assets/ok.png", "app", "app", "")).toBe(false);
+    expect(evaluateScope(okAttachmentEvent, relScope, { workspaceRoot: "relative-ws" })).toEqual({
+      allowed: false,
+      reason: "repo_mismatch",
+    });
+  });
+
+  test("8. path blocklist canonicalizes whitespace-only filenames and literal ~/ subdirectories without bypassing tilde rules", () => {
+    if (sep !== "/") {
+      return;
+    }
+    const ws = createFixtureDir();
+    const envFile = join(ws, ".env");
+    writeFileSync(envFile, "SYNTH_SECRET_KEY=dummy-value-000\n");
+
+    // In-workspace symlinks with whitespace-only and trailing-space POSIX filenames pointing to .env.
+    symlinkSync(envFile, join(ws, " "));
+    symlinkSync(envFile, join(ws, "  "));
+    symlinkSync(envFile, join(ws, "note "));
+    const spaceDir = join(ws, "dir ");
+    mkdirSync(spaceDir, { recursive: true });
+    symlinkSync(envFile, join(spaceDir, "target"));
+
+    // Literal `./~` directory containing a symlink to `.env` alongside a benign file.
+    const literalTildeDir = join(ws, "~");
+    mkdirSync(literalTildeDir, { recursive: true });
+    symlinkSync(envFile, join(literalTildeDir, "link"));
+    writeFileSync(join(literalTildeDir, "safe.txt"), "safe content\n");
+
+    const blocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+    const pipeline = new RedactionPipeline({ workspaceRoot: ws });
+
+    // Whitespace-only & trailing-space symlinks to .env are blocked via both relative and absolute spellings.
+    expect(blocklist.isBlockedPath(" ", ws)).toBe(true);
+    expect(blocklist.isBlockedPath("  ", ws)).toBe(true);
+    expect(blocklist.isBlockedPath(join(ws, " "))).toBe(true);
+    expect(blocklist.isBlockedPath("note ", ws)).toBe(true);
+    expect(blocklist.isBlockedPath("target", spaceDir)).toBe(true);
+
+    // Literal ~/ symlink to .env is blocked, while tilde-expanded deny patterns also stay blocked.
+    expect(blocklist.isBlockedPath("~/link", ws)).toBe(true);
+    expect(blocklist.isBlockedPath(join(ws, "~/link"))).toBe(true);
+    expect(blocklist.isBlockedPath("~/.ssh/id_rsa", ws)).toBe(true);
+    expect(blocklist.isBlockedPath("~/.env", ws)).toBe(true);
+    expect(blocklist.isBlockedPath("~/.aws/sub/../credentials", ws)).toBe(true);
+
+    // Benign files under literal `./~` and non-existent whitespace names in clean dirs remain allowed.
+    expect(blocklist.isBlockedPath("~/safe.txt", ws)).toBe(false);
+    expect(blocklist.isBlockedPath("   ", ws)).toBe(false);
+
+    // Projection drops events targeting whitespace-only or literal ~/ symlinks to .env.
+    const blockedEvents: RawAgentEvent[] = [
+      { id: "ws-fc", ts: 1, kind: "file_change", filePath: " ", changeType: "modify" },
+      { id: "ws-tc", ts: 2, kind: "tool_call", toolName: "Read", summary: "Read", filePath: " " },
+      { id: "ws-cmd", ts: 3, kind: "tool_call", toolName: "Bash", summary: "Cat", command: 'cat " "' },
+      { id: "tilde-fc", ts: 4, kind: "file_change", filePath: "~/link", changeType: "modify" },
+      { id: "tilde-cmd", ts: 5, kind: "tool_call", toolName: "Bash", summary: "Cat", command: "cat ~/link" },
+      {
+        id: "spaced-repo-fc",
+        ts: 6,
+        kind: "file_change",
+        filePath: "target",
+        changeType: "modify",
+        context: { repoPath: "dir " },
+      },
+    ];
+    for (const ev of blockedEvents) {
+      expect(pipeline.project(ev, 1, DEFAULT_DISCLOSURE_CONFIG)).toEqual({
+        status: "dropped",
+        reason: "blocked_path",
+      });
+    }
+
+    // Attachments naming or sourcing whitespace-only / literal ~/ symlinks are stripped.
+    const msgRes = pipeline.project(
+      {
+        id: "ws-tilde-att",
+        ts: 7,
+        kind: "message",
+        role: "assistant",
+        text: "Attachments",
+        attachments: [
+          { id: "a1", name: " ", mimeType: "text/plain", kind: "file" },
+          { id: "a2", name: "report.txt", mimeType: "text/plain", kind: "file", sourcePath: "~/link" },
+          { id: "a3", name: "safe.txt", mimeType: "text/plain", kind: "file", sourcePath: "~/safe.txt" },
+        ],
+      },
+      1,
+      DEFAULT_DISCLOSURE_CONFIG,
+    );
+    expect(msgRes.status).toBe("emitted");
+    if (msgRes.status !== "emitted" || msgRes.event.kind !== "chat") {
+      throw new Error("Expected emitted chat event");
+    }
+    expect(msgRes.event.payload.attachments?.map((a) => a.name)).toEqual(["safe.txt"]);
+    expect(msgRes.event.redactions.categories).toContain("blocked_path");
+  });
+
+  test("9. canonicalization errors (EACCES, EPERM, ELOOP, ENAMETOOLONG, EIO) fail closed while ENOENT/ENOTDIR walk up safely", () => {
+    if (sep !== "/") {
+      return;
+    }
+    const ws = createFixtureDir();
+    const envFile = join(ws, ".env");
+    writeFileSync(envFile, "SYNTH_SECRET=1\n");
+    writeFileSync(join(ws, "plain.txt"), "hello\n");
+    symlinkSync(envFile, join(ws, "env-link"));
+
+    // Real chmod 0o000 EACCES test when not running as root.
+    const lockedDir = join(ws, "locked");
+    mkdirSync(lockedDir, { recursive: true });
+    writeFileSync(join(lockedDir, "secret.txt"), "unreadable\n");
+    if (typeof process.geteuid === "function" && process.geteuid() !== 0) {
+      chmodSync(lockedDir, 0o000);
+      try {
+        const realBlocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+        const realPipeline = new RedactionPipeline({ workspaceRoot: ws });
+        expect(realBlocklist.isBlockedPath("locked/secret.txt", ws)).toBe(true);
+        expect(realBlocklist.isBlockedPath(join(ws, "locked/secret.txt"))).toBe(true);
+        expect(
+          realPipeline.project(
+            { id: "eacces-real", ts: 1, kind: "file_change", filePath: "locked/secret.txt", changeType: "modify" },
+            1,
+            DEFAULT_DISCLOSURE_CONFIG,
+          ),
+        ).toEqual({ status: "dropped", reason: "blocked_path" });
+      } finally {
+        chmodSync(lockedDir, 0o700);
+      }
+    }
+
+    // Deterministic injected fs error tests (covers EACCES/EPERM/ELOOP/ENAMETOOLONG/EIO even when running as root).
+    for (const code of ["EACCES", "EPERM", "ELOOP", "ENAMETOOLONG", "EIO"]) {
+      const errBlocklist = new PathSourceBlocklist({
+        workspaceRoot: ws,
+        fsOps: {
+          realpathSync: () => {
+            const err = new Error(`synthetic ${code}`) as NodeJS.ErrnoException;
+            err.code = code;
+            throw err;
+          },
+        },
+      });
+      const errPipeline = new RedactionPipeline({
+        workspaceRoot: ws,
+        blocklist: {
+          fsOps: {
+            realpathSync: () => {
+              const err = new Error(`synthetic ${code}`) as NodeJS.ErrnoException;
+              err.code = code;
+              throw err;
+            },
+          },
+        },
+      });
+      expect(errBlocklist.isBlockedPath("src/app.ts", ws)).toBe(true);
+      expect(
+        errPipeline.project(
+          { id: `err-${code}`, ts: 1, kind: "file_change", filePath: "src/app.ts", changeType: "modify" },
+          1,
+          DEFAULT_DISCLOSURE_CONFIG,
+        ),
+      ).toEqual({ status: "dropped", reason: "blocked_path" });
+    }
+
+    // ENOENT and ENOTDIR still walk up existing ancestors: benign paths pass while symlink-to-.env ancestors block.
+    const normalBlocklist = new PathSourceBlocklist({ workspaceRoot: ws });
+    expect(normalBlocklist.isBlockedPath("missing/new-file.ts", ws)).toBe(false);
+    expect(normalBlocklist.isBlockedPath("plain.txt/sub", ws)).toBe(false);
+    expect(normalBlocklist.isBlockedPath("env-link/sub", ws)).toBe(true);
+  });
+
+  test("10. guest-visible event and subagent IDs scrub secrets/env literals into stable correlated opaque tokens while keeping clean IDs intact", () => {
+    const synthEnvSecret = "SYNTH_ENV_SECRET_XYZ";
+    const synthEmail = "synth.guest@example.com";
+    const synthApiKey = "sk-proj-syntheticIdSecret1234567890";
+
+    const pipeline = new RedactionPipeline({
+      envLiterals: [synthEnvSecret],
+      workspaceRoot: "/work/demo-repo",
+    });
+
+    const rawParentEventId = `evt-parent-${synthEnvSecret}`;
+    const rawParentChildId = `sub-parent-${synthEnvSecret}`;
+    const rawNestedChildId = `sub-nested-${synthEnvSecret}`;
+
+    const parentToolRes = pipeline.project(
+      {
+        id: rawParentEventId,
+        ts: 100,
+        kind: "tool_call",
+        toolName: "Task",
+        summary: "Launch helper",
+      },
+      1,
+      DEFAULT_DISCLOSURE_CONFIG,
+    );
+    expect(parentToolRes.status).toBe("emitted");
+    if (parentToolRes.status !== "emitted") throw new Error("Expected emitted parent tool event");
+
+    // Collapsed subagent parent & nested child events.
+    const collapsedDisclosure = { ...DEFAULT_DISCLOSURE_CONFIG, includeSubagentLogs: false };
+    const parentSubCollapsed = pipeline.project(
+      {
+        id: `subevt-1-${synthEnvSecret}`,
+        ts: 101,
+        kind: "subagent_event",
+        parentEventId: rawParentEventId,
+        childId: rawParentChildId,
+        title: "Researcher",
+        status: "running",
+        rawTranscript: `internal ${synthEnvSecret}`,
+      },
+      2,
+      collapsedDisclosure,
+    );
+    const nestedSubCollapsed = pipeline.project(
+      {
+        id: `subevt-2-${synthEnvSecret}`,
+        ts: 102,
+        kind: "subagent_event",
+        parentEventId: rawParentEventId,
+        parentChildId: rawParentChildId,
+        childId: rawNestedChildId,
+        title: "Nested worker",
+        status: "done",
+        rawTranscript: `nested ${synthEnvSecret}`,
+      },
+      3,
+      collapsedDisclosure,
+    );
+
+    expect(parentSubCollapsed.status).toBe("emitted");
+    expect(nestedSubCollapsed.status).toBe("emitted");
+    if (
+      parentSubCollapsed.status !== "emitted" ||
+      parentSubCollapsed.event.kind !== "subagent_summary" ||
+      nestedSubCollapsed.status !== "emitted" ||
+      nestedSubCollapsed.event.kind !== "subagent_summary"
+    ) {
+      throw new Error("Expected subagent_summary events");
+    }
+
+    // Secret NEVER appears anywhere in serialized output (collapsed).
+    for (const ev of [parentToolRes.event, parentSubCollapsed.event, nestedSubCollapsed.event]) {
+      expect(JSON.stringify(ev)).not.toContain(synthEnvSecret);
+      expect(ev.redactions.categories).toContain("env_literal");
+      expect(ev.redactions.count).toBeGreaterThan(0);
+    }
+
+    // Stable opaque format & exact parent-child correlation preserved.
+    expect(parentToolRes.event.id).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(parentSubCollapsed.event.id).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(parentSubCollapsed.event.payload.childId).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(nestedSubCollapsed.event.payload.childId).toMatch(/^id_[0-9a-f]{12}$/);
+    expect(parentSubCollapsed.event.payload.parentEventId).toBe(parentToolRes.event.id);
+    expect(nestedSubCollapsed.event.payload.parentEventId).toBe(parentToolRes.event.id);
+    expect(nestedSubCollapsed.event.payload.parentChildId).toBe(parentSubCollapsed.event.payload.childId);
+    expect(nestedSubCollapsed.event.payload.childId).not.toBe(parentSubCollapsed.event.payload.childId);
+    expect(parentSubCollapsed.event.payload.logsHidden).toBe(true);
+
+    // Expanded via includeSubagentLogs: true AND via expandedSubagentIds (using projected opaque childId).
+    const expandedDisclosure = { ...DEFAULT_DISCLOSURE_CONFIG, includeSubagentLogs: true };
+    const parentSubExpanded = pipeline.project(
+      {
+        id: `subevt-3-${synthEnvSecret}`,
+        ts: 103,
+        kind: "subagent_event",
+        parentEventId: rawParentEventId,
+        childId: rawParentChildId,
+        title: "Researcher",
+        status: "done",
+        rawTranscript: `done with ${synthEnvSecret}`,
+      },
+      4,
+      expandedDisclosure,
+    );
+    const nestedExpandedByOpaqueId = pipeline.project(
+      {
+        id: `subevt-4-${synthEnvSecret}`,
+        ts: 104,
+        kind: "subagent_event",
+        parentEventId: rawParentEventId,
+        parentChildId: rawParentChildId,
+        childId: rawNestedChildId,
+        title: "Nested worker",
+        status: "done",
+        rawTranscript: "clean transcript",
+      },
+      5,
+      collapsedDisclosure,
+      { expandedSubagentIds: new Set([nestedSubCollapsed.event.payload.childId]) },
+    );
+    expect(parentSubExpanded.status).toBe("emitted");
+    expect(nestedExpandedByOpaqueId.status).toBe("emitted");
+    if (
+      parentSubExpanded.status !== "emitted" ||
+      parentSubExpanded.event.kind !== "subagent_summary" ||
+      nestedExpandedByOpaqueId.status !== "emitted" ||
+      nestedExpandedByOpaqueId.event.kind !== "subagent_summary"
+    ) {
+      throw new Error("Expected expanded subagent_summary events");
+    }
+    expect(JSON.stringify(parentSubExpanded.event)).not.toContain(synthEnvSecret);
+    expect(JSON.stringify(nestedExpandedByOpaqueId.event)).not.toContain(synthEnvSecret);
+    expect(parentSubExpanded.event.payload.logsHidden).toBe(false);
+    expect(nestedExpandedByOpaqueId.event.payload.logsHidden).toBe(false);
+    expect(nestedExpandedByOpaqueId.event.payload.transcript).toBe("clean transcript");
+    expect(nestedExpandedByOpaqueId.event.payload.parentChildId).toBe(parentSubExpanded.event.payload.childId);
+
+    // PII and API keys in event/subagent IDs across goal_update, file_change, and message are also scrubbed.
+    const otherSensitiveEvents: RawAgentEvent[] = [
+      { id: `goal-${synthEmail}`, ts: 105, kind: "goal_update", goal: "Ship safely" },
+      { id: `fc-${synthApiKey}`, ts: 106, kind: "file_change", filePath: "src/app.ts", changeType: "modify" },
+      { id: `msg-${synthEnvSecret}`, ts: 107, kind: "message", role: "user", text: "hi" },
+    ];
+    for (const ev of otherSensitiveEvents) {
+      const projected = pipeline.project(ev, 6, DEFAULT_DISCLOSURE_CONFIG);
+      expect(projected.status).toBe("emitted");
+      if (projected.status !== "emitted") throw new Error("Expected emitted event");
+      const serialized = JSON.stringify(projected.event);
+      expect(serialized).not.toContain(synthEmail);
+      expect(serialized).not.toContain(synthApiKey);
+      expect(serialized).not.toContain(synthEnvSecret);
+      expect(projected.event.id).toMatch(/^id_[0-9a-f]{12}$/);
+    }
+
+    // Clean safe IDs remain verbatim and backwards-compatible with zero redactions.
+    const cleanSubRes = pipeline.project(
+      {
+        id: "evt-clean-1",
+        ts: 108,
+        kind: "subagent_event",
+        parentEventId: "parent-1",
+        parentChildId: "sub-1",
+        childId: "sub-2",
+        title: "Helper",
+        status: "done",
+      },
+      7,
+      DEFAULT_DISCLOSURE_CONFIG,
+    );
+    expect(cleanSubRes.status).toBe("emitted");
+    if (cleanSubRes.status !== "emitted" || cleanSubRes.event.kind !== "subagent_summary") {
+      throw new Error("Expected clean subagent_summary");
+    }
+    expect(cleanSubRes.event.id).toBe("evt-clean-1");
+    expect(cleanSubRes.event.payload.parentEventId).toBe("parent-1");
+    expect(cleanSubRes.event.payload.parentChildId).toBe("sub-1");
+    expect(cleanSubRes.event.payload.childId).toBe("sub-2");
+    expect(cleanSubRes.event.redactions.count).toBe(0);
   });
 });

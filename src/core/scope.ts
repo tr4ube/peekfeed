@@ -37,6 +37,14 @@ export function canonicalizePath(path: string): string {
   }
 }
 
+export interface EvaluateScopeOptions {
+  /**
+   * Optional trusted local workspace root used to anchor relative `filter.repoPath`
+   * (and relative event paths) for canonical on-disk symlink containment checks.
+   */
+  workspaceRoot?: string;
+}
+
 export interface ScopeEvaluation {
   allowed: boolean;
   reason?:
@@ -264,7 +272,12 @@ function resolveExistingBaseDir(
           const stat = lstatSync(ancestor, { throwIfNoEntry: false });
           if (stat) {
             if (stat.isSymbolicLink()) {
-              return { status: "error" };
+              // Valid symlink ancestors (e.g. OS `/tmp` -> `/private/tmp`) are fine; dangling ones fail closed.
+              try {
+                realpathSync.native(ancestor);
+              } catch {
+                return { status: "error" };
+              }
             }
             break;
           }
@@ -290,20 +303,96 @@ function resolveExistingBaseDir(
 
 /**
  * Segment-wise containment check after resolving dot segments on both sides, plus canonical
- * on-disk symlink containment whenever `baseDir` is an existing local filesystem path.
+ * on-disk symlink containment whenever `baseDir` (or `join(workspaceRoot, baseDir)` for a
+ * relative `baseDir` with a trusted `workspaceRoot`) is an existing local filesystem path.
  *
  * A relative `targetPath` is only compared against an absolute `baseDir` when `relativeTo`
  * (an absolute base such as the event's own repo root) is supplied; otherwise it fails closed.
  * When `baseDir` is relative and `relativeTo` is also a relative anchor, `targetPath` is
- * resolved against `relativeTo` before checking containment.
+ * resolved against `relativeTo` before checking containment. When `workspaceRoot` is also
+ * provided, both the relative `baseDir` and the resolved target are anchored against
+ * `workspaceRoot` and verified canonically on disk whenever the anchored root exists.
  */
-export function isPathWithin(targetPath: string, baseDir: string, relativeTo?: string): boolean {
+export function isPathWithin(
+  targetPath: string,
+  baseDir: string,
+  relativeTo?: string,
+  workspaceRoot?: string,
+): boolean {
   const base = parseAndResolvePath(baseDir);
   if (!base) {
     return false;
   }
+
+  let effectiveBase: ResolvedPath = base;
+  let effectiveBaseRawFs = baseDir;
   let target: ResolvedPath | null;
-  if (base.root === "") {
+  let rawTargetFs: string | null = null;
+  let wsCheckCanonical: string | null = null;
+
+  if (base.root === "" && workspaceRoot !== undefined) {
+    const parsedWs = parseAndResolvePath(workspaceRoot);
+    if (!parsedWs || parsedWs.root === "") {
+      return false;
+    }
+    const relBase = parseAndResolvePath(baseDir, parsedWs.flavor);
+    if (!relBase || relBase.root !== "") {
+      return false;
+    }
+    effectiveBase = {
+      root: parsedWs.root,
+      segments: [...parsedWs.segments, ...relBase.segments],
+      flavor: parsedWs.flavor,
+    };
+    effectiveBaseRawFs = joinPreservingSegments(workspaceRoot, baseDir);
+
+    if (relativeTo === undefined) {
+      target = resolveAnchored(targetPath, workspaceRoot);
+      rawTargetFs = isAbsolute(targetPath)
+        ? targetPath
+        : joinPreservingSegments(workspaceRoot, targetPath);
+    } else {
+      const parsedRelAnchorAbs = parseAndResolvePath(relativeTo, "posix");
+      if (parsedRelAnchorAbs && parsedRelAnchorAbs.root !== "") {
+        target = resolveAnchored(targetPath, relativeTo);
+        rawTargetFs = isAbsolute(targetPath)
+          ? targetPath
+          : joinPreservingSegments(relativeTo, targetPath);
+      } else {
+        const relAnchor = parseAndResolvePath(relativeTo, parsedWs.flavor);
+        if (!relAnchor || relAnchor.root !== "") {
+          return false;
+        }
+        const anchoredRelativeToRawFs = joinPreservingSegments(workspaceRoot, relativeTo);
+        const parsedTargetAbs = parseAndResolvePath(targetPath, "posix");
+        if (parsedTargetAbs && parsedTargetAbs.root !== "") {
+          target = parsedTargetAbs;
+          rawTargetFs = targetPath;
+        } else {
+          const relTarget = parseAndResolvePath(targetPath, parsedWs.flavor);
+          if (!relTarget || relTarget.root !== "") {
+            return false;
+          }
+          target = {
+            root: parsedWs.root,
+            segments: [...parsedWs.segments, ...relAnchor.segments, ...relTarget.segments],
+            flavor: parsedWs.flavor,
+          };
+          rawTargetFs = joinPreservingSegments(anchoredRelativeToRawFs, targetPath);
+        }
+      }
+    }
+
+    if (isLocalAbsolutePath(parsedWs)) {
+      const wsCheck = resolveExistingBaseDir(workspaceRoot, formatResolvedPath(parsedWs));
+      if (wsCheck.status === "error") {
+        return false;
+      }
+      if (wsCheck.status === "exists") {
+        wsCheckCanonical = wsCheck.canonical;
+      }
+    }
+  } else if (base.root === "") {
     if (relativeTo === undefined) {
       target = parseAndResolvePath(targetPath);
     } else {
@@ -327,30 +416,34 @@ export function isPathWithin(targetPath: string, baseDir: string, relativeTo?: s
     }
   } else {
     target = resolveAnchored(targetPath, relativeTo);
+    rawTargetFs = isAbsolute(targetPath)
+      ? targetPath
+      : relativeTo !== undefined
+        ? joinPreservingSegments(relativeTo, targetPath)
+        : null;
   }
+
   if (!target) {
     return false;
   }
-  if (target.root !== base.root || target.segments.length < base.segments.length) {
+  if (target.root !== effectiveBase.root || target.segments.length < effectiveBase.segments.length) {
     return false;
   }
-  if (!base.segments.every((segment, idx) => target.segments[idx] === segment)) {
+  if (!effectiveBase.segments.every((segment, idx) => target.segments[idx] === segment)) {
     return false;
   }
 
-  // When baseDir exists on the local filesystem, also verify that symlink resolution keeps
+  // When effectiveBase exists on the local filesystem, also verify that symlink resolution keeps
   // targetPath inside the canonical baseDir (preventing in-workspace cross-project symlink escapes).
-  if (isLocalAbsolutePath(base)) {
-    const baseCheck = resolveExistingBaseDir(baseDir, formatResolvedPath(base));
+  if (isLocalAbsolutePath(effectiveBase)) {
+    const baseCheck = resolveExistingBaseDir(effectiveBaseRawFs, formatResolvedPath(effectiveBase));
     if (baseCheck.status === "error") {
       return false;
     }
     if (baseCheck.status === "exists") {
-      const rawTargetFs = isAbsolute(targetPath)
-        ? targetPath
-        : relativeTo !== undefined
-          ? joinPreservingSegments(relativeTo, targetPath)
-          : null;
+      if (wsCheckCanonical !== null && !isWithin(wsCheckCanonical, baseCheck.canonical)) {
+        return false;
+      }
       if (!rawTargetFs) {
         return false;
       }
@@ -432,7 +525,11 @@ function collectContextPaths(event: RawAgentEvent): string[] | null {
   return paths;
 }
 
-export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEvaluation {
+export function evaluateScope(
+  event: RawAgentEvent,
+  scope: StreamScope,
+  options?: EvaluateScopeOptions,
+): ScopeEvaluation {
   if (scope.cutoff.mode === "from_now") {
     if (
       !Number.isFinite(event.ts) ||
@@ -471,6 +568,16 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
 
   if (filter.repoPath) {
     const repoFilter = filter.repoPath;
+    const rawFilterWorkspaceRoot = isRecord(filter)
+      ? (filter as { workspaceRoot?: unknown }).workspaceRoot
+      : undefined;
+    const rawWorkspaceRoot =
+      options?.workspaceRoot !== undefined ? options.workspaceRoot : rawFilterWorkspaceRoot;
+    if (rawWorkspaceRoot !== undefined && typeof rawWorkspaceRoot !== "string") {
+      return { allowed: false, reason: "repo_mismatch" };
+    }
+    const workspaceRoot = rawWorkspaceRoot;
+
     if (event.kind === "message" && event.attachments !== undefined) {
       if (!Array.isArray(event.attachments) || event.attachments.length > MAX_ATTACHMENTS_PER_EVENT) {
         return { allowed: false, reason: "repo_mismatch" };
@@ -501,7 +608,7 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
       }
       for (let i = 0; i < extraPaths.length; i += 1) {
         const p = extraPaths[i];
-        if (typeof p !== "string" || !isPathWithin(p, repoFilter, eventRoot)) {
+        if (typeof p !== "string" || !isPathWithin(p, repoFilter, eventRoot, workspaceRoot)) {
           return { allowed: false, reason: "repo_mismatch" };
         }
       }
@@ -515,7 +622,7 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
         const sourcePath = att.sourcePath;
         if (
           sourcePath !== undefined &&
-          (typeof sourcePath !== "string" || !isPathWithin(sourcePath, repoFilter, eventRoot))
+          (typeof sourcePath !== "string" || !isPathWithin(sourcePath, repoFilter, eventRoot, workspaceRoot))
         ) {
           return { allowed: false, reason: "repo_mismatch" };
         }
@@ -523,8 +630,8 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
     }
     const matched =
       explicitTargets.length > 0
-        ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot))
-        : contextPaths.some((p) => isPathWithin(p, repoFilter));
+        ? explicitTargets.every((p) => isPathWithin(p, repoFilter, eventRoot, workspaceRoot))
+        : contextPaths.some((p) => isPathWithin(p, repoFilter, undefined, workspaceRoot));
     if (!matched) {
       return { allowed: false, reason: "repo_mismatch" };
     }
@@ -584,6 +691,7 @@ export function evaluateScope(event: RawAgentEvent, scope: StreamScope): ScopeEv
 export function sliceEventsForScope(
   events: readonly RawAgentEvent[],
   scope: StreamScope,
+  options?: EvaluateScopeOptions,
 ): RawAgentEvent[] {
   const cutoff = scope.cutoff;
   let candidates: RawAgentEvent[];
@@ -595,7 +703,7 @@ export function sliceEventsForScope(
     candidates = [...events];
   }
 
-  const filtered = candidates.filter((ev) => evaluateScope(ev, scope).allowed);
+  const filtered = candidates.filter((ev) => evaluateScope(ev, scope, options).allowed);
 
   if (cutoff.mode === "last_n") {
     if (!Number.isFinite(cutoff.count) || cutoff.count <= 0) {
