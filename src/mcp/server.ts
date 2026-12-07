@@ -1,5 +1,24 @@
 import { createInterface } from "node:readline";
-import type { ProjectedStreamEvent } from "../core/model.ts";
+import type {
+  AdmissionMode,
+  AttachmentPolicy,
+  DisclosureConfig,
+  DisclosureLevel,
+  EventSpeaker,
+  GuestViewMode,
+  ProjectedAttachment,
+  ProjectedStreamEvent,
+  PublisherKind,
+  RedactionCategory,
+  RedactionReport,
+  SpeakerKind,
+  StreamFreshness,
+  StreamFreshnessMode,
+  StreamLifecycleState,
+  StreamPublisher,
+  SubagentStatus,
+  SubagentTrack,
+} from "../core/model.ts";
 import {
   AccessDeniedError,
   SharedStreamSession,
@@ -45,6 +64,449 @@ export class LocalGuestStreamClient implements ReadOnlyStreamClient {
 
 const DEFAULT_REMOTE_TIMEOUT_MS = 15_000;
 const MAX_REMOTE_TIMEOUT_MS = 2_147_483_647;
+const MAX_SUBAGENT_TREE_DEPTH = 32;
+const INVALID_REMOTE_RESPONSE_MSG = "Invalid JSON response from peekfeed host";
+
+const PUBLISHER_KINDS: ReadonlySet<PublisherKind> = new Set([
+  "claude",
+  "codex",
+  "bot",
+  "custom",
+]);
+const STREAM_LIFECYCLE_STATES: ReadonlySet<StreamLifecycleState> = new Set([
+  "active",
+  "expired",
+  "stopped",
+]);
+const ADMISSION_MODES: ReadonlySet<AdmissionMode> = new Set(["manual", "auto"]);
+const DISCLOSURE_LEVELS: ReadonlySet<DisclosureLevel> = new Set([
+  "activity_only",
+  "chat_only",
+  "activity_plus_chat",
+]);
+const GUEST_VIEW_MODES: ReadonlySet<GuestViewMode> = new Set([
+  "all",
+  "chat_only",
+  "activity_only",
+]);
+const ATTACHMENT_POLICIES: ReadonlySet<AttachmentPolicy> = new Set([
+  "summary_only",
+  "per_item_approve",
+  "auto_share",
+]);
+const STREAM_FRESHNESS_MODES: ReadonlySet<StreamFreshnessMode> = new Set([
+  "transcript_live",
+  "workspace_live",
+  "hybrid_live",
+  "snapshot_push",
+  "demo",
+]);
+const SUBAGENT_STATUSES: ReadonlySet<SubagentStatus> = new Set([
+  "running",
+  "done",
+  "failed",
+]);
+const DIFF_CHANGE_TYPES: ReadonlySet<DiffFileSummary["lastChangeType"]> = new Set([
+  "create",
+  "modify",
+  "delete",
+  "rename",
+  "tool_touch",
+]);
+const FILE_CHANGE_TYPES: ReadonlySet<"create" | "modify" | "delete" | "rename"> = new Set([
+  "create",
+  "modify",
+  "delete",
+  "rename",
+]);
+const CHAT_ROLES: ReadonlySet<"user" | "assistant"> = new Set(["user", "assistant"]);
+const SPEAKER_KINDS: ReadonlySet<SpeakerKind> = new Set([
+  "human",
+  "agent",
+  "bot",
+  "subagent",
+]);
+const ATTACHMENT_KINDS: ReadonlySet<"image" | "file"> = new Set(["image", "file"]);
+const ACTIVITY_SUPPRESSED_FIELDS: ReadonlySet<"rawStdout" | "rawFileContent"> = new Set([
+  "rawStdout",
+  "rawFileContent",
+]);
+const FILE_CHANGE_SUPPRESSED_FIELDS: ReadonlySet<"rawFileContent"> = new Set([
+  "rawFileContent",
+]);
+const REDACTION_CATEGORIES: ReadonlySet<RedactionCategory> = new Set([
+  "env_literal",
+  "api_key",
+  "bearer_token",
+  "jwt",
+  "connection_string",
+  "private_key",
+  "secret_field",
+  "high_entropy",
+  "pii_email",
+  "pii_phone",
+  "local_path",
+  "blocked_path",
+]);
+
+function invalidRemoteResponse(): never {
+  throw new Error(INVALID_REMOTE_RESPONSE_MSG);
+}
+
+function expectString(value: unknown): string {
+  if (typeof value !== "string") invalidRemoteResponse();
+  return value;
+}
+
+function expectNonEmptyString(value: unknown): string {
+  if (typeof value !== "string" || value.length === 0) invalidRemoteResponse();
+  return value;
+}
+
+function expectOptionalString(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") invalidRemoteResponse();
+  return value;
+}
+
+function expectFiniteNumber(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) invalidRemoteResponse();
+  return value;
+}
+
+function expectOptionalFiniteNumber(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) invalidRemoteResponse();
+  return value;
+}
+
+function expectBoolean(value: unknown): boolean {
+  if (typeof value !== "boolean") invalidRemoteResponse();
+  return value;
+}
+
+function expectOptionalBoolean(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") invalidRemoteResponse();
+  return value;
+}
+
+function expectEnum<T extends string>(value: unknown, allowed: ReadonlySet<T>): T {
+  if (typeof value !== "string" || !allowed.has(value as T)) invalidRemoteResponse();
+  return value as T;
+}
+
+function expectStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) invalidRemoteResponse();
+  const out: string[] = [];
+  for (const item of value) {
+    out.push(expectString(item));
+  }
+  return out;
+}
+
+function expectEnumArray<T extends string>(value: unknown, allowed: ReadonlySet<T>): T[] {
+  if (!Array.isArray(value)) invalidRemoteResponse();
+  const out: T[] = [];
+  for (const item of value) {
+    out.push(expectEnum(item, allowed));
+  }
+  return out;
+}
+
+function parseSubagentTrack(raw: unknown, depth: number): SubagentTrack {
+  if (depth > MAX_SUBAGENT_TREE_DEPTH || !isPlainObject(raw)) {
+    invalidRemoteResponse();
+  }
+  const track: SubagentTrack = {
+    childId: expectString(raw.childId),
+    parentEventId: expectString(raw.parentEventId),
+    title: expectString(raw.title),
+    status: expectEnum(raw.status, SUBAGENT_STATUSES),
+    touchedFiles: expectStringArray(raw.touchedFiles),
+    startedAt: expectFiniteNumber(raw.startedAt),
+    updatedAt: expectFiniteNumber(raw.updatedAt),
+    children: parseSubagentTrackList(raw.children, depth + 1),
+  };
+  const parentChildId = expectOptionalString(raw.parentChildId);
+  if (parentChildId !== undefined) track.parentChildId = parentChildId;
+  const finalSummary = expectOptionalString(raw.finalSummary);
+  if (finalSummary !== undefined) track.finalSummary = finalSummary;
+  return track;
+}
+
+function parseSubagentTrackList(raw: unknown, depth: number): SubagentTrack[] {
+  if (!Array.isArray(raw)) invalidRemoteResponse();
+  const out: SubagentTrack[] = [];
+  for (const item of raw) {
+    out.push(parseSubagentTrack(item, depth));
+  }
+  return out;
+}
+
+function parseStreamStatusSnapshot(raw: unknown): StreamStatusSnapshot {
+  if (!isPlainObject(raw)) invalidRemoteResponse();
+
+  if (!isPlainObject(raw.publisher)) invalidRemoteResponse();
+  const publisher: StreamPublisher = {
+    kind: expectEnum(raw.publisher.kind, PUBLISHER_KINDS),
+  };
+  const sessionId = expectOptionalString(raw.publisher.sessionId);
+  if (sessionId !== undefined) publisher.sessionId = sessionId;
+  const agentVersion = expectOptionalString(raw.publisher.agentVersion);
+  if (agentVersion !== undefined) publisher.agentVersion = agentVersion;
+
+  if (!isPlainObject(raw.disclosure)) invalidRemoteResponse();
+  const disclosure: DisclosureConfig = {
+    level: expectEnum(raw.disclosure.level, DISCLOSURE_LEVELS),
+    includeRawStdout: expectBoolean(raw.disclosure.includeRawStdout),
+    includeRawFileContent: expectBoolean(raw.disclosure.includeRawFileContent),
+    includeSubagentLogs: expectBoolean(raw.disclosure.includeSubagentLogs),
+    attachmentPolicy: expectEnum(raw.disclosure.attachmentPolicy, ATTACHMENT_POLICIES),
+    redactPii: expectBoolean(raw.disclosure.redactPii),
+  };
+
+  let freshness: StreamFreshness | undefined;
+  if (raw.freshness !== undefined) {
+    if (!isPlainObject(raw.freshness)) invalidRemoteResponse();
+    freshness = {
+      mode: expectEnum(raw.freshness.mode, STREAM_FRESHNESS_MODES),
+      label: expectString(raw.freshness.label),
+    };
+    const workspaceLive = expectOptionalBoolean(raw.freshness.workspaceLive);
+    if (workspaceLive !== undefined) freshness.workspaceLive = workspaceLive;
+    const chatLive = expectOptionalBoolean(raw.freshness.chatLive);
+    if (chatLive !== undefined) freshness.chatLive = chatLive;
+    const lastChatSyncAt = expectOptionalFiniteNumber(raw.freshness.lastChatSyncAt);
+    if (lastChatSyncAt !== undefined) freshness.lastChatSyncAt = lastChatSyncAt;
+  }
+
+  const status: StreamStatusSnapshot = {
+    streamId: expectNonEmptyString(raw.streamId),
+    publisher,
+    state: expectEnum(raw.state, STREAM_LIFECYCLE_STATES),
+    admissionMode: expectEnum(raw.admissionMode, ADMISSION_MODES),
+    disclosure,
+    allowedGuestViews: expectEnumArray(raw.allowedGuestViews, GUEST_VIEW_MODES),
+    createdAt: expectFiniteNumber(raw.createdAt),
+    expiresAt: expectFiniteNumber(raw.expiresAt),
+    remainingMs: expectFiniteNumber(raw.remainingMs),
+    viewerCount: expectFiniteNumber(raw.viewerCount),
+    pendingKnockCount: expectFiniteNumber(raw.pendingKnockCount),
+    activeFiles: expectStringArray(raw.activeFiles),
+    subagents: parseSubagentTrackList(raw.subagents, 0),
+    latestSeq: expectFiniteNumber(raw.latestSeq),
+  };
+  const title = expectOptionalString(raw.title);
+  if (title !== undefined) status.title = title;
+  if (freshness !== undefined) status.freshness = freshness;
+  const currentGoal = expectOptionalString(raw.currentGoal);
+  if (currentGoal !== undefined) status.currentGoal = currentGoal;
+  return status;
+}
+
+function parseRedactionReport(raw: unknown): RedactionReport {
+  if (!isPlainObject(raw)) invalidRemoteResponse();
+  return {
+    count: expectFiniteNumber(raw.count),
+    categories: expectEnumArray(raw.categories, REDACTION_CATEGORIES),
+  };
+}
+
+function parseProjectedAttachment(raw: unknown): ProjectedAttachment {
+  if (!isPlainObject(raw)) invalidRemoteResponse();
+  const attachment: ProjectedAttachment = {
+    id: expectString(raw.id),
+    name: expectString(raw.name),
+    mimeType: expectString(raw.mimeType),
+    kind: expectEnum(raw.kind, ATTACHMENT_KINDS),
+    shared: expectBoolean(raw.shared),
+  };
+  const summary = expectOptionalString(raw.summary);
+  if (summary !== undefined) attachment.summary = summary;
+  const url = expectOptionalString(raw.url);
+  if (url !== undefined) attachment.url = url;
+  return attachment;
+}
+
+const KNOWN_EVENT_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
+  "goal",
+  "toolName",
+  "summary",
+  "filePath",
+  "command",
+  "diffSummary",
+  "diffPatch",
+  "rawStdout",
+  "rawFileContent",
+  "suppressedFields",
+  "changeType",
+  "role",
+  "speaker",
+  "text",
+  "attachments",
+  "parentEventId",
+  "parentChildId",
+  "childId",
+  "title",
+  "status",
+  "touchedFiles",
+  "logsHidden",
+  "transcript",
+  "toolLog",
+]);
+
+function parseProjectedStreamEvent(raw: unknown): ProjectedStreamEvent {
+  if (!isPlainObject(raw) || typeof raw.kind !== "string" || !isPlainObject(raw.payload)) {
+    invalidRemoteResponse();
+  }
+
+  // Strictly validate standard ProjectedStreamEvent objects emitted by peekfeed hosts,
+  // while tolerating minimal watch-stream fixtures that omit optional envelope metadata
+  // (e.g. id/redactions/speaker) as long as only known event/payload keys are forwarded.
+  if (raw.id !== undefined && raw.redactions !== undefined) {
+    const seq = expectFiniteNumber(raw.seq);
+    const id = expectString(raw.id);
+    const ts = expectFiniteNumber(raw.ts);
+    const redactions = parseRedactionReport(raw.redactions);
+    const p = raw.payload;
+
+    switch (raw.kind) {
+      case "goal_update":
+        return {
+          seq,
+          id,
+          ts,
+          kind: "goal_update",
+          payload: { goal: expectString(p.goal) },
+          redactions,
+        };
+      case "activity": {
+        const payload: Extract<ProjectedStreamEvent, { kind: "activity" }>["payload"] = {
+          toolName: expectString(p.toolName),
+          summary: expectString(p.summary),
+          suppressedFields: expectEnumArray(p.suppressedFields, ACTIVITY_SUPPRESSED_FIELDS),
+        };
+        const filePath = expectOptionalString(p.filePath);
+        if (filePath !== undefined) payload.filePath = filePath;
+        const command = expectOptionalString(p.command);
+        if (command !== undefined) payload.command = command;
+        const diffSummary = expectOptionalString(p.diffSummary);
+        if (diffSummary !== undefined) payload.diffSummary = diffSummary;
+        const diffPatch = expectOptionalString(p.diffPatch);
+        if (diffPatch !== undefined) payload.diffPatch = diffPatch;
+        const rawStdout = expectOptionalString(p.rawStdout);
+        if (rawStdout !== undefined) payload.rawStdout = rawStdout;
+        const rawFileContent = expectOptionalString(p.rawFileContent);
+        if (rawFileContent !== undefined) payload.rawFileContent = rawFileContent;
+        return { seq, id, ts, kind: "activity", payload, redactions };
+      }
+      case "file_change": {
+        const payload: Extract<ProjectedStreamEvent, { kind: "file_change" }>["payload"] = {
+          filePath: expectString(p.filePath),
+          changeType: expectEnum(p.changeType, FILE_CHANGE_TYPES),
+          suppressedFields: expectEnumArray(p.suppressedFields, FILE_CHANGE_SUPPRESSED_FIELDS),
+        };
+        const diffSummary = expectOptionalString(p.diffSummary);
+        if (diffSummary !== undefined) payload.diffSummary = diffSummary;
+        const diffPatch = expectOptionalString(p.diffPatch);
+        if (diffPatch !== undefined) payload.diffPatch = diffPatch;
+        const rawFileContent = expectOptionalString(p.rawFileContent);
+        if (rawFileContent !== undefined) payload.rawFileContent = rawFileContent;
+        return { seq, id, ts, kind: "file_change", payload, redactions };
+      }
+      case "chat": {
+        if (!isPlainObject(p.speaker)) invalidRemoteResponse();
+        const speaker: EventSpeaker = {
+          name: expectString(p.speaker.name),
+          kind: expectEnum(p.speaker.kind, SPEAKER_KINDS),
+        };
+        const speakerId = expectOptionalString(p.speaker.id);
+        if (speakerId !== undefined) speaker.id = speakerId;
+        const payload: Extract<ProjectedStreamEvent, { kind: "chat" }>["payload"] = {
+          role: expectEnum(p.role, CHAT_ROLES),
+          speaker,
+          text: expectString(p.text),
+        };
+        if (p.attachments !== undefined) {
+          if (!Array.isArray(p.attachments)) invalidRemoteResponse();
+          payload.attachments = p.attachments.map(parseProjectedAttachment);
+        }
+        return { seq, id, ts, kind: "chat", payload, redactions };
+      }
+      case "subagent_summary": {
+        const payload: Extract<ProjectedStreamEvent, { kind: "subagent_summary" }>["payload"] = {
+          parentEventId: expectString(p.parentEventId),
+          childId: expectString(p.childId),
+          title: expectString(p.title),
+          status: expectEnum(p.status, SUBAGENT_STATUSES),
+          touchedFiles: expectStringArray(p.touchedFiles),
+          logsHidden: expectBoolean(p.logsHidden),
+        };
+        const parentChildId = expectOptionalString(p.parentChildId);
+        if (parentChildId !== undefined) payload.parentChildId = parentChildId;
+        const summary = expectOptionalString(p.summary);
+        if (summary !== undefined) payload.summary = summary;
+        const transcript = expectOptionalString(p.transcript);
+        if (transcript !== undefined) payload.transcript = transcript;
+        const toolLog = expectOptionalString(p.toolLog);
+        if (toolLog !== undefined) payload.toolLog = toolLog;
+        return { seq, id, ts, kind: "subagent_summary", payload, redactions };
+      }
+      default:
+        invalidRemoteResponse();
+    }
+  }
+
+  // Fallback for minimal stream event payloads (e.g. CLI watch compatibility):
+  // still construct a fresh object copying ONLY known event and payload keys so
+  // error envelopes and unknown fields (such as reflected tokens) are never forwarded.
+  const sanitizedPayload: Record<string, unknown> = {};
+  for (const key of Object.keys(raw.payload)) {
+    if (!KNOWN_EVENT_PAYLOAD_KEYS.has(key)) continue;
+    const val = raw.payload[key];
+    if (key === "speaker" && isPlainObject(val)) {
+      const speaker: EventSpeaker = {
+        name: expectString(val.name),
+        kind: expectEnum(val.kind, SPEAKER_KINDS),
+      };
+      const speakerId = expectOptionalString(val.id);
+      if (speakerId !== undefined) speaker.id = speakerId;
+      sanitizedPayload.speaker = speaker;
+    } else if (key === "attachments") {
+      if (!Array.isArray(val)) invalidRemoteResponse();
+      sanitizedPayload.attachments = val.map(parseProjectedAttachment);
+    } else if (val !== undefined) {
+      sanitizedPayload[key] = val;
+    }
+  }
+  if (Object.keys(sanitizedPayload).length === 0) {
+    invalidRemoteResponse();
+  }
+
+  const out: Record<string, unknown> = {
+    kind: raw.kind,
+    payload: sanitizedPayload,
+  };
+  if (raw.seq !== undefined) out.seq = raw.seq;
+  if (raw.id !== undefined) out.id = expectString(raw.id);
+  if (raw.ts !== undefined) out.ts = raw.ts;
+  if (raw.redactions !== undefined) out.redactions = parseRedactionReport(raw.redactions);
+  return out as ProjectedStreamEvent;
+}
+
+function parseDiffFileSummary(raw: unknown): DiffFileSummary {
+  if (!isPlainObject(raw)) invalidRemoteResponse();
+  const summary: DiffFileSummary = {
+    filePath: expectString(raw.filePath),
+    lastChangeType: expectEnum(raw.lastChangeType, DIFF_CHANGE_TYPES),
+    touchCount: expectFiniteNumber(raw.touchCount),
+    lastUpdatedAt: expectFiniteNumber(raw.lastUpdatedAt),
+  };
+  const lastDiffSummary = expectOptionalString(raw.lastDiffSummary);
+  if (lastDiffSummary !== undefined) summary.lastDiffSummary = lastDiffSummary;
+  return summary;
+}
 
 export interface RemoteHttpStreamClientOptions {
   timeoutMs?: number;
@@ -129,11 +591,8 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
   }
 
   async getStatus(): Promise<StreamStatusSnapshot> {
-    const res = await this.fetchJson<StreamStatusSnapshot>("/api/stream/status");
-    if (!isPlainObject(res)) {
-      throw new Error("Invalid JSON response from peekfeed host");
-    }
-    return res;
+    const res = await this.fetchJson<unknown>("/api/stream/status");
+    return parseStreamStatusSnapshot(res);
   }
 
   async getRecentEvents(options?: {
@@ -148,32 +607,32 @@ export class RemoteHttpStreamClient implements ReadOnlyStreamClient {
       params.set("limit", String(Math.max(0, Math.floor(options.limit))));
     }
     const qs = params.toString();
-    const res = await this.fetchJson<{ events: ProjectedStreamEvent[] }>(
+    const res = await this.fetchJson<unknown>(
       `/api/stream/events${qs ? `?${qs}` : ""}`,
     );
     if (!isPlainObject(res) || !Array.isArray(res.events)) {
-      throw new Error("Invalid JSON response from peekfeed host");
+      invalidRemoteResponse();
     }
-    return res.events;
+    return res.events.map(parseProjectedStreamEvent);
   }
 
   async getDiffSummary(): Promise<DiffFileSummary[]> {
-    const res = await this.fetchJson<{ files: DiffFileSummary[] }>("/api/stream/diff");
+    const res = await this.fetchJson<unknown>("/api/stream/diff");
     if (!isPlainObject(res) || !Array.isArray(res.files)) {
-      throw new Error("Invalid JSON response from peekfeed host");
+      invalidRemoteResponse();
     }
-    return res.files;
+    return res.files.map(parseDiffFileSummary);
   }
 
   async searchEvents(query: string): Promise<ProjectedStreamEvent[]> {
     const params = new URLSearchParams({ q: query });
-    const res = await this.fetchJson<{ events: ProjectedStreamEvent[] }>(
+    const res = await this.fetchJson<unknown>(
       `/api/stream/search?${params.toString()}`,
     );
     if (!isPlainObject(res) || !Array.isArray(res.events)) {
-      throw new Error("Invalid JSON response from peekfeed host");
+      invalidRemoteResponse();
     }
-    return res.events;
+    return res.events.map(parseProjectedStreamEvent);
   }
 }
 
@@ -374,8 +833,9 @@ export async function handleMcpJsonRpcRequest(
           const events = await client.getRecentEvents(
             afterSeq !== undefined ? { afterSeq, limit } : { limit },
           );
+          const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : undefined;
           const nextCursor =
-            events.length > 0 ? events[events.length - 1]!.seq : (afterSeq ?? 0);
+            typeof lastSeq === "number" && Number.isFinite(lastSeq) ? lastSeq : (afterSeq ?? 0);
           data = { events, nextCursor };
           break;
         }

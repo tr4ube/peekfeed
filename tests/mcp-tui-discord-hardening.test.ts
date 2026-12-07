@@ -34,27 +34,34 @@ async function startTempServer(
   };
 }
 
+const VALID_STATUS_SNAPSHOT = {
+  streamId: "s-1",
+  publisher: { kind: "custom" as const },
+  state: "active" as const,
+  admissionMode: "auto" as const,
+  disclosure: {
+    level: "activity_plus_chat" as const,
+    includeRawStdout: false,
+    includeRawFileContent: false,
+    includeSubagentLogs: false,
+    attachmentPolicy: "summary_only" as const,
+    redactPii: true,
+  },
+  allowedGuestViews: ["all", "chat_only", "activity_only"] as const,
+  createdAt: 1_700_000_000_000,
+  expiresAt: 1_700_003_600_000,
+  remainingMs: 3_600_000,
+  viewerCount: 1,
+  pendingKnockCount: 0,
+  activeFiles: [] as string[],
+  subagents: [] as never[],
+  latestSeq: 0,
+};
+
 const dummyClient: ReadOnlyStreamClient = {
   getStatus: () => ({
-    streamId: "s-1",
-    publisher: { kind: "custom" },
-    state: "active",
-    admissionMode: "auto",
-    disclosure: {
-      level: "activity_plus_chat",
-      includeRawStdout: false,
-      includeRawFileContent: false,
-      attachmentPolicy: "summary_only",
-    },
-    allowedGuestViews: ["full", "chat", "logs"],
-    createdAt: 1_700_000_000_000,
-    expiresAt: 1_700_003_600_000,
-    remainingMs: 3_600_000,
-    viewerCount: 1,
-    pendingKnockCount: 0,
-    activeFiles: [],
-    subagents: [],
-    latestSeq: 0,
+    ...VALID_STATUS_SNAPSHOT,
+    allowedGuestViews: [...VALID_STATUS_SNAPSHOT.allowedGuestViews],
   }),
   getRecentEvents: () => [],
   getDiffSummary: () => [],
@@ -83,7 +90,7 @@ describe("RemoteHttpStreamClient hardening", () => {
     const { baseUrl, close } = await startTempServer((req, res) => {
       seenPaths.push(req.url ?? "");
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ streamId: "ok" }));
+      res.end(JSON.stringify(VALID_STATUS_SNAPSHOT));
     });
 
     try {
@@ -258,6 +265,186 @@ describe("RemoteHttpStreamClient hardening", () => {
       expect(pubText).toBe("Invalid JSON response from peekfeed host (200)");
       expect(pubText).not.toContain(token);
       expect(pubText).not.toContain("RAW_PAYLOAD");
+    } finally {
+      await close();
+    }
+  });
+
+  test("rejects HTTP 200 error envelopes on /api/stream/status and strips unknown keys like leakedToken", async () => {
+    const token = "DUMMY_REFLECTED_GUEST_TOKEN_424242";
+    let mode: "error_envelope" | "extra_keys" | "bad_events" | "extra_event_keys" = "error_envelope";
+    const { baseUrl, close } = await startTempServer((req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.startsWith("/api/stream/status")) {
+        if (mode === "error_envelope") {
+          res.end(JSON.stringify({ error: "unauthorized", reflected: token }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            ...VALID_STATUS_SNAPSHOT,
+            leakedToken: token,
+            headers: { authorization: `Bearer ${token}` },
+            publisher: { ...VALID_STATUS_SNAPSHOT.publisher, leaked: token },
+            disclosure: { ...VALID_STATUS_SNAPSHOT.disclosure, leaked: token },
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/api/stream/events") || req.url?.startsWith("/api/stream/search")) {
+        if (mode === "bad_events") {
+          res.end(JSON.stringify({ events: [{ error: "unauthorized", reflected: token }] }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            leakedEnvelope: token,
+            events: [
+              {
+                seq: 1,
+                id: "ev-1",
+                ts: 1_700_000_000_100,
+                kind: "goal_update",
+                payload: { goal: "Ship hardening", leakedPayload: token },
+                redactions: { count: 0, categories: [], leakedRedaction: token },
+                leakedToken: token,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/api/stream/diff")) {
+        if (mode === "bad_events") {
+          res.end(JSON.stringify({ files: [{ error: "unauthorized", reflected: token }] }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            leakedEnvelope: token,
+            files: [
+              {
+                filePath: "src/mcp/server.ts",
+                lastChangeType: "modify",
+                touchCount: 1,
+                lastUpdatedAt: 1_700_000_000_200,
+                leakedToken: token,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const client = new RemoteHttpStreamClient(baseUrl, token);
+
+      // 1. HTTP 200 error envelope on /api/stream/status must be rejected with a fixed safe error.
+      mode = "error_envelope";
+      const errResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "status-err-envelope",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        },
+        client,
+      );
+      const errResult = errResp?.result as {
+        isError?: boolean;
+        content?: Array<{ type: string; text: string }>;
+      };
+      expect(errResult?.isError).toBe(true);
+      const errText = errResult?.content?.[0]?.text ?? "";
+      expect(errText).toBe("Invalid JSON response from peekfeed host");
+      expect(errText).not.toContain(token);
+      expect(errText).not.toContain("unauthorized");
+
+      // 2. Valid status object with extra unknown keys must succeed and strip all unknown keys.
+      mode = "extra_keys";
+      const okResp = await handleMcpJsonRpcRequest(
+        {
+          jsonrpc: "2.0",
+          id: "status-extra-keys",
+          method: "tools/call",
+          params: { name: "peek_status", arguments: {} },
+        },
+        client,
+      );
+      const okResult = okResp?.result as {
+        isError?: boolean;
+        content?: Array<{ type: string; text: string }>;
+        structuredContent?: Record<string, unknown>;
+      };
+      expect(okResult?.isError).toBe(false);
+      const okText = okResult?.content?.[0]?.text ?? "";
+      expect(okText).not.toContain(token);
+      expect(okText).not.toContain("leakedToken");
+      expect(okText).not.toContain("headers");
+      expect(okResult?.structuredContent).toEqual({
+        ...VALID_STATUS_SNAPSHOT,
+        allowedGuestViews: [...VALID_STATUS_SNAPSHOT.allowedGuestViews],
+      });
+
+      // 3. HTTP 200 error envelopes inside events/diff/search arrays must also be rejected safely.
+      mode = "bad_events";
+      for (const [toolName, args] of [
+        ["peek_recent_events", {}],
+        ["peek_diff_summary", {}],
+        ["peek_search", { query: "hardening" }],
+      ] as const) {
+        const resp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `bad-${toolName}`,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          },
+          client,
+        );
+        const result = resp?.result as {
+          isError?: boolean;
+          content?: Array<{ type: string; text: string }>;
+        };
+        expect(result?.isError).toBe(true);
+        const text = result?.content?.[0]?.text ?? "";
+        expect(text).toBe("Invalid JSON response from peekfeed host");
+        expect(text).not.toContain(token);
+        expect(text).not.toContain("unauthorized");
+      }
+
+      // 4. Valid events/diff/search items with extra unknown keys strip unknown keys cleanly.
+      mode = "extra_event_keys";
+      for (const [toolName, args] of [
+        ["peek_recent_events", {}],
+        ["peek_diff_summary", {}],
+        ["peek_search", { query: "hardening" }],
+      ] as const) {
+        const resp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `extra-${toolName}`,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          },
+          client,
+        );
+        const result = resp?.result as {
+          isError?: boolean;
+          content?: Array<{ type: string; text: string }>;
+        };
+        expect(result?.isError).toBe(false);
+        const text = result?.content?.[0]?.text ?? "";
+        expect(text).not.toContain(token);
+        expect(text).not.toContain("leakedToken");
+        expect(text).not.toContain("leakedEnvelope");
+        expect(text).not.toContain("leakedPayload");
+        expect(text).not.toContain("leakedRedaction");
+      }
     } finally {
       await close();
     }
@@ -703,6 +890,55 @@ describe("formatDiscordShareMessage hardening", () => {
     expect(splitEmailMsg).not.toContain("alice@example.test");
     expect(splitEmailMsg).not.toContain("bob@example.test");
     expect(splitEmailMsg).toContain("[REDACTED:EMAIL]");
+
+    // Regression: U+200C (ZWNJ), U+200D (ZWJ), and U+00AD (SHY) placed immediately before '@'
+    // or inside API keys must be stripped before scrubbing in both Discord and OpenGraph output.
+    const zwnjZwjGoal =
+      "Reach carol\u200c@example.test, dave\u200d@example.test, eve\u00ad@example.test";
+    const zwnjZwjDiscord = formatDiscordShareMessage({
+      shareUrl: "https://share.example.test/s/demo",
+      goal: zwnjZwjGoal,
+      admissionMode: "auto",
+      state: "active",
+    });
+    const zwnjZwjQuoteLine = zwnjZwjDiscord.split("\n").find((l) => l.startsWith("> ")) ?? "";
+    expect(zwnjZwjQuoteLine).toBe(
+      "> Reach [REDACTED:EMAIL], [REDACTED:EMAIL], [REDACTED:EMAIL]",
+    );
+    expect(zwnjZwjDiscord).not.toContain("carol");
+    expect(zwnjZwjDiscord).not.toContain("dave");
+    expect(zwnjZwjDiscord).not.toContain("eve");
+    expect(zwnjZwjDiscord).not.toContain("@example.test");
+
+    const zwnjZwjSecretDiscord = formatDiscordShareMessage({
+      shareUrl: "https://share.example.test/s/demo",
+      goal: "Keys sk-\u200ctest-DUMMYKEY01234567 and ghp_\u200dDUMMYTOKEN0123456789",
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(zwnjZwjSecretDiscord).not.toContain("DUMMYKEY01234567");
+    expect(zwnjZwjSecretDiscord).not.toContain("DUMMYTOKEN0123456789");
+    expect(zwnjZwjSecretDiscord).toContain("[REDACTED:API_KEY]");
+
+    const zwnjZwjOg = renderOpenGraphMetaTags({
+      shareUrl: "https://live.example.test/",
+      title: "Key sk-\u200ctest-DUMMYKEY01234567 ghp_\u200dDUMMYTOKEN0123456789",
+      goal: zwnjZwjGoal,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(zwnjZwjOg).toContain(
+      '<meta property="og:description" content="Reach [REDACTED:EMAIL], [REDACTED:EMAIL], [REDACTED:EMAIL]" />',
+    );
+    expect(zwnjZwjOg).toContain(
+      '<meta property="og:title" content="peekfeed — Key [REDACTED:API_KEY] [REDACTED:API_KEY]" />',
+    );
+    expect(zwnjZwjOg).not.toContain("carol");
+    expect(zwnjZwjOg).not.toContain("dave");
+    expect(zwnjZwjOg).not.toContain("eve");
+    expect(zwnjZwjOg).not.toContain("@example.test");
+    expect(zwnjZwjOg).not.toContain("DUMMYKEY01234567");
+    expect(zwnjZwjOg).not.toContain("DUMMYTOKEN0123456789");
 
     const splitSecretMsg = formatDiscordShareMessage({
       shareUrl: "https://share.example.test/s/demo",
