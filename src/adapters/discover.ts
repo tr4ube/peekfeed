@@ -6,7 +6,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { AntigravityTranscriptAdapter } from "./antigravity.ts";
-import type { DirectoryConsentSnapshot, DirectoryConsentStore } from "./consents.ts";
+import type { ConsentCheckStatus, DirectoryConsentSnapshot, DirectoryConsentStore } from "./consents.ts";
 import { canonicalizePath, isWithin } from "./drift-guard.ts";
 import { GenericJsonlAdapter } from "./generic.ts";
 import type { SessionDescriptor } from "./types.ts";
@@ -83,6 +83,7 @@ const MAX_GENERIC_ROOTS = 64;
 const EMPTY_CONSENT_SNAPSHOT: DirectoryConsentSnapshot = {
   grants: [],
   hasValidConsent: () => false,
+  checkConsentStatus: () => "invalid",
 };
 
 const TRUNCATED_DISCOVERY_RESULTS = new WeakSet<readonly DiscoveredSession[]>();
@@ -153,6 +154,21 @@ function safeRefreshConsentSnapshot(
     return { snapshot: store.refreshSnapshot(current), errored: false };
   } catch {
     return { snapshot: EMPTY_CONSENT_SNAPSHOT, errored: true };
+  }
+}
+
+function checkSnapshotConsent(
+  snapshot: DirectoryConsentSnapshot,
+  agent: "antigravity",
+  dir: string,
+): ConsentCheckStatus {
+  try {
+    if (typeof snapshot.checkConsentStatus === "function") {
+      return snapshot.checkConsentStatus(agent, dir);
+    }
+    return snapshot.hasValidConsent(agent, dir) ? "valid" : "invalid";
+  } catch {
+    return "io_error";
   }
 }
 
@@ -928,15 +944,32 @@ export async function discoverSessionsWithMeta(
       inspectedGrants++;
       const root = resolveRootDirectory(grant.realpath);
       if (!root || seenAntigravityRoots.has(root.path)) continue;
-      if (consentSnapshot && !consentSnapshot.hasValidConsent("antigravity", grant.realpath)) continue;
+      if (consentSnapshot) {
+        const consentStatus = checkSnapshotConsent(consentSnapshot, "antigravity", grant.realpath);
+        if (consentStatus === "io_error") {
+          consentSnapshotErrored = true;
+          continue;
+        }
+        if (consentStatus !== "valid") continue;
+      }
       seenAntigravityRoots.add(root.path);
       antigravityRoots.push(root);
     }
   } else {
     const root = resolveRootDirectory(options.antigravityBrainDir);
-    if (root && (!consentSnapshot || consentSnapshot.hasValidConsent("antigravity", options.antigravityBrainDir))) {
-      seenAntigravityRoots.add(root.path);
-      antigravityRoots.push(root);
+    if (root) {
+      if (!consentSnapshot) {
+        seenAntigravityRoots.add(root.path);
+        antigravityRoots.push(root);
+      } else {
+        const consentStatus = checkSnapshotConsent(consentSnapshot, "antigravity", options.antigravityBrainDir);
+        if (consentStatus === "io_error") {
+          consentSnapshotErrored = true;
+        } else if (consentStatus === "valid") {
+          seenAntigravityRoots.add(root.path);
+          antigravityRoots.push(root);
+        }
+      }
     }
   }
 
@@ -1092,7 +1125,12 @@ export async function discoverSessionsWithMeta(
       if (refreshedConsent.errored) {
         consentSnapshotErrored = true;
       }
-      if (!consentSnapshot.hasValidConsent("antigravity", candidate.consentDir)) continue;
+      const consentStatus = checkSnapshotConsent(consentSnapshot, "antigravity", candidate.consentDir);
+      if (consentStatus === "io_error") {
+        consentSnapshotErrored = true;
+        continue;
+      }
+      if (consentStatus !== "valid") continue;
     }
 
     metadataReads++;

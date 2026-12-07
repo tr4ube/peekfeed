@@ -5147,4 +5147,329 @@ describe("consents.ts hardening", () => {
       refreshSpy.mockRestore();
     }
   });
+
+  test("marks discovery truncated and disables auto-selection and binding on unexpected I/O error during grant identity check, while treating ENOENT and identity mismatch as benign", async () => {
+    const root = fixture();
+    const workspaceDir = join(root, "repo");
+    const claudeDir = join(root, "claude-projects");
+    const brainDir = join(root, "brain");
+    const configDir = join(root, "config", "peekfeed");
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true });
+    mkdirSync(join(claudeDir, "proj"), { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    const now = Date.now();
+    const nonce = generateBindNonce();
+    const wsFile = join(workspaceDir, "index.ts");
+    writeFileSync(wsFile, "export const ok = true;\n");
+
+    const claudeVisible = writeJsonl(
+      join(claudeDir, "proj", "visible-claude.jsonl"),
+      now - 2_000,
+      { type: "user", cwd: workspaceDir, gitBranch: "main" },
+      {
+        type: "assistant",
+        cwd: workspaceDir,
+        message: {
+          content: [{ type: "tool_use", id: "tool_1", name: "Bash", input: { command: `peekfeed-bind:${nonce}` } }],
+        },
+      },
+    );
+    const antigravityFile = join(brainDir, "consented-ag.jsonl");
+    writeFileSync(antigravityFile, planner({ Cwd: workspaceDir, Path: wsFile }));
+    utimesSync(antigravityFile, (now - 1_000) / 1000, (now - 1_000) / 1000);
+
+    const consentStore = createConsentStore({ configDir });
+    consentStore.grant("antigravity", brainDir);
+
+    // Baseline healthy control: both sessions discovered with truncated: false.
+    expect(consentStore.checkConsentStatus("antigravity", brainDir)).toBe("valid");
+    expect(consentStore.snapshot().checkConsentStatus("antigravity", brainDir)).toBe("valid");
+    const healthy = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(healthy.truncated).toBe(false);
+    expect(healthy.sessions.map((s) => s.sourceLocation).sort()).toEqual([antigravityFile, claudeVisible].sort());
+
+    const realLstatSync = fs.lstatSync;
+    let injectCode: string | null = null;
+    let skipBigintCalls = 0;
+    let nonBigintBrainCalls = 0;
+    let bigintBrainCalls = 0;
+    let injectedCount = 0;
+
+    // Intercept ONLY bigint lstatSync calls targeting brainDir inside directoryIdentity()
+    // so consentStore.snapshot() and resolveRootDirectory(brainDir) both succeed normally.
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (String(target) === brainDir) {
+        const isBigint = Boolean(options && typeof options === "object" && "bigint" in options && options.bigint);
+        if (isBigint) {
+          bigintBrainCalls++;
+          if (injectCode && bigintBrainCalls > skipBigintCalls) {
+            injectedCount++;
+            const err = new Error(`Synthetic ${injectCode} inspecting granted directory ${brainDir}`) as NodeJS.ErrnoException;
+            err.code = injectCode;
+            throw err;
+          }
+        } else {
+          nonBigintBrainCalls++;
+        }
+      }
+      return realLstatSync(target, options as Parameters<typeof realLstatSync>[1]);
+    }) as typeof fs.lstatSync);
+
+    try {
+      // 1. Unexpected I/O errors (EIO, ETIMEDOUT, EACCES) during root grant identity check.
+      for (const ioCode of ["EIO", "ETIMEDOUT", "EACCES"] as const) {
+        injectCode = ioCode;
+        skipBigintCalls = 0;
+        nonBigintBrainCalls = 0;
+        bigintBrainCalls = 0;
+        injectedCount = 0;
+
+        // Direct API distinguishes io_error while keeping hasValidConsent() fail-closed as false.
+        expect(consentStore.snapshot().checkConsentStatus("antigravity", brainDir)).toBe("io_error");
+        expect(consentStore.snapshot().hasValidConsent("antigravity", brainDir)).toBe(false);
+        expect(consentStore.checkConsentStatus("antigravity", brainDir)).toBe("io_error");
+        expect(consentStore.hasValidConsent("antigravity", brainDir)).toBe(false);
+
+        nonBigintBrainCalls = 0;
+        bigintBrainCalls = 0;
+        injectedCount = 0;
+        const meta = await discoverSessionsWithMeta({
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          consentStore,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        });
+        // Confirm resolveRootDirectory(brainDir) succeeded and EIO hit ONLY the grant identity check.
+        expect(nonBigintBrainCalls).toBe(1);
+        expect(injectedCount).toBe(1);
+        expect(meta.truncated).toBe(true);
+        expect(meta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+        expect(pickBestWorkspaceSession(meta.sessions, { truncated: meta.truncated })).toBeUndefined();
+        const analysis = analyzeDiscoveredSessions(meta.sessions, undefined, { truncated: meta.truncated });
+        expect(analysis.truncated).toBe(true);
+        expect(analysis.focusId).toBeNull();
+      }
+
+      // Full auto-selection, bind, early sourceCount === 0, and explicit antigravityBrainDir paths under EIO.
+      injectCode = "EIO";
+      skipBigintCalls = 0;
+
+      const discovered = await discoverSessions({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(discovered.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+      expect(isDiscoveryTruncated(discovered)).toBe(true);
+      expect(pickBestWorkspaceSession(discovered)).toBeUndefined();
+      expect(analyzeDiscoveredSessions(discovered).focusId).toBeNull();
+
+      // End-to-end launcher: GET /api/launcher/sessions reports truncated: true and focus: null;
+      // POST /api/launcher/bind refuses with 409 discovery_truncated.
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir,
+        discoverOptions: {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        },
+        consentStore,
+        controlFilePath: join(root, "launcher-grant-identity-eio", "launcher.json"),
+        renderHtml: () => "",
+        tunnelBinaryPath: join(root, "absent-cloudflared"),
+      });
+      try {
+        const started = await launcher.start();
+        const bsRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: started.bootstrapToken }),
+        });
+        expect(bsRes.status).toBe(200);
+        const { sessionBearer } = (await bsRes.json()) as { sessionBearer: string };
+
+        const sessionsRes = await fetch(`${started.localUrl}/api/launcher/sessions`, {
+          headers: { Authorization: `Bearer ${sessionBearer}`, "Sec-Fetch-Site": "same-origin" },
+        });
+        expect(sessionsRes.status).toBe(200);
+        const snapshot = (await sessionsRes.json()) as {
+          snapshotId: string;
+          sessions: Array<{ agent: string; pin: string }>;
+          focus: string | null;
+          truncated: boolean;
+        };
+        expect(snapshot.truncated).toBe(true);
+        expect(snapshot.focus).toBeNull();
+        expect(snapshot.sessions).toHaveLength(1);
+        expect(snapshot.sessions[0]?.agent).toBe("claude");
+
+        const bindRes = await fetch(`${started.localUrl}/api/launcher/bind`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${sessionBearer}`,
+            Origin: started.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ snapshotId: snapshot.snapshotId }),
+        });
+        expect(bindRes.status).toBe(409);
+        const bindErr = (await bindRes.json()) as { error?: string };
+        expect(bindErr.error).toBe("discovery_truncated");
+      } finally {
+        await launcher.close();
+      }
+
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          consentStore,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+
+      // Early sourceCount === 0 path must also report truncated: true.
+      const onlyConsentMeta = await discoverSessionsWithMeta({
+        workspaceDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(onlyConsentMeta).toEqual({ sessions: [], truncated: true });
+
+      // Explicit antigravityBrainDir + consentStore path must also fail closed on identity EIO.
+      nonBigintBrainCalls = 0;
+      bigintBrainCalls = 0;
+      injectedCount = 0;
+      const explicitDirMeta = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        antigravityBrainDir: brainDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(nonBigintBrainCalls).toBe(1);
+      expect(injectedCount).toBe(1);
+      expect(explicitDirMeta.truncated).toBe(true);
+      expect(explicitDirMeta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+      expect(pickBestWorkspaceSession(explicitDirMeta.sessions, { truncated: explicitDirMeta.truncated })).toBeUndefined();
+
+      // 2. Per-candidate revalidation path: initial root identity check (2 bigint lstat calls) succeeds,
+      // then EIO fires ONLY during candidate evaluation's consent revalidation.
+      injectCode = "EIO";
+      skipBigintCalls = 2;
+      nonBigintBrainCalls = 0;
+      bigintBrainCalls = 0;
+      injectedCount = 0;
+      const candidateRevalMeta = await discoverSessionsWithMeta({
+        workspaceDir,
+        claudeProjectsDir: claudeDir,
+        consentStore,
+        includeDefaultAgentDirs: false,
+        homeDir: root,
+      });
+      expect(nonBigintBrainCalls).toBe(1);
+      expect(bigintBrainCalls).toBe(3);
+      expect(injectedCount).toBe(1);
+      expect(candidateRevalMeta.truncated).toBe(true);
+      expect(candidateRevalMeta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+      expect(
+        pickBestWorkspaceSession(candidateRevalMeta.sessions, { truncated: candidateRevalMeta.truncated }),
+      ).toBeUndefined();
+      expect(
+        analyzeDiscoveredSessions(candidateRevalMeta.sessions, undefined, { truncated: candidateRevalMeta.truncated }).focusId,
+      ).toBeNull();
+
+      bigintBrainCalls = 0;
+      injectedCount = 0;
+      await expect(
+        findSessionByBindNonce(nonce, {
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          consentStore,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        }),
+      ).rejects.toThrow(IncompleteBindScanError);
+
+      // 3. Positive control A: benign ENOENT/ENOTDIR/ELOOP during identity check does NOT spuriously mark truncated.
+      for (const benignCode of ["ENOENT", "ENOTDIR", "ELOOP"] as const) {
+        injectCode = benignCode;
+        skipBigintCalls = 0;
+        bigintBrainCalls = 0;
+        injectedCount = 0;
+
+        expect(consentStore.snapshot().checkConsentStatus("antigravity", brainDir)).toBe("invalid");
+        expect(consentStore.snapshot().hasValidConsent("antigravity", brainDir)).toBe(false);
+
+        bigintBrainCalls = 0;
+        injectedCount = 0;
+        const benignMeta = await discoverSessionsWithMeta({
+          workspaceDir,
+          claudeProjectsDir: claudeDir,
+          consentStore,
+          includeDefaultAgentDirs: false,
+          homeDir: root,
+        });
+        expect(injectedCount).toBe(1);
+        expect(benignMeta.truncated).toBe(false);
+        expect(benignMeta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+        expect(pickBestWorkspaceSession(benignMeta.sessions, { truncated: benignMeta.truncated })?.sourceLocation).toBe(
+          claudeVisible,
+        );
+        const benignAnalysis = analyzeDiscoveredSessions(benignMeta.sessions, undefined, {
+          truncated: benignMeta.truncated,
+        });
+        expect(benignAnalysis.truncated).toBe(false);
+        expect(benignAnalysis.focusId).toBe(benignMeta.sessions[0]!.id);
+      }
+    } finally {
+      lstatSpy.mockRestore();
+    }
+
+    // 4. Positive control B: real directory identity mismatch (dir replaced with a new inode) does NOT mark truncated.
+    const replacedTemp = join(root, "brain-replaced-old");
+    renameSync(brainDir, replacedTemp);
+    mkdirSync(brainDir, { recursive: true });
+    writeFileSync(join(brainDir, "replacement-ag.jsonl"), planner({ Cwd: workspaceDir, Path: wsFile }));
+
+    expect(consentStore.snapshot().checkConsentStatus("antigravity", brainDir)).toBe("invalid");
+    expect(consentStore.snapshot().hasValidConsent("antigravity", brainDir)).toBe(false);
+
+    const mismatchMeta = await discoverSessionsWithMeta({
+      workspaceDir,
+      claudeProjectsDir: claudeDir,
+      consentStore,
+      includeDefaultAgentDirs: false,
+      homeDir: root,
+    });
+    expect(mismatchMeta.truncated).toBe(false);
+    expect(mismatchMeta.sessions.map((s) => s.sourceLocation)).toEqual([claudeVisible]);
+    expect(pickBestWorkspaceSession(mismatchMeta.sessions, { truncated: mismatchMeta.truncated })?.sourceLocation).toBe(
+      claudeVisible,
+    );
+    const mismatchAnalysis = analyzeDiscoveredSessions(mismatchMeta.sessions, undefined, {
+      truncated: mismatchMeta.truncated,
+    });
+    expect(mismatchAnalysis.truncated).toBe(false);
+    expect(mismatchAnalysis.focusId).toBe(mismatchMeta.sessions[0]!.id);
+  });
 });

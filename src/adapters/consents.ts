@@ -39,6 +39,7 @@ const RETRYABLE_LOCK_RELEASE_ERROR_CODES = new Set([
 ]);
 
 export type ConsentStatId = number | string;
+export type ConsentCheckStatus = "valid" | "invalid" | "io_error";
 export type GroupMemberLookup = (gid: bigint) => Iterable<bigint> | null | undefined;
 export type ExtendedAclChecker = (dirPath: string) => boolean;
 
@@ -63,6 +64,7 @@ export interface DirectoryConsent {
 export interface DirectoryConsentSnapshot {
   readonly grants: readonly DirectoryConsent[];
   hasValidConsent(agent: "antigravity", dir: string): boolean;
+  checkConsentStatus(agent: "antigravity", dir: string): ConsentCheckStatus;
 }
 
 export interface ConsentStoreOptions {
@@ -564,9 +566,31 @@ function sameIdentity(a: BigIntStats, b: BigIntStats): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
+const BENIGN_CONSENT_DIRECTORY_ERROR_CODES = new Set([
+  "ENOENT",
+  "ENOTDIR",
+  "ELOOP",
+  "ENAMETOOLONG",
+  "EINVAL",
+  "ERR_INVALID_ARG_VALUE",
+]);
+
+class InvalidConsentDirectoryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidConsentDirectoryError";
+  }
+}
+
+function isBenignConsentDirectoryError(error: unknown): boolean {
+  if (error instanceof InvalidConsentDirectoryError) return true;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && BENIGN_CONSENT_DIRECTORY_ERROR_CODES.has(code);
+}
+
 function directoryIdentity(rawDir: string): { path: string; stat: BigIntStats } {
   if (typeof rawDir !== "string" || rawDir.length === 0) {
-    throw new Error("Consent requires a directory without a symlink");
+    throw new InvalidConsentDirectoryError("Consent requires a directory without a symlink");
   }
   let current: string;
   let remainder: string;
@@ -577,32 +601,35 @@ function directoryIdentity(rawDir: string): { path: string; stat: BigIntStats } 
   } else {
     const cwd = process.cwd();
     if (realpathSync.native(cwd) !== cwd) {
-      throw new Error("Consent directory must not pass through a symlink");
+      throw new InvalidConsentDirectoryError("Consent directory must not pass through a symlink");
     }
     current = cwd;
     remainder = rawDir;
   }
 
   let stat = lstatSync(current, { bigint: true });
-  if (stat.isSymbolicLink()) throw new Error("Consent directory must not pass through a symlink");
-  if (!stat.isDirectory()) throw new Error("Consent requires a directory without a symlink");
+  if (stat.isSymbolicLink()) throw new InvalidConsentDirectoryError("Consent directory must not pass through a symlink");
+  if (!stat.isDirectory()) throw new InvalidConsentDirectoryError("Consent requires a directory without a symlink");
 
   const segments = (sep === "\\" ? remainder.split(/[\\/]/) : remainder.split(sep)).filter(Boolean);
   for (const segment of segments) {
     if (segment === ".") continue;
     current = segment === ".." ? dirname(current) : join(current, segment);
     stat = lstatSync(current, { bigint: true });
-    if (stat.isSymbolicLink()) throw new Error("Consent directory must not pass through a symlink");
-    if (!stat.isDirectory()) throw new Error("Consent requires a directory without a symlink");
+    if (stat.isSymbolicLink()) throw new InvalidConsentDirectoryError("Consent directory must not pass through a symlink");
+    if (!stat.isDirectory()) throw new InvalidConsentDirectoryError("Consent requires a directory without a symlink");
   }
 
   const resolved = resolve(rawDir);
   const path = realpathSync.native(current);
   if (path !== current || path !== resolved) {
-    throw new Error("Consent directory must not pass through a symlink");
+    throw new InvalidConsentDirectoryError("Consent directory must not pass through a symlink");
   }
   const verified = lstatSync(path, { bigint: true });
-  if (!verified.isDirectory() || verified.dev !== stat.dev || verified.ino !== stat.ino) {
+  if (!verified.isDirectory()) {
+    throw new InvalidConsentDirectoryError("Consent directory changed during verification");
+  }
+  if (verified.dev !== stat.dev || verified.ino !== stat.ino) {
     throw new Error("Consent directory changed during verification");
   }
   return { path, stat };
@@ -1153,16 +1180,20 @@ class IndexedConsentSnapshot implements DirectoryConsentSnapshot {
     }
   }
 
-  hasValidConsent(agent: "antigravity", dir: string): boolean {
-    if (agent !== "antigravity") return false;
+  checkConsentStatus(agent: "antigravity", dir: string): ConsentCheckStatus {
+    if (agent !== "antigravity") return "invalid";
     try {
       const { path, stat } = directoryIdentity(dir);
       const identities = this.byKey.get(`${agent}\0${path}`);
-      if (!identities) return false;
-      return identities.has(`${stat.dev}:${stat.ino}`);
-    } catch {
-      return false;
+      if (!identities) return "invalid";
+      return identities.has(`${stat.dev}:${stat.ino}`) ? "valid" : "invalid";
+    } catch (error) {
+      return isBenignConsentDirectoryError(error) ? "invalid" : "io_error";
     }
+  }
+
+  hasValidConsent(agent: "antigravity", dir: string): boolean {
+    return this.checkConsentStatus(agent, dir) === "valid";
   }
 }
 
@@ -1922,20 +1953,32 @@ export class DirectoryConsentStore {
     });
   }
 
-  hasValidConsent(agent: "antigravity", dir: string): boolean {
-    if (agent !== "antigravity") return false;
+  checkConsentStatus(agent: "antigravity", dir: string): ConsentCheckStatus {
+    if (agent !== "antigravity") return "invalid";
+    let grants: DirectoryConsent[];
     try {
       this.assertSafeConfigLocation();
+      grants = this.list();
+    } catch {
+      return "io_error";
+    }
+    try {
       const { path, stat } = directoryIdentity(dir);
-      return this.list().some((grant) =>
+      return grants.some((grant) =>
         grant.agent === agent &&
         grant.realpath === path &&
         parseStatId(grant.dev) === stat.dev &&
         parseStatId(grant.ino) === stat.ino,
-      );
-    } catch {
-      return false;
+      )
+        ? "valid"
+        : "invalid";
+    } catch (error) {
+      return isBenignConsentDirectoryError(error) ? "invalid" : "io_error";
     }
+  }
+
+  hasValidConsent(agent: "antigravity", dir: string): boolean {
+    return this.checkConsentStatus(agent, dir) === "valid";
   }
 
   private persistUnlocked(grants: DirectoryConsent[], lock: AcquiredLock): void {
