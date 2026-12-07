@@ -29,7 +29,7 @@ function isQuoteChar(ch: string | undefined): boolean {
   return ch === "'" || ch === '"' || ch === "`";
 }
 
-function isOuterSingleQuoteClose(input: string, quoteIdx: number): boolean {
+function isOuterQuoteClose(input: string, quoteIdx: number): boolean {
   const next = input[quoteIdx + 1];
   if (next === undefined) {
     return true;
@@ -41,7 +41,7 @@ function isOuterSingleQuoteClose(input: string, quoteIdx: number): boolean {
   if (next === "]" || next === "}" || next === ">") {
     return true;
   }
-  if (next === ")" ) {
+  if (next === ")") {
     const afterParen = input[quoteIdx + 2];
     return (
       afterParen === undefined ||
@@ -67,6 +67,7 @@ function isOuterSingleQuoteClose(input: string, quoteIdx: number): boolean {
       afterSep === undefined ||
       isControlOrWhitespace(afterSep.charCodeAt(0)) ||
       isQuoteChar(afterSep) ||
+      afterSep === "<" ||
       afterSep === ")" ||
       afterSep === "]" ||
       afterSep === "}"
@@ -76,7 +77,7 @@ function isOuterSingleQuoteClose(input: string, quoteIdx: number): boolean {
     const afterOp = input[quoteIdx + 2];
     return (
       afterOp !== undefined &&
-      (isControlOrWhitespace(afterOp.charCodeAt(0)) || isQuoteChar(afterOp))
+      (isControlOrWhitespace(afterOp.charCodeAt(0)) || isQuoteChar(afterOp) || afterOp === "<")
     );
   }
   return false;
@@ -95,15 +96,12 @@ function isPrevTokenSeparator(ch: string | undefined): boolean {
   );
 }
 
-function isClosingSingleQuoteAfterSep(input: string, quoteIdx: number): boolean {
-  if (isOuterSingleQuoteClose(input, quoteIdx)) {
+function isClosingQuoteAfterSep(input: string, quoteIdx: number): boolean {
+  if (isOuterQuoteClose(input, quoteIdx)) {
     return true;
   }
   return input[quoteIdx + 1] === ",";
 }
-
-const HOST_WITH_PORT_PREFIX_RE =
-  /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):[1-9]\d{0,4}(?:$|[^A-Za-z0-9])/;
 
 function isValidPortNumber(str: string): boolean {
   if (str.length === 0 || str.length > 5 || str.charCodeAt(0) === 48) {
@@ -257,16 +255,42 @@ function isBraceCloseBoundary(ch: string | undefined): boolean {
   );
 }
 
+function isAngleCloseBoundary(ch: string | undefined): boolean {
+  if (ch === undefined) {
+    return true;
+  }
+  if (isControlOrWhitespace(ch.charCodeAt(0))) {
+    return true;
+  }
+  return (
+    ch === "," ||
+    ch === ";" ||
+    ch === "|" ||
+    ch === "{" ||
+    ch === "}" ||
+    ch === "]" ||
+    ch === ")" ||
+    ch === ":" ||
+    ch === "." ||
+    ch === "!" ||
+    ch === "?" ||
+    ch === "<" ||
+    ch === ">" ||
+    isQuoteChar(ch)
+  );
+}
+
 /**
  * Authority-bounded connection-string credential scrubber:
  * locates `<scheme>://`, scans strictly within the URI authority (never crossing `/`, `?`, `#`,
- * whitespace, control chars, or a matching outer closing quote), finds the last `@` inside that
- * authority (ignoring any closed single-quoted token after a separator when unquoted, unmatched
- * closing `}` after a completed `host[:port]` at a structural boundary, and pipe-separated
- * `host:port|non-url-token` boundaries), verifies `user:pass` (allowing userinfo characters
- * accepted by standard URL parsers including `'`, `,`, `;`, `^`, `|`, `{`, and `}`), and replaces
- * `userinfo@` with `[REDACTED:CREDENTIALS]@` while preserving outer quotes, host, port, path,
- * query, and fragment.
+ * whitespace, control chars, a matching outer closing quote, or an outer/post-host `>`/`}` at a
+ * structural boundary), finds the last `@` inside that authority (ignoring any closed wrapped
+ * token `'...'`, `"..."`, `` `...` ``, or `<...>` after a separator once a completed host or `@`
+ * has been seen), verifies `user:pass` (allowing userinfo characters accepted by WHATWG URL
+ * parsers including `'`, `"`, `` ` ``, `<`, `>`, `,`, `;`, `^`, `|`, `{`, and `}`), and replaces
+ * `userinfo@` with `[REDACTED:CREDENTIALS]@` while preserving outer wrappers, host, port, path,
+ * query, and fragment. Fails closed on ambiguous unspaced pipe tokens that form a valid WHATWG
+ * credential URL (e.g. `https://alice.smith:443|dummy@db.example`).
  */
 function scrubConnectionStrings(input: string): { text: string; count: number } {
   if (!input.includes("://") || !input.includes("@")) {
@@ -284,35 +308,50 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
     const authorityStart = matchStart + match[0].length;
     const prevCh = matchStart > 0 ? input[matchStart - 1] : undefined;
     const outerQuote = isQuoteChar(prevCh) ? prevCh : undefined;
+    const outerAngle = prevCh === "<";
 
     let authorityEnd = authorityStart;
     let openBracesInAuthority = 0;
+    let openAnglesInAuthority = 0;
     let lastAtInScan = -1;
     let lastBraceFailPos = -1;
-    let pendingSepQuoteStart = -1;
+    let lastAngleFailPos = -1;
+    let lastSepHostCheckPos = -1;
+    let sawCompletedHostSep = false;
+    let pendingSepWrappedStart = -1;
+    let pendingSepWrappedCloser: "'" | '"' | "`" | ">" | undefined;
     let sawCandidateOuterCloseSep = false;
-    let sepQuoteSpans: Array<[number, number]> | undefined;
+    let sepWrappedSpans: Array<[number, number]> | undefined;
 
     while (authorityEnd < input.length) {
       const ch = input[authorityEnd]!;
       const code = ch.charCodeAt(0);
-      // Hard authority terminators: path, query, fragment, whitespace/control, and non-URI delimiters.
-      // Allow `^`, `|`, `{`, and `}` in userinfo before `@` (accepted by standard URL parsers).
-      if (
-        ch === "/" ||
-        ch === "?" ||
-        ch === "#" ||
-        isControlOrWhitespace(code) ||
-        ch === '"' ||
-        ch === "`" ||
-        ch === "<" ||
-        ch === ">"
-      ) {
+      // Hard authority terminators: path, query, fragment, and whitespace/control.
+      // Allow WHATWG-accepted userinfo chars (`"`, `` ` ``, `<`, `>`, `^`, `|`, `{`, `}`, `'`)
+      // before `@` while respecting outer wrapper closers and post-host boundaries.
+      if (ch === "/" || ch === "?" || ch === "#" || isControlOrWhitespace(code)) {
         break;
       }
       if (ch === "@") {
         lastAtInScan = authorityEnd;
         openBracesInAuthority = 0;
+        openAnglesInAuthority = 0;
+      } else if (
+        outerQuote === undefined &&
+        !sawCompletedHostSep &&
+        (ch === "," || ch === ";" || ch === "|")
+      ) {
+        const hostStart = lastAtInScan === -1 ? authorityStart : lastAtInScan + 1;
+        const hostLen = authorityEnd - hostStart;
+        if (
+          lastSepHostCheckPos < hostStart &&
+          hostLen > 0 &&
+          hostLen <= 260 &&
+          isCompletedHostOrHostPort(input.slice(hostStart, authorityEnd))
+        ) {
+          sawCompletedHostSep = true;
+        }
+        lastSepHostCheckPos = authorityEnd;
       } else if (ch === "{") {
         openBracesInAuthority += 1;
       } else if (ch === "}") {
@@ -332,22 +371,64 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
           }
           lastBraceFailPos = authorityEnd;
         }
+      } else if (ch === "<") {
+        if (
+          !outerAngle &&
+          pendingSepWrappedStart === -1 &&
+          authorityEnd > authorityStart &&
+          isPrevTokenSeparator(input[authorityEnd - 1]) &&
+          (lastAtInScan !== -1 || sawCompletedHostSep || sawCandidateOuterCloseSep)
+        ) {
+          pendingSepWrappedStart = authorityEnd;
+          pendingSepWrappedCloser = ">";
+        } else {
+          openAnglesInAuthority += 1;
+        }
+      } else if (ch === ">") {
+        if (pendingSepWrappedCloser === ">") {
+          if (isAngleCloseBoundary(input[authorityEnd + 1])) {
+            sepWrappedSpans ??= [];
+            sepWrappedSpans.push([pendingSepWrappedStart, authorityEnd]);
+          }
+          pendingSepWrappedStart = -1;
+          pendingSepWrappedCloser = undefined;
+        } else if (openAnglesInAuthority > 0) {
+          openAnglesInAuthority -= 1;
+        } else {
+          const hostStart = lastAtInScan === -1 ? authorityStart : lastAtInScan + 1;
+          const hostLen = authorityEnd - hostStart;
+          if (
+            (outerAngle || lastAtInScan !== -1) &&
+            lastAngleFailPos < hostStart &&
+            hostLen > 0 &&
+            hostLen <= 260 &&
+            isAngleCloseBoundary(input[authorityEnd + 1]) &&
+            isCompletedHostOrHostPort(input.slice(hostStart, authorityEnd))
+          ) {
+            break;
+          }
+          lastAngleFailPos = authorityEnd;
+        }
       }
-      if (ch === "'") {
-        // Count preceding backslashes to distinguish escaped `\'` from an unescaped quote.
+      if (ch === "'" || ch === '"' || ch === "`") {
+        // Count preceding backslashes to distinguish escaped quotes from unescaped ones.
         let backslashes = 0;
         for (let b = authorityEnd - 1; b >= authorityStart && input[b] === "\\"; b -= 1) {
           backslashes += 1;
         }
         const isEscaped = backslashes % 2 === 1;
         if (!isEscaped) {
-          if (outerQuote === "'") {
-            if (pendingSepQuoteStart !== -1 && isClosingSingleQuoteAfterSep(input, authorityEnd)) {
-              sepQuoteSpans ??= [];
-              sepQuoteSpans.push([pendingSepQuoteStart, authorityEnd]);
-              pendingSepQuoteStart = -1;
+          if (outerQuote === ch) {
+            if (
+              pendingSepWrappedCloser === ch &&
+              isClosingQuoteAfterSep(input, authorityEnd)
+            ) {
+              sepWrappedSpans ??= [];
+              sepWrappedSpans.push([pendingSepWrappedStart, authorityEnd]);
+              pendingSepWrappedStart = -1;
+              pendingSepWrappedCloser = undefined;
             }
-            if (isOuterSingleQuoteClose(input, authorityEnd)) {
+            if (isOuterQuoteClose(input, authorityEnd)) {
               break;
             }
             const nextAfterQuote = input[authorityEnd + 1];
@@ -355,23 +436,28 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
               sawCandidateOuterCloseSep = true;
             } else if (
               sawCandidateOuterCloseSep &&
-              pendingSepQuoteStart === -1 &&
+              pendingSepWrappedStart === -1 &&
               authorityEnd > authorityStart &&
               isPrevTokenSeparator(input[authorityEnd - 1])
             ) {
-              pendingSepQuoteStart = authorityEnd;
+              pendingSepWrappedStart = authorityEnd;
+              pendingSepWrappedCloser = ch;
             }
-          } else if (pendingSepQuoteStart !== -1) {
-            if (isClosingSingleQuoteAfterSep(input, authorityEnd)) {
-              sepQuoteSpans ??= [];
-              sepQuoteSpans.push([pendingSepQuoteStart, authorityEnd]);
+          } else if (pendingSepWrappedCloser === ch) {
+            if (isClosingQuoteAfterSep(input, authorityEnd)) {
+              sepWrappedSpans ??= [];
+              sepWrappedSpans.push([pendingSepWrappedStart, authorityEnd]);
             }
-            pendingSepQuoteStart = -1;
+            pendingSepWrappedStart = -1;
+            pendingSepWrappedCloser = undefined;
           } else if (
+            pendingSepWrappedStart === -1 &&
             authorityEnd > authorityStart &&
-            isPrevTokenSeparator(input[authorityEnd - 1])
+            isPrevTokenSeparator(input[authorityEnd - 1]) &&
+            (lastAtInScan !== -1 || sawCompletedHostSep || sawCandidateOuterCloseSep)
           ) {
-            pendingSepQuoteStart = authorityEnd;
+            pendingSepWrappedStart = authorityEnd;
+            pendingSepWrappedCloser = ch;
           }
         }
       }
@@ -381,70 +467,19 @@ function scrubConnectionStrings(input: string): { text: string; count: number } 
     let authority = input.slice(authorityStart, authorityEnd);
     let lastAt = authority.lastIndexOf("@");
 
-    // When the URI is not single-quoted, ignore any `@` that only appears inside a separate
-    // closed single-quoted token immediately following a delimiter (e.g. `url=https://h:8443,'a@b'`),
-    // while keeping unquoted userinfo containing `,'` or `;'` (e.g. `postgres://u:demo,'abc@host/db`) intact.
-    if (lastAt !== -1 && sepQuoteSpans !== undefined) {
-      for (let s = sepQuoteSpans.length - 1; s >= 0 && lastAt !== -1; s -= 1) {
-        const [spanStart, spanEnd] = sepQuoteSpans[s]!;
+    // Ignore any `@` that only appears inside a separate closed wrapped token immediately
+    // following a delimiter after a completed host or `@` (e.g. `url=https://h:8443,'a@b'`,
+    // `url=https://h:8443,"a@b"`, `url=https://h:8443,<a@b>`), while keeping credential userinfo
+    // containing quotes/angle-brackets intact.
+    if (lastAt !== -1 && sepWrappedSpans !== undefined) {
+      for (let s = sepWrappedSpans.length - 1; s >= 0 && lastAt !== -1; s -= 1) {
+        const [spanStart, spanEnd] = sepWrappedSpans[s]!;
         const absAt = authorityStart + lastAt;
         if (absAt > spanStart && absAt < spanEnd) {
           authorityEnd = spanStart;
           authority = input.slice(authorityStart, authorityEnd);
           lastAt = authority.lastIndexOf("@");
         }
-      }
-    }
-
-    // Pipe-separated text such as `https://example.invalid:443|ops@example.invalid` (or
-    // `https://u1:p1@example.invalid:443|ops@example.invalid`) already has a completed `host:port`
-    // immediately before `|`, while the trailing `@` belongs to a separate non-URL column (no
-    // `:port` after `@`, and not immediately followed by `/`, `?`, or `#`). Preserve credentials
-    // whose password legitimately contains `|` (e.g. `https://demo:dummy|value@host/db` and
-    // `https://demo:123|value@host/db`).
-    if (lastAt !== -1) {
-      let scanIdx = 0;
-      let lastAtBeforePipe = -1;
-      let nextAt = authority.indexOf("@");
-      let cachedLooksLikeUrlTarget: boolean | undefined;
-      while (scanIdx < lastAt) {
-        const pipeIdx = authority.indexOf("|", scanIdx);
-        if (pipeIdx === -1 || pipeIdx >= lastAt) {
-          break;
-        }
-        while (nextAt !== -1 && nextAt < pipeIdx) {
-          lastAtBeforePipe = nextAt;
-          nextAt = authority.indexOf("@", nextAt + 1);
-        }
-        const hostStart = lastAtBeforePipe + 1;
-        let hostEnd = pipeIdx;
-        if (outerQuote === "'" && hostEnd > hostStart && authority[hostEnd - 1] === "'") {
-          hostEnd -= 1;
-        }
-        if (hostEnd > hostStart && hostEnd - hostStart <= 260) {
-          const hostCandidate = authority.slice(hostStart, hostEnd);
-          if (isCompletedHostPort(hostCandidate)) {
-            if (cachedLooksLikeUrlTarget === undefined) {
-              const afterLastAt = authority.slice(lastAt + 1);
-              const nextPipeAfterAt = afterLastAt.indexOf("|");
-              const postAtToken =
-                nextPipeAfterAt === -1 ? afterLastAt : afterLastAt.slice(0, nextPipeAfterAt);
-              const terminatorAfterPostAt = nextPipeAfterAt === -1 ? input[authorityEnd] : "|";
-              cachedLooksLikeUrlTarget =
-                HOST_WITH_PORT_PREFIX_RE.test(postAtToken) ||
-                terminatorAfterPostAt === "/" ||
-                terminatorAfterPostAt === "?" ||
-                terminatorAfterPostAt === "#";
-            }
-            if (!cachedLooksLikeUrlTarget) {
-              authorityEnd = authorityStart + pipeIdx;
-              authority = input.slice(authorityStart, authorityEnd);
-              lastAt = authority.lastIndexOf("@");
-              break;
-            }
-          }
-        }
-        scanIdx = pipeIdx + 1;
       }
     }
 
@@ -879,9 +914,28 @@ function scanYamlPlainScalarLine(
   return { contentEnd: lastNonWs, lineEnd: i, stoppedEarly };
 }
 
+function isYamlDocumentMarkerAt(input: string, pos: number): boolean {
+  if (pos + 3 > input.length) {
+    return false;
+  }
+  const c0 = input.charCodeAt(pos);
+  if (
+    (c0 === 45 && input.charCodeAt(pos + 1) === 45 && input.charCodeAt(pos + 2) === 45) ||
+    (c0 === 46 && input.charCodeAt(pos + 1) === 46 && input.charCodeAt(pos + 2) === 46)
+  ) {
+    if (pos + 3 === input.length) {
+      return true;
+    }
+    const next = input.charCodeAt(pos + 3);
+    return isHorizontalSpaceCode(next) || isEolCode(next);
+  }
+  return false;
+}
+
 /**
- * Scans a full YAML plain scalar (multi-word and indented multiline continuations up to any
- * comment, flow terminator, nested mapping entry, or dedent) in strictly O(n) total work.
+ * Scans a full YAML plain scalar (multi-word and multiline continuations up to any comment,
+ * flow terminator, document marker, nested mapping entry, or block dedent) in strictly O(n)
+ * total work.
  */
 function scanYamlPlainScalarEnd(
   input: string,
@@ -914,7 +968,15 @@ function scanYamlPlainScalarEnd(
         // Comment-only line terminates a YAML plain scalar.
         break;
       }
-      if (probeIndent > baseIndent && !isYamlNestedMappingEntryAt(input, probeContent)) {
+      if (probeIndent === 0 && isYamlDocumentMarkerAt(input, probeContent)) {
+        // YAML document marker (`---` or `...` at column 0) terminates a plain scalar.
+        break;
+      }
+      if (isFlowContext) {
+        if (!isYamlFlowPlainStopCode(c) && !isYamlNestedMappingEntryAt(input, probeContent)) {
+          contContentStart = probeContent;
+        }
+      } else if (probeIndent > baseIndent && !isYamlNestedMappingEntryAt(input, probeContent)) {
         contContentStart = probeContent;
       }
       break;
@@ -1130,7 +1192,12 @@ function findYamlQuotedContinuation(
  * Because skipped blank/comment lines can never themselves be YAML mapping key headers, every
  * line in a document is visited at most O(1) times across all matches — strictly O(n) total.
  */
-function findNextYamlIndentedNode(input: string, eolPos: number, baseIndent: number): number {
+function findNextYamlIndentedNode(
+  input: string,
+  eolPos: number,
+  baseIndent: number,
+  isFlowContext = false,
+): number {
   let pos = advancePastEol(input, eolPos);
   while (pos < input.length) {
     const lineEnd = findLineEnd(input, pos);
@@ -1140,11 +1207,25 @@ function findNextYamlIndentedNode(input: string, eolPos: number, baseIndent: num
       pos = advancePastEol(input, lineEnd);
       continue;
     }
-    if (input.charCodeAt(contentStart) === 35) {
+    const c = input.charCodeAt(contentStart);
+    if (c === 35) {
       pos = advancePastEol(input, lineEnd);
       continue;
     }
-    return indentLen > baseIndent ? contentStart : -1;
+    if (indentLen === 0 && isYamlDocumentMarkerAt(input, contentStart)) {
+      return -1;
+    }
+    if (indentLen > baseIndent) {
+      return contentStart;
+    }
+    if (
+      isFlowContext &&
+      !isYamlFlowPlainStopCode(c) &&
+      !isYamlNestedMappingEntryAt(input, contentStart)
+    ) {
+      return contentStart;
+    }
+    return -1;
   }
   return -1;
 }
@@ -1176,7 +1257,8 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   let copyFrom = 0;
   let count = 0;
 
-  // Incremental O(n) line & YAML flow-mapping state tracker.
+  // Incremental O(n) line & YAML flow-collection state tracker (tracks `{...}`, `[...]`, and
+  // single/double-quoted strings inside flow collections so quoted delimiters never corrupt depth).
   let scannedPos = 0;
   let currentLineStart = 0;
   let currentLineIndent = 0;
@@ -1186,7 +1268,10 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
   let prevNonWsCode = -1;
   let prevNonWsWasDashSpace = false;
   let inLineComment = false;
-  const yamlFlowIndentStack: number[] = [];
+  const yamlFlowStack: Array<{ kind: 123 | 91; indent: number }> = [];
+  let flowQuote: 0 | 34 | 39 = 0;
+  let flowQuoteEscape = false;
+  let pendingSingleQuoteEscape = false;
 
   // O(1)-amortized line-end cache so repeated lookups on a single physical line never rescan.
   let cachedLineEndStart = -1;
@@ -1218,6 +1303,10 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         prevNonWsCode = -1;
         prevNonWsWasDashSpace = false;
         inLineComment = false;
+        if (trackFlowBraces) {
+          flowQuoteEscape = false;
+          pendingSingleQuoteEscape = false;
+        }
         continue;
       }
 
@@ -1230,6 +1319,9 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         }
         if (prevNonWsCode === 45) {
           prevNonWsWasDashSpace = true;
+        }
+        if (trackFlowBraces && flowQuote === 34 && flowQuoteEscape) {
+          flowQuoteEscape = false;
         }
         scannedPos += 1;
         continue;
@@ -1249,29 +1341,95 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         }
       }
 
-      if (trackFlowBraces && !inLineComment) {
+      if (trackFlowBraces) {
         if (
-          code === 35 &&
-          (wasInLeadingIndent ||
-            (scannedPos > currentLineStart && isHorizontalSpaceCode(input.charCodeAt(scannedPos - 1))))
+          wasInLeadingIndent &&
+          currentLineIndent === 0 &&
+          isYamlDocumentMarkerAt(input, scannedPos)
         ) {
-          inLineComment = true;
-        } else if (code === 123) {
-          if (
-            wasInLeadingIndent ||
-            prevNonWsCode === 58 ||
-            prevNonWsCode === 91 ||
-            prevNonWsCode === 44 ||
-            prevNonWsCode === 61 ||
-            prevNonWsWasDashSpace
-          ) {
-            if (yamlFlowIndentStack.length < 1024) {
-              yamlFlowIndentStack.push(currentLineIndent);
+          yamlFlowStack.length = 0;
+          flowQuote = 0;
+          flowQuoteEscape = false;
+          pendingSingleQuoteEscape = false;
+        } else if (flowQuote === 34) {
+          if (flowQuoteEscape) {
+            flowQuoteEscape = false;
+          } else if (code === 92) {
+            flowQuoteEscape = true;
+          } else if (code === 34) {
+            flowQuote = 0;
+            prevNonWsCode = 34;
+            prevNonWsWasDashSpace = false;
+          }
+          scannedPos += 1;
+          continue;
+        } else if (flowQuote === 39) {
+          if (pendingSingleQuoteEscape) {
+            pendingSingleQuoteEscape = false;
+          } else if (code === 39) {
+            if (input.charCodeAt(scannedPos + 1) === 39) {
+              if (scannedPos + 2 <= targetPos) {
+                scannedPos += 2;
+                continue;
+              }
+              pendingSingleQuoteEscape = true;
+            } else {
+              flowQuote = 0;
+              prevNonWsCode = 39;
+              prevNonWsWasDashSpace = false;
             }
           }
-        } else if (code === 125) {
-          if (yamlFlowIndentStack.length > 0) {
-            yamlFlowIndentStack.pop();
+          scannedPos += 1;
+          continue;
+        } else if (!inLineComment) {
+          if (
+            code === 35 &&
+            (wasInLeadingIndent ||
+              (scannedPos > currentLineStart &&
+                isHorizontalSpaceCode(input.charCodeAt(scannedPos - 1))))
+          ) {
+            inLineComment = true;
+          } else if (
+            yamlFlowStack.length > 0 &&
+            (code === 34 || code === 39) &&
+            (wasInLeadingIndent ||
+              (scannedPos > currentLineStart &&
+                isHorizontalSpaceCode(input.charCodeAt(scannedPos - 1))) ||
+              prevNonWsCode === 123 ||
+              prevNonWsCode === 91 ||
+              prevNonWsCode === 44 ||
+              prevNonWsCode === 58 ||
+              prevNonWsCode === 61)
+          ) {
+            flowQuote = code as 34 | 39;
+            flowQuoteEscape = false;
+            pendingSingleQuoteEscape = false;
+            prevNonWsCode = code;
+            prevNonWsWasDashSpace = false;
+            scannedPos += 1;
+            continue;
+          } else if (code === 123 || code === 91) {
+            if (
+              wasInLeadingIndent ||
+              prevNonWsCode === 58 ||
+              prevNonWsCode === 91 ||
+              prevNonWsCode === 123 ||
+              prevNonWsCode === 44 ||
+              prevNonWsCode === 61 ||
+              prevNonWsWasDashSpace
+            ) {
+              if (yamlFlowStack.length < 1024) {
+                yamlFlowStack.push({ kind: code as 123 | 91, indent: currentLineIndent });
+              }
+            }
+          } else if (code === 125 || code === 93) {
+            const expectedOpen = code === 125 ? 123 : 91;
+            if (
+              yamlFlowStack.length > 0 &&
+              yamlFlowStack[yamlFlowStack.length - 1]!.kind === expectedOpen
+            ) {
+              yamlFlowStack.pop();
+            }
           }
         }
       }
@@ -1294,11 +1452,15 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     const isYamlBlockMappingLine = sep === ":" && hasValidBlockPrefix;
     const isYamlFlowMappingEntry =
       sep === ":" &&
-      yamlFlowIndentStack.length > 0 &&
-      (hasValidBlockPrefix || prevNonWsCode === 123 || prevNonWsCode === 44);
+      yamlFlowStack.length > 0 &&
+      flowQuote === 0 &&
+      (hasValidBlockPrefix ||
+        prevNonWsCode === 123 ||
+        prevNonWsCode === 91 ||
+        prevNonWsCode === 44);
     const isYamlContext = isYamlBlockMappingLine || isYamlFlowMappingEntry;
     const continuationBaseIndent = isYamlFlowMappingEntry
-      ? yamlFlowIndentStack[yamlFlowIndentStack.length - 1]!
+      ? yamlFlowStack[yamlFlowStack.length - 1]!.indent
       : isYamlBlockMappingLine
         ? matchStart - currentLineStart
         : -1;
@@ -1315,7 +1477,12 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
     if (isYamlContext) {
       const startCode = input.charCodeAt(valueStart);
       if (isEolCode(startCode)) {
-        const nextNode = findNextYamlIndentedNode(input, valueStart, continuationBaseIndent);
+        const nextNode = findNextYamlIndentedNode(
+          input,
+          valueStart,
+          continuationBaseIndent,
+          isYamlFlowMappingEntry,
+        );
         if (nextNode === -1) {
           continue;
         }
@@ -1326,7 +1493,12 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
         const commentLineEnd = getLineEndFrom(valueStart);
         const nextNode =
           commentLineEnd < input.length
-            ? findNextYamlIndentedNode(input, commentLineEnd, continuationBaseIndent)
+            ? findNextYamlIndentedNode(
+                input,
+                commentLineEnd,
+                continuationBaseIndent,
+                isYamlFlowMappingEntry,
+              )
             : -1;
         if (nextNode === -1) {
           KV_SECRET_KEY_SEP_RE.lastIndex = commentLineEnd;
@@ -1420,7 +1592,12 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
           propEndPos = commentLineEnd;
           const nextNode =
             commentLineEnd < input.length
-              ? findNextYamlIndentedNode(input, commentLineEnd, continuationBaseIndent)
+              ? findNextYamlIndentedNode(
+                  input,
+                  commentLineEnd,
+                  continuationBaseIndent,
+                  isYamlFlowMappingEntry,
+                )
               : -1;
           if (nextNode !== -1) {
             propPos = nextNode;
@@ -1433,7 +1610,12 @@ function scrubKvSecretFields(input: string): { text: string; count: number } {
 
         if (isEolCode(nextCode)) {
           propEndPos = wsEnd;
-          const nextNode = findNextYamlIndentedNode(input, wsEnd, continuationBaseIndent);
+          const nextNode = findNextYamlIndentedNode(
+            input,
+            wsEnd,
+            continuationBaseIndent,
+            isYamlFlowMappingEntry,
+          );
           if (nextNode !== -1) {
             propPos = nextNode;
             propNextLine = true;

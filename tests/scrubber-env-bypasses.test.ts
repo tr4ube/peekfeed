@@ -288,6 +288,11 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
         leaks: ["123|value", "value"],
       },
       {
+        input: "https://alice.smith:443|dummy@db.example",
+        expected: "https://[REDACTED:CREDENTIALS]@db.example",
+        leaks: ["alice.smith", "443|dummy", "dummy"],
+      },
+      {
         input: "https://alice.smith:443|secret@db.example/app",
         expected: "https://[REDACTED:CREDENTIALS]@db.example/app",
         leaks: ["443|secret", "secret"],
@@ -299,14 +304,8 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
       },
       {
         input: "https://u1:DummyPass1@example.invalid:443|ops@example.invalid",
-        expected: "https://[REDACTED:CREDENTIALS]@example.invalid:443|ops@example.invalid",
-        leaks: ["DummyPass1"],
-      },
-      {
-        input: "https://example.invalid:443|ops@example.invalid|https://u2:DummyPass2@b.example/y",
-        expected:
-          "https://example.invalid:443|ops@example.invalid|https://[REDACTED:CREDENTIALS]@b.example/y",
-        leaks: ["DummyPass2"],
+        expected: "https://[REDACTED:CREDENTIALS]@example.invalid",
+        leaks: ["DummyPass1", "443|ops"],
       },
       {
         input: "https://demo:dummy^val|more@host/db",
@@ -384,6 +383,12 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
         expected: "https://[REDACTED:CREDENTIALS]@a.example|https://[REDACTED:CREDENTIALS]@b.example/db",
         leaks: ["dummy|value", "dummy2^value2"],
       },
+      {
+        input: "https://alice.smith:443|dummy@db.example|https://u2:DummyPass2@b.example/y",
+        expected:
+          "https://[REDACTED:CREDENTIALS]@db.example|https://[REDACTED:CREDENTIALS]@b.example/y",
+        leaks: ["443|dummy", "DummyPass2"],
+      },
     ];
 
     for (const { input, expected, leaks } of multiPipeCases) {
@@ -400,15 +405,15 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
     }
 
     const nonCredentialPipeCases = [
+      "https://a.example:443|https://b.example",
       "https://a.example/x|https://b.example/y",
       "https://a.example/x|https://b.example/y contact@example.invalid",
+      "https://example.invalid:443 | ops@example.invalid",
+      "| https://example.invalid:443 | ops@example.invalid |",
       "url=https://example.com:8443|'alice@example.com'",
       "'https://example.com:8443'|'alice@example.com'",
-      "https://example.invalid:443|ops@example.invalid",
-      "https://localhost:8443|ops@example.invalid",
-      "https://127.0.0.1:8443|ops@example.invalid",
-      "https://[::1]:8443|ops@example.invalid",
-      "https://example.invalid:443|ops@example.invalid|extra/path",
+      'url=https://example.com:8443|"alice@example.com"',
+      "url=https://example.com:8443|<alice@example.com>",
     ];
 
     for (const safe of nonCredentialPipeCases) {
@@ -418,14 +423,184 @@ describe("Scrubber regression: CONNECTION_STRING_RE multiple credential URLs", (
       expect(res.categories).toEqual([]);
     }
 
-    // With PII enabled, pipe-separated public host:port + email redacts only the email
-    const pipeEmailWithPii = scrubSecretsAndPii("https://example.invalid:443|ops@example.invalid", {
+    // With PII enabled, spaced pipe / Markdown table cell redacts only the email
+    const spacedPipeEmailWithPii = scrubSecretsAndPii(
+      "https://example.invalid:443 | ops@example.invalid",
+      {
+        redactPii: true,
+        redactHighEntropy: false,
+      },
+    );
+    expect(spacedPipeEmailWithPii.text).toBe("https://example.invalid:443 | [REDACTED:EMAIL]");
+    expect(spacedPipeEmailWithPii.count).toBe(1);
+    expect(spacedPipeEmailWithPii.categories).toEqual(["pii_email"]);
+
+    // With PII enabled, valid WHATWG pipe-password URL still redacts as credentials
+    const pipeCredWithPii = scrubSecretsAndPii("https://alice.smith:443|dummy@db.example", {
       redactPii: true,
       redactHighEntropy: false,
     });
-    expect(pipeEmailWithPii.text).toBe("https://example.invalid:443|[REDACTED:EMAIL]");
-    expect(pipeEmailWithPii.count).toBe(1);
-    expect(pipeEmailWithPii.categories).toEqual(["pii_email"]);
+    expect(pipeCredWithPii.text).toBe("https://[REDACTED:CREDENTIALS]@db.example");
+    expect(pipeCredWithPii.count).toBe(1);
+    expect(pipeCredWithPii.categories).toEqual(["connection_string"]);
+  });
+
+  test('redacts URL credentials containing ", `, <, or > while preserving non-credential wrapped URLs', () => {
+    const specialCharCredCases = [
+      {
+        input: "https://demo:dummy<tail@host.invalid/path",
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid/path",
+        leaks: ["dummy<tail", "dummy", "tail"],
+      },
+      {
+        input: "https://demo:dummy>tail@host.invalid/path",
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid/path",
+        leaks: ["dummy>tail", "dummy", "tail"],
+      },
+      {
+        input: 'https://demo:dummy"tail@host.invalid/path',
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid/path",
+        leaks: ['dummy"tail', "dummy", "tail"],
+      },
+      {
+        input: "https://demo:dummy`tail@host.invalid/path",
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid/path",
+        leaks: ["dummy`tail", "dummy", "tail"],
+      },
+      {
+        input: 'https://demo:dummy"<`>tail@host.invalid/path',
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid/path",
+        leaks: ["dummy", "tail"],
+      },
+      {
+        input: "https://demo:dummy<tail@host.invalid",
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid",
+        leaks: ["dummy<tail", "dummy", "tail"],
+      },
+      {
+        input: "https://demo:dummy>tail@host.invalid",
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid",
+        leaks: ["dummy>tail", "dummy", "tail"],
+      },
+      {
+        input: 'https://demo:dummy"tail@host.invalid',
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid",
+        leaks: ['dummy"tail', "dummy", "tail"],
+      },
+      {
+        input: "https://demo:dummy`tail@host.invalid",
+        expected: "https://[REDACTED:CREDENTIALS]@host.invalid",
+        leaks: ["dummy`tail", "dummy", "tail"],
+      },
+      {
+        input: "<https://demo:dummy<tail@host.invalid/path>",
+        expected: "<https://[REDACTED:CREDENTIALS]@host.invalid/path>",
+        leaks: ["dummy<tail", "dummy", "tail"],
+      },
+      {
+        input: "<https://demo:dummy>tail@host.invalid/path>",
+        expected: "<https://[REDACTED:CREDENTIALS]@host.invalid/path>",
+        leaks: ["dummy>tail", "dummy", "tail"],
+      },
+      {
+        input: "<https://demo:dummy<tail@host.invalid>",
+        expected: "<https://[REDACTED:CREDENTIALS]@host.invalid>",
+        leaks: ["dummy<tail", "dummy", "tail"],
+      },
+      {
+        input: "<https://demo:dummy>tail@host.invalid>",
+        expected: "<https://[REDACTED:CREDENTIALS]@host.invalid>",
+        leaks: ["dummy>tail", "dummy", "tail"],
+      },
+      {
+        input: "<https://demo:dummy<tail@host.invalid> trailing text",
+        expected: "<https://[REDACTED:CREDENTIALS]@host.invalid> trailing text",
+        leaks: ["dummy<tail", "dummy", "tail"],
+      },
+      {
+        input: "<https://demo:dummy<tail@host.invalid>,<ops@b.example>",
+        expected: "<https://[REDACTED:CREDENTIALS]@host.invalid>,<ops@b.example>",
+        leaks: ["dummy<tail", "dummy", "tail"],
+      },
+      {
+        input: '"https://demo:dummy\\"tail@host.invalid/path"',
+        expected: '"https://[REDACTED:CREDENTIALS]@host.invalid/path"',
+        leaks: ["dummy", "tail"],
+      },
+      {
+        input: '"https://demo:dummy"tail@host.invalid/path"',
+        expected: '"https://[REDACTED:CREDENTIALS]@host.invalid/path"',
+        leaks: ["dummy", "tail"],
+      },
+      {
+        input: "`https://demo:dummy`tail@host.invalid/path`",
+        expected: "`https://[REDACTED:CREDENTIALS]@host.invalid/path`",
+        leaks: ["dummy", "tail"],
+      },
+      {
+        input: "`https://demo:dummy<tail@host.invalid/path`",
+        expected: "`https://[REDACTED:CREDENTIALS]@host.invalid/path`",
+        leaks: ["dummy", "tail"],
+      },
+      {
+        input: '{"url":"https://demo:dummy\\"tail@host.invalid","email":"ops@b.example"}',
+        expected: '{"url":"https://[REDACTED:CREDENTIALS]@host.invalid","email":"ops@b.example"}',
+        leaks: ["dummy", "tail"],
+      },
+      {
+        input: '{"url":"https://demo:dummy<tail@host.invalid","email":"ops@b.example"}',
+        expected: '{"url":"https://[REDACTED:CREDENTIALS]@host.invalid","email":"ops@b.example"}',
+        leaks: ["dummy", "tail"],
+      },
+      {
+        input: "postgres://demo:dummy<tail@localhost:5432/db",
+        expected: "postgres://[REDACTED:CREDENTIALS]@localhost:5432/db",
+        leaks: ["dummy<tail", "dummy", "tail"],
+      },
+    ];
+
+    for (const { input, expected, leaks } of specialCharCredCases) {
+      const res = scrubSecretsAndPii(input, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(expected);
+      expect(res.count).toBe(1);
+      expect(res.categories).toEqual(["connection_string"]);
+      for (const secret of leaks) {
+        expect(res.text).not.toContain(secret);
+      }
+      const again = scrubSecretsAndPii(res.text, { redactPii: false, redactHighEntropy: false });
+      expect(again.text).toBe(expected);
+      expect(again.count).toBe(0);
+    }
+
+    const nonCredentialWrappedCases = [
+      "<https://a.example>",
+      "<https://a.example:443>",
+      '"https://a.example"',
+      '"https://a.example:443"',
+      "`https://a.example`",
+      "`https://a.example:443`",
+      "<https://a.example> ops@b.example",
+      '"https://a.example" ops@b.example',
+      "`https://a.example` ops@b.example",
+      '{"url":"https://a.example:443","email":"ops@b.example"}',
+      '["https://example.com:8443","alice@example.com"]',
+      '{"https://example.com:8443":"alice@example.com"}',
+      '<a href="https://a.example:443">ops@b.example</a>',
+      "<https://a.example:443>,<ops@b.example>",
+      "<https://a.example:443><ops@b.example>",
+      "`https://a.example:443`,`ops@b.example`",
+      'url=https://a.example:443,"ops@b.example"',
+      "url=https://a.example:443,`ops@b.example`",
+      "url=https://a.example:443,<ops@b.example>",
+      'url="https://a.example:443",email="ops@b.example"',
+    ];
+
+    for (const safe of nonCredentialWrappedCases) {
+      const res = scrubSecretsAndPii(safe, { redactPii: false, redactHighEntropy: false });
+      expect(res.text).toBe(safe);
+      expect(res.count).toBe(0);
+      expect(res.categories).toEqual([]);
+    }
   });
 
   test("redacts URL credentials containing { or } while preserving surrounding brace structures", () => {
@@ -1622,6 +1797,129 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         input: "{password: {api_key: dummy phrase}, host: app.example}",
         expected: "{password: {api_key: [REDACTED:SECRET]}, host: app.example}",
         leaks: ["dummy", "phrase"],
+      },
+      // Quoted flow delimiters inside YAML flow collections must never corrupt flow depth
+      {
+        input: '{label: "}", password: dummy secret words}',
+        expected: '{label: "}", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: '}', password: dummy secret words}",
+        expected: "{label: '}', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{label: "escaped \\"}\\" brace", password: dummy secret words}',
+        expected: '{label: "escaped \\"}\\" brace", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: 'escaped ''}'' brace', password: dummy secret words}",
+        expected: "{label: 'escaped ''}'' brace', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{label: "trail\\\\", b: "}", password: dummy secret words}',
+        expected: '{label: "trail\\\\", b: "}", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: 'trail\\', b: '}', password: dummy secret words}",
+        expected: "{label: 'trail\\', b: '}', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '[label: "]", password: dummy secret words]',
+        expected: '[label: "]", password: [REDACTED:SECRET]]',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "[label: ']', password: dummy secret words]",
+        expected: "[label: ']', password: [REDACTED:SECRET]]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '["]", password: dummy secret words]',
+        expected: '["]", password: [REDACTED:SECRET]]',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "[']', password: dummy secret words]",
+        expected: "[']', password: [REDACTED:SECRET]]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{label: "# }", password: dummy secret words}',
+        expected: '{label: "# }", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{label: "line1\n}", password: dummy secret words}',
+        expected: '{label: "line1\n}", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      // Compact mappings inside YAML flow sequences
+      {
+        input: "[password: dummy secret words]",
+        expected: "[password: [REDACTED:SECRET]]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "[password: dummy secret words, other]",
+        expected: "[password: [REDACTED:SECRET], other]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "[other, password: dummy secret words, more]",
+        expected: "[other, password: [REDACTED:SECRET], more]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "items: [password: dummy secret words, other]",
+        expected: "items: [password: [REDACTED:SECRET], other]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "[password: dummy secret words # trailing note\n]",
+        expected: "[password: [REDACTED:SECRET] # trailing note\n]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      // Multiline YAML flow plain scalars at indent 0 (not terminated by block indentation)
+      {
+        input: "{password: first\nsecond word, ok: yes}",
+        expected: "{password: [REDACTED:SECRET], ok: yes}",
+        leaks: ["first", "second", "second word"],
+      },
+      {
+        input: "[password: first\nsecond word, next]",
+        expected: "[password: [REDACTED:SECRET], next]",
+        leaks: ["first", "second", "second word"],
+      },
+      {
+        input: "{password: first\n\nsecond word\nthird word, ok: yes}",
+        expected: "{password: [REDACTED:SECRET], ok: yes}",
+        leaks: ["first", "second", "third", "second word", "third word"],
+      },
+      {
+        input: "{password: first\nsecond word # trailing comment\n, ok: yes}",
+        expected: "{password: [REDACTED:SECRET] # trailing comment\n, ok: yes}",
+        leaks: ["first", "second", "second word"],
+      },
+      {
+        input: "{password: first\nsecond word\n---\nother: safe}",
+        expected: "{password: [REDACTED:SECRET]\n---\nother: safe}",
+        leaks: ["first", "second", "second word"],
+      },
+      {
+        input: "{password: first\nsecond word\n...\nother: safe}",
+        expected: "{password: [REDACTED:SECRET]\n...\nother: safe}",
+        leaks: ["first", "second", "second word"],
+      },
+      {
+        input: "{password:\nfirst\nsecond word, ok: yes}",
+        expected: "{password:\n[REDACTED:SECRET], ok: yes}",
+        leaks: ["first", "second", "second word"],
       },
       // Finding 4: multiline quoted scalars in YAML flow mappings
       {
