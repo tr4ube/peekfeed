@@ -28,6 +28,7 @@ import {
   HOST_META_LOCK_FILE,
   parseAndHashDarwinPlatformUuid,
   parseAndHashLinuxMachineId,
+  parseAndHashWindowsMachineGuid,
   parseDarwinLsExtendedAclStatus,
   parseNonZeroUuid,
   parseProcStatStartTicks,
@@ -41,6 +42,7 @@ import { PeekfeedLauncherServer, type ActiveShareSummary } from "../src/server/l
 import {
   ensureCloudflaredBinary,
   ensureCloudflaredBinDirectory,
+  resolveCloudflaredBinary,
 } from "../src/transport/cloudflare.ts";
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -4856,6 +4858,432 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       } else {
         process.env.PATH = savedPath;
       }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ensureCloudflaredBinary and resolveCloudflaredBinary validate existing workspace binary and ancestor directories before reuse", async () => {
+    if (process.platform === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const dir = makeTempDir("cloudflared-existing-validation");
+    const savedPath = process.env.PATH;
+    const savedUmask = process.umask(0o022);
+    let fetchCalls = 0;
+    const failingFetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("fetchImpl must not be called when validating an existing workspace binary");
+    }) as typeof fetch;
+
+    try {
+      process.env.PATH = "";
+
+      // Case 1: Valid existing workspace binary in strict 0700 .peekfeed and 0700 .peekfeed/bin is reused.
+      const wsValid = resolve(dir, "ws-valid");
+      const validPeekfeed = resolve(wsValid, ".peekfeed");
+      const validBinDir = resolve(validPeekfeed, "bin");
+      const validBin = resolve(validBinDir, "cloudflared");
+      mkdirSync(validPeekfeed, { recursive: true, mode: 0o700 });
+      mkdirSync(validBinDir, { mode: 0o700 });
+      chmodSync(validPeekfeed, 0o700);
+      chmodSync(validBinDir, 0o700);
+      writeFileSync(validBin, "#!/bin/sh\necho valid-synthetic-cloudflared\n", { mode: 0o755 });
+      chmodSync(validBin, 0o755);
+
+      expect(resolveCloudflaredBinary({ workspaceDir: wsValid })).toBe(validBin);
+      const reused = await ensureCloudflaredBinary({
+        workspaceDir: wsValid,
+        fetchImpl: failingFetch,
+      });
+      expect(reused).toBe(validBin);
+      expect(fetchCalls).toBe(0);
+
+      // Wrong-owner rejection (simulated via posixIdentityOverride) rejects existing workspace binary.
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsValid,
+          fetchImpl: failingFetch,
+          posixIdentityOverride: { uid: process.getuid() + 1 },
+        }),
+      ).rejects.toThrow(/not owned by current user/);
+      expect(fetchCalls).toBe(0);
+
+      // Case 2: Symlinked existing workspace binary (valid target and dangling) is rejected.
+      const wsSymlinkBin = resolve(dir, "ws-symlink-bin");
+      const externalBinary = resolve(dir, "external-cloudflared");
+      writeFileSync(externalBinary, "#!/bin/sh\necho external\n", { mode: 0o755 });
+      chmodSync(externalBinary, 0o755);
+      mkdirSync(resolve(wsSymlinkBin, ".peekfeed", "bin"), { recursive: true, mode: 0o700 });
+      chmodSync(resolve(wsSymlinkBin, ".peekfeed"), 0o700);
+      chmodSync(resolve(wsSymlinkBin, ".peekfeed", "bin"), 0o700);
+      const symlinkBinPath = resolve(wsSymlinkBin, ".peekfeed", "bin", "cloudflared");
+      symlinkSync(externalBinary, symlinkBinPath);
+
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSymlinkBin })).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsSymlinkBin,
+          fetchImpl: failingFetch,
+        }),
+      ).rejects.toThrow(/non-regular or symlinked workspace cloudflared binary/);
+      expect(fetchCalls).toBe(0);
+
+      // Dangling symlink at existing workspace binary path is also rejected.
+      unlinkSync(symlinkBinPath);
+      symlinkSync(resolve(dir, "does-not-exist-target"), symlinkBinPath);
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSymlinkBin })).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsSymlinkBin,
+          fetchImpl: failingFetch,
+        }),
+      ).rejects.toThrow(/non-regular or symlinked workspace cloudflared binary/);
+      expect(fetchCalls).toBe(0);
+
+      // Case 3: Non-regular entry (directory) at workspace binary path is rejected.
+      const wsDirBin = resolve(dir, "ws-dir-bin");
+      mkdirSync(resolve(wsDirBin, ".peekfeed", "bin", "cloudflared"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      chmodSync(resolve(wsDirBin, ".peekfeed"), 0o700);
+      chmodSync(resolve(wsDirBin, ".peekfeed", "bin"), 0o700);
+      expect(resolveCloudflaredBinary({ workspaceDir: wsDirBin })).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsDirBin,
+          fetchImpl: failingFetch,
+        }),
+      ).rejects.toThrow(/non-regular or symlinked workspace cloudflared binary/);
+      expect(fetchCalls).toBe(0);
+
+      // Case 4: Group-writable (0775), world-writable (0777), and setgid (02755) binaries are rejected.
+      for (const [label, mode, pattern] of [
+        ["group-writable", 0o775, /group- or world-writable/],
+        ["world-writable", 0o777, /group- or world-writable/],
+        ["setgid", 0o2755, /special mode bits/],
+      ] as const) {
+        const wsMode = resolve(dir, `ws-mode-${label}`);
+        const modeBinDir = resolve(wsMode, ".peekfeed", "bin");
+        const modeBin = resolve(modeBinDir, "cloudflared");
+        mkdirSync(modeBinDir, { recursive: true, mode: 0o700 });
+        chmodSync(resolve(wsMode, ".peekfeed"), 0o700);
+        chmodSync(modeBinDir, 0o700);
+        writeFileSync(modeBin, "#!/bin/sh\necho bad-mode\n", { mode: 0o755 });
+        chmodSync(modeBin, mode);
+        if ((lstatSync(modeBin).mode & 0o7777) !== mode) {
+          continue;
+        }
+        expect(resolveCloudflaredBinary({ workspaceDir: wsMode })).toBeUndefined();
+        await expect(
+          ensureCloudflaredBinary({
+            workspaceDir: wsMode,
+            fetchImpl: failingFetch,
+          }),
+        ).rejects.toThrow(pattern);
+      }
+      expect(fetchCalls).toBe(0);
+
+      // Case 5: Unsafe parent `.peekfeed` (0755 or symlink) is rejected even when child bin/file are valid.
+      const wsUnsafePeekfeedMode = resolve(dir, "ws-unsafe-peekfeed-mode");
+      mkdirSync(resolve(wsUnsafePeekfeedMode, ".peekfeed", "bin"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      chmodSync(resolve(wsUnsafePeekfeedMode, ".peekfeed"), 0o755);
+      chmodSync(resolve(wsUnsafePeekfeedMode, ".peekfeed", "bin"), 0o700);
+      writeFileSync(resolve(wsUnsafePeekfeedMode, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", {
+        mode: 0o755,
+      });
+      chmodSync(resolve(wsUnsafePeekfeedMode, ".peekfeed", "bin", "cloudflared"), 0o755);
+
+      expect(resolveCloudflaredBinary({ workspaceDir: wsUnsafePeekfeedMode })).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsUnsafePeekfeedMode,
+          fetchImpl: failingFetch,
+        }),
+      ).rejects.toThrow(/strict 0700 permissions/);
+
+      const wsSymlinkPeekfeed = resolve(dir, "ws-symlink-peekfeed");
+      const externalPeekfeed = resolve(dir, "external-peekfeed-existing");
+      mkdirSync(wsSymlinkPeekfeed, { mode: 0o700 });
+      mkdirSync(resolve(externalPeekfeed, "bin"), { recursive: true, mode: 0o700 });
+      chmodSync(externalPeekfeed, 0o700);
+      chmodSync(resolve(externalPeekfeed, "bin"), 0o700);
+      writeFileSync(resolve(externalPeekfeed, "bin", "cloudflared"), "#!/bin/sh\n", { mode: 0o755 });
+      chmodSync(resolve(externalPeekfeed, "bin", "cloudflared"), 0o755);
+      symlinkSync(externalPeekfeed, resolve(wsSymlinkPeekfeed, ".peekfeed"));
+
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSymlinkPeekfeed })).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsSymlinkPeekfeed,
+          fetchImpl: failingFetch,
+        }),
+      ).rejects.toThrow(/non-directory or symlink/);
+
+      // Case 6: Unsafe parent `.peekfeed/bin` (0755 or symlink) is rejected even when binary is valid.
+      const wsUnsafeBinDirMode = resolve(dir, "ws-unsafe-bindir-mode");
+      mkdirSync(resolve(wsUnsafeBinDirMode, ".peekfeed", "bin"), { recursive: true, mode: 0o700 });
+      chmodSync(resolve(wsUnsafeBinDirMode, ".peekfeed"), 0o700);
+      chmodSync(resolve(wsUnsafeBinDirMode, ".peekfeed", "bin"), 0o755);
+      writeFileSync(resolve(wsUnsafeBinDirMode, ".peekfeed", "bin", "cloudflared"), "#!/bin/sh\n", {
+        mode: 0o755,
+      });
+      chmodSync(resolve(wsUnsafeBinDirMode, ".peekfeed", "bin", "cloudflared"), 0o755);
+
+      expect(resolveCloudflaredBinary({ workspaceDir: wsUnsafeBinDirMode })).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsUnsafeBinDirMode,
+          fetchImpl: failingFetch,
+        }),
+      ).rejects.toThrow(/strict 0700 permissions/);
+
+      const wsSymlinkBinDir = resolve(dir, "ws-symlink-bindir");
+      const externalBinDir = resolve(dir, "external-bindir-existing");
+      mkdirSync(resolve(wsSymlinkBinDir, ".peekfeed"), { recursive: true, mode: 0o700 });
+      chmodSync(resolve(wsSymlinkBinDir, ".peekfeed"), 0o700);
+      mkdirSync(externalBinDir, { mode: 0o700 });
+      chmodSync(externalBinDir, 0o700);
+      writeFileSync(resolve(externalBinDir, "cloudflared"), "#!/bin/sh\n", { mode: 0o755 });
+      chmodSync(resolve(externalBinDir, "cloudflared"), 0o755);
+      symlinkSync(externalBinDir, resolve(wsSymlinkBinDir, ".peekfeed", "bin"));
+
+      expect(resolveCloudflaredBinary({ workspaceDir: wsSymlinkBinDir })).toBeUndefined();
+      await expect(
+        ensureCloudflaredBinary({
+          workspaceDir: wsSymlinkBinDir,
+          fetchImpl: failingFetch,
+        }),
+      ).rejects.toThrow(/non-directory or symlink/);
+      expect(fetchCalls).toBe(0);
+    } finally {
+      process.umask(savedUmask);
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("reclaims stale Windows locks with matching machineId and dead PID while preserving live-PID and cross-machine Windows locks", async () => {
+    // Unit-check Windows reg.exe MachineGuid parsing and hashing.
+    const syntheticRegUpper = [
+      "",
+      "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography",
+      "    MachineGuid    REG_SZ    A1B2C3D4-E5F6-4789-ABCD-0123456789EF",
+      "",
+    ].join("\r\n");
+    const syntheticRegLower =
+      "    MachineGuid    REG_SZ    a1b2c3d4-e5f6-4789-abcd-0123456789ef\n";
+    const syntheticRegBraced =
+      "    MachineGuid    REG_SZ    {A1B2C3D4-E5F6-4789-ABCD-0123456789EF}\r\n";
+
+    const winMachineA = parseAndHashWindowsMachineGuid(syntheticRegUpper);
+    expect(winMachineA).toMatch(/^[0-9a-f]{64}$/);
+    expect(parseAndHashWindowsMachineGuid(syntheticRegLower)).toBe(winMachineA);
+    expect(parseAndHashWindowsMachineGuid(syntheticRegBraced)).toBe(winMachineA);
+
+    const winMachineB = parseAndHashWindowsMachineGuid(
+      "    MachineGuid    REG_SZ    11223344-5566-4778-899A-AABBCCDDEEFF\r\n",
+    );
+    expect(winMachineB).toMatch(/^[0-9a-f]{64}$/);
+    expect(winMachineB).not.toBe(winMachineA);
+
+    expect(
+      parseAndHashWindowsMachineGuid(
+        "    MachineGuid    REG_SZ    00000000-0000-0000-0000-000000000000\r\n",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseAndHashWindowsMachineGuid(
+        "    MachineGuid    REG_SZ    {00000000-0000-0000-0000-000000000000}\r\n",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseAndHashWindowsMachineGuid(
+        "    MachineGuid    REG_SZ    {A1B2C3D4-E5F6-4789-ABCD-0123456789EF\r\n",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseAndHashWindowsMachineGuid("    MachineGuid    REG_SZ    uninitialized\r\n"),
+    ).toBeUndefined();
+    expect(
+      parseAndHashWindowsMachineGuid("    MachineGuid    REG_DWORD    0x1\r\n"),
+    ).toBeUndefined();
+    expect(
+      parseAndHashWindowsMachineGuid(
+        "    OtherKey    REG_SZ    A1B2C3D4-E5F6-4789-ABCD-0123456789EF\r\n",
+      ),
+    ).toBeUndefined();
+
+    const dir = makeTempDir("host-meta-windows-lock-recovery");
+    const peekfeedDir = resolve(dir, ".peekfeed");
+    const hostMetaPath = resolve(peekfeedDir, "host.json");
+    const lockPath = resolve(dir, HOST_META_LOCK_FILE);
+
+    const deadProc = Bun.spawn([process.execPath, "-e", "process.exit(0)"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const deadPid = deadProc.pid;
+    await deadProc.exited;
+
+    const winHost = "SYNTHETIC-WIN-WORKSTATION";
+    const winCurrentA: LockProcessIdentity = {
+      pid: process.pid,
+      hostname: winHost,
+      machineId: winMachineA,
+    };
+
+    try {
+      mkdirSync(peekfeedDir, { recursive: true, mode: 0o700 });
+
+      // 1. Interrupted Windows publication (dead PID + matching Windows machineId, no bootId/pidNamespace):
+      //    fresh sync publisher reclaims stale lock cleanly and publishes host.json.
+      const crashedWinLockSync = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "crashed-win-publisher-sync",
+        hostname: winHost,
+        machineId: winMachineA,
+        bootId: undefined,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 5_000,
+      });
+      writeFileSync(lockPath, crashedWinLockSync, { mode: 0o600 });
+
+      const cleanupSync = publishHostMetadata(sampleMeta("dummy-token-win-reclaim-sync", 46501), dir, {
+        lockTimeoutMs: 500,
+        platformOverride: "win32",
+        getLockProcessIdentity: () => winCurrentA,
+      });
+      expect(existsSync(lockPath)).toBe(false);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-win-reclaim-sync",
+      );
+      cleanupSync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      // 2. Interrupted Windows publication via async publisher also reclaims stale lock cleanly.
+      const crashedWinLockAsync = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "crashed-win-publisher-async",
+        hostname: winHost,
+        machineId: winMachineA,
+        bootId: undefined,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 5_000,
+      });
+      writeFileSync(lockPath, crashedWinLockAsync, { mode: 0o600 });
+
+      const cleanupAsync = await publishHostMetadataAsync(
+        sampleMeta("dummy-token-win-reclaim-async", 46502),
+        dir,
+        {
+          lockTimeoutMs: 500,
+          platformOverride: "win32",
+          getLockProcessIdentity: () => winCurrentA,
+        },
+      );
+      expect(existsSync(lockPath)).toBe(false);
+      expect(JSON.parse(readFileSync(hostMetaPath, "utf8")).hostToken).toBe(
+        "dummy-token-win-reclaim-async",
+      );
+      await cleanupAsync();
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      // 3. Live-PID Windows lock with matching machineId MUST be preserved (sync + async).
+      const liveWinLock = makeSyntheticLockPayload({
+        pid: process.pid,
+        token: "live-win-publisher",
+        hostname: winHost,
+        machineId: winMachineA,
+        bootId: undefined,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, liveWinLock, { mode: 0o600 });
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-win-live-sync", 46503), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "win32",
+          getLockProcessIdentity: () => winCurrentA,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(liveWinLock);
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      await expect(
+        publishHostMetadataAsync(sampleMeta("dummy-token-win-live-async", 46504), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "win32",
+          getLockProcessIdentity: () => winCurrentA,
+        }),
+      ).rejects.toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(liveWinLock);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 4. Cross-machine Windows lock (same hostname, different machineId, dead local PID) MUST fail closed.
+      const otherWinMachineLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "other-win-machine-owner",
+        hostname: winHost,
+        machineId: winMachineB,
+        bootId: undefined,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, otherWinMachineLock, { mode: 0o600 });
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-win-cross-machine", 46505), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "win32",
+          getLockProcessIdentity: () => winCurrentA,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(otherWinMachineLock);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+
+      // 5. Hostname-only Windows lock (missing machineId on both sides) MUST still fail closed.
+      const winHostnameOnlyCurrent: LockProcessIdentity = {
+        pid: process.pid,
+        hostname: winHost,
+      };
+      const hostnameOnlyWinLock = makeSyntheticLockPayload({
+        pid: deadPid,
+        token: "win-hostname-only-owner",
+        hostname: winHost,
+        machineId: undefined,
+        bootId: undefined,
+        pidNamespace: undefined,
+        processStartTicks: undefined,
+        createdAt: Date.now() - 10_000,
+      });
+      writeFileSync(lockPath, hostnameOnlyWinLock, { mode: 0o600 });
+
+      expect(() =>
+        publishHostMetadata(sampleMeta("dummy-token-win-hostname-only", 46506), dir, {
+          lockTimeoutMs: 70,
+          platformOverride: "win32",
+          getLockProcessIdentity: () => winHostnameOnlyCurrent,
+        }),
+      ).toThrow(/Timed out waiting for host metadata lock/);
+      expect(readFileSync(lockPath, "utf8")).toBe(hostnameOnlyWinLock);
+      expect(existsSync(hostMetaPath)).toBe(false);
+      unlinkSync(lockPath);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

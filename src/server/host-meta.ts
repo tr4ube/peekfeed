@@ -346,9 +346,50 @@ export function parseAndHashDarwinPlatformUuid(ioregOutput: string): string | un
   return uuid !== undefined ? hashMachineId(uuid) : undefined;
 }
 
+/** @internal Exported for unit testing Windows `reg.exe` MachineGuid parsing and hashing. */
+export function parseAndHashWindowsMachineGuid(regOutput: string): string | undefined {
+  for (const line of regOutput.split(/\r?\n/)) {
+    const match = /^\s*MachineGuid\s+REG_SZ\s+(\S+)\s*$/i.exec(line);
+    if (!match?.[1]) {
+      continue;
+    }
+    const raw = match[1].trim();
+    const unwrapped = raw.startsWith("{") && raw.endsWith("}") ? raw.slice(1, -1) : raw;
+    const uuid = parseNonZeroUuid(unwrapped);
+    return uuid !== undefined ? hashMachineId(uuid) : undefined;
+  }
+  return undefined;
+}
+
 const DARWIN_LS_TIMEOUT_MS = 2_000;
 const DARWIN_LS_MAX_OUTPUT_BYTES = 512 * 1024;
+const WINDOWS_MACHINE_GUID_ARGS_64 = [
+  "query",
+  "HKLM\\SOFTWARE\\Microsoft\\Cryptography",
+  "/v",
+  "MachineGuid",
+  "/reg:64",
+] as const;
+const WINDOWS_MACHINE_GUID_ARGS_DEFAULT = [
+  "query",
+  "HKLM\\SOFTWARE\\Microsoft\\Cryptography",
+  "/v",
+  "MachineGuid",
+] as const;
 let cachedDarwinIdentity: { bootId?: string; machineId?: string } | undefined;
+let cachedWindowsIdentity: { machineId?: string } | undefined;
+
+function getWindowsRegExecutable(): string {
+  const systemRoot = (process.env.SystemRoot ?? process.env.WINDIR)?.trim();
+  if (
+    systemRoot &&
+    /^[a-zA-Z]:[\\/]/.test(systemRoot) &&
+    !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(systemRoot)
+  ) {
+    return `${systemRoot.replace(/[\\/]+$/, "")}\\System32\\reg.exe`;
+  }
+  return "C:\\Windows\\System32\\reg.exe";
+}
 
 function runCommandStdoutAsync(
   command: string,
@@ -376,6 +417,7 @@ function runCommandStdoutAsync(
     try {
       child = spawn(command, [...args], {
         stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
       });
     } catch {
       resolvePromise({ ok: false, stdout: "" });
@@ -501,6 +543,59 @@ async function readDarwinHostIdentityAsync(): Promise<{ bootId?: string; machine
   return cachedDarwinIdentity;
 }
 
+function readWindowsHostIdentity(): { machineId?: string } {
+  if (process.platform !== "win32") {
+    return {};
+  }
+  if (cachedWindowsIdentity !== undefined) {
+    return cachedWindowsIdentity;
+  }
+  const regExe = getWindowsRegExecutable();
+  let machineId: string | undefined;
+  for (const args of [WINDOWS_MACHINE_GUID_ARGS_64, WINDOWS_MACHINE_GUID_ARGS_DEFAULT]) {
+    try {
+      const res = spawnSync(regExe, [...args], {
+        encoding: "utf8",
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (!res.error && res.status === 0 && typeof res.stdout === "string") {
+        machineId = parseAndHashWindowsMachineGuid(res.stdout);
+        if (machineId !== undefined) {
+          break;
+        }
+      }
+    } catch {
+      // Try fallback args or fail closed with undefined machineId.
+    }
+  }
+  cachedWindowsIdentity = { machineId };
+  return cachedWindowsIdentity;
+}
+
+async function readWindowsHostIdentityAsync(): Promise<{ machineId?: string }> {
+  if (process.platform !== "win32") {
+    return {};
+  }
+  if (cachedWindowsIdentity !== undefined) {
+    return cachedWindowsIdentity;
+  }
+  const regExe = getWindowsRegExecutable();
+  let machineId: string | undefined;
+  for (const args of [WINDOWS_MACHINE_GUID_ARGS_64, WINDOWS_MACHINE_GUID_ARGS_DEFAULT]) {
+    const res = await runCommandStdoutAsync(regExe, args, { timeoutMs: 1500 });
+    if (res.ok) {
+      machineId = parseAndHashWindowsMachineGuid(res.stdout);
+      if (machineId !== undefined) {
+        break;
+      }
+    }
+  }
+  cachedWindowsIdentity = { machineId };
+  return cachedWindowsIdentity;
+}
+
 /** @internal Exported for synthetic lock-identity fixtures in tests. */
 export function getCurrentLockProcessIdentity(): LockProcessIdentity {
   const identity: LockProcessIdentity = {
@@ -532,26 +627,42 @@ export function getCurrentLockProcessIdentity(): LockProcessIdentity {
     if (darwin.bootId !== undefined) {
       identity.bootId = darwin.bootId;
     }
+  } else if (process.platform === "win32") {
+    const windows = readWindowsHostIdentity();
+    if (windows.machineId !== undefined) {
+      identity.machineId = windows.machineId;
+    }
   }
   return identity;
 }
 
 async function getCurrentLockProcessIdentityAsync(): Promise<LockProcessIdentity> {
-  if (process.platform !== "darwin") {
-    return getCurrentLockProcessIdentity();
+  if (process.platform === "darwin") {
+    const identity: LockProcessIdentity = {
+      pid: process.pid,
+      hostname: osHostname(),
+    };
+    const darwin = await readDarwinHostIdentityAsync();
+    if (darwin.machineId !== undefined) {
+      identity.machineId = darwin.machineId;
+    }
+    if (darwin.bootId !== undefined) {
+      identity.bootId = darwin.bootId;
+    }
+    return identity;
   }
-  const identity: LockProcessIdentity = {
-    pid: process.pid,
-    hostname: osHostname(),
-  };
-  const darwin = await readDarwinHostIdentityAsync();
-  if (darwin.machineId !== undefined) {
-    identity.machineId = darwin.machineId;
+  if (process.platform === "win32") {
+    const identity: LockProcessIdentity = {
+      pid: process.pid,
+      hostname: osHostname(),
+    };
+    const windows = await readWindowsHostIdentityAsync();
+    if (windows.machineId !== undefined) {
+      identity.machineId = windows.machineId;
+    }
+    return identity;
   }
-  if (darwin.bootId !== undefined) {
-    identity.bootId = darwin.bootId;
-  }
-  return identity;
+  return getCurrentLockProcessIdentity();
 }
 
 function getEffectiveLockProcessIdentity(options?: LockIdentityOptions): LockProcessIdentity {
@@ -771,7 +882,7 @@ function isLockOwnerProvenDead(
   if (pidState === "dead") {
     return true;
   }
-  if (pidState === "alive") {
+  if (pidState === "alive" && platform === "linux") {
     const liveStartTicks = readLinuxProcessStartTicks(lock.pid);
     if (
       lock.processStartTicks !== undefined &&

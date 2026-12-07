@@ -43,19 +43,7 @@ export function getLocalCloudflaredPath(workspaceDir = process.cwd()): string {
   return resolve(workspaceDir, ".peekfeed", "bin", `cloudflared${ext}`);
 }
 
-export function resolveCloudflaredBinary(options: {
-  binaryPath?: string;
-  workspaceDir?: string;
-} = {}): string | undefined {
-  if (options.binaryPath) {
-    return existsSync(options.binaryPath) ? options.binaryPath : undefined;
-  }
-
-  const localBin = getLocalCloudflaredPath(options.workspaceDir);
-  if (existsSync(localBin)) {
-    return localBin;
-  }
-
+function resolveCloudflaredBinaryOnPath(): string | undefined {
   const pathEnv = process.env.PATH ?? "";
   const sep = process.platform === "win32" ? ";" : ":";
   const binName = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
@@ -67,6 +55,27 @@ export function resolveCloudflaredBinary(options: {
     }
   }
   return undefined;
+}
+
+export function resolveCloudflaredBinary(options: {
+  binaryPath?: string;
+  workspaceDir?: string;
+} = {}): string | undefined {
+  if (options.binaryPath) {
+    return existsSync(options.binaryPath) ? options.binaryPath : undefined;
+  }
+
+  const localBin = getLocalCloudflaredPath(options.workspaceDir);
+  if (hasExistingPathEntryQuiet(localBin)) {
+    try {
+      validateExistingWorkspaceCloudflaredBinary(options.workspaceDir, localBin);
+      return localBin;
+    } catch {
+      // Never return an unsafe or symlinked workspace binary; fall back to PATH if available.
+    }
+  }
+
+  return resolveCloudflaredBinaryOnPath();
 }
 
 export function getCloudflaredDownloadUrl(
@@ -100,10 +109,14 @@ interface ValidatedCloudflaredDirectories {
   binIno: number;
 }
 
-function getCurrentUid(): number | undefined {
-  return process.platform !== "win32" && typeof process.getuid === "function"
-    ? process.getuid()
-    : undefined;
+function getCurrentUid(posixIdentityOverride?: { uid?: number }): number | undefined {
+  if (process.platform === "win32") {
+    return undefined;
+  }
+  if (posixIdentityOverride?.uid !== undefined) {
+    return posixIdentityOverride.uid;
+  }
+  return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
 function assertSafePrivateInstallDirectory(
@@ -128,6 +141,128 @@ function assertSafePrivateInstallDirectory(
       `Refusing to install cloudflared into directory without strict 0700 permissions (got 0${mode.toString(8)}): ${dirPath}`,
     );
   }
+}
+
+function assertSafeExistingWorkspaceBinary(
+  binPath: string,
+  st: Stats,
+  currentUid: number | undefined,
+): void {
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(
+      `Refusing to use non-regular or symlinked workspace cloudflared binary: ${binPath}`,
+    );
+  }
+  if (currentUid === undefined) {
+    return;
+  }
+  if (st.uid !== currentUid) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary not owned by current user (uid ${currentUid}): ${binPath}`,
+    );
+  }
+  const mode = st.mode & 0o7777;
+  if ((mode & 0o022) !== 0) {
+    throw new Error(
+      `Refusing to use group- or world-writable workspace cloudflared binary (mode 0${mode.toString(8)}): ${binPath}`,
+    );
+  }
+  if ((mode & 0o7000) !== 0) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary with special mode bits (mode 0${mode.toString(8)}): ${binPath}`,
+    );
+  }
+}
+
+function hasExistingPathEntry(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    throw err;
+  }
+}
+
+function hasExistingPathEntryQuiet(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateExistingWorkspaceCloudflaredBinary(
+  workspaceDir = process.cwd(),
+  expectedBinPath?: string,
+  posixIdentityOverride?: { uid?: number },
+): string {
+  const wsDir = resolve(workspaceDir);
+  const peekfeedDir = resolve(wsDir, ".peekfeed");
+  const binDir = resolve(peekfeedDir, "bin");
+  const binPath = expectedBinPath ?? getLocalCloudflaredPath(wsDir);
+  const currentUid = getCurrentUid(posixIdentityOverride);
+
+  let peekfeedStat: Stats;
+  try {
+    peekfeedStat = lstatSync(peekfeedDir);
+  } catch (err) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary: parent directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${peekfeedDir}`,
+    );
+  }
+  assertSafePrivateInstallDirectory(peekfeedDir, peekfeedStat, currentUid);
+
+  let binDirStat: Stats;
+  try {
+    binDirStat = lstatSync(binDir);
+  } catch (err) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary: bin directory unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${binDir}`,
+    );
+  }
+  assertSafePrivateInstallDirectory(binDir, binDirStat, currentUid);
+
+  let binFileStat: Stats;
+  try {
+    binFileStat = lstatSync(binPath);
+  } catch (err) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary: file unavailable (${(err as NodeJS.ErrnoException)?.code ?? "error"}): ${binPath}`,
+    );
+  }
+  assertSafeExistingWorkspaceBinary(binPath, binFileStat, currentUid);
+
+  // Re-verify ancestor directories and binary identity did not swap during validation.
+  const recheckPeekfeedStat = lstatSync(peekfeedDir);
+  assertSafePrivateInstallDirectory(peekfeedDir, recheckPeekfeedStat, currentUid);
+  if (recheckPeekfeedStat.dev !== peekfeedStat.dev || recheckPeekfeedStat.ino !== peekfeedStat.ino) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary: validated directory was replaced: ${peekfeedDir}`,
+    );
+  }
+
+  const recheckBinDirStat = lstatSync(binDir);
+  assertSafePrivateInstallDirectory(binDir, recheckBinDirStat, currentUid);
+  if (recheckBinDirStat.dev !== binDirStat.dev || recheckBinDirStat.ino !== binDirStat.ino) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary: validated bin directory was replaced: ${binDir}`,
+    );
+  }
+
+  const recheckBinFileStat = lstatSync(binPath);
+  assertSafeExistingWorkspaceBinary(binPath, recheckBinFileStat, currentUid);
+  if (recheckBinFileStat.dev !== binFileStat.dev || recheckBinFileStat.ino !== binFileStat.ino) {
+    throw new Error(
+      `Refusing to use workspace cloudflared binary: binary was replaced during validation: ${binPath}`,
+    );
+  }
+
+  return binPath;
 }
 
 function revalidateCloudflaredInstallDirectories(validated: ValidatedCloudflaredDirectories): void {
@@ -294,10 +429,21 @@ export async function ensureCloudflaredBinary(options: {
   tempFileName?: string;
   /** @internal Optional hook invoked after closing the staged temp file and before final revalidation + `renameSync`. */
   onBeforeRename?: (stage: { tmpDest: string; dest: string; binDir: string }) => void;
+  /** @internal Optional override for POSIX uid checks (for deterministic synthetic tests). */
+  posixIdentityOverride?: { uid?: number };
 } = {}): Promise<string> {
-  const existing = resolveCloudflaredBinary({ workspaceDir: options.workspaceDir });
-  if (existing) {
-    return existing;
+  const localBin = getLocalCloudflaredPath(options.workspaceDir);
+  if (hasExistingPathEntry(localBin)) {
+    return validateExistingWorkspaceCloudflaredBinary(
+      options.workspaceDir,
+      localBin,
+      options.posixIdentityOverride,
+    );
+  }
+
+  const existingOnPath = resolveCloudflaredBinaryOnPath();
+  if (existingOnPath) {
+    return existingOnPath;
   }
 
   const url = getCloudflaredDownloadUrl();
