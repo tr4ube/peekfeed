@@ -6,6 +6,18 @@ export interface TransportHandle {
   close(): Promise<void>;
 }
 
+export interface TransportStartOptions {
+  localPort: number;
+  streamId: string;
+  /** Optional abort signal to cancel and tear down an in-flight startup. */
+  signal?: AbortSignal;
+  /**
+   * Optional callback invoked synchronously as soon as the underlying tunnel process is spawned,
+   * before startup finishes, so callers can register cleanup immediately.
+   */
+  onPendingHandle?: (handle: { close: () => Promise<void> }) => void;
+}
+
 /**
  * Pluggable transport contract so v0 can ship with a local host sidecar + ephemeral
  * HTTPS/WSS tunnel (e.g. Cloudflare Quick Tunnel) and later support an E2E-encrypted
@@ -13,5 +25,5 @@ export interface TransportHandle {
  */
 export interface StreamTransportAdapter {
   readonly mode: TransportMode;
-  start(options: { localPort: number; streamId: string }): Promise<TransportHandle>;
+  start(options: TransportStartOptions): Promise<TransportHandle>;
 }

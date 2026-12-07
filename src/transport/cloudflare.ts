@@ -150,7 +150,11 @@ function terminateChild(child: ChildProcess): Promise<void> {
     });
 
     try {
-      child.kill("SIGTERM");
+      const signaled = child.kill("SIGTERM");
+      if (!signaled) {
+        clearTimeout(forceTimer);
+        resolveDone();
+      }
     } catch {
       clearTimeout(forceTimer);
       resolveDone();
@@ -170,12 +174,21 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     this.options = options;
   }
 
-  async start(params: { localPort: number; streamId: string; expectedLocalPort?: number }): Promise<TransportHandle> {
+  async start(params: {
+    localPort: number;
+    streamId: string;
+    expectedLocalPort?: number;
+    signal?: AbortSignal;
+    onPendingHandle?: (handle: { close: () => Promise<void> }) => void;
+  }): Promise<TransportHandle> {
     const expectedPort = this.options.expectedLocalPort ?? params.expectedLocalPort;
     if (expectedPort !== undefined && params.localPort !== expectedPort) {
       throw new Error(
         `Refusing to tunnel port ${params.localPort}: only the guest-only listener port ${expectedPort} may be exposed.`,
       );
+    }
+    if (params.signal?.aborted) {
+      throw new Error("Cloudflare Quick Tunnel startup aborted");
     }
     const bin =
       this.options.binaryPath ??
@@ -202,20 +215,40 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
+    let closePromise: Promise<void> | undefined;
+    const closeChild = () => {
+      if (!closePromise) {
+        closePromise = terminateChild(child);
+      }
+      return closePromise;
+    };
+    params.onPendingHandle?.({ close: closeChild });
+
     const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
 
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let capturedLogs = "";
 
+      const onAbort = () => {
+        finish(new Error("Cloudflare Quick Tunnel startup aborted"));
+      };
+
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        params.signal?.removeEventListener("abort", onAbort);
+        child.stdout?.off("data", onChunk);
+        child.stderr?.off("data", onChunk);
         if (err) {
-          void terminateChild(child);
-          rejectUrl(err);
+          void closeChild().then(
+            () => rejectUrl(err),
+            (teardownErr) => rejectUrl(new Error(`${err.message}\n${(teardownErr as Error).message}`)),
+          );
         } else {
+          child.stdout?.resume();
+          child.stderr?.resume();
           resolveUrl(url!);
         }
       };
@@ -237,6 +270,14 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         );
       }, timeoutMs);
 
+      if (params.signal) {
+        if (params.signal.aborted) {
+          onAbort();
+          return;
+        }
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
       child.stdout?.on("data", onChunk);
       child.stderr?.on("data", onChunk);
       child.once("error", (err) => {
@@ -251,15 +292,10 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       });
     });
 
-    let closed = false;
     return {
       mode: "local_tunnel",
       publicUrl,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        await terminateChild(child);
-      },
+      close: closeChild,
     };
   }
 }

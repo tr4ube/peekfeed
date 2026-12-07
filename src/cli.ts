@@ -497,11 +497,25 @@ export interface ShareCleanupTargets {
 }
 
 export interface ShareShutdownOptions {
+  abortStartup?: () => void;
   clearExpiryWatcher?: () => void;
   stopTui?: () => void;
   cleanup: () => Promise<CleanupFailure[]>;
   onError?: (message: string) => void;
   exit?: (code: number) => void;
+  /** Called once cleanup finishes with zero failures, right before `exit(0)`. */
+  onComplete?: () => void;
+  /**
+   * Called when cleanup fails and the shutdown handle is retained for retry (instead of exiting
+   * immediately and discarding the cleanup handle).
+   */
+  onFailureRetained?: (failures: CleanupFailure[], attempt: number) => void;
+  /**
+   * Optional maximum failed cleanup attempts before forcing `exit(1)`.
+   * Defaults to `Infinity` so failed teardowns always retain the cleanup handle and signal
+   * listeners for retry.
+   */
+  maxFailedAttempts?: number;
 }
 
 function toCleanupError(err: unknown): Error {
@@ -561,15 +575,90 @@ export async function cleanupShareResources(
   return failures;
 }
 
+/**
+ * Stateful retry-safe wrapper around `cleanupShareResources`. Steps that already succeeded are
+ * skipped on subsequent retries, while failed steps (such as a rejecting `transportHandle.close()`)
+ * and newly registered resources remain eligible to retry.
+ */
+export function createShareCleanup(
+  getTargets: () => ShareCleanupTargets,
+): () => Promise<CleanupFailure[]> {
+  const completedSteps = new Set<string>();
+
+  return () => {
+    const current = getTargets();
+    return cleanupShareResources({
+      removeHostMetadata:
+        current.removeHostMetadata && !completedSteps.has("host metadata")
+          ? async () => {
+              await current.removeHostMetadata?.();
+              completedSteps.add("host metadata");
+            }
+          : undefined,
+      guestSidecar: {
+        stopAndTerminate: (reason: string) => {
+          if (completedSteps.has("guest sidecar stop")) return;
+          const res = current.guestSidecar.stopAndTerminate(reason);
+          completedSteps.add("guest sidecar stop");
+          return res;
+        },
+        close: async () => {
+          if (completedSteps.has("guest sidecar close")) return;
+          await current.guestSidecar.close();
+          completedSteps.add("guest sidecar close");
+        },
+      },
+      hostServer: {
+        stopAndTerminate: (reason: string) => {
+          if (completedSteps.has("host server stop")) return;
+          const res = current.hostServer.stopAndTerminate(reason);
+          completedSteps.add("host server stop");
+          return res;
+        },
+        close: async () => {
+          if (completedSteps.has("host server close")) return;
+          await current.hostServer.close();
+          completedSteps.add("host server close");
+        },
+      },
+      adapterStops: current.adapterStops.map((stop, idx) => async () => {
+        const key = `adapter[${idx}]`;
+        if (completedSteps.has(key)) return;
+        await stop();
+        completedSteps.add(key);
+      }),
+      transportHandle:
+        current.transportHandle && !completedSteps.has("tunnel transport")
+          ? {
+              close: async () => {
+                await current.transportHandle?.close();
+                completedSteps.add("tunnel transport");
+              },
+            }
+          : undefined,
+    });
+  };
+}
+
 export function createShareShutdown(options: ShareShutdownOptions): () => Promise<void> {
   const onError = options.onError ?? ((message: string) => console.error(message));
   const exit = options.exit ?? ((code: number) => process.exit(code));
-  let shutdownPromise: Promise<void> | undefined;
+  const maxFailedAttempts = options.maxFailedAttempts ?? Number.POSITIVE_INFINITY;
+  let inFlight: Promise<void> | undefined;
+  let completedPromise: Promise<void> | undefined;
+  let failedAttempts = 0;
 
   return () => {
-    if (shutdownPromise) return shutdownPromise;
-    shutdownPromise = (async () => {
+    if (completedPromise) return completedPromise;
+    if (inFlight) return inFlight;
+
+    const attemptPromise = (async () => {
       const failures: CleanupFailure[] = [];
+      try {
+        options.abortStartup?.();
+      } catch (err) {
+        failures.push({ resource: "startup abort", error: toCleanupError(err) });
+      }
       try {
         options.clearExpiryWatcher?.();
       } catch (err) {
@@ -587,17 +676,32 @@ export function createShareShutdown(options: ShareShutdownOptions): () => Promis
       }
 
       if (failures.length > 0) {
+        failedAttempts += 1;
         for (const failure of failures) {
           onError(
             `[peekfeed] Shutdown cleanup failed (${failure.resource}): ${sanitizeTerminalText(failure.error.message)}`,
           );
         }
-        exit(1);
+        inFlight = undefined;
+        if (failedAttempts >= maxFailedAttempts) {
+          exit(1);
+          return;
+        }
+        onError(
+          "[peekfeed] Retaining cleanup handle; send SIGINT/SIGTERM (Ctrl+C) again to retry shutdown cleanup.",
+        );
+        options.onFailureRetained?.(failures, failedAttempts);
         return;
       }
+
+      completedPromise = attemptPromise;
+      inFlight = undefined;
+      options.onComplete?.();
       exit(0);
     })();
-    return shutdownPromise;
+
+    inFlight = attemptPromise;
+    return attemptPromise;
   };
 }
 
@@ -822,18 +926,79 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   const ingestUrl = `${hostStarted.localUrl}/api/host/ingest`;
   const t3IngestUrl = `${ingestUrl}/t3`;
 
+  const startupAbort = new AbortController();
   let transportHandle: TransportHandle | undefined;
+  let pendingTransportHandle: { close: () => Promise<void> } | undefined;
   const adapterStops: Array<() => Promise<void> | void> = [];
   let removeHostMetadata: (() => void) | undefined;
+  let stopTui: (() => void) | undefined;
+  let expiryWatcher: ReturnType<typeof setInterval> | undefined;
+  let retryKeepAlive: ReturnType<typeof setInterval> | undefined;
 
-  const cleanupResources = () =>
-    cleanupShareResources({
-      removeHostMetadata,
-      guestSidecar,
-      hostServer,
-      adapterStops,
-      transportHandle,
-    });
+  const cleanupResources = createShareCleanup(() => ({
+    removeHostMetadata,
+    guestSidecar,
+    hostServer,
+    adapterStops,
+    transportHandle: transportHandle ?? pendingTransportHandle,
+  }));
+
+  const clearRetryKeepAlive = () => {
+    if (retryKeepAlive) {
+      clearInterval(retryKeepAlive);
+      retryKeepAlive = undefined;
+    }
+  };
+
+  let shutdownTriggeredBySignal = false;
+  let activeSignalShutdown: Promise<void> | undefined;
+  const onSignal = () => {
+    shutdownTriggeredBySignal = true;
+    activeSignalShutdown = shutdown();
+    void activeSignalShutdown;
+  };
+  const detachSignalHandlers = () => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  };
+
+  const shutdown = createShareShutdown({
+    abortStartup: () => {
+      if (!startupAbort.signal.aborted) {
+        startupAbort.abort();
+      }
+    },
+    clearExpiryWatcher: () => {
+      if (expiryWatcher) {
+        clearInterval(expiryWatcher);
+        expiryWatcher = undefined;
+      }
+    },
+    stopTui: () => {
+      const stop = stopTui;
+      stopTui = undefined;
+      stop?.();
+    },
+    cleanup: cleanupResources,
+    onComplete: () => {
+      clearRetryKeepAlive();
+      detachSignalHandlers();
+      process.exitCode = 0;
+    },
+    onFailureRetained: () => {
+      process.exitCode = 1;
+      if (!retryKeepAlive) {
+        // Keep the event loop alive while retaining the cleanup handle so a subsequent
+        // SIGINT/SIGTERM can retry teardown instead of exiting and losing the handle.
+        retryKeepAlive = setInterval(() => {}, 60_000);
+      }
+    },
+  });
+
+  // Install signal handlers BEFORE spawning any tunnel so Ctrl+C / SIGTERM during startup
+  // aborts and cleans up in-flight detached tunnel processes instead of exiting and orphaning them.
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
 
   let shareUrl: string;
   let contextUrl: string;
@@ -843,15 +1008,29 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
   try {
     if (tunnelCmd) {
       const adapter = new CommandTunnelAdapter({ commandTemplate: tunnelCmd });
-      transportHandle = await adapter.start({ localPort: guestStarted.port, streamId: session.id });
+      transportHandle = await adapter.start({
+        localPort: guestStarted.port,
+        streamId: session.id,
+        signal: startupAbort.signal,
+        onPendingHandle: (handle) => {
+          pendingTransportHandle = handle;
+        },
+      });
+      pendingTransportHandle = undefined;
     } else if (tunnelMode === "cloudflare" || tunnelMode === "cf") {
       // Never auto-execute cloudflared from an untrusted target --workspace directory.
       let binaryPath = resolveCloudflaredBinary({ workspaceDir: TRUSTED_PEEKFEED_ROOT });
       if (!binaryPath && installTunnel) {
+        if (startupAbort.signal.aborted) {
+          throw new Error("Share startup aborted");
+        }
         binaryPath = await ensureCloudflaredBinary({
           workspaceDir: TRUSTED_PEEKFEED_ROOT,
           onLog: (m) => console.error(sanitizeTerminalText(m)),
         });
+      }
+      if (startupAbort.signal.aborted) {
+        throw new Error("Share startup aborted");
       }
       const adapter = new CloudflareTunnelAdapter({
         binaryPath,
@@ -862,9 +1041,19 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
         localPort: guestStarted.port,
         streamId: session.id,
         expectedLocalPort: guestStarted.port,
+        signal: startupAbort.signal,
+        onPendingHandle: (handle) => {
+          pendingTransportHandle = handle;
+        },
       });
+      pendingTransportHandle = undefined;
     } else if (tunnelMode !== "none") {
       throw new Error(`Unknown --tunnel mode: "${tunnelMode}". Use "cloudflare" or "none".`);
+    }
+
+    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      await (activeSignalShutdown ?? shutdown());
+      return;
     }
 
     if (transportHandle) {
@@ -1020,6 +1209,11 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       state: session.getState(),
     });
 
+    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      await (activeSignalShutdown ?? shutdown());
+      return;
+    }
+
     removeHostMetadata = publishHostMetadata({
       localUrl: hostStarted.localUrl,
       hostToken: hostServer.hostToken,
@@ -1029,37 +1223,31 @@ async function runShare(flags: Record<string, string | boolean>): Promise<void> 
       startedAt: now,
     });
   } catch (err) {
+    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      // SIGINT/SIGTERM triggered shutdown during startup; let shutdown() own exit or retry retention.
+      await (activeSignalShutdown ?? shutdown());
+      return;
+    }
     const cleanupErrors = await cleanupResources();
     for (const failure of cleanupErrors) {
       console.error(
         `[peekfeed] Cleanup failed (${failure.resource}): ${sanitizeTerminalText(failure.error.message)}`,
       );
     }
+    if (shutdownTriggeredBySignal || startupAbort.signal.aborted) {
+      await (activeSignalShutdown ?? shutdown());
+      return;
+    }
+    clearRetryKeepAlive();
+    detachSignalHandlers();
     throw err;
   }
-
-  let stopTui: (() => void) | undefined;
-  let expiryWatcher: ReturnType<typeof setInterval> | undefined;
-
-  const shutdown = createShareShutdown({
-    clearExpiryWatcher: () => {
-      if (expiryWatcher) {
-        clearInterval(expiryWatcher);
-        expiryWatcher = undefined;
-      }
-    },
-    stopTui: () => stopTui?.(),
-    cleanup: cleanupResources,
-  });
 
   expiryWatcher = setInterval(() => {
     if (session.getState() !== "active") {
       void shutdown();
     }
   }, 5000);
-
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
 
   const { mcpCommand, watchCommand } = formatShareCliCommands(shareUrl);
 

@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import {
   cleanupShareResources,
+  createShareCleanup,
   createShareShutdown,
   fetchWatchEvents,
   formatRedactedShareUrlForLog,
@@ -5699,50 +5700,63 @@ describe("PR #28 Astra re-review regression tests", () => {
     }
   });
 
-  test("CLI shutdown surfaces teardown failures and exits nonzero while still running every cleanup attempt", async () => {
-    // 1. Tunnel transport close() failure must not exit 0, and must still run all other cleanup steps.
+  test("CLI shutdown surfaces teardown failures, retains cleanup handle for retry, and exits cleanly once retry succeeds", async () => {
+    // 1. Tunnel transport close() failure must not exit immediately; it retains the handle so retry can succeed.
     {
       const calls: string[] = [];
       const errors: string[] = [];
       const exitCodes: number[] = [];
+      let retainedCalls = 0;
+      let completeCalls = 0;
+      let transportCloseAttempts = 0;
+
+      const cleanup = createShareCleanup(() => ({
+        removeHostMetadata: () => {
+          calls.push("removeHostMetadata");
+        },
+        guestSidecar: {
+          stopAndTerminate: (reason) => {
+            calls.push(`guestSidecar.stopAndTerminate:${reason}`);
+          },
+          close: async () => {
+            calls.push("guestSidecar.close");
+          },
+        },
+        hostServer: {
+          stopAndTerminate: (reason) => {
+            calls.push(`hostServer.stopAndTerminate:${reason}`);
+          },
+          close: async () => {
+            calls.push("hostServer.close");
+          },
+        },
+        adapterStops: [
+          async () => {
+            calls.push("adapter[0].stop");
+          },
+        ],
+        transportHandle: {
+          close: async () => {
+            transportCloseAttempts += 1;
+            calls.push(`transportHandle.close#${transportCloseAttempts}`);
+            if (transportCloseAttempts === 1) {
+              throw new Error("Failed to terminate tunnel process tree\x1b[31m (taskkill exit code 1)\x1b[0m");
+            }
+          },
+        },
+      }));
 
       const shutdown = createShareShutdown({
         clearExpiryWatcher: () => calls.push("clearExpiryWatcher"),
         stopTui: () => calls.push("stopTui"),
-        cleanup: () =>
-          cleanupShareResources({
-            removeHostMetadata: () => {
-              calls.push("removeHostMetadata");
-            },
-            guestSidecar: {
-              stopAndTerminate: (reason) => {
-                calls.push(`guestSidecar.stopAndTerminate:${reason}`);
-              },
-              close: async () => {
-                calls.push("guestSidecar.close");
-              },
-            },
-            hostServer: {
-              stopAndTerminate: (reason) => {
-                calls.push(`hostServer.stopAndTerminate:${reason}`);
-              },
-              close: async () => {
-                calls.push("hostServer.close");
-              },
-            },
-            adapterStops: [
-              async () => {
-                calls.push("adapter[0].stop");
-              },
-            ],
-            transportHandle: {
-              close: async () => {
-                calls.push("transportHandle.close");
-                throw new Error("Failed to terminate tunnel process tree\x1b[31m (taskkill exit code 1)\x1b[0m");
-              },
-            },
-          }),
+        cleanup,
         onError: (msg) => errors.push(msg),
+        onFailureRetained: () => {
+          retainedCalls += 1;
+        },
+        onComplete: () => {
+          completeCalls += 1;
+        },
         exit: (code) => exitCodes.push(code),
       });
 
@@ -5754,15 +5768,43 @@ describe("PR #28 Astra re-review regression tests", () => {
         "guestSidecar.stopAndTerminate:stream_stopped",
         "hostServer.stopAndTerminate:stream_stopped",
         "adapter[0].stop",
-        "transportHandle.close",
+        "transportHandle.close#1",
         "guestSidecar.close",
         "hostServer.close",
       ]);
-      expect(exitCodes).toEqual([1]);
-      expect(errors).toHaveLength(1);
-      expect(errors[0]).toContain("tunnel transport");
-      expect(errors[0]).toContain("Failed to terminate tunnel process tree (taskkill exit code 1)");
-      expect(errors[0]).not.toContain("\x1b");
+      // Handle is retained on failure instead of immediately calling process.exit(1).
+      expect(exitCodes).toEqual([]);
+      expect(retainedCalls).toBe(1);
+      expect(completeCalls).toBe(0);
+      expect(errors.some((e) => e.includes("tunnel transport"))).toBe(true);
+      expect(
+        errors.some((e) => e.includes("Failed to terminate tunnel process tree (taskkill exit code 1)")),
+      ).toBe(true);
+      expect(errors.every((e) => !e.includes("\x1b"))).toBe(true);
+
+      // Retrying shutdown only re-attempts the failed transportHandle.close() and exits 0 once clean.
+      await shutdown();
+      expect(calls).toEqual([
+        "clearExpiryWatcher",
+        "stopTui",
+        "removeHostMetadata",
+        "guestSidecar.stopAndTerminate:stream_stopped",
+        "hostServer.stopAndTerminate:stream_stopped",
+        "adapter[0].stop",
+        "transportHandle.close#1",
+        "guestSidecar.close",
+        "hostServer.close",
+        "clearExpiryWatcher",
+        "stopTui",
+        "transportHandle.close#2",
+      ]);
+      expect(exitCodes).toEqual([0]);
+      expect(completeCalls).toBe(1);
+
+      // Once completed, subsequent shutdown calls are idempotent no-ops.
+      await shutdown();
+      expect(transportCloseAttempts).toBe(2);
+      expect(exitCodes).toEqual([0]);
     }
 
     // 2. Multiple cleanup failures across sync/async steps still run all remaining steps and report every failure.
@@ -5813,6 +5855,7 @@ describe("PR #28 Astra re-review regression tests", () => {
           }),
         onError: (msg) => errors.push(msg),
         exit: (code) => exitCodes.push(code),
+        maxFailedAttempts: 1,
       });
 
       await shutdown();
