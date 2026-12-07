@@ -88,6 +88,23 @@ export function formatBindAnnouncement(bound: { agent: string; title: string }):
   return `[peekfeed] Bound to ${safeAgent} session: ${safeTitle}`;
 }
 
+export function formatRedactedShareUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.origin ||
+      parsed.origin === "null"
+    ) {
+      return "[redacted-url]";
+    }
+    const querySuffix = parsed.search ? "?redacted" : "";
+    return sanitizeTerminalText(`${parsed.origin}${parsed.pathname}${querySuffix}`);
+  } catch {
+    return "[redacted-url]";
+  }
+}
+
 export function isValidWatchSeq(seq: unknown): seq is number {
   return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0;
 }
@@ -1362,7 +1379,9 @@ async function runMcp(
 
   try {
     const client = new RemoteHttpStreamClient(shareUrl, guestToken);
-    console.error(`[peekfeed] Read-only MCP stdio server ready for ${sanitizeTerminalText(shareUrl)}`);
+    console.error(
+      `[peekfeed] Read-only MCP stdio server ready for ${sanitizeAndScrubToken(formatRedactedShareUrlForLog(shareUrl), guestToken)}`,
+    );
     serveMcpOverStdio(client);
   } catch (err) {
     const rawMessage = err instanceof Error ? err.message : String(err);

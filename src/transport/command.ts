@@ -11,6 +11,12 @@ const INCOMPLETE_URL_CREDENTIALS_RE =
   /([a-z][a-z0-9+.-]*:\/\/)(?!\[REDACTED:CREDENTIALS\])(?!\[[0-9a-f:.]+\](?::\d+)?(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#@:]*:(?!\d+(?:[/?#\s"<>'`)\]},;\x00-\x1f\x7f]|$))[^\s"<>`\x00-\x1f\x7f/?#]*/gi;
 const SECRET_KEY_CORE =
   "(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)";
+const SECRET_KEY_SUFFIX_RE =
+  /(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token)$/i;
+const KEY_WORD_CHAR_RE = /[A-Za-z0-9_-]/;
+const PEM_HEADER_CHAR_RE = /[A-Z0-9 -]/;
+const MAX_KEY_TAIL_CHARS = 32;
+const PEM_TAIL_CHARS = 16;
 const SECRET_KEY_ONLY_LINE_RE = new RegExp(
   `(?<![A-Za-z0-9_-])(?:["']?${SECRET_KEY_CORE}["']?)[ \\t]*[:=][ \\t]*(?:#.*)?$`,
   "i",
@@ -126,11 +132,394 @@ function detectUnterminatedQuotedSecret(line: string): '"' | "'" | null {
   return null;
 }
 
+function isSecretKeyTail(tail: string, overflowed: boolean): boolean {
+  if (!tail) return false;
+  return SECRET_KEY_SUFFIX_RE.test(overflowed ? `x${tail}` : tail);
+}
+
+interface DiagnosticMultilineState {
+  inPrivateKeyBlock: boolean;
+  openQuotedSecretQuote: '"' | "'" | null;
+  yamlSecretBlockIndent: number | null;
+  pendingSecretKeyIndent: number | null;
+}
+
+/**
+ * O(1)-memory streaming state tracker for oversized diagnostic lines (>16 KiB).
+ * Continues tracking PEM private keys, multiline quoted secrets, YAML block scalars,
+ * and secret-key-only lines across the discarded suffix so no multiline secret opened
+ * past the buffer cap can leak on subsequent lines.
+ */
+function createOverflowLineTracker(initial: DiagnosticMultilineState) {
+  let pemTail = "";
+  let pemHeaderKind: "begin" | "end" | null = null;
+  let openedPemOnThisLine = false;
+
+  let overflowOpenQuote: '"' | "'" | null = null;
+  let overflowEscaped = false;
+  let kvStage: "idle" | "in_key" | "after_key_ws" | "after_sep" = "idle";
+  let keyTail = "";
+  let keyOverflowed = false;
+  let tailKeyOnly: "none" | "after_sep" | "comment" = "none";
+
+  let inLeadingWs = true;
+  let leadingIndent = 0;
+  let dashIndent = 0;
+  let sawDashSpace = false;
+  let keyIndent = 0;
+  let lineStartStage:
+    | "leading_ws"
+    | "after_dash"
+    | "in_key"
+    | "after_key_ws"
+    | "after_sep"
+    | "yaml_tag_or_anchor"
+    | "yaml_block_header"
+    | "yaml_block_trailing_ws"
+    | "yaml_block_comment"
+    | "failed" = "leading_ws";
+  let lineKeyTail = "";
+  let lineKeyOverflowed = false;
+  let yamlSawSign = false;
+  let yamlSawDigit = false;
+  let sawListDash = false;
+
+  const advanceIndent = (cols: number, ch: string): number =>
+    ch === "\t" ? cols + (4 - (cols % 4)) : cols + 1;
+
+  const feedPemChar = (ch: string) => {
+    if (initial.inPrivateKeyBlock) {
+      return;
+    }
+    pemTail = pemTail.length >= PEM_TAIL_CHARS ? pemTail.slice(1) + ch : pemTail + ch;
+    if (pemHeaderKind !== null) {
+      if (pemTail.endsWith("PRIVATE KEY-----")) {
+        openedPemOnThisLine = pemHeaderKind === "begin";
+        pemHeaderKind = null;
+      } else if (!PEM_HEADER_CHAR_RE.test(ch)) {
+        pemHeaderKind = null;
+      }
+    }
+    if (pemTail.endsWith("-----BEGIN ")) {
+      pemHeaderKind = "begin";
+    } else if (pemTail.endsWith("-----END ")) {
+      pemHeaderKind = "end";
+    }
+  };
+
+  const feedLineStartChar = (ch: string) => {
+    if (lineStartStage === "failed" || lineStartStage === "yaml_block_comment") {
+      return;
+    }
+    if (lineStartStage === "leading_ws") {
+      if (ch === " " || ch === "\t") {
+        leadingIndent = advanceIndent(leadingIndent, ch);
+        return;
+      }
+      inLeadingWs = false;
+      keyIndent = leadingIndent;
+      if (ch === "-") {
+        dashIndent = leadingIndent + 1;
+        sawDashSpace = false;
+        lineStartStage = "after_dash";
+        return;
+      }
+      if (ch === '"' || ch === "'") {
+        lineKeyTail = "";
+        lineKeyOverflowed = false;
+        lineStartStage = "in_key";
+        return;
+      }
+      if (KEY_WORD_CHAR_RE.test(ch)) {
+        lineKeyTail = ch;
+        lineKeyOverflowed = false;
+        lineStartStage = "in_key";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "after_dash") {
+      if (ch === " " || ch === "\t") {
+        dashIndent = advanceIndent(dashIndent, ch);
+        sawDashSpace = true;
+        return;
+      }
+      if (!sawDashSpace) {
+        lineStartStage = "failed";
+        return;
+      }
+      sawListDash = true;
+      keyIndent = dashIndent;
+      if (ch === '"' || ch === "'") {
+        lineKeyTail = "";
+        lineKeyOverflowed = false;
+        lineStartStage = "in_key";
+        return;
+      }
+      if (KEY_WORD_CHAR_RE.test(ch)) {
+        lineKeyTail = ch;
+        lineKeyOverflowed = false;
+        lineStartStage = "in_key";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "in_key") {
+      if (KEY_WORD_CHAR_RE.test(ch)) {
+        if (lineKeyTail.length >= MAX_KEY_TAIL_CHARS) {
+          lineKeyTail = lineKeyTail.slice(1) + ch;
+          lineKeyOverflowed = true;
+        } else {
+          lineKeyTail += ch;
+        }
+        return;
+      }
+      if (!isSecretKeyTail(lineKeyTail, lineKeyOverflowed)) {
+        lineStartStage = "failed";
+        return;
+      }
+      if (ch === '"' || ch === "'" || ch === " " || ch === "\t") {
+        lineStartStage = "after_key_ws";
+        return;
+      }
+      if (ch === ":") {
+        lineStartStage = "after_sep";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "after_key_ws") {
+      if (ch === " " || ch === "\t") {
+        return;
+      }
+      if (ch === ":") {
+        lineStartStage = "after_sep";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "after_sep") {
+      if (ch === " " || ch === "\t") {
+        return;
+      }
+      if (ch === "!" || ch === "&") {
+        lineStartStage = "yaml_tag_or_anchor";
+        return;
+      }
+      if (ch === "|" || ch === ">") {
+        yamlSawSign = false;
+        yamlSawDigit = false;
+        lineStartStage = "yaml_block_header";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "yaml_tag_or_anchor") {
+      if (ch === " " || ch === "\t") {
+        lineStartStage = "after_sep";
+      }
+      return;
+    }
+    if (lineStartStage === "yaml_block_header") {
+      if ((ch === "+" || ch === "-") && !yamlSawSign) {
+        yamlSawSign = true;
+        return;
+      }
+      if (ch >= "1" && ch <= "9" && !yamlSawDigit) {
+        yamlSawDigit = true;
+        return;
+      }
+      if (ch === " " || ch === "\t") {
+        lineStartStage = "yaml_block_trailing_ws";
+        return;
+      }
+      if (ch === "#") {
+        lineStartStage = "yaml_block_comment";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "yaml_block_trailing_ws") {
+      if (ch === " " || ch === "\t") {
+        return;
+      }
+      if (ch === "#") {
+        lineStartStage = "yaml_block_comment";
+        return;
+      }
+      lineStartStage = "failed";
+    }
+  };
+
+  const feedQuotedSecretChar = (ch: string, wasLeadingWs: boolean) => {
+    if (initial.openQuotedSecretQuote !== null) {
+      return;
+    }
+    // Indented quoted value on the line following a secret-key-only line (e.g. `password:\n  "secret...`).
+    if (
+      wasLeadingWs &&
+      ch !== " " &&
+      ch !== "\t" &&
+      initial.pendingSecretKeyIndent !== null &&
+      leadingIndent > initial.pendingSecretKeyIndent &&
+      (ch === '"' || ch === "'")
+    ) {
+      overflowOpenQuote = ch;
+      overflowEscaped = false;
+      kvStage = "idle";
+      tailKeyOnly = "none";
+      return;
+    }
+
+    if (overflowOpenQuote !== null) {
+      if (overflowEscaped) {
+        overflowEscaped = false;
+        return;
+      }
+      if (ch === "\\") {
+        overflowEscaped = true;
+        return;
+      }
+      if (ch === overflowOpenQuote) {
+        overflowOpenQuote = null;
+        kvStage = "idle";
+        tailKeyOnly = "none";
+      }
+      return;
+    }
+
+    if (tailKeyOnly === "after_sep") {
+      if (ch === "#") {
+        tailKeyOnly = "comment";
+      } else if (ch !== " " && ch !== "\t") {
+        tailKeyOnly = "none";
+      }
+    }
+
+    if (KEY_WORD_CHAR_RE.test(ch)) {
+      if (kvStage === "in_key") {
+        if (keyTail.length >= MAX_KEY_TAIL_CHARS) {
+          keyTail = keyTail.slice(1) + ch;
+          keyOverflowed = true;
+        } else {
+          keyTail += ch;
+        }
+      } else {
+        kvStage = "in_key";
+        keyTail = ch;
+        keyOverflowed = false;
+      }
+      return;
+    }
+
+    if (ch === '"' || ch === "'") {
+      if (kvStage === "after_sep") {
+        overflowOpenQuote = ch;
+        overflowEscaped = false;
+        kvStage = "idle";
+        tailKeyOnly = "none";
+        return;
+      }
+      if (kvStage === "in_key" && isSecretKeyTail(keyTail, keyOverflowed)) {
+        kvStage = "after_key_ws";
+        return;
+      }
+      kvStage = "idle";
+      return;
+    }
+
+    if (ch === ":" || ch === "=") {
+      if (
+        (kvStage === "in_key" && isSecretKeyTail(keyTail, keyOverflowed)) ||
+        kvStage === "after_key_ws"
+      ) {
+        kvStage = "after_sep";
+        tailKeyOnly = "after_sep";
+        return;
+      }
+      kvStage = "idle";
+      return;
+    }
+
+    if (ch === " " || ch === "\t") {
+      if (kvStage === "in_key") {
+        kvStage = isSecretKeyTail(keyTail, keyOverflowed) ? "after_key_ws" : "idle";
+      }
+      return;
+    }
+
+    kvStage = "idle";
+  };
+
+  const feedChar = (ch: string) => {
+    const wasLeadingWs = inLeadingWs;
+    feedPemChar(ch);
+    feedLineStartChar(ch);
+    feedQuotedSecretChar(ch, wasLeadingWs);
+  };
+
+  return {
+    feed(str: string) {
+      for (let i = 0; i < str.length; i += 1) {
+        feedChar(str[i]!);
+      }
+    },
+    feedChar,
+    finish(): DiagnosticMultilineState {
+      const next: DiagnosticMultilineState = { ...initial };
+
+      if (!next.inPrivateKeyBlock && openedPemOnThisLine) {
+        next.inPrivateKeyBlock = true;
+      }
+      if (next.openQuotedSecretQuote === null && overflowOpenQuote !== null) {
+        next.openQuotedSecretQuote = overflowOpenQuote;
+      }
+
+      if (next.yamlSecretBlockIndent !== null && !inLeadingWs && leadingIndent <= next.yamlSecretBlockIndent) {
+        next.yamlSecretBlockIndent = null;
+      }
+
+      if (
+        !initial.inPrivateKeyBlock &&
+        initial.openQuotedSecretQuote === null &&
+        next.yamlSecretBlockIndent === null
+      ) {
+        const isYamlBlock =
+          lineStartStage === "yaml_block_header" ||
+          lineStartStage === "yaml_block_trailing_ws" ||
+          lineStartStage === "yaml_block_comment";
+        const isSecretKeyOnly = tailKeyOnly === "after_sep" || tailKeyOnly === "comment";
+
+        if (next.inPrivateKeyBlock || next.openQuotedSecretQuote !== null) {
+          next.pendingSecretKeyIndent = null;
+        } else if (isYamlBlock) {
+          next.yamlSecretBlockIndent = keyIndent;
+          next.pendingSecretKeyIndent = null;
+        } else if (isSecretKeyOnly) {
+          next.pendingSecretKeyIndent = sawListDash ? keyIndent : leadingIndent;
+        } else if (next.pendingSecretKeyIndent !== null) {
+          if (inLeadingWs || leadingIndent <= next.pendingSecretKeyIndent) {
+            next.pendingSecretKeyIndent = null;
+          }
+        }
+      }
+
+      return next;
+    },
+  };
+}
+
 function createDiagnosticLogBuffer() {
   const sanitizedLines: string[] = [];
   let sanitizedChars = 0;
   let pendingLine = "";
-  let discardLineUntilNewline = false;
+  let overflowTracker: ReturnType<typeof createOverflowLineTracker> | null = null;
   let pendingCr = false;
   let inPrivateKeyBlock = false;
   let openQuotedSecretQuote: '"' | "'" | null = null;
@@ -253,8 +642,13 @@ function createDiagnosticLogBuffer() {
   };
 
   const commitPendingLine = () => {
-    if (discardLineUntilNewline) {
-      discardLineUntilNewline = false;
+    if (overflowTracker !== null) {
+      const nextState = overflowTracker.finish();
+      inPrivateKeyBlock = nextState.inPrivateKeyBlock;
+      openQuotedSecretQuote = nextState.openQuotedSecretQuote;
+      yamlSecretBlockIndent = nextState.yamlSecretBlockIndent;
+      pendingSecretKeyIndent = nextState.pendingSecretKeyIndent;
+      overflowTracker = null;
       pendingLine = "";
       return;
     }
@@ -269,52 +663,13 @@ function createDiagnosticLogBuffer() {
   const handleOversizedPendingLine = () => {
     const line = pendingLine;
     pendingLine = "";
-    discardLineUntilNewline = true;
-
-    if (inPrivateKeyBlock || openQuotedSecretQuote !== null) {
-      return;
-    }
-    if (yamlSecretBlockIndent !== null) {
-      if (!BLANK_LINE_RE.test(line)) {
-        const lineIndent = measureIndent(LEADING_INDENT_RE.exec(line)?.[1] ?? "");
-        if (lineIndent <= yamlSecretBlockIndent) {
-          yamlSecretBlockIndent = null;
-        } else {
-          return;
-        }
-      } else {
-        return;
-      }
-    }
-    if (PRIVATE_KEY_BEGIN_RE.test(line) && !PRIVATE_KEY_END_RE.test(line)) {
-      inPrivateKeyBlock = true;
-      const unterminatedQuote = detectUnterminatedQuotedSecret(line);
-      if (unterminatedQuote !== null) {
-        openQuotedSecretQuote = unterminatedQuote;
-      }
-      pendingSecretKeyIndent = null;
-      return;
-    }
-    const yamlBlockMatch = YAML_BLOCK_SCALAR_SECRET_RE.exec(line);
-    if (yamlBlockMatch) {
-      yamlSecretBlockIndent = measureIndent(yamlBlockMatch[2] ?? "");
-      pendingSecretKeyIndent = null;
-      return;
-    }
-    const unterminatedQuote = detectUnterminatedQuotedSecret(line);
-    if (unterminatedQuote !== null) {
-      openQuotedSecretQuote = unterminatedQuote;
-      pendingSecretKeyIndent = null;
-      return;
-    }
-    if (pendingSecretKeyIndent !== null) {
-      if (
-        BLANK_LINE_RE.test(line) ||
-        measureIndent(LEADING_INDENT_RE.exec(line)?.[1] ?? "") <= pendingSecretKeyIndent
-      ) {
-        pendingSecretKeyIndent = null;
-      }
-    }
+    overflowTracker = createOverflowLineTracker({
+      inPrivateKeyBlock,
+      openQuotedSecretQuote,
+      yamlSecretBlockIndent,
+      pendingSecretKeyIndent,
+    });
+    overflowTracker.feed(line);
   };
 
   return {
@@ -334,12 +689,14 @@ function createDiagnosticLogBuffer() {
           commitPendingLine();
           continue;
         }
-        if (discardLineUntilNewline) {
+        if (overflowTracker !== null) {
+          overflowTracker.feedChar(ch);
           continue;
         }
         pendingLine += ch;
         if (pendingLine.length > MAX_PENDING_LOG_LINE_CHARS) {
-          // Drop the entire oversized unredacted line rather than slicing into a secret key or URL.
+          // Drop the entire oversized unredacted line rather than slicing into a secret key or URL,
+          // while continuing to track multiline secret state across the discarded suffix.
           handleOversizedPendingLine();
         }
       }

@@ -29,7 +29,7 @@ import { T3IngestState } from "../adapters/t3-thread.ts";
 import { WorkspaceSensorAdapter } from "../adapters/workspace-sensor.ts";
 import type { AdmissionMode, DisclosureLevel, RawAgentEvent, StreamFreshness } from "../core/model.ts";
 import { SharedStreamSession } from "../core/stream.ts";
-import { buildEndpointUrl } from "../mcp/server.ts";
+import { buildEndpointUrl, readBoundedResponseText } from "../mcp/server.ts";
 import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
@@ -66,6 +66,7 @@ const COMPLETED_START_TTL_MS = 5 * 60_000;
 const MAX_COMPLETED_STARTS = 32;
 const VERIFY_PUBLIC_ATTEMPTS = 3;
 const DEFAULT_VERIFY_RETRY_DELAY_MS = 2_000;
+const MAX_PUBLIC_INFO_BYTES = 64 * 1024;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -1032,20 +1033,33 @@ export class PeekfeedLauncherServer {
       return false;
     }
     for (let attempt = 0; attempt < VERIFY_PUBLIC_ATTEMPTS; attempt += 1) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
       try {
         const res = await fetcher(targetUrl, {
           method: "GET",
           redirect: "error",
-          signal: AbortSignal.timeout(4000),
+          signal: controller.signal,
         });
         if (!res.redirected && res.ok) {
-          const data = (await res.json()) as { streamId?: unknown };
-          if (data && data.streamId === expectedStreamId) {
+          const rawText = await readBoundedResponseText(res, MAX_PUBLIC_INFO_BYTES);
+          const data = JSON.parse(rawText) as { streamId?: unknown } | null;
+          if (
+            data &&
+            typeof data === "object" &&
+            !Array.isArray(data) &&
+            data.streamId === expectedStreamId
+          ) {
             return true;
           }
+        } else {
+          await res.body?.cancel().catch(() => {});
         }
       } catch {
+        controller.abort();
         // Retry until attempts exhausted.
+      } finally {
+        clearTimeout(timeoutId);
       }
       if (attempt < VERIFY_PUBLIC_ATTEMPTS - 1 && this.verifyRetryDelayMs > 0) {
         await new Promise((r) => setTimeout(r, this.verifyRetryDelayMs));

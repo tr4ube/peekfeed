@@ -49,6 +49,7 @@ const JSON_SECRET_FIELD_PREFIX_RE = new RegExp(
   "gi",
 );
 const JSON_KEY_AT_RE = /"[A-Za-z0-9_.$@-]+"\s*:/y;
+const JSON_KEY_LINE_PREFIX_RE = /^[ \t{[,]*$/;
 const LINE_KV_SECRET_OPEN_QUOTE_RE = new RegExp(
   `^[ \\t]*(?:["']?${SECRET_FIELD_KEY_PATTERN}["']?[ \\t]*[:=][ \\t]*)$`,
   "i",
@@ -228,9 +229,10 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
     const valueStart = match.index + match[0].length;
     let i = valueStart;
     let crossedNewline = false;
-    let firstLineEnd = input.length;
+    let prevLineEnd = input.length;
     let lineStart = valueStart;
     let closeQuoteIdx = -1;
+    let boundaryStopIdx = -1;
 
     while (i < input.length) {
       const ch = input[i]!;
@@ -238,10 +240,8 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
         if (i + 1 < input.length) {
           const next = input[i + 1]!;
           if (next === "\r") {
-            if (!crossedNewline) {
-              firstLineEnd = i + 1;
-              crossedNewline = true;
-            }
+            prevLineEnd = i + 1;
+            crossedNewline = true;
             if (i + 2 < input.length && input[i + 2] === "\n") {
               lineStart = i + 3;
               i += 3;
@@ -252,10 +252,8 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
             continue;
           }
           if (next === "\n") {
-            if (!crossedNewline) {
-              firstLineEnd = i + 1;
-              crossedNewline = true;
-            }
+            prevLineEnd = i + 1;
+            crossedNewline = true;
             lineStart = i + 2;
             i += 2;
             continue;
@@ -267,10 +265,8 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
         continue;
       }
       if (ch === "\r") {
-        if (!crossedNewline) {
-          firstLineEnd = i;
-          crossedNewline = true;
-        }
+        prevLineEnd = i;
+        crossedNewline = true;
         if (i + 1 < input.length && input[i + 1] === "\n") {
           lineStart = i + 2;
           i += 2;
@@ -281,10 +277,8 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
         continue;
       }
       if (ch === "\n") {
-        if (!crossedNewline) {
-          firstLineEnd = i;
-          crossedNewline = true;
-        }
+        prevLineEnd = i;
+        crossedNewline = true;
         lineStart = i + 1;
         i += 1;
         continue;
@@ -293,8 +287,22 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
         if (crossedNewline) {
           if (isValidMultilineJsonClose(input, i, lineStart)) {
             closeQuoteIdx = i;
+            break;
           }
-        } else if (!isJsonKeyStartAt(input, i)) {
+          const linePrefix = input.slice(lineStart, i);
+          if (isJsonKeyStartAt(input, i)) {
+            boundaryStopIdx = JSON_KEY_LINE_PREFIX_RE.test(linePrefix) ? prevLineEnd : i;
+            break;
+          }
+          if (LINE_KV_SECRET_OPEN_QUOTE_RE.test(linePrefix)) {
+            boundaryStopIdx = prevLineEnd;
+            break;
+          }
+          // Stray unescaped quote inside an unclosed multiline secret; keep scanning.
+          i += 1;
+          continue;
+        }
+        if (!isJsonKeyStartAt(input, i)) {
           closeQuoteIdx = i;
         }
         break;
@@ -313,9 +321,14 @@ function redactJsonSecretFields(input: string): { text: string; count: number } 
       valueEnd = i;
       nextSearchIdx = i;
       suffix = "";
+    } else if (boundaryStopIdx !== -1) {
+      valueEnd = boundaryStopIdx;
+      nextSearchIdx = boundaryStopIdx;
+      suffix = "";
     } else {
-      valueEnd = firstLineEnd;
-      nextSearchIdx = firstLineEnd;
+      // Unclosed/truncated multiline secret reaching EOF: fail closed and redact through end of input.
+      valueEnd = input.length;
+      nextSearchIdx = input.length;
       suffix = "";
     }
 

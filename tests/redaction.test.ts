@@ -605,12 +605,75 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(truncated.text).toBe('{"token":"[REDACTED:SECRET]');
     expect(truncated.text).not.toContain("synthetic-truncated-secret");
 
-    // Unterminated JSON secret with a trailing non-quoted line does not consume the following line.
+    // Unterminated JSON secret reaching EOF fails closed across trailing lines so truncated
+    // multiline secret values never expose subsequent lines to guests.
     const truncatedFollowed = scrubSecretsAndPii(
       '{"token":"synthetic-truncated-secret\nnext_key: visible',
       { redactHighEntropy: false },
     );
-    expect(truncatedFollowed.text).toBe('{"token":"[REDACTED:SECRET]\nnext_key: visible');
+    expect(truncatedFollowed.text).toBe('{"token":"[REDACTED:SECRET]');
+    expect(truncatedFollowed.text).not.toContain("synthetic-truncated-secret");
+    expect(truncatedFollowed.text).not.toContain("next_key: visible");
+
+    // Truncated multiline JSON secrets without a closing quote redact through EOF (LF, CRLF,
+    // empty first line, escaped newlines/quotes, and stray quotes) and stay idempotent.
+    const truncatedMultilineCases = [
+      '{"password": "synthetic-line1-secret\nsynthetic-line2-secret\nsynthetic-line3-secret',
+      '{"api_key": "synthetic-crlf-one\r\nsynthetic-crlf-two\r\nsynthetic-crlf-three',
+      '{"password": "\nsynthetic-empty-first-line2\nsynthetic-empty-first-line3',
+      '{"client_secret": "line1 \\"inner\\"\\\nsynthetic-escaped-line2\nsynthetic-escaped-line3',
+      '{"password": "line1-stray\nline2 "quoted" tail\nsynthetic-stray-line3',
+    ];
+    for (const input of truncatedMultilineCases) {
+      const scrubbed = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(scrubbed.text).toMatch(/^\{".+?": "\[REDACTED:SECRET\]$/);
+      expect(scrubbed.text).not.toContain("synthetic-");
+      expect(scrubbed.count).toBe(1);
+      expect(scrubSecretsAndPii(scrubbed.text, { redactHighEntropy: false })).toEqual({
+        text: scrubbed.text,
+        count: 0,
+        categories: [],
+      });
+    }
+
+    // Truncated multi-line secret followed by a new JSON object, JSON key, or KV secret line
+    // redacts ALL preceding secret lines while still scanning/preserving the next field boundary.
+    const multiLineBeforeJsonObj = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\nml-secret-2\n{"token": "ml-secret-3"}',
+      { redactHighEntropy: false },
+    );
+    expect(multiLineBeforeJsonObj.text).toBe(
+      '{"password": "[REDACTED:SECRET]\n{"token": "[REDACTED:SECRET]"}',
+    );
+    expect(multiLineBeforeJsonObj.text).not.toContain("ml-secret-");
+    expect(multiLineBeforeJsonObj.count).toBe(2);
+
+    const multiLineBeforeVisibleKey = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\nml-secret-2\n  "username": "alice"}',
+      { redactHighEntropy: false },
+    );
+    expect(multiLineBeforeVisibleKey.text).toBe(
+      '{"password": "[REDACTED:SECRET]\n  "username": "alice"}',
+    );
+    expect(multiLineBeforeVisibleKey.text).not.toContain("ml-secret-");
+
+    const multiLineWithInlinePrefixBeforeKey = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\nml-secret-2 "token": "ml-secret-3"}',
+      { redactHighEntropy: false },
+    );
+    expect(multiLineWithInlinePrefixBeforeKey.text).not.toContain("ml-secret-1");
+    expect(multiLineWithInlinePrefixBeforeKey.text).not.toContain("ml-secret-2");
+    expect(multiLineWithInlinePrefixBeforeKey.text).not.toContain("ml-secret-3");
+
+    const multiLineBeforeKvSecret = scrubSecretsAndPii(
+      '{"password": "ml-secret-1\nml-secret-2\ntoken="ml-kv-secret"',
+      { redactHighEntropy: false },
+    );
+    expect(multiLineBeforeKvSecret.text).toBe(
+      '{"password": "[REDACTED:SECRET]\ntoken="[REDACTED:SECRET]"',
+    );
+    expect(multiLineBeforeKvSecret.text).not.toContain("ml-secret-");
+    expect(multiLineBeforeKvSecret.text).not.toContain("ml-kv-secret");
 
     // Unterminated JSON password on line 1 followed by a separate JSON object with token on line 2
     // must redact BOTH secrets without consuming the opening quote of `"token"`.
