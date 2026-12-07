@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { AntigravityTranscriptAdapter } from "../src/adapters/antigravity.ts";
-import { SourceLostError } from "../src/adapters/jsonl-tailer.ts";
+import { JsonlFileTailer, SourceLostError } from "../src/adapters/jsonl-tailer.ts";
 import {
   MAX_OBSERVED_DIFF_PATHS,
   MAX_REPLAY_WINDOW_REVISIONS,
@@ -2310,6 +2310,717 @@ describe("T3 thread adapter hardening", () => {
       reason: "blocked_path",
     });
   });
+
+  test("Astra 1: watch() never emits pre-share 33-chunk history or restarts hydration when an earlier running item pins the cursor", async () => {
+    const totalPages = MAX_TEXT_CONTINUATION_PAGES + 1; // 33 continuation pages
+    const baseText = "OLD-BASE|";
+    const chunks = Array.from({ length: totalPages }, (_, idx) => `[c${idx + 1}]`);
+    const offsets: number[] = [baseText.length];
+    for (const chunk of chunks) {
+      offsets.push(offsets.at(-1)! + chunk.length);
+    }
+
+    const oldTs = "2024-01-01T00:00:00.000Z";
+    const sinceTs = Date.parse("2024-01-01T00:05:00.000Z");
+    const newTs = "2024-01-01T00:10:00.000Z";
+
+    // 1. Unpinned: unchanged completed 33-chunk message older than sinceTs must never be emitted across polls.
+    let unpinnedPolls = 0;
+    const unpinnedContOffsets: number[] = [];
+    const unpinnedAfters: number[] = [];
+    const unpinnedFetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-old-33") {
+        const offset = req.textOffset ?? -1;
+        unpinnedContOffsets.push(offset);
+        const idx = offsets.indexOf(offset);
+        const isLast = idx === totalPages - 1;
+        return {
+          threadId: "synthetic-preshare-unpinned",
+          items: [
+            threadItem(2, {
+              itemId: "msg-old-33",
+              type: "assistant_message",
+              status: "completed",
+              updatedAt: oldTs,
+              text: chunks[idx]!,
+              textTruncated: !isLast,
+              nextTextOffset: isLast ? null : offsets[idx + 1]!,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      unpinnedPolls += 1;
+      const after = req.afterPosition ?? -1;
+      unpinnedAfters.push(after);
+      const all: T3ThreadItem[] = [
+        threadItem(2, {
+          itemId: "msg-old-33",
+          type: "assistant_message",
+          status: "completed",
+          updatedAt: oldTs,
+          text: baseText,
+          textTruncated: true,
+          nextTextOffset: offsets[0]!,
+        }),
+      ];
+      if (unpinnedPolls >= 3) {
+        all.push(
+          threadItem(3, {
+            itemId: "msg-new-live",
+            type: "assistant_message",
+            status: "completed",
+            updatedAt: newTs,
+            text: "Fresh live message",
+          }),
+        );
+      }
+      const delta = all.filter((it) => it.position > after);
+      return {
+        threadId: "synthetic-preshare-unpinned",
+        items: delta,
+        hasMore: false,
+        nextPosition: delta.at(-1)?.position ?? null,
+      };
+    };
+
+    const unpinnedAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-preshare-unpinned",
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: unpinnedFetcher,
+    });
+    const [unpinnedSession] = await unpinnedAdapter.discoverSessions();
+    const unpinnedLive: RawAgentEvent[] = [];
+    const unpinnedErrors: Error[] = [];
+    const stopUnpinned = await unpinnedAdapter.watch(
+      unpinnedSession!,
+      (ev) => unpinnedLive.push(ev),
+      (err) => unpinnedErrors.push(err),
+    );
+    try {
+      await until(() => unpinnedPolls >= 4 && unpinnedLive.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(unpinnedErrors).toEqual([]);
+      // Hydrates chunks 1..32 on poll 1 and chunk 33 on poll 2 (zero restarts), never emits pre-share history.
+      expect(unpinnedContOffsets).toEqual(offsets.slice(0, totalPages));
+      expect(unpinnedAfters.slice(0, 3)).toEqual([-1, 1, 2]);
+      expect(unpinnedLive).toHaveLength(1);
+      expect(unpinnedLive[0]).toMatchObject({ id: "msg-new-live", text: "Fresh live message" });
+    } finally {
+      stopUnpinned();
+    }
+
+    // 2. Pinned by an earlier running item across 4+ polls: pre-share 33-chunk message older than
+    //    sinceTs finishes hydrating on poll 2 without emitting, and NEVER restarts hydration or
+    //    emits a shorter version on polls 3 and 4 while run-pin-1 keeps the cursor pinned.
+    let pinnedPrePolls = 0;
+    const pinnedPreContOffsets: number[] = [];
+    const pinnedPreAfters: number[] = [];
+    const pinnedPreFetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-old-33") {
+        const offset = req.textOffset ?? -1;
+        pinnedPreContOffsets.push(offset);
+        const idx = offsets.indexOf(offset);
+        if (idx < 0 || idx >= totalPages) {
+          throw new Error(`Unexpected textOffset ${offset}`);
+        }
+        const isLast = idx === totalPages - 1;
+        return {
+          threadId: "synthetic-preshare-pinned",
+          items: [
+            threadItem(2, {
+              itemId: "msg-old-33",
+              type: "assistant_message",
+              status: "completed",
+              updatedAt: oldTs,
+              text: chunks[idx]!,
+              textTruncated: !isLast,
+              nextTextOffset: isLast ? null : offsets[idx + 1]!,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      pinnedPrePolls += 1;
+      const after = req.afterPosition ?? -1;
+      pinnedPreAfters.push(after);
+      const all: T3ThreadItem[] = [
+        threadItem(1, {
+          itemId: "run-pin-1",
+          type: "assistant_message",
+          status: "running",
+          updatedAt: oldTs,
+          text: "Still working...",
+        }),
+        threadItem(2, {
+          itemId: "msg-old-33",
+          type: "assistant_message",
+          status: "completed",
+          updatedAt: oldTs,
+          text: baseText,
+          textTruncated: true,
+          nextTextOffset: offsets[0]!,
+        }),
+      ];
+      const delta = all.filter((it) => it.position > after);
+      return {
+        threadId: "synthetic-preshare-pinned",
+        items: delta,
+        hasMore: false,
+        nextPosition: delta.at(-1)?.position ?? null,
+      };
+    };
+
+    const pinnedPreAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-preshare-pinned",
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: pinnedPreFetcher,
+    });
+    const [pinnedPreSession] = await pinnedPreAdapter.discoverSessions();
+    const pinnedPreLive: RawAgentEvent[] = [];
+    const pinnedPreErrors: Error[] = [];
+    const stopPinnedPre = await pinnedPreAdapter.watch(
+      pinnedPreSession!,
+      (ev) => pinnedPreLive.push(ev),
+      (err) => pinnedPreErrors.push(err),
+    );
+    try {
+      await until(() => pinnedPrePolls >= 4);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(pinnedPreErrors).toEqual([]);
+      // Exactly 32 chunks on poll 1 + 1 chunk on poll 2 = 33 total; zero hydration restarts on polls 3 & 4!
+      expect(pinnedPreContOffsets).toEqual(offsets.slice(0, totalPages));
+      expect(pinnedPreAfters.slice(0, 4)).toEqual([-1, 0, 0, 0]);
+      expect(pinnedPreLive).toEqual([]);
+    } finally {
+      stopPinnedPre();
+    }
+
+    // 3. Pinned by an earlier running item across 4+ polls with a LIVE (post-sinceTs) 33-chunk
+    //    completed message: finishes on poll 2 and NEVER restarts hydration or emits a shorter
+    //    32-chunk version on poll 3+ while the earlier running item keeps the cursor pinned.
+    let pinnedLivePolls = 0;
+    const pinnedLiveContOffsets: number[] = [];
+    const pinnedLiveFetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-live-33") {
+        const offset = req.textOffset ?? -1;
+        pinnedLiveContOffsets.push(offset);
+        const idx = offsets.indexOf(offset);
+        if (idx < 0 || idx >= totalPages) {
+          throw new Error(`Unexpected textOffset ${offset}`);
+        }
+        const isLast = idx === totalPages - 1;
+        return {
+          threadId: "synthetic-live-pinned-33",
+          items: [
+            threadItem(2, {
+              itemId: "msg-live-33",
+              type: "assistant_message",
+              status: "completed",
+              updatedAt: newTs,
+              text: chunks[idx]!,
+              textTruncated: !isLast,
+              nextTextOffset: isLast ? null : offsets[idx + 1]!,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+      pinnedLivePolls += 1;
+      const after = req.afterPosition ?? -1;
+      const all: T3ThreadItem[] = [
+        threadItem(1, {
+          itemId: "run-pin-1",
+          type: "assistant_message",
+          status: "running",
+          updatedAt: oldTs,
+          text: "Still working...",
+        }),
+        threadItem(2, {
+          itemId: "msg-live-33",
+          type: "assistant_message",
+          status: "completed",
+          updatedAt: newTs,
+          text: baseText,
+          textTruncated: true,
+          nextTextOffset: offsets[0]!,
+        }),
+      ];
+      const delta = all.filter((it) => it.position > after);
+      return {
+        threadId: "synthetic-live-pinned-33",
+        items: delta,
+        hasMore: false,
+        nextPosition: delta.at(-1)?.position ?? null,
+      };
+    };
+
+    const pinnedLiveAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-live-pinned-33",
+      pollIntervalMs: POLL_MS,
+      sinceTs,
+      fetcher: pinnedLiveFetcher,
+    });
+    const [pinnedLiveSession] = await pinnedLiveAdapter.discoverSessions();
+    const pinnedLiveEvents: RawAgentEvent[] = [];
+    const pinnedLiveErrors: Error[] = [];
+    const stopPinnedLive = await pinnedLiveAdapter.watch(
+      pinnedLiveSession!,
+      (ev) => pinnedLiveEvents.push(ev),
+      (err) => pinnedLiveErrors.push(err),
+    );
+    try {
+      await until(() => pinnedLivePolls >= 4);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(pinnedLiveErrors).toEqual([]);
+      // Exactly 32 chunks on poll 1 + 1 chunk on poll 2 = 33 total; zero restarts on polls 3 and 4!
+      expect(pinnedLiveContOffsets).toEqual(offsets.slice(0, totalPages));
+      expect(pinnedLiveEvents).toHaveLength(2);
+      expect(pinnedLiveEvents[0]).toMatchObject({
+        id: "msg-live-33",
+        text: baseText + chunks.slice(0, MAX_TEXT_CONTINUATION_PAGES).join(""),
+      });
+      expect(pinnedLiveEvents[1]).toMatchObject({
+        id: "msg-live-33",
+        text: baseText + chunks.join(""),
+      });
+    } finally {
+      stopPinnedLive();
+    }
+  });
+
+  test("Astra 2: hydration cache fingerprint includes item.threadId so changing item.threadId invalidates cached prefix", async () => {
+    const totalPages = MAX_TEXT_CONTINUATION_PAGES + 1;
+    const baseText = "BASE|";
+    const alphaChunks = Array.from({ length: totalPages }, (_, idx) => `[A${idx + 1}]`);
+    const alphaOffsets: number[] = [baseText.length];
+    for (const chunk of alphaChunks) {
+      alphaOffsets.push(alphaOffsets.at(-1)! + chunk.length);
+    }
+
+    let pagePolls = 0;
+    const betaRequestedOffsets: number[] = [];
+
+    const fetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-threadid-change") {
+        const offset = req.textOffset ?? -1;
+        if (pagePolls === 1) {
+          const idx = alphaOffsets.indexOf(offset);
+          const isLast = idx === totalPages - 1;
+          return {
+            threadId: "synthetic-fingerprint-threadid",
+            items: [
+              threadItem(1, {
+                itemId: "msg-threadid-change",
+                type: "assistant_message",
+                status: "completed",
+                threadId: "source-alpha",
+                text: alphaChunks[idx]!,
+                textTruncated: !isLast,
+                nextTextOffset: isLast ? null : alphaOffsets[idx + 1]!,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        // On poll 2+, the item's fallback `item.threadId` changed to "source-beta".
+        betaRequestedOffsets.push(offset);
+        return {
+          threadId: "synthetic-fingerprint-threadid",
+          items: [
+            threadItem(1, {
+              itemId: "msg-threadid-change",
+              type: "assistant_message",
+              status: "completed",
+              threadId: "source-beta",
+              text: "[B-FULL]",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: null,
+        };
+      }
+
+      pagePolls += 1;
+      const after = req.afterPosition ?? -1;
+      const item = threadItem(1, {
+        itemId: "msg-threadid-change",
+        type: "assistant_message",
+        status: "completed",
+        threadId: pagePolls === 1 ? "source-alpha" : "source-beta",
+        text: baseText,
+        textTruncated: true,
+        nextTextOffset: baseText.length,
+      });
+      const items = item.position > after ? [item] : [];
+      return {
+        threadId: "synthetic-fingerprint-threadid",
+        items,
+        hasMore: false,
+        nextPosition: items.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-fingerprint-threadid",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+
+    // Poll 1: caches 32 pages of source-alpha prefix.
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({
+      id: "msg-threadid-change",
+      text: baseText + alphaChunks.slice(0, MAX_TEXT_CONTINUATION_PAGES).join(""),
+    });
+
+    // Poll 2: item.threadId changed to "source-beta" -> must invalidate cache, restart at baseOffset=5,
+    // and emit "BASE|[B-FULL]" without splicing any source-alpha prefix!
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pagePolls >= 3 && live.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(betaRequestedOffsets).toEqual([baseText.length]);
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({
+        id: "msg-threadid-change",
+        text: "BASE|[B-FULL]",
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra 3: non-advancing truncated continuation chunk does not mutate accumulated text or duplicate on retry", async () => {
+    let pagePolls = 0;
+    let offset9Calls = 0;
+    const requestedOffsets: number[] = [];
+
+    const fetcher: T3ThreadFetcher = async (req) => {
+      if (req.itemId === "msg-non-advancing") {
+        const offset = req.textOffset ?? -1;
+        requestedOffsets.push(offset);
+        if (offset === 5) {
+          return {
+            threadId: "synthetic-non-advancing",
+            items: [
+              threadItem(1, {
+                itemId: "msg-non-advancing",
+                type: "assistant_message",
+                status: "completed",
+                text: "[p1]",
+                textTruncated: true,
+                nextTextOffset: 9,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        if (offset === 9) {
+          offset9Calls += 1;
+          if (offset9Calls === 1) {
+            // Poll 1: server returns a truncated chunk whose nextTextOffset does NOT advance (9 <= 9).
+            return {
+              threadId: "synthetic-non-advancing",
+              items: [
+                threadItem(1, {
+                  itemId: "msg-non-advancing",
+                  type: "assistant_message",
+                  status: "completed",
+                  text: "[p2]",
+                  textTruncated: true,
+                  nextTextOffset: 9,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+          // Poll 2 retry at offset 9: now completes cleanly.
+          return {
+            threadId: "synthetic-non-advancing",
+            items: [
+              threadItem(1, {
+                itemId: "msg-non-advancing",
+                type: "assistant_message",
+                status: "completed",
+                text: "[p2]",
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        throw new Error(`Unexpected textOffset ${offset}`);
+      }
+
+      pagePolls += 1;
+      const after = req.afterPosition ?? -1;
+      const item = threadItem(1, {
+        itemId: "msg-non-advancing",
+        type: "assistant_message",
+        status: "completed",
+        text: "BASE|",
+        textTruncated: true,
+        nextTextOffset: 5,
+      });
+      const items = item.position > after ? [item] : [];
+      return {
+        threadId: "synthetic-non-advancing",
+        items,
+        hasMore: false,
+        nextPosition: items.at(-1)?.position ?? null,
+      };
+    };
+
+    const adapter = new T3ThreadAdapter({
+      threadId: "synthetic-non-advancing",
+      pollIntervalMs: POLL_MS,
+      fetcher,
+    });
+    const [session] = await adapter.discoverSessions();
+
+    // Poll 1: accepts [p1] (5 -> 9), rejects non-advancing [p2] (9 -> 9) WITHOUT appending [p2].
+    const history = await adapter.readHistory(session!);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({
+      id: "msg-non-advancing",
+      text: "BASE|[p1]",
+    });
+
+    // Poll 2: retries at offset 9 and completes with [p2] appended exactly ONCE (no duplication!).
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      session!,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => pagePolls >= 3 && live.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(requestedOffsets).toEqual([5, 9, 9]);
+      expect(live).toHaveLength(1);
+      expect(live[0]).toMatchObject({
+        id: "msg-non-advancing",
+        text: "BASE|[p1][p2]",
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  test("Astra 4: T3IngestState capacity rejection is atomic and retry after unpinning returns all messages", () => {
+    const ingest = new T3IngestState();
+    const thread = { threadId: "thread:atomic-cap" };
+
+    // Page 1: pin the thread at position 0 with a running item at position 1.
+    const pinned = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(1, {
+            itemId: "pin-1",
+            type: "assistant_message",
+            status: "running",
+            text: "Working...",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(pinned.nextAfterPosition).toBe(0);
+    expect(pinned.updates).toHaveLength(1);
+
+    // Page 2: submit MAX_REPLAY_WINDOW_REVISIONS completed items while pin-1 is still running.
+    // Projected baseline size is MAX_REPLAY_WINDOW_REVISIONS + 1 with 0 prunable entries -> must throw!
+    const batchItems: T3ThreadItem[] = Array.from({ length: MAX_REPLAY_WINDOW_REVISIONS }, (_, idx) => {
+      const pos = idx + 2;
+      return threadItem(pos, {
+        itemId: `batch-${pos}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Batch item ${pos}`,
+      });
+    });
+    expect(() =>
+      ingest.ingestPage(
+        {
+          thread,
+          items: batchItems,
+          hasMore: false,
+          nextPosition: MAX_REPLAY_WINDOW_REVISIONS + 1,
+        },
+        { threadId: thread.threadId },
+      ),
+    ).toThrow(/replay window exceeded maximum tracked revisions/i);
+
+    // Page 3: resolve the pin by completing pin-1.
+    const unpinned = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(1, {
+            itemId: "pin-1",
+            type: "assistant_message",
+            status: "completed",
+            text: "Done working",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: 1,
+      },
+      { threadId: thread.threadId },
+    );
+    // highWaterMark must NOT have been mutated by the rejected batch!
+    expect(unpinned.nextAfterPosition).toBe(1);
+    expect(unpinned.updates).toHaveLength(1);
+
+    // Page 4: retry the exact same batch now that the pin is resolved -> ALL 10,000 messages must be delivered!
+    const retried = ingest.ingestPage(
+      {
+        thread,
+        items: batchItems,
+        hasMore: false,
+        nextPosition: MAX_REPLAY_WINDOW_REVISIONS + 1,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(retried.updates).toHaveLength(MAX_REPLAY_WINDOW_REVISIONS);
+    expect(retried.skipped).toBe(0);
+    expect(retried.nextAfterPosition).toBe(MAX_REPLAY_WINDOW_REVISIONS + 1);
+    expect(retried.updates[0]?.id).toBe("batch-2");
+    expect(retried.updates.at(-1)?.id).toBe(`batch-${MAX_REPLAY_WINDOW_REVISIONS + 1}`);
+  });
+
+  test("Astra 5: T3IngestState crossing MAX_REPLAY_WINDOW_REVISIONS on a settled thread preserves deduplication on repeat pages", () => {
+    const ingest = new T3IngestState();
+    const overCapCount = MAX_REPLAY_WINDOW_REVISIONS + 1;
+    const thread = { threadId: "thread:settled-overcap" };
+
+    // 1. Submitting an identical settled page of 10,001 completed items twice must emit 10,001 on first
+    //    submit and 0 on second submit (pruning only oldest entries and tracking prunedThroughPosition).
+    const settledPage = {
+      thread,
+      items: Array.from({ length: overCapCount }, (_, idx) => {
+        const pos = idx + 1;
+        return threadItem(pos, {
+          itemId: `settled-${pos}`,
+          type: "assistant_message",
+          status: "completed",
+          text: `Settled content ${pos}`,
+        });
+      }),
+      hasMore: false,
+      nextPosition: overCapCount,
+    };
+
+    const first = ingest.ingestPage(settledPage, { threadId: thread.threadId });
+    expect(first.updates).toHaveLength(overCapCount);
+    expect(first.skipped).toBe(0);
+    expect(first.nextAfterPosition).toBe(overCapCount);
+
+    const repeat = ingest.ingestPage(settledPage, { threadId: thread.threadId });
+    expect(repeat.updates).toEqual([]);
+    expect(repeat.skipped).toBe(overCapCount);
+    expect(repeat.nextAfterPosition).toBe(overCapCount);
+
+    // Editing the newest retained item still detects the change.
+    const editedNewest = ingest.ingestPage(
+      {
+        thread,
+        items: [
+          threadItem(overCapCount, {
+            itemId: `settled-${overCapCount}`,
+            type: "assistant_message",
+            status: "completed",
+            text: "Edited newest settled item",
+          }),
+        ],
+        hasMore: false,
+        nextPosition: overCapCount,
+      },
+      { threadId: thread.threadId },
+    );
+    expect(editedNewest.updates).toHaveLength(1);
+    expect(editedNewest.updates[0]).toMatchObject({
+      id: `settled-${overCapCount}`,
+      text: "Edited newest settled item",
+    });
+
+    // 2. Small pages crossing the cap keep the most recent MAX_REPLAY_WINDOW_REVISIONS entries
+    //    and deduplicate both the newly added small page and evicted oldest entries.
+    const smallThread = { threadId: "thread:small-page-cross" };
+    const initialCap = Array.from({ length: MAX_REPLAY_WINDOW_REVISIONS }, (_, idx) => {
+      const pos = idx + 1;
+      return threadItem(pos, {
+        itemId: `small-${pos}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Initial ${pos}`,
+      });
+    });
+    const resInit = ingest.ingestPage(
+      { thread: smallThread, items: initialCap, hasMore: false, nextPosition: MAX_REPLAY_WINDOW_REVISIONS },
+      { threadId: smallThread.threadId },
+    );
+    expect(resInit.updates).toHaveLength(MAX_REPLAY_WINDOW_REVISIONS);
+
+    const nextFive = Array.from({ length: 5 }, (_, idx) => {
+      const pos = MAX_REPLAY_WINDOW_REVISIONS + idx + 1;
+      return threadItem(pos, {
+        itemId: `small-${pos}`,
+        type: "assistant_message",
+        status: "completed",
+        text: `Next ${pos}`,
+      });
+    });
+    const smallPage = {
+      thread: smallThread,
+      items: nextFive,
+      hasMore: false,
+      nextPosition: MAX_REPLAY_WINDOW_REVISIONS + 5,
+    };
+    const resFive = ingest.ingestPage(smallPage, { threadId: smallThread.threadId });
+    expect(resFive.updates).toHaveLength(5);
+    expect(resFive.skipped).toBe(0);
+
+    // Repeating the small page must deduplicate all 5 items (NOT wiped by crossing the cap!).
+    const repeatFive = ingest.ingestPage(smallPage, { threadId: smallThread.threadId });
+    expect(repeatFive.updates).toEqual([]);
+    expect(repeatFive.skipped).toBe(5);
+
+    // Repeating the 5 evicted oldest items must also deduplicate cleanly.
+    const repeatOldest = ingest.ingestPage(
+      { thread: smallThread, items: initialCap.slice(0, 5), hasMore: false, nextPosition: 5 },
+      { threadId: smallThread.threadId },
+    );
+    expect(repeatOldest.updates).toEqual([]);
+    expect(repeatOldest.skipped).toBe(5);
+  });
 });
 
 describe("Antigravity transcript adapter hardening", () => {
@@ -2860,5 +3571,92 @@ describe("Antigravity transcript adapter hardening", () => {
     } finally {
       stop();
     }
+  });
+
+  test("Bug 6h: watch rejects with SourceLostError and preserves handoff if transcript disappears (ENOENT) before initial open, then delivers gap records on retry after restore", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "temp-missing.jsonl");
+    const movedPath = join(fixture, "temp-missing-moved.jsonl");
+    writeFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "History line 1" }) + "\n",
+    );
+
+    let movedOnce = false;
+    const adapter = new AntigravityTranscriptAdapter({
+      pollIntervalMs: POLL_MS,
+      beforeTailerStart: () => {
+        if (!movedOnce) {
+          movedOnce = true;
+          renameSync(filePath, movedPath);
+        }
+      },
+    });
+
+    const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    const history = await adapter.readHistory(desc);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ kind: "message", role: "user", text: "History line 1" });
+    const prefix = history[0]!.id.replace(/-1-user$/, "");
+
+    // Append a gap record after readHistory() before watch() runs.
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "Gap line 2 appended since readHistory" }) + "\n",
+    );
+
+    // First watch() sees ENOENT right between the final identity check and JsonlFileTailer's initial open:
+    // must reject with SourceLostError and NOT consume the history handoff!
+    const failedLive: RawAgentEvent[] = [];
+    const failedErrors: Error[] = [];
+    await expect(
+      adapter.watch(
+        desc,
+        (ev) => failedLive.push(ev),
+        (err) => failedErrors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+    expect(movedOnce).toBe(true);
+    expect(failedLive).toEqual([]);
+    expect(failedErrors).toEqual([]);
+
+    // Restore the original file (same inode) and append a third record.
+    renameSync(movedPath, filePath);
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", content: "Line 3 appended after restore" }) + "\n",
+    );
+
+    // Retrying watch() must reuse the preserved handoff (NOT start at EOF!) and deliver both gap records
+    // with the continued unindexed parser sequence.
+    const live: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+    const stop = await adapter.watch(
+      desc,
+      (ev) => live.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => live.length >= 2);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(errors).toEqual([]);
+      expect(live).toMatchObject([
+        { id: `${prefix}-2-user`, kind: "message", text: "Gap line 2 appended since readHistory" },
+        { id: `${prefix}-3-user`, kind: "message", text: "Line 3 appended after restore" },
+      ]);
+    } finally {
+      stop();
+    }
+
+    // Direct JsonlFileTailer check: strict pinned open on a missing file throws SourceLostError (not silent ENOENT retry).
+    const st = statSync(filePath);
+    expect(
+      () =>
+        new JsonlFileTailer(join(fixture, "nonexistent.jsonl"), {
+          pinnedDev: st.dev,
+          pinnedIno: st.ino,
+          startOffset: 0,
+        }),
+    ).toThrow(SourceLostError);
   });
 });

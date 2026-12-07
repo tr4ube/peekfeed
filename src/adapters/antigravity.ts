@@ -448,6 +448,19 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     const pinnedDev = session.pinnedDev ?? handoff?.dev ?? stat.dev;
     const pinnedIno = session.pinnedIno ?? handoff?.ino ?? stat.ino;
     const parser = handoff?.parser ?? new AntigravitySessionParser();
+    try {
+      if (!sameFile(lstatSync(path), stat)) {
+        throw new SourceLostError("Antigravity transcript changed before live tailing");
+      }
+      this.beforeTailerStart?.();
+    } catch (err) {
+      if (err instanceof SourceLostError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new SourceLostError("Antigravity transcript disappeared before live tailing");
+      }
+      throw err;
+    }
+
     const tailer = new JsonlFileTailer(path, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
@@ -455,15 +468,6 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       pinnedIno,
       startOffset,
     });
-    try {
-      if (!sameFile(lstatSync(path), stat)) {
-        throw new SourceLostError("Antigravity transcript changed before live tailing");
-      }
-      this.beforeTailerStart?.();
-    } catch (err) {
-      tailer.stop();
-      throw err;
-    }
 
     let starting = true;
     let startupError: Error | undefined;
@@ -508,11 +512,12 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     }
     starting = false;
 
-    // start() may detect an open/identity failure in its synchronous first drain.
-    if (startupError || stopped) {
+    // start() may detect an open/identity failure in its synchronous first drain; never
+    // consume the history handoff until the initial pinned open actually succeeded.
+    if (startupError || stopped || !tailer.isOpen) {
       stopped = true;
       stop();
-      throw startupError ?? new SourceLostError("Antigravity transcript stopped during startup");
+      throw startupError ?? new SourceLostError("Antigravity transcript failed to open during startup");
     }
 
     if (candidate) {

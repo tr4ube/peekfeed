@@ -60,6 +60,9 @@ export class JsonlFileTailer {
       this.openPinnedFd();
     } catch (err) {
       if (this.strictPin) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          throw new SourceLostError("Source file disappeared before live tailing");
+        }
         throw err;
       }
       // Allow deferred open when tailing a not-yet-created file without an explicit pin.
@@ -67,6 +70,10 @@ export class JsonlFileTailer {
         // Leave fd undefined so start() reports on first drain.
       }
     }
+  }
+
+  get isOpen(): boolean {
+    return this.fd !== undefined;
   }
 
   get byteOffset(): number {
@@ -143,6 +150,9 @@ export class JsonlFileTailer {
               return;
             }
             if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+              if (this.strictPin) {
+                failLost("Source file disappeared before live tailing");
+              }
               return;
             }
             throw err;
@@ -245,7 +255,11 @@ export class JsonlFileTailer {
         }
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          if (this.strictPin) {
+            failLost("Source file disappeared during live tailing");
+          }
+        } else {
           onError?.(error);
         }
       }
