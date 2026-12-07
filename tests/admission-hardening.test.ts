@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { describe as jscDescribe } from "bun:jsc";
 import {
   AdmissionController,
   DEFAULT_MAX_GUESTS,
@@ -6,8 +7,10 @@ import {
   MAX_GUEST_NAME_LENGTH,
   MAX_NOTE_LENGTH,
   MAX_REASON_LENGTH,
+  type GuestRecord,
 } from "../src/core/admission.ts";
 import { AccessDeniedError, SharedStreamSession } from "../src/core/stream.ts";
+import { PeekfeedSidecarServer } from "../src/server/http.ts";
 
 describe("AdmissionController hardening", () => {
   describe("bounded guest capacity and terminal eviction", () => {
@@ -134,6 +137,170 @@ describe("AdmissionController hardening", () => {
       expect(controller.getGuest(second.guestId)?.state).toBe("revoked");
       expect(controller.getGuest(third.guestId)?.state).toBe("approved");
     });
+
+    test("notifies onGuestEvicted option and onEvict() listeners with detached snapshots", () => {
+      let now = 100;
+      const optionEvicted: GuestRecord[] = [];
+      const subscribedEvicted: GuestRecord[] = [];
+
+      expect(
+        () =>
+          new AdmissionController(() => now, "manual", {
+            onGuestEvicted: "invalid" as unknown as (guest: GuestRecord) => void,
+          }),
+      ).toThrow(TypeError);
+
+      const controller = new AdmissionController(() => now, "manual", {
+        maxGuests: 2,
+        onGuestEvicted: (guest) => {
+          // Guest is already removed from the controller when the callback runs
+          expect(controller.getGuest(guest.guestId)).toBeUndefined();
+          optionEvicted.push(guest);
+          guest.guestName = "MutatedByFirstListener";
+        },
+      });
+
+      expect(() =>
+        controller.onEvict("invalid" as unknown as (guest: GuestRecord) => void),
+      ).toThrow(TypeError);
+
+      const unsubscribe = controller.onEvict((guest) => {
+        subscribedEvicted.push(guest);
+      });
+
+      const g1 = controller.knock({ guestName: "First" });
+      now = 200;
+      const g2 = controller.knock({ guestName: "Second" });
+      now = 300;
+      controller.deny(g1.guestId, "denied_first");
+      now = 400;
+      controller.deny(g2.guestId, "denied_second");
+
+      // Evicts g1
+      now = 500;
+      controller.knock({ guestName: "Third" });
+      expect(optionEvicted).toHaveLength(1);
+      expect(optionEvicted[0]?.guestId).toBe(g1.guestId);
+      expect(subscribedEvicted).toHaveLength(1);
+      expect(subscribedEvicted[0]?.guestId).toBe(g1.guestId);
+      // Mutation in first listener did not leak into second listener's snapshot
+      expect(subscribedEvicted[0]?.guestName).toBe("First");
+
+      // Unsubscribe second listener, then trigger another eviction
+      unsubscribe();
+      now = 600;
+      controller.knock({ guestName: "Fourth" });
+      expect(optionEvicted).toHaveLength(2);
+      expect(optionEvicted[1]?.guestId).toBe(g2.guestId);
+      expect(subscribedEvicted).toHaveLength(1);
+    });
+
+    test("HTTP knock/deny turnover bounds guest token maps while preserving approved guest tokens", async () => {
+      const maxGuests = 5;
+      let now = 1_000;
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex", sessionId: "sess-http-token-eviction" },
+        admissionMode: "manual",
+        maxGuests,
+        clock: () => now++,
+      });
+      const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+      const { localUrl } = await sidecar.start();
+
+      try {
+        const knock = async (guestName: string) => {
+          const res = await fetch(`${localUrl}/api/knock`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ guestName }),
+          });
+          expect(res.status).toBe(201);
+          return (await res.json()) as { guestId: string; guestToken: string; state: string };
+        };
+
+        const hostAction = async (guestId: string, action: "approve" | "deny", reason?: string) => {
+          const res = await fetch(`${localUrl}/api/host/guests/${encodeURIComponent(guestId)}/${action}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${sidecar.hostToken}`,
+            },
+            body: JSON.stringify(reason ? { reason } : {}),
+          });
+          expect(res.status).toBe(200);
+        };
+
+        // 1. Create and approve a long-lived guest
+        const approved = await knock("ApprovedPartner");
+        await hostAction(approved.guestId, "approve");
+
+        // 2. Drive repeated knock -> deny turnover well past maxGuests
+        const deniedGuests: Array<{ guestId: string; guestToken: string }> = [];
+        const turnoverCount = maxGuests * 5;
+        for (let i = 0; i < turnoverCount; i++) {
+          const guest = await knock(`Denied-${i}`);
+          await hostAction(guest.guestId, "deny", `nope-${i}`);
+          deniedGuests.push(guest);
+        }
+
+        // 3. Verify internal token tables stay strictly bounded by maxGuests
+        const maps = sidecar as unknown as {
+          tokenToGuestId: Map<string, string>;
+          guestIdToToken: Map<string, string>;
+        };
+        expect(maps.tokenToGuestId.size).toBeLessThanOrEqual(maxGuests);
+        expect(maps.guestIdToToken.size).toBeLessThanOrEqual(maxGuests);
+        expect(maps.tokenToGuestId.size).toBe(maps.guestIdToToken.size);
+        expect(session.listAllGuests()).toHaveLength(maxGuests);
+
+        // 4. Evicted guests' tokens are purged and rejected with 403 Invalid guest token
+        const evictedCount = turnoverCount - (maxGuests - 1);
+        for (let i = 0; i < evictedCount; i++) {
+          const evicted = deniedGuests[i]!;
+          expect(maps.tokenToGuestId.has(evicted.guestToken)).toBe(false);
+          expect(maps.guestIdToToken.has(evicted.guestId)).toBe(false);
+        }
+        const oldestEvicted = deniedGuests[0]!;
+        const evictedKnockStatus = await fetch(
+          `${localUrl}/api/knock/${encodeURIComponent(oldestEvicted.guestId)}/status`,
+          { headers: { Authorization: `Bearer ${oldestEvicted.guestToken}` } },
+        );
+        expect(evictedKnockStatus.status).toBe(403);
+        const evictedKnockBody = (await evictedKnockStatus.json()) as { error: string };
+        expect(evictedKnockBody.error).toBe("Invalid guest token");
+
+        const evictedStreamStatus = await fetch(`${localUrl}/api/stream/status`, {
+          headers: { Authorization: `Bearer ${oldestEvicted.guestToken}` },
+        });
+        expect(evictedStreamStatus.status).toBe(403);
+
+        // 5. Most recently denied (non-evicted) guest still reports denied status
+        const latestDenied = deniedGuests[deniedGuests.length - 1]!;
+        const latestDeniedRes = await fetch(
+          `${localUrl}/api/knock/${encodeURIComponent(latestDenied.guestId)}/status`,
+          { headers: { Authorization: `Bearer ${latestDenied.guestToken}` } },
+        );
+        expect(latestDeniedRes.status).toBe(200);
+        const latestDeniedBody = (await latestDeniedRes.json()) as { state: string };
+        expect(latestDeniedBody.state).toBe("denied");
+
+        // 6. Approved guest's token remains intact and authorized throughout turnover
+        const approvedStreamRes = await fetch(`${localUrl}/api/stream/status`, {
+          headers: { Authorization: `Bearer ${approved.guestToken}` },
+        });
+        expect(approvedStreamRes.status).toBe(200);
+
+        const approvedKnockRes = await fetch(
+          `${localUrl}/api/knock/${encodeURIComponent(approved.guestId)}/status`,
+          { headers: { Authorization: `Bearer ${approved.guestToken}` } },
+        );
+        expect(approvedKnockRes.status).toBe(200);
+        const approvedKnockBody = (await approvedKnockRes.json()) as { state: string };
+        expect(approvedKnockBody.state).toBe("approved");
+      } finally {
+        await sidecar.close();
+      }
+    });
   });
 
   describe("input bounds and runtime type safety", () => {
@@ -230,6 +397,48 @@ describe("AdmissionController hardening", () => {
       const gAnsi = controller.knock({ guestName: ansiName });
       expect(gAnsi.guestName).toBe(ansiName);
     });
+
+    test("materializes truncated and trimmed oversized strings independently with exact UTF-16 code units", () => {
+      const controller = new AdmissionController(() => 4_500);
+      const hugeTail = "z".repeat(512 * 1024);
+
+      // 1. Exact UTF-16 preservation when a supplementary pair fits cleanly at maxLength
+      const exactPairPrefix = `${"a".repeat(MAX_GUEST_NAME_LENGTH - 2)}\u{1F680}`;
+      const gExactPair = controller.knock({
+        guestName: `${exactPairPrefix}${hugeTail}`,
+        agentName: `${"b".repeat(MAX_AGENT_NAME_LENGTH - 1)}\u{1F680}${hugeTail}`,
+        note: `prefix-\uD800-mid-\uDC00-${"n".repeat(MAX_NOTE_LENGTH)}${hugeTail}`,
+      });
+
+      expect(gExactPair.guestName).toBe(exactPairPrefix);
+      expect(gExactPair.guestName).toHaveLength(MAX_GUEST_NAME_LENGTH);
+      expect(gExactPair.agentName).toBe("b".repeat(MAX_AGENT_NAME_LENGTH - 1));
+      expect(gExactPair.note).toHaveLength(MAX_NOTE_LENGTH);
+      // Lone surrogates in the preserved prefix roundtrip verbatim as exact UTF-16 code units
+      expect(gExactPair.note?.charCodeAt(7)).toBe(0xd800);
+      expect(gExactPair.note?.charCodeAt(13)).toBe(0xdc00);
+
+      // 2. Oversized whitespace-padded short string is also detached from the large parent
+      const gPadded = controller.knock({
+        guestName: `${" ".repeat(512 * 1024)}Alice${" ".repeat(1024)}`,
+      });
+      expect(gPadded.guestName).toBe("Alice");
+
+      // 3. Oversized deny reason is materialized independently
+      const denied = controller.deny(gExactPair.guestId, `${"r".repeat(MAX_REASON_LENGTH)}${hugeTail}`);
+      expect(denied.reason).toBe("r".repeat(MAX_REASON_LENGTH));
+
+      // 4. Verify JSC/engine materializes flat strings rather than unresolved slice/rope views
+      for (const value of [
+        gExactPair.guestName,
+        gExactPair.agentName!,
+        gExactPair.note!,
+        gPadded.guestName,
+        denied.reason!,
+      ]) {
+        expect(jscDescribe(value)).not.toContain("(rope)");
+      }
+    });
   });
 
   describe("terminal-state machine enforcement", () => {
@@ -318,6 +527,42 @@ describe("AdmissionController hardening", () => {
         decidedAt: 8_100,
         reason: "revoked_reason",
       });
+    });
+
+    test("revoke() treats denied as terminal and preserves state, reason, decidedAt, and eviction order", () => {
+      let now = 8_000;
+      const controller = new AdmissionController(() => now, "manual", { maxGuests: 2 });
+
+      const deniedFirst = controller.knock({ guestName: "DeniedFirst" });
+      now = 8_050;
+      const deniedSecond = controller.knock({ guestName: "DeniedSecond" });
+
+      now = 8_100;
+      const originalDeny = controller.deny(deniedFirst.guestId, "not_invited");
+      now = 8_200;
+      controller.deny(deniedSecond.guestId, "later_denial");
+
+      // Attempting to revoke an already-denied guest must not overwrite its terminal decision
+      now = 8_900;
+      const revokeResult = controller.revoke(deniedFirst.guestId, "overwrite_attempt");
+      expect(revokeResult).toEqual(originalDeny);
+      expect(controller.getGuest(deniedFirst.guestId)).toMatchObject({
+        state: "denied",
+        decidedAt: 8_100,
+        reason: "not_invited",
+      });
+      expect(controller.canReceiveEvents(deniedFirst.guestId)).toBe(false);
+
+      // Eviction order must still use deniedFirst's original decidedAt (8_100 < 8_200)
+      now = 9_000;
+      const newcomer = controller.knock({ guestName: "Newcomer" });
+      expect(controller.getGuest(deniedFirst.guestId)).toBeUndefined();
+      expect(controller.getGuest(deniedSecond.guestId)).toMatchObject({
+        state: "denied",
+        decidedAt: 8_200,
+        reason: "later_denial",
+      });
+      expect(controller.getGuest(newcomer.guestId)?.state).toBe("pending");
     });
 
     test("SharedStreamSession cannot resurrect a revoked guest via approveGuest", () => {

@@ -8,9 +8,11 @@ export const MAX_NOTE_LENGTH = 500;
 export const MAX_REASON_LENGTH = 300;
 
 export type GuestAdmissionState = "pending" | "approved" | "denied" | "revoked";
+export type GuestEvictedListener = (guest: GuestRecord) => void;
 
 export interface AdmissionControllerOptions {
   maxGuests?: number;
+  onGuestEvicted?: GuestEvictedListener;
 }
 
 export interface KnockInput {
@@ -47,6 +49,13 @@ function validateMaxGuests(maxGuests: unknown): number {
   return maxGuests;
 }
 
+function detachString(value: string): string {
+  if (value.length === 0) {
+    return "";
+  }
+  return Buffer.from(value, "utf16le").toString("utf16le");
+}
+
 function truncateString(value: string, maxLength: number): string {
   if (value.length <= maxLength) {
     return value;
@@ -56,7 +65,7 @@ function truncateString(value: string, maxLength: number): string {
   if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
     end -= 1;
   }
-  return value.slice(0, end);
+  return detachString(value.slice(0, end));
 }
 
 function normalizeBoundedString(value: unknown, maxLength: number): string | undefined {
@@ -67,11 +76,20 @@ function normalizeBoundedString(value: unknown, maxLength: number): string | und
   if (trimmed.length === 0) {
     return undefined;
   }
-  return truncateString(trimmed, maxLength).trimEnd();
+  const truncated = truncateString(trimmed, maxLength);
+  const bounded = truncated.trimEnd();
+  if (bounded.length === 0) {
+    return undefined;
+  }
+  if (value.length > maxLength && trimmed.length <= maxLength) {
+    return detachString(bounded);
+  }
+  return bounded;
 }
 
 export class AdmissionController {
   private readonly guests = new Map<string, GuestRecord>();
+  private readonly evictionListeners = new Set<GuestEvictedListener>();
   private readonly clock: () => number;
   private readonly maxGuests: number;
   private mode: AdmissionMode;
@@ -85,7 +103,25 @@ export class AdmissionController {
     this.mode = validateAdmissionMode(initialMode);
     const rawMaxGuests =
       options !== null && typeof options === "object" ? options.maxGuests : undefined;
+    const rawOnGuestEvicted =
+      options !== null && typeof options === "object" ? options.onGuestEvicted : undefined;
     this.maxGuests = validateMaxGuests(rawMaxGuests);
+    if (rawOnGuestEvicted !== undefined) {
+      if (typeof rawOnGuestEvicted !== "function") {
+        throw new TypeError("onGuestEvicted must be a function");
+      }
+      this.evictionListeners.add(rawOnGuestEvicted);
+    }
+  }
+
+  onEvict(listener: GuestEvictedListener): () => void {
+    if (typeof listener !== "function") {
+      throw new TypeError("onEvict listener must be a function");
+    }
+    this.evictionListeners.add(listener);
+    return () => {
+      this.evictionListeners.delete(listener);
+    };
   }
 
   getMode(): AdmissionMode {
@@ -166,7 +202,7 @@ export class AdmissionController {
 
   revoke(guestId: string, reason?: string): GuestRecord {
     const record = this.requireGuest(guestId);
-    if (record.state === "revoked") {
+    if (record.state === "revoked" || record.state === "denied") {
       return { ...record };
     }
     record.state = "revoked";
@@ -234,7 +270,13 @@ export class AdmissionController {
     if (oldestId === undefined) {
       return false;
     }
+    const evicted = this.guests.get(oldestId)!;
     this.guests.delete(oldestId);
+    if (this.evictionListeners.size > 0) {
+      for (const listener of Array.from(this.evictionListeners)) {
+        listener({ ...evicted });
+      }
+    }
     return true;
   }
 

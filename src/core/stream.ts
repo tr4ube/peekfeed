@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   AdmissionController,
+  type GuestEvictedListener,
   type GuestRecord,
   type KnockInput,
 } from "./admission.ts";
@@ -59,6 +60,7 @@ export interface CreateStreamOptions {
   redactHighEntropy?: boolean;
   workspaceRoot?: string;
   maxBufferedEvents?: number;
+  maxGuests?: number;
   clock?: () => number;
 }
 
@@ -224,7 +226,12 @@ export class SharedStreamSession {
       redactHighEntropy: options.redactHighEntropy,
       workspaceRoot: options.workspaceRoot,
     });
-    this.admission = new AdmissionController(this.clock, admissionMode);
+    this.admission = new AdmissionController(this.clock, admissionMode, {
+      maxGuests: options.maxGuests,
+      onGuestEvicted: (guest) => {
+        this.guestListeners.delete(guest.guestId);
+      },
+    });
     this.maxBufferedEvents = options.maxBufferedEvents ?? 2000;
   }
 
@@ -451,6 +458,10 @@ export class SharedStreamSession {
   listAllGuests(): GuestRecord[] {
     this.syncLifecycle();
     return this.admission.listAll();
+  }
+
+  subscribeGuestEvicted(listener: GuestEvictedListener): () => void {
+    return this.admission.onEvict(listener);
   }
 
   subscribeGuest(guestId: string, listener: GuestEventListener): () => void {
