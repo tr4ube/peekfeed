@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import type {
@@ -1265,9 +1266,6 @@ export function createDiagnosticLogBuffer() {
       if (BLANK_LINE_RE.test(line)) {
         return "";
       }
-      if (COMMENT_ONLY_LINE_RE.test(line)) {
-        return sanitizeDiagnosticLine(line);
-      }
       const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
       const lineIndent = measureIndent(leadingWs);
       const trimmed = line.slice(leadingWs.length);
@@ -1282,6 +1280,8 @@ export function createDiagnosticLogBuffer() {
           inPrivateKeyBlock = true;
         }
         return null;
+      } else if (COMMENT_ONLY_LINE_RE.test(line)) {
+        return sanitizeDiagnosticLine(line);
       } else if (
         lineIndent === pendingSecretSeqIndent &&
         (trimmed === "-" || /^-[ \t]/.test(trimmed))
@@ -1457,12 +1457,19 @@ export function createDiagnosticLogBuffer() {
       if (BLANK_LINE_RE.test(line)) {
         return "";
       }
-      if (COMMENT_ONLY_LINE_RE.test(line)) {
-        return sanitizeDiagnosticLine(line);
-      }
       const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
       const lineIndent = measureIndent(leadingWs);
       const trimmed = line.slice(leadingWs.length);
+      if (
+        !pendingSecretKeyIsFlow &&
+        lineIndent > pendingSecretKeyIndent &&
+        COMMENT_ONLY_LINE_RE.test(line)
+      ) {
+        return null;
+      }
+      if (COMMENT_ONLY_LINE_RE.test(line)) {
+        return sanitizeDiagnosticLine(line);
+      }
       if (pendingSecretKeyIsFlow) {
         pendingSecretKeyIndent = null;
         pendingSecretKeyIsFlow = false;
@@ -1730,8 +1737,10 @@ function extractValidatedTunnelUrl(token: string, urlPattern: RegExp): string | 
     return undefined;
   }
 
-  const strippedPath = parsed.pathname.replace(/\/+$/, "");
-  const pathPart = strippedPath || (parsed.search ? "/" : "");
+  // Preserve the published pathname (including signed trailing slashes like `/room/` and `//`),
+  // only omitting the implicit single `/` on a bare root origin with no query string.
+  const isBareRoot = !parsed.search && parsed.pathname === "/";
+  const pathPart = isBareRoot ? "" : parsed.pathname;
   return `${parsed.origin}${pathPart}${parsed.search}`;
 }
 
@@ -1826,18 +1835,39 @@ const POSIX_SUPERVISOR_SCRIPT = [
  *   until either all descendants exit or the parent writes `"TERMINATE\n"` to stdin, triggering
  *   `TerminateJobObject` and waiting for `ActiveProcesses == 0` before exiting.
  */
+const WINDOWS_SUPERVISOR_UNCONFIRMED_ACTIVE_EXIT_CODE = 1;
 const WINDOWS_SUPERVISOR_UNCONFIRMED_EXIT_CODE = 3;
+const WINDOWS_SUPERVISOR_CTRL_PREFIX = "__PEEKFEED_WIN_SUPERVISOR__:";
+
+type WindowsSupervisorOutcome =
+  | "confirmed_empty"
+  | "setup_failed"
+  | "unconfirmed_orphan"
+  | "unconfirmed_active";
+
+interface WindowsSupervisorState {
+  outcome: WindowsSupervisorOutcome | null;
+  childExitCode: number | null;
+}
 
 export const WINDOWS_JOB_SUPERVISOR_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 $cmdB64 = $env:PEEKFEED_TUNNEL_CMD_B64
 [Environment]::SetEnvironmentVariable('PEEKFEED_TUNNEL_CMD_B64', $null)
+$ctrlToken = $env:PEEKFEED_SUPERVISOR_TOKEN
+[Environment]::SetEnvironmentVariable('PEEKFEED_SUPERVISOR_TOKEN', $null)
 if (-not $cmdB64) { exit 2 }
 $cmdText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($cmdB64))
 $killWaitMs = 1000
 if ($env:PEEKFEED_KILL_WAIT_MS) {
   [int]::TryParse($env:PEEKFEED_KILL_WAIT_MS, [ref]$killWaitMs) | Out-Null
   [Environment]::SetEnvironmentVariable('PEEKFEED_KILL_WAIT_MS', $null)
+}
+function Write-SupervisorStatus([string]$status) {
+  if ($ctrlToken) {
+    [Console]::Error.WriteLine('')
+    [Console]::Error.WriteLine(('__PEEKFEED_WIN_SUPERVISOR__:' + $ctrlToken + ':' + $status))
+  }
 }
 
 Add-Type -TypeDefinition @"
@@ -2000,9 +2030,11 @@ if (-not [PeekfeedWinJob]::AssignProcessToJobObject($hJob, $pi.hProcess)) {
   [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
   [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
   if (-not $terminated) {
+    Write-SupervisorStatus 'UNCONFIRMED_ORPHAN'
     [Console]::Error.WriteLine('Failed to confirm termination of suspended child process after AssignProcessToJobObject failure')
     exit 3
   }
+  Write-SupervisorStatus 'SETUP_FAILED'
   exit 2
 }
 if ([PeekfeedWinJob]::ResumeThread($pi.hThread) -eq [uint32]::MaxValue) {
@@ -2012,9 +2044,11 @@ if ([PeekfeedWinJob]::ResumeThread($pi.hThread) -eq [uint32]::MaxValue) {
   [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
   [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
   if (-not $terminated) {
+    Write-SupervisorStatus 'UNCONFIRMED_ORPHAN'
     [Console]::Error.WriteLine('Failed to confirm termination of child process after ResumeThread failure')
     exit 3
   }
+  Write-SupervisorStatus 'SETUP_FAILED'
   exit 2
 }
 [PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
@@ -2036,11 +2070,13 @@ while ($true) {
       if ([PeekfeedWinJob]::GetActiveProcesses($hJob) -eq 0) {
         [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
         [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+        Write-SupervisorStatus 'TERMINATED_EMPTY'
         exit 0
       }
       if ($null -eq $line) {
         [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
         [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+        Write-SupervisorStatus 'UNCONFIRMED_ACTIVE'
         exit 1
       }
     }
@@ -2062,7 +2098,8 @@ while ($true) {
   if ($childExited -and [PeekfeedWinJob]::GetActiveProcesses($hJob) -eq 0) {
     [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
     [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
-    exit $childCode
+    Write-SupervisorStatus ('CHILD_EXITED:' + $childCode)
+    exit 0
   }
 }
 `;
@@ -2070,16 +2107,28 @@ while ($true) {
 function createWindowsJobSupervisorHandle(
   child: ChildProcess,
   killWaitMs: number,
+  state: WindowsSupervisorState,
 ): WindowsProcessTreeHandle {
   const isUnconfirmedOrphanExit = () =>
-    child.exitCode === WINDOWS_SUPERVISOR_UNCONFIRMED_EXIT_CODE;
+    state.outcome === "unconfirmed_orphan" ||
+    (state.outcome !== "confirmed_empty" &&
+      state.outcome !== "setup_failed" &&
+      child.exitCode === WINDOWS_SUPERVISOR_UNCONFIRMED_EXIT_CODE);
+  const isUnconfirmedActiveExit = () =>
+    state.outcome === "unconfirmed_active" ||
+    (state.outcome === null && child.exitCode === WINDOWS_SUPERVISOR_UNCONFIRMED_ACTIVE_EXIT_CODE);
   const isGone = () => child.exitCode !== null || !!child.signalCode;
   return {
-    isTreeEmpty: () => isGone() && !isUnconfirmedOrphanExit(),
+    isTreeEmpty: () => isGone() && !isUnconfirmedOrphanExit() && !isUnconfirmedActiveExit(),
     terminateTree: async () => {
       if (isUnconfirmedOrphanExit()) {
         throw new Error(
           "Windows tunnel supervisor failed to confirm termination of unassigned child process",
+        );
+      }
+      if (isUnconfirmedActiveExit()) {
+        throw new Error(
+          "Windows tunnel supervisor exited with active tunnel processes still running",
         );
       }
       if (isGone()) {
@@ -2096,6 +2145,11 @@ function createWindowsJobSupervisorHandle(
       if (isUnconfirmedOrphanExit()) {
         throw new Error(
           "Windows tunnel supervisor failed to confirm termination of unassigned child process",
+        );
+      }
+      if (isUnconfirmedActiveExit()) {
+        throw new Error(
+          "Windows tunnel supervisor exited with active tunnel processes still running",
         );
       }
       if (!isGone()) {
@@ -2538,6 +2592,14 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       this.options.useWindowsJobSupervisor ??
       (effectiveIsWindows && !this.options.spawnImpl && !this.options.createWindowsTreeHandle);
 
+    const windowsSupervisorToken = useWindowsJobSupervisor
+      ? randomBytes(16).toString("hex")
+      : "";
+    const windowsSupervisorState: WindowsSupervisorState = {
+      outcome: null,
+      childExitCode: null,
+    };
+
     const child = usePosixSupervisor
       ? spawnFn("/bin/sh", ["-c", POSIX_SUPERVISOR_SCRIPT, "_", command], {
           detached: true,
@@ -2556,6 +2618,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
                 ...process.env,
                 PEEKFEED_TUNNEL_CMD_B64: Buffer.from(command, "utf8").toString("base64"),
                 PEEKFEED_KILL_WAIT_MS: String(this.options.killWaitMs ?? KILL_WAIT_MS),
+                PEEKFEED_SUPERVISOR_TOKEN: windowsSupervisorToken,
               },
             },
           )
@@ -2570,7 +2633,11 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
     const windowsTree: WindowsProcessTreeHandle | undefined = this.options.createWindowsTreeHandle
       ? this.options.createWindowsTreeHandle(child)
       : useWindowsJobSupervisor
-        ? createWindowsJobSupervisorHandle(child, this.options.killWaitMs ?? KILL_WAIT_MS)
+        ? createWindowsJobSupervisorHandle(
+            child,
+            this.options.killWaitMs ?? KILL_WAIT_MS,
+            windowsSupervisorState,
+          )
         : undefined;
     if (useWindowsJobSupervisor) {
       child.stdin?.on("error", () => {
@@ -2732,6 +2799,10 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       let stderrEnded = !child.stderr;
       let earlyExitTimer: ReturnType<typeof setTimeout> | undefined;
       let pendingInnerExitCode: number | null | undefined;
+      let pendingWinExitCode: number | null | undefined;
+      let forwardWinStderrText: ((text: string) => void) | undefined;
+      let forwardWinStderrEnd: (() => void) | undefined;
+      let onWindowsControlUpdate: (() => void) | undefined;
 
       const createStreamScanner = () => {
         const decoder = new StringDecoder("utf8");
@@ -2756,9 +2827,12 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           if (text) {
             diagnosticLogs.append(text);
           }
+          if (pendingResolvedUrl !== undefined) {
+            return;
+          }
 
           for (let i = 0; i < text.length; i += 1) {
-            if (settled || startupDetached) return;
+            if (settled || startupDetached || pendingResolvedUrl !== undefined) return;
             const ch = text[i]!;
 
             if (isHardDelimiterChar(ch)) {
@@ -2794,7 +2868,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             }
           }
 
-          if (flushRemaining && !settled && !startupDetached) {
+          if (flushRemaining && !settled && !startupDetached && pendingResolvedUrl === undefined) {
             // Never flush unfinished (non-newline-terminated) diagnostic lines on stream EOF.
             if (discardUntilDelimiter) {
               discardUntilDelimiter = false;
@@ -2814,6 +2888,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
             const remaining = decoder.end();
             consumeText(remaining, true);
           },
+          consumeText,
           getSanitizedLogs: () => diagnosticLogs.getSanitized(),
         };
       };
@@ -2842,6 +2917,20 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
         }
       };
 
+      const maybeFinishPendingWinExit = () => {
+        if (settled || startupDetached || pendingWinExitCode === undefined) return;
+        if (
+          windowsSupervisorState.childExitCode !== null ||
+          windowsSupervisorState.outcome === "unconfirmed_orphan" ||
+          windowsSupervisorState.outcome === "unconfirmed_active" ||
+          stderrEnded
+        ) {
+          const fallbackCode = pendingWinExitCode;
+          pendingWinExitCode = undefined;
+          reportEarlyExit(windowsSupervisorState.childExitCode ?? fallbackCode);
+        }
+      };
+
       const onStdoutEnd = () => {
         stdoutEnded = true;
         stdoutScanner.onEnd();
@@ -2850,7 +2939,12 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
       const onStderrEnd = () => {
         stderrEnded = true;
-        stderrScanner.onEnd();
+        if (useWindowsJobSupervisor) {
+          stderrScanner.consumeText("", true);
+          maybeFinishPendingWinExit();
+        } else {
+          stderrScanner.onEnd();
+        }
         maybeFinishPendingInnerExit();
       };
 
@@ -2867,6 +2961,26 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       };
 
       const onChildExit = (code: number | null) => {
+        if (useWindowsJobSupervisor) {
+          if (
+            windowsSupervisorState.childExitCode !== null ||
+            windowsSupervisorState.outcome === "unconfirmed_orphan" ||
+            windowsSupervisorState.outcome === "unconfirmed_active" ||
+            stderrEnded
+          ) {
+            reportEarlyExit(windowsSupervisorState.childExitCode ?? code);
+            return;
+          }
+          pendingWinExitCode = code;
+          earlyExitTimer = setTimeout(() => {
+            if (!settled && !startupDetached && pendingWinExitCode !== undefined) {
+              const fallbackCode = pendingWinExitCode;
+              pendingWinExitCode = undefined;
+              reportEarlyExit(windowsSupervisorState.childExitCode ?? fallbackCode);
+            }
+          }, EARLY_EXIT_DRAIN_MS);
+          return;
+        }
         reportEarlyExit(code);
       };
 
@@ -2879,11 +2993,16 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           earlyExitTimer = undefined;
         }
         onInnerEarlyExit = undefined;
+        onWindowsControlUpdate = undefined;
+        forwardWinStderrText = undefined;
+        forwardWinStderrEnd = undefined;
         params.signal?.removeEventListener("abort", onAbort);
         child.stdout?.off("data", stdoutScanner.onData);
         child.stdout?.off("end", onStdoutEnd);
-        child.stderr?.off("data", stderrScanner.onData);
-        child.stderr?.off("end", onStderrEnd);
+        if (!useWindowsJobSupervisor) {
+          child.stderr?.off("data", stderrScanner.onData);
+          child.stderr?.off("end", onStderrEnd);
+        }
         child.off("exit", onChildExit);
         child.on("error", ignoreLateChildError);
         child.off("error", onChildError);
@@ -2892,6 +3011,7 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
       const completeSuccess = (url: string) => {
         if (settled) return;
         settled = true;
+        detachStartupListeners();
         child.off("error", ignoreLateChildError);
         // Keep stdio draining so long-lived tunnel processes cannot block on full pipe buffers.
         child.stdout?.resume();
@@ -2905,25 +3025,29 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
-        detachStartupListeners();
         if (err) {
           settled = true;
+          detachStartupListeners();
           // Finish teardown BEFORE rejecting so callers never observe failure while the tunnel lives.
           void closeTransport().then(
             () => rejectUrl(err),
             (teardownErr) => rejectUrl(buildTeardownFailureError(err, teardownErr)),
           );
         } else if (registrationPending) {
-          pendingResolvedUrl = url!;
+          if (pendingResolvedUrl === undefined) {
+            pendingResolvedUrl = url!;
+          }
         } else {
           completeSuccess(url!);
         }
       };
 
       const timer = setTimeout(() => {
+        const waitingFor =
+          pendingResolvedUrl !== undefined ? "tunnel handle registration" : "tunnel URL";
         finish(
           new Error(
-            `Timed out after ${timeoutMs}ms waiting for tunnel URL. Output:\n${getDiagnosticOutput()}`,
+            `Timed out after ${timeoutMs}ms waiting for ${waitingFor}. Output:\n${getDiagnosticOutput()}`,
           ),
         );
       }, timeoutMs);
@@ -2948,7 +3072,24 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           Promise.resolve(regResult).then(
             () => {
               registrationPending = false;
-              if (!settled && pendingResolvedUrl !== undefined) {
+              if (settled) return;
+              if (params.signal?.aborted) {
+                onAbort();
+                return;
+              }
+              if (child.exitCode !== null || child.signalCode !== null) {
+                reportEarlyExit(
+                  useWindowsJobSupervisor
+                    ? (windowsSupervisorState.childExitCode ?? child.exitCode)
+                    : child.exitCode,
+                );
+                return;
+              }
+              if (usePosixSupervisor && (innerExited || pendingInnerExitCode !== undefined)) {
+                reportEarlyExit(pendingInnerExitCode ?? innerExitCode);
+                return;
+              }
+              if (pendingResolvedUrl !== undefined) {
                 completeSuccess(pendingResolvedUrl);
               }
             },
@@ -2993,8 +3134,85 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
 
       child.stdout?.on("data", stdoutScanner.onData);
       child.stdout?.once("end", onStdoutEnd);
-      child.stderr?.on("data", stderrScanner.onData);
-      child.stderr?.once("end", onStderrEnd);
+      if (useWindowsJobSupervisor && child.stderr) {
+        const ctrlPrefix = `${WINDOWS_SUPERVISOR_CTRL_PREFIX}${windowsSupervisorToken}:`;
+        const winStderrDecoder = new StringDecoder("utf8");
+        let pendingCtrlBuf = "";
+
+        const tryConsumeWinControlLine = (rawLine: string): boolean => {
+          const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+          if (!line.startsWith(ctrlPrefix)) {
+            return false;
+          }
+          const payload = line.slice(ctrlPrefix.length);
+          if (payload.startsWith("CHILD_EXITED:")) {
+            const parsed = Number.parseInt(payload.slice("CHILD_EXITED:".length).trim(), 10);
+            windowsSupervisorState.outcome = "confirmed_empty";
+            if (Number.isFinite(parsed)) {
+              windowsSupervisorState.childExitCode = parsed;
+            }
+          } else if (payload === "TERMINATED_EMPTY") {
+            windowsSupervisorState.outcome = "confirmed_empty";
+          } else if (payload === "SETUP_FAILED") {
+            windowsSupervisorState.outcome = "setup_failed";
+          } else if (payload === "UNCONFIRMED_ORPHAN") {
+            windowsSupervisorState.outcome = "unconfirmed_orphan";
+          } else if (payload === "UNCONFIRMED_ACTIVE") {
+            windowsSupervisorState.outcome = "unconfirmed_active";
+          }
+          onWindowsControlUpdate?.();
+          return true;
+        };
+
+        const processWinStderrText = (text: string, flush: boolean) => {
+          let combined = pendingCtrlBuf + text;
+          pendingCtrlBuf = "";
+          let start = 0;
+          while (true) {
+            const nl = combined.indexOf("\n", start);
+            if (nl === -1) break;
+            const line = combined.slice(start, nl);
+            start = nl + 1;
+            if (!tryConsumeWinControlLine(line)) {
+              forwardWinStderrText?.(`${line}\n`);
+            }
+          }
+          const rest = combined.slice(start);
+          if (rest) {
+            if (flush) {
+              if (!tryConsumeWinControlLine(rest)) {
+                forwardWinStderrText?.(rest);
+              }
+            } else if (
+              ctrlPrefix.startsWith(rest) ||
+              rest.startsWith(ctrlPrefix)
+            ) {
+              pendingCtrlBuf = rest;
+            } else {
+              forwardWinStderrText?.(rest);
+            }
+          }
+        };
+
+        forwardWinStderrText = (text) => stderrScanner.consumeText(text, false);
+        forwardWinStderrEnd = onStderrEnd;
+        onWindowsControlUpdate = maybeFinishPendingWinExit;
+
+        child.stderr.on("data", (chunk: Buffer | string) => {
+          const text = typeof chunk === "string" ? chunk : winStderrDecoder.write(chunk);
+          if (text) {
+            processWinStderrText(text, false);
+          }
+        });
+        child.stderr.once("end", () => {
+          const remaining = winStderrDecoder.end();
+          processWinStderrText(remaining, true);
+          forwardWinStderrEnd?.();
+        });
+      } else {
+        child.stderr?.on("data", stderrScanner.onData);
+        child.stderr?.once("end", onStderrEnd);
+      }
     });
 
     return {

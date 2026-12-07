@@ -525,6 +525,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       const completeSuccess = (url: string) => {
         if (settled) return;
         settled = true;
+        detachStartupListeners();
         child.off("error", ignoreLateChildError);
         child.stdout?.resume();
         child.stderr?.resume();
@@ -533,15 +534,17 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
 
       const finish = (err: Error | null, url?: string) => {
         if (settled) return;
-        detachStartupListeners();
         if (err) {
           settled = true;
+          detachStartupListeners();
           void closeChild().then(
             () => rejectUrl(err),
             (teardownErr) => rejectUrl(buildTeardownFailureError(err, teardownErr)),
           );
         } else if (registrationPending) {
-          pendingResolvedUrl = url!;
+          if (pendingResolvedUrl === undefined) {
+            pendingResolvedUrl = url!;
+          }
         } else {
           completeSuccess(url!);
         }
@@ -554,6 +557,9 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         if (settled || startupDetached) return;
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
         diag.append(text);
+        if (pendingResolvedUrl !== undefined) {
+          return;
+        }
         capturedLogs = (capturedLogs + text).slice(-4000);
         const found = extractTryCloudflareUrl(text) ?? extractTryCloudflareUrl(capturedLogs);
         if (found) {
@@ -564,9 +570,13 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       const onStderrChunk = (chunk: Buffer | string) => handleChunk(stderrDiag, chunk);
 
       const timer = setTimeout(() => {
+        const waitingFor =
+          pendingResolvedUrl !== undefined
+            ? "Cloudflare Quick Tunnel handle registration"
+            : "Cloudflare Quick Tunnel URL";
         finish(
           new Error(
-            `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL. Output:\n${getDiagnosticOutput()}`,
+            `Timed out after ${timeoutMs}ms waiting for ${waitingFor}. Output:\n${getDiagnosticOutput()}`,
           ),
         );
       }, timeoutMs);
@@ -591,7 +601,16 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
           Promise.resolve(regResult).then(
             () => {
               registrationPending = false;
-              if (!settled && pendingResolvedUrl !== undefined) {
+              if (settled) return;
+              if (params.signal?.aborted) {
+                onAbort();
+                return;
+              }
+              if (child.exitCode !== null || child.signalCode !== null) {
+                onChildExit(child.exitCode, child.signalCode);
+                return;
+              }
+              if (pendingResolvedUrl !== undefined) {
                 completeSuccess(pendingResolvedUrl);
               }
             },

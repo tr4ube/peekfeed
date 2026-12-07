@@ -759,7 +759,7 @@ function decodeQuerySegmentKey(rawSegment: string): string | undefined {
   if (rawKey.length === 0) {
     return "";
   }
-  const parsedKey = new URLSearchParams(rawKey).keys().next().value;
+  const parsedKey = new URLSearchParams(`?${rawKey}`).keys().next().value;
   return parsedKey ?? "";
 }
 
@@ -1097,8 +1097,14 @@ export function validateMcpMethodParams(
     if (params.capabilities !== undefined && !isPlainObject(params.capabilities)) {
       return { ok: false };
     }
-    if (params.clientInfo !== undefined && !isPlainObject(params.clientInfo)) {
-      return { ok: false };
+    if (params.clientInfo !== undefined) {
+      if (
+        !isPlainObject(params.clientInfo) ||
+        typeof params.clientInfo.name !== "string" ||
+        typeof params.clientInfo.version !== "string"
+      ) {
+        return { ok: false };
+      }
     }
     if (params._meta !== undefined && !isPlainObject(params._meta)) {
       return { ok: false };

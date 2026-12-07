@@ -40,10 +40,12 @@ import {
   serveMcpOverStdio,
   type ReadOnlyStreamClient,
 } from "../src/mcp/server.ts";
+import { scrubSecretsAndPii } from "../src/security/scrubber.ts";
 import { DEFAULT_HOST_FILE } from "../src/server/host-meta.ts";
 import { PeekfeedSidecarServer } from "../src/server/http.ts";
 import { PeekfeedLauncherServer } from "../src/server/launcher.ts";
 import { CommandTunnelAdapter, createDiagnosticLogBuffer } from "../src/transport/command.ts";
+import type { TransportErrorWithPendingHandle } from "../src/transport/types.ts";
 import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
   canShellQuoteCmd,
@@ -3686,17 +3688,20 @@ describe("PR #28 Astra re-review regression tests", () => {
     );
   });
 
-  test("setPublicBaseUrl strips trailing slashes only from pathname while preserving query string verbatim", () => {
+  test("setPublicBaseUrl preserves published trailing slashes and query string verbatim while compacting bare root /", () => {
     const session = new SharedStreamSession({
       publisher: { kind: "custom" },
       title: "Query Trailing Slash Test",
     });
     const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
     sidecar.setPublicBaseUrl("https://tunnel.example.test/share/?route=team/");
-    expect(sidecar.shareUrl).toBe("https://tunnel.example.test/share?route=team/");
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test/share/?route=team/");
 
-    sidecar.setPublicBaseUrl("https://tunnel.example.test///");
+    sidecar.setPublicBaseUrl("https://tunnel.example.test/");
     expect(sidecar.shareUrl).toBe("https://tunnel.example.test");
+
+    sidecar.setPublicBaseUrl("https://tunnel.example.test//");
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test//");
 
     sidecar.setPublicBaseUrl("https://tunnel.example.test/?route=team/");
     expect(sidecar.shareUrl).toBe("https://tunnel.example.test/?route=team/");
@@ -3706,7 +3711,7 @@ describe("PR #28 Astra re-review regression tests", () => {
       port: 0,
       publicBaseUrl: "https://tunnel.example.test/share/?route=team/",
     });
-    expect(sidecarCtor.shareUrl).toBe("https://tunnel.example.test/share?route=team/");
+    expect(sidecarCtor.shareUrl).toBe("https://tunnel.example.test/share/?route=team/");
   });
 
   test("standalone share rejects invalid tunnel URL before writing host.json and terminates detached tunnel", async () => {
@@ -4433,7 +4438,7 @@ describe("PR #28 Astra re-review regression tests", () => {
     const trailingPathAndQuerySlashUrl = await runAdapterWithLine(
       "Forwarding https://tunnel.example.test/share/?route=team/ -> http://127.0.0.1:4173",
     );
-    expect(trailingPathAndQuerySlashUrl).toBe("https://tunnel.example.test/share?route=team/");
+    expect(trailingPathAndQuerySlashUrl).toBe("https://tunnel.example.test/share/?route=team/");
 
     const session = new SharedStreamSession({
       publisher: { kind: "custom" },
@@ -4466,7 +4471,7 @@ describe("PR #28 Astra re-review regression tests", () => {
 
     const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
     sidecar.setPublicBaseUrl("https://valid.example.test/share/?route=eu1");
-    expect(sidecar.shareUrl).toBe("https://valid.example.test/share?route=eu1");
+    expect(sidecar.shareUrl).toBe("https://valid.example.test/share/?route=eu1");
 
     for (const { url, pattern } of invalidCases) {
       expect(
@@ -4476,7 +4481,7 @@ describe("PR #28 Astra re-review regression tests", () => {
     }
 
     // Rejected updates must fail closed and leave the previously valid publicBaseUrl intact.
-    expect(sidecar.shareUrl).toBe("https://valid.example.test/share?route=eu1");
+    expect(sidecar.shareUrl).toBe("https://valid.example.test/share/?route=eu1");
   });
 
   test("peek_recent_events rejects unsafe, negative, and non-integer afterSeq before calling client", async () => {
@@ -7817,6 +7822,774 @@ describe("PR #28 Astra re-review regression tests", () => {
         expect(pubResp?.error).toBeUndefined();
         expect(pubResp?.result).toBeDefined();
       }
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("PR #28 Astra Finding 1: createDiagnosticLogBuffer suppresses comment-looking lines inside literal (|) and folded (>) scalars under secret sequences and mappings", () => {
+    const cases: Array<{ label: string; input: string; forbidden: string[]; visible: string[] }> = [
+      {
+        label: "secret sequence with nested literal (|) scalar containing #-prefixed secret content",
+        input: "password:\n- token: |\n    # DUMMY LITERAL VALUE\n    second_literal_secret\n- DUMMY_NEXT_ITEM\nsafe: visible-literal\n",
+        forbidden: ["# DUMMY LITERAL VALUE", "DUMMY LITERAL VALUE", "second_literal_secret", "DUMMY_NEXT_ITEM"],
+        visible: ["- [REDACTED:SECRET]", "safe: visible-literal"],
+      },
+      {
+        label: "secret sequence with nested folded (>) scalar containing #-prefixed secret content",
+        input: "password:\n- token: >\n    # DUMMY FOLDED VALUE\n    second_folded_secret\n- DUMMY_NEXT_FOLDED\nsafe: visible-folded\n",
+        forbidden: ["# DUMMY FOLDED VALUE", "DUMMY FOLDED VALUE", "second_folded_secret", "DUMMY_NEXT_FOLDED"],
+        visible: ["- [REDACTED:SECRET]", "safe: visible-folded"],
+      },
+      {
+        label: "secret sequence direct literal (|) and folded (>) items containing #-prefixed lines",
+        input: "password:\n- |\n  # DUMMY DIRECT LITERAL\n- >\n  # DUMMY DIRECT FOLDED\nsafe: visible-direct\n",
+        forbidden: ["DUMMY DIRECT LITERAL", "DUMMY DIRECT FOLDED"],
+        visible: ["- [REDACTED:SECRET]", "safe: visible-direct"],
+      },
+      {
+        label: "secret mapping with nested non-secret key literal (|) and folded (>) scalars containing #-prefixed lines",
+        input: "password:\n  nested_lit: |\n    # DUMMY MAP LITERAL\n  nested_fold: >\n    # DUMMY MAP FOLDED\nsafe: visible-map\n",
+        forbidden: ["DUMMY MAP LITERAL", "DUMMY MAP FOLDED"],
+        visible: ["[REDACTED:SECRET]", "safe: visible-map"],
+      },
+      {
+        label: "same-indent comment between secret sequence items stays visible while deeper #-lines are suppressed",
+        input: "  password:\n  - |\n    # DUMMY INNER COMMENT DATA\n  # safe sibling comment\n  - DUMMY_SECOND\nsafe: visible-sibling\n",
+        forbidden: ["DUMMY INNER COMMENT DATA", "DUMMY_SECOND"],
+        visible: ["# safe sibling comment", "safe: visible-sibling"],
+      },
+    ];
+
+    for (const c of cases) {
+      const buf = createDiagnosticLogBuffer();
+      buf.append(c.input);
+      const out = buf.getSanitized();
+      for (const bad of c.forbidden) {
+        expect(out, c.label).not.toContain(bad);
+      }
+      for (const ok of c.visible) {
+        expect(out, c.label).toContain(ok);
+      }
+    }
+  });
+
+  test("PR #28 Astra Finding 2: scrubYamlCommentKvSecrets consumes horizontal whitespace (tabs) inside open braces and brackets across scrubber and diagnostic buffer", () => {
+    const cases: Array<{ label: string; input: string; forbidden: string[]; expected: string }> = [
+      {
+        label: "brace-delimited comment secret containing tab",
+        input: "# api_key={first\tsecond}",
+        forbidden: ["first", "second", "\tsecond"],
+        expected: "# api_key=[REDACTED:SECRET]",
+      },
+      {
+        label: "bracket-delimited comment secret containing tab",
+        input: "# api_key=[first\tsecond]",
+        forbidden: ["first", "second", "\tsecond"],
+        expected: "# api_key=[REDACTED:SECRET]",
+      },
+      {
+        label: "nested brace+bracket comment secret containing tab with trailing safe text",
+        input: "# api_key={[first\tsecond]} trailing-ok",
+        forbidden: ["first", "second"],
+        expected: "# api_key=[REDACTED:SECRET] trailing-ok",
+      },
+      {
+        label: "already-redacted bracket token in comment is not double-redacted",
+        input: "# api_key=[REDACTED:SECRET] ok",
+        forbidden: [],
+        expected: "# api_key=[REDACTED:SECRET] ok",
+      },
+    ];
+
+    for (const c of cases) {
+      const scrubbed = scrubSecretsAndPii(c.input, { redactPii: true, redactHighEntropy: false }).text;
+      expect(scrubbed, `scrubber: ${c.label}`).toBe(c.expected);
+      for (const bad of c.forbidden) {
+        expect(scrubbed, `scrubber forbidden: ${c.label}`).not.toContain(bad);
+      }
+
+      const buf = createDiagnosticLogBuffer();
+      buf.append(`${c.input}\nsafe: visible\n`);
+      const diagOut = buf.getSanitized();
+      expect(diagOut, `diag: ${c.label}`).toContain(c.expected);
+      expect(diagOut, `diag: ${c.label}`).toContain("safe: visible");
+      for (const bad of c.forbidden) {
+        expect(diagOut, `diag forbidden: ${c.label}`).not.toContain(bad);
+      }
+    }
+  });
+
+  test("PR #28 Astra Finding 4: PeekfeedLauncherServer adopts error.pendingHandle and onPendingHandle on failed tunnel startup and retries closing on launcher.close()", async () => {
+    for (const mode of ["errorPendingHandle", "onPendingHandle"] as const) {
+      const tmpBase = mkdtempSync(resolve(tmpdir(), `peekfeed-launcher-pending-${mode}-`));
+      let closeCalls = 0;
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: tmpBase,
+        renderHtml: () => "",
+        disableControlFile: true,
+        consentConfigDir: join(tmpBase, "consent"),
+        verifyRetryDelayMs: 0,
+        discoverOptions: {
+          workspaceDir: tmpBase,
+          includeDefaultAgentDirs: false,
+        },
+        tunnelFactory: async ({ onPendingHandle }) => {
+          const pendingHandle = {
+            close: async () => {
+              closeCalls += 1;
+              if (closeCalls === 1) {
+                throw new Error(`synthetic initial close failure (${mode})`);
+              }
+            },
+          };
+          if (mode === "onPendingHandle") {
+            await onPendingHandle?.(pendingHandle);
+            throw new Error("synthetic startup timeout after registration");
+          }
+          const err = new Error("synthetic startup failed with lingering tunnel") as TransportErrorWithPendingHandle;
+          err.pendingHandle = pendingHandle;
+          throw err;
+        },
+      });
+
+      try {
+        const addr = await launcher.start();
+        const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: addr.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+        });
+        expect(bootRes.status).toBe(200);
+        const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+        const startRes = await fetch(`${addr.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: addr.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+            Authorization: `Bearer ${sessionBearer}`,
+          },
+          body: JSON.stringify({
+            clientRequestId: "11111111-1111-4111-8111-111111111111",
+            target: { kind: "demo" },
+            online: true,
+          }),
+        });
+        expect(startRes.status).toBe(500);
+        // Initial disposal attempted closing the pending handle once and failed -> retained for retry.
+        expect(closeCalls).toBe(1);
+
+        // Subsequent launcher.close() retries the retained pending handle and closes it cleanly.
+        await expect(launcher.close()).resolves.toBeUndefined();
+        expect(closeCalls).toBe(2);
+      } finally {
+        await launcher.close().catch(() => undefined);
+        rmSync(tmpBase, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("PR #28 Astra Finding 5: PeekfeedLauncherServer retains pending disposal when stopAdapter or sidecar.close fails and does not re-run already-closed components on retry", async () => {
+    for (const failingComponent of ["adapter", "sidecar"] as const) {
+      const tmpBase = mkdtempSync(resolve(tmpdir(), `peekfeed-launcher-comp-${failingComponent}-`));
+      let transportCloseCalls = 0;
+      let adapterStopCalls = 0;
+      let sidecarCloseCalls = 0;
+      let currentStreamId = "";
+
+      const launcher = new PeekfeedLauncherServer({
+        workspaceDir: tmpBase,
+        renderHtml: () => "",
+        disableControlFile: true,
+        consentConfigDir: join(tmpBase, "consent"),
+        verifyRetryDelayMs: 0,
+        discoverOptions: {
+          workspaceDir: tmpBase,
+          includeDefaultAgentDirs: false,
+        },
+        tunnelFactory: async ({ streamId }) => {
+          currentStreamId = streamId;
+          return {
+            mode: "local_tunnel",
+            publicUrl: "https://comp-retry.example.test/share",
+            close: async () => {
+              transportCloseCalls += 1;
+            },
+          };
+        },
+        publicInfoFetcher: async () =>
+          new Response(JSON.stringify({ streamId: currentStreamId }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      });
+
+      try {
+        const addr = await launcher.start();
+        const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: addr.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+        });
+        expect(bootRes.status).toBe(200);
+        const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+        const startRes = await fetch(`${addr.localUrl}/api/launcher/start`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: addr.localUrl,
+            "Sec-Fetch-Site": "same-origin",
+            Authorization: `Bearer ${sessionBearer}`,
+          },
+          body: JSON.stringify({
+            clientRequestId: "22222222-2222-4222-8222-222222222222",
+            target: { kind: "demo" },
+            online: true,
+          }),
+        });
+        expect(startRes.status).toBe(200);
+        const started = (await startRes.json()) as { shareId: string };
+
+        // Instrument active share's stopAdapter and sidecar.close() to fail once on the target component.
+        const activeShare = (
+          launcher as unknown as {
+            active?: {
+              stopAdapter?: () => Promise<void>;
+              sidecar: { close: () => Promise<void> };
+            };
+          }
+        ).active!;
+        expect(activeShare).toBeDefined();
+
+        const origSidecarClose = activeShare.sidecar.close.bind(activeShare.sidecar);
+        activeShare.stopAdapter = async () => {
+          adapterStopCalls += 1;
+          if (failingComponent === "adapter" && adapterStopCalls === 1) {
+            throw new Error("synthetic adapter stop failure");
+          }
+        };
+        activeShare.sidecar.close = async () => {
+          sidecarCloseCalls += 1;
+          if (failingComponent === "sidecar" && sidecarCloseCalls === 1) {
+            throw new Error("synthetic sidecar close failure");
+          }
+          await origSidecarClose();
+        };
+
+        // First stop attempt fails because adapter or sidecar cleanup rejected while transport succeeded.
+        const stopRes = await fetch(
+          `${addr.localUrl}/api/host/shares/${encodeURIComponent(started.shareId)}/stop`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: addr.localUrl,
+              "Sec-Fetch-Site": "same-origin",
+              Authorization: `Bearer ${sessionBearer}`,
+            },
+            body: "{}",
+          },
+        );
+        expect(stopRes.status).toBe(500);
+        expect(transportCloseCalls).toBe(1);
+        expect(adapterStopCalls).toBe(1);
+        expect(sidecarCloseCalls).toBe(1);
+
+        // Retry via launcher.close() MUST re-run ONLY the failed component and NOT re-run already-closed ones.
+        await expect(launcher.close()).resolves.toBeUndefined();
+        expect(transportCloseCalls).toBe(1);
+        if (failingComponent === "adapter") {
+          expect(adapterStopCalls).toBe(2);
+          expect(sidecarCloseCalls).toBe(1);
+        } else {
+          expect(adapterStopCalls).toBe(1);
+          expect(sidecarCloseCalls).toBe(2);
+        }
+      } finally {
+        await launcher.close().catch(() => undefined);
+        rmSync(tmpBase, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("PR #28 Astra Finding 7: buildEndpointUrl and Guest UI query merging preserve literal ? and percent-encoded %3F routing keys without colliding with limit/waitMs/afterSeq", () => {
+    const literalQuestionBase = "https://tunnel.example.test/share?sig=a&?limit=routing&?waitMs=keep";
+    const encodedQuestionBase = "https://tunnel.example.test/share?sig=a&%3Flimit=routing&%3FwaitMs=keep";
+
+    // 1. Server buildEndpointUrl (src/mcp/server.ts)
+    const mcpLiteralSet = buildEndpointUrl(literalQuestionBase, "/api/stream/events", { limit: "10" });
+    expect(mcpLiteralSet).toBe(
+      "https://tunnel.example.test/share/api/stream/events?sig=a&?limit=routing&?waitMs=keep&limit=10",
+    );
+    const mcpEncodedSet = buildEndpointUrl(encodedQuestionBase, "/api/stream/events", { limit: "10" });
+    expect(mcpEncodedSet).toBe(
+      "https://tunnel.example.test/share/api/stream/events?sig=a&%3Flimit=routing&%3FwaitMs=keep&limit=10",
+    );
+    const mcpLiteralStrip = buildEndpointUrl(
+      "https://tunnel.example.test/share?sig=a&?limit=routing&limit=99&waitMs=5000",
+      "/api/stream/events",
+      { afterSeq: "0" },
+    );
+    expect(mcpLiteralStrip).toBe(
+      "https://tunnel.example.test/share/api/stream/events?sig=a&?limit=routing&afterSeq=0",
+    );
+
+    // 2. Guest UI buildGuestShareEndpointUrl & buildGuestRuntimeUrl (src/web/ui.ts)
+    for (const base of [literalQuestionBase, encodedQuestionBase]) {
+      const html = renderGuestUiHtml({ shareUrl: base });
+      const scriptBody = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g))[0]![1]!;
+      const fnStart = scriptBody.indexOf("function getAdvertisedMountPath(");
+      const fnEnd = scriptBody.indexOf("function isCrossShellSafeArg(", fnStart);
+      const extracted = scriptBody.slice(fnStart, fnEnd);
+
+      const harness = new Function(
+        "document",
+        "location",
+        `
+        const baseUrl = ${JSON.stringify(base)};
+        ${extracted}
+        return { buildGuestRuntimeUrl, buildGuestShareEndpointUrl };
+        `,
+      )(
+        { body: { dataset: { shareUrl: base } } },
+        { origin: "https://tunnel.example.test", href: base },
+      ) as {
+        buildGuestRuntimeUrl: (ep: string, extra?: Record<string, string>) => string;
+        buildGuestShareEndpointUrl: (ep: string, extra?: Record<string, string>) => string;
+      };
+
+      const expectedQueryPrefix = base.includes("%3F")
+        ? "sig=a&%3Flimit=routing&%3FwaitMs=keep"
+        : "sig=a&?limit=routing&?waitMs=keep";
+
+      expect(harness.buildGuestShareEndpointUrl("/api/stream/events", { limit: "10" })).toBe(
+        `https://tunnel.example.test/share/api/stream/events?${expectedQueryPrefix}&limit=10`,
+      );
+      expect(harness.buildGuestRuntimeUrl("/api/stream/events", { limit: "10" })).toBe(
+        `https://tunnel.example.test/share/api/stream/events?${expectedQueryPrefix}&limit=10`,
+      );
+      expect(harness.buildGuestRuntimeUrl("/api/stream/events")).toBe(
+        `https://tunnel.example.test/share/api/stream/events?${expectedQueryPrefix}`,
+      );
+    }
+  });
+
+  test("PR #28 Astra Finding 8: normal startup path preserves signed trailing slashes (/room/?sig=...) and distinct // pathnames through transport, sidecar, Discord display, and UI while trimming only child endpoints", async () => {
+    const runTunnelLine = async (line: string): Promise<string> => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      proc.kill = (() => {
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: 2_000,
+        spawnImpl: (() => {
+          setTimeout(() => stdout.write(`${line}\n`), 5);
+          return proc;
+        }) as unknown as typeof spawn,
+      });
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-signed-slash" });
+      await handle.close();
+      return handle.publicUrl;
+    };
+
+    // 1. Transport -> Sidecar -> Discord -> Guest UI for `/room/?sig=abc`
+    const signedRoomUrl = await runTunnelLine(
+      "Forwarding https://tunnel.example.test/room/?sig=abc -> http://127.0.0.1:4173",
+    );
+    expect(signedRoomUrl).toBe("https://tunnel.example.test/room/?sig=abc");
+
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Signed Trailing Slash Share",
+      admissionMode: "auto",
+    });
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    sidecar.setPublicBaseUrl(signedRoomUrl);
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test/room/?sig=abc");
+
+    const roomDiscord = formatDiscordShareMessage({
+      shareUrl: sidecar.shareUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(roomDiscord).toContain("閲覧: <https://tunnel.example.test/room/?sig=abc>");
+    expect(roomDiscord).toContain("https://tunnel.example.test/room/context.md?sig=abc");
+
+    // 2. Distinct `//` pathname (both without and with query) is preserved, never collapsed to `/`.
+    const doubleSlashUrl = await runTunnelLine(
+      "Forwarding https://tunnel.example.test// -> http://127.0.0.1:4173",
+    );
+    expect(doubleSlashUrl).toBe("https://tunnel.example.test//");
+    sidecar.setPublicBaseUrl(doubleSlashUrl);
+    expect(sidecar.shareUrl).toBe("https://tunnel.example.test//");
+    const doubleSlashDiscord = formatDiscordShareMessage({
+      shareUrl: sidecar.shareUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(doubleSlashDiscord).toContain("閲覧: <https://tunnel.example.test//>");
+    expect(doubleSlashDiscord).toContain("https://tunnel.example.test/context.md");
+
+    const doubleSlashQueryUrl = await runTunnelLine(
+      "Forwarding https://tunnel.example.test//?sig=abc -> http://127.0.0.1:4173",
+    );
+    expect(doubleSlashQueryUrl).toBe("https://tunnel.example.test//?sig=abc");
+    const doubleSlashQueryDiscord = formatDiscordShareMessage({
+      shareUrl: doubleSlashQueryUrl,
+      admissionMode: "auto",
+      state: "active",
+    });
+    expect(doubleSlashQueryDiscord).toContain("閲覧: <https://tunnel.example.test//?sig=abc>");
+    expect(doubleSlashQueryDiscord).toContain("https://tunnel.example.test/context.md?sig=abc");
+
+    // 3. Normal launcher startup path preserves `/room/?sig=abc` in shareUrl and discordShareText.
+    const tmpBase = mkdtempSync(resolve(tmpdir(), "peekfeed-launcher-slash-"));
+    let expectedStreamId = "";
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir: tmpBase,
+      renderHtml: () => "",
+      disableControlFile: true,
+      consentConfigDir: join(tmpBase, "consent"),
+      verifyRetryDelayMs: 0,
+      discoverOptions: { workspaceDir: tmpBase, includeDefaultAgentDirs: false },
+      tunnelFactory: async ({ streamId }) => {
+        expectedStreamId = streamId;
+        return {
+          mode: "local_tunnel",
+          publicUrl: signedRoomUrl,
+          close: async () => {},
+        };
+      },
+      publicInfoFetcher: async () =>
+        new Response(JSON.stringify({ streamId: expectedStreamId }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    try {
+      const addr = await launcher.start();
+      const bootRes = await fetch(`${addr.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: addr.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: addr.bootstrapToken }),
+      });
+      expect(bootRes.status).toBe(200);
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+      const startRes = await fetch(`${addr.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: addr.localUrl,
+          "Sec-Fetch-Site": "same-origin",
+          Authorization: `Bearer ${sessionBearer}`,
+        },
+        body: JSON.stringify({
+          clientRequestId: "33333333-3333-4333-8333-333333333333",
+          target: { kind: "demo" },
+          admissionMode: "auto",
+          online: true,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const summary = (await startRes.json()) as {
+        shareUrl: string;
+        contextUrl: string;
+        discordShareText: string;
+      };
+      expect(summary.shareUrl).toBe("https://tunnel.example.test/room/?sig=abc");
+      expect(summary.contextUrl).toBe("https://tunnel.example.test/room/context.md?sig=abc");
+      expect(summary.discordShareText).toContain("<https://tunnel.example.test/room/?sig=abc>");
+    } finally {
+      await launcher.close().catch(() => undefined);
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("PR #28 Astra Finding 9: Windows copy UI and CLI JSON output expose explicit shell labels and cmd.exe vs PowerShell choices for percent-encoded two-param URLs", async () => {
+    const pctTwoParamUrl = "https://tunnel.example.test/share?path=%2Froom&sig=abc";
+    const dualSafeWinUrl = "https://tunnel.example.test/share?a=1&b=2";
+    const cmdEnv = { PATH: "C:\\Windows" };
+
+    // 1. CLI formatShareCliCommands labels PowerShell-only vs dual-compatible Windows vs cross-shell URLs.
+    const pctWinCmds = formatShareCliCommands(pctTwoParamUrl, { platform: "win32" });
+    expect(pctWinCmds.commandShell).toBe("powershell");
+    expect(pctWinCmds.cmd).not.toBeNull();
+    expect(pctWinCmds.powershell.mcpCommand).toBe(`bun run src/cli.ts mcp '${pctTwoParamUrl}'`);
+    expect(pctWinCmds.cmd!.mcpCommand).toBe(
+      'bun run src/cli.ts mcp "https://tunnel.example.test/share?path="%"2Froom&sig=abc"',
+    );
+    expect(pctWinCmds.cmd!.watchCommand).toBe(
+      'bun run src/cli.ts watch "https://tunnel.example.test/share?path="%"2Froom&sig=abc" --json',
+    );
+    expect(formatShareCliCommands(dualSafeWinUrl, { platform: "win32" }).commandShell).toBe("windows");
+    expect(
+      formatShareCliCommands("https://tunnel.example.test/share", { platform: "win32" }).commandShell,
+    ).toBe("any");
+
+    // 2. CLI `share --demo --json` includes commandShell and shell-specific commands map (posix, powershell, cmd).
+    const workDir = mkdtempSync(resolve(tmpdir(), "peekfeed-cli-json-shells-"));
+    try {
+      const fakeTunnelScript = join(workDir, "pct-tunnel.ts");
+      writeFileSync(
+        fakeTunnelScript,
+        `console.log(${JSON.stringify(`Forwarding ${pctTwoParamUrl} -> http://127.0.0.1:4173`)});\nsetInterval(() => {}, 1000);\n`,
+      );
+      const tunnelCmd = `bun run ${JSON.stringify(fakeTunnelScript)}`;
+      const jsonProc = Bun.spawn(
+        [
+          "bun",
+          "--no-env-file",
+          "run",
+          CLI_ENTRY_PATH,
+          "share",
+          "--demo",
+          "--json",
+          "--tunnel-cmd",
+          tunnelCmd,
+        ],
+        { cwd: workDir, stdout: "pipe", stderr: "pipe" },
+      );
+      const readFirstLine = async (proc: ReturnType<typeof Bun.spawn>): Promise<string> => {
+        const reader = proc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        try {
+          while (!buf.includes("\n")) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+          }
+          return buf.slice(0, buf.indexOf("\n"));
+        } finally {
+          reader.releaseLock();
+        }
+      };
+      try {
+        const line = await readFirstLine(jsonProc);
+        const payload = JSON.parse(line) as {
+          shareUrl: string;
+          commandShell: string;
+          mcpCommand: string;
+          watchCommand: string;
+          commands: {
+            posix: { mcpCommand: string; watchCommand: string };
+            powershell: { mcpCommand: string; watchCommand: string };
+            cmd: { mcpCommand: string; watchCommand: string } | null;
+          };
+        };
+        expect(payload.shareUrl).toBe(pctTwoParamUrl);
+        expect(["posix", "powershell", "windows", "any"]).toContain(payload.commandShell);
+        expect(payload.commands.powershell.mcpCommand).toBe(`bun run src/cli.ts mcp '${pctTwoParamUrl}'`);
+        expect(payload.commands.cmd).not.toBeNull();
+        expect(payload.commands.cmd!.mcpCommand).toBe(
+          'bun run src/cli.ts mcp "https://tunnel.example.test/share?path="%"2Froom&sig=abc"',
+        );
+        expect(payload.commands.cmd!.watchCommand).toBe(
+          'bun run src/cli.ts watch "https://tunnel.example.test/share?path="%"2Froom&sig=abc" --json',
+        );
+      } finally {
+        jsonProc.kill("SIGTERM");
+        await jsonProc.exited;
+      }
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+
+    // 3. Web UI on Windows exposes shell label + PowerShell/cmd.exe selector and separate cmd.exe copy option.
+    const html = renderGuestUiHtml({ shareUrl: pctTwoParamUrl });
+    expect(html).toContain('id="btn-copy-agent-cmd"');
+    expect(html).toContain('id="mcp-shell-bar"');
+    expect(html).toContain('id="mcp-shell-label"');
+    expect(html).toContain('data-shell="powershell"');
+    expect(html).toContain('data-shell="cmd"');
+
+    const scriptBody = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g))[0]![1]!;
+    const fnStart = scriptBody.indexOf("function buildGuestShareEndpointUrl(");
+    const fnEnd = scriptBody.indexOf('document.getElementById("btn-copy-agent")', fnStart);
+    const extracted = scriptBody.slice(fnStart, fnEnd);
+
+    const makeMockEl = (initialHidden = false) => {
+      const classes = new Set<string>(initialHidden ? ["hidden"] : []);
+      return {
+        textContent: "",
+        dataset: {} as Record<string, string>,
+        classList: {
+          add: (c: string) => classes.add(c),
+          remove: (c: string) => classes.delete(c),
+          toggle: (c: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c);
+              else classes.add(c);
+            } else if (force) {
+              classes.add(c);
+            } else {
+              classes.delete(c);
+            }
+          },
+          contains: (c: string) => classes.has(c),
+        },
+      };
+    };
+
+    const els: Record<string, ReturnType<typeof makeMockEl>> = {
+      "agent-prompt-text": makeMockEl(false),
+      "qr-url": makeMockEl(false),
+      "mcp-cmd-text": makeMockEl(false),
+      "mcp-shell-bar": makeMockEl(true),
+      "mcp-shell-label": makeMockEl(false),
+      "btn-copy-agent": makeMockEl(false),
+      "btn-copy-agent-cmd": makeMockEl(true),
+    };
+    const psShellBtn = makeMockEl(false);
+    psShellBtn.dataset.shell = "powershell";
+    const cmdShellBtn = makeMockEl(false);
+    cmdShellBtn.dataset.shell = "cmd";
+
+    const uiHarness = new Function(
+      "document",
+      "location",
+      "navigator",
+      `
+      const baseUrl = ${JSON.stringify(pctTwoParamUrl)};
+      let streamState = "active";
+      let admissionMode = "manual";
+      let guestToken = "tok_plain_123";
+      let activeTab = "cli";
+      ${extracted}
+      return {
+        buildGuestAgentCopyText,
+        getGuestAgentCopyMeta,
+        updateAgentSheet,
+        setWindowsShell: (shell) => { activeWindowsShell = shell; updateAgentSheet(); },
+      };
+      `,
+    )(
+      {
+        body: { dataset: { shareUrl: pctTwoParamUrl } },
+        getElementById: (id: string) => els[id] ?? makeMockEl(false),
+        querySelectorAll: (sel: string) =>
+          sel === "#mcp-shell-tabs button" ? [psShellBtn, cmdShellBtn] : [],
+      },
+      { origin: new URL(pctTwoParamUrl).origin },
+      { platform: "Win32" },
+    ) as {
+      buildGuestAgentCopyText: (shell?: string) => string;
+      getGuestAgentCopyMeta: (shell?: string) => {
+        text: string;
+        shell: string | null;
+        buttonLabel: string;
+        showCmdButton: boolean;
+      };
+      updateAgentSheet: () => void;
+      setWindowsShell: (shell: string) => void;
+    };
+
+    uiHarness.updateAgentSheet();
+    // Quick copy button is clearly labeled PowerShell AND exposes cmd.exe button.
+    expect(els["btn-copy-agent"]!.textContent).toBe("Agent用にコピー (PowerShell)");
+    expect(els["btn-copy-agent-cmd"]!.classList.contains("hidden")).toBe(false);
+    expect(uiHarness.getGuestAgentCopyMeta("powershell").shell).toBe("powershell");
+    expect(uiHarness.buildGuestAgentCopyText("powershell")).toBe(
+      `bun run src/cli.ts mcp '${pctTwoParamUrl}'`,
+    );
+    expect(uiHarness.getGuestAgentCopyMeta("cmd").shell).toBe("cmd");
+    expect(uiHarness.buildGuestAgentCopyText("cmd")).toBe(
+      'bun run src/cli.ts mcp "https://tunnel.example.test/share?path="%"2Froom&sig=abc"',
+    );
+    expect(cmdEnv.PATH).toBeDefined();
+
+    // Agent sheet shows shell selector bar and labels PowerShell vs cmd.exe.
+    expect(els["mcp-shell-bar"]!.classList.contains("hidden")).toBe(false);
+    expect(els["mcp-shell-label"]!.textContent).toBe("Shell: PowerShell");
+    expect(els["mcp-cmd-text"]!.textContent).toBe(
+      `bun run src/cli.ts watch '${pctTwoParamUrl}' --json`,
+    );
+
+    // Switching selector to cmd.exe updates label and produces a cmd.exe-safe command.
+    uiHarness.setWindowsShell("cmd");
+    expect(els["mcp-shell-label"]!.textContent).toBe("Shell: cmd.exe");
+    expect(els["mcp-cmd-text"]!.textContent).toBe(
+      'bun run src/cli.ts watch "https://tunnel.example.test/share?path="%"2Froom&sig=abc" --json',
+    );
+  });
+
+  test("PR #28 Astra Finding 10: both read-only and publisher MCP servers reject malformed nested clientInfo fields on initialize", async () => {
+    const workspaceDir = mkdtempSync(resolve(tmpdir(), "peekfeed-mcp-clientinfo-"));
+    try {
+      const publisher = new PeekfeedPublisherMcpServer({ env: {}, workspaceDir });
+
+      const malformedClientInfos: unknown[] = [
+        { name: 42, version: [] },
+        {},
+        { name: "only-name" },
+        { version: "1.0.0" },
+        { name: "valid-name", version: 123 },
+        { name: null, version: "1.0.0" },
+        { name: ["arr"], version: "1.0.0" },
+        { name: "valid-name", version: { major: 1 } },
+      ];
+
+      for (const clientInfo of malformedClientInfos) {
+        const req = {
+          jsonrpc: "2.0" as const,
+          id: 91,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo,
+          },
+        };
+        const roResp = await handleMcpJsonRpcRequest(req as never, dummyClient);
+        const pubResp = await publisher.handle(req as never);
+        for (const resp of [roResp, pubResp]) {
+          expect(resp?.id).toBe(91);
+          expect(resp?.result).toBeUndefined();
+          expect(resp?.error).toEqual({ code: -32602, message: "Invalid params" });
+        }
+      }
+
+      // Well-formed clientInfo with string name and version still succeeds on both servers.
+      const validReq = {
+        jsonrpc: "2.0" as const,
+        id: 92,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "synthetic-client", version: "2.0.0" },
+        },
+      };
+      const roOk = await handleMcpJsonRpcRequest(validReq, dummyClient);
+      const pubOk = await publisher.handle(validReq);
+      expect(roOk?.error).toBeUndefined();
+      expect(roOk?.result).toBeDefined();
+      expect(pubOk?.error).toBeUndefined();
+      expect(pubOk?.result).toBeDefined();
     } finally {
       rmSync(workspaceDir, { recursive: true, force: true });
     }

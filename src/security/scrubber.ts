@@ -750,6 +750,7 @@ function scrubYamlCommentKvSecrets(comment: string): { text: string; count: numb
   let copyFrom = 0;
   let count = 0;
   const lastCloseBrace = comment.lastIndexOf("}");
+  const lastCloseBracket = comment.lastIndexOf("]");
 
   const advanceTo = (pos: number) => {
     if (kvMatch !== null && kvMatch.index < pos) {
@@ -887,6 +888,7 @@ function scrubYamlCommentKvSecrets(comment: string): { text: string; count: numb
     } else {
       let i = valueStart;
       let braceDepth = 0;
+      let bracketDepth = 0;
       while (i < comment.length) {
         const ch = comment[i]!;
         if (ch === "{") {
@@ -902,11 +904,34 @@ function scrubYamlCommentKvSecrets(comment: string): { text: string; count: numb
             i += 1;
             continue;
           }
-          break;
+          if (bracketDepth === 0) {
+            break;
+          }
+          i += 1;
+          continue;
         }
-        if (braceDepth > 0) {
+        if (ch === "[") {
+          if (i < lastCloseBracket) {
+            bracketDepth += 1;
+          }
+          i += 1;
+          continue;
+        }
+        if (ch === "]") {
+          if (bracketDepth > 0) {
+            bracketDepth -= 1;
+            i += 1;
+            continue;
+          }
+          if (braceDepth === 0) {
+            break;
+          }
+          i += 1;
+          continue;
+        }
+        if (braceDepth > 0 || bracketDepth > 0) {
           const code = comment.charCodeAt(i);
-          if (code < 0x20 || code === 0x7f) {
+          if ((code < 0x20 && !isHorizontalSpaceCode(code)) || code === 0x7f) {
             break;
           }
           i += 1;

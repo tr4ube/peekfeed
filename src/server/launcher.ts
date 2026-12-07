@@ -33,7 +33,11 @@ import { buildEndpointUrl, readBoundedResponseText } from "../mcp/server.ts";
 import { loadEnvLiteralsFromDirectory } from "../security/env-masker.ts";
 import { scrubSecretsAndPii } from "../security/scrubber.ts";
 import { CloudflareTunnelAdapter, resolveCloudflaredBinary } from "../transport/cloudflare.ts";
-import type { TransportHandle } from "../transport/types.ts";
+import type {
+  PendingTransportHandle,
+  TransportErrorWithPendingHandle,
+  TransportHandle,
+} from "../transport/types.ts";
 import { deriveDefaultContextUrl, formatDiscordShareMessage } from "../web/discord.ts";
 import type { LauncherPickerUiOptions } from "../web/picker-ui.ts";
 import {
@@ -74,6 +78,7 @@ export interface LauncherTunnelFactoryOptions {
   localPort: number;
   streamId: string;
   expectedLocalPort: number;
+  onPendingHandle?: (handle: PendingTransportHandle) => void | Promise<void>;
 }
 
 export interface LauncherServerOptions {
@@ -198,9 +203,14 @@ interface RunningShare {
   sourceLocation?: string;
   canonicalWorkspaceRoot: string;
   transport?: TransportHandle;
+  pendingTransport?: PendingTransportHandle;
   stopAdapter?: () => void | Promise<void>;
   removeHostMetadata?: () => void;
   hostMetaPath?: string;
+  hostMetaRemoved?: boolean;
+  adapterStopped?: boolean;
+  transportClosed?: boolean;
+  sidecarTerminated?: boolean;
   sidecarClosed?: boolean;
   paused: boolean;
   pauseReason: "workspace_drift" | "source_lost" | null;
@@ -541,51 +551,81 @@ async function disposeShare(
   share: RunningShare,
   opts: { removeHostMeta?: boolean; terminateReason?: string } = {},
 ): Promise<void> {
-  if (opts.removeHostMeta !== false && share.removeHostMetadata) {
-    try {
-      share.removeHostMetadata();
-      share.removeHostMetadata = undefined;
-    } catch {
-      // Best-effort host metadata removal; continue tearing down guest access and transport.
-    }
+  if (!share.sidecarTerminated) {
+    share.sidecar.stopAndTerminate(opts.terminateReason ?? "stream_stopped");
+    share.sidecarTerminated = true;
   }
-  share.sidecar.stopAndTerminate(opts.terminateReason ?? "stream_stopped");
 
-  const adapterPromise = share.stopAdapter
+  const removeHostMetadata =
+    opts.removeHostMeta !== false && !share.hostMetaRemoved ? share.removeHostMetadata : undefined;
+  const hostMetaPromise = removeHostMetadata
     ? Promise.resolve()
-        .then(() => share.stopAdapter?.())
+        .then(() => removeHostMetadata())
         .then(() => {
-          share.stopAdapter = undefined;
+          share.hostMetaRemoved = true;
+          if (share.removeHostMetadata === removeHostMetadata) {
+            share.removeHostMetadata = undefined;
+          }
         })
     : Promise.resolve();
 
-  const transport = share.transport;
-  const transportPromise = transport
+  const stopAdapter = !share.adapterStopped ? share.stopAdapter : undefined;
+  const adapterPromise = stopAdapter
     ? Promise.resolve()
-        .then(() => transport.close())
+        .then(() => stopAdapter())
         .then(() => {
-          if (share.transport === transport) {
+          share.adapterStopped = true;
+          if (share.stopAdapter === stopAdapter) {
+            share.stopAdapter = undefined;
+          }
+        })
+    : Promise.resolve();
+
+  const transportHandle = !share.transportClosed
+    ? (share.transport ?? share.pendingTransport)
+    : undefined;
+  const transportPromise = transportHandle
+    ? Promise.resolve()
+        .then(() => transportHandle.close())
+        .then(() => {
+          share.transportClosed = true;
+          if (share.transport === transportHandle) {
             share.transport = undefined;
+          }
+          if (share.pendingTransport === transportHandle) {
+            share.pendingTransport = undefined;
           }
         })
     : Promise.resolve();
 
   const sidecarPromise = share.sidecarClosed
     ? Promise.resolve()
-    : share.sidecar.close().then(() => {
-        share.sidecarClosed = true;
-      });
+    : Promise.resolve()
+        .then(() => share.sidecar.close())
+        .then(() => {
+          share.sidecarClosed = true;
+        });
 
-  const [, transportResult] = await Promise.allSettled([
+  const results = await Promise.allSettled([
+    hostMetaPromise,
     adapterPromise,
     transportPromise,
     sidecarPromise,
   ]);
 
-  if (transportResult.status === "rejected") {
-    throw transportResult.reason instanceof Error
-      ? transportResult.reason
-      : new Error(String(transportResult.reason));
+  const errors: Error[] = [];
+  for (const result of results) {
+    if (result.status === "rejected") {
+      errors.push(
+        result.reason instanceof Error ? result.reason : new Error(String(result.reason)),
+      );
+    }
+  }
+  if (errors.length === 1) {
+    throw errors[0]!;
+  }
+  if (errors.length > 1) {
+    throw new Error(errors.map((err) => err.message).join("; "), { cause: errors });
   }
 }
 
@@ -1463,11 +1503,15 @@ export class PeekfeedLauncherServer {
 
       const { port } = await sidecar.start();
       if (online) {
+        const registerPendingTransport = (handle: PendingTransportHandle) => {
+          prepared.pendingTransport = handle;
+        };
         if (useCustomTunnelFactory) {
           prepared.transport = await this.options.tunnelFactory!({
             localPort: port,
             streamId: session.id,
             expectedLocalPort: port,
+            onPendingHandle: registerPendingTransport,
           });
         } else {
           const tunnel = new CloudflareTunnelAdapter({
@@ -1479,8 +1523,10 @@ export class PeekfeedLauncherServer {
             localPort: port,
             streamId: session.id,
             expectedLocalPort: port,
+            onPendingHandle: registerPendingTransport,
           });
         }
+        prepared.pendingTransport = undefined;
 
         const verified = await this.verifyPublicInfo(prepared.transport.publicUrl, session.id);
         if (!verified) {
@@ -1569,6 +1615,18 @@ export class PeekfeedLauncherServer {
       return summary;
     } catch (error) {
       closeOpenFd();
+      const errPendingHandle =
+        error && typeof error === "object" && "pendingHandle" in error
+          ? (error as TransportErrorWithPendingHandle).pendingHandle
+          : undefined;
+      if (
+        !prepared.transport &&
+        !prepared.pendingTransport &&
+        errPendingHandle &&
+        typeof errPendingHandle.close === "function"
+      ) {
+        prepared.pendingTransport = errPendingHandle;
+      }
       try {
         await this.disposeAndRetainOnFailure({
           shareId: prepared.shareId,

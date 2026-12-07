@@ -10,13 +10,13 @@ describe("formatDiscordShareMessage", () => {
     const longGoal =
       "Refactor payment retry queue with sk-test-DUMMYKEY0123456789ABCDEF and notify dummy.user@example.test about the rollout status across staging workers";
     const msg = formatDiscordShareMessage({
-      shareUrl: "https://demo.example.test///",
+      shareUrl: "https://demo.example.test/",
       goal: longGoal,
       admissionMode: "auto",
     });
 
-    expect(msg).toContain("https://demo.example.test");
-    expect(msg).not.toContain("https://demo.example.test///");
+    expect(msg).toContain("閲覧: <https://demo.example.test>");
+    expect(msg).not.toContain("<https://demo.example.test/>");
     expect(msg).toContain(
       "`この共有セッションを読んで今の作業状況を教えて: https://demo.example.test/context.md`",
     );

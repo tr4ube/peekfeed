@@ -2236,4 +2236,258 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       "Windows tunnel supervisor failed to confirm termination of unassigned child process",
     );
   });
+
+  test("Finding 3: CommandTunnelAdapter and CloudflareTunnelAdapter keep abort, timeout, and child-exit cancellation active while async onPendingHandle is pending after URL arrival", async () => {
+    const createDeferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    // --- CommandTunnelAdapter: URL arrival followed independently by abort, timeout, and child exit ---
+    for (const scenario of ["abort", "timeout", "exit"] as const) {
+      const fake = createFakePosixChild(6400 + (scenario === "abort" ? 1 : scenario === "timeout" ? 2 : 3), false);
+      const regDeferred = createDeferred();
+      const abortController = new AbortController();
+      let terminateCalls = 0;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: false,
+        startupTimeoutMs: scenario === "timeout" ? 60 : 2_000,
+        termGraceMs: 25,
+        killWaitMs: 25,
+        spawnImpl: (() => {
+          queueMicrotask(() => {
+            fake.stderr.write("https://cmd-pending-reg.example.test/share\n");
+            setTimeout(() => {
+              if (scenario === "abort") {
+                abortController.abort();
+              } else if (scenario === "exit") {
+                fake.stderr.write("fatal: child died during registration\n");
+                fake.markExited(1, null);
+              }
+            }, 15);
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+        terminateImpl: async () => {
+          terminateCalls += 1;
+          fake.markExited(0, "SIGTERM");
+        },
+      });
+
+      let caught: Error | undefined;
+      try {
+        await adapter.start({
+          localPort: 4173,
+          streamId: `s-cmd-pending-${scenario}`,
+          signal: abortController.signal,
+          onPendingHandle: () => regDeferred.promise,
+        });
+      } catch (err) {
+        caught = err as Error;
+      }
+
+      // Resolving registration after cancellation must never turn a failed start into success.
+      regDeferred.resolve();
+      await Promise.resolve();
+
+      expect(caught, `CommandTunnelAdapter ${scenario}`).toBeInstanceOf(Error);
+      if (scenario === "abort") {
+        expect(caught!.message).toContain("aborted");
+      } else if (scenario === "timeout") {
+        expect(caught!.message).toMatch(/Timed out/i);
+      } else {
+        expect(caught!.message).toMatch(/exited early/i);
+      }
+      expect(terminateCalls).toBe(1);
+    }
+
+    // --- CloudflareTunnelAdapter: URL arrival followed independently by abort, timeout, and child exit ---
+    for (const scenario of ["abort", "timeout", "exit"] as const) {
+      const fake = createFakePosixChild(6410 + (scenario === "abort" ? 1 : scenario === "timeout" ? 2 : 3), false);
+      const regDeferred = createDeferred();
+      const abortController = new AbortController();
+      let killCalls = 0;
+      const origProcKill = fake.proc.kill.bind(fake.proc);
+      fake.proc.kill = ((sig?: NodeJS.Signals | number) => {
+        killCalls += 1;
+        return origProcKill(sig);
+      }) as ChildProcess["kill"];
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/usr/bin/true",
+        startupTimeoutMs: scenario === "timeout" ? 60 : 2_000,
+        termGraceMs: 25,
+        killWaitMs: 25,
+        spawnImpl: (() => {
+          queueMicrotask(() => {
+            fake.stderr.write("INF |  https://pending-reg-cf.trycloudflare.com  |\n");
+            setTimeout(() => {
+              if (scenario === "abort") {
+                abortController.abort();
+              } else if (scenario === "exit") {
+                fake.stderr.write("ERR cloudflared died during registration\n");
+                fake.markExited(1, null);
+              }
+            }, 15);
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+        killImpl: ((_pid: number, sig?: NodeJS.Signals | number) => {
+          if (sig === 0) {
+            if (fake.proc.exitCode !== null || fake.proc.signalCode !== null) {
+              const e = new Error("ESRCH") as NodeJS.ErrnoException;
+              e.code = "ESRCH";
+              throw e;
+            }
+            return true;
+          }
+          killCalls += 1;
+          fake.markExited(0, "SIGTERM");
+          return true;
+        }) as unknown as typeof process.kill,
+      });
+
+      let caught: Error | undefined;
+      try {
+        await adapter.start({
+          localPort: 4173,
+          streamId: `s-cf-pending-${scenario}`,
+          signal: abortController.signal,
+          onPendingHandle: () => regDeferred.promise,
+        });
+      } catch (err) {
+        caught = err as Error;
+      }
+
+      regDeferred.resolve();
+      await Promise.resolve();
+
+      expect(caught, `CloudflareTunnelAdapter ${scenario}`).toBeInstanceOf(Error);
+      if (scenario === "abort") {
+        expect(caught!.message).toContain("aborted");
+      } else if (scenario === "timeout") {
+        expect(caught!.message).toMatch(/Timed out/i);
+      } else {
+        expect(caught!.message).toMatch(/exited before publishing/i);
+      }
+      if (scenario !== "exit") {
+        expect(killCalls).toBeGreaterThanOrEqual(1);
+      }
+    }
+  });
+
+  test("Finding 6: Windows Job Object supervisor distinguishes confirmed-empty child exit code 3 from unconfirmed orphan cleanup", async () => {
+    // 1. Static script check: normal child exit emits CHILD_EXITED status and exits 0 (never `exit $childCode`),
+    //    while unconfirmed orphan branch emits UNCONFIRMED_ORPHAN and exits 3.
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("Write-SupervisorStatus ('CHILD_EXITED:' + $childCode)");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).not.toContain("exit $childCode");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("Write-SupervisorStatus 'UNCONFIRMED_ORPHAN'");
+
+    // 2. Confirmed-empty startup exit where the wrapped tunnel command legitimately exited with code 3:
+    //    reports original child exit code 3, strips supervisor token from diagnostics, and closes cleanly.
+    {
+      const fake = createFakePosixChild(6501, false);
+      let capturedToken = "";
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: true,
+        useWindowsJobSupervisor: true,
+        killWaitMs: 25,
+        spawnImpl: ((_cmd: string, _args?: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          capturedToken = opts?.env?.PEEKFEED_SUPERVISOR_TOKEN ?? "";
+          queueMicrotask(() => {
+            fake.stderr.write("normal child failure before URL\n");
+            fake.stderr.write(`__PEEKFEED_WIN_SUPERVISOR__:${capturedToken}:CHILD_EXITED:3\n`);
+            fake.stderr.end();
+            fake.markExited(0, null);
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let caught: TransportErrorWithPendingHandle | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-win-child-exit-3-startup" });
+      } catch (err) {
+        caught = err as TransportErrorWithPendingHandle;
+      }
+
+      expect(capturedToken.length).toBeGreaterThanOrEqual(16);
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught!.message).toContain("Tunnel command exited early (code=3)");
+      expect(caught!.message).not.toContain("unassigned child process");
+      expect(caught!.message).not.toContain(capturedToken);
+      expect(caught!.pendingHandle).toBeUndefined();
+    }
+
+    // 3. Confirmed-empty post-startup exit with child exit code 3: handle.close() resolves cleanly.
+    {
+      const fake = createFakePosixChild(6502, false);
+      let capturedToken = "";
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: true,
+        useWindowsJobSupervisor: true,
+        killWaitMs: 25,
+        spawnImpl: ((_cmd: string, _args?: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          capturedToken = opts?.env?.PEEKFEED_SUPERVISOR_TOKEN ?? "";
+          queueMicrotask(() => {
+            fake.stderr.write("https://win-exit3.example.test/share\n");
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await adapter.start({ localPort: 4173, streamId: "s-win-child-exit-3-running" });
+      expect(handle.publicUrl).toBe("https://win-exit3.example.test/share");
+      fake.stderr.write(`__PEEKFEED_WIN_SUPERVISOR__:${capturedToken}:CHILD_EXITED:3\n`);
+      fake.stderr.end();
+      fake.markExited(0, null);
+      await expect(handle.close()).resolves.toBeUndefined();
+    }
+
+    // 4. Unconfirmed orphan cleanup (supervisor emits UNCONFIRMED_ORPHAN and exits 3):
+    //    close fails and preserves pendingHandle.
+    {
+      const fake = createFakePosixChild(6503, false);
+      let capturedToken = "";
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        isWindows: true,
+        useWindowsJobSupervisor: true,
+        killWaitMs: 25,
+        spawnImpl: ((_cmd: string, _args?: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          capturedToken = opts?.env?.PEEKFEED_SUPERVISOR_TOKEN ?? "";
+          queueMicrotask(() => {
+            fake.stderr.write(`__PEEKFEED_WIN_SUPERVISOR__:${capturedToken}:UNCONFIRMED_ORPHAN\n`);
+            fake.stderr.write("Failed to confirm termination of suspended child process\n");
+            fake.stderr.end();
+            fake.markExited(3, null);
+          });
+          return fake.proc;
+        }) as unknown as typeof spawn,
+      });
+
+      let caught: TransportErrorWithPendingHandle | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-win-unconfirmed-orphan-3" });
+      } catch (err) {
+        caught = err as TransportErrorWithPendingHandle;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught!.message).toContain("Tunnel command exited early (code=3)");
+      expect(caught!.message).toContain(
+        "Windows tunnel supervisor failed to confirm termination of unassigned child process",
+      );
+      expect(caught!.message).not.toContain(capturedToken);
+      expect(typeof caught!.pendingHandle?.close).toBe("function");
+      await expect(caught!.pendingHandle!.close()).rejects.toThrow(/unassigned child process/i);
+    }
+  });
 });

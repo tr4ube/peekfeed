@@ -569,8 +569,10 @@ function normalizePublicBaseUrl(rawUrl: string): string {
   if (parsed.hash || rawUrl.includes("#")) {
     throw new Error("Public base URL must not contain a fragment");
   }
-  const strippedPath = parsed.pathname.replace(/\/+$/, "");
-  const pathPart = strippedPath || (parsed.search ? "/" : "");
+  // Preserve the published pathname (including signed trailing slashes like `/room/` and `//`),
+  // only omitting the implicit single `/` on a bare root origin with no query string.
+  const isBareRoot = !parsed.search && parsed.pathname === "/";
+  const pathPart = isBareRoot ? "" : parsed.pathname;
   return `${parsed.origin}${pathPart}${parsed.search}`;
 }
 

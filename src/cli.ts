@@ -65,12 +65,15 @@ import {
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
   isCrossShellSafeArg,
+  isWindowsDualShellSafeArg,
   shellQuoteCmd,
   shellQuotePosix,
   shellQuotePowerShell,
   shellQuoteWindows,
 } from "./web/discord.ts";
 import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
+
+export type CliCommandShell = "any" | "posix" | "windows" | "powershell";
 
 export interface ShareCliCommandPair {
   mcpCommand: string;
@@ -79,6 +82,7 @@ export interface ShareCliCommandPair {
 
 export interface ShareCliCommands extends ShareCliCommandPair {
   needsShellQuoting: boolean;
+  commandShell: CliCommandShell;
   posix: ShareCliCommandPair;
   powershell: ShareCliCommandPair;
   cmd: ShareCliCommandPair | null;
@@ -107,12 +111,23 @@ export function formatShareCliCommands(
   const cmdSupported =
     canShellQuoteCmd(shareUrl) && (token === undefined || canShellQuoteCmd(token));
   const cmd = cmdSupported ? buildPair(shellQuoteCmd) : null;
+  const isDualSafeWindows =
+    isWindowsDualShellSafeArg(shareUrl) &&
+    (token === undefined || isWindowsDualShellSafeArg(token));
+  const commandShell: CliCommandShell = !needsShellQuoting
+    ? "any"
+    : platform !== "win32"
+      ? "posix"
+      : isDualSafeWindows
+        ? "windows"
+        : "powershell";
   const primary = platform === "win32" ? buildPair(shellQuoteWindows) : posix;
 
   return {
     mcpCommand: primary.mcpCommand,
     watchCommand: primary.watchCommand,
     needsShellQuoting,
+    commandShell,
     posix,
     powershell,
     cmd,
@@ -1299,7 +1314,7 @@ export async function runShare(flags: Record<string, string | boolean>): Promise
       }
     }, 5000);
 
-    const { mcpCommand, watchCommand } = formatShareCliCommands(shareUrl);
+    const cliCommands = formatShareCliCommands(shareUrl);
 
     if (jsonOutput) {
       console.log(
@@ -1323,8 +1338,14 @@ export async function runShare(flags: Record<string, string | boolean>): Promise
           envLiteralsArmed: envLiterals.length,
           discordShareText,
           guestAgentPrompt,
-          mcpCommand,
-          watchCommand,
+          mcpCommand: cliCommands.mcpCommand,
+          watchCommand: cliCommands.watchCommand,
+          commandShell: cliCommands.commandShell,
+          commands: {
+            posix: cliCommands.posix,
+            powershell: cliCommands.powershell,
+            cmd: cliCommands.cmd,
+          },
         }),
       );
       return;
@@ -1356,11 +1377,20 @@ export async function runShare(flags: Record<string, string | boolean>): Promise
     console.log(`\nPass to ANY agent (simplest):`);
     console.log(`  ${safeGuestAgentPrompt}`);
     console.log(`\nOr connect via Read-only MCP:`);
-    console.log(`  ${safeCommands.mcpCommand}`);
-    if (safeCommands.needsShellQuoting) {
-      if (process.platform === "win32") {
-        console.log(`  POSIX sh        : ${safeCommands.posix.mcpCommand}`);
+    if (!safeCommands.needsShellQuoting) {
+      console.log(`  ${safeCommands.mcpCommand}`);
+    } else if (process.platform === "win32") {
+      if (safeCommands.commandShell === "windows") {
+        console.log(`  ${safeCommands.mcpCommand}`);
+      } else {
+        console.log(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
+        if (safeCommands.cmd) {
+          console.log(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
+        }
       }
+      console.log(`  POSIX sh        : ${safeCommands.posix.mcpCommand}`);
+    } else {
+      console.log(`  ${safeCommands.mcpCommand}`);
       console.log(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
       if (safeCommands.cmd) {
         console.log(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);

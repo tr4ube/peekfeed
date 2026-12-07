@@ -2719,6 +2719,38 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
       color: var(--text);
       border-color: var(--line-strong);
     }
+    .mcp-shell-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .mcp-shell-label {
+      font-size: 11px;
+      color: var(--text-3);
+      font-family: var(--mono);
+    }
+    .mcp-shell-tabs {
+      display: flex;
+      gap: 4px;
+    }
+    .mcp-shell-tabs button {
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--text-2);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .mcp-shell-tabs button.active {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--line-strong);
+    }
     .code-box {
       position: relative;
       background: var(--bg);
@@ -2809,6 +2841,7 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
         </div>
         <div class="top-actions">
           <button class="btn-agent hidden" id="btn-copy-agent" type="button" title="自分のAgentに渡すプロンプトをコピー（Agentにはホスト許可範囲のフルストリームが渡されます）">Agent用にコピー</button>
+          <button class="btn-agent-secondary hidden" id="btn-copy-agent-cmd" type="button" title="Windows cmd.exe 向けの MCP 接続コマンドをコピー">cmd.exe用にコピー</button>
           <button class="btn-agent-secondary hidden" id="btn-open-agent" type="button" title="MCP / CLI の詳細接続方法を開く">MCP</button>
         </div>
       </div>
@@ -2877,6 +2910,13 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
         <button data-tab="cursor" type="button">HTTP MCP</button>
         <button data-tab="cli" type="button">CLI Watch</button>
       </div>
+      <div class="mcp-shell-bar hidden" id="mcp-shell-bar">
+        <span class="mcp-shell-label" id="mcp-shell-label"></span>
+        <div class="mcp-shell-tabs" id="mcp-shell-tabs">
+          <button class="active" data-shell="powershell" type="button">PowerShell</button>
+          <button data-shell="cmd" type="button">cmd.exe</button>
+        </div>
+      </div>
       <div class="code-box">
         <button class="copy-mini" id="copy-cmd" type="button">Copy</button>
         <pre id="mcp-cmd-text"></pre>
@@ -2901,11 +2941,11 @@ ${SHARED_VIEWER_JS}
       const input = String(raw || location.origin);
       try {
         const parsed = new URL(input, location.origin);
-        const strippedPath = parsed.pathname.replace(/\\/+$/, "");
-        const pathPart = strippedPath || (parsed.search || parsed.hash ? "/" : "");
+        const isBareRoot = !parsed.search && !parsed.hash && parsed.pathname === "/";
+        const pathPart = isBareRoot ? "" : parsed.pathname;
         return parsed.origin + pathPart + parsed.search + parsed.hash;
       } catch {
-        return input.replace(/\\/+$/, "");
+        return input;
       }
     }
 
@@ -3079,6 +3119,11 @@ ${SHARED_VIEWER_JS}
         streamState === "active" ? "LIVE" : streamState === "expired" ? "EXPIRED" : "STOPPED";
       const copyAgentBtn = document.getElementById("btn-copy-agent");
       if (copyAgentBtn) copyAgentBtn.disabled = !isActive;
+      const copyAgentCmdBtn = document.getElementById("btn-copy-agent-cmd");
+      if (copyAgentCmdBtn) copyAgentCmdBtn.disabled = !isActive;
+      if (typeof syncGuestCopyButtons === "function") {
+        syncGuestCopyButtons();
+      }
       if (!isActive) {
         stopLiveBackgroundTasks();
       }
@@ -3184,7 +3229,7 @@ ${SHARED_VIEWER_JS}
       const eqIdx = rawSegment.indexOf("=");
       const rawKey = eqIdx === -1 ? rawSegment : rawSegment.slice(0, eqIdx);
       if (rawKey.length === 0) return "";
-      const parsedKey = new URLSearchParams(rawKey).keys().next().value;
+      const parsedKey = new URLSearchParams("?" + rawKey).keys().next().value;
       return parsedKey ?? "";
     }
 
@@ -3343,6 +3388,11 @@ ${SHARED_VIEWER_JS}
       return out.join("");
     }
 
+    function isWindowsDualShellSafeArg(arg) {
+      const s = String(arg);
+      return isCrossShellSafeArg(s) || /^[^"$\`%!\\\\\\r\\n]+$/.test(s);
+    }
+
     function shellQuoteWindows(arg) {
       const s = String(arg);
       if (isCrossShellSafeArg(s)) return s;
@@ -3356,12 +3406,75 @@ ${SHARED_VIEWER_JS}
       return isWindowsClient() ? shellQuoteWindows(arg) : shellQuotePosix(arg);
     }
 
-    function buildGuestAgentCopyText() {
-      if (streamState !== "active") return "";
-      if (admissionMode === "auto") {
-        return "この共有セッションを読んで今の作業状況を教えて: " + buildGuestShareEndpointUrl("/context.md");
+    let activeWindowsShell = "powershell";
+
+    function getGuestAgentCopyMeta(preferredShell) {
+      if (streamState !== "active") {
+        return { text: "", shell: null, buttonLabel: "Agent用にコピー", showCmdButton: false };
       }
-      return "bun run src/cli.ts mcp " + shellQuote(baseUrl);
+      if (admissionMode === "auto") {
+        return {
+          text: "この共有セッションを読んで今の作業状況を教えて: " + buildGuestShareEndpointUrl("/context.md"),
+          shell: null,
+          buttonLabel: "Agent用にコピー",
+          showCmdButton: false,
+        };
+      }
+      if (!isWindowsClient()) {
+        return {
+          text: "bun run src/cli.ts mcp " + shellQuotePosix(baseUrl),
+          shell: isCrossShellSafeArg(baseUrl) ? "any" : "posix",
+          buttonLabel: "Agent用にコピー",
+          showCmdButton: false,
+        };
+      }
+      if (isWindowsDualShellSafeArg(baseUrl)) {
+        return {
+          text: "bun run src/cli.ts mcp " + shellQuoteWindows(baseUrl),
+          shell: isCrossShellSafeArg(baseUrl) ? "any" : "windows",
+          buttonLabel: "Agent用にコピー",
+          showCmdButton: false,
+        };
+      }
+      const cmdSupported = canShellQuoteCmd(baseUrl);
+      const targetShell = preferredShell === "cmd" && cmdSupported ? "cmd" : "powershell";
+      if (targetShell === "cmd") {
+        return {
+          text: "bun run src/cli.ts mcp " + shellQuoteCmd(baseUrl),
+          shell: "cmd",
+          buttonLabel: "cmd.exe用にコピー",
+          showCmdButton: cmdSupported,
+        };
+      }
+      return {
+        text: "bun run src/cli.ts mcp " + shellQuotePowerShell(baseUrl),
+        shell: "powershell",
+        buttonLabel: "Agent用にコピー (PowerShell)",
+        showCmdButton: cmdSupported,
+      };
+    }
+
+    function buildGuestAgentCopyText(preferredShell) {
+      return getGuestAgentCopyMeta(preferredShell).text;
+    }
+
+    function syncGuestCopyButtons() {
+      const meta = getGuestAgentCopyMeta("powershell");
+      const copyBtn = document.getElementById("btn-copy" + "-agent");
+      if (copyBtn) {
+        copyBtn.textContent = meta.buttonLabel;
+      }
+      const cmdBtn = document.getElementById("btn-copy-agent-cmd");
+      if (cmdBtn && cmdBtn.classList && typeof cmdBtn.classList.toggle === "function") {
+        const isLiveShown = Boolean(
+          copyBtn &&
+            copyBtn.classList &&
+            (typeof copyBtn.classList.contains === "function"
+              ? !copyBtn.classList.contains("hidden")
+              : typeof liveStarted !== "undefined" && liveStarted),
+        );
+        cmdBtn.classList.toggle("hidden", !(isLiveShown && meta.showCmdButton));
+      }
     }
 
     function updateAgentSheet() {
@@ -3372,8 +3485,26 @@ ${SHARED_VIEWER_JS}
         "この共有セッションを読んで今の作業状況を教えて: " + ctxUrl;
       document.getElementById("qr-url").textContent = baseUrl;
 
-      const quotedBaseUrl = shellQuote(baseUrl);
-      const tokenFlag = guestToken ? " --token " + shellQuote(guestToken) : "";
+      const isWin = isWindowsClient();
+      const usesToken = activeTab === "claude" || activeTab === "codex";
+      const argsToQuote = usesToken && guestToken ? [baseUrl, guestToken] : [baseUrl];
+      const dualSafeWin = argsToQuote.every((a) => isWindowsDualShellSafeArg(a));
+      const cmdSafeWin = argsToQuote.every((a) => canShellQuoteCmd(a));
+      const needsWinShellChoice = isWin && activeTab !== "cursor" && !dualSafeWin;
+      if (needsWinShellChoice && !cmdSafeWin && activeWindowsShell === "cmd") {
+        activeWindowsShell = "powershell";
+      }
+
+      const quoteFn = !isWin
+        ? shellQuotePosix
+        : dualSafeWin
+          ? shellQuoteWindows
+          : activeWindowsShell === "cmd"
+            ? shellQuoteCmd
+            : shellQuotePowerShell;
+
+      const quotedBaseUrl = quoteFn(baseUrl);
+      const tokenFlag = guestToken ? " --token " + quoteFn(guestToken) : "";
       const cmds = {
         claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
         codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
@@ -3381,22 +3512,72 @@ ${SHARED_VIEWER_JS}
         cli: "bun run src/cli.ts watch " + quotedBaseUrl + " --json"
       };
       document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];
+
+      const shellBar = document.getElementById("mcp-shell-bar");
+      const shellLabel = document.getElementById("mcp-shell-label");
+      if (shellBar && shellBar.classList) {
+        shellBar.classList.toggle("hidden", !needsWinShellChoice);
+      }
+      if (shellLabel) {
+        if (needsWinShellChoice) {
+          shellLabel.textContent =
+            activeWindowsShell === "cmd"
+              ? "Shell: cmd.exe"
+              : cmdSafeWin
+                ? "Shell: PowerShell"
+                : "Shell: PowerShell (cmd.exe不可)";
+        } else {
+          shellLabel.textContent = "";
+        }
+      }
+      document.querySelectorAll("#mcp-shell-tabs button").forEach((b) => {
+        if (b.dataset.shell === "cmd" && b.classList) {
+          b.classList.toggle("hidden", !cmdSafeWin);
+        }
+        if (b.classList) {
+          b.classList.toggle("active", b.dataset.shell === activeWindowsShell);
+        }
+      });
       document.querySelectorAll(".mcp-tabs button").forEach((b) => {
         b.classList.toggle("active", b.dataset.tab === activeTab);
       });
+      syncGuestCopyButtons();
     }
 
     document.getElementById("btn-copy-agent").addEventListener("click", async (e) => {
       const btn = e.currentTarget || e.target;
-      const text = buildGuestAgentCopyText();
-      if (!text) {
+      const meta = getGuestAgentCopyMeta("powershell");
+      if (!meta.text) {
         btn.textContent = "共有終了済み";
-        setTimeout(() => { btn.textContent = "Agent用にコピー"; }, 1400);
+        setTimeout(() => { btn.textContent = getGuestAgentCopyMeta("powershell").buttonLabel; }, 1400);
         return;
       }
-      const ok = await copyTextStrict(text);
+      const ok = await copyTextStrict(meta.text);
       btn.textContent = ok ? "コピー済み ✓" : "コピー失敗";
-      setTimeout(() => { btn.textContent = "Agent用にコピー"; }, 1400);
+      setTimeout(() => { btn.textContent = getGuestAgentCopyMeta("powershell").buttonLabel; }, 1400);
+    });
+
+    const copyAgentCmdEl = document.getElementById("btn-copy-agent-cmd");
+    if (copyAgentCmdEl) {
+      copyAgentCmdEl.addEventListener("click", async (e) => {
+        const btn = e.currentTarget || e.target;
+        const meta = getGuestAgentCopyMeta("cmd");
+        if (!meta.text || meta.shell !== "cmd") {
+          btn.textContent = "共有終了済み";
+          setTimeout(() => { btn.textContent = "cmd.exe用にコピー"; }, 1400);
+          return;
+        }
+        const ok = await copyTextStrict(meta.text);
+        btn.textContent = ok ? "コピー済み ✓" : "コピー失敗";
+        setTimeout(() => { btn.textContent = "cmd.exe用にコピー"; }, 1400);
+      });
+    }
+
+    document.querySelectorAll("#mcp-shell-tabs button").forEach((b) => {
+      b.addEventListener("click", () => {
+        activeWindowsShell = b.dataset.shell === "cmd" ? "cmd" : "powershell";
+        updateAgentSheet();
+      });
     });
 
     document.querySelectorAll(".mcp-tabs button").forEach((b) => {

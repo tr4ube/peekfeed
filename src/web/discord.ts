@@ -94,7 +94,7 @@ function formatValidatedDiscordUrl(raw: string): string {
   // Keep root-only URLs without query/hash compact (`https://host`), while preserving
   // every non-root pathname (including trailing slashes like `/p@th(a)/`) and any
   // query/hash-bearing path verbatim so signed share URLs are never mutated.
-  const isBareRoot = !search && !hash && /^\/+$/.test(pathname);
+  const isBareRoot = !search && !hash && pathname === "/";
   const pathPart = isBareRoot ? "" : pathname;
   return `${parsed.origin}${pathPart}${search}${hash}`;
 }
@@ -123,6 +123,10 @@ const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$`%!\\\r\n]+$/;
 
 export function isCrossShellSafeArg(arg: string): boolean {
   return arg.length > 0 && CROSS_SHELL_SAFE_ARG_RE.test(arg);
+}
+
+export function isWindowsDualShellSafeArg(arg: string): boolean {
+  return isCrossShellSafeArg(arg) || DOUBLE_QUOTE_WIN_DUAL_SAFE_RE.test(arg);
 }
 
 export function shellQuotePosix(arg: string): string {
