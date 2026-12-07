@@ -1909,6 +1909,208 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
         expected: '{? "key } 1" : "val } 1", password: [REDACTED:SECRET]}',
         leaks: ["dummy", "secret", "words"],
       },
+      // YAML verbatim tags (`!<...>`) containing flow indicators, colons, quotes, or `#`
+      {
+        input: "{label: !<tag:example.org,2020:x> 'a } b', password: dummy secret words}",
+        expected: "{label: !<tag:example.org,2020:x> 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: '{label: !<tag:example.org,2020:x> "a } b", password: dummy secret words}',
+        expected: '{label: !<tag:example.org,2020:x> "a } b", password: [REDACTED:SECRET]}',
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<tag:example.org,2020:a:b[0]{1}> 'a } b', password: dummy secret words}",
+        expected: "{label: !<tag:example.org,2020:a:b[0]{1}> 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: `{label: !<tag:example.org,2020:a}b]c{d[e,f:g'h"i#j> 'a } b', password: dummy secret words}`,
+        expected: `{label: !<tag:example.org,2020:a}b]c{d[e,f:g'h"i#j> 'a } b', password: [REDACTED:SECRET]}`,
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<tag:example.org,2020:a}b> ok, password: dummy secret words}",
+        expected: "{label: !<tag:example.org,2020:a}b> ok, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{!<tag:example.org,2020:a:b[0]{1}> 'k } 1': 'v } 1', password: dummy secret words}",
+        expected: "{!<tag:example.org,2020:a:b[0]{1}> 'k } 1': 'v } 1', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{!<tag:example.org,2020:a:b[0]{1}> password: dummy secret words}",
+        expected: "{!<tag:example.org,2020:a:b[0]{1}> password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{!<tag:example.org,2020:a:b[0]{1}> 'password': dummy secret words}",
+        expected: "{!<tag:example.org,2020:a:b[0]{1}> 'password': [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input:
+          "{? !<tag:example.org,2020:a:b[0]{1}> 'k } 1' : !<tag:example.org,2020:a:b[0]{1}> 'v } 1', password: dummy secret words}",
+        expected:
+          "{? !<tag:example.org,2020:a:b[0]{1}> 'k } 1' : !<tag:example.org,2020:a:b[0]{1}> 'v } 1', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{!<tag:example.org,2020:a:b[0]{1}>: 'v } 1', password: dummy secret words}",
+        expected: "{!<tag:example.org,2020:a:b[0]{1}>: 'v } 1', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{!<tag:example.org,2020:x>:'a } b', password: dummy secret words}",
+        expected: "{!<tag:example.org,2020:x>:'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<tag:example.org,2020:x>'a } b', password: dummy secret words}",
+        expected: "{label: !<tag:example.org,2020:x>'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<tag:example.org,2020:x>{a: 'b } c'}, password: dummy secret words}",
+        expected: "{label: !<tag:example.org,2020:x>{a: 'b } c'}, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{password: !<tag:example.org,2020:x>'dummy secret words'}",
+        expected: "{password: !<tag:example.org,2020:x>'[REDACTED:SECRET]'}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{password: !<tag:example.org,2020:x>dummy secret words}",
+        expected: "{password: !<tag:example.org,2020:x>[REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<tag:example.org,2020:password:v1> 'a } b', token: dummy secret words}",
+        expected: "{label: !<tag:example.org,2020:password:v1> 'a } b', token: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "[!<tag:example.org,2020:a]b[0]{1}> 'a ] b', password: dummy secret words]",
+        expected: "[!<tag:example.org,2020:a]b[0]{1}> 'a ] b', password: [REDACTED:SECRET]]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "[!<tag:example.org,2020:a]b> password: dummy secret words]",
+        expected: "[!<tag:example.org,2020:a]b> password: [REDACTED:SECRET]]",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input:
+          "{nested: !<tag:example.org,2020:map> {inner: !<tag:example.org,2020:x> 'a } b'}, password: dummy secret words}",
+        expected:
+          "{nested: !<tag:example.org,2020:map> {inner: !<tag:example.org,2020:x> 'a } b'}, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{nested: {inner: !<tag:example.org,2020:x>}, password: dummy secret words}",
+        expected: "{nested: {inner: !<tag:example.org,2020:x>}, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input:
+          "config: !<tag:example.org,2020:map> {label: !<tag:example.org,2020:x> 'a } b', password: dummy secret words}",
+        expected:
+          "config: !<tag:example.org,2020:map> {label: !<tag:example.org,2020:x> 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input:
+          "!<tag:example.org,2020:map> {label: !<tag:example.org,2020:x> 'a } b', password: dummy secret words}",
+        expected:
+          "!<tag:example.org,2020:map> {label: !<tag:example.org,2020:x> 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<tag:example.org,2020:x>\n  'a } b', password: dummy secret words}",
+        expected: "{label: !<tag:example.org,2020:x>\n  'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input:
+          "{label: !<tag:example.org,2020:x> # comment\n  'a } b', password: dummy secret words}",
+        expected:
+          "{label: !<tag:example.org,2020:x> # comment\n  'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: &a1 !<tag:example.org,2020:x> 'a } b', password: dummy secret words}",
+        expected: "{label: &a1 !<tag:example.org,2020:x> 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<tag:example.org,2020:x> &a1 'a } b', password: dummy secret words}",
+        expected: "{label: !<tag:example.org,2020:x> &a1 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "!<tag:example.org,2020:k> password: dummy secret words\nnext: ok",
+        expected: "!<tag:example.org,2020:k> password: [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "!<tag:example.org,2020:k> password: |-\n  dummy secret words\nnext: ok",
+        expected: "!<tag:example.org,2020:k> password: |-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "password: !<tag:example.org,2020:x>|-\n  dummy secret words\nnext: ok",
+        expected: "password: !<tag:example.org,2020:x>|-\n  [REDACTED:SECRET]\nnext: ok",
+        leaks: ["dummy", "secret", "words"],
+      },
+      // Non-verbatim tags (`!=`, bare `!`), `<` in plain scalars, empty `!<>`, and unclosed `!<...`
+      {
+        input: "{label: != 'a } b', password: dummy secret words}",
+        expected: "{label: != 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: ! 'a } b', password: dummy secret words}",
+        expected: "{label: ! 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{expr: a < b, c > d, password: dummy secret words}",
+        expected: "{expr: a < b, c > d, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{expr: a !< b, password: dummy secret words}",
+        expected: "{expr: a !< b, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<> 'a } b', password: dummy secret words}",
+        expected: "{label: !<> 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<unclosed, password: dummy secret words}",
+        expected: "{label: !<unclosed, password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<unclosed,password: dummy secret words}",
+        expected: "{label: !<unclosed,password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<unclosed 'a } b', password: dummy secret words}",
+        expected: "{label: !<unclosed 'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
+      {
+        input: "{label: !<unclosed\n  'a } b', password: dummy secret words}",
+        expected: "{label: !<unclosed\n  'a } b', password: [REDACTED:SECRET]}",
+        leaks: ["dummy", "secret", "words"],
+      },
       // Mid-plain-scalar quotes in YAML flow collections are literal characters, not quote openers
       {
         input: "{label: six ' feet, password: dummy secret words}",
@@ -2357,6 +2559,29 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
           expect(text.startsWith("{password: [REDACTED:SECRET], ")).toBe(true);
         },
       },
+      {
+        name: "repeated unclosed YAML verbatim tags in flow mapping",
+        build: (n) => `{${"!<,".repeat(n)} password: dummy secret words}`,
+        expectedCount: () => 1,
+        verify: (text) => {
+          expect(text).toContain("password: [REDACTED:SECRET]}");
+          expect(text).not.toContain("dummy");
+          expect(text).not.toContain("secret");
+          expect(text).not.toContain("words");
+        },
+      },
+      {
+        name: "long closed YAML verbatim tag with flow indicators",
+        build: (n) =>
+          `{label: !<tag:example.org,${"a,b:c[0]{1}".repeat(n)}> 'a } b', password: dummy secret words}`,
+        expectedCount: () => 1,
+        verify: (text) => {
+          expect(text).toContain("'a } b', password: [REDACTED:SECRET]}");
+          expect(text).not.toContain("dummy");
+          expect(text).not.toContain("secret");
+          expect(text).not.toContain("words");
+        },
+      },
     ];
 
     for (const workload of workloads) {
@@ -2378,6 +2603,13 @@ describe("Scrubber regression: backtick values and single/double-quoted KV keys"
       // For 10x input growth, O(n) scales ~10x while O(n^2) scales ~100x.
       expect(ratio).toBeLessThan(35);
       expect(largeMs).toBeLessThan(500);
+    }
+
+    // EOF and degenerate unclosed `!<...` inputs terminate immediately without false redactions
+    for (const edge of ["{label: !<", "{label: !<unclosed", "!<", "!<>", "{password: !<tag:example.org,2020:x>}"]) {
+      const res = scrubSecretsAndPii(edge, scrubOpts);
+      expect(res.text).toBe(edge);
+      expect(res.count).toBe(0);
     }
   });
 });
