@@ -32,6 +32,14 @@ export function parseGenericEventLine(rawLine: string, fallbackSeq = 0): RawAgen
   return { ...obj, id, ts } as unknown as RawAgentEvent;
 }
 
+interface GenericHistoryHandoff {
+  sourceLocation: string;
+  offset: number;
+  dev: number;
+  ino: number;
+  seq: number;
+}
+
 export class GenericJsonlAdapter implements PublisherAdapter {
   readonly kind = "custom" as const;
   private readonly filePath?: string;
@@ -40,6 +48,7 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     SessionDescriptor,
     { path: string; dev: number; ino: number }
   >();
+  private readonly historyHandoffs = new WeakMap<SessionDescriptor, GenericHistoryHandoff>();
 
   constructor(options: { filePath?: string; pollIntervalMs?: number } = {}) {
     this.filePath = options.filePath;
@@ -87,21 +96,61 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     });
     const events: RawAgentEvent[] = [];
     let seq = 0;
-    for (const line of raw.toString("utf8").split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
+
+    let cursor = 0;
+    let nlIdx = raw.indexOf(0x0a, cursor);
+    while (nlIdx !== -1) {
+      let lineEnd = nlIdx;
+      if (lineEnd > cursor && raw[lineEnd - 1] === 0x0d) {
+        lineEnd -= 1;
       }
-      seq += 1;
-      const ev = parseGenericEventLine(trimmed, seq);
-      if (ev) {
-        events.push(ev);
+      const trimmed = raw.subarray(cursor, lineEnd).toString("utf8").trim();
+      if (trimmed) {
+        seq += 1;
+        const ev = parseGenericEventLine(trimmed, seq);
+        if (ev) {
+          events.push(ev);
+        }
+      }
+      cursor = nlIdx + 1;
+      nlIdx = raw.indexOf(0x0a, cursor);
+    }
+
+    let handoffOffset = raw.length;
+    if (cursor < raw.length) {
+      const trimmed = raw.subarray(cursor).toString("utf8").trim();
+      if (trimmed) {
+        let isValidJson = false;
+        try {
+          JSON.parse(trimmed);
+          isValidJson = true;
+        } catch {
+          isValidJson = false;
+        }
+        if (isValidJson) {
+          seq += 1;
+          const ev = parseGenericEventLine(trimmed, seq);
+          if (ev) {
+            events.push(ev);
+          }
+        } else {
+          // Leave offset at the start of an incomplete trailing line so watch() parses it once finished.
+          handoffOffset = cursor;
+        }
       }
     }
+
     this.historyPins.set(session, {
       path: session.sourceLocation,
       dev: stat.dev,
       ino: stat.ino,
+    });
+    this.historyHandoffs.set(session, {
+      sourceLocation: session.sourceLocation,
+      offset: handoffOffset,
+      dev: stat.dev,
+      ino: stat.ino,
+      seq,
     });
     return events;
   }
@@ -111,19 +160,37 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const pendingHandoff = this.historyHandoffs.get(session);
     const historyPin = this.historyPins.get(session);
     const matchingHistoryPin = historyPin?.path === session.sourceLocation ? historyPin : undefined;
+    const matchingPinHandoff =
+      pendingHandoff !== undefined && pendingHandoff.sourceLocation === session.sourceLocation
+        ? pendingHandoff
+        : undefined;
     const hasExplicitPin = session.pinnedDev !== undefined || session.pinnedIno !== undefined;
-    const pinnedDev = hasExplicitPin ? session.pinnedDev : matchingHistoryPin?.dev;
-    const pinnedIno = hasExplicitPin ? session.pinnedIno : matchingHistoryPin?.ino;
+    const pinnedDev = hasExplicitPin
+      ? session.pinnedDev
+      : (matchingPinHandoff?.dev ?? matchingHistoryPin?.dev);
+    const pinnedIno = hasExplicitPin
+      ? session.pinnedIno
+      : (matchingPinHandoff?.ino ?? matchingHistoryPin?.ino);
     const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
-    let seq = 0;
+
+    const handoff =
+      session.startOffset === undefined &&
+      matchingPinHandoff !== undefined &&
+      (session.pinnedDev === undefined || session.pinnedDev === matchingPinHandoff.dev) &&
+      (session.pinnedIno === undefined || session.pinnedIno === matchingPinHandoff.ino)
+        ? matchingPinHandoff
+        : undefined;
+
+    let seq = handoff?.seq ?? 0;
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev,
       pinnedIno,
-      startOffset: session.startOffset,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
     let starting = true;
     let startupError: Error | undefined;
@@ -153,6 +220,11 @@ export class GenericJsonlAdapter implements PublisherAdapter {
     if (startupError || (strictPin && !tailer.isOpen)) {
       stop();
       throw startupError ?? new SourceLostError("Generic transcript failed to open during startup");
+    }
+    // Only consume the one-shot offset/sequence handoff AFTER the pinned tailer has opened and
+    // validated the file identity; failed watch() attempts keep the pin and handoff intact.
+    if (pendingHandoff !== undefined) {
+      this.historyHandoffs.delete(session);
     }
     return stop;
   }

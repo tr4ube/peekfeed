@@ -267,6 +267,18 @@ export class ClaudeSessionParser {
   >();
   private lineSeq = 0;
 
+  clone(): ClaudeSessionParser {
+    const copy = new ClaudeSessionParser();
+    copy.lineSeq = this.lineSeq;
+    for (const [key, value] of this.pendingSubagents) {
+      copy.pendingSubagents.set(key, { ...value });
+    }
+    for (const [key, value] of this.pendingTools) {
+      copy.pendingTools.set(key, { ...value });
+    }
+    return copy;
+  }
+
   parseLine(rawLine: string, fallbackTs = Date.now()): RawAgentEvent[] {
     let parsed: ClaudeRawLine;
     try {
@@ -567,6 +579,14 @@ function collectJsonlFiles(rootDir: string, maxDepth = 2): string[] {
   return results;
 }
 
+interface ClaudeHistoryHandoff {
+  sourceLocation: string;
+  offset: number;
+  dev: number;
+  ino: number;
+  parser: ClaudeSessionParser;
+}
+
 export class ClaudeCodeAdapter implements PublisherAdapter {
   readonly kind = "claude" as const;
   private readonly projectsDir?: string;
@@ -575,6 +595,7 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     SessionDescriptor,
     { path: string; dev: number; ino: number }
   >();
+  private readonly historyHandoffs = new WeakMap<SessionDescriptor, ClaudeHistoryHandoff>();
 
   constructor(options: ClaudeAdapterOptions = {}) {
     this.projectsDir = options.projectsDir;
@@ -636,17 +657,53 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     });
     const parser = new ClaudeSessionParser();
     const events: RawAgentEvent[] = [];
-    for (const line of raw.toString("utf8").split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue;
+
+    let cursor = 0;
+    let nlIdx = raw.indexOf(0x0a, cursor);
+    while (nlIdx !== -1) {
+      let lineEnd = nlIdx;
+      if (lineEnd > cursor && raw[lineEnd - 1] === 0x0d) {
+        lineEnd -= 1;
       }
-      events.push(...parser.parseLine(trimmed));
+      const trimmed = raw.subarray(cursor, lineEnd).toString("utf8").trim();
+      if (trimmed) {
+        events.push(...parser.parseLine(trimmed));
+      }
+      cursor = nlIdx + 1;
+      nlIdx = raw.indexOf(0x0a, cursor);
     }
+
+    let handoffOffset = raw.length;
+    if (cursor < raw.length) {
+      const trimmed = raw.subarray(cursor).toString("utf8").trim();
+      if (trimmed) {
+        let isValidJson = false;
+        try {
+          JSON.parse(trimmed);
+          isValidJson = true;
+        } catch {
+          isValidJson = false;
+        }
+        if (isValidJson) {
+          events.push(...parser.parseLine(trimmed));
+        } else {
+          // Leave offset at the start of an incomplete trailing line so watch() parses it once finished.
+          handoffOffset = cursor;
+        }
+      }
+    }
+
     this.historyPins.set(session, {
       path: session.sourceLocation,
       dev: stat.dev,
       ino: stat.ino,
+    });
+    this.historyHandoffs.set(session, {
+      sourceLocation: session.sourceLocation,
+      offset: handoffOffset,
+      dev: stat.dev,
+      ino: stat.ino,
+      parser,
     });
     return events;
   }
@@ -656,19 +713,37 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     onEvent: (event: RawAgentEvent) => void,
     onError?: (error: Error) => void,
   ): Promise<() => void> {
+    const pendingHandoff = this.historyHandoffs.get(session);
     const historyPin = this.historyPins.get(session);
     const matchingHistoryPin = historyPin?.path === session.sourceLocation ? historyPin : undefined;
+    const matchingPinHandoff =
+      pendingHandoff !== undefined && pendingHandoff.sourceLocation === session.sourceLocation
+        ? pendingHandoff
+        : undefined;
     const hasExplicitPin = session.pinnedDev !== undefined || session.pinnedIno !== undefined;
-    const pinnedDev = hasExplicitPin ? session.pinnedDev : matchingHistoryPin?.dev;
-    const pinnedIno = hasExplicitPin ? session.pinnedIno : matchingHistoryPin?.ino;
+    const pinnedDev = hasExplicitPin
+      ? session.pinnedDev
+      : (matchingPinHandoff?.dev ?? matchingHistoryPin?.dev);
+    const pinnedIno = hasExplicitPin
+      ? session.pinnedIno
+      : (matchingPinHandoff?.ino ?? matchingHistoryPin?.ino);
     const strictPin = pinnedDev !== undefined || pinnedIno !== undefined;
-    const parser = new ClaudeSessionParser();
+
+    const handoff =
+      session.startOffset === undefined &&
+      matchingPinHandoff !== undefined &&
+      (session.pinnedDev === undefined || session.pinnedDev === matchingPinHandoff.dev) &&
+      (session.pinnedIno === undefined || session.pinnedIno === matchingPinHandoff.ino)
+        ? matchingPinHandoff
+        : undefined;
+
+    const parser = handoff ? handoff.parser.clone() : new ClaudeSessionParser();
     const tailer = new JsonlFileTailer(session.sourceLocation, {
       startFrom: "end",
       pollIntervalMs: this.pollIntervalMs,
       pinnedDev,
       pinnedIno,
-      startOffset: session.startOffset,
+      startOffset: session.startOffset ?? handoff?.offset,
     });
     let starting = true;
     let startupError: Error | undefined;
@@ -696,6 +771,11 @@ export class ClaudeCodeAdapter implements PublisherAdapter {
     if (startupError || (strictPin && !tailer.isOpen)) {
       stop();
       throw startupError ?? new SourceLostError("Claude transcript failed to open during startup");
+    }
+    // Only consume the one-shot offset/parser handoff AFTER the pinned tailer has opened and
+    // validated the file identity; failed watch() attempts keep the pin and handoff intact.
+    if (pendingHandoff !== undefined) {
+      this.historyHandoffs.delete(session);
     }
     return stop;
   }

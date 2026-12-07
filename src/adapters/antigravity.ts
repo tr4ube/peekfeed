@@ -331,6 +331,10 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
   private readonly pollIntervalMs: number;
   private readonly beforeTailerStart?: () => void;
   private readonly beforeTailerDrain?: () => void;
+  private readonly historyPins = new WeakMap<
+    SessionDescriptor,
+    { path: string; dev: number; ino: number }
+  >();
   private readonly historyHandoffs = new WeakMap<SessionDescriptor, AntigravityHistoryHandoff>();
 
   constructor(options: AntigravityAdapterOptions = {}) {
@@ -508,6 +512,11 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
       }
     }
 
+    this.historyPins.set(session, {
+      path,
+      dev: fdStat.dev,
+      ino: fdStat.ino,
+    });
     this.historyHandoffs.set(session, {
       path,
       dev: fdStat.dev,
@@ -525,6 +534,7 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     onError?: (error: Error) => void,
   ): Promise<() => void> {
     const candidate = this.historyHandoffs.get(session);
+    const cachedPin = candidate ?? this.historyPins.get(session);
     const brainRoot = this.canonicalBrainDir();
     const root = brainRoot?.path;
     const source = resolve(session.sourceLocation);
@@ -534,27 +544,37 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     let handoff: AntigravityHistoryHandoff | undefined;
     let callerRepinnedAway = false;
     let startOffset = session.startOffset;
-    if (startOffset === undefined && candidate) {
-      const candidateMatchesFile =
-        candidate.path === path && stat.dev === candidate.dev && stat.ino === candidate.ino;
-      if (candidateMatchesFile) {
-        handoff = candidate;
-        startOffset = candidate.offset;
+    if (cachedPin) {
+      const cachedPinMatchesFile =
+        cachedPin.path === path && stat.dev === cachedPin.dev && stat.ino === cachedPin.ino;
+      if (cachedPinMatchesFile) {
+        if (startOffset === undefined && candidate) {
+          handoff = candidate;
+          startOffset = candidate.offset;
+        }
       } else {
+        const devChanged = stat.dev !== cachedPin.dev;
+        const inoChanged = stat.ino !== cachedPin.ino;
+        const pathChanged = path !== cachedPin.path;
+        const devRefreshed =
+          !devChanged || (session.pinnedDev !== undefined && session.pinnedDev === stat.dev);
+        const inoRefreshed =
+          !inoChanged || (session.pinnedIno !== undefined && session.pinnedIno === stat.ino);
         callerRepinnedAway =
-          (session.pinnedDev !== undefined && session.pinnedDev !== candidate.dev) ||
-          (session.pinnedIno !== undefined && session.pinnedIno !== candidate.ino);
+          (devChanged || inoChanged) && !pathChanged && devRefreshed && inoRefreshed;
         if (!callerRepinnedAway) {
           throw new SourceLostError("Antigravity transcript identity changed after history read");
         }
         // Caller explicitly refreshed the descriptor pins to a replacement file after rotation;
-        // discard the stale handoff and start fresh from byte 0 rather than applying the old offset/parser.
-        startOffset = 0;
+        // discard any stale handoff and start fresh from byte 0 unless an explicit startOffset was supplied.
+        startOffset ??= 0;
       }
     }
 
-    const pinnedDev = session.pinnedDev ?? handoff?.dev ?? stat.dev;
-    const pinnedIno = session.pinnedIno ?? handoff?.ino ?? stat.ino;
+    const pinnedDev =
+      session.pinnedDev ?? (callerRepinnedAway ? stat.dev : cachedPin?.dev) ?? stat.dev;
+    const pinnedIno =
+      session.pinnedIno ?? (callerRepinnedAway ? stat.ino : cachedPin?.ino) ?? stat.ino;
     // Clone the handoff parser so a startup open/drain or initial-delivery failure never mutates
     // the preserved handoff sequence state before a caller retries watch().
     const parser = handoff ? handoff.parser.clone() : new AntigravitySessionParser();
@@ -685,6 +705,13 @@ export class AntigravityTranscriptAdapter implements PublisherAdapter {
     starting = false;
     if (candidate) {
       this.historyHandoffs.delete(session);
+    }
+    if (cachedPin) {
+      this.historyPins.set(session, {
+        path,
+        dev: pinnedDev,
+        ino: pinnedIno,
+      });
     }
 
     return () => {

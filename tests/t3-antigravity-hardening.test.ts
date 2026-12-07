@@ -8441,4 +8441,477 @@ describe("Antigravity transcript adapter hardening", () => {
     ).rejects.toThrow(SourceLostError);
     expect(symIngested).toEqual([]);
   });
+
+  test("AntigravityTranscriptAdapter watch() with explicit startOffset=0 enforces cached readHistory identity and rejects rotated replacement inode until explicitly repinned", async () => {
+    const fixture = createFixture();
+    const filePath = join(fixture, "agy-explicit-offset-rotate.jsonl");
+    const replacementPath = join(fixture, "agy-explicit-offset-replacement.jsonl");
+
+    writeFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Original history line" }) + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      replacementPath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 90, content: "Replacement secret line" }) + "\n",
+      "utf8",
+    );
+
+    const adapter = new AntigravityTranscriptAdapter({ pollIntervalMs: POLL_MS });
+    const desc = AntigravityTranscriptAdapter.descriptorForFile(filePath);
+    expect(desc.pinnedDev).toBeUndefined();
+    expect(desc.pinnedIno).toBeUndefined();
+
+    const history = await adapter.readHistory(desc);
+    expect(history).toMatchObject([{ id: "agy-1-user", kind: "message", text: "Original history line" }]);
+
+    // Rotate transcript to a new inode after readHistory().
+    renameSync(replacementPath, filePath);
+    const replacementStat = statSync(filePath);
+
+    const emitted: RawAgentEvent[] = [];
+    const errors: Error[] = [];
+
+    // Setting explicit startOffset=0 must NOT bypass the cached identity check.
+    desc.startOffset = 0;
+    await expect(
+      adapter.watch(
+        desc,
+        (ev) => emitted.push(ev),
+        (err) => errors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+
+    // Retrying with or without startOffset=0 must continue rejecting the replacement inode.
+    await expect(
+      adapter.watch(
+        desc,
+        (ev) => emitted.push(ev),
+        (err) => errors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+    delete desc.startOffset;
+    await expect(
+      adapter.watch(
+        desc,
+        (ev) => emitted.push(ev),
+        (err) => errors.push(err),
+      ),
+    ).rejects.toThrow(SourceLostError);
+
+    appendFileSync(
+      filePath,
+      JSON.stringify({ type: "USER_INPUT", step_index: 91, content: "Should never publish" }) + "\n",
+      "utf8",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(emitted).toEqual([]);
+    expect(errors).toEqual([]);
+
+    // Explicit identity refresh (setting pinnedDev/pinnedIno to the replacement inode) allows watch()
+    // to adopt the replacement file and replay from startOffset=0.
+    desc.pinnedDev = replacementStat.dev;
+    desc.pinnedIno = replacementStat.ino;
+    desc.startOffset = 0;
+    const stopRepinned = await adapter.watch(
+      desc,
+      (ev) => emitted.push(ev),
+      (err) => errors.push(err),
+    );
+    try {
+      await until(() => emitted.length >= 2);
+      expect(errors).toEqual([]);
+      expect(emitted.map((ev) => ev.id)).toEqual(["agy-90-user", "agy-91-user"]);
+    } finally {
+      stopRepinned();
+    }
+
+    // Even AFTER a successful watch() consumes the one-shot handoff, a subsequent rotation on an
+    // unpinned descriptor with explicit startOffset=0 must still fail closed on the cached history pin.
+    const filePath2 = join(fixture, "agy-post-watch-rotate.jsonl");
+    const replacementPath2 = join(fixture, "agy-post-watch-replacement.jsonl");
+    writeFileSync(
+      filePath2,
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "Post-watch original" }) + "\n",
+      "utf8",
+    );
+    const desc2 = AntigravityTranscriptAdapter.descriptorForFile(filePath2);
+    await adapter.readHistory(desc2);
+    const stopInitial = await adapter.watch(desc2, () => {});
+    stopInitial();
+
+    writeFileSync(
+      replacementPath2,
+      JSON.stringify({ type: "USER_INPUT", step_index: 99, content: "Post-watch replacement" }) + "\n",
+      "utf8",
+    );
+    renameSync(replacementPath2, filePath2);
+
+    const postWatchEmitted: RawAgentEvent[] = [];
+    desc2.startOffset = 0;
+    await expect(
+      adapter.watch(desc2, (ev) => postWatchEmitted.push(ev)),
+    ).rejects.toThrow(SourceLostError);
+    expect(postWatchEmitted).toEqual([]);
+  });
+
+  test("ClaudeCodeAdapter and GenericJsonlAdapter preserve byte boundary, pending tool/subagent state, and monotonic sequence across readHistory-to-watch", async () => {
+    const fixture = createFixture();
+    const workspaceDir = join(fixture, "repo");
+    mkdirSync(workspaceDir, { recursive: true });
+
+    // 1. ClaudeCodeAdapter: same-inode append between readHistory and watch + tool_use/subagent
+    //    started in history whose tool_result arrives both in the gap and after watch starts.
+    const claudePath = join(fixture, "claude-boundary.jsonl");
+    const claudeHistoryLines = [
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-12-07T04:00:00.000Z",
+        cwd: workspaceDir,
+        message: { role: "user", content: "Inspect project files" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "asst-tools-1",
+        timestamp: "2026-12-07T04:00:01.000Z",
+        cwd: workspaceDir,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_gap_1",
+              name: "Bash",
+              input: { command: "echo gap-check", description: "Run gap check" },
+            },
+            {
+              type: "tool_use",
+              id: "toolu_live_2",
+              name: "Bash",
+              input: { command: "echo live-check", description: "Run live check" },
+            },
+            {
+              type: "tool_use",
+              id: "toolu_sub_3",
+              name: "Task",
+              input: { description: "Audit module", prompt: "Inspect module exports" },
+            },
+          ],
+        },
+      }),
+    ];
+    writeFileSync(claudePath, `${claudeHistoryLines.join("\n")}\n`, "utf8");
+
+    const claudeAdapter = new ClaudeCodeAdapter({ pollIntervalMs: POLL_MS });
+    const claudeDesc = ClaudeCodeAdapter.descriptorForFile(claudePath);
+    const claudeHistory = await claudeAdapter.readHistory(claudeDesc);
+    expect(claudeHistory).toMatchObject([
+      { id: "claude-1:user", kind: "message", role: "user", text: "Inspect project files" },
+      { id: "asst-tools-1:tool:1", kind: "tool_call", toolName: "Bash", summary: "Bash: Run gap check" },
+      { id: "asst-tools-1:tool:2", kind: "tool_call", toolName: "Bash", summary: "Bash: Run live check" },
+      { id: "asst-tools-1:substart:3", kind: "subagent_event", childId: "toolu_sub_3", status: "running" },
+    ]);
+
+    // Append complete records to the SAME inode AFTER readHistory() and BEFORE watch().
+    const claudeGapLines = [
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-12-07T04:00:02.000Z",
+        cwd: workspaceDir,
+        message: { role: "user", content: "Follow-up in gap" },
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "usr-gap-res",
+        timestamp: "2026-12-07T04:00:03.000Z",
+        cwd: workspaceDir,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_gap_1",
+              content: "gap-check-ok",
+            },
+          ],
+        },
+      }),
+    ];
+    appendFileSync(claudePath, `${claudeGapLines.join("\n")}\n`, "utf8");
+
+    const claudeLive: RawAgentEvent[] = [];
+    const claudeErrors: Error[] = [];
+    const stopClaude = await claudeAdapter.watch(
+      claudeDesc,
+      (ev) => claudeLive.push(ev),
+      (err) => claudeErrors.push(err),
+    );
+    try {
+      // Gap records must be delivered without loss and with monotonic fallback lineSeq (claude-3).
+      await until(() => claudeLive.length >= 2);
+      expect(claudeLive.slice(0, 2)).toMatchObject([
+        { id: "claude-3:user", kind: "message", role: "user", text: "Follow-up in gap" },
+        {
+          id: "usr-gap-res:res:1",
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Bash: Run gap check (completed)",
+          rawStdout: "gap-check-ok",
+        },
+      ]);
+
+      // Tool result and subagent result for history tool_use calls arriving AFTER watch() starts
+      // must still match preserved pendingTools / pendingSubagents.
+      const claudeAfterWatchLines = [
+        JSON.stringify({
+          type: "user",
+          uuid: "usr-live-res",
+          timestamp: "2026-12-07T04:00:04.000Z",
+          cwd: workspaceDir,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_live_2",
+                content: "live-check-ok",
+              },
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_sub_3",
+                content: "Subagent audit finished cleanly",
+              },
+            ],
+          },
+        }),
+      ];
+      appendFileSync(claudePath, `${claudeAfterWatchLines.join("\n")}\n`, "utf8");
+
+      await until(() => claudeLive.length >= 4);
+      expect(claudeErrors).toEqual([]);
+      expect(claudeLive.slice(2, 4)).toMatchObject([
+        {
+          id: "usr-live-res:res:1",
+          kind: "tool_call",
+          toolName: "Bash",
+          summary: "Bash: Run live check (completed)",
+          rawStdout: "live-check-ok",
+        },
+        {
+          id: "usr-live-res:subdone:2",
+          kind: "subagent_event",
+          childId: "toolu_sub_3",
+          title: "Audit module",
+          status: "done",
+          summary: "Subagent audit finished cleanly",
+        },
+      ]);
+    } finally {
+      stopClaude();
+    }
+
+    // 2. GenericJsonlAdapter: same-inode append between readHistory and watch preserves byte offset
+    //    and monotonic fallback ID sequence without reusing IDs from history (and handles partial trailing line).
+    const genericPath = join(fixture, "generic-boundary.jsonl");
+    const partialThirdLine = JSON.stringify({
+      ts: 1_700_000_000_003,
+      kind: "message",
+      role: "assistant",
+      text: "Partial line finished in gap",
+    });
+    const splitAt = Math.floor(partialThirdLine.length / 2);
+    writeFileSync(
+      genericPath,
+      [
+        JSON.stringify({ ts: 1_700_000_000_001, kind: "message", role: "user", text: "History 1" }),
+        JSON.stringify({ ts: 1_700_000_000_002, kind: "message", role: "assistant", text: "History 2" }),
+      ].join("\n") +
+        "\n" +
+        partialThirdLine.slice(0, splitAt),
+      "utf8",
+    );
+
+    const genericAdapter = new GenericJsonlAdapter({ filePath: genericPath, pollIntervalMs: POLL_MS });
+    const genericDesc = GenericJsonlAdapter.descriptorForFile(genericPath);
+    const genericHistory = await genericAdapter.readHistory(genericDesc);
+    expect(genericHistory).toMatchObject([
+      { id: "generic-1", kind: "message", role: "user", text: "History 1" },
+      { id: "generic-2", kind: "message", role: "assistant", text: "History 2" },
+    ]);
+
+    // Finish the trailing partial line AND append another complete record BEFORE watch() starts.
+    appendFileSync(
+      genericPath,
+      partialThirdLine.slice(splitAt) +
+        "\n" +
+        JSON.stringify({ ts: 1_700_000_000_004, kind: "message", role: "user", text: "Complete gap record" }) +
+        "\n",
+      "utf8",
+    );
+
+    const genericLive: RawAgentEvent[] = [];
+    const genericErrors: Error[] = [];
+    const stopGeneric = await genericAdapter.watch(
+      genericDesc,
+      (ev) => genericLive.push(ev),
+      (err) => genericErrors.push(err),
+    );
+    try {
+      await until(() => genericLive.length >= 2);
+      expect(genericLive.slice(0, 2)).toMatchObject([
+        { id: "generic-3", kind: "message", role: "assistant", text: "Partial line finished in gap" },
+        { id: "generic-4", kind: "message", role: "user", text: "Complete gap record" },
+      ]);
+
+      appendFileSync(
+        genericPath,
+        JSON.stringify({ ts: 1_700_000_000_005, kind: "message", role: "assistant", text: "Live record" }) + "\n",
+        "utf8",
+      );
+      await until(() => genericLive.length >= 3);
+      expect(genericErrors).toEqual([]);
+      expect(genericLive[2]).toMatchObject({
+        id: "generic-5",
+        kind: "message",
+        role: "assistant",
+        text: "Live record",
+      });
+
+      const allGenericIds = [...genericHistory, ...genericLive].map((ev) => ev.id);
+      expect(allGenericIds).toEqual(["generic-1", "generic-2", "generic-3", "generic-4", "generic-5"]);
+    } finally {
+      stopGeneric();
+    }
+  });
+
+  test("t3-thread parseItem uses parsed section target path for unambiguous header-first patches and never emits raw diff header as filePath", () => {
+    const modifyPatch = [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -1 +1 @@",
+      "-export const version = 1;",
+      "+export const version = 2;",
+    ].join("\n");
+
+    const createPatch = [
+      "diff --git a/src/created.ts b/src/created.ts",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/src/created.ts",
+      "@@ -0,0 +1 @@",
+      "+export const created = true;",
+    ].join("\n");
+
+    const unifiedCreatePatch = [
+      "--- /dev/null",
+      "+++ b/src/unified-new.ts",
+      "@@ -0,0 +1 @@",
+      "+export const unified = true;",
+    ].join("\n");
+
+    const unifiedDeletePatch = [
+      "--- a/src/unified-old.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const removed = true;",
+    ].join("\n");
+
+    const renamePatch = [
+      "diff --git a/src/old-name.ts b/src/new-name.ts",
+      "similarity index 100%",
+      "rename from src/old-name.ts",
+      "rename to src/new-name.ts",
+    ].join("\n");
+
+    const noPrefixPatch = [
+      "diff --git a/real.ts a/real.ts",
+      "--- a/real.ts",
+      "+++ a/real.ts",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    const quotedSpacePatch = [
+      'diff --git "a/src/my app.ts" "b/src/my app.ts"',
+      '--- "a/src/my app.ts"',
+      '+++ "b/src/my app.ts"',
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    const events = parseT3ThreadItems([
+      threadItem(950, { type: "file_change", text: modifyPatch }),
+      threadItem(951, { type: "file_change", text: createPatch }),
+      threadItem(952, { type: "file_change", text: unifiedCreatePatch }),
+      threadItem(953, { type: "file_change", text: unifiedDeletePatch }),
+      threadItem(954, { type: "file_change", text: renamePatch }),
+      threadItem(955, { type: "file_change", text: noPrefixPatch }),
+      threadItem(956, { type: "file_change", text: quotedSpacePatch }),
+    ]);
+
+    expect(events).toMatchObject([
+      { kind: "file_change", filePath: "src/app.ts", changeType: "modify" },
+      { kind: "file_change", filePath: "src/created.ts", changeType: "create" },
+      { kind: "file_change", filePath: "src/unified-new.ts", changeType: "create" },
+      { kind: "file_change", filePath: "src/unified-old.ts", changeType: "delete" },
+      { kind: "file_change", filePath: "src/new-name.ts", changeType: "rename" },
+      { kind: "file_change", filePath: "a/real.ts", changeType: "modify" },
+      { kind: "file_change", filePath: "src/my app.ts", changeType: "modify" },
+    ]);
+    for (const ev of events) {
+      expect(ev.kind).toBe("file_change");
+      if (ev.kind === "file_change") {
+        expect(ev.filePath.startsWith("diff --git ")).toBe(false);
+        expect(ev.filePath.startsWith("--- ")).toBe(false);
+      }
+    }
+    expect(events[4]!.context?.extraPaths).toContain("src/old-name.ts");
+
+    // Multi-file and ambiguous header-first patches without explicit item.filePath must fail closed
+    // instead of publishing a raw `diff --git ...` / `--- ...` / `@@ ...` header line as filePath.
+    const multiFileHeaderFirst = [
+      "diff --git a/src/first.ts b/src/first.ts",
+      "--- a/src/first.ts",
+      "+++ b/src/first.ts",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/src/second.ts b/src/second.ts",
+      "--- a/src/second.ts",
+      "+++ b/src/second.ts",
+      "@@ -1 +1 @@",
+      "-c",
+      "+d",
+    ].join("\n");
+
+    const ambiguousDiffGitHeader = [
+      "diff --git a/foo b/bar b/baz b/qux",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+
+    const hunkOnlyPatch = ["@@ -1 +1 @@", "-old", "+new"].join("\n");
+    const devNullOnlyPatch = ["--- /dev/null", "+++ /dev/null"].join("\n");
+    const blockedHeaderFirst = [
+      "diff --git a/.env b/.env",
+      "--- a/.env",
+      "+++ b/.env",
+      "@@ -1 +1 @@",
+      "+SYNTHETIC_KEY=dummy",
+    ].join("\n");
+
+    const rejected = parseT3ThreadItems([
+      threadItem(960, { type: "file_change", text: multiFileHeaderFirst }),
+      threadItem(961, { type: "file_change", text: ambiguousDiffGitHeader }),
+      threadItem(962, { type: "file_change", text: hunkOnlyPatch }),
+      threadItem(963, { type: "file_change", text: devNullOnlyPatch }),
+      threadItem(964, { type: "file_change", text: blockedHeaderFirst }),
+    ]);
+    expect(rejected).toEqual([]);
+  });
 });
