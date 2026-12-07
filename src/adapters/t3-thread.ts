@@ -853,9 +853,29 @@ function isPreShareInitialItem(
   return sourceTs === undefined || sourceTs < sinceTs;
 }
 
+function isValidTruncationMetadata(item: Record<string, unknown>): boolean {
+  const { textTruncated, nextTextOffset } = item;
+  if (textTruncated !== undefined && typeof textTruncated !== "boolean") {
+    return false;
+  }
+  if (
+    nextTextOffset !== undefined &&
+    nextTextOffset !== null &&
+    (typeof nextTextOffset !== "number" ||
+      !Number.isSafeInteger(nextTextOffset) ||
+      nextTextOffset < 0)
+  ) {
+    return false;
+  }
+  if (nextTextOffset !== undefined && nextTextOffset !== null && textTruncated !== true) {
+    return false;
+  }
+  return true;
+}
+
 function parseItem(item: T3ThreadItem, fallbackTs = Date.now()): RawAgentEvent | undefined {
   const sourceThread = getItemSourceThreadId(item);
-  if (!sourceThread.valid) {
+  if (!sourceThread.valid || !isValidTruncationMetadata(item)) {
     return;
   }
   const sourceTs = parseSourceTimestamp(item);
@@ -1083,7 +1103,8 @@ export function unwrapT3ThreadRead(raw: unknown): T3ThreadReadResult {
       (item.title != null && typeof item.title !== "string") ||
       (item.updatedAt != null && typeof item.updatedAt !== "string") ||
       (item.sourceThreadId != null && typeof item.sourceThreadId !== "string") ||
-      (item.threadId != null && typeof item.threadId !== "string")
+      (item.threadId != null && typeof item.threadId !== "string") ||
+      !isValidTruncationMetadata(item)
     ) {
       throw new Error("Invalid item in t3_thread_read");
     }
@@ -2618,7 +2639,7 @@ export function reduceT3ThreadPage(
   const filteredItems: T3ThreadItem[] = [];
   for (const item of page.items) {
     const eff = getEffectiveSourceThreadId(item, pageThreadId);
-    if (!eff.valid) continue;
+    if (!eff.valid || !isValidTruncationMetadata(item)) continue;
     rawHighWaterMark = Math.max(rawHighWaterMark, item.position);
     const key = itemTrackingKey(eff.value, item.itemId);
     if (isStaleItemRevision(item, runningTimestamps.get(key), completedItems.get(key))) {

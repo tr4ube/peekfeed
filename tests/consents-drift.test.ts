@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync,
+  symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DirectoryConsentStore } from "../src/adapters/consents.ts";
 import {
   analyzeDiscoveredSessions, discoverSessions, resolveExplicitSourcePath, type DiscoveredSession,
@@ -87,6 +88,164 @@ describe("directory consents", () => {
     expect(() => store.grant("antigravity", target)).toThrow(/symlink/);
     expect(store.hasValidConsent("antigravity", target)).toBe(false);
     expect(lstatSync(storeFile).isSymbolicLink()).toBe(true);
+  });
+
+  test("serializes concurrent cross-process grant and revoke so revoked consent is never restored", async () => {
+    const root = fixture();
+    const configDir = join(root, "config", "peekfeed");
+    const dirA = join(root, "brain-a");
+    const dirB = join(root, "brain-b");
+    const dirC = join(root, "brain-c");
+    mkdirSync(dirA);
+    mkdirSync(dirB);
+    mkdirSync(dirC);
+
+    const store = new DirectoryConsentStore({ configDir });
+    const consentsModuleUrl = Bun.pathToFileURL(resolve(import.meta.dir, "../src/adapters/consents.ts")).href;
+
+    // 1. Deterministic overlap: hold the consent lock in a child process while it revokes dirA,
+    //    and invoke grant(dirB) from this process while the lock is held. grant(dirB) must wait
+    //    for the lock, re-read the updated store inside the lock, and never restore dirA.
+    const grantA = store.grant("antigravity", dirA);
+    const readyFile = join(root, "holder-ready");
+    const holderScript = `
+      import { openSync, writeFileSync, closeSync, constants, unlinkSync, chmodSync } from "node:fs";
+      import { join } from "node:path";
+      const [configDir, readyFile, revokeId] = process.argv.slice(1);
+      const lockPath = join(configDir, ".consents.lock");
+      const fd = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, owner: "synthetic-holder", createdAt: Date.now() }) + "\\n");
+      closeSync(fd);
+      chmodSync(lockPath, 0o600);
+      writeFileSync(readyFile, "ready");
+      await Bun.sleep(100);
+      // Simulate the holder revoking grantA before releasing its lock.
+      const storePath = join(configDir, "consents.json");
+      const grants = JSON.parse(await Bun.file(storePath).text()).filter((g) => g.id !== revokeId);
+      writeFileSync(storePath, JSON.stringify(grants) + "\\n");
+      chmodSync(storePath, 0o600);
+      unlinkSync(lockPath);
+    `;
+    const holder = Bun.spawn([process.execPath, "-e", holderScript, configDir, readyFile, grantA.id], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const waitDeadline = Date.now() + 3_000;
+    while (!existsSync(readyFile) && Date.now() < waitDeadline) {
+      await Bun.sleep(5);
+    }
+    expect(existsSync(readyFile)).toBe(true);
+
+    const grantB = store.grant("antigravity", dirB);
+    const holderExit = await holder.exited;
+    expect(holderExit).toBe(0);
+    expect(store.hasValidConsent("antigravity", dirA)).toBe(false);
+    expect(store.hasValidConsent("antigravity", dirB)).toBe(true);
+    expect(store.list().map((entry) => entry.id)).toEqual([grantB.id]);
+
+    // 2. Repeated overlapping multi-process grant + revoke + grant races.
+    const workerScript = `
+      import { DirectoryConsentStore } from ${JSON.stringify(consentsModuleUrl)};
+      const [mode, configDir, arg] = process.argv.slice(1);
+      const store = new DirectoryConsentStore({ configDir, lockTimeoutMs: 5000 });
+      if (mode === "grant") {
+        store.grant("antigravity", arg);
+      } else if (mode === "revoke") {
+        store.revoke(arg);
+      }
+    `;
+    for (let round = 0; round < 6; round += 1) {
+      const freshA = store.grant("antigravity", dirA);
+      store.revoke(grantB.id);
+      for (const entry of store.list()) {
+        if (entry.realpath !== dirA) store.revoke(entry.id);
+      }
+      expect(store.list().map((entry) => entry.realpath)).toEqual([dirA]);
+
+      const revokeProc = Bun.spawn([process.execPath, "-e", workerScript, "revoke", configDir, freshA.id], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const grantBProc = Bun.spawn([process.execPath, "-e", workerScript, "grant", configDir, dirB], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const grantCProc = Bun.spawn([process.execPath, "-e", workerScript, "grant", configDir, dirC], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [rcRevoke, rcGrantB, rcGrantC] = await Promise.all([
+        revokeProc.exited,
+        grantBProc.exited,
+        grantCProc.exited,
+      ]);
+      expect([rcRevoke, rcGrantB, rcGrantC]).toEqual([0, 0, 0]);
+      const finalPaths = store.list().map((entry) => entry.realpath).sort();
+      expect(finalPaths).toEqual([dirB, dirC].sort());
+      expect(store.hasValidConsent("antigravity", dirA)).toBe(false);
+      expect(store.hasValidConsent("antigravity", dirB)).toBe(true);
+      expect(store.hasValidConsent("antigravity", dirC)).toBe(true);
+    }
+
+    // Lock and staging files must be cleaned up cleanly.
+    expect(readdirSync(configDir).filter((name) => name.includes(".lock") || name.includes("stage"))).toEqual([]);
+  });
+
+  test("recovers stale dead-PID and expired corrupt locks while failing closed on symlinks and live contention", async () => {
+    const root = fixture();
+    const configDir = join(root, "config");
+    const targetA = join(root, "target-a");
+    const targetB = join(root, "target-b");
+    mkdirSync(configDir, { mode: 0o700 });
+    mkdirSync(targetA);
+    mkdirSync(targetB);
+
+    const lockPath = join(configDir, ".consents.lock");
+    const store = new DirectoryConsentStore({ configDir, lockTimeoutMs: 2_000, staleLockMs: 50 });
+
+    // 1. Dead-PID stale lock is recovered safely without leaving reclaim artifacts behind.
+    const exitedChild = Bun.spawn([process.execPath, "-e", "process.exit(0)"]);
+    const deadPid = exitedChild.pid;
+    await exitedChild.exited;
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadPid, owner: "dead-owner", createdAt: Date.now() - 10_000 }) + "\n",
+    );
+    chmodSync(lockPath, 0o600);
+
+    const grantA = store.grant("antigravity", targetA);
+    expect(store.hasValidConsent("antigravity", targetA)).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(readdirSync(configDir).filter((name) => name.includes("reclaim"))).toEqual([]);
+
+    // 2. Corrupt expired lock (empty file older than staleLockMs) is recovered cleanly.
+    writeFileSync(lockPath, "");
+    chmodSync(lockPath, 0o600);
+    const expired = new Date(Date.now() - 5_000);
+    utimesSync(lockPath, expired, expired);
+
+    const grantB = store.grant("antigravity", targetB);
+    expect(store.list().map((entry) => entry.id).sort()).toEqual([grantA.id, grantB.id].sort());
+    expect(existsSync(lockPath)).toBe(false);
+
+    // 3. Live-PID lock causes bounded wait timeout without stealing or unlinking the live lock.
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, owner: "live-holder", createdAt: Date.now() }) + "\n",
+    );
+    chmodSync(lockPath, 0o600);
+    const shortTimeoutStore = new DirectoryConsentStore({ configDir, lockTimeoutMs: 40, staleLockMs: 50 });
+    expect(() => shortTimeoutStore.revoke(grantA.id)).toThrow(/Timed out waiting for consent store lock/);
+    expect(existsSync(lockPath)).toBe(true);
+    rmSync(lockPath);
+
+    // 4. Pre-planted symlink at .consents.lock fails closed and is never followed or unlinked.
+    const decoy = join(root, "lock-decoy");
+    writeFileSync(decoy, "decoy");
+    symlinkSync(decoy, lockPath, "file");
+    expect(() => store.grant("antigravity", targetA)).toThrow(/symlink/);
+    expect(() => store.revoke(grantA.id)).toThrow(/symlink/);
+    expect(lstatSync(lockPath).isSymbolicLink()).toBe(true);
   });
 });
 

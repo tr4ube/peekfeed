@@ -54,6 +54,7 @@ import {
   T3ReplayCapacityError,
   T3ThreadAdapter,
   TRUNCATED_TEXT_OMISSION_MARKER,
+  unwrapT3ThreadRead,
   type T3ThreadFetcher,
   type T3ThreadItem,
 } from "../src/adapters/t3-thread.ts";
@@ -19151,5 +19152,187 @@ describe("Antigravity transcript adapter hardening", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("Astra PR25 Review Finding 2: malformed textTruncated or inconsistent nextTextOffset fails closed and never publishes an incomplete file_change", async () => {
+    const visiblePrefix =
+      "diff --git a/src/app.ts b/src/app.ts\n" +
+      "--- a/src/app.ts\n" +
+      "+++ b/src/app.ts\n" +
+      "@@ -1 +1 @@\n" +
+      "-export const ok = 1;\n" +
+      "+export const ok = 2;\n";
+
+    const makePage = (item: Record<string, unknown>) => ({
+      threadId: "synthetic-malformed-truncation",
+      items: [
+        {
+          itemId: "fc-malformed",
+          position: 1,
+          type: "file_change",
+          status: "completed",
+          text: visiblePrefix,
+          ...item,
+        },
+      ],
+      hasMore: false,
+      nextPosition: 1,
+    });
+
+    // 1. Wire validation boundary rejects every non-boolean textTruncated, invalid nextTextOffset,
+    //    or inconsistent nextTextOffset when textTruncated !== true.
+    const invalidWireCases: Array<{ label: string; fields: Record<string, unknown> }> = [
+      { label: 'string "true" with offset', fields: { textTruncated: "true", nextTextOffset: visiblePrefix.length } },
+      { label: 'string "true" without offset', fields: { textTruncated: "true" } },
+      { label: 'string "false"', fields: { textTruncated: "false", nextTextOffset: null } },
+      { label: "numeric 1 with offset", fields: { textTruncated: 1, nextTextOffset: visiblePrefix.length } },
+      { label: "numeric 0", fields: { textTruncated: 0, nextTextOffset: null } },
+      { label: "null textTruncated", fields: { textTruncated: null, nextTextOffset: null } },
+      { label: "object textTruncated", fields: { textTruncated: {} } },
+      { label: "false with positive nextTextOffset", fields: { textTruncated: false, nextTextOffset: visiblePrefix.length } },
+      { label: "undefined with positive nextTextOffset", fields: { nextTextOffset: visiblePrefix.length } },
+      { label: "false with zero nextTextOffset", fields: { textTruncated: false, nextTextOffset: 0 } },
+      { label: "undefined with zero nextTextOffset", fields: { nextTextOffset: 0 } },
+      { label: "true with negative nextTextOffset", fields: { textTruncated: true, nextTextOffset: -1 } },
+      { label: "true with float nextTextOffset", fields: { textTruncated: true, nextTextOffset: 1.5 } },
+      { label: "true with string nextTextOffset", fields: { textTruncated: true, nextTextOffset: String(visiblePrefix.length) } },
+      { label: "true with NaN nextTextOffset", fields: { textTruncated: true, nextTextOffset: Number.NaN } },
+      { label: "true with Infinity nextTextOffset", fields: { textTruncated: true, nextTextOffset: Number.POSITIVE_INFINITY } },
+      {
+        label: "true with unsafe integer nextTextOffset",
+        fields: { textTruncated: true, nextTextOffset: Number.MAX_SAFE_INTEGER + 1 },
+      },
+    ];
+
+    for (const { label, fields } of invalidWireCases) {
+      const page = makePage(fields);
+      expect(() => unwrapT3ThreadRead(page), label).toThrow(/Invalid item in t3_thread_read/);
+
+      const ingest = new T3IngestState();
+      expect(() => ingest.ingestPage(page), label).toThrow(/Invalid item in t3_thread_read/);
+
+      // Direct internal callers also fail closed and emit zero file_change events.
+      const malformedItem = page.items[0] as unknown as T3ThreadItem;
+      expect(parseT3ThreadItems([malformedItem]), label).toEqual([]);
+      const reduced = reduceT3ThreadPage(
+        { ...page, nextPosition: null } as unknown as Parameters<typeof reduceT3ThreadPage>[0],
+        undefined,
+      );
+      expect(reduced.updates, label).toEqual([]);
+      expect(reduced.nextCursor.afterPosition, label).toBe(-1);
+    }
+
+    // 2. Valid wire combinations continue to be accepted by unwrapT3ThreadRead.
+    const validWireCases: Array<Record<string, unknown>> = [
+      {},
+      { textTruncated: false },
+      { textTruncated: false, nextTextOffset: null },
+      { nextTextOffset: null },
+      { textTruncated: true },
+      { textTruncated: true, nextTextOffset: null },
+      { textTruncated: true, nextTextOffset: 0 },
+      { textTruncated: true, nextTextOffset: visiblePrefix.length },
+    ];
+    for (const fields of validWireCases) {
+      expect(unwrapT3ThreadRead(makePage(fields)).items).toHaveLength(1);
+    }
+
+    // 3. T3ThreadAdapter readHistory() and watch() fail closed on malformed base items
+    //    and never publish the visible file_change prefix.
+    for (const fields of [
+      { textTruncated: "true", nextTextOffset: visiblePrefix.length },
+      { textTruncated: 1, nextTextOffset: visiblePrefix.length },
+      { textTruncated: false, nextTextOffset: visiblePrefix.length },
+      { nextTextOffset: visiblePrefix.length },
+    ]) {
+      const page = makePage(fields);
+      const adapter = new T3ThreadAdapter({
+        threadId: "synthetic-malformed-truncation",
+        pollIntervalMs: POLL_MS,
+        fetcher: async () => page as unknown as Awaited<ReturnType<T3ThreadFetcher>>,
+      });
+      const [session] = await adapter.discoverSessions();
+      await expect(adapter.readHistory(session!)).rejects.toThrow(/Invalid item in t3_thread_read/);
+
+      let livePolls = 0;
+      const watchAdapter = new T3ThreadAdapter({
+        threadId: "synthetic-malformed-truncation",
+        pollIntervalMs: POLL_MS,
+        fetcher: async () => {
+          livePolls += 1;
+          if (livePolls === 1) {
+            return {
+              threadId: "synthetic-malformed-truncation",
+              items: [],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+          return page as unknown as Awaited<ReturnType<T3ThreadFetcher>>;
+        },
+      });
+      const [watchSession] = await watchAdapter.discoverSessions();
+      const liveEvents: RawAgentEvent[] = [];
+      const liveErrors: Error[] = [];
+      const stop = await watchAdapter.watch(
+        watchSession!,
+        (ev) => liveEvents.push(ev),
+        (err) => liveErrors.push(err),
+      );
+      try {
+        await until(() => liveErrors.length >= 1, 2000);
+        expect(liveErrors[0]?.message).toMatch(/Invalid item in t3_thread_read/);
+        expect(liveEvents).toEqual([]);
+      } finally {
+        stop();
+      }
+    }
+
+    // 4. Malformed truncation flag on a continuation chunk during file_change hydration
+    //    also fails closed before any incomplete patch can be published.
+    let contCalls = 0;
+    const contAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-malformed-cont-truncation",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "fc-cont-malformed") {
+          contCalls += 1;
+          return {
+            threadId: "synthetic-malformed-cont-truncation",
+            items: [
+              {
+                itemId: "fc-cont-malformed",
+                position: 1,
+                type: "file_change",
+                status: "completed",
+                text: "diff --git a/src/other.ts b/src/other.ts\n",
+                textTruncated: "true",
+                nextTextOffset: visiblePrefix.length + 41,
+              },
+            ],
+            hasMore: false,
+            nextPosition: 1,
+          } as unknown as Awaited<ReturnType<T3ThreadFetcher>>;
+        }
+        return {
+          threadId: "synthetic-malformed-cont-truncation",
+          items: [
+            threadItem(1, {
+              itemId: "fc-cont-malformed",
+              type: "file_change",
+              status: "completed",
+              text: visiblePrefix,
+              textTruncated: true,
+              nextTextOffset: visiblePrefix.length,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 1,
+        };
+      },
+    });
+    const [contSession] = await contAdapter.discoverSessions();
+    await expect(contAdapter.readHistory(contSession!)).rejects.toThrow(/Invalid item in t3_thread_read/);
+    expect(contCalls).toBe(1);
   });
 });
