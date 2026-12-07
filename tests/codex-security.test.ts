@@ -1655,4 +1655,414 @@ describe("Codex adapter: role normalization and mirror timestamp/cutoff eligibil
       });
     }
   });
+
+  test("pre-cutoff tool command is never disclosed on an eligible commandless live mirror while preserving drift and blocklist evidence", () => {
+    const sinceTs = 1_000;
+    const blocklist = new PathSourceBlocklist();
+
+    // 1. Exact reproduction: tool start at 999 with `echo PRIVATE_DUMMY` + commandless exec_command_begin at 1001.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+
+      const preStart = parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-pre-cmd-1",
+            name: "custom_private_tool",
+            arguments: JSON.stringify({ command: "echo PRIVATE_DUMMY", workdir: "/ws" }),
+          },
+        }),
+      );
+      const liveMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-pre-cmd-1",
+            cwd: "/ws",
+          },
+        }),
+      );
+      const liveCompletion = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-pre-cmd-1",
+            output: "synthetic-ok",
+          },
+        }),
+      );
+
+      expect(preStart).toHaveLength(1);
+      expect(liveMirror).toHaveLength(1);
+      expect(liveMirror[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_001,
+        toolName: "exec_command",
+        summary: "exec_command call",
+        command: undefined,
+      });
+      expect(JSON.stringify(liveMirror)).not.toContain("PRIVATE_DUMMY");
+      expect(JSON.stringify(liveMirror)).not.toContain("custom_private_tool");
+
+      expect(liveCompletion).toHaveLength(1);
+      expect(liveCompletion[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_002,
+        toolName: "exec_command",
+        summary: "exec_command call (completed)",
+        command: undefined,
+      });
+      expect(JSON.stringify(liveCompletion)).not.toContain("PRIVATE_DUMMY");
+      expect(JSON.stringify(liveCompletion)).not.toContain("custom_private_tool");
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+        workspaceRoot: "/ws",
+      });
+      const guest = session.knock();
+      expect(session.ingest(preStart[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(session.ingest(liveMirror[0]!)).toMatchObject({ status: "emitted" });
+      expect(session.ingest(liveCompletion[0]!)).toMatchObject({ status: "emitted" });
+
+      const guestEvents = session.getRecentEventsForGuest(guest.guestId);
+      const serialized = JSON.stringify(guestEvents);
+      expect(guestEvents).toHaveLength(2);
+      expect(serialized).not.toContain("PRIVATE_DUMMY");
+      expect(serialized).not.toContain("custom_private_tool");
+    }
+
+    // 2. Drift-guard evidence from the pre-cutoff 999 start is preserved on the 1001 commandless mirror.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-pre-drift",
+            name: "shell",
+            arguments: JSON.stringify({ command: "echo PRIVATE_DUMMY", workdir: "/outside/repo" }),
+          },
+        }),
+      );
+      const liveMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: "call-pre-drift", cwd: "/ws" },
+        }),
+      );
+      expect(liveMirror).toHaveLength(1);
+      expect(liveMirror[0]).toMatchObject({
+        kind: "tool_call",
+        command: undefined,
+        summary: "exec_command call",
+      });
+      expect(JSON.stringify(liveMirror)).not.toContain("PRIVATE_DUMMY");
+      expect(verifyEventWorkspaceContainment(liveMirror[0]!, "/ws")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "/outside/repo",
+      });
+    }
+
+    // 3. Blocked-path file evidence from the 999 start is still enforced on the 1001 commandless mirror.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-pre-blocked-file",
+            name: "read_file",
+            arguments: JSON.stringify({
+              command: "echo PRIVATE_DUMMY",
+              file_path: "/ws/.env",
+              workdir: "/ws",
+            }),
+          },
+        }),
+      );
+      const liveMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: "call-pre-blocked-file", cwd: "/ws" },
+        }),
+      );
+      expect(liveMirror).toHaveLength(1);
+      expect(liveMirror[0]).toMatchObject({
+        kind: "tool_call",
+        command: undefined,
+        summary: "exec_command call",
+      });
+      expect(JSON.stringify(liveMirror)).not.toContain("PRIVATE_DUMMY");
+      expect(blocklist.checkEvent(liveMirror[0]!, { workspaceRoot: "/ws" })).toEqual({
+        blocked: true,
+        reason: "blocked_path",
+      });
+    }
+
+    // 4. Blocked-path command-only evidence from the 999 start (`cat .env` in clean `/ws`) fails closed.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-pre-blocked-cmd",
+            name: "shell",
+            arguments: JSON.stringify({ command: "cat .env", workdir: "/ws" }),
+          },
+        }),
+      );
+      const liveMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: "call-pre-blocked-cmd", cwd: "/ws" },
+        }),
+      );
+      const liveCompletion = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "call-pre-blocked-cmd", output: "SYNTHETIC_DOTENV_BODY" },
+        }),
+      );
+      expect(liveMirror).toEqual([]);
+      expect(liveCompletion).toEqual([]);
+    }
+
+    // 5. Positive control: an eligible live mirror that supplies its own command still publishes it.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-live-supplies-cmd",
+            name: "shell",
+            arguments: JSON.stringify({ command: "echo PUBLIC_LIVE", workdir: "/ws" }),
+          },
+        }),
+      );
+      const liveMirror = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_001,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_begin",
+            call_id: "call-live-supplies-cmd",
+            command: ["echo", "PUBLIC_LIVE"],
+            cwd: "/ws",
+          },
+        }),
+      );
+      expect(liveMirror).toHaveLength(1);
+      expect(liveMirror[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_001,
+        command: "echo PUBLIC_LIVE",
+        summary: "exec_command: echo PUBLIC_LIVE",
+      });
+    }
+  });
+
+  test("pre-cutoff completion does not suppress its eligible mirror while preserving security evidence and deduplicating later copies", () => {
+    const sinceTs = 1_000;
+
+    // 1. Exact reproduction: start at 1000, exec_command_end at 999, function_call_output at 1002, duplicate at 1003.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+
+      const start = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_000,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-comp-1",
+            name: "shell",
+            arguments: JSON.stringify({ command: "echo hello", workdir: "/ws" }),
+          },
+        }),
+      );
+      const preEnd = parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-comp-1",
+            stdout: "pre-cutoff-copy",
+          },
+        }),
+      );
+      const liveEnd = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-comp-1",
+            output: "eligible-copy",
+          },
+        }),
+      );
+      const dupEnd = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_003,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-comp-1",
+            stdout: "duplicate-copy",
+          },
+        }),
+      );
+
+      expect(start).toHaveLength(1);
+      expect(preEnd).toHaveLength(1);
+      expect(preEnd[0]!.ts).toBe(999);
+      expect(liveEnd).toHaveLength(1);
+      expect(liveEnd[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_002,
+        toolName: "shell",
+        command: "echo hello",
+        summary: "shell: echo hello (completed)",
+        rawStdout: "eligible-copy",
+      });
+      expect(dupEnd).toEqual([]);
+
+      const session = new SharedStreamSession({
+        publisher: { kind: "codex" },
+        admissionMode: "auto",
+        scope: { kind: "session", cutoff: { mode: "from_now", sinceTs } },
+        workspaceRoot: "/ws",
+      });
+      const guest = session.knock();
+      expect(session.ingest(start[0]!)).toMatchObject({ status: "emitted" });
+      expect(session.ingest(preEnd[0]!)).toEqual({ status: "dropped", reason: "before_cutoff" });
+      expect(session.ingest(liveEnd[0]!)).toMatchObject({ status: "emitted" });
+      expect(session.getRecentEventsForGuest(guest.guestId)).toHaveLength(2);
+    }
+
+    // 2. Security paths from the pre-cutoff 999 completion are preserved on the eligible 1002 completion.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_000,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "call-comp-drift",
+            name: "shell",
+            arguments: JSON.stringify({ command: "echo ok" }),
+          },
+        }),
+      );
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-comp-drift",
+            cwd: "/outside/repo",
+            stdout: "pre",
+          },
+        }),
+      );
+      const liveEnd = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-comp-drift",
+            output: "post",
+          },
+        }),
+      );
+      expect(liveEnd).toHaveLength(1);
+      expect(verifyEventWorkspaceContainment(liveEnd[0]!, "/ws")).toMatchObject({
+        allowed: false,
+        reason: "workspace_drift",
+        offendingPath: "/outside/repo",
+      });
+    }
+
+    // 3. A pre-cutoff completion's command is never disclosed onto a commandless call's eligible completion.
+    {
+      const parser = new CodexSessionParser({ sinceTs });
+      parser.parseLine(JSON.stringify({ timestamp: 900, type: "session_meta", payload: { cwd: "/ws" } }));
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_000,
+          type: "event_msg",
+          payload: { type: "exec_command_begin", call_id: "call-comp-pre-cmd", cwd: "/ws" },
+        }),
+      );
+      parser.parseLine(
+        JSON.stringify({
+          timestamp: 999,
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "call-comp-pre-cmd",
+            command: ["echo", "PRIVATE_DUMMY"],
+            cwd: "/ws",
+            stdout: "pre",
+          },
+        }),
+      );
+      const liveEnd = parser.parseLine(
+        JSON.stringify({
+          timestamp: 1_002,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-comp-pre-cmd",
+            output: "post",
+          },
+        }),
+      );
+      expect(liveEnd).toHaveLength(1);
+      expect(liveEnd[0]).toMatchObject({
+        kind: "tool_call",
+        ts: 1_002,
+        toolName: "exec_command",
+        command: undefined,
+        summary: "exec_command call (completed)",
+      });
+      expect(JSON.stringify(liveEnd)).not.toContain("PRIVATE_DUMMY");
+    }
+  });
 });
