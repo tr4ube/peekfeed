@@ -33,6 +33,19 @@ export interface EnvMaskResult {
   count: number;
 }
 
+export interface EnvLiteralSpan {
+  start: number;
+  end: number;
+}
+
+export interface EnvLiteralMaskerOptions {
+  /**
+   * When true, keep every non-empty literal verbatim instead of filtering
+   * values shorter than 4 characters or in `SAFE_COMMON_VALUES`.
+   */
+  exactLiterals?: boolean;
+}
+
 const ENV_QUOTES = new Set(['"', "'", "`"]);
 
 /** A dotenv-style identifier key (what `dotenv` and Bun accept without ambiguity). */
@@ -461,6 +474,7 @@ function renderRedactedSpans(
 }
 
 export class EnvLiteralMasker {
+  private readonly literals: readonly string[];
   private readonly totalLiterals: number;
   // Compact Aho-Corasick automaton over UTF-16 code units for short/medium literals up to
   // MAX_TRIE_NODES total states: leaf and single-child nodes store their transition inline in
@@ -476,16 +490,26 @@ export class EnvLiteralMasker {
   private readonly directLiterals: string[];
   private readonly minDirectLiteralLength: number;
 
-  constructor(literals: readonly string[] = []) {
+  static fromExactLiterals(literals: readonly string[]): EnvLiteralMasker {
+    return new EnvLiteralMasker(literals, { exactLiterals: true });
+  }
+
+  constructor(literals: readonly string[] = [], options: EnvLiteralMaskerOptions = {}) {
+    const exactLiterals = options.exactLiterals === true;
     const unique = new Set<string>();
     for (const val of literals) {
-      if (val.length >= 4 && !SAFE_COMMON_VALUES.has(val.toLowerCase())) {
+      if (exactLiterals) {
+        if (val.length > 0) {
+          unique.add(val);
+        }
+      } else if (val.length >= 4 && !SAFE_COMMON_VALUES.has(val.toLowerCase())) {
         unique.add(val);
       }
     }
     // Sort ascending by length so short/medium literals pack tightly into the bounded trie and
     // directLiterals stay length-ordered for O(1) short-input early exits.
     const sortedAsc = Array.from(unique).sort((a, b) => a.length - b.length);
+    this.literals = Object.freeze([...sortedAsc].reverse());
     this.totalLiterals = sortedAsc.length;
 
     const directLiterals: string[] = [];
@@ -626,6 +650,10 @@ export class EnvLiteralMasker {
     return this.totalLiterals;
   }
 
+  getLiterals(): readonly string[] {
+    return this.literals;
+  }
+
   private getChild(node: number, code: number): number {
     const sc = this.singleCode[node]!;
     if (sc === code) {
@@ -637,9 +665,13 @@ export class EnvLiteralMasker {
     return -1;
   }
 
-  mask(input: string): EnvMaskResult {
+  private computeMergedSpans(input: string): {
+    starts: number[];
+    ends: number[];
+    count: number;
+  } {
     if (!input || this.totalLiterals === 0) {
-      return { text: input, count: 0 };
+      return { starts: [], ends: [], count: 0 };
     }
 
     // Monotonic stack of non-overlapping covered spans [start, end) from the Aho-Corasick pass.
@@ -795,10 +827,41 @@ export class EnvLiteralMasker {
       }
     }
 
-    if (mergedCount === 0) {
+    return { starts: mergedStarts, ends: mergedEnds, count: mergedCount };
+  }
+
+  /**
+   * Finds all matching literal spans in `input` using bounded `O(input.length)` memory
+   * (Aho-Corasick monotonic stack + periodic-run direct-literal merge, zero quadratic
+   * span allocations or sorting).
+   */
+  findSpans(input: string, options: { mergeAdjacent?: boolean } = {}): EnvLiteralSpan[] {
+    const { starts, ends, count } = this.computeMergedSpans(input);
+    if (count === 0) {
+      return [];
+    }
+    const mergeAdjacent = options.mergeAdjacent === true;
+    const spans: EnvLiteralSpan[] = [];
+    for (let k = 0; k < count; k += 1) {
+      const start = starts[k]!;
+      const end = ends[k]!;
+      if (mergeAdjacent && spans.length > 0 && start <= spans[spans.length - 1]!.end) {
+        if (end > spans[spans.length - 1]!.end) {
+          spans[spans.length - 1]!.end = end;
+        }
+      } else {
+        spans.push({ start, end });
+      }
+    }
+    return spans;
+  }
+
+  mask(input: string): EnvMaskResult {
+    const { starts, ends, count } = this.computeMergedSpans(input);
+    if (count === 0) {
       return { text: input, count: 0 };
     }
 
-    return renderRedactedSpans(input, mergedStarts, mergedEnds, mergedCount);
+    return renderRedactedSpans(input, starts, ends, count);
   }
 }

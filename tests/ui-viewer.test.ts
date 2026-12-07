@@ -443,6 +443,7 @@ describe("Web UI Viewer (Guest & Host)", () => {
     }
 
     const fetchCalls: string[] = [];
+    const origin = "https://tunnel.trycloudflare.com";
     const fakeFetch = async (url: string) => {
       fetchCalls.push(url);
       const pathname = new URL(url, "https://tunnel.trycloudflare.com").pathname;

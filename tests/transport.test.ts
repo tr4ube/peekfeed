@@ -70,7 +70,7 @@ describe("Pluggable online tunnel transports & remote host-admin lockdown", () =
     }) as unknown as typeof spawn;
 
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 2000,
       spawnImpl: spawnStub,
     });
@@ -2851,7 +2851,7 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       proc.kill = (() => true) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/usr/bin/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 2_000,
         spawnImpl: (() => {
           setTimeout(() => {
@@ -2880,7 +2880,7 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
     {
       const fake = createFakeChild();
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/usr/bin/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 80,
         termGraceMs: 20,
         killWaitMs: 20,
@@ -3032,7 +3032,7 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       const msg = (err as Error).message;
       expect(msg).not.toContain(dummyCookie);
       expect(msg).toContain("waiting");
-      expect(msg).toContain("Cookie: [REDACTED:AUTH]");
+      expect(msg).toContain("Cookie: [REDACTED:COOKIE]");
     }
 
     // 2. CloudflareTunnelAdapter early exit with interleaved stderr/stdout chunks
@@ -3048,7 +3048,7 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       proc.kill = (() => true) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/usr/bin/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 2_000,
         spawnImpl: (() => {
           setTimeout(() => {
@@ -3072,14 +3072,14 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       const msg = (err as Error).message;
       expect(msg).not.toContain(dummyCookie);
       expect(msg).toContain("waiting");
-      expect(msg).toContain("Cookie: [REDACTED:AUTH]");
+      expect(msg).toContain("Cookie: [REDACTED:COOKIE]");
     }
 
     // 3. CloudflareTunnelAdapter detects split URL on one stream despite interleaved output on the other
     {
       const fake = createFakeChild();
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/usr/bin/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 2_000,
         termGraceMs: 20,
         killWaitMs: 20,
@@ -3105,7 +3105,7 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
     {
       const fake = createFakeChild();
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/usr/bin/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 80,
         termGraceMs: 20,
         killWaitMs: 20,
@@ -3168,7 +3168,7 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       expect(msg).not.toContain("partial_secret_prefix");
       expect(msg).not.toContain(dummyCookie);
       expect(msg).toContain("stdout_alive");
-      expect(msg).toContain("stderr_notice Cookie: [REDACTED:AUTH]");
+      expect(msg).toContain("stderr_notice Cookie: [REDACTED:COOKIE]");
     }
   });
 
@@ -3794,7 +3794,7 @@ describe("Astra PR #21 re-review regressions (URL scanner, POSIX EOF, zombie cle
       proc.kill = (() => true) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/usr/bin/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 2_000,
         spawnImpl: (() => {
           setTimeout(() => {
@@ -4601,6 +4601,37 @@ describe("terminate() Windows branch (injected taskkill)", () => {
     );
     expect(taskkillCalls).toBe(0);
     expect(killed).toEqual([]);
+  });
+
+  test("leader already exited with non-zero code or signalCode fails closed without invoking taskkill", async () => {
+    const { child: nonZeroChild } = fakeChild(true);
+    (nonZeroChild as any).exitCode = 3;
+    let taskkillCalls = 0;
+    await expect(
+      terminate(
+        nonZeroChild,
+        () => false,
+        win(async () => {
+          taskkillCalls += 1;
+          return { code: 0 };
+        }),
+      ),
+    ).rejects.toThrow(/Failed to confirm tunnel process tree termination.*already exited/i);
+    expect(taskkillCalls).toBe(0);
+
+    const { child: signaledChild } = fakeChild(false);
+    (signaledChild as any).signalCode = "SIGTERM";
+    await expect(
+      terminate(
+        signaledChild,
+        () => false,
+        win(async () => {
+          taskkillCalls += 1;
+          return { code: 0 };
+        }),
+      ),
+    ).rejects.toThrow(/Failed to confirm tunnel process tree termination.*already exited/i);
+    expect(taskkillCalls).toBe(0);
   });
 
   test("non-shell direct child already gone at start resolves cleanly without calling taskkill", async () => {
@@ -6188,7 +6219,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       }) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/fake/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 2000,
         termGraceMs: 30,
         killWaitMs: 30,
@@ -6234,7 +6265,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       }) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/fake/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 2000,
         termGraceMs: 25,
         killWaitMs: 35,
@@ -6271,7 +6302,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       fake.proc.kill = (() => false) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/fake/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 2000,
         termGraceMs: 25,
         killWaitMs: 25,
@@ -6311,7 +6342,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       }) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/fake/cloudflared",
+        binaryPath: process.execPath,
         startupTimeoutMs: 40,
         termGraceMs: 25,
         killWaitMs: 25,
@@ -6556,7 +6587,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       }) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/fake/cloudflared",
+        binaryPath: process.execPath,
         termGraceMs: 25,
         killWaitMs: 25,
         spawnImpl: (() => fake.proc) as unknown as typeof spawn,
@@ -6585,7 +6616,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       }) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/fake/cloudflared",
+        binaryPath: process.execPath,
         termGraceMs: 25,
         killWaitMs: 25,
         spawnImpl: (() => {
@@ -6623,7 +6654,7 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       }) as ChildProcess["kill"];
 
       const adapter = new CloudflareTunnelAdapter({
-        binaryPath: "/fake/cloudflared",
+        binaryPath: process.execPath,
         termGraceMs: 25,
         killWaitMs: 25,
         killImpl: () => true,

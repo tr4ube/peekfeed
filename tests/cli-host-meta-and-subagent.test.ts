@@ -7521,7 +7521,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     //    adapter.start() MUST reject with TunnelTerminationError (never resolve cleanly).
     const stubbornAbortChild = makeStubbornFakeChild();
     const abortAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -7542,7 +7542,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     //    handle.close() MUST reject with TunnelTerminationError (never resolve as terminated).
     const stubbornCloseChild = makeStubbornFakeChild();
     const closeAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -8117,7 +8117,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
 
     const epermChild = makeEpermChild();
     const epermAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -8155,7 +8155,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     // 2. Mid-startup abort when child.kill() throws EPERM rejects with TunnelTerminationError.
     const abortEpermChild = makeEpermChild();
     const abortEpermAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -8185,7 +8185,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     groupChild.kill = (() => true) as ChildProcess["kill"];
 
     const groupEpermAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       platformOverride: "linux",
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
@@ -8216,7 +8216,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     // 4. SIGTERM succeeds without exit, then SIGKILL throws EPERM -> rejects with TunnelTerminationError.
     const sigkillEpermChild = makeEpermChild({ failOnlyOnSigkill: true });
     const sigkillEpermAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 30,
       killWaitMs: 30,
@@ -8256,7 +8256,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
       throw makeErrno("ESRCH", "No such process");
     }) as ChildProcess["kill"];
     const esrchAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 100,
       killWaitMs: 100,
@@ -8315,7 +8315,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }) as typeof process.kill;
 
     const adapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -8376,7 +8376,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }) as typeof process.kill;
 
     const descAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -9473,7 +9473,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }) as ChildProcess["kill"];
 
     const adapter1 = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -9526,7 +9526,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     child2.kill = (() => true) as ChildProcess["kill"];
 
     const adapter2 = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -9575,7 +9575,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     child3.kill = (() => true) as ChildProcess["kill"];
 
     const adapter3 = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 5_000,
       termGraceMs: 40,
       killWaitMs: 40,
@@ -10588,7 +10588,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
     }) as ChildProcess["kill"];
 
     const cfAdapter = new CloudflareTunnelAdapter({
-      binaryPath: "/fake/cloudflared",
+      binaryPath: process.execPath,
       startupTimeoutMs: 10_000,
       termGraceMs: 25,
       killWaitMs: 25,
@@ -10861,7 +10861,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         factoryCalls += 1;
         if (factoryCalls === 1) {
           const timeoutAdapter = new CloudflareTunnelAdapter({
-            binaryPath: "/fake/cloudflared",
+            binaryPath: process.execPath,
             startupTimeoutMs: 40,
             termGraceMs: 20,
             killWaitMs: 20,
@@ -11375,7 +11375,7 @@ describe("publishHostMetadata symlink-safe write and cleanup", () => {
         },
         {
           cloudflareTunnelOptions: {
-            binaryPath: "/fake/cloudflared",
+            binaryPath: process.execPath,
             startupTimeoutMs: 5_000,
             termGraceMs: 25,
             killWaitMs: 25,

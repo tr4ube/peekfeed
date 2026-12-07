@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -505,7 +506,10 @@ describe("launcher HTTP server", () => {
 
   test("cleans up a failed tunnel launch without disturbing active shares and accepts a new share afterward", async () => {
     const unusableBinary = join(root, "unusable-cloudflared");
-    mkdirSync(unusableBinary);
+    writeFileSync(unusableBinary, "#!/bin/sh\necho 'synthetic tunnel startup failure' >&2\nexit 1\n", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(unusableBinary, 0o755);
+    }
     const started = await startLauncher({ tunnelBinaryPath: unusableBinary });
     const { localUrl } = started;
     const client = await bootstrapClient(started);

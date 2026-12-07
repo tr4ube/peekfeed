@@ -30,6 +30,13 @@ function extractScriptBlocks(html: string): string[] {
   return Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1] ?? "");
 }
 
+function isLongPollEventsUrl(url: string): boolean {
+  if (!url.startsWith("/api/stream/events")) return false;
+  const parsed = new URL(url, "https://guest.example.test");
+  const rawWait = parsed.searchParams.get("waitMs");
+  return rawWait !== null && Number(rawWait) > 0;
+}
+
 interface FakeEl {
   id: string;
   tagName: string;
@@ -1519,7 +1526,7 @@ describe("Web UI Hardening regressions", () => {
     let pollMode: "503" | "network" | "200" = "503";
     const hErr = createGuestHarness({
       fetchImpl: async (url) => {
-        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+        if (isLongPollEventsUrl(url)) {
           if (pollMode === "503") {
             return { ok: false, status: 503, json: async () => ({ error: "unavailable" }) };
           }
@@ -3873,7 +3880,7 @@ describe("Web UI Hardening regressions", () => {
           };
         }
         if (url.startsWith("/api/stream/events")) {
-          if (url.includes("waitMs=")) pollRequests += 1;
+          if (isLongPollEventsUrl(url)) pollRequests += 1;
           const afterMatch = /afterSeq=(\d+)/.exec(url);
           const limitMatch = /limit=(\d+)/.exec(url);
           const afterSeq = afterMatch ? Number(afterMatch[1]) : 0;
@@ -8114,7 +8121,7 @@ describe("Web UI Hardening regressions", () => {
                 }),
               };
             }
-            if (afterSeq === 500 && !url.includes("waitMs=")) {
+            if (afterSeq === 500 && !isLongPollEventsUrl(url)) {
               return {
                 ok: true,
                 status: 200,
@@ -9799,7 +9806,7 @@ describe("Web UI Hardening regressions", () => {
             };
           }
           if (url.startsWith("/api/stream/events")) {
-            if (!url.includes("waitMs=")) {
+            if (!isLongPollEventsUrl(url)) {
               return {
                 ok: true,
                 status: 200,
@@ -9930,7 +9937,7 @@ describe("Web UI Hardening regressions", () => {
               }),
             };
           }
-          if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          if (isLongPollEventsUrl(url)) {
             inFlightSignal = init?.signal ?? undefined;
             return await new Promise(() => {});
           }
@@ -10018,7 +10025,7 @@ describe("Web UI Hardening regressions", () => {
               json: () => new Promise(() => {}),
             };
           }
-          if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          if (isLongPollEventsUrl(url)) {
             return {
               ok: false,
               status: 403,
@@ -10099,7 +10106,7 @@ describe("Web UI Hardening regressions", () => {
             infoSignal = init?.signal ?? undefined;
             return await new Promise(() => {});
           }
-          if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+          if (isLongPollEventsUrl(url)) {
             return {
               ok: false,
               status: 403,
@@ -10754,7 +10761,7 @@ describe("Web UI Hardening regressions", () => {
             resolveInfo = resolve;
           });
         }
-        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+        if (isLongPollEventsUrl(url)) {
           return {
             ok: false,
             status: 403,
@@ -10861,7 +10868,7 @@ describe("Web UI Hardening regressions", () => {
             resolveInfoB = resolve;
           });
         }
-        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+        if (isLongPollEventsUrl(url)) {
           longPollSignal = init?.signal ?? undefined;
           return await new Promise(() => {});
         }
@@ -10945,7 +10952,7 @@ describe("Web UI Hardening regressions", () => {
             resolveInfo = resolve;
           });
         }
-        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+        if (isLongPollEventsUrl(url)) {
           return {
             ok: false,
             status: 403,
@@ -11701,7 +11708,7 @@ describe("Web UI Hardening regressions", () => {
           infoCallsA += 1;
           return { ok: true, status: 200, json: async () => ({ state: "stopped", remainingMs: 0 }) };
         }
-        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+        if (isLongPollEventsUrl(url)) {
           return {
             ok: false,
             status: 403,
@@ -11783,7 +11790,7 @@ describe("Web UI Hardening regressions", () => {
           infoCallsB += 1;
           return { ok: true, status: 200, json: async () => ({ state: "expired", remainingMs: 0 }) };
         }
-        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+        if (isLongPollEventsUrl(url)) {
           pollSignalB = init?.signal ?? undefined;
           return {
             ok: false,
@@ -11868,7 +11875,7 @@ describe("Web UI Hardening regressions", () => {
               }),
           };
         }
-        if (url.startsWith("/api/stream/events") && url.includes("waitMs=")) {
+        if (isLongPollEventsUrl(url)) {
           longPollSignalC = init?.signal ?? undefined;
           return await new Promise(() => {});
         }

@@ -2445,8 +2445,13 @@ ${SHARED_VIEWER_JS}
 </html>`;
 }
 
-export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: string }): string {
+export function renderGuestUiHtml(options: {
+  shareUrl: string;
+  ogMetaTags?: string;
+  pagePath?: string;
+}): string {
   const shareAttr = escapeAttr(options.shareUrl);
+  const pagePathAttr = options.pagePath ? ` data-page-path="${escapeAttr(options.pagePath)}"` : "";
   const ogBlock = options.ogMetaTags?.trim()
     ? `\n  ${options.ogMetaTags.trim().replaceAll("\n", "\n  ")}`
     : "";
@@ -3038,7 +3043,7 @@ export function renderGuestUiHtml(options: { shareUrl: string; ogMetaTags?: stri
     }
   </style>
 </head>
-<body data-share-url="${shareAttr}">
+<body data-share-url="${shareAttr}"${pagePathAttr}>
   <header class="topbar">
     <div class="topbar-in">
       <div class="brand-row">
@@ -3936,25 +3941,35 @@ ${SHARED_VIEWER_JS}
       const runtimeHref = loc.href || loc.origin;
       const u = new URL(runtimeHref);
       let mountPath = u.pathname.replace(/\\/+$/, "");
-      const advertisedMount = getAdvertisedMountPath();
-      if (
-        mountPath &&
-        mountPath !== advertisedMount &&
-        (mountPath === "/guest" ||
-          mountPath === "/live" ||
-          mountPath.endsWith("/guest") ||
-          mountPath.endsWith("/live"))
-      ) {
-        mountPath = mountPath.replace(/\\/(?:guest|live)$/, "");
+      const renderedPagePath =
+        typeof document !== "undefined" && document.body && document.body.dataset
+          ? document.body.dataset.pagePath
+          : undefined;
+      if (renderedPagePath === "/") {
+        // Sidecar served the mount root directly: keep the entire external mount path intact.
+      } else if (renderedPagePath === "/guest" || renderedPagePath === "/live") {
+        if (mountPath === renderedPagePath || mountPath.endsWith(renderedPagePath)) {
+          mountPath = mountPath.slice(0, -renderedPagePath.length);
+        }
+      } else {
+        const advertisedMount = getAdvertisedMountPath();
+        if (
+          mountPath &&
+          mountPath !== advertisedMount &&
+          (mountPath === "/guest" ||
+            mountPath === "/live" ||
+            mountPath.endsWith("/guest") ||
+            mountPath.endsWith("/live"))
+        ) {
+          mountPath = mountPath.replace(/\\/(?:guest|live)$/, "");
+        }
       }
       const ep = splitEndpointPathAndQuery(endpointPath);
       const parsedEndpoint = new URL(ep.rawPath, "http://peekfeed.invalid");
       const target = new URL(u.origin);
       target.pathname = mountPath + parsedEndpoint.pathname;
       const rawBaseQuery = u.search.startsWith("?") ? u.search.slice(1) : "";
-      const stripBaseKeys = isStreamEventsPath(parsedEndpoint.pathname)
-        ? getStreamEventsOwnedQueryKeys()
-        : null;
+      const stripBaseKeys = getOwnedQueryKeysForEndpoint(parsedEndpoint.pathname);
       target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams, stripBaseKeys);
       target.hash = "";
       return target.toString();
@@ -3973,9 +3988,7 @@ ${SHARED_VIEWER_JS}
         const target = new URL(parsed.origin);
         target.pathname = basePath + parsedEp.pathname;
         const rawBaseQuery = parsed.search.startsWith("?") ? parsed.search.slice(1) : "";
-        const stripBaseKeys = isStreamEventsPath(parsedEp.pathname)
-          ? getStreamEventsOwnedQueryKeys()
-          : null;
+        const stripBaseKeys = getOwnedQueryKeysForEndpoint(parsedEp.pathname);
         target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams, stripBaseKeys);
         target.hash = "";
         return target.toString();
@@ -3992,6 +4005,13 @@ ${SHARED_VIEWER_JS}
 
     function isStreamEventsPath(pathname) {
       return pathname === "/api/stream/events" || pathname.endsWith("/api/stream/events");
+    }
+
+    function getOwnedQueryKeysForEndpoint(pathname) {
+      if (isStreamEventsPath(pathname)) return getStreamEventsOwnedQueryKeys();
+      if (pathname === "/api/stream/sse" || pathname.endsWith("/api/stream/sse")) return ["afterSeq"];
+      if (pathname === "/api/stream/search" || pathname.endsWith("/api/stream/search")) return ["q"];
+      return null;
     }
 
     function decodeRawQueryKey(rawSegment) {
