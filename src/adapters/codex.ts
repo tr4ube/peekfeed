@@ -485,6 +485,7 @@ function parseApplyPatch(
   const observedPaths: string[] = [];
   const seenPaths = new Set<string>();
   let overflowed = false;
+  const effectiveBaseDirs = baseDirs.filter((dir) => dir.trim() !== "");
 
   const recordPath = (rawPath: string) => {
     const add = (candidate: string) => {
@@ -497,9 +498,10 @@ function parseApplyPatch(
       observedPaths.push(candidate);
     };
 
-    add(rawPath);
-    if (!isAbsolute(rawPath) && baseDirs.length > 0) {
-      for (const baseDir of baseDirs) {
+    if (isAbsolute(rawPath) || effectiveBaseDirs.length === 0) {
+      add(rawPath);
+    } else {
+      for (const baseDir of effectiveBaseDirs) {
         const resolved = resolveCallDir(rawPath, baseDir);
         if (resolved !== undefined) add(resolved);
       }
