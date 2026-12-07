@@ -223,6 +223,10 @@ export class SubagentTracker {
     this.rebuildIndexes();
   }
 
+  getCount(): number {
+    return this.nodes.size;
+  }
+
   getTrack(childId: string): SubagentTrack | undefined {
     const node = this.nodes.get(childId);
     if (!node) {

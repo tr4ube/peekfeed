@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import {
+  attachPickerShutdownHandlers,
   cleanupShareResources,
   createShareCleanup,
   createShareShutdown,
@@ -51,6 +52,7 @@ import type { TransportErrorWithPendingHandle } from "../src/transport/types.ts"
 import { HostTerminalTui } from "../src/tui/host-tui.ts";
 import {
   canShellQuoteCmd,
+  canShellQuotePowerShell,
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
   isCrossShellSafeArg,
@@ -7664,10 +7666,11 @@ describe("PR #28 Astra re-review regression tests", () => {
       expect(metaCmds.posix.watchCommand).toBe(
         `bun run src/cli.ts watch 'https://host.example/s/o'\\''neil?a=1&b=^caret&sig=a%2Bb&env=%PATH%&dup=x%%y&v=$HOME' --json`,
       );
-      expect(metaCmds.powershell.mcpCommand).toBe(
+      expect(metaCmds.powershell).not.toBeNull();
+      expect(metaCmds.powershell!.mcpCommand).toBe(
         `bun run src/cli.ts mcp 'https://host.example/s/o''neil?a=1&b=^caret&sig=a%2Bb&env=%PATH%&dup=x%%y&v=$HOME'`,
       );
-      expect(parsePowerShellArgv(metaCmds.powershell.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
+      expect(parsePowerShellArgv(metaCmds.powershell!.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
       expect(metaCmds.cmd).not.toBeNull();
       expect(parseCmdExeArgv(metaCmds.cmd!.mcpCommand, cmdEnv)).toEqual(["bun", "run", "src/cli.ts", "mcp", metaUrl]);
 
@@ -7685,7 +7688,8 @@ describe("PR #28 Astra re-review regression tests", () => {
       const bangCmds = formatShareCliCommands(bangUrl, { platform: "win32" });
       expect(bangCmds.cmd).toBeNull();
       expect(bangCmds.posix.mcpCommand).toBe(`bun run src/cli.ts mcp '${bangUrl}'`);
-      expect(parsePowerShellArgv(bangCmds.powershell.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", bangUrl]);
+      expect(bangCmds.powershell).not.toBeNull();
+      expect(parsePowerShellArgv(bangCmds.powershell!.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", bangUrl]);
 
       // Trailing backslash before closing quote in cmd.exe is escaped cleanly.
       expect(parseCmdExeArgv(`bun run src/cli.ts mcp ${shellQuoteCmd(trailingBsUrl)}`, cmdEnv)).toEqual([
@@ -7792,31 +7796,50 @@ describe("PR #28 Astra re-review regression tests", () => {
       expect(parsePosixArgv(twoParamPosix.mcpCommand)).toEqual(["bun", "run", "src/cli.ts", "mcp", twoParamUrl]);
     });
 
-    win32Test("executes native Windows PowerShell to verify Windows commands produce verbatim argv", () => {
-      const psExe = Bun.which("pwsh") ?? Bun.which("powershell.exe") ?? Bun.which("powershell");
-      expect(psExe).toBeTruthy();
-      const evalPowerShellCmd = (cmd: string): string[] => {
-        const script = [
-          "function bun { foreach ($x in $args) { [Console]::Out.WriteLine($x) } }",
-          cmd,
-        ].join("\n");
-        const encoded = Buffer.from(script, "utf16le").toString("base64");
-        const res = Bun.spawnSync(
-          [psExe!, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-          { stdout: "pipe", stderr: "pipe" },
-        );
-        expect(res.exitCode).toBe(0);
-        return res.stdout.toString("utf8").replace(/\r\n/g, "\n").trimEnd().split("\n");
-      };
+    win32Test("executes native Windows PowerShell against a real native bun executable to verify verbatim argv", () => {
+      const candidates = [
+        Bun.which("powershell.exe") ?? Bun.which("powershell"),
+        Bun.which("pwsh"),
+      ].filter((exe, idx, arr): exe is string => Boolean(exe) && arr.indexOf(exe) === idx);
+      expect(candidates.length).toBeGreaterThan(0);
 
-      const plainWinCmds = formatShareCliCommands(plainUrl, { platform: "win32" });
-      const twoParamWin = formatShareCliCommands(twoParamUrl, { platform: "win32" });
-      const metaWinCmds = formatShareCliCommands(metaUrl, { platform: "win32" });
-      const bangWinCmds = formatShareCliCommands(bangUrl, { platform: "win32" });
-      expect(evalPowerShellCmd(plainWinCmds.mcpCommand)).toEqual(["run", "src/cli.ts", "mcp", plainUrl]);
-      expect(evalPowerShellCmd(twoParamWin.mcpCommand)).toEqual(["run", "src/cli.ts", "mcp", twoParamUrl]);
-      expect(evalPowerShellCmd(metaWinCmds.powershell.mcpCommand)).toEqual(["run", "src/cli.ts", "mcp", metaUrl]);
-      expect(evalPowerShellCmd(bangWinCmds.powershell.mcpCommand)).toEqual(["run", "src/cli.ts", "mcp", bangUrl]);
+      const dir = mkdtempSync(resolve(tmpdir(), "peekfeed-ps-native-argv-"));
+      try {
+        const dumpScript = join(dir, "dump-argv.js");
+        writeFileSync(dumpScript, "console.log(JSON.stringify(process.argv.slice(2)));\n", "utf8");
+        const escapedBun = process.execPath.replace(/'/g, "''");
+        const escapedDump = dumpScript.replace(/'/g, "''");
+
+        const evalNativePowerShellCmd = (psExe: string, cmd: string): string[] => {
+          expect(cmd.startsWith("bun ")).toBe(true);
+          const nativeCmd = `& '${escapedBun}' '${escapedDump}' ${cmd.slice("bun ".length)}`;
+          const encoded = Buffer.from(nativeCmd, "utf16le").toString("base64");
+          const res = Bun.spawnSync(
+            [psExe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            { stdout: "pipe", stderr: "pipe" },
+          );
+          expect(res.exitCode).toBe(0);
+          return JSON.parse(res.stdout.toString("utf8").trim()) as string[];
+        };
+
+        const plainWinCmds = formatShareCliCommands(plainUrl, { platform: "win32" });
+        const twoParamWin = formatShareCliCommands(twoParamUrl, { platform: "win32" });
+        const metaWinCmds = formatShareCliCommands(metaUrl, { platform: "win32" });
+        const bangWinCmds = formatShareCliCommands(bangUrl, { platform: "win32" });
+        expect(plainWinCmds.mcpCommand).not.toBeNull();
+        expect(twoParamWin.mcpCommand).not.toBeNull();
+        expect(metaWinCmds.powershell).not.toBeNull();
+        expect(bangWinCmds.powershell).not.toBeNull();
+
+        for (const psExe of candidates) {
+          expect(evalNativePowerShellCmd(psExe, plainWinCmds.mcpCommand!)).toEqual(["run", "src/cli.ts", "mcp", plainUrl]);
+          expect(evalNativePowerShellCmd(psExe, twoParamWin.mcpCommand!)).toEqual(["run", "src/cli.ts", "mcp", twoParamUrl]);
+          expect(evalNativePowerShellCmd(psExe, metaWinCmds.powershell!.mcpCommand)).toEqual(["run", "src/cli.ts", "mcp", metaUrl]);
+          expect(evalNativePowerShellCmd(psExe, bangWinCmds.powershell!.mcpCommand)).toEqual(["run", "src/cli.ts", "mcp", bangUrl]);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 
@@ -9524,7 +9547,8 @@ describe("PR #28 Astra re-review: status-only host state & server-side search li
 
       const winCli = formatShareCliCommands(plainUrl, { platform: "win32", token });
       expect(winCli.commandShell).toBe("powershell");
-      expect(parsePowerShellUnicodeArgv(winCli.mcpCommand)).toEqual([
+      expect(winCli.mcpCommand).not.toBeNull();
+      expect(parsePowerShellUnicodeArgv(winCli.mcpCommand!)).toEqual([
         "bun",
         "run",
         "src/cli.ts",
@@ -9597,7 +9621,8 @@ describe("PR #28 Astra re-review: status-only host state & server-side search li
 
         const winCli = formatShareCliCommands(pctUrl, { platform: "win32", token });
         expect(winCli.commandShell).toBe("powershell");
-        expect(parsePowerShellUnicodeArgv(winCli.mcpCommand)).toEqual([
+        expect(winCli.mcpCommand).not.toBeNull();
+        expect(parsePowerShellUnicodeArgv(winCli.mcpCommand!)).toEqual([
           "bun",
           "run",
           "src/cli.ts",
@@ -9642,5 +9667,654 @@ describe("PR #28 Astra re-review: status-only host state & server-side search li
         }
       }
     }
+  });
+});
+
+describe("PR #28 Astra re-review round 2: launcher host state, picker retryable shutdown, compact status, peek_search limit, and PowerShell 5.1 quote safety", () => {
+  test("Finding 1: peek_publish_status works end-to-end through host.json written by PeekfeedLauncherServer with strict loopback/bearer/no-Origin checks", async () => {
+    const workspaceDir = mkdtempSync(resolve(tmpdir(), "peekfeed-launcher-pub-status-"));
+    const controlFilePath = join(workspaceDir, ".peekfeed-control.json");
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      port: 0,
+      controlFilePath,
+      renderHtml: () => "<!doctype html><title>test</title>",
+    });
+
+    try {
+      const started = await launcher.start();
+      const bootstrapToken = new URL(started.launcherUrl).hash.replace(/^#bootstrap=/, "");
+      const bootRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: started.localUrl,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: decodeURIComponent(bootstrapToken) }),
+      });
+      expect(bootRes.status).toBe(200);
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      // Before any share is active, unauthenticated /api/host/state returns 403 (never 200 or 404).
+      const beforeShareRes = await fetch(`${started.localUrl}/api/host/state?includePreview=0`);
+      expect(beforeShareRes.status).toBe(403);
+      expect(beforeShareRes.headers.get("access-control-allow-origin")).toBeNull();
+
+      // Start a real share through PeekfeedLauncherServer, which publishes host.json pointing at launcher.localUrl.
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Origin: started.localUrl,
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "11111111-1111-4111-8111-111111111111",
+          target: { kind: "demo" },
+          online: false,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const summary = (await startRes.json()) as { shareId: string; shareUrl: string };
+
+      const hostMetaPath = join(workspaceDir, DEFAULT_HOST_FILE);
+      expect(existsSync(hostMetaPath)).toBe(true);
+      const writtenMeta = JSON.parse(readFileSync(hostMetaPath, "utf8")) as {
+        localUrl: string;
+        hostToken: string;
+        shareUrl: string;
+      };
+      expect(writtenMeta.localUrl).toBe(started.localUrl);
+      expect(writtenMeta.shareUrl).toBe(summary.shareUrl);
+
+      // Security checks on launcher's GET /api/host/state:
+      // 1. Missing bearer -> 403, no CORS.
+      const noAuth = await fetch(`${started.localUrl}/api/host/state?includePreview=0`);
+      expect(noAuth.status).toBe(403);
+      expect(noAuth.headers.get("access-control-allow-origin")).toBeNull();
+
+      // 2. Wrong bearer -> 403, no CORS.
+      const badAuth = await fetch(`${started.localUrl}/api/host/state?includePreview=0`, {
+        headers: { Authorization: "Bearer wrong-host-token" },
+      });
+      expect(badAuth.status).toBe(403);
+      expect(badAuth.headers.get("access-control-allow-origin")).toBeNull();
+
+      // 3. Query token -> 403, no CORS.
+      const queryTok = await fetch(
+        `${started.localUrl}/api/host/state?includePreview=0&token=${encodeURIComponent(writtenMeta.hostToken)}`,
+      );
+      expect(queryTok.status).toBe(403);
+      expect(queryTok.headers.get("access-control-allow-origin")).toBeNull();
+
+      // 4. Origin header present (even with valid host bearer) -> 403, no CORS.
+      const withOrigin = await fetch(`${started.localUrl}/api/host/state?includePreview=0`, {
+        headers: {
+          Authorization: `Bearer ${writtenMeta.hostToken}`,
+          Origin: "http://evil.example.test",
+        },
+      });
+      expect(withOrigin.status).toBe(403);
+      expect(withOrigin.headers.get("access-control-allow-origin")).toBeNull();
+
+      // 5. Valid host bearer without Origin -> 200 compact payload, no CORS.
+      const validStateRes = await fetch(`${started.localUrl}/api/host/state?includePreview=0`, {
+        headers: { Authorization: `Bearer ${writtenMeta.hostToken}` },
+      });
+      expect(validStateRes.status).toBe(200);
+      expect(validStateRes.headers.get("access-control-allow-origin")).toBeNull();
+      const validState = (await validStateRes.json()) as {
+        shareUrl: string;
+        status: Record<string, unknown>;
+      };
+      expect(validState.shareUrl).toBe(summary.shareUrl);
+      expect(validState.status.state).toBe("active");
+      expect(validState.status.activeFiles).toBeUndefined();
+      expect(validState.status.subagents).toBeUndefined();
+      expect(typeof validState.status.activeFileCount).toBe("number");
+      expect(typeof validState.status.subagentCount).toBe("number");
+
+      // 6. End-to-end PeekfeedPublisherMcpServer reads host.json written by launcher and succeeds.
+      const pubServer = new PeekfeedPublisherMcpServer({ workspaceDir, env: {} });
+      const statusResp = await pubServer.handle({
+        jsonrpc: "2.0",
+        id: "launcher-e2e-status",
+        method: "tools/call",
+        params: { name: "peek_publish_status", arguments: {} },
+      });
+      const statusResult = statusResp?.result as {
+        isError?: boolean;
+        content?: Array<{ text: string }>;
+        structuredContent?: Record<string, unknown>;
+      };
+      expect(statusResult.isError).toBe(false);
+      expect(statusResult.structuredContent).toMatchObject({
+        active: true,
+        shareUrl: summary.shareUrl,
+        state: "active",
+        disclosureLevel: "activity_plus_chat",
+        admissionMode: "manual",
+        viewerCount: 0,
+      });
+      expect(statusResult.content?.[0]?.text).not.toContain(writtenMeta.hostToken);
+
+      // 7. Stop share -> host.json removed, peek_publish_status reports active: false cleanly,
+      //    and stale host token is rejected with 403 on launcher.
+      const stopRes = await fetch(
+        `${started.localUrl}/api/host/shares/${encodeURIComponent(summary.shareId)}/stop`,
+        {
+          method: "POST",
+          headers: {
+            Origin: started.localUrl,
+            Authorization: `Bearer ${sessionBearer}`,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({}),
+        },
+      );
+      expect(stopRes.status).toBe(200);
+      expect(existsSync(hostMetaPath)).toBe(false);
+
+      const staleHostRes = await fetch(`${started.localUrl}/api/host/state?includePreview=0`, {
+        headers: { Authorization: `Bearer ${writtenMeta.hostToken}` },
+      });
+      expect(staleHostRes.status).toBe(403);
+
+      const afterStopResp = await pubServer.handle({
+        jsonrpc: "2.0",
+        id: "launcher-e2e-after-stop",
+        method: "tools/call",
+        params: { name: "peek_publish_status", arguments: {} },
+      });
+      const afterStopResult = afterStopResp?.result as {
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+      };
+      expect(afterStopResult.isError).toBe(false);
+      expect(afterStopResult.structuredContent?.active).toBe(false);
+    } finally {
+      await launcher.close();
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 2: picker CLI shutdown retains cleanup handle across retryable launcher.close() failure and exits cleanly on retry", async () => {
+    const workspaceDir = mkdtempSync(resolve(tmpdir(), "peekfeed-picker-retry-"));
+    const controlFilePath = join(workspaceDir, ".peekfeed-control.json");
+    let transportCloseAttempts = 0;
+    let capturedLocalPort = 0;
+
+    const launcher = new PeekfeedLauncherServer({
+      workspaceDir,
+      port: 0,
+      controlFilePath,
+      renderHtml: () => "<!doctype html><title>picker</title>",
+      publicInfoFetcher: async () => fetch(`http://127.0.0.1:${capturedLocalPort}/api/info`),
+      tunnelFactory: async ({ localPort }) => {
+        capturedLocalPort = localPort;
+        return {
+          publicUrl: "https://picker-retry.example.test/share",
+          close: async () => {
+            transportCloseAttempts += 1;
+            if (transportCloseAttempts === 1) {
+              throw new Error("synthetic transient tunnel stop failure");
+            }
+          },
+        };
+      },
+    });
+
+    const signalBus = new EventEmitter();
+    const errors: string[] = [];
+    const exitCalls: number[] = [];
+    let recordedExitCode: number | undefined;
+    let pickerControl: ReturnType<typeof attachPickerShutdownHandlers> | undefined;
+
+    try {
+      const started = await launcher.start();
+      const bootstrapToken = new URL(started.launcherUrl).hash.replace(/^#bootstrap=/, "");
+      const bootRes = await fetch(`${started.localUrl}/api/launcher/bootstrap`, {
+        method: "POST",
+        headers: {
+          Origin: started.localUrl,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ bootstrap: decodeURIComponent(bootstrapToken) }),
+      });
+      expect(bootRes.status).toBe(200);
+      const { sessionBearer } = (await bootRes.json()) as { sessionBearer: string };
+
+      const startRes = await fetch(`${started.localUrl}/api/launcher/start`, {
+        method: "POST",
+        headers: {
+          Origin: started.localUrl,
+          Authorization: `Bearer ${sessionBearer}`,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          clientRequestId: "22222222-2222-4222-8222-222222222222",
+          target: { kind: "demo" },
+          online: true,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+
+      pickerControl = attachPickerShutdownHandlers({
+        launcher,
+        signalTarget: signalBus as unknown as Pick<NodeJS.Process, "on" | "off">,
+        onError: (msg) => errors.push(msg),
+        exit: (code) => exitCalls.push(code),
+        setExitCode: (code) => {
+          recordedExitCode = code;
+        },
+      });
+      expect(signalBus.listenerCount("SIGINT")).toBe(1);
+      expect(signalBus.listenerCount("SIGTERM")).toBe(1);
+
+      // 1. First SIGINT triggers launcher.close() which fails on transport.close():
+      //    picker MUST NOT call process.exit(1), MUST keep retry keep-alive armed, and MUST keep signal listeners attached.
+      signalBus.emit("SIGINT");
+      const waitForCondition = async (pred: () => boolean) => {
+        const deadline = Date.now() + 3000;
+        while (!pred() && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(pred()).toBe(true);
+      };
+      await waitForCondition(() => errors.some((m) => m.includes("Retaining cleanup handle")));
+
+      expect(transportCloseAttempts).toBe(1);
+      expect(exitCalls).toEqual([]);
+      expect(recordedExitCode).toBe(1);
+      expect(pickerControl.isKeepAliveActive()).toBe(true);
+      expect(signalBus.listenerCount("SIGINT")).toBe(1);
+      expect(signalBus.listenerCount("SIGTERM")).toBe(1);
+      expect(errors.some((m) => m.includes("synthetic transient tunnel stop failure"))).toBe(true);
+
+      // 2. Second signal (SIGTERM) retries launcher.close(), succeeds, clears keep-alive, detaches handlers, and exits 0.
+      signalBus.emit("SIGTERM");
+      await waitForCondition(() => exitCalls.length === 1);
+
+      expect(transportCloseAttempts).toBe(2);
+      expect(exitCalls).toEqual([0]);
+      expect(recordedExitCode).toBe(0);
+      expect(pickerControl.isKeepAliveActive()).toBe(false);
+      expect(signalBus.listenerCount("SIGINT")).toBe(0);
+      expect(signalBus.listenerCount("SIGTERM")).toBe(0);
+    } finally {
+      pickerControl?.detach();
+      await launcher.close().catch(() => {});
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Finding 4: status-only /api/host/state stays compact well under 2 MiB when subagent finalSummary entries alone exceed 2 MiB", async () => {
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Massive Subagent Tree Session",
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    expect(
+      session.ingest({
+        id: "goal-subagent-heavy",
+        ts: 1_700_000_000_000,
+        kind: "goal_update",
+        goal: "Keep status-only compact despite huge subagents",
+      }).status,
+    ).toBe("emitted");
+
+    // 60 subagents × 48 KiB finalSummary (~2.88 MiB) + 120 active files.
+    const hugeSummary = "s".repeat(48 * 1024);
+    for (let i = 1; i <= 60; i += 1) {
+      expect(
+        session.ingest({
+          id: `sub-done-${i}`,
+          ts: 1_700_000_000_000 + i,
+          kind: "subagent_event",
+          parentEventId: "goal-subagent-heavy",
+          childId: `child-${i}`,
+          title: `Worker ${i}`,
+          status: "completed",
+          summary: `summary-${i}:${hugeSummary}`,
+        }).status,
+      ).toBe("emitted");
+    }
+    for (let i = 1; i <= 120; i += 1) {
+      expect(
+        session.ingest({
+          id: `file-touch-${i}`,
+          ts: 1_700_000_001_000 + i,
+          kind: "file_change",
+          filePath: `src/module-${i}/file-${i}.ts`,
+          changeType: "modify",
+          diffSummary: "+1 -0",
+        }).status,
+      ).toBe("emitted");
+    }
+
+    // Confirm full getHostPreviewStatus() alone exceeds the 2 MiB cap due to subagent summaries.
+    const fullStatusBytes = Buffer.byteLength(
+      JSON.stringify(session.getHostPreviewStatus()),
+      "utf8",
+    );
+    expect(fullStatusBytes).toBeGreaterThan(MAX_REMOTE_RESPONSE_BYTES);
+
+    const sidecar = new PeekfeedSidecarServer({
+      session,
+      port: 0,
+      publicBaseUrl: "https://subagents-heavy.example.test/share",
+    });
+    const started = await sidecar.start();
+    try {
+      const hostHeaders = { Authorization: `Bearer ${sidecar.hostToken}` };
+      for (const query of ["includePreview=0", "summaryOnly=1"]) {
+        const res = await fetch(`${started.localUrl}/api/host/state?${query}`, {
+          headers: hostHeaders,
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("access-control-allow-origin")).toBeNull();
+        const text = await res.text();
+        expect(Buffer.byteLength(text, "utf8")).toBeLessThan(16 * 1024);
+        const parsed = JSON.parse(text) as {
+          shareUrl: string;
+          status: Record<string, unknown>;
+        };
+        expect(parsed.shareUrl).toBe("https://subagents-heavy.example.test/share");
+        expect(parsed.status.subagents).toBeUndefined();
+        expect(parsed.status.activeFiles).toBeUndefined();
+        expect(parsed.status.subagentCount).toBe(60);
+        expect(parsed.status.activeFileCount).toBe(120);
+      }
+
+      // End-to-end peek_publish_status succeeds cleanly well under the 2 MiB cap.
+      const pubServer = new PeekfeedPublisherMcpServer({
+        localUrl: started.localUrl,
+        hostToken: sidecar.hostToken,
+        env: {},
+      });
+      const resp = await pubServer.handle({
+        jsonrpc: "2.0",
+        id: "pub-subagent-heavy-ok",
+        method: "tools/call",
+        params: { name: "peek_publish_status", arguments: {} },
+      });
+      const result = resp?.result as {
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+      };
+      expect(result.isError).toBe(false);
+      expect(result.structuredContent).toMatchObject({
+        active: true,
+        shareUrl: "https://subagents-heavy.example.test/share",
+        title: "Massive Subagent Tree Session",
+        state: "active",
+        disclosureLevel: "activity_plus_chat",
+        admissionMode: "auto",
+        currentGoal: "Keep status-only compact despite huge subagents",
+        viewerCount: 0,
+      });
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("Finding 5: MCP peek_search exposes and forwards bounded limit (1..200) on local and remote clients so broad searches fit under 2 MiB", async () => {
+    // 1. tools/list schema exposes optional bounded integer limit on peek_search.
+    const listResp = await handleMcpJsonRpcRequest(
+      { jsonrpc: "2.0", id: "list-search", method: "tools/list" },
+      dummyClient,
+    );
+    const tools = (listResp?.result as { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> }).tools;
+    const searchTool = tools.find((t) => t.name === "peek_search");
+    expect(searchTool).toBeDefined();
+    expect((searchTool!.inputSchema.properties as Record<string, unknown>).limit).toEqual(
+      expect.objectContaining({ type: "integer", minimum: 1, maximum: 200 }),
+    );
+
+    // 2. Populate 50 × 48 KiB matching events (~2.4 MiB total, exceeding 2 MiB cap if all 50 are returned).
+    const session = new SharedStreamSession({
+      publisher: { kind: "custom" },
+      title: "Broad Search Limit Session",
+      admissionMode: "auto",
+      disclosure: { level: "activity_plus_chat" },
+      scope: { kind: "session", cutoff: { mode: "all" } },
+    });
+    const bigChunk = "k".repeat(48 * 1024);
+    for (let i = 1; i <= 50; i += 1) {
+      expect(
+        session.ingest({
+          id: `broad-match-${i}`,
+          ts: 1_700_000_000_000 + i,
+          kind: "message",
+          role: "assistant",
+          text: `broad-needle-${i}:${bigChunk}`,
+        }).status,
+      ).toBe("emitted");
+    }
+
+    const sidecar = new PeekfeedSidecarServer({ session, port: 0 });
+    const started = await sidecar.start();
+    try {
+      const knockRes = await fetch(`${started.localUrl}/api/knock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestName: "SearchLimitGuest" }),
+      });
+      expect(knockRes.status).toBe(201);
+      const knocked = (await knockRes.json()) as { guestId: string; guestToken: string };
+      const localClient = new LocalGuestStreamClient(session, knocked.guestId);
+      const remoteClient = new RemoteHttpStreamClient(started.localUrl, knocked.guestToken);
+
+      for (const [label, client] of [
+        ["local", localClient],
+        ["remote", remoteClient],
+      ] as const) {
+        // Without limit, 50 × 48 KiB exceeds the 2 MiB cap.
+        const unboundedResp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `search-unbounded-${label}`,
+            method: "tools/call",
+            params: { name: "peek_search", arguments: { query: "broad-needle" } },
+          },
+          client,
+        );
+        const unboundedResult = unboundedResp?.result as { isError?: boolean; content?: Array<{ text: string }> };
+        expect(unboundedResult.isError).toBe(true);
+        expect(unboundedResult.content?.[0]?.text).toMatch(/exceeded|size limit|byte limit/i);
+
+        // With limit: 10, tools/call succeeds well below 2 MiB and returns <= 10 matches.
+        const limitedResp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `search-limited-${label}`,
+            method: "tools/call",
+            params: { name: "peek_search", arguments: { query: "broad-needle", limit: 10 } },
+          },
+          client,
+        );
+        const limitedResult = limitedResp?.result as {
+          isError?: boolean;
+          content?: Array<{ text: string }>;
+          structuredContent?: { query: string; count: number; events: Array<{ seq: number }> };
+        };
+        expect(limitedResult.isError).toBe(false);
+        expect(limitedResult.structuredContent?.query).toBe("broad-needle");
+        expect(limitedResult.structuredContent?.count).toBe(10);
+        expect(limitedResult.structuredContent?.events).toHaveLength(10);
+        expect(Buffer.byteLength(limitedResult.content?.[0]?.text ?? "", "utf8")).toBeLessThan(
+          MAX_MCP_TOOL_OUTPUT_BYTES,
+        );
+      }
+
+      // 3. Invalid limit values are strictly rejected with isError: true.
+      for (const badLimit of [0, -1, 201, 1.5, "10", null, true, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const badResp = await handleMcpJsonRpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: `search-bad-limit-${String(badLimit)}`,
+            method: "tools/call",
+            params: { name: "peek_search", arguments: { query: "broad-needle", limit: badLimit } },
+          },
+          localClient,
+        );
+        const badResult = badResp?.result as { isError?: boolean; content?: Array<{ text: string }> };
+        expect(badResult.isError).toBe(true);
+        expect(badResult.content?.[0]?.text).toContain("limit must be an integer between 1 and 200");
+      }
+    } finally {
+      await sidecar.close();
+    }
+  });
+
+  test("Finding 6: embedded ASCII double quotes cannot silently mutate Windows PowerShell 5.1 native argv and suppress paste-ready Windows commands cleanly", () => {
+    const plainUrl = "https://host.example/share/demo";
+    const asciiQuoteToken = 'tok"quoted_evil';
+    const wsTrailingBsToken = "tok trailing\\";
+
+    // 1. Helper predicates reject embedded ASCII ", control chars, empty string, and whitespace+trailing backslash.
+    expect(canShellQuotePowerShell(plainUrl)).toBe(true);
+    expect(canShellQuotePowerShell("tok_safe-123.abc")).toBe(true);
+    expect(canShellQuotePowerShell("https://host.example/share?p=foo\\")).toBe(true);
+    expect(canShellQuotePowerShell(asciiQuoteToken)).toBe(false);
+    expect(canShellQuotePowerShell(wsTrailingBsToken)).toBe(false);
+    expect(canShellQuotePowerShell("tok\nline")).toBe(false);
+    expect(canShellQuotePowerShell("tok\rline")).toBe(false);
+    expect(canShellQuotePowerShell("tok\0nul")).toBe(false);
+    expect(canShellQuotePowerShell("")).toBe(false);
+
+    expect(() => shellQuotePowerShell(asciiQuoteToken)).toThrow(/PowerShell native commands/);
+    expect(() => shellQuoteWindows(asciiQuoteToken)).toThrow(/PowerShell native commands/);
+
+    // 2. formatShareCliCommands suppresses Windows command generation when token contains ASCII "
+    //    (instead of emitting a PowerShell command that PS 5.1 would silently strip '"' from).
+    const winUnsupported = formatShareCliCommands(plainUrl, {
+      platform: "win32",
+      token: asciiQuoteToken,
+    });
+    expect(winUnsupported.powershell).toBeNull();
+    expect(winUnsupported.cmd).toBeNull();
+    expect(winUnsupported.mcpCommand).toBeNull();
+    expect(winUnsupported.watchCommand).toBeNull();
+    expect(winUnsupported.commandShell).toBe("unsupported");
+    // POSIX still quotes embedded ASCII " verbatim inside single quotes.
+    expect(winUnsupported.posix.mcpCommand).toBe(
+      `bun run src/cli.ts mcp ${plainUrl} --token '${asciiQuoteToken}'`,
+    );
+
+    // 3. Guest Web UI suppresses paste-ready Windows claude/codex commands when guestToken contains ASCII ",
+    //    displays manual fallback instructions with exact URL/token, disables copy-cmd, and keeps cursor tab usable.
+    const runGuestUiOnWin = (url: string, token: string, tab: "claude" | "codex" | "cursor" | "cli") => {
+      const html = renderGuestUiHtml({ shareUrl: url });
+      const scriptBody = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g))[0]![1]!;
+      const fnStart = scriptBody.indexOf("function buildGuestShareEndpointUrl(");
+      const fnEnd = scriptBody.indexOf('document.getElementById("btn-copy-agent")', fnStart);
+      const extracted = scriptBody.slice(fnStart, fnEnd);
+
+      const makeEl = () => {
+        const classes = new Set<string>();
+        return {
+          textContent: "",
+          disabled: false,
+          dataset: {} as Record<string, string>,
+          classList: {
+            toggle: (cls: string, force?: boolean) => {
+              if (force === undefined) {
+                if (classes.has(cls)) classes.delete(cls);
+                else classes.add(cls);
+              } else if (force) {
+                classes.add(cls);
+              } else {
+                classes.delete(cls);
+              }
+            },
+            contains: (cls: string) => classes.has(cls),
+          },
+        };
+      };
+
+      const els: Record<string, ReturnType<typeof makeEl>> = {
+        "agent-prompt-text": makeEl(),
+        "qr-url": makeEl(),
+        "mcp-cmd-text": makeEl(),
+        "mcp-shell-bar": makeEl(),
+        "mcp-shell-label": makeEl(),
+        "copy-cmd": makeEl(),
+        "btn-copy-agent": makeEl(),
+        "btn-copy-agent-cmd": makeEl(),
+      };
+      const shellButtons = [
+        Object.assign(makeEl(), { dataset: { shell: "powershell" } }),
+        Object.assign(makeEl(), { dataset: { shell: "cmd" } }),
+      ];
+      const harness = new Function(
+        "document",
+        "location",
+        "navigator",
+        `
+        const baseUrl = ${JSON.stringify(url)};
+        let streamState = "active";
+        let admissionMode = "manual";
+        let guestToken = ${JSON.stringify(token)};
+        let activeTab = ${JSON.stringify(tab)};
+        ${extracted}
+        return { updateAgentSheet, getGuestAgentCopyMeta };
+        `,
+      )(
+        {
+          body: { dataset: { shareUrl: url } },
+          getElementById: (id: string) => els[id] ?? makeEl(),
+          querySelectorAll: (sel: string) => (sel === "#mcp-shell-tabs button" ? shellButtons : []),
+        },
+        { origin: "https://host.example" },
+        { platform: "Win32" },
+      ) as {
+        updateAgentSheet: () => void;
+        getGuestAgentCopyMeta: (shell?: string) => { text: string; shell: string | null; unsupportedReason?: string };
+      };
+
+      harness.updateAgentSheet();
+      return {
+        cmd: els["mcp-cmd-text"]!.textContent,
+        copyDisabled: els["copy-cmd"]!.disabled,
+        shellBarHidden: els["mcp-shell-bar"]!.classList.contains("hidden"),
+        shellLabel: els["mcp-shell-label"]!.textContent,
+        psBtnHidden: shellButtons[0]!.classList.contains("hidden"),
+        cmdBtnHidden: shellButtons[1]!.classList.contains("hidden"),
+        copyMeta: harness.getGuestAgentCopyMeta("powershell"),
+      };
+    };
+
+    for (const tab of ["claude", "codex"] as const) {
+      const ui = runGuestUiOnWin(plainUrl, asciiQuoteToken, tab);
+      expect(ui.cmd).not.toContain(`${tab} mcp add`);
+      expect(ui.cmd).toContain(`URL: ${plainUrl}`);
+      expect(ui.cmd).toContain(`Token: ${asciiQuoteToken}`);
+      expect(ui.copyDisabled).toBe(true);
+      expect(ui.shellBarHidden).toBe(false);
+      expect(ui.psBtnHidden).toBe(true);
+      expect(ui.cmdBtnHidden).toBe(true);
+      expect(ui.shellLabel).toContain("手動設定");
+    }
+
+    // Cursor HTTP/Bearer tab remains unaffected and usable.
+    const cursorUi = runGuestUiOnWin(plainUrl, asciiQuoteToken, "cursor");
+    expect(cursorUi.cmd).toContain(`Authorization: Bearer ${asciiQuoteToken}`);
+    expect(cursorUi.copyDisabled).toBe(false);
+
+    // If baseUrl itself contains ASCII " on Windows, getGuestAgentCopyMeta suppresses paste-ready copy too.
+    const unsafeUrlUi = runGuestUiOnWin('https://host.example/share?raw="1"', "tok_ok", "cli");
+    expect(unsafeUrlUi.copyMeta.text).toBe("");
+    expect(unsafeUrlUi.copyMeta.shell).toBeNull();
+    expect(unsafeUrlUi.copyMeta.unsupportedReason).toBe("windows_shell_unsafe");
+    expect(unsafeUrlUi.cmd).not.toContain("bun run src/cli.ts watch");
+    expect(unsafeUrlUi.copyDisabled).toBe(true);
   });
 });

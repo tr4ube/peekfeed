@@ -3350,16 +3350,31 @@ ${SHARED_VIEWER_JS}
     }
 
     const POWERSHELL_SINGLE_QUOTE_RE = /['\\u2018\\u2019\\u201a\\u201b]/g;
-    const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$\`%!\\\\\\r\\n\\u201c\\u201d\\u201e\\u201f]+$/;
+    const POWERSHELL_NATIVE_UNSAFE_RE = /["\\r\\n\\0]/;
+    const POWERSHELL_WHITESPACE_TRAILING_BS_RE = /\\s[\\s\\S]*\\\\$/;
+    const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$\`%!\\\\\\r\\n\\0\\u201c\\u201d\\u201e\\u201f]+$/;
+
+    function canShellQuotePowerShell(arg) {
+      const s = String(arg);
+      return (
+        s.length > 0 &&
+        !POWERSHELL_NATIVE_UNSAFE_RE.test(s) &&
+        !POWERSHELL_WHITESPACE_TRAILING_BS_RE.test(s)
+      );
+    }
 
     function shellQuotePowerShell(arg) {
       const s = String(arg);
       if (isCrossShellSafeArg(s)) return s;
+      if (!canShellQuotePowerShell(s)) {
+        throw new Error("Argument cannot be safely quoted for PowerShell native commands");
+      }
       return "'" + s.replace(POWERSHELL_SINGLE_QUOTE_RE, (q) => q + q) + "'";
     }
 
     function canShellQuoteCmd(arg) {
-      return !/["!\\r\\n]/.test(String(arg));
+      const s = String(arg);
+      return s.length > 0 && !/["!\\r\\n\\0]/.test(s);
     }
 
     function wrapCmdDoubleQuotedSegment(segment) {
@@ -3439,14 +3454,29 @@ ${SHARED_VIEWER_JS}
           showCmdButton: false,
         };
       }
+      const psSupported = canShellQuotePowerShell(baseUrl);
       const cmdSupported = canShellQuoteCmd(baseUrl);
-      const targetShell = preferredShell === "cmd" && cmdSupported ? "cmd" : "powershell";
+      if (!psSupported && !cmdSupported) {
+        return {
+          text: "",
+          shell: null,
+          buttonLabel: "Agent用にコピー不可 (手動設定)",
+          showCmdButton: false,
+          unsupportedReason: "windows_shell_unsafe",
+        };
+      }
+      const targetShell =
+        preferredShell === "cmd" && cmdSupported
+          ? "cmd"
+          : psSupported
+            ? "powershell"
+            : "cmd";
       if (targetShell === "cmd") {
         return {
           text: "bun run src/cli.ts mcp " + shellQuoteCmd(baseUrl),
           shell: "cmd",
           buttonLabel: "cmd.exe用にコピー",
-          showCmdButton: cmdSupported,
+          showCmdButton: psSupported && cmdSupported,
         };
       }
       return {
@@ -3492,29 +3522,54 @@ ${SHARED_VIEWER_JS}
       const usesToken = activeTab === "claude" || activeTab === "codex";
       const argsToQuote = usesToken && guestToken ? [baseUrl, guestToken] : [baseUrl];
       const dualSafeWin = argsToQuote.every((a) => isWindowsDualShellSafeArg(a));
+      const psSafeWin = argsToQuote.every((a) => canShellQuotePowerShell(a));
       const cmdSafeWin = argsToQuote.every((a) => canShellQuoteCmd(a));
       const needsWinShellChoice = isWin && activeTab !== "cursor" && !dualSafeWin;
+      const winShellUnsupported = needsWinShellChoice && !psSafeWin && !cmdSafeWin;
       if (needsWinShellChoice && !cmdSafeWin && activeWindowsShell === "cmd") {
         activeWindowsShell = "powershell";
       }
+      if (needsWinShellChoice && !psSafeWin && cmdSafeWin && activeWindowsShell === "powershell") {
+        activeWindowsShell = "cmd";
+      }
 
-      const quoteFn = !isWin
-        ? shellQuotePosix
-        : dualSafeWin
-          ? shellQuoteWindows
-          : activeWindowsShell === "cmd"
-            ? shellQuoteCmd
-            : shellQuotePowerShell;
-
-      const quotedBaseUrl = quoteFn(baseUrl);
-      const tokenFlag = guestToken ? " --token " + quoteFn(guestToken) : "";
-      const cmds = {
-        claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
-        codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
-        cursor: "POST " + buildGuestShareEndpointUrl("/mcp") + "\\nAuthorization: Bearer " + (guestToken || "<token>"),
-        cli: "bun run src/cli.ts watch " + quotedBaseUrl + " --json"
-      };
-      document.getElementById("mcp-cmd-text").textContent = cmds[activeTab];
+      const cursorCmd =
+        "POST " + buildGuestShareEndpointUrl("/mcp") + "\\nAuthorization: Bearer " + (guestToken || "<token>");
+      let cmdText = cursorCmd;
+      if (activeTab !== "cursor") {
+        if (winShellUnsupported) {
+          const fallbackLines = [
+            "# Windows PowerShell / cmd.exe cannot safely quote this URL or token without mutating native arguments.",
+            "# Configure manually (or use the HTTP/Bearer tab) with these exact values:",
+            "URL: " + baseUrl,
+          ];
+          if (usesToken && guestToken) {
+            fallbackLines.push("Token: " + guestToken);
+          }
+          cmdText = fallbackLines.join("\\n");
+        } else {
+          const quoteFn = !isWin
+            ? shellQuotePosix
+            : dualSafeWin
+              ? shellQuoteWindows
+              : activeWindowsShell === "cmd"
+                ? shellQuoteCmd
+                : shellQuotePowerShell;
+          const quotedBaseUrl = quoteFn(baseUrl);
+          const tokenFlag = guestToken ? " --token " + quoteFn(guestToken) : "";
+          const cmds = {
+            claude: "claude mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
+            codex: "codex mcp add peekfeed -- bun run src/cli.ts mcp " + quotedBaseUrl + tokenFlag,
+            cli: "bun run src/cli.ts watch " + quotedBaseUrl + " --json"
+          };
+          cmdText = cmds[activeTab];
+        }
+      }
+      document.getElementById("mcp-cmd-text").textContent = cmdText;
+      const copyCmdBtn = document.getElementById("copy-cmd");
+      if (copyCmdBtn) {
+        copyCmdBtn.disabled = winShellUnsupported;
+      }
 
       const shellBar = document.getElementById("mcp-shell-bar");
       const shellLabel = document.getElementById("mcp-shell-label");
@@ -3523,9 +3578,10 @@ ${SHARED_VIEWER_JS}
       }
       if (shellLabel) {
         if (needsWinShellChoice) {
-          shellLabel.textContent =
-            activeWindowsShell === "cmd"
-              ? "Shell: cmd.exe"
+          shellLabel.textContent = winShellUnsupported
+            ? "Shell: Windowsコマンド生成不可 (手動設定が必要)"
+            : activeWindowsShell === "cmd"
+              ? (psSafeWin ? "Shell: cmd.exe" : "Shell: cmd.exe (PowerShell不可)")
               : cmdSafeWin
                 ? "Shell: PowerShell"
                 : "Shell: PowerShell (cmd.exe不可)";
@@ -3537,8 +3593,11 @@ ${SHARED_VIEWER_JS}
         if (b.dataset.shell === "cmd" && b.classList) {
           b.classList.toggle("hidden", !cmdSafeWin);
         }
+        if (b.dataset.shell === "powershell" && b.classList) {
+          b.classList.toggle("hidden", !psSafeWin);
+        }
         if (b.classList) {
-          b.classList.toggle("active", b.dataset.shell === activeWindowsShell);
+          b.classList.toggle("active", !winShellUnsupported && b.dataset.shell === activeWindowsShell);
         }
       });
       document.querySelectorAll(".mcp-tabs button").forEach((b) => {
@@ -3551,7 +3610,7 @@ ${SHARED_VIEWER_JS}
       const btn = e.currentTarget || e.target;
       const meta = getGuestAgentCopyMeta("powershell");
       if (!meta.text) {
-        btn.textContent = "共有終了済み";
+        btn.textContent = meta.unsupportedReason ? "手動設定が必要" : "共有終了済み";
         setTimeout(() => { btn.textContent = getGuestAgentCopyMeta("powershell").buttonLabel; }, 1400);
         return;
       }

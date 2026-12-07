@@ -1977,6 +1977,24 @@ export class PeekfeedLauncherServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/host/state") {
+        if (req.headers.origin !== undefined) {
+          sendJson(res, 403, { error: "Origin header forbidden on local host state" });
+          return;
+        }
+        const active = this.active;
+        const bearer = extractBearer(req);
+        if (!active || !safeHashEqual(bearer, sha256Buf(active.hostToken))) {
+          sendJson(res, 403, { error: "Host token required" });
+          return;
+        }
+        sendJson(res, 200, {
+          shareUrl: active.sidecar.shareUrl,
+          status: active.sidecar.session.getCompactHostStatus(),
+        });
+        return;
+      }
+
       if (method === "POST" && (pathname === "/api/host/ingest" || pathname === "/api/host/ingest/t3")) {
         if (req.headers.origin !== undefined) {
           sendJson(res, 403, { error: "Origin header forbidden on local ingest" });

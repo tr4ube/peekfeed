@@ -122,8 +122,15 @@ const CROSS_SHELL_SAFE_ARG_RE = /^[A-Za-z0-9._:/-][A-Za-z0-9._~:/@-]*$/;
 // - Double quotes: U+201C (“), U+201D (”), U+201E („), plus U+201F (‟) defensively.
 // - Single quotes: U+2018 (‘), U+2019 (’), U+201A (‚), U+201B (‛).
 const POWERSHELL_SINGLE_QUOTE_RE = /['\u2018\u2019\u201a\u201b]/g;
+// Windows PowerShell 5.1 drops unescaped embedded ASCII `"` (and corrupts arguments that
+// contain whitespace and end with `\`, or contain control chars `\r`/`\n`/`\0`) when passing
+// arguments to native executables (e.g. bun.exe), while PowerShell 7.3+ escapes `"` itself.
+// No single PowerShell literal quoting syntax survives both 5.1 and 7.3+ verbatim for these
+// characters, so PowerShell command generation refuses them rather than silently mutating argv.
+const POWERSHELL_NATIVE_UNSAFE_RE = /["\r\n\0]/;
+const POWERSHELL_WHITESPACE_TRAILING_BS_RE = /\s[\s\S]*\\$/;
 // Safe inside double quotes in BOTH Windows cmd.exe and PowerShell.
-const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$`%!\\\r\n\u201c\u201d\u201e\u201f]+$/;
+const DOUBLE_QUOTE_WIN_DUAL_SAFE_RE = /^[^"$`%!\\\r\n\0\u201c\u201d\u201e\u201f]+$/;
 
 export function isCrossShellSafeArg(arg: string): boolean {
   return arg.length > 0 && CROSS_SHELL_SAFE_ARG_RE.test(arg);
@@ -140,15 +147,28 @@ export function shellQuotePosix(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
+export function canShellQuotePowerShell(arg: string): boolean {
+  return (
+    arg.length > 0 &&
+    !POWERSHELL_NATIVE_UNSAFE_RE.test(arg) &&
+    !POWERSHELL_WHITESPACE_TRAILING_BS_RE.test(arg)
+  );
+}
+
 export function shellQuotePowerShell(arg: string): string {
   if (isCrossShellSafeArg(arg)) {
     return arg;
+  }
+  if (!canShellQuotePowerShell(arg)) {
+    throw new Error(
+      "Argument contains characters that cannot be safely quoted for PowerShell native commands",
+    );
   }
   return `'${arg.replace(POWERSHELL_SINGLE_QUOTE_RE, (q) => q + q)}'`;
 }
 
 export function canShellQuoteCmd(arg: string): boolean {
-  return !/["!\r\n]/.test(arg);
+  return arg.length > 0 && !/["!\r\n\0]/.test(arg);
 }
 
 function wrapCmdDoubleQuotedSegment(segment: string): string {
@@ -292,9 +312,11 @@ export function formatDiscordShareMessage(options: DiscordShareMessageOptions): 
       `MCP接続: \`bun run src/cli.ts mcp ${shellQuotePosix(cleanShareUrl)}\``,
     ];
     if (needsQuoting) {
-      lines.push(
-        `MCP接続 (PowerShell): \`bun run src/cli.ts mcp ${shellQuotePowerShell(cleanShareUrl)}\``,
-      );
+      if (canShellQuotePowerShell(cleanShareUrl)) {
+        lines.push(
+          `MCP接続 (PowerShell): \`bun run src/cli.ts mcp ${shellQuotePowerShell(cleanShareUrl)}\``,
+        );
+      }
       if (canShellQuoteCmd(cleanShareUrl)) {
         lines.push(
           `MCP接続 (cmd.exe): \`bun run src/cli.ts mcp ${shellQuoteCmd(cleanShareUrl)}\``,

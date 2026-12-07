@@ -2490,4 +2490,46 @@ describe("POSIX PGID pinning, signalGroup EPERM/ESRCH handling, and CLI shutdown
       await expect(caught!.pendingHandle!.close()).rejects.toThrow(/unassigned child process/i);
     }
   });
+
+  test("PR #28 Astra Finding 3: Windows Job Object supervisor reads stdin on a dedicated background thread instead of synchronous ReadLineAsync", () => {
+    // [Console]::In.ReadLineAsync() executes synchronously on Console.In's SyncTextReader and blocks
+    // the monitoring loop before it can observe an immediately exiting child while stdin stays open.
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).not.toContain("ReadLineAsync()");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("new Thread(");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("thread.IsBackground = true;");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("Console.OpenStandardInput()");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("[PeekfeedWinJob]::StartStdinReader()");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("[PeekfeedWinJob]::TryDequeueControlLine(");
+    expect(WINDOWS_JOB_SUPERVISOR_SCRIPT).toContain("[PeekfeedWinJob]::IsStdinClosed()");
+
+    const startReaderIdx = WINDOWS_JOB_SUPERVISOR_SCRIPT.indexOf("[PeekfeedWinJob]::StartStdinReader()");
+    const loopIdx = WINDOWS_JOB_SUPERVISOR_SCRIPT.indexOf("while ($true)");
+    expect(startReaderIdx).toBeGreaterThan(-1);
+    expect(loopIdx).toBeGreaterThan(startReaderIdx);
+  });
+
+  test.skipIf(process.platform !== "win32")(
+    "PR #28 Astra Finding 3 (win32): Windows Job Object supervisor reports an immediately exiting child without timing out while stdin remains open",
+    async () => {
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "exit /b 7",
+        startupTimeoutMs: 12_000,
+        killWaitMs: 500,
+      });
+
+      const startedAt = Date.now();
+      let caught: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: "s-win-early-exit-open-stdin" });
+      } catch (err) {
+        caught = err as Error;
+      }
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught!.message).toContain("Tunnel command exited early (code=7)");
+      expect(caught!.message).not.toMatch(/timed out/i);
+      expect(elapsedMs).toBeLessThan(10_000);
+    },
+  );
 });

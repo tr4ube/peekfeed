@@ -105,6 +105,27 @@ export interface DiffFileSummary {
   lastUpdatedAt: number;
 }
 
+export interface CompactStreamStatusSnapshot {
+  streamId: string;
+  title?: string;
+  publisher: StreamPublisher;
+  state: StreamLifecycleState;
+  admissionMode: AdmissionMode;
+  disclosure: DisclosureConfig;
+  disclosureRevision?: number;
+  allowedGuestViews: GuestViewMode[];
+  freshness?: StreamFreshness;
+  createdAt: number;
+  expiresAt: number;
+  remainingMs: number;
+  viewerCount: number;
+  pendingKnockCount: number;
+  currentGoal?: string;
+  activeFileCount: number;
+  subagentCount: number;
+  latestSeq: number;
+}
+
 export interface StreamStatusSnapshot {
   streamId: string;
   title?: string;
@@ -748,7 +769,7 @@ export class SharedStreamSession {
     return this.pipeline.redactText(text, this.stream.disclosure);
   }
 
-  getHostPreviewStatus(): StreamStatusSnapshot {
+  private buildBaseStatusSnapshot() {
     this.syncLifecycle();
     const { level } = this.stream.disclosure;
     const now = this.clock();
@@ -773,24 +794,43 @@ export class SharedStreamSession {
       : undefined;
 
     return {
-      streamId: this.stream.id,
-      title: this.stream.title ? this.redactForDisplay(this.stream.title) : undefined,
-      publisher: safePublisher,
-      state: this.stream.state,
-      admissionMode: this.stream.admissionMode,
-      disclosure: { ...this.stream.disclosure },
-      disclosureRevision: this.disclosureRevision,
-      allowedGuestViews: allowedGuestViewsForDisclosure(level),
-      freshness: safeFreshness,
-      createdAt: this.stream.createdAt,
-      expiresAt: this.stream.expiresAt,
-      remainingMs,
-      viewerCount: this.admission.listApproved().length,
-      pendingKnockCount: this.admission.listPending().length,
-      currentGoal: this.currentGoal,
+      level,
+      base: {
+        streamId: this.stream.id,
+        title: this.stream.title ? this.redactForDisplay(this.stream.title) : undefined,
+        publisher: safePublisher,
+        state: this.stream.state,
+        admissionMode: this.stream.admissionMode,
+        disclosure: { ...this.stream.disclosure },
+        disclosureRevision: this.disclosureRevision,
+        allowedGuestViews: allowedGuestViewsForDisclosure(level),
+        freshness: safeFreshness,
+        createdAt: this.stream.createdAt,
+        expiresAt: this.stream.expiresAt,
+        remainingMs,
+        viewerCount: this.admission.listApproved().length,
+        pendingKnockCount: this.admission.listPending().length,
+        currentGoal: this.currentGoal,
+        latestSeq: this.nextSeq - 1,
+      },
+    };
+  }
+
+  getCompactHostStatus(): CompactStreamStatusSnapshot {
+    const { level, base } = this.buildBaseStatusSnapshot();
+    return {
+      ...base,
+      activeFileCount: level === "chat_only" ? 0 : this.fileSummaries.size,
+      subagentCount: level === "chat_only" ? 0 : this.subagents.getCount(),
+    };
+  }
+
+  getHostPreviewStatus(): StreamStatusSnapshot {
+    const { level, base } = this.buildBaseStatusSnapshot();
+    return {
+      ...base,
       activeFiles: level === "chat_only" ? [] : Array.from(this.fileSummaries.keys()).sort(),
       subagents: level === "chat_only" ? [] : this.subagents.getTree(),
-      latestSeq: this.nextSeq - 1,
     };
   }
 

@@ -22,6 +22,7 @@ import {
 } from "../mcp/server.ts";
 import {
   canShellQuoteCmd,
+  canShellQuotePowerShell,
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
   isCrossShellSafeArg,
@@ -1090,7 +1091,9 @@ export class PeekfeedSidecarServer {
           `Open ${this.shareUrl} or connect via: peekfeed mcp ${shellQuotePosix(this.shareUrl)}`,
         ];
         if (!isCrossShellSafeArg(this.shareUrl)) {
-          manualHints.push(`Windows (PowerShell): peekfeed mcp ${shellQuotePowerShell(this.shareUrl)}`);
+          if (canShellQuotePowerShell(this.shareUrl)) {
+            manualHints.push(`Windows (PowerShell): peekfeed mcp ${shellQuotePowerShell(this.shareUrl)}`);
+          }
           if (canShellQuoteCmd(this.shareUrl)) {
             manualHints.push(`Windows (cmd.exe): peekfeed mcp ${shellQuoteCmd(this.shareUrl)}`);
           }
@@ -1194,7 +1197,6 @@ export class PeekfeedSidecarServer {
         }
 
         if (method === "GET" && pathname === "/api/host/state") {
-          const status = this.session.getHostPreviewStatus();
           const includePreviewParam = url.searchParams.get("includePreview");
           const summaryOnlyParam = url.searchParams.get("summaryOnly");
           const statusOnly =
@@ -1205,10 +1207,11 @@ export class PeekfeedSidecarServer {
           if (statusOnly) {
             sendJsonNoCors(res, 200, {
               shareUrl: this.shareUrl,
-              status,
+              status: this.session.getCompactHostStatus(),
             });
             return;
           }
+          const status = this.session.getHostPreviewStatus();
           sendJsonNoCors(res, 200, {
             shareUrl: this.shareUrl,
             discordShareText: formatDiscordShareMessage({

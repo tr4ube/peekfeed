@@ -86,6 +86,21 @@ function parseOptionalAfterSeq(raw: unknown): number | undefined {
   return raw;
 }
 
+function parseOptionalSearchLimit(raw: unknown): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (
+    typeof raw !== "number" ||
+    !Number.isSafeInteger(raw) ||
+    raw < 1 ||
+    raw > MAX_SEARCH_EVENTS
+  ) {
+    throw new Error(`limit must be an integer between 1 and ${MAX_SEARCH_EVENTS}`);
+  }
+  return raw;
+}
+
 const DEFAULT_REMOTE_TIMEOUT_MS = 15_000;
 const MAX_REMOTE_TIMEOUT_MS = 2_147_483_647;
 const MAX_SUBAGENT_TREE_NODES = 50_000;
@@ -1076,6 +1091,12 @@ export const READONLY_MCP_TOOLS = [
           minLength: 1,
           description: "Case-insensitive substring to search across redacted event payloads.",
         },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_SEARCH_EVENTS,
+          description: `Maximum number of matching events to return (1-${MAX_SEARCH_EVENTS}, default ${MAX_SEARCH_EVENTS}).`,
+        },
       },
       required: ["query"],
       additionalProperties: false,
@@ -1311,7 +1332,11 @@ export async function handleMcpJsonRpcRequest(
               },
             });
           }
-          const events = (await client.searchEvents(query)).slice(0, MAX_SEARCH_EVENTS);
+          const limit = parseOptionalSearchLimit(args.limit);
+          const effectiveLimit = limit ?? MAX_SEARCH_EVENTS;
+          const events = (
+            await client.searchEvents(query, limit !== undefined ? { limit } : undefined)
+          ).slice(0, effectiveLimit);
           data = { query, count: events.length, events };
           break;
         }

@@ -1872,7 +1872,11 @@ function Write-SupervisorStatus([string]$status) {
 
 Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Concurrent;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 
 public static class PeekfeedWinJob {
   public const uint CREATE_SUSPENDED = 0x00000004;
@@ -2002,6 +2006,36 @@ public static class PeekfeedWinJob {
       Marshal.FreeHGlobal(buf);
     }
   }
+
+  private static readonly ConcurrentQueue<string> _controlLines = new ConcurrentQueue<string>();
+  private static volatile bool _stdinClosed = false;
+
+  public static void StartStdinReader() {
+    var thread = new Thread(() => {
+      try {
+        using (var reader = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8, false, 1024, true)) {
+          string line;
+          while ((line = reader.ReadLine()) != null) {
+            _controlLines.Enqueue(line);
+          }
+        }
+      } catch {
+        // Treat stdin read failure as EOF so the supervisor tears down the job cleanly.
+      } finally {
+        _stdinClosed = true;
+      }
+    });
+    thread.IsBackground = true;
+    thread.Start();
+  }
+
+  public static bool TryDequeueControlLine(out string line) {
+    return _controlLines.TryDequeue(out line);
+  }
+
+  public static bool IsStdinClosed() {
+    return _stdinClosed;
+  }
 }
 "@
 
@@ -2053,34 +2087,41 @@ if ([PeekfeedWinJob]::ResumeThread($pi.hThread) -eq [uint32]::MaxValue) {
 }
 [PeekfeedWinJob]::CloseHandle($pi.hThread) | Out-Null
 
-$readTask = [Console]::In.ReadLineAsync()
+[PeekfeedWinJob]::StartStdinReader()
 $childExited = $false
 $childCode = 0
 
 while ($true) {
-  if ($readTask.IsCompleted) {
-    $line = $null
-    try { $line = $readTask.Result } catch { $line = $null }
-    if ($null -eq $line -or $line.Trim() -eq 'TERMINATE') {
-      [PeekfeedWinJob]::TerminateJobObject($hJob, 1) | Out-Null
-      $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(50, $killWaitMs))
-      while ([PeekfeedWinJob]::GetActiveProcesses($hJob) -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
-        Start-Sleep -Milliseconds 25
-      }
-      if ([PeekfeedWinJob]::GetActiveProcesses($hJob) -eq 0) {
-        [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
-        [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
-        Write-SupervisorStatus 'TERMINATED_EMPTY'
-        exit 0
-      }
-      if ($null -eq $line) {
-        [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
-        [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
-        Write-SupervisorStatus 'UNCONFIRMED_ACTIVE'
-        exit 1
-      }
+  $shouldTerminate = $false
+  $stdinEof = $false
+  $ctrlLine = $null
+  while ([PeekfeedWinJob]::TryDequeueControlLine([ref]$ctrlLine)) {
+    if ($null -ne $ctrlLine -and $ctrlLine.Trim() -eq 'TERMINATE') {
+      $shouldTerminate = $true
     }
-    $readTask = [Console]::In.ReadLineAsync()
+  }
+  if ([PeekfeedWinJob]::IsStdinClosed()) {
+    $shouldTerminate = $true
+    $stdinEof = $true
+  }
+  if ($shouldTerminate) {
+    [PeekfeedWinJob]::TerminateJobObject($hJob, 1) | Out-Null
+    $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(50, $killWaitMs))
+    while ([PeekfeedWinJob]::GetActiveProcesses($hJob) -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+      Start-Sleep -Milliseconds 25
+    }
+    if ([PeekfeedWinJob]::GetActiveProcesses($hJob) -eq 0) {
+      [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+      [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+      Write-SupervisorStatus 'TERMINATED_EMPTY'
+      exit 0
+    }
+    if ($stdinEof) {
+      [PeekfeedWinJob]::CloseHandle($pi.hProcess) | Out-Null
+      [PeekfeedWinJob]::CloseHandle($hJob) | Out-Null
+      Write-SupervisorStatus 'UNCONFIRMED_ACTIVE'
+      exit 1
+    }
   }
 
   if (-not $childExited) {

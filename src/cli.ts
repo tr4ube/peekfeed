@@ -62,6 +62,7 @@ import {
 import { HostTerminalTui, sanitizeTerminalText } from "./tui/host-tui.ts";
 import {
   canShellQuoteCmd,
+  canShellQuotePowerShell,
   deriveDefaultContextUrl,
   formatDiscordShareMessage,
   isCrossShellSafeArg,
@@ -73,18 +74,20 @@ import {
 } from "./web/discord.ts";
 import { renderLauncherPickerHtml } from "./web/picker-ui.ts";
 
-export type CliCommandShell = "any" | "posix" | "windows" | "powershell";
+export type CliCommandShell = "any" | "posix" | "windows" | "powershell" | "cmd" | "unsupported";
 
 export interface ShareCliCommandPair {
   mcpCommand: string;
   watchCommand: string;
 }
 
-export interface ShareCliCommands extends ShareCliCommandPair {
+export interface ShareCliCommands {
+  mcpCommand: string | null;
+  watchCommand: string | null;
   needsShellQuoting: boolean;
   commandShell: CliCommandShell;
   posix: ShareCliCommandPair;
-  powershell: ShareCliCommandPair;
+  powershell: ShareCliCommandPair | null;
   cmd: ShareCliCommandPair | null;
 }
 
@@ -107,7 +110,9 @@ export function formatShareCliCommands(
   };
 
   const posix = buildPair(shellQuotePosix);
-  const powershell = buildPair(shellQuotePowerShell);
+  const powershellSupported =
+    canShellQuotePowerShell(shareUrl) && (token === undefined || canShellQuotePowerShell(token));
+  const powershell = powershellSupported ? buildPair(shellQuotePowerShell) : null;
   const cmdSupported =
     canShellQuoteCmd(shareUrl) && (token === undefined || canShellQuoteCmd(token));
   const cmd = cmdSupported ? buildPair(shellQuoteCmd) : null;
@@ -120,17 +125,21 @@ export function formatShareCliCommands(
       ? "posix"
       : isDualSafeWindows
         ? "windows"
-        : "powershell";
-  const primary =
+        : powershell
+          ? "powershell"
+          : cmd
+            ? "cmd"
+            : "unsupported";
+  const primary: ShareCliCommandPair | null =
     platform === "win32"
       ? isDualSafeWindows
         ? buildPair(shellQuoteWindows)
-        : powershell
+        : powershell ?? cmd
       : posix;
 
   return {
-    mcpCommand: primary.mcpCommand,
-    watchCommand: primary.watchCommand,
+    mcpCommand: primary?.mcpCommand ?? null,
+    watchCommand: primary?.watchCommand ?? null,
     needsShellQuoting,
     commandShell,
     posix,
@@ -1385,12 +1394,19 @@ export async function runShare(flags: Record<string, string | boolean>): Promise
     if (!safeCommands.needsShellQuoting) {
       console.log(`  ${safeCommands.mcpCommand}`);
     } else if (process.platform === "win32") {
-      if (safeCommands.commandShell === "windows") {
+      if (safeCommands.commandShell === "windows" && safeCommands.mcpCommand) {
         console.log(`  ${safeCommands.mcpCommand}`);
       } else {
-        console.log(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
+        if (safeCommands.powershell) {
+          console.log(`  PowerShell      : ${safeCommands.powershell.mcpCommand}`);
+        }
         if (safeCommands.cmd) {
           console.log(`  cmd.exe         : ${safeCommands.cmd.mcpCommand}`);
+        }
+        if (!safeCommands.powershell && !safeCommands.cmd) {
+          console.log(
+            "  (Paste-ready Windows shell command suppressed due to unsafe characters; pass the URL directly.)",
+          );
         }
       }
       console.log(`  POSIX sh        : ${safeCommands.posix.mcpCommand}`);
@@ -1759,6 +1775,73 @@ async function runMcp(
   }
 }
 
+export interface PickerShutdownOptions {
+  launcher: { close(): Promise<void> };
+  signalTarget?: Pick<NodeJS.Process, "on" | "off">;
+  onError?: (message: string) => void;
+  exit?: (code: number) => void;
+  setExitCode?: (code: number) => void;
+}
+
+export function attachPickerShutdownHandlers(options: PickerShutdownOptions): {
+  shutdown: () => Promise<void>;
+  detach: () => void;
+  isKeepAliveActive: () => boolean;
+} {
+  const signalTarget = options.signalTarget ?? process;
+  const setExitCode =
+    options.setExitCode ??
+    ((code: number) => {
+      process.exitCode = code;
+    });
+  let retryKeepAlive: ReturnType<typeof setInterval> | undefined;
+  const clearRetryKeepAlive = () => {
+    if (retryKeepAlive) {
+      clearInterval(retryKeepAlive);
+      retryKeepAlive = undefined;
+    }
+  };
+  const onSignal = () => {
+    void shutdown();
+  };
+  const detach = () => {
+    clearRetryKeepAlive();
+    signalTarget.off("SIGINT", onSignal);
+    signalTarget.off("SIGTERM", onSignal);
+  };
+  const shutdown = createShareShutdown({
+    cleanup: async () => {
+      try {
+        await options.launcher.close();
+        return [];
+      } catch (err) {
+        return [{ resource: "launcher", error: toCleanupError(err) }];
+      }
+    },
+    onError: options.onError,
+    exit: options.exit,
+    onComplete: (exitCode) => {
+      detach();
+      setExitCode(exitCode);
+    },
+    onFailureRetained: () => {
+      setExitCode(1);
+      if (!retryKeepAlive) {
+        // Keep the event loop alive while retaining the cleanup handle so a subsequent
+        // SIGINT/SIGTERM can retry launcher.close() instead of exiting and orphaning tunnels.
+        retryKeepAlive = setInterval(() => {}, 60_000);
+      }
+    },
+  });
+  signalTarget.on("SIGINT", onSignal);
+  signalTarget.on("SIGTERM", onSignal);
+  return {
+    shutdown,
+    detach,
+    isKeepAliveActive: () => retryKeepAlive !== undefined,
+  };
+}
+
 async function runPicker(flags: Record<string, string | boolean>): Promise<void> {
   const workspaceDir = resolve(getStringFlag(flags, "workspace") ?? process.cwd());
   const antigravityDirFlag = getStringFlag(flags, "antigravity-dir") ?? process.env.PEEKFEED_ANTIGRAVITY_DIR;
@@ -1860,19 +1943,7 @@ async function runPicker(flags: Record<string, string | boolean>): Promise<void>
     console.log(`  Press Ctrl+C to stop.\n`);
   }
 
-  const shutdown = async () => {
-    try {
-      await launcher.close();
-      process.exit(0);
-    } catch (err) {
-      console.error(
-        `[peekfeed] Shutdown cleanup failed (launcher): ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
-      );
-      process.exit(1);
-    }
-  };
-  process.once("SIGINT", () => void shutdown());
-  process.once("SIGTERM", () => void shutdown());
+  attachPickerShutdownHandlers({ launcher });
 }
 
 async function main(): Promise<void> {
