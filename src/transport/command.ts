@@ -7,6 +7,7 @@ const GENERIC_HTTPS_URL_RE =
 const SAFE_STREAM_ID_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_LOG_CHARS = 4000;
 const MAX_URL_CANDIDATE_CHARS = 4096;
+const MAX_STREAM_CARRY_CHARS = MAX_URL_CANDIDATE_CHARS + 256;
 const TRAILING_ALWAYS_TRIM = new Set(['"', "'", "`", "<", ">", "|", ",", ";", ".", "!", "?", ":"]);
 /**
  * Characters that cleanly delimit the end of a URL match in CLI output:
@@ -467,9 +468,10 @@ export class CommandTunnelAdapter implements StreamTransportAdapter {
           const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
           logs = (logs + text).slice(-MAX_LOG_CHARS);
           // Search the retained tail plus the full incoming chunk before truncating so a
-          // complete URL followed by >MAX_LOG_CHARS of diagnostics in one chunk is not lost.
+          // complete URL followed by >MAX_STREAM_CARRY_CHARS of diagnostics in one chunk is not lost,
+          // and retain enough carry-over context for a full MAX_URL_CANDIDATE_CHARS URL plus prefix.
           const searchText = streamLogs + text;
-          streamLogs = searchText.slice(-MAX_LOG_CHARS);
+          streamLogs = searchText.slice(-MAX_STREAM_CARRY_CHARS);
 
           searchPattern.lastIndex = 0;
           let endOfStreamCandidate: string | undefined;

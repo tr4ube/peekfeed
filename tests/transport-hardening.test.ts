@@ -703,6 +703,42 @@ describe("CommandTunnelAdapter URL coalescing, security, and listener hardening"
     await handleSplit.close();
   });
 
+  test("retains a valid 4,050-character URL across chunks when trailing newline arrives in the next chunk", async () => {
+    const urlBase = "https://long-candidate.example.test/s/";
+    const longUrl = `${urlBase}${"a".repeat(4050 - urlBase.length)}`;
+    expect(longUrl.length).toBe(4050);
+
+    // Case A: bare 4,050-char URL in chunk 1 (no trailing newline), followed by "\n" in chunk 2.
+    const fakeBare = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterBare = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeBare.stdout.write(longUrl), 5);
+        setTimeout(() => fakeBare.stdout.write("\n"), 20);
+        return fakeBare.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleBare = await adapterBare.start({ localPort: 4173, streamId: "s-long-url-bare" });
+    expect(handleBare.publicUrl).toBe(longUrl);
+    await handleBare.close();
+
+    // Case B: 4,050-char URL preceded by left-boundary/ANSI prefix in chunk 1, terminated in chunk 2.
+    const fakeAnsi = createControlledFakeChild({ exitOnTermDelayMs: 5 });
+    const adapterAnsi = new CommandTunnelAdapter({
+      commandTemplate: "synthetic-tunnel --port {port}",
+      startupTimeoutMs: 2000,
+      spawnImpl: (() => {
+        setTimeout(() => fakeAnsi.stdout.write(`Ready: \x1b[32m${longUrl}`), 5);
+        setTimeout(() => fakeAnsi.stdout.write("\x1b[0m\n"), 20);
+        return fakeAnsi.proc;
+      }) as unknown as typeof spawn,
+    });
+    const handleAnsi = await adapterAnsi.start({ localPort: 4173, streamId: "s-long-url-ansi" });
+    expect(handleAnsi.publicUrl).toBe(longUrl);
+    await handleAnsi.close();
+  });
+
   test("supports custom global /g urlPattern without losing match index metadata", async () => {
     const fake = createControlledFakeChild({ exitOnTermDelayMs: 5 });
     const adapter = new CommandTunnelAdapter({
