@@ -1036,4 +1036,130 @@ describe("Stage 3: Secret & PII pattern / entropy scrubber", () => {
     expect(performance.now() - start).toBeLessThan(200);
     expect(floodRes.count).toBe(0);
   });
+
+  test("redacts credentials in YAML inline/intervening comments and 8-digit \\U Unicode escapes in quoted keys", () => {
+    const commentCases: Array<{ label: string; input: string; forbidden: string[]; preserve?: string[] }> = [
+      {
+        label: "explicit key inline comment credential",
+        input: "? password # token=dummycomment\n: dummy marker\nnext_key: visible",
+        forbidden: ["dummycomment", "dummy", "marker"],
+        preserve: ["next_key: visible", "# token=[REDACTED:SECRET]", ": [REDACTED:SECRET]"],
+      },
+      {
+        label: "explicit key intervening comment line credential",
+        input: "? password\n# api_key=dummycomment\n: dummy marker\nnext_key: visible",
+        forbidden: ["dummycomment", "dummy", "marker"],
+        preserve: ["next_key: visible", "# api_key=[REDACTED:SECRET]", ": [REDACTED:SECRET]"],
+      },
+      {
+        label: "explicit key with comments before key, on key, between key and colon, and on block scalar header",
+        input: [
+          "? # secret=dummycomment1",
+          "  password # token=dummycomment2",
+          "# api_key=dummycomment3",
+          ": | # pwd=dummycomment4",
+          "  dummy marker body",
+          "next_key: visible",
+        ].join("\n"),
+        forbidden: [
+          "dummycomment1",
+          "dummycomment2",
+          "dummycomment3",
+          "dummycomment4",
+          "dummy",
+          "marker",
+        ],
+        preserve: [
+          "# secret=[REDACTED:SECRET]",
+          "# token=[REDACTED:SECRET]",
+          "# api_key=[REDACTED:SECRET]",
+          ": | # pwd=[REDACTED:SECRET]",
+          "next_key: visible",
+        ],
+      },
+      {
+        label: "regular key inline and intervening comment credentials before indented value",
+        input: "password: # token=dummycomment1\n  # api_key=dummycomment2\n  dummy marker\nnext_key: visible",
+        forbidden: ["dummycomment1", "dummycomment2", "dummy", "marker"],
+        preserve: [
+          "# token=[REDACTED:SECRET]",
+          "# api_key=[REDACTED:SECRET]",
+          "next_key: visible",
+        ],
+      },
+      {
+        label: "regular block scalar header inline comment credential",
+        input: "password: | # token=dummycomment\n  dummy marker\nnext_key: visible",
+        forbidden: ["dummycomment", "dummy", "marker"],
+        preserve: ["password: | # token=[REDACTED:SECRET]", "next_key: visible"],
+      },
+    ];
+
+    for (const c of commentCases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      for (const bad of c.forbidden) {
+        expect(res.text, `${c.label} forbid ${bad}`).not.toContain(bad);
+      }
+      for (const keep of c.preserve ?? []) {
+        expect(res.text, `${c.label} preserve ${keep}`).toContain(keep);
+      }
+      const res2 = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(res2.count, `${c.label} idempotent`).toBe(0);
+      expect(res2.text, `${c.label} idempotent text`).toBe(res.text);
+    }
+
+    const unicodeKeyCases: Array<{ label: string; input: string; preserve?: string[] }> = [
+      {
+        label: "explicit double-quoted key with \\UXXXXXXXX escape",
+        input: '? "pass\\U00000077ord"\n: dummy marker\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "explicit double-quoted key with \\UXXXXXXXX escape and block scalar value",
+        input: '? "pass\\U00000077ord"\n: |\n  dummy marker\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "regular double-quoted key with \\UXXXXXXXX escape",
+        input: '"pass\\U00000077ord": dummy marker\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "regular double-quoted key with \\UXXXXXXXX escape and block scalar value",
+        input: '"pass\\U00000077ord": |\n  dummy marker\nnext_key: visible',
+        preserve: ["next_key: visible"],
+      },
+      {
+        label: "flow explicit and regular double-quoted keys with \\UXXXXXXXX escape",
+        input: '{? "pass\\U00000077ord" : dummy marker, "api_\\U0000006bey": "dummy2", ok: safe}',
+        preserve: ["ok: safe"],
+      },
+    ];
+
+    for (const c of unicodeKeyCases) {
+      const res = scrubSecretsAndPii(c.input, { redactHighEntropy: false });
+      expect(res.text, c.label).not.toContain("dummy");
+      expect(res.text, c.label).not.toContain("marker");
+      expect(res.text, c.label).toContain("[REDACTED:SECRET]");
+      for (const keep of c.preserve ?? []) {
+        expect(res.text, `${c.label} preserve ${keep}`).toContain(keep);
+      }
+      const res2 = scrubSecretsAndPii(res.text, { redactHighEntropy: false });
+      expect(res2.count, `${c.label} idempotent`).toBe(0);
+      expect(res2.text, `${c.label} idempotent text`).toBe(res.text);
+    }
+
+    // Invalid Unicode scalar escapes (surrogates 0xD800..0xDFFF and > 0x10FFFF) are rejected safely.
+    const invalidEscapes = [
+      '? "pass\\U0000D800ord"\n: keep_value',
+      '? "pass\\U00110000ord"\n: keep_value',
+      '"pass\\U0000DFFFord": keep_value',
+      '"pass\\U00110000ord": keep_value',
+    ];
+    for (const input of invalidEscapes) {
+      const res = scrubSecretsAndPii(input, { redactHighEntropy: false });
+      expect(res.text).toBe(input);
+      expect(res.count).toBe(0);
+    }
+  });
 });

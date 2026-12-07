@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { createDiagnosticLogBuffer } from "./command.ts";
 import type { StreamTransportAdapter, TransportHandle } from "./types.ts";
 
 const TRY_CLOUDFLARE_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
@@ -453,6 +454,12 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
     const publicUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let settled = false;
       let capturedLogs = "";
+      const stdoutDiag = createDiagnosticLogBuffer();
+      const stderrDiag = createDiagnosticLogBuffer();
+      const getDiagnosticOutput = () =>
+        [stdoutDiag.getSanitized(), stderrDiag.getSanitized()]
+          .filter((part) => part.length > 0)
+          .join("\n");
 
       const onAbort = () => {
         finish(new Error("Cloudflare Quick Tunnel startup aborted"));
@@ -463,8 +470,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         settled = true;
         clearTimeout(timer);
         params.signal?.removeEventListener("abort", onAbort);
-        child.stdout?.off("data", onChunk);
-        child.stderr?.off("data", onChunk);
+        child.stdout?.off("data", onStdoutChunk);
+        child.stderr?.off("data", onStderrChunk);
         if (err) {
           void closeChild().then(
             () => rejectUrl(err),
@@ -477,19 +484,25 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         }
       };
 
-      const onChunk = (chunk: Buffer | string) => {
+      const handleChunk = (
+        diag: ReturnType<typeof createDiagnosticLogBuffer>,
+        chunk: Buffer | string,
+      ) => {
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        diag.append(text);
         capturedLogs = (capturedLogs + text).slice(-4000);
         const found = extractTryCloudflareUrl(text) ?? extractTryCloudflareUrl(capturedLogs);
         if (found) {
           finish(null, found);
         }
       };
+      const onStdoutChunk = (chunk: Buffer | string) => handleChunk(stdoutDiag, chunk);
+      const onStderrChunk = (chunk: Buffer | string) => handleChunk(stderrDiag, chunk);
 
       const timer = setTimeout(() => {
         finish(
           new Error(
-            `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL. Output:\n${capturedLogs.trim()}`,
+            `Timed out after ${timeoutMs}ms waiting for Cloudflare Quick Tunnel URL. Output:\n${getDiagnosticOutput()}`,
           ),
         );
       }, timeoutMs);
@@ -502,8 +515,8 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
         params.signal.addEventListener("abort", onAbort, { once: true });
       }
 
-      child.stdout?.on("data", onChunk);
-      child.stderr?.on("data", onChunk);
+      child.stdout?.on("data", onStdoutChunk);
+      child.stderr?.on("data", onStderrChunk);
       child.once("error", (err) => {
         if (child.pid === undefined) {
           spawnFailed = true;
@@ -513,7 +526,7 @@ export class CloudflareTunnelAdapter implements StreamTransportAdapter {
       child.once("exit", (code, signal) => {
         finish(
           new Error(
-            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}). Output:\n${capturedLogs.trim()}`,
+            `cloudflared exited before publishing a URL (code=${code ?? "null"}, signal=${signal ?? "null"}). Output:\n${getDiagnosticOutput()}`,
           ),
         );
       });

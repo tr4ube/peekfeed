@@ -6569,4 +6569,447 @@ describe("PR #28 Astra re-review regression tests", () => {
       await close();
     }
   });
+
+  test("CommandTunnelAdapter and CloudflareTunnelAdapter redact explicit YAML secret keys split across stderr lines/chunks on exit and timeout", async () => {
+    const { CloudflareTunnelAdapter } = await import("../src/transport/cloudflare.ts");
+    const createMockProc = () => {
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let exitCode: number | null = null;
+      let killed = false;
+
+      Object.defineProperty(proc, "stdout", { value: stdout });
+      Object.defineProperty(proc, "stderr", { value: stderr });
+      Object.defineProperty(proc, "exitCode", { get: () => exitCode });
+      Object.defineProperty(proc, "killed", { get: () => killed });
+      proc.kill = (() => {
+        killed = true;
+        exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, "SIGTERM"));
+        return true;
+      }) as ChildProcess["kill"];
+      const emitEarlyExit = () => {
+        exitCode = 1;
+        proc.emit("exit", 1, null);
+      };
+      return { proc, stdout, stderr, emitEarlyExit };
+    };
+
+    const cases: Array<{
+      label: string;
+      chunks: string[];
+      mode: "exit" | "timeout";
+      forbidden: string[];
+      expectedVisible: string[];
+    }> = [
+      {
+        label: "basic explicit YAML password split across chunks (early exit)",
+        chunks: ["? password\n", ": dummy marker\n", "INFO after-explicit-exit\n"],
+        mode: "exit",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        expectedVisible: ["[REDACTED:SECRET]", "INFO after-explicit-exit"],
+      },
+      {
+        label: "basic explicit YAML password split across chunks (startup timeout)",
+        chunks: ["? password\n", ": dummy marker\n", "INFO after-explicit-timeout\n"],
+        mode: "timeout",
+        forbidden: ["dummy marker", "dummy", "marker"],
+        expectedVisible: ["[REDACTED:SECRET]", "INFO after-explicit-timeout"],
+      },
+      {
+        label: "explicit YAML password with Unicode \\U escape and inline/intervening comments (early exit)",
+        chunks: [
+          '? "pass\\U00000077ord" # token=dummycomment1\n',
+          "# api_key=dummycomment2\n",
+          ": dummy marker\n",
+          "INFO after-unicode-explicit\n",
+        ],
+        mode: "exit",
+        forbidden: ["dummycomment1", "dummycomment2", "dummy marker"],
+        expectedVisible: ["[REDACTED:SECRET]", "INFO after-unicode-explicit"],
+      },
+      {
+        label: "explicit YAML password with block scalar body split across chunks (early exit)",
+        chunks: ["? password\n", ": |\n", "  dummy block secret line\n", "INFO after-explicit-block\n"],
+        mode: "exit",
+        forbidden: ["dummy block secret line", "dummy"],
+        expectedVisible: ["INFO after-explicit-block"],
+      },
+      {
+        label: "explicit YAML password evicted past 4000-char buffer before colon line arrives",
+        chunks: [
+          "? password\n",
+          `${"# filler comment line\n".repeat(220)}`,
+          ": dummy evicted marker\n",
+          "INFO after-evicted-explicit\n",
+        ],
+        mode: "exit",
+        forbidden: ["dummy evicted marker", "dummy"],
+        expectedVisible: ["[REDACTED:SECRET]", "INFO after-evicted-explicit"],
+      },
+    ];
+
+    for (const [idx, c] of cases.entries()) {
+      const { proc, stderr, emitEarlyExit } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          for (const chunk of c.chunks) {
+            stderr.write(chunk);
+          }
+          if (c.mode === "exit") {
+            stderr.end();
+            setTimeout(emitEarlyExit, 10);
+          }
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CommandTunnelAdapter({
+        commandTemplate: "fake-tunnel --port {port}",
+        startupTimeoutMs: c.mode === "timeout" ? 60 : 1_000,
+        spawnImpl: spawnStub,
+      });
+
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: `s-explicit-yaml-${idx}` });
+      } catch (e) {
+        err = e as Error;
+      }
+      expect(err, c.label).toBeDefined();
+      expect(err!.message, c.label).toMatch(c.mode === "timeout" ? /Timed out/i : /exited early/i);
+      for (const secret of c.forbidden) {
+        expect(err!.message, c.label).not.toContain(secret);
+      }
+      for (const visible of c.expectedVisible) {
+        expect(err!.message, c.label).toContain(visible);
+      }
+    }
+
+    // Verify CloudflareTunnelAdapter also redacts multiline explicit YAML secrets on exit and timeout.
+    for (const mode of ["exit", "timeout"] as const) {
+      const { proc, stderr, emitEarlyExit } = createMockProc();
+      const spawnStub = (() => {
+        setTimeout(() => {
+          stderr.write("? password\n");
+          stderr.write(": dummy cf marker\n");
+          stderr.write("INFO cf-visible\n");
+          if (mode === "exit") {
+            stderr.end();
+            setTimeout(emitEarlyExit, 10);
+          }
+        }, 5);
+        return proc;
+      }) as unknown as typeof spawn;
+
+      const adapter = new CloudflareTunnelAdapter({
+        binaryPath: "/fake/cloudflared",
+        startupTimeoutMs: mode === "timeout" ? 60 : 1_000,
+        spawnImpl: spawnStub,
+      });
+
+      let err: Error | undefined;
+      try {
+        await adapter.start({ localPort: 4173, streamId: `s-cf-explicit-${mode}` });
+      } catch (e) {
+        err = e as Error;
+      }
+      expect(err, `cf-${mode}`).toBeDefined();
+      expect(err!.message, `cf-${mode}`).not.toContain("dummy cf marker");
+      expect(err!.message, `cf-${mode}`).toContain("[REDACTED:SECRET]");
+      expect(err!.message, `cf-${mode}`).toContain("INFO cf-visible");
+    }
+  });
+
+  test("guest UI buildGuestRuntimeUrl and buildGuestShareEndpointUrl preserve raw signed routing queries byte-for-byte", async () => {
+    const signedShareUrl = "https://signed.example.test/share?route=a%20b&&sig=x%2Fy";
+    const guestHtml = renderGuestUiHtml({ shareUrl: signedShareUrl });
+    const scriptBody = Array.from(guestHtml.matchAll(/<script>([\s\S]*?)<\/script>/g))[0]![1]!;
+
+    // 1. Standalone slice check for buildGuestShareEndpointUrl (auto & manual modes + token)
+    const fnStart = scriptBody.indexOf("function buildGuestShareEndpointUrl(");
+    const fnEnd = scriptBody.indexOf('document.getElementById("btn-copy-agent")', fnStart);
+    expect(fnStart).toBeGreaterThan(0);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const extracted = scriptBody.slice(fnStart, fnEnd);
+
+    const shareElements: Record<string, { textContent: string }> = {
+      "agent-prompt-text": { textContent: "" },
+      "qr-url": { textContent: "" },
+      "mcp-cmd-text": { textContent: "" },
+    };
+    const shareHarness = new Function(
+      "document",
+      "location",
+      `
+      const baseUrl = "${signedShareUrl}";
+      let streamState = "active";
+      let admissionMode = "auto";
+      let guestToken = "DUMMY_SIGNED_TOK";
+      let activeTab = "cursor";
+      ${extracted}
+      return {
+        buildGuestShareEndpointUrl,
+        buildGuestAgentCopyText,
+        updateAgentSheet,
+        setMode(m) { admissionMode = m; },
+      };
+      `,
+    )(
+      {
+        body: { dataset: { shareUrl: signedShareUrl } },
+        getElementById: (id: string) => shareElements[id] ?? { textContent: "" },
+        querySelectorAll: () => [],
+      },
+      { origin: "https://signed.example.test" },
+    ) as {
+      buildGuestShareEndpointUrl: (path: string, params?: Record<string, string>) => string;
+      buildGuestAgentCopyText: () => string;
+      updateAgentSheet: () => void;
+      setMode: (mode: string) => void;
+    };
+
+    expect(shareHarness.buildGuestShareEndpointUrl("/context.md")).toBe(
+      "https://signed.example.test/share/context.md?route=a%20b&&sig=x%2Fy",
+    );
+    expect(
+      shareHarness.buildGuestShareEndpointUrl("/context.md", { token: "DUMMY_SIGNED_TOK" }),
+    ).toBe(
+      "https://signed.example.test/share/context.md?route=a%20b&&sig=x%2Fy&token=DUMMY_SIGNED_TOK",
+    );
+    expect(shareHarness.buildGuestShareEndpointUrl("/mcp")).toBe(
+      "https://signed.example.test/share/mcp?route=a%20b&&sig=x%2Fy",
+    );
+    shareHarness.setMode("manual");
+    shareHarness.updateAgentSheet();
+    expect(shareElements["agent-prompt-text"]!.textContent).toContain(
+      "https://signed.example.test/share/context.md?route=a%20b&&sig=x%2Fy&token=DUMMY_SIGNED_TOK",
+    );
+    expect(shareElements["mcp-cmd-text"]!.textContent).toContain(
+      "POST https://signed.example.test/share/mcp?route=a%20b&&sig=x%2Fy",
+    );
+
+    // 2. Full Guest UI runtime execution verifying the first /api/info request and subsequent
+    //    /api/knock, /api/stream/status, /api/stream/events, SSE, and token replacement URLs.
+    const fetchUrls: string[] = [];
+    const sseUrls: string[] = [];
+    const createdImages: Array<{ src: string }> = [];
+    const elements = new Map<string, Record<string, unknown>>();
+    const makeEl = (id = ""): Record<string, unknown> => {
+      const listeners = new Map<string, Array<(e?: unknown) => void>>();
+      const el: Record<string, unknown> = {
+        id,
+        className: "",
+        textContent: "",
+        innerHTML: "",
+        value: "",
+        disabled: false,
+        dataset: id === "body" ? { shareUrl: signedShareUrl } : {},
+        style: {},
+        scrollTop: 0,
+        scrollHeight: 0,
+        clientHeight: 0,
+        children: [] as unknown[],
+        classList: {
+          add: () => {},
+          remove: () => {},
+          toggle: () => {},
+          contains: () => false,
+        },
+        addEventListener: (ev: string, fn: (e?: unknown) => void) => {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+        },
+        appendChild: (child: unknown) => {
+          (el.children as unknown[]).push(child);
+          return child;
+        },
+        setAttribute: () => {},
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      };
+      return el;
+    };
+    const getEl = (id: string) => {
+      let el = elements.get(id);
+      if (!el) {
+        el = makeEl(id);
+        elements.set(id, el);
+      }
+      return el;
+    };
+    const bodyEl = makeEl("body");
+    const fakeDocument = {
+      body: bodyEl,
+      getElementById: (id: string) => getEl(id),
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      createElement: (tag: string) => {
+        const el = makeEl(tag);
+        if (tag === "img") createdImages.push(el as { src: string });
+        return el;
+      },
+      createDocumentFragment: () => ({ appendChild: () => {} }),
+      createTreeWalker: () => ({ nextNode: () => null }),
+      addEventListener: () => {},
+    };
+    const fakeLocation = {
+      href: signedShareUrl,
+      origin: "https://signed.example.test",
+      pathname: "/share",
+      search: "?route=a%20b&&sig=x%2Fy",
+      hash: "",
+    };
+    const fakeWindow = {
+      location: fakeLocation,
+      addEventListener: () => {},
+    };
+    class FakeEventSource {
+      url: string;
+      constructor(url: string) {
+        this.url = url;
+        sseUrls.push(url);
+      }
+      addEventListener() {}
+      close() {}
+    }
+    const fakeFetch = async (url: string) => {
+      fetchUrls.push(String(url));
+      const parsed = new URL(String(url));
+      if (parsed.pathname.endsWith("/api/info")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "active",
+            admissionMode: "auto",
+            remainingMs: 60_000,
+            title: "Signed Route Test",
+            goal: "Verify raw query bytes",
+          }),
+        };
+      }
+      if (parsed.pathname.endsWith("/api/knock")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "approved",
+            guestId: "g-signed-1",
+            guestToken: "DUMMY_SIGNED_TOK",
+          }),
+        };
+      }
+      if (parsed.pathname.endsWith("/api/stream/status")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            streamId: "s-signed",
+            publisher: { kind: "claude" },
+            state: "active",
+            admissionMode: "auto",
+            remainingMs: 60_000,
+            disclosure: { level: "activity_plus_chat" },
+            disclosureRevision: 1,
+            allowedGuestViews: ["all"],
+            activeFiles: [],
+          }),
+        };
+      }
+      if (parsed.pathname.endsWith("/api/stream/events")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ events: [], nextCursor: 0 }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const activeIntervals: ReturnType<typeof setInterval>[] = [];
+    const activeTimeouts: ReturnType<typeof setTimeout>[] = [];
+    try {
+      const runner = new Function(
+        "window",
+        "location",
+        "document",
+        "fetch",
+        "EventSource",
+        "setInterval",
+        "clearInterval",
+        "setTimeout",
+        "clearTimeout",
+        "NodeFilter",
+        "Element",
+        `${scriptBody}\nreturn { buildGuestRuntimeUrl, buildGuestShareEndpointUrl };`,
+      );
+      const exported = runner(
+        fakeWindow,
+        fakeLocation,
+        fakeDocument,
+        fakeFetch,
+        FakeEventSource,
+        (fn: () => void, ms?: number) => {
+          const id = setInterval(fn, ms);
+          activeIntervals.push(id);
+          return id;
+        },
+        clearInterval,
+        (fn: () => void, ms?: number) => {
+          const id = setTimeout(fn, ms);
+          activeTimeouts.push(id);
+          return id;
+        },
+        clearTimeout,
+        { SHOW_TEXT: 4 },
+        class FakeElement {},
+      ) as {
+        buildGuestRuntimeUrl: (path: string, params?: Record<string, string | number>) => string;
+        buildGuestShareEndpointUrl: (path: string, params?: Record<string, string>) => string;
+      };
+
+      await new Promise((r) => setTimeout(r, 30));
+
+      // First request (/api/info) must keep ?route=a%20b&&sig=x%2Fy byte-for-byte untouched!
+      expect(fetchUrls[0]).toBe(
+        "https://signed.example.test/share/api/info?route=a%20b&&sig=x%2Fy",
+      );
+      expect(fetchUrls).toContain(
+        "https://signed.example.test/share/api/knock?route=a%20b&&sig=x%2Fy",
+      );
+      expect(fetchUrls).toContain(
+        "https://signed.example.test/share/api/stream/status?route=a%20b&&sig=x%2Fy",
+      );
+      expect(fetchUrls).toContain(
+        "https://signed.example.test/share/api/stream/events?route=a%20b&&sig=x%2Fy&afterSeq=0&limit=500",
+      );
+      expect(sseUrls).toEqual([
+        "https://signed.example.test/share/api/stream/sse?route=a%20b&&sig=x%2Fy&token=DUMMY_SIGNED_TOK",
+      ]);
+
+      // Replacing an existing token parameter preserves untouched signed segments verbatim.
+      fakeLocation.href =
+        "https://signed.example.test/share?route=a%20b&&token=stale&sig=x%2Fy#frag";
+      fakeLocation.search = "?route=a%20b&&token=stale&sig=x%2Fy";
+      expect(exported.buildGuestRuntimeUrl("/api/info")).toBe(
+        "https://signed.example.test/share/api/info?route=a%20b&&token=stale&sig=x%2Fy",
+      );
+      expect(
+        exported.buildGuestRuntimeUrl("/api/stream/sse", { token: "FRESH_TOK" }),
+      ).toBe(
+        "https://signed.example.test/share/api/stream/sse?route=a%20b&&token=FRESH_TOK&sig=x%2Fy",
+      );
+      expect(
+        exported.buildGuestRuntimeUrl("/api/stream/attachments/a1?dl=1", { token: "FRESH_TOK" }),
+      ).toBe(
+        "https://signed.example.test/share/api/stream/attachments/a1?route=a%20b&&token=FRESH_TOK&sig=x%2Fy&dl=1",
+      );
+    } finally {
+      for (const id of activeIntervals) clearInterval(id);
+      for (const id of activeTimeouts) clearTimeout(id);
+    }
+  });
 });

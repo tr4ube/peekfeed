@@ -84,6 +84,10 @@ describe("formatDiscordShareMessage", () => {
       "? password\n: 'dummy\n  marker'",
       "? private_key\n  : dummy marker",
       "{? password\n: dummy marker}",
+      '? "pass\\U00000077ord"\n: dummy marker',
+      '"pass\\U00000077ord": dummy marker',
+      "? password # token=dummycomment\n: dummy marker",
+      "? password\n# api_key=dummycomment\n: dummy marker",
     ];
 
     for (const payload of payloads) {
@@ -94,6 +98,7 @@ describe("formatDiscordShareMessage", () => {
       });
       expect(msg, payload).not.toContain("dummy");
       expect(msg, payload).not.toContain("marker");
+      expect(msg, payload).not.toContain("dummycomment");
       expect(msg, payload).toContain("\\[REDACTED:SECRET\\]");
 
       const og = renderOpenGraphMetaTags({
@@ -105,6 +110,7 @@ describe("formatDiscordShareMessage", () => {
       });
       expect(og, payload).not.toContain("dummy");
       expect(og, payload).not.toContain("marker");
+      expect(og, payload).not.toContain("dummycomment");
       expect(og, payload).toContain("[REDACTED:SECRET]");
     }
   });

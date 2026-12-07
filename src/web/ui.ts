@@ -3135,64 +3135,119 @@ ${SHARED_VIEWER_JS}
       ) {
         mountPath = mountPath.replace(/\\/(?:guest|live)$/, "");
       }
-      const rawEndpoint = String(endpointPath || "");
-      const normalizedEndpoint = rawEndpoint.startsWith("/") ? rawEndpoint : "/" + rawEndpoint;
-      const safeEndpoint = "/" + normalizedEndpoint.replace(/^\\/+/, "");
-      const parsedEndpoint = new URL(safeEndpoint, "http://peekfeed.invalid");
+      const ep = splitEndpointPathAndQuery(endpointPath);
+      const parsedEndpoint = new URL(ep.rawPath, "http://peekfeed.invalid");
       const target = new URL(u.origin);
       target.pathname = mountPath + parsedEndpoint.pathname;
-      u.searchParams.forEach((v, k) => {
-        target.searchParams.append(k, v);
-      });
-      const epKeys = new Set();
-      parsedEndpoint.searchParams.forEach((_v, k) => {
-        epKeys.add(k);
-      });
-      epKeys.forEach((k) => {
-        target.searchParams.delete(k);
-        parsedEndpoint.searchParams.getAll(k).forEach((v) => {
-          target.searchParams.append(k, v);
-        });
-      });
-      if (extraParams) {
-        for (const [k, v] of Object.entries(extraParams)) {
-          if (v !== undefined && v !== null) {
-            target.searchParams.set(k, String(v));
-          }
-        }
-      }
+      const rawBaseQuery = u.search.startsWith("?") ? u.search.slice(1) : "";
+      target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams);
       target.hash = "";
       return target.toString();
     }
 
     function buildGuestShareEndpointUrl(endpointPath, extraParams) {
-      const cleanEndpoint = endpointPath.startsWith("/") ? endpointPath : "/" + endpointPath;
+      const ep = splitEndpointPathAndQuery(endpointPath);
       const rawBase = document.body.dataset.shareUrl || location.origin;
       try {
         const parsed = new URL(rawBase, location.origin);
+        const parsedEp = new URL(ep.rawPath, "http://peekfeed.invalid");
         const basePath = parsed.pathname.replace(/\\/+$/, "");
-        parsed.pathname = basePath + cleanEndpoint;
-        parsed.hash = "";
-        if (extraParams) {
-          for (const [k, v] of Object.entries(extraParams)) {
-            if (v !== undefined && v !== null) {
-              parsed.searchParams.set(k, String(v));
+        const target = new URL(parsed.origin);
+        target.pathname = basePath + parsedEp.pathname;
+        const rawBaseQuery = parsed.search.startsWith("?") ? parsed.search.slice(1) : "";
+        target.search = mergeRawQuery(rawBaseQuery, ep.rawQuery, extraParams);
+        target.hash = "";
+        return target.toString();
+      } catch {
+        const fallback = baseUrl + ep.rawPath;
+        const merged = mergeRawQuery("", ep.rawQuery, extraParams);
+        return merged ? fallback + merged : fallback;
+      }
+    }
+
+    function decodeRawQueryKey(rawSegment) {
+      if (!rawSegment) return undefined;
+      const eqIdx = rawSegment.indexOf("=");
+      const rawKey = eqIdx === -1 ? rawSegment : rawSegment.slice(0, eqIdx);
+      const withSpaces = rawKey.replace(/\\+/g, " ");
+      try {
+        return decodeURIComponent(withSpaces);
+      } catch {
+        return withSpaces;
+      }
+    }
+
+    function setRawQuerySegment(segments, key, encodedSegment) {
+      let replaced = false;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (decodeRawQueryKey(segments[i]) === key) {
+          if (!replaced) {
+            segments[i] = encodedSegment;
+            replaced = true;
+          } else {
+            segments.splice(i, 1);
+            i -= 1;
+          }
+        }
+      }
+      if (!replaced) {
+        segments.push(encodedSegment);
+      }
+    }
+
+    function mergeRawQuery(rawBaseQuery, rawEndpointQuery, extraParams) {
+      const hasExtra =
+        Boolean(extraParams) &&
+        Object.values(extraParams).some((v) => v !== undefined && v !== null);
+      if (!rawEndpointQuery && !hasExtra) {
+        return rawBaseQuery ? "?" + rawBaseQuery : "";
+      }
+      const segments = rawBaseQuery ? rawBaseQuery.split("&") : [];
+      if (rawEndpointQuery) {
+        const epSegs = rawEndpointQuery.split("&");
+        const epKeys = new Set();
+        for (let i = 0; i < epSegs.length; i += 1) {
+          const rawSeg = epSegs[i];
+          if (!rawSeg) continue;
+          const key = decodeRawQueryKey(rawSeg);
+          if (key !== undefined) epKeys.add(key);
+        }
+        if (epKeys.size > 0) {
+          for (let i = segments.length - 1; i >= 0; i -= 1) {
+            const key = decodeRawQueryKey(segments[i]);
+            if (key !== undefined && epKeys.has(key)) {
+              segments.splice(i, 1);
             }
           }
         }
-        return parsed.toString();
-      } catch {
-        const fallback = baseUrl + cleanEndpoint;
-        if (!extraParams) return fallback;
-        const qs = new URLSearchParams();
+        for (let i = 0; i < epSegs.length; i += 1) {
+          const rawSeg = epSegs[i];
+          if (!rawSeg) continue;
+          segments.push(rawSeg);
+        }
+      }
+      if (extraParams) {
         for (const [k, v] of Object.entries(extraParams)) {
           if (v !== undefined && v !== null) {
-            qs.set(k, String(v));
+            const encoded = new URLSearchParams([[k, String(v)]]).toString();
+            setRawQuerySegment(segments, k, encoded);
           }
         }
-        const encoded = qs.toString();
-        return encoded ? fallback + "?" + encoded : fallback;
       }
+      return segments.length > 0 ? "?" + segments.join("&") : "";
+    }
+
+    function splitEndpointPathAndQuery(endpointPath) {
+      const rawEndpoint = String(endpointPath || "");
+      const normalizedEndpoint = rawEndpoint.startsWith("/") ? rawEndpoint : "/" + rawEndpoint;
+      const safeEndpoint = "/" + normalizedEndpoint.replace(/^\\/+/, "");
+      const hashIdx = safeEndpoint.indexOf("#");
+      const withoutHash = hashIdx === -1 ? safeEndpoint : safeEndpoint.slice(0, hashIdx);
+      const qIdx = withoutHash.indexOf("?");
+      return {
+        rawPath: qIdx === -1 ? withoutHash : withoutHash.slice(0, qIdx),
+        rawQuery: qIdx === -1 ? "" : withoutHash.slice(qIdx + 1),
+      };
     }
 
     function shellQuote(arg) {

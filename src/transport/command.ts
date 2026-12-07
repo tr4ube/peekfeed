@@ -33,6 +33,16 @@ const YAML_BLOCK_SCALAR_SECRET_RE = new RegExp(
 const LEADING_INDENT_RE = /^([ \t]*)/;
 const LEADING_KEY_PREFIX_RE = /^([ \t]*(?:-[ \t]+)?)/;
 const BLANK_LINE_RE = /^[ \t]*$/;
+const COMMENT_ONLY_LINE_RE = /^[ \t]*#/;
+const YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE =
+  /^[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?[ \t]*(?:#.*)?$/;
+const YAML_BLOCK_SCALAR_AFTER_COLON_RE =
+  /^[ \t]*(?:(?:!<[^>\s]+>[ \t]*|(?:![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)[ \t]+){0,2})[|>](?:[+-][1-9]|[1-9][+-]|[+-]|[1-9])?[ \t]*(?:#.*)?$/;
+const YAML_PROPERTY_ONLY_AFTER_COLON_RE =
+  /^[ \t]*(?:(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)(?:[ \t]+(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+))?)?[ \t]*(?:#.*)?$/;
+const YAML_PROPERTY_ONLY_LINE_RE =
+  /^[ \t]*(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+)(?:[ \t]+(?:!<[^>\s]+>|![^\s,\[\]{}<>]*|&[^\s,\[\]{}]+))?[ \t]*(?:#.*)?$/;
+const YAML_EXPLICIT_Q_PREFIX_RE = /^([ \t]*(?:(?:-[ \t]+)|(?::[ \t]+))*|\{[ \t]*)\?(?=$|[ \t])/;
 const PRIVATE_KEY_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const PRIVATE_KEY_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
 const SINGLE_QUOTE_PREFIX_BOUNDARY_RE = /[=:(\[{,]$/;
@@ -137,11 +147,201 @@ function isSecretKeyTail(tail: string, overflowed: boolean): boolean {
   return SECRET_KEY_SUFFIX_RE.test(overflowed ? `x${tail}` : tail);
 }
 
+function isDiagnosticSecretKeyCharCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 45
+  );
+}
+
+function decodeDiagnosticDoubleQuotedSecretKey(
+  line: string,
+  openQuotePos: number,
+): { decoded: string; afterQuotePos: number } | null {
+  if (openQuotePos >= line.length || line.charCodeAt(openQuotePos) !== 34) {
+    return null;
+  }
+  let i = openQuotePos + 1;
+  let decoded = "";
+  let closed = false;
+  while (i < line.length) {
+    const c = line.charCodeAt(i);
+    if (c === 34) {
+      closed = true;
+      i += 1;
+      break;
+    }
+    if (c === 92) {
+      if (i + 1 >= line.length) return null;
+      const nextCode = line.charCodeAt(i + 1);
+      if (nextCode === 120 && i + 3 < line.length) {
+        const hex = line.slice(i + 2, i + 4);
+        if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
+        const cp = Number.parseInt(hex, 16);
+        if (!isDiagnosticSecretKeyCharCode(cp) || decoded.length >= 256) return null;
+        decoded += String.fromCodePoint(cp);
+        i += 4;
+        continue;
+      }
+      if (nextCode === 117 && i + 5 < line.length) {
+        const hex = line.slice(i + 2, i + 6);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+        const cp = Number.parseInt(hex, 16);
+        if ((cp >= 0xd800 && cp <= 0xdfff) || !isDiagnosticSecretKeyCharCode(cp) || decoded.length >= 256) {
+          return null;
+        }
+        decoded += String.fromCodePoint(cp);
+        i += 6;
+        continue;
+      }
+      if (nextCode === 85 && i + 9 < line.length) {
+        const hex = line.slice(i + 2, i + 10);
+        if (!/^[0-9a-fA-F]{8}$/.test(hex)) return null;
+        const cp = Number.parseInt(hex, 16);
+        if (
+          cp > 0x10ffff ||
+          (cp >= 0xd800 && cp <= 0xdfff) ||
+          !isDiagnosticSecretKeyCharCode(cp) ||
+          decoded.length >= 256
+        ) {
+          return null;
+        }
+        decoded += String.fromCodePoint(cp);
+        i += 10;
+        continue;
+      }
+      return null;
+    }
+    if (!isDiagnosticSecretKeyCharCode(c) || decoded.length >= 256) {
+      return null;
+    }
+    decoded += line[i]!;
+    i += 1;
+  }
+  if (!closed || !isSecretKeyTail(decoded.length > MAX_KEY_TAIL_CHARS ? decoded.slice(-MAX_KEY_TAIL_CHARS) : decoded, decoded.length > MAX_KEY_TAIL_CHARS)) {
+    return null;
+  }
+  return { decoded, afterQuotePos: i };
+}
+
+function skipDiagnosticYamlProperties(line: string, start: number): number {
+  let pos = start;
+  for (let p = 0; p < 2 && pos < line.length; p += 1) {
+    if (line.startsWith("!<", pos)) {
+      const closeIdx = line.indexOf(">", pos + 2);
+      if (closeIdx === -1 || /[\s]/.test(line.slice(pos + 2, closeIdx))) {
+        break;
+      }
+      pos = closeIdx + 1;
+    } else if (line[pos] === "!" || line[pos] === "&") {
+      let end = pos + 1;
+      while (end < line.length && !/[\s,\[\]{}]/.test(line[end]!)) {
+        end += 1;
+      }
+      if (line[pos] === "&" && end === pos + 1) {
+        break;
+      }
+      pos = end;
+    } else {
+      break;
+    }
+    while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
+      pos += 1;
+    }
+  }
+  return pos;
+}
+
+function parseDiagnosticYamlSecretKeyAt(line: string, start: number): number {
+  const pos = skipDiagnosticYamlProperties(line, start);
+  if (pos >= line.length) return -1;
+  const ch = line[pos]!;
+  if (ch === '"') {
+    const decoded = decodeDiagnosticDoubleQuotedSecretKey(line, pos);
+    return decoded ? decoded.afterQuotePos : -1;
+  }
+  if (ch === "'") {
+    const closeIdx = line.indexOf("'", pos + 1);
+    if (closeIdx === -1) return -1;
+    const raw = line.slice(pos + 1, closeIdx);
+    if (!/^[A-Za-z0-9_-]{1,256}$/.test(raw)) return -1;
+    const isSecret = isSecretKeyTail(
+      raw.length > MAX_KEY_TAIL_CHARS ? raw.slice(-MAX_KEY_TAIL_CHARS) : raw,
+      raw.length > MAX_KEY_TAIL_CHARS,
+    );
+    return isSecret ? closeIdx + 1 : -1;
+  }
+  let end = pos;
+  while (end < line.length && isDiagnosticSecretKeyCharCode(line.charCodeAt(end))) {
+    end += 1;
+  }
+  if (end === pos) return -1;
+  const raw = line.slice(pos, end);
+  const isSecret = isSecretKeyTail(
+    raw.length > MAX_KEY_TAIL_CHARS ? raw.slice(-MAX_KEY_TAIL_CHARS) : raw,
+    raw.length > MAX_KEY_TAIL_CHARS,
+  );
+  return isSecret ? end : -1;
+}
+
+function detectExplicitYamlKeyLine(
+  line: string,
+): { kind: "secret_key" | "question_only"; indent: number } | null {
+  const prefixMatch = YAML_EXPLICIT_Q_PREFIX_RE.exec(line);
+  if (!prefixMatch) {
+    return null;
+  }
+  const prefix = prefixMatch[1]!;
+  const isFlow = prefix.startsWith("{");
+  const qIndent = isFlow ? 0 : measureIndent(prefix);
+  let pos = prefixMatch[0].length;
+  while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
+    pos += 1;
+  }
+  if (pos >= line.length || line[pos] === "#") {
+    return { kind: "question_only", indent: qIndent };
+  }
+  const afterProps = skipDiagnosticYamlProperties(line, pos);
+  if (afterProps >= line.length || line[afterProps] === "#") {
+    return { kind: "question_only", indent: qIndent };
+  }
+  if (YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(line.slice(afterProps))) {
+    return { kind: "question_only", indent: qIndent };
+  }
+  const afterKey = parseDiagnosticYamlSecretKeyAt(line, pos);
+  if (afterKey === -1) {
+    return null;
+  }
+  const rest = line.slice(afterKey);
+  if (/^[ \t]*(?:#.*)?$/.test(rest)) {
+    return { kind: "secret_key", indent: qIndent };
+  }
+  return null;
+}
+
+function detectEscapedSecretKeyOnlyLine(line: string): boolean {
+  if (!line.includes('"') || !line.includes("\\")) {
+    return false;
+  }
+  const leadingMatch = LEADING_KEY_PREFIX_RE.exec(line);
+  const start = leadingMatch ? leadingMatch[0].length : 0;
+  const afterKey = parseDiagnosticYamlSecretKeyAt(line, start);
+  if (afterKey === -1) {
+    return false;
+  }
+  return /^[ \t]*[:=][ \t]*(?:#.*)?$/.test(line.slice(afterKey));
+}
+
 interface DiagnosticMultilineState {
   inPrivateKeyBlock: boolean;
   openQuotedSecretQuote: '"' | "'" | null;
   yamlSecretBlockIndent: number | null;
   pendingSecretKeyIndent: number | null;
+  pendingExplicitKeyIndent: number | null;
+  pendingExplicitQuestionIndent: number | null;
 }
 
 /**
@@ -170,6 +370,10 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
   let lineStartStage:
     | "leading_ws"
     | "after_dash"
+    | "after_explicit_q"
+    | "in_explicit_key"
+    | "after_explicit_key_ws"
+    | "explicit_key_comment"
     | "in_key"
     | "after_key_ws"
     | "after_sep"
@@ -183,6 +387,8 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
   let yamlSawSign = false;
   let yamlSawDigit = false;
   let sawListDash = false;
+  let explicitQIndent = 0;
+  let sawExplicitSpace = false;
 
   const advanceIndent = (cols: number, ch: string): number =>
     ch === "\t" ? cols + (4 - (cols % 4)) : cols + 1;
@@ -208,7 +414,11 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
   };
 
   const feedLineStartChar = (ch: string) => {
-    if (lineStartStage === "failed" || lineStartStage === "yaml_block_comment") {
+    if (
+      lineStartStage === "failed" ||
+      lineStartStage === "yaml_block_comment" ||
+      lineStartStage === "explicit_key_comment"
+    ) {
       return;
     }
     if (lineStartStage === "leading_ws") {
@@ -218,6 +428,12 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
       }
       inLeadingWs = false;
       keyIndent = leadingIndent;
+      if (ch === "?") {
+        explicitQIndent = leadingIndent;
+        sawExplicitSpace = false;
+        lineStartStage = "after_explicit_q";
+        return;
+      }
       if (ch === "-") {
         dashIndent = leadingIndent + 1;
         sawDashSpace = false;
@@ -239,6 +455,62 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
       lineStartStage = "failed";
       return;
     }
+    if (lineStartStage === "after_explicit_q") {
+      if (ch === " " || ch === "\t") {
+        sawExplicitSpace = true;
+        return;
+      }
+      if (!sawExplicitSpace) {
+        lineStartStage = "failed";
+        return;
+      }
+      if (ch === '"' || ch === "'") {
+        lineKeyTail = "";
+        lineKeyOverflowed = false;
+        lineStartStage = "in_explicit_key";
+        return;
+      }
+      if (KEY_WORD_CHAR_RE.test(ch)) {
+        lineKeyTail = ch;
+        lineKeyOverflowed = false;
+        lineStartStage = "in_explicit_key";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "in_explicit_key") {
+      if (KEY_WORD_CHAR_RE.test(ch)) {
+        if (lineKeyTail.length >= MAX_KEY_TAIL_CHARS) {
+          lineKeyTail = lineKeyTail.slice(1) + ch;
+          lineKeyOverflowed = true;
+        } else {
+          lineKeyTail += ch;
+        }
+        return;
+      }
+      if (!isSecretKeyTail(lineKeyTail, lineKeyOverflowed)) {
+        lineStartStage = "failed";
+        return;
+      }
+      if (ch === '"' || ch === "'" || ch === " " || ch === "\t") {
+        lineStartStage = "after_explicit_key_ws";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
+    if (lineStartStage === "after_explicit_key_ws") {
+      if (ch === " " || ch === "\t") {
+        return;
+      }
+      if (ch === "#") {
+        lineStartStage = "explicit_key_comment";
+        return;
+      }
+      lineStartStage = "failed";
+      return;
+    }
     if (lineStartStage === "after_dash") {
       if (ch === " " || ch === "\t") {
         dashIndent = advanceIndent(dashIndent, ch);
@@ -251,6 +523,12 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
       }
       sawListDash = true;
       keyIndent = dashIndent;
+      if (ch === "?") {
+        explicitQIndent = dashIndent;
+        sawExplicitSpace = false;
+        lineStartStage = "after_explicit_q";
+        return;
+      }
       if (ch === '"' || ch === "'") {
         lineKeyTail = "";
         lineKeyOverflowed = false;
@@ -494,18 +772,41 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
           lineStartStage === "yaml_block_header" ||
           lineStartStage === "yaml_block_trailing_ws" ||
           lineStartStage === "yaml_block_comment";
+        const isExplicitSecretKey =
+          (lineStartStage === "in_explicit_key" &&
+            isSecretKeyTail(lineKeyTail, lineKeyOverflowed)) ||
+          lineStartStage === "after_explicit_key_ws" ||
+          lineStartStage === "explicit_key_comment";
         const isSecretKeyOnly = tailKeyOnly === "after_sep" || tailKeyOnly === "comment";
 
         if (next.inPrivateKeyBlock || next.openQuotedSecretQuote !== null) {
           next.pendingSecretKeyIndent = null;
+          next.pendingExplicitKeyIndent = null;
+          next.pendingExplicitQuestionIndent = null;
         } else if (isYamlBlock) {
           next.yamlSecretBlockIndent = keyIndent;
           next.pendingSecretKeyIndent = null;
+          next.pendingExplicitKeyIndent = null;
+          next.pendingExplicitQuestionIndent = null;
+        } else if (isExplicitSecretKey) {
+          next.pendingExplicitKeyIndent = explicitQIndent;
+          next.pendingExplicitQuestionIndent = null;
+          next.pendingSecretKeyIndent = null;
         } else if (isSecretKeyOnly) {
           next.pendingSecretKeyIndent = sawListDash ? keyIndent : leadingIndent;
-        } else if (next.pendingSecretKeyIndent !== null) {
-          if (inLeadingWs || leadingIndent <= next.pendingSecretKeyIndent) {
-            next.pendingSecretKeyIndent = null;
+          next.pendingExplicitKeyIndent = null;
+          next.pendingExplicitQuestionIndent = null;
+        } else {
+          if (next.pendingSecretKeyIndent !== null) {
+            if (!inLeadingWs && leadingIndent <= next.pendingSecretKeyIndent) {
+              next.pendingSecretKeyIndent = null;
+            }
+          }
+          if (next.pendingExplicitKeyIndent !== null && !inLeadingWs) {
+            next.pendingExplicitKeyIndent = null;
+          }
+          if (next.pendingExplicitQuestionIndent !== null && !inLeadingWs) {
+            next.pendingExplicitQuestionIndent = null;
           }
         }
       }
@@ -515,7 +816,7 @@ function createOverflowLineTracker(initial: DiagnosticMultilineState) {
   };
 }
 
-function createDiagnosticLogBuffer() {
+export function createDiagnosticLogBuffer() {
   const sanitizedLines: string[] = [];
   let sanitizedChars = 0;
   let pendingLine = "";
@@ -525,6 +826,8 @@ function createDiagnosticLogBuffer() {
   let openQuotedSecretQuote: '"' | "'" | null = null;
   let yamlSecretBlockIndent: number | null = null;
   let pendingSecretKeyIndent: number | null = null;
+  let pendingExplicitKeyIndent: number | null = null;
+  let pendingExplicitQuestionIndent: number | null = null;
 
   const pushSanitizedLine = (cleanLine: string) => {
     let entry = cleanLine;
@@ -552,6 +855,8 @@ function createDiagnosticLogBuffer() {
       }
       inPrivateKeyBlock = false;
       pendingSecretKeyIndent = null;
+      pendingExplicitKeyIndent = null;
+      pendingExplicitQuestionIndent = null;
       line = line.slice(endMatch.index + endMatch[0].length);
       if (!line) {
         return null;
@@ -566,6 +871,8 @@ function createDiagnosticLogBuffer() {
       const activeQuote = openQuotedSecretQuote;
       openQuotedSecretQuote = null;
       pendingSecretKeyIndent = null;
+      pendingExplicitKeyIndent = null;
+      pendingExplicitQuestionIndent = null;
       if (activeQuote === '"' && isJsonKeyStartAt(line, closeIdx)) {
         line = line.slice(closeIdx);
       } else {
@@ -600,6 +907,8 @@ function createDiagnosticLogBuffer() {
           openQuotedSecretQuote = unterminatedQuote;
         }
         pendingSecretKeyIndent = null;
+        pendingExplicitKeyIndent = null;
+        pendingExplicitQuestionIndent = null;
         return `${sanitizedPrefix}[REDACTED:PRIVATE_KEY]`;
       }
     }
@@ -607,25 +916,100 @@ function createDiagnosticLogBuffer() {
     const yamlBlockMatch = YAML_BLOCK_SCALAR_SECRET_RE.exec(line);
     if (yamlBlockMatch) {
       pendingSecretKeyIndent = null;
+      pendingExplicitKeyIndent = null;
+      pendingExplicitQuestionIndent = null;
       yamlSecretBlockIndent = measureIndent(yamlBlockMatch[2] ?? "");
       const sanitizedPrefix = sanitizeDiagnosticLine(yamlBlockMatch[1]!);
       return `${sanitizedPrefix}[REDACTED:SECRET]`;
     }
 
-    if (pendingSecretKeyIndent !== null) {
-      if (!BLANK_LINE_RE.test(line)) {
-        const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
-        if (measureIndent(leadingWs) > pendingSecretKeyIndent) {
-          const trimmed = line.slice(leadingWs.length);
-          if (
-            (trimmed[0] === '"' || trimmed[0] === "'") &&
-            findUnescapedQuote(trimmed, 1, trimmed[0]) === -1
-          ) {
-            openQuotedSecretQuote = trimmed[0];
-            pendingSecretKeyIndent = null;
-          }
-          return `${leadingWs}[REDACTED:SECRET]`;
+    if (pendingExplicitQuestionIndent !== null) {
+      if (BLANK_LINE_RE.test(line)) {
+        return "";
+      }
+      if (COMMENT_ONLY_LINE_RE.test(line)) {
+        return sanitizeDiagnosticLine(line);
+      }
+      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+      const lineIndent = measureIndent(leadingWs);
+      const trimmed = line.slice(leadingWs.length);
+      if (lineIndent > pendingExplicitQuestionIndent) {
+        if (YAML_PROPERTY_ONLY_LINE_RE.test(line) || YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(trimmed)) {
+          return sanitizeDiagnosticLine(line);
         }
+        const afterKey = parseDiagnosticYamlSecretKeyAt(line, leadingWs.length);
+        if (afterKey !== -1 && /^[ \t]*(?:#.*)?$/.test(line.slice(afterKey))) {
+          pendingExplicitKeyIndent = pendingExplicitQuestionIndent;
+          pendingExplicitQuestionIndent = null;
+          return sanitizeDiagnosticLine(line);
+        }
+      }
+      pendingExplicitQuestionIndent = null;
+    }
+
+    if (pendingExplicitKeyIndent !== null) {
+      if (BLANK_LINE_RE.test(line)) {
+        return "";
+      }
+      if (COMMENT_ONLY_LINE_RE.test(line)) {
+        return sanitizeDiagnosticLine(line);
+      }
+      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+      const lineIndent = measureIndent(leadingWs);
+      const trimmed = line.slice(leadingWs.length);
+      if (lineIndent >= pendingExplicitKeyIndent && (trimmed === ":" || /^:[ \t]/.test(trimmed))) {
+        pendingExplicitKeyIndent = null;
+        const afterColon = trimmed.slice(1);
+        if (YAML_BLOCK_SCALAR_AFTER_COLON_RE.test(afterColon)) {
+          yamlSecretBlockIndent = lineIndent;
+          return `${leadingWs}:${sanitizeDiagnosticLine(afterColon)}`;
+        }
+        if (YAML_PROPERTY_ONLY_AFTER_COLON_RE.test(afterColon)) {
+          pendingSecretKeyIndent = lineIndent;
+          return `${leadingWs}:${afterColon ? sanitizeDiagnosticLine(afterColon) : ""}`;
+        }
+        const synthetic = `password:${afterColon}`;
+        const unterminatedQuote = detectUnterminatedQuotedSecret(synthetic);
+        if (unterminatedQuote !== null) {
+          openQuotedSecretQuote = unterminatedQuote;
+        } else {
+          pendingSecretKeyIndent = lineIndent;
+        }
+        const scrubbed = sanitizeDiagnosticLine(synthetic);
+        if (scrubbed.startsWith("password:")) {
+          return `${leadingWs}:${scrubbed.slice("password:".length)}`;
+        }
+        return `${leadingWs}: [REDACTED:SECRET]`;
+      }
+      pendingExplicitKeyIndent = null;
+    }
+
+    if (pendingSecretKeyIndent !== null) {
+      if (BLANK_LINE_RE.test(line)) {
+        return "";
+      }
+      if (COMMENT_ONLY_LINE_RE.test(line)) {
+        return sanitizeDiagnosticLine(line);
+      }
+      const leadingWs = LEADING_INDENT_RE.exec(line)?.[1] ?? "";
+      if (measureIndent(leadingWs) > pendingSecretKeyIndent) {
+        const trimmed = line.slice(leadingWs.length);
+        if (YAML_BLOCK_SCALAR_INDICATOR_ONLY_RE.test(trimmed)) {
+          yamlSecretBlockIndent = pendingSecretKeyIndent;
+          pendingSecretKeyIndent = null;
+          return `${leadingWs}${sanitizeDiagnosticLine(trimmed)}`;
+        }
+        if (YAML_PROPERTY_ONLY_LINE_RE.test(line)) {
+          return sanitizeDiagnosticLine(line);
+        }
+        if (
+          (trimmed[0] === '"' || trimmed[0] === "'") &&
+          findUnescapedQuote(trimmed, 1, trimmed[0]) === -1
+        ) {
+          openQuotedSecretQuote = trimmed[0];
+          pendingSecretKeyIndent = null;
+        }
+        return `${leadingWs}[REDACTED:SECRET]`;
       }
       pendingSecretKeyIndent = null;
     }
@@ -635,8 +1019,23 @@ function createDiagnosticLogBuffer() {
     if (unterminatedQuote !== null) {
       openQuotedSecretQuote = unterminatedQuote;
       pendingSecretKeyIndent = null;
-    } else if (SECRET_KEY_ONLY_LINE_RE.test(line)) {
+      pendingExplicitKeyIndent = null;
+      pendingExplicitQuestionIndent = null;
+    } else if (SECRET_KEY_ONLY_LINE_RE.test(line) || detectEscapedSecretKeyOnlyLine(line)) {
       pendingSecretKeyIndent = measureIndent(LEADING_KEY_PREFIX_RE.exec(line)?.[1] ?? "");
+      pendingExplicitKeyIndent = null;
+      pendingExplicitQuestionIndent = null;
+    } else {
+      const explicitKey = detectExplicitYamlKeyLine(line);
+      if (explicitKey?.kind === "secret_key") {
+        pendingExplicitKeyIndent = explicitKey.indent;
+        pendingExplicitQuestionIndent = null;
+        pendingSecretKeyIndent = null;
+      } else if (explicitKey?.kind === "question_only") {
+        pendingExplicitQuestionIndent = explicitKey.indent;
+        pendingExplicitKeyIndent = null;
+        pendingSecretKeyIndent = null;
+      }
     }
     return sanitized;
   };
@@ -648,6 +1047,8 @@ function createDiagnosticLogBuffer() {
       openQuotedSecretQuote = nextState.openQuotedSecretQuote;
       yamlSecretBlockIndent = nextState.yamlSecretBlockIndent;
       pendingSecretKeyIndent = nextState.pendingSecretKeyIndent;
+      pendingExplicitKeyIndent = nextState.pendingExplicitKeyIndent;
+      pendingExplicitQuestionIndent = nextState.pendingExplicitQuestionIndent;
       overflowTracker = null;
       pendingLine = "";
       return;
@@ -668,6 +1069,8 @@ function createDiagnosticLogBuffer() {
       openQuotedSecretQuote,
       yamlSecretBlockIndent,
       pendingSecretKeyIndent,
+      pendingExplicitKeyIndent,
+      pendingExplicitQuestionIndent,
     });
     overflowTracker.feed(line);
   };
