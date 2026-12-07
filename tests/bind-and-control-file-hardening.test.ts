@@ -6,6 +6,7 @@ import {
   constants,
   existsSync,
   fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -3266,6 +3267,266 @@ describe("bind.ts hardening", () => {
             { sourceLocation: missingPath, agent: "claude" },
           ]),
         ).toBeUndefined();
+      } finally {
+        rmSync(bindRoot, { recursive: true, force: true });
+      }
+    });
+
+    test("candidate replaced, unlinked, or symlink-swapped mid-read returns unreadable and fails closed", async () => {
+      const bindRoot = realpathSync(mkdtempSync(join(tmpdir(), "peekfeed-bind-midread-swap-")));
+      try {
+        const ws = join(bindRoot, "repo");
+        const claudeDir = join(bindRoot, "claude");
+        mkdirSync(ws, { recursive: true });
+        mkdirSync(join(claudeDir, "proj"), { recursive: true });
+
+        const bindNonce = generateBindNonce();
+        const makeExecRecords = (idPrefix: string) => [
+          {
+            type: "assistant",
+            uuid: `${idPrefix}-a`,
+            cwd: ws,
+            message: {
+              content: [{ type: "tool_use", id: `${idPrefix}-tu`, name: "Bash", input: { command: formatBindCommand(bindNonce) } }],
+            },
+          },
+          {
+            type: "user",
+            uuid: `${idPrefix}-u`,
+            cwd: ws,
+            message: {
+              content: [{ type: "tool_result", tool_use_id: `${idPrefix}-tu`, content: `${bindNonce}\n` }],
+            },
+          },
+        ];
+        const makeNonMatchingRecords = (idPrefix: string) => [
+          {
+            type: "assistant",
+            uuid: `${idPrefix}-nm-a`,
+            cwd: ws,
+            message: {
+              content: [{ type: "text", text: "benign unrelated transcript output " + "x".repeat(120) }],
+            },
+          },
+        ];
+        const writeSession = (name: string, mtimeMs: number, records: unknown[]) => {
+          const p = join(claudeDir, "proj", name);
+          writeFileSync(p, records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+          utimesSync(p, mtimeMs / 1000, mtimeMs / 1000);
+          return realpathSync(p);
+        };
+
+        const sessionA = writeSession("session-a.jsonl", 10_000, makeExecRecords("a"));
+        const sessionB = writeSession("session-b.jsonl", 20_000, makeNonMatchingRecords("b"));
+        const searchOpts = {
+          workspaceDir: ws,
+          claudeProjectsDir: claudeDir,
+          includeDefaultAgentDirs: false,
+        };
+
+        // Helper that caps readSync on targetPath to short chunks and triggers `onMidRead` after the
+        // first chunk so the open fd still reads the remaining bytes of the old inode completely.
+        const makeMidReadHook = (targetPath: string, onMidRead: () => void) => {
+          const targetFds = new Set<number>();
+          let targetReadCalls = 0;
+          let swapped = false;
+          const fsOps = {
+            openSync: ((
+              p: Parameters<typeof openSync>[0],
+              flags: Parameters<typeof openSync>[1],
+              mode?: Parameters<typeof openSync>[2],
+            ) => {
+              const fd = openSync(p, flags, mode);
+              if (String(p) === targetPath) targetFds.add(fd);
+              return fd;
+            }) as typeof openSync,
+            readSync: ((fd: number, buf: NodeJS.ArrayBufferView, offset: number, length: number, position: number | null) => {
+              if (targetFds.has(fd)) {
+                targetReadCalls += 1;
+                const bytesRead = readSync(fd, buf, offset, Math.min(length, 24), position);
+                if (!swapped) {
+                  swapped = true;
+                  onMidRead();
+                }
+                return bytesRead;
+              }
+              return readSync(fd, buf, offset, length, position);
+            }) as typeof readSync,
+            closeSync: ((fd: number) => {
+              targetFds.delete(fd);
+              closeSync(fd);
+            }) as typeof closeSync,
+          };
+          return {
+            fsOps,
+            getReadCalls: () => targetReadCalls,
+            didSwap: () => swapped,
+          };
+        };
+
+        // 1. Mid-read inode replacement of non-matching sessionB in findSessionByBindNonce MUST withhold unique bind to sessionA.
+        const swapInFind = makeMidReadHook(sessionB, () => {
+          const replacement = `${sessionB}.replacement-find`;
+          writeFileSync(replacement, makeExecRecords("b-replaced-find").map((r) => JSON.stringify(r)).join("\n") + "\n");
+          expect(lstatSync(replacement).ino).not.toBe(lstatSync(sessionB).ino);
+          renameSync(replacement, sessionB);
+        });
+        try {
+          await findSessionByBindNonce(bindNonce, { ...searchOpts, fsOps: swapInFind.fsOps });
+          throw new Error("Expected IncompleteBindScanError when sessionB was replaced mid-read");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          const scanErr = err as IncompleteBindScanError;
+          expect(scanErr.scannedCandidates).toBe(2);
+          expect(scanErr.unreadableCandidates).toBe(1);
+        }
+        expect(swapInFind.didSwap()).toBe(true);
+        expect(swapInFind.getReadCalls()).toBeGreaterThan(2);
+
+        // 2. Mid-read inode replacement of non-matching sessionB in scanCandidatesForBindNonce also fails closed.
+        writeSession("session-b.jsonl", 20_000, makeNonMatchingRecords("b-scan"));
+        const statA = lstatSync(sessionA);
+        const statB = lstatSync(sessionB);
+        const swapInScan = makeMidReadHook(sessionB, () => {
+          const replacement = `${sessionB}.replacement-scan`;
+          writeFileSync(replacement, makeExecRecords("b-replaced-scan").map((r) => JSON.stringify(r)).join("\n") + "\n");
+          expect(lstatSync(replacement).ino).not.toBe(statB.ino);
+          renameSync(replacement, sessionB);
+        });
+        try {
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [
+              { sourceLocation: sessionA, agent: "claude", dev: statA.dev, ino: statA.ino },
+              { sourceLocation: sessionB, agent: "claude", dev: statB.dev, ino: statB.ino },
+            ],
+            undefined,
+            swapInScan.fsOps,
+          );
+          throw new Error("Expected IncompleteBindScanError on mid-read inode swap in scanCandidatesForBindNonce");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          expect((err as IncompleteBindScanError).unreadableCandidates).toBe(1);
+        }
+        expect(swapInScan.didSwap()).toBe(true);
+        expect(swapInScan.getReadCalls()).toBeGreaterThan(2);
+
+        // 3. Mid-read unlink of non-matching sessionB returns unreadable and fails closed.
+        writeSession("session-b.jsonl", 20_000, makeNonMatchingRecords("b-unlink"));
+        const unlinkHook = makeMidReadHook(sessionB, () => {
+          rmSync(sessionB);
+        });
+        try {
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [
+              { sourceLocation: sessionA, agent: "claude" },
+              { sourceLocation: sessionB, agent: "claude" },
+            ],
+            undefined,
+            unlinkHook.fsOps,
+          );
+          throw new Error("Expected IncompleteBindScanError on mid-read unlink");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          expect((err as IncompleteBindScanError).unreadableCandidates).toBe(1);
+        }
+        expect(unlinkHook.didSwap()).toBe(true);
+        expect(unlinkHook.getReadCalls()).toBeGreaterThan(2);
+
+        // 4. Mid-read symlink swap pointing back to the moved original inode (same target dev/ino, nlink === 1)
+        //    MUST still be detected via lstatSync / canonical path recheck and fail closed.
+        writeSession("session-b.jsonl", 20_000, makeNonMatchingRecords("b-symlink"));
+        const movedAside = join(bindRoot, "session-b-moved.jsonl");
+        const symlinkHook = makeMidReadHook(sessionB, () => {
+          renameSync(sessionB, movedAside);
+          symlinkSync(movedAside, sessionB);
+        });
+        try {
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [
+              { sourceLocation: sessionA, agent: "claude" },
+              { sourceLocation: sessionB, agent: "claude" },
+            ],
+            undefined,
+            symlinkHook.fsOps,
+          );
+          throw new Error("Expected IncompleteBindScanError on mid-read symlink swap");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          expect((err as IncompleteBindScanError).unreadableCandidates).toBe(1);
+        }
+        expect(symlinkHook.didSwap()).toBe(true);
+        expect(symlinkHook.getReadCalls()).toBeGreaterThan(2);
+        rmSync(sessionB, { force: true });
+        rmSync(movedAside, { force: true });
+
+        // 5. Mid-read replacement of a MATCHING candidate must NOT return "match" from the old unlinked fd.
+        const swapMatchingHook = makeMidReadHook(sessionA, () => {
+          const replacement = `${sessionA}.replacement-match`;
+          writeFileSync(replacement, makeNonMatchingRecords("a-replaced").map((r) => JSON.stringify(r)).join("\n") + "\n");
+          expect(lstatSync(replacement).ino).not.toBe(lstatSync(sessionA).ino);
+          renameSync(replacement, sessionA);
+        });
+        expect(
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [{ sourceLocation: sessionA, agent: "claude" }],
+            undefined,
+            swapMatchingHook.fsOps,
+          ),
+        ).toBeUndefined();
+        expect(swapMatchingHook.didSwap()).toBe(true);
+        expect(swapMatchingHook.getReadCalls()).toBeGreaterThan(2);
+
+        // 6. Zero-byte candidate replaced immediately after fstatSync also fails closed instead of returning "no_match".
+        writeSession("session-a.jsonl", 10_000, makeExecRecords("a-restored"));
+        const emptyPath = join(claudeDir, "proj", "session-empty.jsonl");
+        writeFileSync(emptyPath, "");
+        const emptyReal = realpathSync(emptyPath);
+        const emptyFds = new Set<number>();
+        let swappedEmpty = false;
+        try {
+          scanCandidatesForBindNonce(
+            bindNonce,
+            [
+              { sourceLocation: sessionA, agent: "claude" },
+              { sourceLocation: emptyReal, agent: "claude" },
+            ],
+            undefined,
+            {
+              openSync: ((
+                p: Parameters<typeof openSync>[0],
+                flags: Parameters<typeof openSync>[1],
+                mode?: Parameters<typeof openSync>[2],
+              ) => {
+                const fd = openSync(p, flags, mode);
+                if (String(p) === emptyReal) emptyFds.add(fd);
+                return fd;
+              }) as typeof openSync,
+              fstatSync: ((fd: number) => {
+                const st = fstatSync(fd);
+                if (emptyFds.has(fd) && !swappedEmpty) {
+                  swappedEmpty = true;
+                  const replacement = `${emptyReal}.replacement`;
+                  writeFileSync(replacement, makeExecRecords("empty-replaced").map((r) => JSON.stringify(r)).join("\n") + "\n");
+                  renameSync(replacement, emptyReal);
+                }
+                return st;
+              }) as typeof fstatSync,
+              closeSync: ((fd: number) => {
+                emptyFds.delete(fd);
+                closeSync(fd);
+              }) as typeof closeSync,
+            },
+          );
+          throw new Error("Expected IncompleteBindScanError when zero-byte candidate was replaced before return");
+        } catch (err) {
+          expect(err).toBeInstanceOf(IncompleteBindScanError);
+          expect((err as IncompleteBindScanError).unreadableCandidates).toBe(1);
+        }
+        expect(swappedEmpty).toBe(true);
       } finally {
         rmSync(bindRoot, { recursive: true, force: true });
       }

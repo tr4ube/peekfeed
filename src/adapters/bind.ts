@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import {
   discoverSessions,
   type DiscoveredAgentKind,
@@ -121,6 +121,7 @@ export class IncompleteBindScanError extends Error {
 
 export interface BindScanFsOps {
   realpathSync?: typeof realpathSync;
+  lstatSync?: typeof lstatSync;
   openSync?: typeof openSync;
   fstatSync?: typeof fstatSync;
   readSync?: typeof readSync;
@@ -1822,8 +1823,9 @@ type TailBindScanResult = "match" | "no_match" | "unreadable";
 
 /**
  * Inspect the last `maxScanBytes` of a regular, non-symlinked candidate file for a bind execution record.
- * Returns `"unreadable"` whenever identity verification fails or an I/O / premature-EOF error prevents
- * inspecting the planned window, so callers never mistake an unreadable candidate for a proven non-match.
+ * Returns `"unreadable"` whenever pre-read or post-read path/inode identity verification fails or an I/O /
+ * premature-EOF error prevents inspecting the planned window, so callers never mistake an unreadable or
+ * replaced candidate for a proven match or non-match.
  */
 function scanFileTailForBindExecution(
   sourceLocation: string,
@@ -1834,6 +1836,7 @@ function scanFileTailForBindExecution(
   fsOps?: BindScanFsOps,
 ): TailBindScanResult {
   const fsRealpathSync = fsOps?.realpathSync ?? realpathSync;
+  const fsLstatSync = fsOps?.lstatSync ?? lstatSync;
   const fsOpenSync = fsOps?.openSync ?? openSync;
   const fsFstatSync = fsOps?.fstatSync ?? fstatSync;
   const fsReadSync = fsOps?.readSync ?? readSync;
@@ -1847,7 +1850,20 @@ function scanFileTailForBindExecution(
     if (!stat.isFile() || stat.nlink === 0 || !Number.isFinite(stat.size) || stat.size < 0) return "unreadable";
     if (expectedIdentity?.dev !== undefined && stat.dev !== expectedIdentity.dev) return "unreadable";
     if (expectedIdentity?.ino !== undefined && stat.ino !== expectedIdentity.ino) return "unreadable";
-    if (stat.size === 0) return "no_match";
+
+    const verifyPostReadPathIdentity = (): boolean => {
+      const pathStat = fsLstatSync(sourceLocation);
+      if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.nlink === 0) return false;
+      if (pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) return false;
+      if (expectedIdentity?.dev !== undefined && pathStat.dev !== expectedIdentity.dev) return false;
+      if (expectedIdentity?.ino !== undefined && pathStat.ino !== expectedIdentity.ino) return false;
+      if (fsRealpathSync(sourceLocation) !== sourceLocation) return false;
+      return true;
+    };
+
+    if (stat.size === 0) {
+      return verifyPostReadPathIdentity() ? "no_match" : "unreadable";
+    }
 
     const length = Math.min(stat.size, maxScanBytes);
     const start = stat.size - length;
@@ -1863,6 +1879,10 @@ function scanFileTailForBindExecution(
       if (bytesRead <= 0 || bytesRead > remaining) return "unreadable";
       totalRead += bytesRead;
     }
+
+    // Recheck candidate pathname identity while fd is still open so an unlinked, symlink-swapped,
+    // or replaced transcript mid-read is never accepted as either `"match"` or `"no_match"`.
+    if (!verifyPostReadPathIdentity()) return "unreadable";
 
     const startsAtLineBoundary = !hasPrecedingByte || buffer[0] === 0x0a;
     let haystack = hasPrecedingByte ? buffer.subarray(1, readLength) : buffer.subarray(0, readLength);
