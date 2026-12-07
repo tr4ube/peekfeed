@@ -5771,6 +5771,7 @@ describe("T3 thread adapter hardening", () => {
         }
         if (!stabilized) {
           poll1BaseReads += 1;
+          const churnPrefix = `CHURN-PREFIX-${mutatingRevCounter}-`;
           return {
             threadId: "synthetic-rev-bounded",
             items: [
@@ -5779,9 +5780,9 @@ describe("T3 thread adapter hardening", () => {
                 type: "assistant_message",
                 status: "completed",
                 updatedAt: new Date(Date.parse(t1) + mutatingRevCounter * 1000).toISOString(),
-                text: `CHURN-PREFIX-${mutatingRevCounter}-`,
+                text: churnPrefix,
                 textTruncated: true,
-                nextTextOffset: 20,
+                nextTextOffset: churnPrefix.length,
               }),
             ],
             hasMore: false,
@@ -19762,5 +19763,535 @@ describe("Antigravity transcript adapter hardening", () => {
     expect(pollGuestJson).not.toContain(fullSecret);
     // First two emitted events (while truncated) had zero secret prefix bytes even before redaction.
     expect(JSON.stringify(emitted.slice(0, 2))).not.toContain(splitPrefix);
+  });
+
+  test("Astra PR25 Review Follow-up 2: T3 hydration fails closed on discontinuous continuation offsets (forward gaps and overlap mismatches) in base and intermediate chunks", async () => {
+    const allowedHead =
+      "diff --git a/src/safe.ts b/src/safe.ts\n" +
+      "--- a/src/safe.ts\n" +
+      "+++ b/src/safe.ts\n" +
+      "@@ -1 +1,2 @@\n" +
+      " export const a = 1;\n";
+    const allowedMid = "+export const b = 2;\n";
+    const skippedEnvSection =
+      "diff --git a/.env b/.env\n" +
+      "--- a/.env\n" +
+      "+++ b/.env\n" +
+      "@@ -1 +1 @@\n" +
+      "+SYNTH_ENV_TOKEN=DUMMY_SECRET_SKIPPED_BY_GAP\n";
+    const allowedTail =
+      "diff --git a/src/safe2.ts b/src/safe2.ts\n" +
+      "--- a/src/safe2.ts\n" +
+      "+++ b/src/safe2.ts\n" +
+      "@@ -1 +1 @@\n" +
+      "+export const c = 3;\n";
+
+    // 1. Base chunk forward gap (skips .env section) and base chunk overlap mismatch
+    //    must fail closed with ZERO continuation fetches and ZERO published events.
+    const baseGapOffsets: Array<{ id: string; nextTextOffset: number }> = [
+      { id: "fc-base-forward-gap", nextTextOffset: allowedHead.length + skippedEnvSection.length },
+      { id: "fc-base-overlap", nextTextOffset: Math.max(0, allowedHead.length - 10) },
+      { id: "fc-base-zero-overlap", nextTextOffset: 0 },
+    ];
+    let baseGapContFetches = 0;
+    const baseGapAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-base-offset-gap",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId !== undefined) {
+          baseGapContFetches += 1;
+          return {
+            threadId: "synthetic-base-offset-gap",
+            items: [
+              threadItem(1, {
+                itemId: req.itemId,
+                type: "file_change",
+                status: "completed",
+                text: allowedTail,
+                textTruncated: false,
+                nextTextOffset: null,
+              }),
+            ],
+            hasMore: false,
+            nextPosition: null,
+          };
+        }
+        return {
+          threadId: "synthetic-base-offset-gap",
+          items: [
+            ...baseGapOffsets.map(({ id, nextTextOffset }, idx) =>
+              threadItem(idx + 1, {
+                itemId: id,
+                type: "file_change",
+                status: "completed",
+                filePath: "src/safe.ts",
+                text: allowedHead,
+                textTruncated: true,
+                nextTextOffset,
+              }),
+            ),
+            threadItem(10, {
+              itemId: "msg-base-forward-gap",
+              type: "assistant_message",
+              status: "completed",
+              text: "Safe prefix ",
+              textTruncated: true,
+              nextTextOffset: "Safe prefix ".length + 50,
+            }),
+            threadItem(11, {
+              itemId: "msg-null-text-nonzero-offset",
+              type: "assistant_message",
+              status: "completed",
+              text: null,
+              textTruncated: true,
+              nextTextOffset: 10,
+            }),
+            threadItem(12, {
+              itemId: "msg-benign-control",
+              type: "assistant_message",
+              status: "completed",
+              text: "Benign control item",
+              textTruncated: false,
+              nextTextOffset: null,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 12,
+        };
+      },
+    });
+    const [baseGapSession] = await baseGapAdapter.discoverSessions();
+    const baseGapHistory = await baseGapAdapter.readHistory(baseGapSession!);
+    expect(baseGapContFetches).toBe(0);
+    expect(baseGapHistory.map((e) => e.id)).toEqual(["msg-benign-control"]);
+
+    // 2. Intermediate continuation chunk forward gap (skips .env section before terminal chunk)
+    //    and overlap mismatch (offset < nextTextOffset < offset + chunk.length) must fail closed
+    //    before fetching past the gap and never publish the discontinuous file_change or message.
+    const requestedOffsetsByItem = new Map<string, number[]>();
+    const interGapAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-inter-offset-gap",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId !== undefined) {
+          const list = requestedOffsetsByItem.get(req.itemId) ?? [];
+          list.push(req.textOffset ?? -1);
+          requestedOffsetsByItem.set(req.itemId, list);
+
+          if (req.itemId === "fc-inter-forward-gap") {
+            if (req.textOffset === allowedHead.length) {
+              // Forward gap: skips skippedEnvSection between allowedHead + allowedMid and allowedTail!
+              return {
+                threadId: "synthetic-inter-offset-gap",
+                items: [
+                  threadItem(1, {
+                    itemId: "fc-inter-forward-gap",
+                    type: "file_change",
+                    status: "completed",
+                    text: allowedMid,
+                    textTruncated: true,
+                    nextTextOffset: allowedHead.length + allowedMid.length + skippedEnvSection.length,
+                  }),
+                ],
+                hasMore: false,
+                nextPosition: null,
+              };
+            }
+            // Terminal chunk at the jumped offset would mark the discontinuous patch complete if reached!
+            return {
+              threadId: "synthetic-inter-offset-gap",
+              items: [
+                threadItem(1, {
+                  itemId: "fc-inter-forward-gap",
+                  type: "file_change",
+                  status: "completed",
+                  text: allowedTail,
+                  textTruncated: false,
+                  nextTextOffset: null,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+
+          if (req.itemId === "fc-inter-overlap") {
+            if (req.textOffset === allowedHead.length) {
+              // Overlap mismatch: advances past offset, but less than offset + chunk.length!
+              return {
+                threadId: "synthetic-inter-offset-gap",
+                items: [
+                  threadItem(2, {
+                    itemId: "fc-inter-overlap",
+                    type: "file_change",
+                    status: "completed",
+                    text: allowedMid,
+                    textTruncated: true,
+                    nextTextOffset: allowedHead.length + allowedMid.length - 5,
+                  }),
+                ],
+                hasMore: false,
+                nextPosition: null,
+              };
+            }
+            return {
+              threadId: "synthetic-inter-offset-gap",
+              items: [
+                threadItem(2, {
+                  itemId: "fc-inter-overlap",
+                  type: "file_change",
+                  status: "completed",
+                  text: allowedTail,
+                  textTruncated: false,
+                  nextTextOffset: null,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+
+          if (req.itemId === "fc-inter-second-chunk-gap") {
+            if (req.textOffset === allowedHead.length) {
+              // Chunk 1 is valid & contiguous.
+              return {
+                threadId: "synthetic-inter-offset-gap",
+                items: [
+                  threadItem(3, {
+                    itemId: "fc-inter-second-chunk-gap",
+                    type: "file_change",
+                    status: "completed",
+                    text: allowedMid,
+                    textTruncated: true,
+                    nextTextOffset: allowedHead.length + allowedMid.length,
+                  }),
+                ],
+                hasMore: false,
+                nextPosition: null,
+              };
+            }
+            if (req.textOffset === allowedHead.length + allowedMid.length) {
+              // Chunk 2 introduces a forward gap skipping skippedEnvSection!
+              const secondMid = "+export const b2 = 22;\n";
+              return {
+                threadId: "synthetic-inter-offset-gap",
+                items: [
+                  threadItem(3, {
+                    itemId: "fc-inter-second-chunk-gap",
+                    type: "file_change",
+                    status: "completed",
+                    text: secondMid,
+                    textTruncated: true,
+                    nextTextOffset:
+                      allowedHead.length + allowedMid.length + secondMid.length + skippedEnvSection.length,
+                  }),
+                ],
+                hasMore: false,
+                nextPosition: null,
+              };
+            }
+            return {
+              threadId: "synthetic-inter-offset-gap",
+              items: [
+                threadItem(3, {
+                  itemId: "fc-inter-second-chunk-gap",
+                  type: "file_change",
+                  status: "completed",
+                  text: allowedTail,
+                  textTruncated: false,
+                  nextTextOffset: null,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+
+          if (req.itemId === "msg-utf8-byte-unit-mismatch") {
+            // Emoji "🚀" is 2 UTF-16 code units but 4 UTF-8 bytes; advancing by UTF-8 bytes
+            // creates a forward gap in the protocol's UTF-16 offset units and must fail closed.
+            const emojiChunk = "🚀ok";
+            if (req.textOffset === 4) {
+              return {
+                threadId: "synthetic-inter-offset-gap",
+                items: [
+                  threadItem(4, {
+                    itemId: "msg-utf8-byte-unit-mismatch",
+                    type: "assistant_message",
+                    status: "completed",
+                    text: emojiChunk,
+                    textTruncated: true,
+                    nextTextOffset: 4 + Buffer.byteLength(emojiChunk, "utf8"), // 10 !== 4 + 4 (8)
+                  }),
+                ],
+                hasMore: false,
+                nextPosition: null,
+              };
+            }
+            return {
+              threadId: "synthetic-inter-offset-gap",
+              items: [
+                threadItem(4, {
+                  itemId: "msg-utf8-byte-unit-mismatch",
+                  type: "assistant_message",
+                  status: "completed",
+                  text: " done",
+                  textTruncated: false,
+                  nextTextOffset: null,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+
+          if (req.itemId === "msg-utf16-contiguous") {
+            const emojiChunk = "🚀日本語";
+            if (req.textOffset === 4) {
+              return {
+                threadId: "synthetic-inter-offset-gap",
+                items: [
+                  threadItem(5, {
+                    itemId: "msg-utf16-contiguous",
+                    type: "assistant_message",
+                    status: "completed",
+                    text: emojiChunk,
+                    textTruncated: true,
+                    nextTextOffset: 4 + emojiChunk.length,
+                  }),
+                ],
+                hasMore: false,
+                nextPosition: null,
+              };
+            }
+            if (req.textOffset === 4 + emojiChunk.length) {
+              return {
+                threadId: "synthetic-inter-offset-gap",
+                items: [
+                  threadItem(5, {
+                    itemId: "msg-utf16-contiguous",
+                    type: "assistant_message",
+                    status: "completed",
+                    text: " ok",
+                    textTruncated: false,
+                    nextTextOffset: null,
+                  }),
+                ],
+                hasMore: false,
+                nextPosition: null,
+              };
+            }
+          }
+        }
+
+        return {
+          threadId: "synthetic-inter-offset-gap",
+          items: [
+            threadItem(1, {
+              itemId: "fc-inter-forward-gap",
+              type: "file_change",
+              status: "completed",
+              filePath: "src/safe.ts",
+              text: allowedHead,
+              textTruncated: true,
+              nextTextOffset: allowedHead.length,
+            }),
+            threadItem(2, {
+              itemId: "fc-inter-overlap",
+              type: "file_change",
+              status: "completed",
+              filePath: "src/safe.ts",
+              text: allowedHead,
+              textTruncated: true,
+              nextTextOffset: allowedHead.length,
+            }),
+            threadItem(3, {
+              itemId: "fc-inter-second-chunk-gap",
+              type: "file_change",
+              status: "completed",
+              filePath: "src/safe.ts",
+              text: allowedHead,
+              textTruncated: true,
+              nextTextOffset: allowedHead.length,
+            }),
+            threadItem(4, {
+              itemId: "msg-utf8-byte-unit-mismatch",
+              type: "assistant_message",
+              status: "completed",
+              text: "head",
+              textTruncated: true,
+              nextTextOffset: 4,
+            }),
+            threadItem(5, {
+              itemId: "msg-utf16-contiguous",
+              type: "assistant_message",
+              status: "completed",
+              text: "head",
+              textTruncated: true,
+              nextTextOffset: 4,
+            }),
+          ],
+          hasMore: false,
+          nextPosition: 5,
+        };
+      },
+    });
+    const [interGapSession] = await interGapAdapter.discoverSessions();
+    const interGapHistory = await interGapAdapter.readHistory(interGapSession!);
+    expect(interGapHistory).toEqual([
+      expect.objectContaining({
+        id: "msg-utf16-contiguous",
+        kind: "message",
+        text: "head🚀日本語 ok",
+      }),
+    ]);
+    // None of the discontinuous items ever fetched past their gap or overlap!
+    expect(requestedOffsetsByItem.get("fc-inter-forward-gap")).toEqual([allowedHead.length]);
+    expect(requestedOffsetsByItem.get("fc-inter-overlap")).toEqual([allowedHead.length]);
+    expect(requestedOffsetsByItem.get("fc-inter-second-chunk-gap")).toEqual([
+      allowedHead.length,
+      allowedHead.length + allowedMid.length,
+    ]);
+    expect(requestedOffsetsByItem.get("msg-utf8-byte-unit-mismatch")).toEqual([4]);
+
+    // 3. Recovery: once the server fixes the gap and delivers the real contiguous chunks
+    //    (which include the blocked .env section), blocklist inspection catches .env and blocks it,
+    //    while a genuinely safe contiguous patch recovers and publishes cleanly.
+    let recoveryPoll = 0;
+    const recoveryAdapter = new T3ThreadAdapter({
+      threadId: "synthetic-gap-recovery",
+      pollIntervalMs: POLL_MS,
+      fetcher: async (req) => {
+        if (req.itemId === "fc-recover-blocked") {
+          if (req.textOffset === allowedHead.length) {
+            return {
+              threadId: "synthetic-gap-recovery",
+              items: [
+                threadItem(1, {
+                  itemId: "fc-recover-blocked",
+                  type: "file_change",
+                  status: "completed",
+                  text: skippedEnvSection,
+                  textTruncated: true,
+                  nextTextOffset: allowedHead.length + skippedEnvSection.length,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+          if (req.textOffset === allowedHead.length + skippedEnvSection.length) {
+            return {
+              threadId: "synthetic-gap-recovery",
+              items: [
+                threadItem(1, {
+                  itemId: "fc-recover-blocked",
+                  type: "file_change",
+                  status: "completed",
+                  text: allowedTail,
+                  textTruncated: false,
+                  nextTextOffset: null,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+        }
+        if (req.itemId === "fc-recover-safe") {
+          if (req.textOffset === allowedHead.length) {
+            return {
+              threadId: "synthetic-gap-recovery",
+              items: [
+                threadItem(2, {
+                  itemId: "fc-recover-safe",
+                  type: "file_change",
+                  status: "completed",
+                  text: allowedMid,
+                  textTruncated: true,
+                  nextTextOffset:
+                    recoveryPoll === 1
+                      ? allowedHead.length + allowedMid.length + 40 // Poll 1: gap!
+                      : allowedHead.length + allowedMid.length, // Poll 2: contiguous!
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+          if (req.textOffset === allowedHead.length + allowedMid.length) {
+            return {
+              threadId: "synthetic-gap-recovery",
+              items: [
+                threadItem(2, {
+                  itemId: "fc-recover-safe",
+                  type: "file_change",
+                  status: "completed",
+                  text: allowedTail,
+                  textTruncated: false,
+                  nextTextOffset: null,
+                }),
+              ],
+              hasMore: false,
+              nextPosition: null,
+            };
+          }
+        }
+        recoveryPoll += 1;
+        const after = req.afterPosition ?? -1;
+        const all = [
+          threadItem(1, {
+            itemId: "fc-recover-blocked",
+            type: "file_change",
+            status: "completed",
+            filePath: "src/safe.ts",
+            text: allowedHead,
+            textTruncated: true,
+            // Poll 1: forward gap skipping .env; Poll 2: contiguous offset so .env is inspected & blocked!
+            nextTextOffset:
+              recoveryPoll === 1
+                ? allowedHead.length + skippedEnvSection.length
+                : allowedHead.length,
+          }),
+          threadItem(2, {
+            itemId: "fc-recover-safe",
+            type: "file_change",
+            status: "completed",
+            filePath: "src/safe.ts",
+            text: allowedHead,
+            textTruncated: true,
+            nextTextOffset: allowedHead.length,
+          }),
+        ].filter((it) => it.position > after);
+        return {
+          threadId: "synthetic-gap-recovery",
+          items: all,
+          hasMore: false,
+          nextPosition: all.at(-1)?.position ?? null,
+        };
+      },
+    });
+    const [recoverySession] = await recoveryAdapter.discoverSessions();
+    expect(await recoveryAdapter.readHistory(recoverySession!)).toEqual([]);
+    const recoveryLive: RawAgentEvent[] = [];
+    const recoveryErrors: Error[] = [];
+    const stopRecovery = await recoveryAdapter.watch(
+      recoverySession!,
+      (ev) => recoveryLive.push(ev),
+      (err) => recoveryErrors.push(err),
+    );
+    try {
+      await until(() => recoveryPoll >= 2 && recoveryLive.length >= 1, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(recoveryErrors).toEqual([]);
+      expect(recoveryLive).toHaveLength(1);
+      expect(recoveryLive[0]).toMatchObject({
+        id: "fc-recover-safe",
+        kind: "file_change",
+        filePath: "src/safe.ts",
+      });
+    } finally {
+      stopRecovery();
+    }
   });
 });

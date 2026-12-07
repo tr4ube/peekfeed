@@ -3179,7 +3179,7 @@ export class T3ThreadAdapter implements PublisherAdapter {
     filePath?: string,
     title?: string,
   ): void {
-    if (nextTextOffset <= baseOffset) {
+    if (nextTextOffset <= baseOffset || nextTextOffset !== text.length) {
       hydrations.delete(itemId);
       return;
     }
@@ -3262,6 +3262,23 @@ export class T3ThreadAdapter implements PublisherAdapter {
 
       const baseText = currentItem.text ?? "";
       const baseOffset = currentItem.nextTextOffset!;
+      if (baseOffset !== baseText.length) {
+        // Fail closed on discontinuous base offsets (forward gap or overlap mismatch):
+        // skipping source text could leave blocked diff headers or split secrets uninspected.
+        hydrations.delete(trackingKey);
+        hydratedFingerprints.delete(trackingKey);
+        cappedHydrationFingerprints.delete(trackingKey);
+        return {
+          item: {
+            ...currentItem,
+            textTruncated: true,
+            nextTextOffset: baseOffset,
+          },
+          baseItem: currentItem,
+          baseFingerprint: currentBaseFingerprint,
+          skipDelta: true,
+        };
+      }
 
       const existing = revisionRetries === 0 ? hydrations.get(trackingKey) : undefined;
       let fullText: string;
@@ -3276,7 +3293,8 @@ export class T3ThreadAdapter implements PublisherAdapter {
       if (
         existing &&
         existing.baseFingerprint === currentBaseFingerprint &&
-        existing.nextTextOffset > baseOffset
+        existing.nextTextOffset > baseOffset &&
+        existing.nextTextOffset === existing.text.length
       ) {
         fullText = existing.text;
         offset = existing.nextTextOffset;
@@ -3393,17 +3411,15 @@ export class T3ThreadAdapter implements PublisherAdapter {
           };
         }
 
-        if (expectedUpdatedAt === undefined) {
-          expectedUpdatedAt = nonEmptyString(chunkItem.updatedAt);
-        }
-
-        // Validate offset advancement BEFORE appending a truncated continuation chunk so a
-        // non-advancing response never mutates accumulated text and causes duplication on retry.
+        // Validate contiguous UTF-16 offset advancement BEFORE adopting metadata or appending a
+        // truncated continuation chunk so non-advancing, forward-gap, or overlap-mismatched
+        // responses never skip source text or mutate accumulated text.
         if (chunkItem.textTruncated) {
           if (
             typeof chunkItem.nextTextOffset !== "number" ||
             !Number.isSafeInteger(chunkItem.nextTextOffset) ||
-            chunkItem.nextTextOffset <= offset
+            chunkItem.nextTextOffset <= offset ||
+            chunkItem.nextTextOffset !== offset + chunkItem.text.length
           ) {
             this.saveHydrationProgress(
               hydrations,
@@ -3429,6 +3445,10 @@ export class T3ThreadAdapter implements PublisherAdapter {
               skipDelta: true,
             };
           }
+        }
+
+        if (expectedUpdatedAt === undefined) {
+          expectedUpdatedAt = nonEmptyString(chunkItem.updatedAt);
         }
 
         if (currentItem.type === "file_change") {
